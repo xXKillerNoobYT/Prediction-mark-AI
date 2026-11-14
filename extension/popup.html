@@ -1,1 +1,27 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><title>BTC observer</title><link rel="stylesheet" href="popup.css"></head><body><main><h1>BTC observer</h1><div id="signal" class="signal">WAIT <span>1/10</span></div><p>Maximum limit: <strong>—</strong></p><button id="activate">Find BTC event</button> <button id="stop">Stop observing</button><details><summary>Reason</summary><p id="reason">Entry hold is active. Probability edge and actual fees are unknown.</p><p id="window">Waiting for a verified event window.</p><p id="spot"></p></details><p class="notice">One-contract maximum. No orders are placed or prepared.</p></main><script src="market.js"></script><script src="popup.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BTC observer</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <h1>BTC observer</h1>
+    <div id="signal" class="signal">WAIT · 1/10 · —</div>
+    <button id="activate">Find BTC event</button>
+    <button id="stop">Stop observing</button>
+    <details>
+      <summary>Reason</summary>
+      <p id="reason">Entry hold is active. Probability edge and actual fees are unknown.</p>
+      <p id="window">Waiting for a verified event window.</p>
+      <p id="spot"></p>
+      <p id="log">Log status unknown</p>
+    </details>
+    <p id="observed">Observation unavailable.</p>
+    <p class="notice">Quantity: at most one contract. No orders are placed or prepared.</p>
+  </main>
+  <script src="market.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
