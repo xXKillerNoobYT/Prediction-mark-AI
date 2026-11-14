@@ -1,27 +1,86 @@
 'use strict';
+
 async function writeRecord(record) {
   try {
-    const response=await fetch('http://127.0.0.1:8765/records',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},body:JSON.stringify(record),signal:AbortSignal.timeout(3000)});
-    if (!response.ok) throw Error('failed');
-    return true;
-  } catch { return false; }
+    const response = await fetch('http://127.0.0.1:8765/records', {
+      method:'POST',
+      headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
+      body:JSON.stringify(record),
+      signal:AbortSignal.timeout(3000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
-chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if (sender.id !== chrome.runtime.id || !sender.tab?.url?.startsWith('https://robinhood.com/')) return;
-  if (message.type === 'checkTab') { chrome.storage.local.get(['enabled','eventTabId','spotTabId']).then(s => reply(s.enabled === true && (sender.tab.id === s.eventTabId || sender.tab.id === s.spotTabId))); return true; }
-  if (message.type === 'spot') chrome.storage.local.get(['spotTabId','enabled']).then(s => { if (s.enabled && sender.tab.id === s.spotTabId) chrome.storage.local.set({spot:{price:message.price, observedAt:message.observedAt}}); });
-  if (message.type === 'observation') chrome.storage.local.get(['eventTabId','enabled','spot','history']).then(async s => {
-    if (!s.enabled || sender.tab.id !== s.eventTabId) return;
-    const observation={...message.observation,spotContext:s.spot || null};
-    const history=[...(Array.isArray(s.history)?s.history:[]),observation].slice(-20);
-    await chrome.storage.local.set({observation,history});
-    const observationSaved=await writeRecord({type:'observation',at:observation.observedAt,observation});
+
+let observing = false;
+async function saveObservation(message, sender) {
+  if (observing) return {status:'busy'};
+  observing = true;
+  try {
+    const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history']);
+    if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
+    const observation = {...message.observation, spotContext:state.spot || null};
+    const history = [...(Array.isArray(state.history) ? state.history : []), observation].slice(-20);
+    await chrome.storage.local.set({observation, history});
+    const observationSaved = await writeRecord({
+      type:'observation', at:observation.observedAt, observation,
+    });
     let reference;
     if (observation.roundKey) {
-      const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(observation.roundKey));
-      reference=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
+      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(observation.roundKey));
+      reference = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
     }
-    const signalSaved=await writeRecord({type:'signal',at:observation.observedAt,action:'WAIT',reference});
-    await chrome.storage.local.set({logStatus:observationSaved && signalSaved ? 'Recording' : 'Log unavailable'});
-  });
+    const signalSaved = await writeRecord({
+      type:'signal', at:observation.observedAt, action:'WAIT', reference,
+    });
+    await chrome.storage.local.set({
+      logStatus:observationSaved && signalSaved ? 'Recording' : 'Log unavailable',
+    });
+    return {status:observationSaved ? 'received' : 'log unavailable'};
+  } finally {
+    observing = false;
+  }
+}
+
+async function handleMessage(message, sender) {
+  if (message.type === 'checkTab') {
+    const state = await chrome.storage.local.get(['enabled', 'eventTabId', 'spotTabId']);
+    return state.enabled === true
+      && (sender.tab.id === state.eventTabId || sender.tab.id === state.spotTabId);
+  }
+  if (message.type === 'spot') {
+    const state = await chrome.storage.local.get(['spotTabId', 'enabled']);
+    if (!state.enabled || sender.tab.id !== state.spotTabId) return {status:'inactive'};
+    if (!/^\$[\d,]+(?:\.\d{2})?$/.test(message.price || '')
+      || !Number.isFinite(Date.parse(message.observedAt))) return {status:'invalid'};
+    const spot = {price:message.price, observedAt:new Date(message.observedAt).toISOString()};
+    await chrome.storage.local.set({spot});
+    await writeRecord({type:'spot', at:spot.observedAt, spot});
+    return {status:'received'};
+  }
+  if (message.type === 'observation') return saveObservation(message, sender);
+  if (message.type === 'collectorStatus') {
+    const state = await chrome.storage.local.get(['enabled', 'eventTabId']);
+    if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
+    try {
+      await fetch('http://127.0.0.1:8765/collector', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
+        body:JSON.stringify({status:message.status}),
+        signal:AbortSignal.timeout(3000),
+      });
+    } catch {}
+    return {status:'received'};
+  }
+  return {status:'unsupported'};
+}
+
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || !sender.tab?.url?.startsWith('https://robinhood.com/')) {
+    return false;
+  }
+  handleMessage(message, sender).then(reply, () => reply({status:'unavailable'}));
+  return true;
 });

@@ -3,9 +3,9 @@
   "name": "BTC Market Observer",
   "version": "0.1.0",
   "description": "Read-only BTC event observation with a local WAIT display.",
-  "permissions": ["tabs", "storage"],
+  "permissions": ["storage"],
   "host_permissions": ["https://robinhood.com/*", "http://127.0.0.1:8765/*"],
   "background": {"service_worker": "background.js"},
-  "content_scripts": [{"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*", "https://robinhood.com/crypto/BTC*"], "js": ["market.js", "content.js"]}],
+  "content_scripts": [{"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*", "https://robinhood.com/crypto/BTC*"], "js": ["market.js", "collector-policy.js", "content.js"]}],
   "action": {"default_popup": "popup.html"}
 }

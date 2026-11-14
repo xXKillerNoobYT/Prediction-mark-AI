@@ -1,0 +1,133 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const Market = require('../extension/market.js');
+const CollectorPolicy = require('../extension/collector-policy.js');
+
+const about = "Will the price of Bitcoin be at or above the $63,713.28 target price at the end of the 15-minute window? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+
+class Element {
+  constructor(tag, value = '', children = []) {
+    this.tagName = tag.toUpperCase();
+    this.value = value;
+    this.children = children;
+    for (const child of children) child.parentElement = this;
+  }
+  get innerText() { return this.value || this.children.map(child => child.innerText).join(' '); }
+  get textContent() { return this.innerText; }
+  getClientRects() { return [1]; }
+  contains(element) { return element === this || this.children.some(child => child.contains(element)); }
+  closest(tag) {
+    for (let node = this; node; node = node.parentElement) if (node.tagName.toLowerCase() === tag) return node;
+    return null;
+  }
+  getAttribute() { return null; }
+}
+
+async function fixture() {
+  let now = Date.parse('2026-11-14T23:34:00Z');
+  const label = new Element('div', '', [new Element('span', 'Yes'), new Element('span', '·'), new Element('span', '$TBD or above')]);
+  const quote = new Element('div', '', [new Element('span', 'Bid 32¢'), new Element('span', '·'), new Element('span', 'Ask 33¢')]);
+  const h1 = new Element('h1', 'BTC 15 min · 6:30–6:45 PM EST');
+  const h2 = new Element('h2', 'About');
+  const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
+    new Element('section', '', [new Element('header', '', [h2]), new Element('p', about)])]);
+  const nodes = [];
+  function walk(node) { for (const child of node.children) { nodes.push(child); walk(child); } }
+  walk(body);
+  const messages = [];
+  const listeners = [];
+  const state = {enabled:true, intervalSeconds:5};
+  const timers = new Map();
+  let timerId = 0;
+  const chrome = {
+    storage:{
+      local:{
+        async get(keys) {
+          return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, state[key]]));
+        },
+        async set(values) {
+          const changes = {};
+          for (const [key, value] of Object.entries(values)) {
+            changes[key] = {newValue:value, oldValue:state[key]};
+            state[key] = value;
+          }
+          for (const listener of listeners) listener(changes, 'local');
+        },
+      },
+      onChanged:{addListener(listener) { listeners.push(listener); }},
+    },
+    runtime:{async sendMessage(message) {
+      if (message.type === 'checkTab') return true;
+      messages.push(message);
+      return {status:'received'};
+    }},
+  };
+  class ClockDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [now])); }
+    static now() { return now; }
+  }
+  const location = {origin:'https://robinhood.com', pathname:'/events/fixture',
+    href:'https://robinhood.com/events/fixture', reload() { throw Error('unexpected reload'); }};
+  const context = {
+    Market, CollectorPolicy, chrome, URL, Date:ClockDate, location,
+    document:{
+      querySelector(selector) { return selector === 'h1' ? h1 : null; },
+      querySelectorAll(selector) {
+        if (selector === 'body *') return nodes;
+        if (selector === 'h2') return [h2];
+        return [];
+      },
+    },
+    setTimeout(callback, delay) { const id = ++timerId; timers.set(id, {callback, delay}); return id; },
+    clearTimeout(id) { timers.delete(id); },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'), 'utf8'), context);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  await flush();
+  return {state, chrome, timers, messages, label, quote, flush,
+    setNow(value) { now = value; },
+    async fireTimer() {
+      const [id, timer] = timers.entries().next().value;
+      timers.delete(id);
+      await timer.callback();
+      await flush();
+    },
+  };
+}
+
+test('actual collector reads nested selected quotes and derives a missing date from About', async () => {
+  const f = await fixture();
+  const observation = f.messages.find(message => message.type === 'observation').observation;
+  assert.equal(observation.window.start, '2026-11-14T23:30:00.000Z');
+  assert.equal(observation.terms.provenance, 'About');
+  assert.equal(observation.pairs[0].side, 'YES');
+  assert.equal(observation.pairs[0].ask, 33);
+  assert.equal(observation.pairs[0].threshold, '63,713.28');
+  assert.equal(observation.pairs[0].thresholdProvenance, 'About');
+  assert.match(observation.roundKey, /23:30:00/);
+  assert.equal(f.timers.size, 1);
+
+  f.label.children[0].value = 'No';
+  f.quote.children[0].value = 'Bid 65¢';
+  f.quote.children[2].value = 'Ask 66¢';
+  await f.fireTimer();
+  const observations = f.messages.filter(message => message.type === 'observation');
+  assert.equal(observations[0].observation.pairs[0].side, 'YES');
+  assert.equal(observations[1].observation.pairs[0].side, 'NO');
+  assert.equal(observations[1].observation.pairs[0].ask, 66);
+});
+
+test('interval changes use one timer, burst overrides sixty seconds, and stop clears it', async () => {
+  const f = await fixture();
+  await f.chrome.storage.local.set({intervalSeconds:60});
+  assert.equal(f.timers.size, 1);
+  assert.equal([...f.timers.values()][0].delay, 60000);
+  f.setNow(Date.parse('2026-11-14T23:44:30Z'));
+  await f.fireTimer();
+  assert.equal(f.timers.size, 1);
+  assert.equal([...f.timers.values()][0].delay, 1000);
+  await f.chrome.storage.local.set({enabled:false});
+  assert.equal(f.timers.size, 0);
+});

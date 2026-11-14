@@ -22,7 +22,7 @@
     return {start: new Date(start).toISOString(), end: new Date(end).toISOString()};
   }
   function parseAbout(about, title, window) {
-    if (typeof about !== 'string' || about.length > 5000 || !window) return null;
+    if (typeof about !== 'string' || about.length > 5000) return null;
     const target = /Will the price of Bitcoin be at or above the \$([\d,]+\.\d{2}) target price/.exec(about);
     const rule = /If the simple average of the sixty seconds of CF Benchmarks' BRTI before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on ([A-Za-z]+ \d{1,2}, \d{4}) is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on ([A-Za-z]+ \d{1,2}, \d{4}), then the market resolves to Yes\./.exec(about);
     if (!target || !rule) return null;
@@ -34,8 +34,9 @@
     const reconstructed = 'BTC 15 min · ' + rule[3].replace(/ (EST|EDT)$/,'') + '–' + rule[1];
     const parsed = windowUtc(expand(rule[4]),reconstructed);
     const titleWindow = windowUtc(expand(rule[4]),title);
-    if (!parsed || !titleWindow || parsed.start !== window.start || parsed.end !== window.end || titleWindow.start !== window.start || titleWindow.end !== window.end) return null;
-    return {threshold:target[1],source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
+    if (!parsed || !titleWindow || parsed.start !== titleWindow.start || parsed.end !== titleWindow.end) return null;
+    if (window && (parsed.start !== window.start || parsed.end !== window.end)) return null;
+    return {window:parsed,threshold:target[1],source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
   }
   function discoveryCandidate(href, label) {
     try { const u=new URL(href,'https://robinhood.com'); return u.origin === 'https://robinhood.com' && /^\/events\/[^/]+$/.test(u.pathname) && u.searchParams.get('source') !== 'event_contract_position' && /BTC 15 min ·/.test(label || ''); } catch { return false; }
@@ -101,7 +102,11 @@
     if (![entryCents, exitCents].every(x => Number.isFinite(x) && x >= 0 && x <= 100)) throw new Error('invalid cents');
     return exitCents - entryCents - 2 - (closing ? 2 : 0);
   }
-  const api = {windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, roundKey, recommend, wait, hypotheticalNet};
+  function intervalSeconds(value) {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 60
+      ? value : 5;
+  }
+  const api = {windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
   if (typeof module !== 'undefined') module.exports = api;
   root.Market = api;
 })(globalThis);

@@ -146,9 +146,64 @@ test('snapshot reports unavailable, fresh, stale and stopped without private fie
   const at='2026-11-14T23:26:36Z';
   const record={type:'observation',at,observation:{sourceUrl:'https://robinhood.com/events/abc',observedAt:at,window:{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},pairs:[{side:'YES',threshold:'63,703.82',condition:'or above',bid:69,ask:70}],spotContext:{price:'$63,778.61',observedAt:at},balance:'private'}};
   assert.equal((await fetch('http://127.0.0.1:8765/records',{method:'POST',headers,body:JSON.stringify(record)})).status,201);
-  const fresh=await get(); assert.equal(fresh.status,'fresh'); assert.equal(fresh.selectedQuote.ask,70); assert.equal(fresh.spotStatus,'fresh'); assert.doesNotMatch(JSON.stringify(fresh),/private/);
+  const fresh=await get(); assert.equal(fresh.status,'incomplete'); assert.equal(fresh.usable,false); assert.equal(fresh.selectedQuote.ask,70); assert.equal(fresh.spotStatus,'fresh'); assert.doesNotMatch(JSON.stringify(fresh),/private/);
   assert.equal((await fetch('http://127.0.0.1:8765/snapshot',{headers:{Origin:'https://evil.example',Connection:'close'}})).status,403);
   now+=30000; assert.equal((await get()).status,'stale');
   assert.equal((await fetch('http://127.0.0.1:8765/collector',{method:'POST',headers,body:JSON.stringify({active:false})})).status,200);
   assert.equal((await get()).collector,'stopped');
+});
+
+test('snapshot preserves About identity, independent spot and stop through late writes', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-'));
+  const id = 'e'.repeat(32);
+  let now = Date.parse('2026-11-14T23:34:00Z');
+  let providerCalls = 0;
+  const server = createServer({extensionId:id, logFile:path.join(dir, 'log'), now:() => now,
+    fetchImpl:async () => { providerCalls++; throw Error('should not run'); }});
+  await new Promise(resolve => server.listen(8765, '127.0.0.1', resolve));
+  t.after(() => { server.close(); fs.rmSync(dir, {recursive:true, force:true}); });
+  const headers = {Origin:'chrome-extension://' + id, 'Content-Type':'application/json',
+    'X-Market-Observer':'1', Connection:'close'};
+  const post = (route, body) => fetch('http://127.0.0.1:8765' + route,
+    {method:'POST', headers, body:JSON.stringify(body)});
+  const get = () => fetch('http://127.0.0.1:8765/snapshot',
+    {headers:{Connection:'close'}}).then(response => response.json());
+  const text = "Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const title = 'BTC 15 min · 6:30–6:45 PM EST';
+  const terms = require('../extension/market.js').parseAbout(text, title, null);
+  const at = new Date(now).toISOString();
+  const record = {type:'observation', at, observation:{
+    sourceUrl:'https://robinhood.com/events/fixture', observedAt:at, title,
+    window:terms.window, terms,
+    pairs:[{side:'YES', threshold:'63,713.28', condition:'or above', bid:32, ask:33,
+      thresholdProvenance:'About'}],
+  }};
+  assert.equal((await post('/records', {type:'spot', at,
+    spot:{price:'$63,644.31', observedAt:at}})).status, 201);
+  assert.equal((await post('/records', record)).status, 201);
+  const fresh = await get();
+  assert.equal(fresh.status, 'fresh');
+  assert.equal(fresh.usable, true);
+  assert.equal(fresh.thresholdProvenance, 'About');
+  assert.match(fresh.terms.condition, /is at least/);
+  assert.match(fresh.roundKey, /23:30:00/);
+  assert.equal(fresh.exchangeContractId, null);
+  assert.equal(fresh.spotContext.price, '$63,644.31');
+  assert.equal((await post('/decisions', record)).status, 503);
+  assert.equal(providerCalls, 0);
+  assert.equal((await post('/collector', {active:false})).status, 200);
+  now += 1000;
+  record.at = record.observation.observedAt = new Date(now).toISOString();
+  assert.equal((await post('/records', record)).status, 201);
+  assert.equal((await post('/collector', {status:'burst'})).status, 200);
+  assert.equal((await get()).collector, 'stopped');
+  assert.equal((await get()).usable, false);
+  assert.equal((await post('/collector', {active:true})).status, 200);
+  assert.equal((await get()).usable, true);
+  const original = record.observation.observedAt;
+  record.at = record.observation.observedAt = '2026-11-14T23:33:59Z';
+  await post('/records', record);
+  assert.equal((await get()).observedAt, original);
+  now += 60000;
+  assert.equal((await get()).status, 'stale');
 });

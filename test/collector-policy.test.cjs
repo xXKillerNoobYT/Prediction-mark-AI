@@ -1,0 +1,51 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {nextStep} = require('../extension/collector-policy.js');
+const {intervalSeconds} = require('../extension/market.js');
+
+const start = Date.parse('2026-11-14T23:30:00Z');
+const window = {start:new Date(start).toISOString(), end:new Date(start + 900000).toISOString()};
+const input = {enabled:true, intervalSeconds:60, window, usableQuote:true};
+
+test('interval storage boundary accepts only integer seconds from one through sixty', () => {
+  for (const [value, expected] of [[0,5], [1,1], [5,5], [60,60], [61,5], ['1',5], ['abc',5], [1.5,5]]) {
+    assert.equal(intervalSeconds(value), expected);
+  }
+});
+
+test('one-second burst begins in the final minute and ends on a verified next window', () => {
+  assert.equal(nextStep(null, {...input, now:start + 800000}).delayMs, 60000);
+  const final = nextStep(null, {...input, now:start + 840000});
+  assert.equal(final.delayMs, 1000);
+  const rollover = nextStep(final.state, {...input, usableQuote:false,
+    currentControlObserved:true, now:start + 900000});
+  assert.equal(rollover.action, 'CLICK_CURRENT');
+  assert.equal(rollover.delayMs, 1000);
+  const next = {start:new Date(start + 900000).toISOString(), end:new Date(start + 1800000).toISOString()};
+  assert.equal(nextStep(rollover.state, {...input, window:next, now:start + 901000}).delayMs, 60000);
+});
+
+test('rollover control is attempted before bounded recovery reloads', () => {
+  let result = nextStep(null, {...input, usableQuote:false, currentControlObserved:true, now:start + 900000});
+  assert.equal(result.action, 'CLICK_CURRENT');
+  assert.equal(nextStep(result.state, {...input, usableQuote:false, now:start + 914999}).action, 'WAIT');
+  for (let attempt=1; attempt<=3; attempt++) {
+    result = nextStep(result.state, {...input, usableQuote:false, now:start + 900000 + attempt*15000});
+    assert.equal(result.action, 'RELOAD');
+    assert.equal(result.state.reloads, attempt);
+  }
+  const failed = nextStep(result.state, {...input, usableQuote:false, now:start + 960001});
+  assert.equal(failed.action, 'WAIT');
+  assert.equal(failed.status, 'recovery_failed');
+  assert.equal(failed.delayMs, 60000);
+  assert.equal(nextStep(failed.state, {...input, enabled:false, now:start + 970000}).action, 'STOP');
+});
+
+test('discovery burst expires and missing data cannot create an endless fast loop', () => {
+  const discovery = {enabled:true, intervalSeconds:5, window:null, usableQuote:false};
+  const first = nextStep(null, {...discovery, now:start});
+  assert.equal(first.delayMs, 1000);
+  const later = nextStep(first.state, {...discovery, now:start + 60001});
+  assert.equal(later.delayMs, 5000);
+  assert.equal(later.action, 'RELOAD');
+});

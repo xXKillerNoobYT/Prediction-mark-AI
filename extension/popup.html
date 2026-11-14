@@ -11,12 +11,19 @@
     <div id="signal" class="signal">WAIT · 1/10 · —</div>
     <button id="activate">Find BTC event</button>
     <button id="stop">Stop observing</button>
+    <p>
+      <label for="interval">Refresh seconds</label>
+      <input id="interval" type="number" min="1" max="60" step="1" value="5">
+      <button id="saveInterval">Apply</button>
+      <span id="intervalStatus" role="status"></span>
+    </p>
     <details>
       <summary>Reason</summary>
       <p id="reason">Entry hold is active. Probability edge and actual fees are unknown.</p>
       <p id="window">Waiting for a verified event window.</p>
       <p id="spot"></p>
       <p id="log">Log status unknown</p>
+      <p id="collector">Collector waiting</p>
     </details>
     <p id="observed">Observation unavailable.</p>
     <p class="notice">Quantity: at most one contract. No orders are placed or prepared.</p>
