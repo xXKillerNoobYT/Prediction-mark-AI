@@ -122,10 +122,21 @@ test('canonical repository log is independent of cwd and installed extension dir
   fs.writeFileSync(path.join(linked, '.git'), 'gitdir: unrelated');
   fs.writeFileSync(path.join(linked, 'README.md'), 'fixture');
   assert.throws(() => resolveLogFile(linked));
-  const defaultProgram = 'process.stdout.write(require(process.argv[1]).resolveLogFile())';
+  const fixtureHome = path.join(dir, 'test-home');
+  const defaultRoot = path.join(fixtureHome, 'GitHub', 'Prediction-mark-AI');
+  fs.mkdirSync(path.join(defaultRoot, '.git'), {recursive:true});
+  fs.writeFileSync(path.join(defaultRoot, 'README.md'), 'fixture');
+  const defaultExpected = path.join(fs.realpathSync(defaultRoot), 'runtime', 'records.jsonl');
+  const defaultProgram = [
+    "require('node:os').homedir = () => process.argv[2];",
+    'process.stdout.write(require(process.argv[1]).resolveLogFile());',
+  ].join('\n');
   const defaultFromCopy = childProcess.execFileSync(process.execPath,
-    ['-e', defaultProgram, server], {cwd:installed, encoding:'utf8'});
-  assert.equal(defaultFromCopy, resolveLogFile());
+    ['-e', defaultProgram, server, fixtureHome], {cwd:installed, encoding:'utf8'});
+  assert.equal(defaultFromCopy, defaultExpected);
+  assert.throws(() => childProcess.execFileSync(process.execPath,
+    ['-e', defaultProgram, server, path.join(dir, 'missing-home')],
+    {cwd:installed, stdio:'pipe'}));
 });
 
 test('future provider request ignores repository paths and non-public export metadata', () => {
