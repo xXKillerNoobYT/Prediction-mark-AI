@@ -58,9 +58,10 @@ function worker({reply,identify,blockedLogs=false,deadlineTimer=setTimeout}={}){
       async reload(id){reloads.push(id);},async sendMessage(id,message){requests.push({id,message});
       if(message.type==='identifyObserverRole')return identify?identify(id,message):roleIdentity(tabMap.get(id)?.url,message,time);
       if(reply)return reply(id,message);
-      const kind=tabMap.get(id)?.url?.includes('/events/')?'event':'spot',sourceUrl=tabMap.get(id)?.url?.split('?')[0];
-      return {...capture(kind),sourceUrl,generation:message.generation,cycleId:message.cycleId,
-        ...(kind==='event'?{observation:{...observation,sourceUrl}}:{spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}})};}},
+      const kind=tabMap.get(id)?.url?.includes('/events/')?'event':'spot',sourceUrl=tabMap.get(id)?.url?.split('?')[0],at=new Date(time).toISOString();
+      return {...capture(kind,time-now),sourceUrl,generation:message.generation,cycleId:message.cycleId,
+        ...(kind==='event'?{observation:{...observation,sourceUrl,observedAt:at,sourceHealth:{lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}}}
+          :{spot:{price:'$64,123.45',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}})};}},
     runtime:{id:'owned',getURL:path=>'chrome-extension://owned/'+path,onMessage:{addListener(fn){listener=fn;}}},
     alarms:{create(name,settings){alarms.push({name,settings});},onAlarm:{addListener(fn){this.fire=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
@@ -308,6 +309,96 @@ function freshSpot(message,overrides={}){
   return {...value,...overrides,spot:{...value.spot,...overrides.spot}};
 }
 function incompleteEvent(message){return {...capture('event'),generation:message.generation,cycleId:message.cycleId,status:'incomplete'};}
+function freshEvent(observation,message,offset=0){
+  return {...capture('event',offset),sourceUrl:observation.sourceUrl,generation:message.generation,cycleId:message.cycleId,
+    observation:{...observation,observedAt:iso(offset),sourceHealth:{lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset),sourceStatus:'fresh'}}};
+}
+
+test('valid paired replies delayed 2.2 to 3.5 seconds survive the capture deadline without renewing source time',async()=>{
+  for(const delay of [2200,3500]){
+    const f=worker({reply:(id,message)=>new Promise(resolve=>setTimeout(()=>{
+      f.setNow(now+delay);resolve(id===1?freshEvent(f.observation,message):freshSpot(message));
+    },delay))});
+    f.tick();await new Promise(resolve=>setTimeout(resolve,delay+100));await f.flush();
+    assert.equal(f.socket.sent.at(-1).status,'received');assert.equal(f.state.observation.observedAt,iso(0));
+    assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(0));
+    assert.equal(f.state.observation.acquisition.capturedAt,iso(delay));assert.equal(f.state.observation.acquisition.pairSkewMs,0);
+  }
+});
+
+test('alternating timeout and coalesced replies preserve one failure incident and all three bounded attempts',async()=>{
+  let mode='timeout';const deadlines=[];
+  const f=worker({deadlineTimer:callback=>{deadlines.push(callback);return null;},reply:()=>mode==='timeout'?new Promise(()=>{}):{status:'coalesced'}});
+  let cycle=1;
+  for(const [offset,nextMode]of [[0,'timeout'],[30000,'coalesced'],[60000,'timeout'],[90000,'coalesced'],
+    [180000,'timeout'],[300000,'coalesced'],[420000,'timeout'],[480000,'coalesced']]){
+    mode=nextMode;f.setNow(now+offset);f.tick(cycle++);await f.flush();
+    for(const deadline of deadlines.splice(0))deadline();await f.flush();
+    assert.equal(f.state.eventTransportRecovery.unavailableSince,now);assert.equal(f.state.spotRecovery.unavailableSince,now);
+  }
+  assert.deepEqual(f.reloads,[1,2,1,2,1,2]);assert.equal(f.state.eventTransportRecovery.reloads,3);assert.equal(f.state.spotRecovery.reloads,3);
+  assert.equal(f.state.observation,undefined);assert.equal(f.writes.length,0);
+});
+
+test('only a validated capture resets exhausted recovery budgets for a later independent incident',async()=>{
+  let mode='captured',offset=0;const deadlines=[];
+  const f=worker({deadlineTimer:callback=>{deadlines.push(callback);return null;},reply:(id,message)=>{
+    if(mode==='timeout')return new Promise(()=>{});
+    if(mode!=='captured')return {status:mode};
+    return id===1?freshEvent(f.observation,message,offset):freshSpot(message,{readAt:iso(offset)});
+  }});
+  f.state.eventTransportRecovery={reloads:3,unavailableSince:now-1000,lastReloadAt:now-1000};
+  f.state.spotRecovery={reloads:3,unavailableSince:now-1000,lastReloadAt:now-1000};
+  f.state.collectorRecovery={reloads:3,lastReloadAt:now-1000};
+  mode='incomplete';f.tick();await f.flush();
+  assert.equal(f.state.eventTransportRecovery.reloads,3);assert.equal(f.state.spotRecovery.reloads,3);
+  mode='captured';f.tick(2);await f.flush();
+  assert.equal(f.state.eventTransportRecovery.reloads,0);assert.equal(f.state.spotRecovery.reloads,0);
+  assert.equal(f.state.eventTransportRecovery.unavailableSince,undefined);assert.equal(f.state.collectorRecovery.reloads,3);
+  deadlines.length=0;let cycle=3;
+  for(const [at,nextMode]of [[1000,'coalesced'],[61000,'timeout'],[181000,'coalesced'],[421000,'timeout'],[480000,'coalesced']]){
+    offset=at;mode=nextMode;f.setNow(now+offset);f.tick(cycle++);await f.flush();
+    for(const deadline of deadlines.splice(0))deadline();await f.flush();
+    assert.equal(f.state.eventTransportRecovery.unavailableSince,now+1000);
+  }
+  assert.deepEqual(f.reloads,[1,2,1,2,1,2]);assert.equal(f.state.eventTransportRecovery.reloads,3);assert.equal(f.state.spotRecovery.reloads,3);
+});
+
+test('unverified captured replies cannot reset an event recovery incident or publish',async()=>{
+  for(const alter of [
+    value=>{value.generation='old';},value=>{value.cycleId=99;},value=>{value.documentId='';},
+    value=>{value.sourceUrl='https://robinhood.com/events/other';},value=>{value.readAt=iso(-1);},
+    value=>{value.readAt=iso(1);},value=>{value.observation.sourceHealth.lastReadAt=iso(-1);},
+    value=>{value.observation.terms=null;},value=>{value.observation.conflicts=['Conflicting quotes for one side'];},
+  ]){
+    const f=worker({reply:(id,message)=>{
+      if(id===2)return freshSpot(message);
+      const value=freshEvent(f.observation,message);alter(value);return value;
+    }});
+    f.state.eventTransportRecovery={reloads:2,unavailableSince:now,lastReloadAt:now};
+    f.tick();await f.flush();assert.equal(f.state.eventTransportRecovery.reloads,2);assert.equal(f.state.eventTransportRecovery.unavailableSince,now);
+    assert.equal(f.state.observation,undefined);assert.equal(f.writes.some(value=>value.type==='observation'),false);
+  }
+});
+
+test('the longer capture deadline still rejects stale reads, excess pair skew and replies after timeout',async()=>{
+  for(const invalid of ['stale','skew','timeout']){
+    const pending=[],deadlines=[];
+    const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve})),
+      deadlineTimer:(callback,delay)=>{deadlines.push({callback,delay});return null;}});
+    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[4000,4000]);
+    if(invalid==='timeout'){
+      f.setNow(now+4000);for(const value of deadlines)value.callback();await f.flush();
+      assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');f.setNow(now+4100);
+    }else f.setNow(now+3500);
+    for(const value of pending){
+      const offset=invalid==='stale'?-1500:invalid==='skew'&&value.id===2?2501:0;
+      value.resolve(value.id===1?freshEvent(f.observation,value.message,offset):freshSpot(value.message,{readAt:iso(offset)}));
+    }
+    await f.flush();assert.equal(f.state.observation,undefined);assert.equal(f.writes.some(value=>value.type==='observation'),false);
+    if(invalid!=='skew')assert.equal(f.state.spot,undefined);
+  }
+});
 
 test('an incomplete event keeps independently captured BTC current without refreshing the prior pair',async()=>{
   const f=worker({reply:(id,message)=>id===1?incompleteEvent(message):freshSpot(message)});
@@ -356,7 +447,7 @@ test('an expired captured event cannot prevent fresh standalone BTC or replace t
   f.tick();await f.flush();
   assert.equal(f.state.spot.price,'$64,123.45');assert.equal(f.state.observation,expired);
   assert.deepEqual(f.writes.map(record=>record.type),['spot']);
-  assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.socket.sent[0].status,'finding_current_market');
+  assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.socket.sent[0].status,'incomplete');
 });
 
 test('standalone BTC cannot publish after Stop, session replacement, tab reassignment, or disconnect',async()=>{
@@ -429,11 +520,11 @@ test('timed-out receivers recover and a later valid capture clears the failure s
   missing=false;offset=61000;f.setNow(now+offset);f.tick(3);await f.flush();
   assert.equal(f.state.observation.acquisition.cycleId,3);assert.equal(f.socket.sent.at(-1).status,'received');
   assert.equal(f.state.eventTransportRecovery.unavailableSince,undefined);
-  assert.equal(f.state.eventTransportRecovery.reloads,1);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+  assert.equal(f.state.eventTransportRecovery.reloads,0);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
 });
 
-test('ordinary incomplete and coalesced replies retain their status and clear transport failures without reloads',async()=>{
-  for(const status of ['incomplete','coalesced']){
+test('reachable incomplete and inactive replies clear the failure streak without claiming captured recovery',async()=>{
+  for(const status of ['incomplete','inactive']){
     let mode='failure';
     const f=worker({reply:async()=>{if(mode==='failure')throw Error('Receiving end does not exist.');return {status};}});
     f.tick();await f.flush();assert.equal(f.state.acquisitionDiagnostics.event.result,'unavailable');
