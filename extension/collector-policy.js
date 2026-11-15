@@ -4,7 +4,7 @@
   function nextStep(state, input) {
     const now = input.now;
     const normalMs = (Number.isInteger(input.intervalSeconds) && input.intervalSeconds >= 1
-      && input.intervalSeconds <= 60 ? input.intervalSeconds : 5) * 1000;
+      && input.intervalSeconds <= 60 ? input.intervalSeconds : 1) * 1000;
     if (!input.enabled) return {action:'STOP', status:'stopped', delayMs:null, state};
     const start = Date.parse(input.window?.start);
     const end = Date.parse(input.window?.end);

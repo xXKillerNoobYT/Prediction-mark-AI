@@ -83,6 +83,21 @@ test('About accepts exact midnight cross-date settlement terms and rejects unrel
   for(const text of [make('Nov 16, 2026','November 14, 2026'),make('Nov 31, 2026','November 30, 2026'),
     make('Nov 15, 2026','November 14, 2026').replace('12:00 AM','12:15 AM')])assert.equal(parseAbout(text,title,null),null);
 });
+
+test('displayed thresholds accept zero one or two decimals and normalize before terms quote and round identity',()=>{
+  const M=require('../extension/market.js'),P=require('../extension/public-records.js');
+  for(const [raw,canonical]of [['100','100.00'],['100.2','100.20'],['100.20','100.20'],['1,000.2','1,000.20']])assert.equal(M.normalizeThreshold(raw),canonical);
+  for(const raw of ['1,00.20','00.20','100.234','1e2','-100','100.','1,,000.2'])assert.equal(M.normalizeThreshold(raw),null);
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const make=value=>`Will the price of Bitcoin be at or above the $${value} target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.`;
+  const terms=M.parseAbout(make('100.2'),title,null);assert.equal(terms.threshold,'100.20');assert.equal(terms.displayThreshold,'100.2');
+  const pair=M.quotePair('Yes · $100.20 or above','Bid 32¢ · Ask 33¢');
+  const o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/decimal-fixture',title,terms,window:terms.window,observedAt:'2026-11-14T23:34:00Z',pairs:[pair]});
+  assert.equal(o.threshold,'100.20');assert.equal(o.conflicts.length,0);assert.equal(o.terms.displayThreshold,'100.2');
+  const second=P.sanitizeObservation({...o,terms:M.parseAbout(make('100.20'),title,null)});
+  assert.equal(P.marketFingerprint(o,null),P.marketFingerprint(second,null));
+  assert.equal(M.roundKey(terms.window,'100.2',o.sourceUrl),M.roundKey(terms.window,'100.20',o.sourceUrl));
+});
 test('quote pairs require an unambiguous labeled side and bounded bid ask',()=>{
   const {quotePair,roundKey}=require('../extension/market.js');
   const q=quotePair('Yes · $63,703.82 or above','Bid 69¢ · Ask 70¢');

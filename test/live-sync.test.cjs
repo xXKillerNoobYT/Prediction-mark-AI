@@ -1,0 +1,115 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const Market=require('../extension/market.js'),P=require('../extension/public-records.js'),Proposals=require('../extension/proposals.js');
+const {create}=require('../extension/live-sync.js'),Settings=require('../extension/settings.js');
+const T=Date.parse('2026-11-14T23:34:00Z'),iso=t=>new Date(t).toISOString();
+function fixture(){
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+  const spot={price:'$101.00',observedAt:iso(T)},o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:iso(T),pairs:[
+    {side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'100.00',condition:'or above',bid:29,ask:30}]});
+  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',probabilityYes:.8,strength:8,
+    inputObservation:{...o,spotContext:spot},inputAsOf:iso(T),expiresAt:iso(T+30000),roundKey:o.roundKey,inputFingerprint:P.marketFingerprint(o,spot)};
+  const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
+  const privateContext={observedAt:iso(T),binding:{roundKey:o.roundKey,side:'YES',mode:'BUY'},position:{state:'none'},orders,ticket:{verified:true}};
+  return {forecast,observation:o,spot,running:true,entry:{state:'none',hold:false},privateContext,tabId:1,collectorCommandId:2,threshold:7};
+}
+function rig(mode='BUY'){
+  let now=T,writes=0;
+  const binding={tabId:1,documentId:'synthetic-document',collectorCommandId:2,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic-ticket',side:'YES',mode,mappingId:'unique-fields',threshold:7};
+  const orders=fixture().privateContext.orders;
+  const context={binding,threshold:7,inputFingerprint:'public-input',observedAt:iso(T),ticket:{verified:true,stage:'ENTRY',quantity:0,limitCents:1},
+    orders,position:mode==='CLOSE'?{state:'held',side:'YES',quantity:2,availableCloseQuantity:2}:{state:'none'}};
+  const proposal={eligible:true,side:'YES',mode,tabId:1,collectorCommandId:2,roundKey:'round',sourceUrl:binding.sourceUrl,quoteKind:'observed',strength:8,threshold:7,
+    inputAsOf:iso(T),expiresAt:iso(T+30000),quoteObservedAt:iso(T),inputFingerprint:'public-input',quantity:1,limits:{minimumCents:35,recommendedCents:40,maximumCents:45}};
+  let onWrite=null;
+  const machine=create({now:()=>now,read:()=>context,write(value,before,check){if(onWrite)onWrite();if(!check())return false;writes++;Object.assign(context.ticket,{quantity:value.quantity,limitCents:value.limitCents});return true;}});
+  return {context,proposal,machine,writes:()=>writes,setNow:value=>{now=value;context.observedAt=iso(value);},onWrite:value=>{onWrite=value;}};
+}
+test('per-side price-aware strengths are independent, use asks, and do not rise with a low proposed limit',()=>{
+  const f=fixture(),p=Proposals.build(f,T);
+  assert.equal(p.sides.YES[0].strength,8);assert.equal(p.sides.NO[0].strength,1);
+  assert.equal(p.sides.YES[0].eligible,true);assert.equal(p.sides.NO[0].eligible,false);
+  assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
+  assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'price-aware-action-v1');
+});
+test('pending entry is not ownership and filled entry/unknown orders block another entry',()=>{
+  for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{filledEntryQuantity:1},{submissionPendingQuantity:1}]){
+    const f=fixture();Object.assign(f.privateContext.orders,patch);const p=Proposals.build(f,T);
+    assert.equal(p.position.state,'none');assert.equal(p.sides.YES[0].eligible,false);
+  }
+});
+test('held-side actions independently rate Buy more Hold Close; reservations limit close and never erase owned quantity',()=>{
+  const f=fixture();f.forecast.probabilityYes=.1;
+  f.privateContext.binding.mode='CLOSE';
+  f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2,averageEntryCents:17};
+  Object.assign(f.privateContext.orders,{filledEntryQuantity:2,pendingCloseQuantity:1});
+  const p=Proposals.build(f,T),actions=p.sides.YES;
+  assert.deepEqual(actions.map(a=>a.action),['BUY_MORE','HOLD','CLOSE']);assert.equal(actions[0].eligible,false);
+  assert.equal(actions[2].availableCloseQuantity,1);assert.equal(actions[2].eligible,true);
+  assert.deepEqual(actions[2].limits,{minimumCents:59,recommendedCents:59,maximumCents:60});
+  assert.equal(p.position.quantity,2);assert.equal(actions[2].netProfitCents,null);
+  f.privateContext.position.availableCloseQuantity=null;assert.equal(Proposals.build(f,T).sides.YES[2].eligible,false);
+});
+test('Live Sync defaults off, fills initial zero only after explicit arm, and repeats identical updates without another write',()=>{
+  const r=rig();assert.equal(r.machine.arm(r.proposal).kind,'OFF');assert.equal(r.writes(),0);
+  r.machine.setEnabled(true);assert.equal(r.machine.arm(r.proposal).kind,'SYNCING');assert.equal(r.writes(),1);
+  r.machine.update(r.proposal);assert.equal(r.writes(),1);
+});
+test('stale then fresh identical proposal waits without writes and resumes the same explicit intent',()=>{
+  const r=rig();r.machine.setEnabled(true);r.machine.arm(r.proposal);r.setNow(T+31000);
+  assert.equal(r.machine.update(r.proposal).kind,'ARMED');assert.equal(r.writes(),1);
+  const fresh={...r.proposal,inputAsOf:iso(T+31000),quoteObservedAt:iso(T+31000),expiresAt:iso(T+60000)};
+  assert.equal(r.machine.update(fresh).kind,'SYNCING');assert.equal(r.writes(),1);assert.equal(r.machine.inspect().kind,'SYNCING');
+});
+test('manual edit while stale remains paused after a fresh response and preserves the edited zero',()=>{
+  const r=rig();r.machine.setEnabled(true);r.machine.arm(r.proposal);r.setNow(T+31000);r.machine.update(r.proposal);
+  r.machine.pause('manual_edit');r.context.ticket.quantity=0;
+  const fresh={...r.proposal,inputAsOf:iso(T+31000),quoteObservedAt:iso(T+31000),expiresAt:iso(T+60000)};
+  assert.equal(r.machine.update(fresh).kind,'PAUSED');assert.equal(r.context.ticket.quantity,0);assert.equal(r.writes(),1);
+});
+test('changed binding, review or missing order reservations pauses before another write',()=>{
+  for(const mutate of [c=>{c.binding.side='NO';},c=>{c.binding.roundKey='next';},c=>{c.ticket.stage='REVIEW';},c=>{c.orders.state='unknown';}]){
+    const r=rig();r.machine.setEnabled(true);r.machine.arm(r.proposal);mutate(r.context);
+    assert.equal(r.machine.update(r.proposal).kind,'PAUSED');assert.equal(r.writes(),1);
+  }
+});
+test('Close respects reserved contracts, and Stop during a write invalidates its generation',()=>{
+  const r=rig('CLOSE');r.context.orders.pendingCloseQuantity=2;r.machine.setEnabled(true);
+  assert.equal(r.machine.arm(r.proposal).kind,'PAUSED');assert.equal(r.writes(),0);
+  const b=rig();b.machine.setEnabled(true);b.onWrite(()=>b.machine.pause('user_pause'));
+  assert.equal(b.machine.arm(b.proposal).kind,'PAUSED');assert.equal(b.writes(),0);
+});
+test('threshold setting is applied consistently; price bounds are never raised without another user selection',()=>{
+  const r=rig();r.context.threshold=9;r.context.binding.threshold=9;r.proposal.threshold=9;r.machine.setEnabled(true);
+  assert.equal(r.machine.arm(r.proposal).kind,'PAUSED');
+  r.proposal.strength=9;assert.equal(r.machine.arm(r.proposal).kind,'SYNCING');
+  assert.equal(r.machine.update({...r.proposal,limits:{minimumCents:45,recommendedCents:46,maximumCents:50}}).reason,'original_user_price_bound');assert.equal(r.writes(),1);
+});
+test('upgrade defaults add missing preferences only and do not restore a Live Sync activation',()=>{
+  assert.deepEqual(Settings.missing({}),{intervalSeconds:1,liveSyncEnabled:false,strengthThreshold:7});
+  assert.deepEqual(Settings.missing({intervalSeconds:9,liveSyncEnabled:true,strengthThreshold:4,history:[{at:'original'}]}),{});
+  const r=rig();r.machine.setEnabled(true);assert.equal(r.machine.status().kind,'OFF');assert.equal(r.writes(),0);
+});
+test('Jev public context labels a missing reciprocal estimate without changing actual pairs or their eligibility',()=>{
+  const {createHistory}=require('../companion/market-context.cjs');const f=fixture();
+  f.observation.pairs=f.observation.pairs.filter(q=>q.side==='YES');const before=JSON.stringify(f.observation);
+  const history=createHistory(),packet=history.packet(f.observation,f.spot,T,{}),derived=packet.current.derivedQuoteEstimates;
+  assert.equal(derived.length,1);assert.equal(derived[0].side,'NO');assert.equal(derived[0].bidCents,40);assert.equal(derived[0].askCents,41);
+  assert.equal(derived[0].estimated,true);assert.equal(derived[0].executable,false);assert.equal(derived[0].sourceObservedAt,iso(T));
+  assert.equal(packet.current.observation.pairs.length,1);assert.equal(packet.current.quoteStatus.NO.status,'unavailable');
+  assert.equal(JSON.stringify(f.observation),before);
+  assert.equal(history.packet(f.observation,f.spot,T+30000,{}).current.derivedQuoteEstimates.length,0);
+  f.observation.conflicts=['Conflicting quotes for one side'];assert.equal(history.packet(f.observation,f.spot,T,{}).current.derivedQuoteEstimates.length,0);
+});
+test('private owned-tab bridge returns RAM snapshots without storage writes or localhost/provider requests',async()=>{
+  let listener;const writes=[],requests=[],messages=[];
+  const secret='synthetic-private-canary';
+  const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,k==='eventTabId'?1:true]));},async set(value){writes.push(value);}}},
+    tabs:{async get(){return {url:'https://robinhood.com/events/synthetic-ticket?source=event_contract_position'};},async sendMessage(id,message){messages.push(message);return {snapshot:{position:{synthetic:secret}},status:{kind:'OFF'}};}},
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,Date,setTimeout,clearTimeout,fetch:async(...args)=>{requests.push(args);return {};}});
+  const invoke=sender=>new Promise(resolve=>{if(!listener({type:'privateTicket',event:'READ'},sender,resolve))resolve({rejected:true});});
+  assert.equal((await invoke({id:'owned',url:'chrome-extension://owned/sidepanel.html'})).snapshot.position.synthetic,secret);
+  assert.equal((await invoke({id:'other',url:'chrome-extension://owned/sidepanel.html'})).rejected,true);
+  assert.equal(writes.length,0);assert.equal(requests.length,0);assert.doesNotMatch(JSON.stringify(messages),/synthetic-private-canary/);
+});

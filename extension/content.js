@@ -6,6 +6,19 @@ const exact = (selector, value) => [...document.querySelectorAll(selector)]
   .filter(element => visible(element) && text(element) === value);
 let hubTabClicked = false;
 let recoveryAttemptCount = 0;
+let liveEnvironment={},liveTabId=null,liveSequence=0;
+const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),readPublic:()=>liveEnvironment});
+const liveSync=ticketAdapter&&globalThis.LiveSync?.create({read:()=>ticketAdapter.read(liveTabId),write:ticketAdapter.write});
+if(liveSync){
+  for(const event of ['input','change'])document.addEventListener(event,e=>{
+    if(!ticketAdapter.isWriting()&&ticketAdapter.owns(e.target))liveSync.pause('manual_edit');
+  },true);
+  document.addEventListener('click',e=>{
+    const button=e.target.closest?.('button');
+    if(button&&ticketAdapter.owns(button)&&/^(Review order|Close all|Closeall|Submit|Place order|Confirm|Buy Yes|Buy No|Buy more|Close)$/i.test(text(button)))liveSync.pause('review_or_action_transition');
+  },true);
+  if(typeof MutationObserver==='function')new MutationObserver(()=>liveSync.inspect()).observe(document.documentElement,{subtree:true,childList:true,attributes:true});
+}
 function reportDiagnostics(value, plannedAction = 'NONE', attemptedAction = 'NONE') {
   if (!value) return;
   try {
@@ -154,7 +167,9 @@ async function tick() {
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
     if (!allowed) return;
     const info = await inspect();
-    if (!info || location.pathname === '/crypto/BTC') return;
+    if (location.pathname === '/crypto/BTC')return;
+    if(!info){await chrome.storage.local.set({collectorReadyCommandId:null});return;}
+    if(!info.observation)await chrome.storage.local.set({collectorReadyCommandId:null});
     const decision = CollectorPolicy.nextStep(state.collectorRecovery, {
       now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
@@ -182,7 +197,7 @@ async function tick() {
 }
 let timer = null;
 let running = false;
-let interval = 5;
+let interval = 1;
 let enabled = false;
 let policyDelayMs = null;
 let lastVerifiedWindow = null;
@@ -232,6 +247,12 @@ async function cycle(external = false) {
 }
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !contextAlive) return;
+  for(const [key,value]of Object.entries(changes))liveEnvironment[key]=value.newValue;
+  if(liveSync){
+    if(changes.liveSyncEnabled)liveSync.setEnabled(changes.liveSyncEnabled.newValue===true);
+    if(changes.enabled?.newValue===false||changes.collectorCommandId||changes.strengthThreshold)liveSync.pause('observation_or_settings_changed');
+    liveSync.inspect();
+  }
   if (changes.collectorRecovery && changes.collectorRecovery.newValue === undefined && enabled) {
     lastPolicyStatus = null; policyDelayMs = null; lastCycleAt = -Infinity;
     if (!running) void cycle(true);
@@ -257,6 +278,23 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
+  if(sender.id===chrome.runtime.id&&message.type==='privateTicket'&&liveSync){
+    const event=message.event;
+    if(!['READ','ARM','UPDATE','PAUSE','OFF'].includes(event))return false;
+    const mutation=event!=='READ',sequence=message.commandId,generation=liveSync.status().generation;
+    if(mutation){if(!Number.isSafeInteger(sequence)||sequence<=liveSequence){reply({status:liveSync.status()});return false;}liveSequence=sequence;}
+    if(event==='PAUSE'||event==='OFF')liveSync.pause('user_pause');
+    Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold'])).then(env=>{
+      if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&!['READ','PAUSE','OFF'].includes(event))return {status:liveSync.status()};
+      liveEnvironment=env;liveTabId=message.tabId;liveSync.setEnabled(env.liveSyncEnabled===true);
+      if(event==='ARM')liveSync.arm(message.proposal);
+      else if(event==='UPDATE')liveSync.update(message.proposal);
+      else if(event==='OFF')liveSync.setEnabled(false);
+      else liveSync.inspect();
+      return {snapshot:ticketAdapter.read(liveTabId),status:liveSync.status()};
+    }).then(reply,()=>reply({status:liveSync.pause('context_unavailable')}));
+    return true;
+  }
   if (sender.id !== chrome.runtime.id || message.type !== 'collectNow') return false;
   cycle(true).then(result=>reply(result || {status:'completed'}),()=>reply({status:'unavailable'}));
   return true;

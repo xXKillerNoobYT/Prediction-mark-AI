@@ -173,6 +173,7 @@ test('stopping observations cancels a late forecast, stops Jev and retains its k
     getEligibility:()=>({state:'none',hold:false}),appendForecast(record){records.push(record);},
     fetchImpl:async(_url,options)=>{calls++;if(calls===1)return new Response(JSON.stringify(response()));
       signal=options.signal;return new Promise(done=>{resolve=done;});}});
+  s.updateSettings({intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2});
   s.configure({key:'fake-observer-pause-key',commandId:1});s.control({action:'start',commandId:2});
   assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(s.status().recommendation.action,'BUY YES');
   const estimateBefore=JSON.stringify(s.status().estimate);

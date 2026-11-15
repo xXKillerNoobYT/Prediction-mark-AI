@@ -40,10 +40,13 @@ function sanitizeObservation(observation) {
     && /^BTC 15 min · \d{1,2}:\d{2}\s*(AM|PM)?[–-]\d{1,2}:\d{2}\s*(AM|PM) (EST|EDT)$/.test(o.title)
     ? o.title : null;
   let terms = null;
-  if (o.terms && /^[\d,]+\.\d{2}$/.test(o.terms.threshold || '')
+  if (o.terms && Market.normalizeThreshold(o.terms.threshold)
     && typeof o.terms.condition === 'string' && o.terms.condition.length < 1500) {
-    const question = `Will the price of Bitcoin be at or above the $${o.terms.threshold} target price? `;
-    terms = Market.parseAbout(question + o.terms.condition, title, window);
+    const display=o.terms.displayThreshold||o.terms.threshold;
+    if(Market.normalizeThreshold(display)===Market.normalizeThreshold(o.terms.threshold)){
+      const question = `Will the price of Bitcoin be at or above the $${display} target price? `;
+      terms = Market.parseAbout(question + o.terms.condition, title, window);
+    }
   }
   const pairs = [];
   const allowedConflicts = ['Quote threshold conflicts with About','Conflicting quotes for one side',
@@ -286,8 +289,9 @@ function marketFingerprint(observation, spot) {
     ...(pair.thresholdProvenance !== undefined ? {thresholdProvenance:pair.thresholdProvenance} : {}),
   })).sort((a,b)=>a.side===b.side ? 0 : a.side==='YES' ? -1 : 1) : observation?.pairs;
   return JSON.stringify({roundKey:observation?.roundKey,threshold:observation?.threshold,
-    terms:observation?.terms,pairs,spotPrice:spot?.price});
+    terms:canonicalTerms(observation?.terms),pairs,spotPrice:spot?.price});
 }
+function canonicalTerms(value){if(!value)return value;const {displayThreshold,...terms}=value;return terms;}
 
 
   const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint};

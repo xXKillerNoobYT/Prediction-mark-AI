@@ -1,5 +1,11 @@
 (function (root) {
   'use strict';
+  function normalizeThreshold(value){
+    if(typeof value!=='string'||value.length>32||!/^(?:0|[1-9]\d*|[1-9]\d{0,2}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(value))return null;
+    const [whole,fraction='']=value.replace(/,/g,'').split('.');
+    if(BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'))>BigInt(Number.MAX_SAFE_INTEGER))return null;
+    return whole.replace(/\B(?=(\d{3})+(?!\d))/g,',')+'.'+fraction.padEnd(2,'0');
+  }
   function windowUtc(date, title) {
     const d = /^(January|February|March|April|May|June|July|August|September|October|November|December) (\d{1,2}), (\d{4})$/.exec(date || '');
     const t = /^BTC 15 min · (\d{1,2}):(\d{2})\s*(AM|PM)?[–-](\d{1,2}):(\d{2})\s*(AM|PM) (EST|EDT)$/.exec(title || '');
@@ -23,9 +29,9 @@
   }
   function parseAbout(about, title, window) {
     if (typeof about !== 'string' || about.length > 5000) return null;
-    const target = /Will the price of Bitcoin be at or above the \$([\d,]+\.\d{2}) target price/.exec(about);
+    const target = /Will the price of Bitcoin be at or above the \$([\d,]+(?:\.\d{1,2})?) target price/.exec(about);
     const rule = /If the simple average of the sixty seconds of CF Benchmarks' BRTI before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on ([A-Za-z]+ \d{1,2}, \d{4}) is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on ([A-Za-z]+ \d{1,2}, \d{4}), then the market resolves to Yes\./.exec(about);
-    if (!target || !rule) return null;
+    if (!target || !rule || !normalizeThreshold(target[1])) return null;
     const months={Jan:'January',Feb:'February',Mar:'March',Apr:'April',May:'May',Jun:'June',Jul:'July',Aug:'August',Sep:'September',Oct:'October',Nov:'November',Dec:'December'};
     const expand = date => date.replace(/^[A-Za-z]+/,m => months[m] || m);
     const zone = /(EST|EDT)$/.exec(rule[1])?.[1];
@@ -38,7 +44,8 @@
       year:'numeric',month:'long',day:'numeric',timeZoneName:'short'}).formatToParts(Date.parse(parsed.end)).map(part=>[part.type,part.value]));
     if (`${endParts.month} ${Number(endParts.day)}, ${endParts.year}`!==expand(rule[2]) || endParts.timeZoneName!==zone) return null;
     if (window && (parsed.start !== window.start || parsed.end !== window.end)) return null;
-    return {window:parsed,threshold:target[1],source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
+    const threshold=normalizeThreshold(target[1]);
+    return {window:parsed,threshold,...(target[1]!==threshold?{displayThreshold:target[1]}:{}),source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
   }
   function discoveryCandidate(href, label) {
     try { const u=new URL(href,'https://robinhood.com'); return u.origin === 'https://robinhood.com' && /^\/events\/[^/]+$/.test(u.pathname) && u.searchParams.get('source') !== 'event_contract_position' && /BTC 15 min ·/.test(label || ''); } catch { return false; }
@@ -48,12 +55,13 @@
     return [oldEnd,start,end].every(Number.isFinite) && end-start===900000 && start>=oldEnd && now>=start && now<end;
   }
   function quotePair(label, quote) {
-    const side = /^(Yes|No) · \$([\d,]+(?:\.\d{2})?) (or above|or below)$/.exec(label || '');
+    const side = /^(Yes|No) · \$([\d,]+(?:\.\d{1,2})?) (or above|or below)$/.exec(label || '');
     const q = /^Bid (\d+(?:\.\d+)?)¢ · Ask (\d+(?:\.\d+)?)¢$/.exec(quote || '');
-    if (!side || !q || Number(q[1]) > 100 || Number(q[2]) > 100 || Number(q[1]) > Number(q[2])) return null;
-    return {side:side[1].toUpperCase(),threshold:side[2],condition:side[3],bid:Number(q[1]),ask:Number(q[2])};
+    if (!side || !q || !normalizeThreshold(side[2]) || Number(q[1]) > 100 || Number(q[2]) > 100 || Number(q[1]) > Number(q[2])) return null;
+    return {side:side[1].toUpperCase(),threshold:normalizeThreshold(side[2]),condition:side[3],bid:Number(q[1]),ask:Number(q[2])};
   }
   function roundKey(window, threshold, sourceUrl) {
+    threshold=normalizeThreshold(threshold);
     let url;
     try { url = new URL(sourceUrl); } catch { return null; }
     if (url.origin !== 'https://robinhood.com' || !/^\/events\/[A-Za-z0-9-]+$/.test(url.pathname) || !/^[\d,]+\.\d{2}$/.test(threshold || '')) return null;
@@ -104,11 +112,11 @@
     if (![entryCents, exitCents].every(x => Number.isFinite(x) && x >= 0 && x <= 100)) throw new Error('invalid cents');
     return exitCents - entryCents - 2 - (closing ? 2 : 0);
   }
-  function intervalSeconds(value) {
+  function intervalSeconds(value,fallback=1) {
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 60
-      ? value : 5;
+      ? value : fallback;
   }
-  const api = {windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
+  const api = {normalizeThreshold,windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
   if (typeof module !== 'undefined') module.exports = api;
   root.Market = api;
 })(globalThis);

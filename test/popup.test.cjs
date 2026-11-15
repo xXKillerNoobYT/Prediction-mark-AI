@@ -23,6 +23,7 @@ async function harness(options = {}) {
     elements.set(id, {value:id === 'interval' ? '5' : '', checked:false, disabled:false, textContent:'', handlers:{},style:{},attributes:{},
       addEventListener(event, handler) { this.handlers[event] = handler; },
       setAttribute(name,value) { this.attributes[name]=value; },
+      removeAttribute(name){delete this.attributes[name];},
       click() { return this.handlers.click?.(); }});
   }
   const state = {collectorCommandId:1,collectorReadyCommandId:1,...options.state};
@@ -31,6 +32,7 @@ async function harness(options = {}) {
   const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [];
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
+  let privatePhase='OFF';
   const changes = [];
   const listeners = [];
   const tabs = new Map();
@@ -42,7 +44,14 @@ async function harness(options = {}) {
   const chrome = {
     runtime:{id:'fixture',getURL:page=>'chrome-extension://fixture/'+page,
       async openOptionsPage(){optionsOpened.push(true);},
-      async sendMessage(message){panelMessages.push(message);if(options.hangingPanel&&message.type==='panelTick')return new Promise(()=>{});return {status:'requested'};}},
+      async sendMessage(message){
+        panelMessages.push(message);if(options.hangingPanel&&message.type==='panelTick')return new Promise(()=>{});
+        if(message.type==='privateTicket'&&options.privateSnapshot){
+          if(message.event==='PAUSE')privatePhase='PAUSED';if(message.event==='ARM')privatePhase='SYNCING';
+          return {snapshot:options.privateSnapshot,status:{kind:privatePhase}};
+        }
+        return {status:'requested'};
+      }},
     windows:{async create(){return {id:1};}},
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
@@ -117,7 +126,7 @@ async function harness(options = {}) {
   };
   class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){return now;} }
   const context = {
-    Market, PublicRecords, ExportData, Estimates, chrome, fetch, Blob, AbortSignal, Date:ClockDate,
+    Market, PublicRecords, ExportData, Estimates, Proposals:options.proposals?require('../extension/proposals.js'):undefined,chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
       visibilityState:'visible',
       getElementById(id) { return elements.get(id) || null; },
@@ -639,4 +648,55 @@ test('implied live quotes and both original target estimates are labeled without
   await f.setStorage({observation:{...fixture.state.observation,pairs:[{...fixture.state.observation.pairs[0],bid:20,ask:21}]}});
   assert.equal(f.elements.get('noAsk').textContent,'80¢');assert.equal(f.elements.get('noRecommended').textContent,'10¢');
   f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('noAsk').textContent,'—');
+});
+
+function privateFixture(f){
+  const o=PublicRecords.sanitizeObservation(f.state.observation);
+  return {observedAt:new Date(f.now).toISOString(),binding:{tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:o.roundKey,sourceUrl:o.sourceUrl,side:'YES',mode:'BUY'},
+    position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0},ticket:{verified:true,stage:'ENTRY'}};
+}
+test('selecting another ineligible side revokes a prior arm before reading the new proposal',async()=>{
+  const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='ARM').length,1);
+  assert.equal(f.elements.get('yesActionStrength').textContent,'8');assert.equal(f.elements.get('noActionStrength').textContent,'1');
+  await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
+  assert.equal(messages.at(-2).event,'PAUSE');assert.equal(messages.at(-1).event,'READ');
+  assert.equal(messages.filter(m=>m.event==='ARM').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
+});
+test('a pending Jev Stop cannot re-arm a candidate and unavailable gauges do not announce numeric strength',async()=>{
+  const fixture=candidateFixture('YES'),providerStopGate=deferred();fixture.state.liveSyncEnabled=true;
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),providerStopGate});
+  await f.click('yesSelectBUY');const stopping=f.click('toggleJev');await f.flush();await f.click('yesSelectBUY');
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='ARM').length,1);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);providerStopGate.resolve();await stopping;
+  const empty=await harness({proposals:true});assert.equal(empty.elements.get('yesStrengthGauge').attributes['aria-valuenow'],undefined);
+  assert.equal(empty.elements.get('yesStrengthGauge').attributes['aria-valuetext'],'Unavailable');
+});
+test('observer header compares fresh spot with the current target while Jev is stopped and formats cost without binary noise',async()=>{
+  const fixture=estimateFixture(),f=await harness({...fixture,providerStatus:{configured:true,running:false,reportedCost:.10000000000000002}});
+  assert.equal(f.elements.get('headerPriceComparison').attributes['data-relation'],'above');assert.match(f.elements.get('headerRelation').textContent,/Above target/);
+  assert.equal(f.elements.get('usageCost').textContent,'$0.10');
+  await f.setStorage({spot:{price:'$63,713.28',observedAt:fixture.state.spot.observedAt}});assert.equal(f.elements.get('headerRelation').textContent,'At target');
+  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('headerPriceComparison').attributes['data-relation'],'unknown');
+});
+
+test('a selected eligible CLOSE has its own sell limit and strength despite an entry already being filled',async()=>{
+  const fixture=candidateFixture('YES');fixture.providerStatus.lastForecast.probabilityYes=.1;fixture.state.liveSyncEnabled=true;
+  const snapshot=privateFixture(fixture);snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:1};
+  Object.assign(snapshot.orders,{filledEntryQuantity:2,pendingCloseQuantity:1});
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus:{state:'filled',hold:true}});
+  await f.click('yesSelectCLOSE');assert.equal(f.elements.get('recommendationTitle').textContent,'CLOSE YES');
+  assert.match(f.elements.get('signal').textContent,/sell limit 40¢.*8\/10/);
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='ARM').at(-1).proposal.mode,'CLOSE');
+  await f.click('yesSelectHOLD');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket').at(-2).event,'PAUSE');
+  assert.equal(f.elements.get('recommendationTitle').textContent,'HOLD YES');
+});
+
+test('navigation invalidates current quote columns until the new round verifies without changing historical forecast inputs',async()=>{
+  const fixture=estimateFixture(),f=await harness({...fixture});
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');await f.setStorage({collectorReadyCommandId:null,collectorStatus:'finding_current_market'});
+  assert.equal(f.elements.get('yesAsk').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
+  assert.match(f.elements.get('yesQuoteStatus').textContent,/Refreshing current market/);
+  assert.equal(f.elements.get('yesRecommended').textContent,'58¢');
 });

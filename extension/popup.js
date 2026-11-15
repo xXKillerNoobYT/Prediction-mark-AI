@@ -32,6 +32,7 @@ if (globalThis.chrome?.storage) {
   let stopRequested = false;
   let panelBridgeWarning = '';
   let keyBusy = false;
+  let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateBusy=false,privateUiGeneration=0,privateSequence=0;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -39,6 +40,9 @@ if (globalThis.chrome?.storage) {
   const on = (id, event, handler) => byId(id)?.addEventListener(event, handler);
   const cancelCapture = () => {void chrome.runtime.sendMessage({type:'cancelCapture'}).catch(()=>{});};
   function acceptProviderStatus(value) {
+    if(value?.analysisSession?.phase==='completed'&&providerStatus?.analysisSession?.phase!=='completed'&&globalThis.Proposals){
+      privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'analysis_session_complete'};void privateRequest('PAUSE');
+    }
     providerStatus=value;providerReachable=true;providerCheckedAt=Date.now();
   }
   async function reconcileDependency() {
@@ -59,8 +63,11 @@ if (globalThis.chrome?.storage) {
   }
   function hydrateSettings() {
     hydrate('interval', Market.intervalSeconds(state.intervalSeconds));
+    hydrate('liveSyncEnabled',state.liveSyncEnabled===true,true);
+    hydrate('strengthThreshold',Number.isInteger(state.strengthThreshold)?state.strengthThreshold:7);
     if (!providerStatus?.settings) return;
-    hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds));
+    hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds,15));
+    hydrate('roundLimit',Number.isInteger(providerStatus.settings.roundLimit)?providerStatus.settings.roundLimit:5);
     hydrate('screenshotEnabled', providerStatus.settings.screenshotEnabled === true, true);
     hydrate('missingScanThreshold', providerStatus.settings.missingScanThreshold ?? 2);
   }
@@ -75,8 +82,58 @@ if (globalThis.chrome?.storage) {
       && /^BTC 15 min · /.test(o?.title || '') && !!o?.terms
       && Date.parse(o.window?.start)<=now && now<Date.parse(o.window?.end);
   }
+  function actionProposals(){
+    if(!globalThis.Proposals)return null;
+    let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
+    return Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
+      running:currentMarketReady()&&providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
+        &&!stopRequested&&!pendingJevAction&&providerStatus?.analysisSession?.phase!=='completed',entry:entryStatus,privateContext:privateSnapshot,
+      tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:state.strengthThreshold||7,
+      sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null},Date.now());
+  }
+  function renderActions(){
+    const model=actionProposals();
+    setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. Quantity/limit only; review and submission remain yours.`);
+    setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
+    const position=model?.position;
+    setText('positionStatus',position?.state==='held'?`Matching ${position.side} position · ${position.quantity} contracts · available to close ${position.availableCloseQuantity??'unknown'} · actual fees/net profit unknown.`
+      :position?.state==='none'?'No matching position reported by the scoped position section.':'Matching position or relevant order state unknown; syncing is blocked.');
+    for(const side of ['YES','NO']){
+      const prefix=side.toLowerCase(),options=model?.sides[side]||[];
+      const action=selectedIntent?.side===side?selectedIntent.action:options.some(p=>p.action==='HOLD')?'HOLD':'BUY';
+      const p=options.find(value=>value.action===action)||options[0];
+      setText(prefix+'ActionStrength',p?.strength==null?'—':String(p.strength));
+      setText(prefix+'ActionName',p?`${p.action.replace('_',' ')} · price-aware heuristic`:'No action estimate');
+      const gauge=byId(prefix+'StrengthGauge');
+      if(p?.strength==null){gauge?.removeAttribute?.('aria-valuenow');gauge?.setAttribute('aria-valuetext','Unavailable');}
+      else{gauge?.setAttribute('aria-valuenow',String(p.strength));gauge?.setAttribute('aria-valuetext',`${p.strength} out of10; price-aware heuristic`);}
+      byId(prefix+'StrengthArc')?.setAttribute('stroke-dasharray',`${p?.strength==null?0:(p.strength-1)/9*157} 157`);
+      if(p?.limits)for(const [field,value]of Object.entries({Minimum:p.limits.minimumCents,Recommended:p.limits.recommendedCents,Maximum:p.limits.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
+      if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
+      setText(prefix+'FillState',p?.action==='HOLD'?'Hold is not a form action.':p?.eligible?'Fill eligible for your selected threshold.':`Fill blocked · ${(p?.reasons?.[0]||'proposal unavailable').replaceAll('_',' ')}.`);
+      setText(prefix+'ActionReason',p?.eligible?`Eligible at your ${p.threshold}/10 threshold. ${p.quoteKind} quotes; hypothetical 2¢ fee and 3¢ margin. Actual fees unknown.`
+        :p?`${p.reasons.join(', ').replaceAll('_',' ')}. Ratings are not fill probabilities.`:'No fresh proposal.');
+      for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
+        const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
+        if(button){button.hidden=!proposal;button.disabled=privateBusy||!!pendingJevAction||stopRequested;button.textContent=proposal?`${actionName.replace('_',' ')} ${proposal.strength??'—'}/10`:actionName;}
+      }
+      if(state.liveSyncEnabled===true){
+        const chosen=selectedIntent?.side===side&&selectedIntent.action===p?.action&&p?.eligible&&['ARMED','SYNCING'].includes(privateStatus.kind);
+        byId(prefix+'EstimateBox')?.setAttribute('data-recommended',String(!!chosen));
+        setText(prefix+'Candidate',chosen?'Selected eligible action':'Estimate only');
+      }
+      if(selectedIntent?.side===side&&selectedIntent.action===p?.action){
+        const label=p.action.replace('_',' ');
+        setText('primarySignalLabel','Selected action');
+        setText('recommendationTitle',p.action==='HOLD'?`HOLD ${side}`:p.eligible?`${label} ${side}`:`WAIT · ${label} ${side}`);
+        setText('signal',`${label} ${side} · ${p.mode==='CLOSE'?'sell limit':p.mode==='BUY'?'buy limit':'no order limit'} ${Number.isFinite(p.limits?.recommendedCents)?p.limits.recommendedCents+'¢':'—'} · price-aware ${p.strength??'unknown'}/10 · ${p.eligible?'fill eligible':'fill blocked; see action details'}`);
+        setText('strengthNumber',p.strength==null?'—':`${p.strength}/10`);
+      }
+    }
+  }
 
   function render() {
+    setText('primarySignalLabel','Jev research signal');
     let observation = null;
     try {
       if (state.observation) observation = PublicRecords.sanitizeObservation(state.observation);
@@ -120,6 +177,15 @@ if (globalThis.chrome?.storage) {
       if (!rec?.action?.startsWith('BUY') && issued?.recommendation?.action==='WAIT') states.push('model/policy WAIT');
     }
     const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
+    const observationAge=Date.now()-Date.parse(observation?.observedAt);
+    const headerReady=currentMarketReady()&&observationAge>=0&&observationAge<30000&&status.spotStatus==='fresh';
+    const price=Number(status.spotContext?.price?.replace(/[$,]/g,'')),threshold=Number(status.threshold?.replace(/,/g,''));
+    const relation=headerReady&&Number.isFinite(price)&&Number.isFinite(threshold)?price>threshold?'above':price<threshold?'below':'equal':'unknown';
+    setText('headerTarget',status.threshold?`Round target $${status.threshold}`:'Round target unavailable');
+    setText('headerSpotPrice',status.spotContext?.price||'BTC price unavailable');
+    setText('headerRelation',relation==='above'?'↑ Above target':relation==='below'?'↓ Below target':relation==='equal'?'At target':'Comparison unavailable');
+    byId('headerPriceComparison')?.setAttribute('data-relation',relation);
+    setText('headerPriceAge',status.spotContext?`${ageLabel(status.spotContext.observedAt)} · ${status.spotContext.observedAt} · ${observation?.title||'round unknown'}`:'Fresh observation required.');
     const card = byId('recommendationCard');
     if (card) card.style.order = '0';
     const stopped = currentProvider && providerStatus?.running===false;
@@ -155,12 +221,15 @@ if (globalThis.chrome?.storage) {
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? findingMarket ? 'Finding current market' : `${status.status} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
-      : `${providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds)}s`);
+      : `${providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', issued ? `Last forecast ${issued.inputAsOf} · ${ageLabel(issued.inputAsOf)}` : 'No successful forecast yet');
     setText('providerChecked', Number.isFinite(providerCheckedAt)
       ? `Session last checked ${new Date(providerCheckedAt).toISOString()}` : 'Session has not been verified');
     setText('usageCalls', providerStatus?.calls ?? '—');
-    setText('usageCost', providerStatus?.reportedCost == null ? 'Unknown' : `$${providerStatus.reportedCost}`);
+    const session=providerStatus?.analysisSession;
+    setText('analysisSessionStatus',session?`${session.limit===0?'Unlimited':`${Math.min(session.elapsedWindows||0,session.limit)}/${session.limit}`} elapsed windows · ${session.phase}${session.firstPartial?' · initial window partial':''}. Observations continue independently.`
+      :'Round limit requires the updated companion; no automatic session-stop claim.');
+    setText('usageCost', providerStatus?.reportedCost == null ? 'Unknown' : new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',minimumFractionDigits:2,maximumFractionDigits:6}).format(providerStatus.reportedCost));
     setText('contextSize', providerStatus?.contextBytes == null ? 'Unknown' : `${providerStatus.contextBytes} bytes`);
     setText('sessionState', !currentProvider ? 'Companion unavailable; session state unverified.'
       : providerStatus?.configured ? 'Key configured for this session. Saving a key keeps requests stopped. Disconnect clears this RAM session; forgetting a saved key is separate.'
@@ -230,19 +299,19 @@ if (globalThis.chrome?.storage) {
     const selected = status.selectedQuote;
     setText('spotPrice', status.spotContext?.price || 'Unavailable');
     setText('targetPrice', status.threshold ? `$${status.threshold}` : 'Unavailable');
-    const displayQuotes=globalThis.Estimates?.quoteScenarios(observation,Date.now()) || {};
+    const displayQuotes=marketReady?globalThis.Estimates?.quoteScenarios(observation,Date.now()) || {}:{};
     for (const side of ['YES','NO']) {
       const pair = displayQuotes[side];
       setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
       setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
       const q=status.quoteStatus?.[side];
-      setText(side.toLowerCase()+'QuoteStatus',pair?.implied
+      setText(side.toLowerCase()+'QuoteStatus',!marketReady?'Refreshing current market; earlier readings remain in history.':pair?.implied
         ? `Implied estimate from ${pair.sourceSide} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance} · not observed/executable; fees and liquidity unknown`
         :q?.observedAt
         ? `${q.status} · ${ageLabel(q.observedAt)} · ${q.observedAt} · ${q.provenance==='visible-dom'?'observed DOM':'legacy observation'}`
         : 'Quote unavailable; no fresh conflict-free source for an implied estimate');
     }
-    setText('quote', selected
+    setText('quote', !marketReady?'Refreshing current market.':selected
       ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
       : status.quoteStatus?.YES?.status==='fresh'&&status.quoteStatus?.NO?.status==='fresh'
         ? 'Both YES and NO quotes observed; no single selected side.'
@@ -271,6 +340,7 @@ if (globalThis.chrome?.storage) {
     setText('logDestination', companion?.logDestination
       ? `Repository log: ${companion.logDestination}`
       : `Expected repository log: ${ExportData.LOG_HINT} · resolved destination unverified`);
+    renderActions();
     setText('reason', rec?.reasons?.join('. ').replace(/Luna/gi,'existing experiment') || 'Outcome forecasts are experimental and uncalibrated. BTC context is not the settlement source.');
   }
 
@@ -317,6 +387,7 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action) {
+    if(action!=='start'&&globalThis.Proposals){privateUiGeneration++;void privateRequest('PAUSE');}
     const generation = ++providerGeneration;
     pendingJevAction=action;
     stopRequested=action!=='start';
@@ -355,7 +426,7 @@ if (globalThis.chrome?.storage) {
       })]);panelBridgeWarning='';
     } catch(error) {panelBridgeWarning=error.message==='tab_check_timeout'?'Tab check timed out; observer status will refresh. Owned tabs may be sleeping.':'Owned-tab check unavailable.';}
     finally {clearTimeout(timer);panelBusy = false;}
-    const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds)*1000;
+    const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds,15)*1000;
     const currentRound=state.observation?.roundKey || Market.roundKey(state.observation?.window,state.observation?.terms?.threshold,state.observation?.sourceUrl);
     if (!stopRequested && currentMarketReady() && providerStatus?.running && !providerBusy && (Date.now() >= providerDue || currentRound!==lastProviderRoundKey)) {
       providerBusy = true;
@@ -372,6 +443,44 @@ if (globalThis.chrome?.storage) {
       catch {} finally { providerBusy = false; }
     }
     await refreshCompanion();
+    await refreshPrivateTicket();
+  }
+  async function privateRequest(event,proposal){
+    let timer;
+    try {
+      privateSequence=Math.max(privateSequence+1,Date.now());
+      const response=await Promise.race([chrome.runtime.sendMessage({type:'privateTicket',event,proposal,commandId:privateSequence}),
+        new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('ticket_timeout')),2500);})]);
+      return response;
+    }catch{return {status:{kind:'PAUSED',reason:'ticket_unavailable'}};}
+    finally{clearTimeout(timer);}
+  }
+  function acceptPrivate(value){
+    if(value?.snapshot)privateSnapshot=value.snapshot;
+    if(value?.status&&typeof value.status==='object')privateStatus=value.status;
+  }
+  async function refreshPrivateTicket(){
+    if(!globalThis.Proposals||privateBusy||isSettings)return;
+    privateBusy=true;const generation=privateUiGeneration;
+    try{
+      const response=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(response);
+      if(selectedIntent&&['ARMED','SYNCING'].includes(privateStatus.kind)){
+        const p=actionProposals()?.sides[selectedIntent.side]?.find(value=>value.action===selectedIntent.action);
+        const update=await privateRequest('UPDATE',p);if(generation!==privateUiGeneration)return;acceptPrivate(update);
+      }
+    }finally{privateBusy=false;render();}
+  }
+  async function selectProposal(side,action){
+    if(privateBusy||pendingJevAction||stopRequested)return;
+    const generation=++privateUiGeneration;selectedIntent={side,action};privateBusy=true;
+    try{
+      await privateRequest('PAUSE');if(generation!==privateUiGeneration)return;
+      const value=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(value);
+      const proposal=actionProposals()?.sides[side]?.find(value=>value.action===action);
+      if(state.liveSyncEnabled!==true){privateStatus={kind:'OFF',reason:'Enable Live Sync in Settings to sync this selection'};return;}
+      if(!proposal?.eligible){privateStatus={kind:'PAUSED',reason:proposal?.reasons?.[0]||'proposal_unavailable'};return;}
+      const result=await privateRequest('ARM',proposal);if(generation!==privateUiGeneration)return;acceptPrivate(result);
+    }finally{privateBusy=false;render();}
   }
 
   async function notifyCollector(active, id) {
@@ -414,7 +523,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics']).then(value => {
+  chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold']).then(value => {
     state = value;
     stateLoaded=true;
     render();
@@ -431,7 +540,7 @@ if (globalThis.chrome?.storage) {
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
 
-  for (const id of ['interval','providerInterval','screenshotEnabled','missingScanThreshold']) {
+  for (const id of ['interval','providerInterval','roundLimit','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold']) {
     on(id,'input',()=>dirtyInputs.add(id));
     on(id,'change',()=>dirtyInputs.add(id));
   }
@@ -450,6 +559,16 @@ if (globalThis.chrome?.storage) {
   on('observationsTab','click',()=>showTab('observations'));
   on('executionsTab','click',()=>showTab('executions'));
   on('activityTab','click',()=>showTab('activity'));
+  for(const side of ['YES','NO'])for(const action of ['BUY','BUY_MORE','HOLD','CLOSE'])on(side.toLowerCase()+'Select'+action,'click',()=>selectProposal(side,action));
+  on('checkTicket','click',()=>refreshPrivateTicket());
+  on('pauseLiveSync','click',async()=>{privateUiGeneration++;acceptPrivate(await privateRequest('PAUSE'));render();});
+  on('saveLiveSync','click',async()=>{
+    const threshold=Number(byId('strengthThreshold').value);
+    if(!Number.isInteger(threshold)||threshold<1||threshold>10){setText('liveSyncSettingsStatus','Choose a whole-number threshold from1 through10.');return;}
+    privateUiGeneration++;await chrome.storage.local.set({liveSyncEnabled:byId('liveSyncEnabled').checked===true,strengthThreshold:threshold});
+    dirtyInputs.delete('liveSyncEnabled');dirtyInputs.delete('strengthThreshold');
+    setText('liveSyncSettingsStatus','Saved. Select a matching action to arm; prior selections are never restored.');render();
+  });
 
   on('exportJsonl','click', () => saveExport('jsonl'));
   on('exportCsv','click', () => saveExport('csv'));
@@ -500,12 +619,13 @@ if (globalThis.chrome?.storage) {
     try {
       const value = await providerPost('/provider/settings',{
         intervalSeconds:Number(document.getElementById('providerInterval').value),
+          ...(providerStatus?.analysisSession?{roundLimit:Number(byId('roundLimit').value)}:{}),
         screenshotEnabled:document.getElementById('screenshotEnabled').checked,
         missingScanThreshold:Number(document.getElementById('missingScanThreshold').value),
       });
       if (generation!==providerGeneration) return;
       acceptProviderStatus(value);
-      for (const id of ['providerInterval','screenshotEnabled','missingScanThreshold']) dirtyInputs.delete(id);
+        for (const id of ['providerInterval','roundLimit','screenshotEnabled','missingScanThreshold']) dirtyInputs.delete(id);
       setText('keyStatus','Settings saved. About capture requires an eligible visible public region.'); render();
     } catch { setText('keyStatus','Use integer cadence 1–60 and missing-scan threshold 1–10.'); }
   });

@@ -1,11 +1,12 @@
 'use strict';
 const crypto = require('node:crypto');
+const {validState,validSettings} = require('./provider-state-store.cjs');
 const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,quoteStatuses} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null}) {
+function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout}) {
   let key = '';
   let running = false;
   let generation = 0;
@@ -27,13 +28,65 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   }
   let lastForecast = null;
   let calls = 0, discarded = 0, cost = 0;
-  let settings = {intervalSeconds:5, screenshotEnabled:false, missingScanThreshold:2};
+  let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:5};
+  let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
+  let deadlineTimer = null;
+  let coverageStartedAt = new Date(now()).toISOString();
+  let persistence = {available:!!stateStore?.supported,reason:stateStore?.supported ? 'ready' : 'unsupported'};
+  let persistenceBlocked = false;
+  if (stateStore?.supported) {
+    try {
+      const saved = stateStore.load();
+      if (saved !== null) {
+        if (!validState(saved) || (saved.coverageStartedAt !== null && Date.parse(saved.coverageStartedAt) > now())) throw Error('invalid state');
+        if (saved.version === 2 && ['active','completed'].includes(saved.analysisSession.phase)) {
+          const anchor = Date.parse(saved.analysisSession.anchorStart);
+          if (anchor > now() || (saved.analysisSession.phase === 'completed' && anchor + 900000 > now())) throw Error('invalid state');
+        }
+        settings = {...saved.settings,roundLimit:saved.settings.roundLimit ?? 5};
+        if (saved.version===2) analysisSession = {...saved.analysisSession};
+        calls = saved.calls; discarded = saved.discarded;
+        cost = saved.reportedCost; coverageStartedAt = saved.coverageStartedAt;
+      }
+    } catch { persistenceBlocked = true; persistence = {available:false,reason:'load_failed'}; }
+  }
+  function persist() {
+    if (!stateStore?.supported || persistenceBlocked) return;
+    try {
+      stateStore.save({version:2,settings:{...settings},calls,discarded,reportedCost:cost,coverageStartedAt,analysisSession:{...analysisSession}});
+      persistence = {available:true,reason:'saved'};
+    } catch { persistence = {available:false,reason:'save_failed'}; }
+  }
   let image = null;
   let lastImageAt = -Infinity;
   let imageReason = 'Screenshot fallback is off';
   let captureGrant = null;
 
   function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  function reconcileSession(packet) {
+    const currentTime=now();
+    if (analysisSession.phase==='waiting' && running && (packet?.current?.usable || freshResearchContext(packet,currentTime))) {
+      const o=packet.current.observation, start=Date.parse(o?.window?.start), end=Date.parse(o?.window?.end);
+      if (o?.roundKey && Number.isFinite(start) && end-start===900000 && currentTime>=start && currentTime<end) {
+        analysisSession={phase:'active',anchorStart:new Date(start).toISOString(),firstPartial:currentTime>start}; persist();
+      }
+    }
+    const start=Date.parse(analysisSession.anchorStart);
+    const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
+    if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
+      analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
+      state=key ? 'configured_stopped' : 'not_connected'; persist();
+    }
+    if (deadlineTimer) { cancelSchedule(deadlineTimer); deadlineTimer=null; }
+    if (analysisSession.phase==='active' && deadline!==null) {
+      deadlineTimer=schedule(()=>{deadlineTimer=null;reconcileSession(null);},Math.min(2147483647,Math.max(1,deadline-currentTime)));
+      deadlineTimer.unref?.();
+    }
+    const elapsed=Number.isFinite(start) ? Math.max(0,Math.floor((currentTime-start)/900000)+1) : 0;
+    return {...analysisSession,limit:settings.roundLimit,elapsedWindows:settings.roundLimit ? Math.min(settings.roundLimit,elapsed) : elapsed,
+      deadline:deadline===null ? null : new Date(deadline).toISOString(),coverage:'elapsed_windows_not_observed_count'};
+  }
+
   function eligibleImageContext(packet) {
     return running && !!key && settings.screenshotEnabled && packet?.incompleteScans?.thresholdReached === true
       && freshResearchContext(packet, now()) && packet.evidenceAvailability?.archiveStatus !== 'unavailable';
@@ -113,6 +166,11 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   function control(body) {
     if (!['start', 'stop', 'disconnect'].includes(body.action)) throw Error('invalid control');
     if (!command(body)) return status();
+    reconcileSession(null);
+    if (body.action === 'start' && running) return status();
+    if (body.action === 'start' && key && ['idle','completed'].includes(analysisSession.phase)) {
+      analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
+    }
     cancel();
     if (body.action === 'disconnect') key = '';
     running = body.action === 'start' && !!key;
@@ -121,11 +179,11 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   }
   function stop() { cancel(); running = false; state = key ? 'configured_stopped' : 'not_connected'; }
   function updateSettings(body) {
-    if (!Number.isInteger(body.intervalSeconds) || body.intervalSeconds < 1 || body.intervalSeconds > 60
-      || typeof body.screenshotEnabled !== 'boolean' || !Number.isInteger(body.missingScanThreshold)
-      || body.missingScanThreshold < 1 || body.missingScanThreshold > 10) throw Error('invalid settings');
-    settings = {intervalSeconds:body.intervalSeconds, screenshotEnabled:body.screenshotEnabled,
-      missingScanThreshold:body.missingScanThreshold};
+    const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
+      missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit};
+    if (!validSettings(next)) throw Error('invalid settings');
+    settings = next;
+    persist();
     if (!settings.screenshotEnabled && (image || captureGrant)) cancel();
     imageReason = settings.screenshotEnabled ? 'Put the public About section in view to permit a verified crop' : 'Screenshot fallback is off';
     return status();
@@ -133,6 +191,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   function status() {
     let current = null;
     try { current = getContext(settings); } catch {}
+    const sessionStatus = reconcileSession(current);
     const screenshot = screenshotStatus(current);
     const valid = running && ['running','requesting'].includes(state) && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
@@ -156,6 +215,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     ];
     return {configured:!!key, running, requestInFlight:busy, state, savedKey:{...savedKey}, settings:{...settings},
       calls, discarded, reportedCost:cost,
+      persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
       estimate,estimateValidity:{forecastCurrent:!!valid,eligible:!!eligibleRecommendation?.action?.startsWith('BUY '),
@@ -168,6 +228,9 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     if (!running || !key) return {status:'not_started'};
     if (busy) return {status:'busy'};
     const packet = getContext(settings);
+    reconcileSession(packet);
+    if (!running) return {status:'not_started'};
+    if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
     const roundChanged = packet.current?.usable && packet.current.observation?.roundKey
       && lastStartedRound && packet.current.observation.roundKey !== lastStartedRound;
     if (!roundChanged && now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
@@ -186,7 +249,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     const signature = fingerprint(packet);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
-    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey; calls++;
+    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey; calls++; persist();
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
     try {
@@ -216,11 +279,13 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       return {status:'forecast_recorded'};
     } catch {
       if (token === generation) state = 'provider_unavailable';
+      else discarded++;
       return {status:token === generation ? 'provider_unavailable' : 'discarded'};
     } finally {
-      clearTimeout(timeout); if (controller === active) controller = null; busy = false;
+      clearTimeout(timeout); if (controller === active) controller = null; busy = false; persist();
     }
   }
+  reconcileSession(null);
   return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
 }
 module.exports = {createProviderSession};

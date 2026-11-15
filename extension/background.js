@@ -1,6 +1,17 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js','settings.js');
+chrome.runtime.onInstalled?.addListener(()=>{
+  void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
+    const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
+  });
+});
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
+chrome.tabs.onUpdated?.addListener((tabId,change)=>{
+  if(!change.url&&change.status!=='loading')return;
+  void chrome.storage.local.get(['eventTabId']).then(state=>{
+    if(state.eventTabId===tabId)return chrome.storage.local.set({collectorReadyCommandId:null,collectorStatus:'finding_current_market'});
+  });
+});
 
 async function writeRecord(record) {
   try {
@@ -31,7 +42,7 @@ async function collectFromVisiblePanel() {
   const end = Date.parse(state.observation?.window?.end);
   const now = Date.now();
   const burst = Number.isFinite(end) && now >= end-60000 && now <= end+60000;
-  const normal = Number.isInteger(state.intervalSeconds) && state.intervalSeconds>=1 && state.intervalSeconds<=60 ? state.intervalSeconds*1000 : 5000;
+  const normal = Number.isInteger(state.intervalSeconds) && state.intervalSeconds>=1 && state.intervalSeconds<=60 ? state.intervalSeconds*1000 : 1000;
   const delay = state.collectorStatus === 'recovery_failed' ? Math.max(60000,normal) : burst ? 1000 : normal;
   if (panelCollecting || now-lastPanelCollection < delay) return {status:'coalesced'};
   panelCollecting = true; lastPanelCollection = now;
@@ -139,6 +150,17 @@ async function handleMessage(message, sender) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html'].some(page=>sender.url===chrome.runtime.getURL(page))&&message.type==='privateTicket'){
+    Promise.resolve().then(async()=>{
+      const state=await chrome.storage.local.get(['eventTabId','enabled']);
+      if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
+      const tab=await chrome.tabs.get(state.eventTabId);
+      if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||''))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
+      return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
+        commandId:message.commandId,proposal:message.proposal,tabId:state.eventTabId}),1500);
+    }).then(reply,()=>reply({status:{kind:'PAUSED',reason:'ticket_unavailable'}}));
+    return true;
+  }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']
     .some(page=>sender.url===chrome.runtime.getURL(page)) && message.type==='cancelCapture') {
     publicCapture?.cancel();reply({status:'cancelled'});return false;

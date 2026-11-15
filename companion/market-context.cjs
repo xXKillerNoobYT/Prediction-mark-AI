@@ -1,6 +1,7 @@
 'use strict';
 
 const {sanitizeObservation, sanitizeSpot, snapshot} = require('../extension/public-records.js');
+const {quoteScenarios}=require('../extension/estimate.js');
 
 function coverage(values, field = 'observedAt') {
   const times = values.map(value => value[field]).filter(Boolean).sort();
@@ -127,7 +128,11 @@ function createHistory() {
     const lastMinute = samples.filter(item=>Date.parse(item.observedAt)>=now-60000);
     const result = {
       schemaVersion:'btc-context/v1', asOf,
-      current:{observation:safe, spotContext:sanitizeSpot(spot), status:status.status,
+        current:{observation:safe, spotContext:sanitizeSpot(spot), status:status.status,
+          derivedQuoteEstimates:Object.entries(quoteScenarios(safe,now)).filter(([,q])=>q?.implied).map(([side,q])=>({
+            side,bidCents:q.bid,askCents:q.ask,estimated:true,executable:false,liquidity:'unknown',
+            sourceSide:q.sourceSide,sourceObservedAt:q.observedAt,sourceProvenance:q.provenance,
+            method:'binary-dollar-reciprocal-v1',meaning:'Comparison estimate only; actual fees and executable availability unknown'})),
         usable:status.usable, missing:status.missing,quoteStatus:status.quoteStatus,selectedSide:safe?.selectedSide ?? null,
         legend:{status:'unavailable; safe public DOM provenance unverified',current:null,
           todayRange:null,range52Week:null,rolling24hRange:null,quote:null,volume24h:null},

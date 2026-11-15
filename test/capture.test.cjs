@@ -22,9 +22,10 @@ function dom(options={}) {
   }
   const html=node('HTML',{left:0,top:0,right:1000,bottom:800});
   const body=node('BODY',{left:0,top:0,right:1000,bottom:800},html);
-  const section=node('SECTION',rect,body,about+(options.extra||''));
+  const displayed=options.decimal?about.replace('63,713.28','100.2'):about;
+  const section=node('SECTION',rect,body,displayed+(options.extra||''));
   const heading=node('H2',rect,section,'About');
-  const paragraph=node(options.tag || 'P',rect,section,about.slice(6));
+  const paragraph=node(options.tag || 'P',rect,section,displayed.slice(6));
   Object.assign(paragraph.style,options.style);
   // Real `body *` excludes both page roots.
   const nodes=[section,heading,paragraph];
@@ -49,6 +50,7 @@ function dom(options={}) {
 
 test('About crop boundary accepts exact public terms and rejects private overlays, extra text, controls and paint',()=>{
   const p=dom()();assert.equal(p.roundKey,roundKey);assert.equal(p.sourceUrl,sourceUrl);
+  assert.match(dom({decimal:true})().roundKey,/100\.20$/);
   for(const options of [{overlay:true},{extra:' Account balance private'},{tag:'INPUT'},
     {tag:'IMG'},{tag:'CANVAS'},{style:{backgroundImage:'url(private.png)'}},{style:{position:'sticky'}},
     {style:{opacity:'.5'}},{pseudo:'"private text"'},{shortViewport:true},{occluded:true},{externalPseudo:true},{externalOverflow:true}]) {

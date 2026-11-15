@@ -35,7 +35,7 @@ test('both direct observed sides are usable without inventing a selected side or
   const request=forecastRequest(packet(o));
   assert.equal(request.state.current.observation.pairs.length,2);
   assert.equal(request.state.current.quoteStatus.NO.ask,71);
-  assert.match(request.questions.action.instructions,/Never infer an opposite price/);
+  assert.match(request.questions.action.instructions,/derivedQuoteEstimates.*not observed or executable/);
 });
 
 test('alternating actual sides retain the opposite quote with immutable per-side time and current selection',()=>{

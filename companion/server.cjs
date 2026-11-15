@@ -25,7 +25,7 @@ function remember(set, value) {
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
-function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now = Date.now, credentialStore = null}) {
+function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now = Date.now, credentialStore = null, stateStore = null}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
@@ -64,7 +64,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
-  const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore,
+  const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,
     getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
@@ -215,6 +215,7 @@ if (require.main === module) {
     createServer({
       extensionId:process.env.EXTENSION_ID,
       credentialStore:require('./credential-store.cjs').createCredentialStore(),
+      stateStore:require('./provider-state-store.cjs').createStateStore(),
       logFile:resolveLogFile(args[1]),
     }).listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
   } catch {

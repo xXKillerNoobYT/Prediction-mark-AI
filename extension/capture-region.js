@@ -15,7 +15,7 @@
     const text = normalized(section.innerText);
     const terms = market.parseAbout(text,title,null);
     if (!terms || now < Date.parse(terms.window.start) || now >= Date.parse(terms.window.end)) throw Error('Current settlement terms unverified');
-    const publicText = `About Will the price of Bitcoin be at or above the $${terms.threshold} target price? ${terms.condition}`;
+    const publicText = `About Will the price of Bitcoin be at or above the $${terms.displayThreshold||terms.threshold} target price? ${terms.condition}`;
     if (text !== publicText) throw Error('About contains unverified additional content');
     const rect = section.getBoundingClientRect();
     const view = document.defaultView;

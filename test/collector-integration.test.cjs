@@ -228,6 +228,15 @@ test('midnight rollover accepts exact About dates with either verified boundary 
   }
 });
 
+test('rollover replaces the old round with a verified one-decimal threshold without carrying the opposite quote',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:45:00Z'),currentControl:true});assert.equal(f.clicks(),1);
+  f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('63,713.28','100.2').replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
+  f.setNow(Date.parse('2026-11-14T23:45:01Z'));await f.collectNow();
+  const o=f.messages.filter(m=>m.type==='observation').at(-1).observation;
+  assert.equal(o.terms.threshold,'100.20');assert.equal(o.pairs[0].threshold,'100.20');assert.equal(o.pairs.length,1);
+  assert.equal(o.window.start,'2026-11-14T23:45:00.000Z');
+});
+
 test('invalidated extension storage get/set stops the old collector without a rescheduled loop',async()=>{
   for(const target of ['get','set']){
     const f=await fixture();assert.equal(f.timers.size,1);

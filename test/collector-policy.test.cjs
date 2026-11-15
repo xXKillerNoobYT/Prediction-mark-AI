@@ -8,7 +8,7 @@ const window = {start:new Date(start).toISOString(), end:new Date(start + 900000
 const input = {enabled:true, intervalSeconds:60, window, usableQuote:true};
 
 test('interval storage boundary accepts only integer seconds from one through sixty', () => {
-  for (const [value, expected] of [[0,5], [1,1], [5,5], [60,60], [61,5], ['1',5], ['abc',5], [1.5,5]]) {
+  for (const [value, expected] of [[0,1], [1,1], [5,5], [60,60], [61,1], ['1',1], ['abc',1], [1.5,1]]) {
     assert.equal(intervalSeconds(value), expected);
   }
 });
