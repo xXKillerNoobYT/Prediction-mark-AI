@@ -49,6 +49,25 @@ function publicStrings(values, pattern) {
     : [];
 }
 
+function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
+  const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+  if(!value||value.kind!=='public-marketdata'||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
+    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol||'')||!['YES','NO'].includes(value.domCorroboratedSide)
+    ||!terms||value.sourceUrl!==observation.sourceUrl||value.roundKey!==Market.roundKey(window,terms.threshold,observation.sourceUrl)
+    ||observation.exchangeContractId&&observation.exchangeContractId!==value.instrumentId)return null;
+  try{
+    const sourceUpdatedAt=timestamp(value.sourceUpdatedAt),receivedAt=timestamp(value.receivedAt),validatedAt=timestamp(value.validatedAt);
+    const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),validated=Date.parse(validatedAt);
+    if(sourceUpdatedAt!==pairTime||source<Date.parse(window?.start)||source>=Date.parse(window?.end)
+      ||validated>Date.parse(observation.observedAt)||source>validated||validated-source>=5000
+      ||received>validated||validated-received>=5000)return null;
+    const optional={};
+    for(const key of ['bidVenueTimestamp','askVenueTimestamp'])if(value[key]!=null)optional[key]=timestamp(value[key]);
+    return {kind:'public-marketdata',eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,
+      sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,domCorroboratedSide:value.domCorroboratedSide,...optional};
+  }catch{return null;}
+}
+
 function sanitizeObservation(observation) {
   const o = observation;
   if (!o || !/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+$/.test(o.sourceUrl)) {
@@ -79,8 +98,10 @@ function sanitizeObservation(observation) {
     if (!parsed) continue;
     let pairTime;
     try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
+    const quoteEvidence=pair.provenance==='page-public-feed'?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime):null;
     if (Date.parse(pairTime) > Date.parse(observedAt)
-      || (pair.provenance !== undefined && !['visible-dom','legacy-observation'].includes(pair.provenance))) {
+      ||pair.provenance==='page-public-feed'&&!quoteEvidence
+      || (pair.provenance !== undefined && !['visible-dom','legacy-observation','page-public-feed'].includes(pair.provenance))) {
       conflicts.push('Quote timestamp or provenance not verified');
       continue;
     }
@@ -93,10 +114,13 @@ function sanitizeObservation(observation) {
       || existing.threshold !== parsed.threshold)) conflicts.push('Conflicting quotes for one side');
     if (!existing) pairs.push({...parsed,
       thresholdProvenance: pair.thresholdProvenance === 'About' && terms ? 'About' : 'quote',
-      observedAt:pairTime,provenance:pair.provenance || 'legacy-observation'});
+      observedAt:pairTime,provenance:pair.provenance || 'legacy-observation',...(quoteEvidence?{quoteEvidence}:{})});
   }
   const thresholds = [...new Set(pairs.map(pair => pair.threshold))];
   const threshold = terms?.threshold || (thresholds.length === 1 ? thresholds[0] : null);
+  const instrumentIds=[...new Set(pairs.map(pair=>pair.quoteEvidence?.instrumentId).filter(Boolean))];
+  if(instrumentIds.length>1)conflicts.push('Quote timestamp or provenance not verified');
+  const exchangeContractId=conflicts.length?null:instrumentIds.length===1?instrumentIds[0]:null;
   return {
     sourceUrl:o.sourceUrl,
     eventId:o.sourceUrl.split('/').pop(),
@@ -107,7 +131,7 @@ function sanitizeObservation(observation) {
     threshold,
     thresholdProvenance:terms ? 'About' : threshold ? 'quote' : null,
     roundKey:Market.roundKey(window, threshold, o.sourceUrl),
-    exchangeContractId:null,
+    exchangeContractId,
     labels:publicStrings(o.labels, /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/),
     quotes:publicStrings(o.quotes, /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/),
     pairs:conflicts.length ? [] : pairs,
@@ -120,7 +144,7 @@ function sanitizeObservation(observation) {
     conflicts:[...new Set(conflicts)],
     unknownGaps:[
       ...(!terms ? ['Settlement rules not verified'] : []),
-      'Exchange contract identifier unknown',
+      ...(!exchangeContractId?['Exchange contract identifier unknown']:[]),
       'Actual fees and outcome forecast unknown',
     ],
   };
@@ -308,7 +332,7 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
     eventUrl:latest.sourceUrl, window:latest.window,
     threshold:latest.threshold, thresholdProvenance:latest.thresholdProvenance,
     selectedQuote:selected,selectedSide:latest.selectedSide ?? null,quoteStatus, terms:latest.terms,
-    roundKey:latest.roundKey, exchangeContractId:null,
+    roundKey:latest.roundKey, exchangeContractId:latest.exchangeContractId||null,
     spotContext:spot, spotAgeMs,
     spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
     logStatus, missing,

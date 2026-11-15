@@ -39,10 +39,10 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
-  const requests=[],writes=[],sockets=[],alarms=[],reloads=[];
+  const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[];
   const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
@@ -50,13 +50,17 @@ function worker({reply,blockedLogs=false,deadlineTimer=setTimeout}={}){
     send(message){this.sent.push(JSON.parse(message));}
     close(){this.readyState=3;this.onclose?.();}
   }
-  const observation={title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
+  const observation={sourceUrl:'https://robinhood.com/events/example',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
     sourceHealth:{lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'},observedAt:iso(0),roundKey:'test-round'};
   const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
-    tabs:{async get(id){return tabMap.get(id);},async reload(id){reloads.push(id);},async sendMessage(id,message){requests.push({id,message});
+    tabs:{async get(id){return tabMap.get(id);},async query(options){queries.push(options);return [...tabMap].map(([id,tab])=>({id,...tab}));},
+      onUpdated:{addListener(fn){this.fire=fn;}},onReplaced:{addListener(fn){this.fire=fn;}},
+      async reload(id){reloads.push(id);},async sendMessage(id,message){requests.push({id,message});
+      if(message.type==='identifyObserverRole')return identify?identify(id,message):roleIdentity(tabMap.get(id)?.url,message,time);
       if(reply)return reply(id,message);
-      return {...capture(id===1?'event':'spot'),generation:message.generation,cycleId:message.cycleId,
-        ...(id===1?{observation}:{spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}})};}},
+      const kind=tabMap.get(id)?.url?.includes('/events/')?'event':'spot',sourceUrl=tabMap.get(id)?.url?.split('?')[0];
+      return {...capture(kind),sourceUrl,generation:message.generation,cycleId:message.cycleId,
+        ...(kind==='event'?{observation:{...observation,sourceUrl}}:{spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}})};}},
     runtime:{id:'owned',getURL:path=>'chrome-extension://owned/'+path,onMessage:{addListener(fn){listener=fn;}}},
     alarms:{create(name,settings){alarms.push({name,settings});},onAlarm:{addListener(fn){this.fire=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
@@ -67,10 +71,167 @@ function worker({reply,blockedLogs=false,deadlineTimer=setTimeout}={}){
   });
   const socket=sockets[0];socket.readyState=1;socket.onopen();
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,
+  return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,
     tick(cycleId=1,generation='session-a'){socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId,at:new Date(time).toISOString()})});},
+    private(message){return new Promise(resolve=>listener({type:'privateTicket',...message},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     setNow(value){time=value;},panel(){return new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));}};
 }
+
+function roleIdentity(url,message,time=now){
+  const readAt=new Date(time).toISOString(),sourceUrl=url?.split('?')[0];
+  const common={status:'identified',generation:message.generation,cycleId:message.cycleId,documentId:'identified-doc',sourceUrl,readAt};
+  if(sourceUrl==='https://robinhood.com/crypto/BTC')return {...common,kind:'spot',spot:{price:'$64,123.45',observedAt:readAt,
+    lastReadAt:readAt,lastSourceUpdateAt:null,sourceStatus:'unknown'}};
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const about="Will the price of Bitcoin be at or above the $64,100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const terms=Market.parseAbout(about,title,null);
+  const observation=PublicRecords.sanitizeObservation({title,terms,window:terms.window,sourceUrl,observedAt:readAt,pairs:[],
+    sourceHealth:{lastReadAt:readAt,lastSourceUpdateAt:null,sourceStatus:'unknown'}});
+  return {...common,kind:'event',observation};
+}
+
+test('missing role IDs reattach to unique verified existing tabs across windows before collecting',async()=>{
+  const f=worker();f.tabMap.delete(1);f.tabMap.delete(2);
+  f.tabMap.set(11,{url:'https://robinhood.com/events/current-quarter?source=fixture',windowId:7});
+  f.tabMap.set(12,{url:'https://robinhood.com/crypto/BTC?applink=fixture',windowId:8});
+  f.tick();await f.flush();
+  assert.equal(f.state.eventTabId,11);assert.equal(f.state.spotTabId,12);
+  assert.ok(f.state.collectorCommandId>5);assert.equal(f.state.collectorReadyCommandId,null);
+  assert.equal(f.state.observationBinding,null);assert.equal(f.writes.length,0);
+  assert.equal(f.requests.filter(value=>value.message.type==='capturePair').length,0);
+  assert.equal(f.socket.sent.at(-1).status,'reattached');assert.equal(f.queries.length,1);
+  f.tick(2);await f.flush();
+  assert.equal(f.socket.sent.at(-1).status,'received');assert.equal(f.state.observationBinding.eventTabId,11);
+  assert.equal(f.state.observationBinding.collectorCommandId,f.state.collectorCommandId);
+  assert.equal(f.state.observationBinding.sourceUrl,'https://robinhood.com/events/current-quarter');
+  assert.deepEqual(f.writes.map(value=>value.type),['spot','observation']);
+});
+
+test('ambiguous verified event candidates never choose an arbitrary tab or change focus',async()=>{
+  const f=worker();f.tabMap.delete(1);
+  f.tabMap.set(11,{url:'https://robinhood.com/events/current-one',active:false});
+  f.tabMap.set(12,{url:'https://robinhood.com/events/current-two',active:true});
+  f.tick();await f.flush();
+  assert.equal(f.state.eventTabId,1);assert.equal(f.state.collectorCommandId,5);
+  assert.equal(f.requests.filter(value=>value.message.type==='capturePair'&&value.id!==2).length,0);
+});
+
+test('an observed browser replacement identifies the intended tab among multiple verified candidates',async()=>{
+  const f=worker();f.tabMap.delete(1);
+  f.tabMap.set(11,{url:'https://robinhood.com/events/current-one'});f.tabMap.set(12,{url:'https://robinhood.com/events/current-two'});
+  f.chrome.tabs.onReplaced.fire(12,1);f.tick();await f.flush();assert.equal(f.state.eventTabId,12);
+});
+
+test('a unique verified expired event can reattach for recovery but current candidates take precedence',async()=>{
+  for(const currentCandidate of [false,true]){
+    const f=worker({identify:(id,message)=>{
+      const value=roleIdentity(f.tabMap.get(id).url,message);
+      if(id===11){
+        const title='BTC 15 min · 6:15–6:30 PM EST';
+        const condition=value.observation.terms.condition.replace('before 6:30 PM EST on November','before 6:15 PM EST on November').replace('before 6:45 PM','before 6:30 PM');
+        const terms=Market.parseAbout('Will the price of Bitcoin be at or above the $64,100.00 target price? '+condition,title,null);
+        value.observation=PublicRecords.sanitizeObservation({...value.observation,title,terms,window:terms.window});value.recoveryOnly=true;
+      }
+      return value;
+    }});
+    f.tabMap.delete(1);f.tabMap.set(11,{url:'https://robinhood.com/events/expired'});
+    if(currentCandidate)f.tabMap.set(12,{url:'https://robinhood.com/events/current'});
+    f.tick();await f.flush();assert.equal(f.state.eventTabId,currentCandidate?12:11);
+    assert.equal(f.state.observation,undefined);assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.writes.length,0);
+  }
+});
+
+test('same-URL BTC navigation after its capture prevents paired and standalone publication',async()=>{
+  for(const paired of [false,true]){
+    let release;const f=worker({reply:(id,message)=>id===1?new Promise(resolve=>{release=()=>resolve(paired?{...capture('event'),observation:f.observation}:incompleteEvent(message));}):freshSpot(message)});
+    f.tick();await f.flush();f.chrome.tabs.onUpdated.fire(2,{status:'loading'});release();await f.flush();
+    assert.equal(f.state.observation,undefined);assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
+  }
+});
+
+test('wrong routes can recover while unverifiable, expired, foreign and unknown Bitcoin candidates cannot bind',async()=>{
+  for(const invalid of ['terms','expired','title','read','source','spot']){
+    const f=worker({identify:(id,message)=>{
+      const value=roleIdentity(f.tabMap.get(id).url,message);
+      if(invalid==='terms')value.observation.terms=null;
+      if(invalid==='expired')value.observation.window={start:iso(-1200000),end:iso(-300000)};
+      if(invalid==='title')value.observation.title='BTC today';
+      if(invalid==='read')value.readAt=iso(-5000);
+      if(invalid==='source')value.sourceUrl='https://other.example/events/fixture';
+      if(invalid==='spot')value.status='unavailable';
+      return value;
+    }});
+    const spot=invalid==='spot';f.tabMap.set(spot?2:1,{url:'https://robinhood.com/crypto/ETH'});
+    f.tabMap.set(11,{url:spot?'https://robinhood.com/crypto/BTC':'https://robinhood.com/events/current'});
+    f.tabMap.set(12,{url:'https://other.example/events/btc-15-min'});
+    f.tick();await f.flush();assert.equal(f.state[spot?'spotTabId':'eventTabId'],spot?2:1,invalid);
+  }
+  const f=worker();f.tabMap.set(1,{url:'https://robinhood.com/crypto/ETH'});
+  f.tabMap.set(11,{url:'https://robinhood.com/events/current'});f.tick();await f.flush();assert.equal(f.state.eventTabId,11);
+});
+
+test('Stop, changed session, newer cycle, reconnect and candidate navigation supersede identification',async()=>{
+  for(const change of [f=>{f.state.enabled=false;},f=>{f.state.collectorCommandId++;},f=>f.tick(2),f=>f.socket.close(),
+    f=>f.tabMap.set(11,{url:'https://robinhood.com/events/different'}),f=>f.tabMap.set(1,{url:'https://robinhood.com/events/restored'})]){
+    let release;const f=worker({identify:(id,message)=>new Promise(resolve=>{release=()=>resolve(roleIdentity('https://robinhood.com/events/current',message));})});
+    f.tabMap.delete(1);f.tabMap.set(11,{url:'https://robinhood.com/events/current'});
+    f.tick();await f.flush();assert.equal(typeof release,'function');change(f);await f.flush();release();await f.flush();
+    assert.equal(f.state.eventTabId,1);assert.equal(f.state.observationBinding,undefined);
+  }
+});
+
+test('same-ID URL rollover keeps its role and accepts a newly bound capture without discovery',async()=>{
+  const f=worker();f.tick();await f.flush();assert.equal(f.state.observationBinding.eventTabId,1);
+  f.tabMap.set(1,{url:'https://robinhood.com/events/new-quarter'});f.chrome.tabs.onUpdated.fire(1,{url:'https://robinhood.com/events/new-quarter'});
+  await f.flush();assert.equal(f.state.observationBinding,null);f.tick(2);await f.flush();
+  assert.equal(f.state.eventTabId,1);assert.equal(f.state.collectorCommandId,5);assert.equal(f.queries.length,0);
+  assert.equal(f.state.observationBinding.sourceUrl,'https://robinhood.com/events/new-quarter');
+});
+
+test('event navigation during an in-flight capture cannot restore its cleared observation binding',async()=>{
+  const pending=[];const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve}))});
+  f.state.observationBinding={collectorCommandId:5,eventTabId:1,sourceUrl:'https://robinhood.com/events/example',roundKey:'test-round'};
+  f.tick();await f.flush();f.chrome.tabs.onUpdated.fire(1,{status:'loading'});await f.flush();
+  for(const value of pending)value.resolve(value.id===1?{...capture('event'),observation:f.observation}:freshSpot(value.message));
+  await f.flush();assert.equal(f.state.observationBinding,null);assert.equal(f.state.observation,undefined);
+  assert.equal(f.writes.some(value=>value.type==='observation'),false);
+});
+
+test('role reattachment invalidates prepared reviews and ignores late PREPARE replies',async()=>{
+  for(const delayed of [false,true]){
+    let release;
+    const prepared={snapshot:{binding:{roundKey:'test-round',documentId:'prior-document'},orders:{state:'known',items:[]}},
+      status:{kind:'PAUSED'},order:{kind:'REVIEW_READY',review:{id:'old-review'}}};
+    const f=worker({reply:(id,message)=>{
+      if(message.event==='PREPARE')return delayed?new Promise(resolve=>{release=()=>resolve(prepared);}):prepared;
+      return {status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
+    }});
+    f.state.observation=f.observation;
+    const preparation=f.private({event:'PREPARE',commandId:10});await f.flush();
+    if(!delayed)assert.equal((await preparation).order.kind,'REVIEW_READY');
+    f.tabMap.delete(1);f.tabMap.set(11,{url:'https://robinhood.com/events/current'});f.tick();await f.flush();
+    assert.equal(f.state.eventTabId,11);
+    if(delayed){release();await f.flush();assert.equal((await preparation).order.kind,'PAUSED');}
+    const commit=await f.private({event:'COMMIT',commandId:11,reviewId:'old-review'});
+    assert.equal(commit.order.kind,'PAUSED');assert.equal(f.requests.some(value=>value.message.event==='COMMIT'),false);
+  }
+});
+
+test('role reattachment preserves an unresolved submission and prevents replay',async()=>{
+  let release;
+  const f=worker({reply:(id,message)=>{
+    if(message.event==='PREPARE')return {snapshot:{binding:{roundKey:'test-round',documentId:'prior-document'},orders:{state:'known',items:[]}},
+      status:{kind:'PAUSED'},order:{kind:'REVIEW_READY',review:{id:'old-review',action:'BUY',side:'YES',quantity:1,limitCents:40}}};
+    if(message.event==='COMMIT')return new Promise(resolve=>{release=()=>resolve({order:{kind:'SUBMITTED'},status:{kind:'PAUSED'}});});
+    return {status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
+  }});
+  f.state.observation=f.observation;await f.private({event:'PREPARE',commandId:10});
+  const submission=f.private({event:'COMMIT',commandId:11,reviewId:'old-review'});await f.flush();
+  f.tabMap.delete(1);f.tabMap.set(11,{url:'https://robinhood.com/events/current'});f.tick();await f.flush();release();await f.flush();
+  assert.equal((await submission).order.kind,'UNKNOWN');
+  const replay=await f.private({event:'COMMIT',commandId:12,reviewId:'old-review'});
+  assert.equal(replay.order.kind,'UNKNOWN');assert.equal(f.requests.filter(value=>value.message.event==='COMMIT').length,1);
+});
 
 test('companion tick captures both inactive tabs concurrently and publishes without waiting for logs',async()=>{
   const f=worker({blockedLogs:true});f.tick();await f.flush();
@@ -332,9 +493,9 @@ test('a superseded healthy pair cannot publish after a newer cycle coalesces',as
 });
 
 test('paired publication checks the current cycle again after its awaited storage read',async()=>{
-  const f=worker(),originalGet=f.chrome.storage.local.get;let release;
+  const f=worker(),originalGet=f.chrome.storage.local.get;let release,reads=0;
   f.chrome.storage.local.get=async keys=>{
-    if(Array.isArray(keys)&&keys.length===2&&keys.includes('enabled')&&keys.includes('collectorCommandId')){
+    if(Array.isArray(keys)&&keys.length===4&&keys.includes('enabled')&&keys.includes('collectorCommandId')&&keys.includes('eventTabId')&&++reads===2){
       return new Promise(resolve=>{release=()=>resolve(originalGet(keys));});
     }
     return originalGet(keys);
@@ -343,4 +504,17 @@ test('paired publication checks the current cycle again after its awaited storag
   f.tick(2);await f.flush();assert.equal(f.socket.sent[0].status,'coalesced');
   release();await f.flush();assert.equal(f.state.observation,undefined);assert.equal(f.writes.length,0);
   assert.equal(f.socket.sent.at(-1).status,'inactive');
+});
+
+test('BTC navigation during the final publication storage read rejects the already captured pair',async()=>{
+  const f=worker(),get=f.chrome.storage.local.get;let reads=0,release;
+  f.chrome.storage.local.get=keys=>{
+    if(Array.isArray(keys)&&keys.length===4&&keys.includes('enabled')&&keys.includes('collectorCommandId')&&keys.includes('eventTabId')&&++reads===2){
+      return new Promise(resolve=>{release=()=>resolve(get(keys));});
+    }
+    return get(keys);
+  };
+  f.tick();await f.flush();assert.equal(typeof release,'function');
+  f.chrome.tabs.onUpdated.fire(2,{status:'loading'});release();await f.flush();
+  assert.equal(f.state.observation,undefined);assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
 });

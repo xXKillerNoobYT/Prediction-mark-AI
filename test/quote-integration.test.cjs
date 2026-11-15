@@ -86,7 +86,8 @@ test('updated HTTP companion merges direct alternating sides and exposes only bo
 test('background keeps both cached sides locally while posting direct observations for legacy-safe receipt times',async()=>{
   const state={enabled:true,eventTabId:1,spot:{price:'$63,800.00',observedAt:iso(T)}};let listener;const posted=[];
   const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(values){Object.assign(state,values);}}},
-    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},tabs:{}};
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},
+    tabs:{async get(id){assert.equal(id,1);return {url:'https://robinhood.com/events/quote-integration'};}}};
   class ClockDate extends Date {static now(){return T+5000;}}
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
     crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});
@@ -101,7 +102,8 @@ test('background keeps both cached sides locally while posting direct observatio
 test('background resume accepts only current BTC evidence from the current activation and marks readiness after verification',async()=>{
   const state={enabled:true,eventTabId:1,collectorCommandId:7};let listener;const posted=[];
   const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(value){Object.assign(state,value);}}},
-    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},tabs:{}};
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},
+    tabs:{async get(id){assert.equal(id,1);return {url:'https://robinhood.com/events/quote-integration'};}}};
   class ClockDate extends Date {static now(){return T;}}
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
     crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});

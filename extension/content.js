@@ -61,7 +61,7 @@ function btcCategoryDestination(link) {
   } catch { return null; }
 }
 
-async function inspect(recovery=null) {
+async function inspect(recovery=null,emitDiagnostics=true) {
   if (location.pathname === '/prediction-markets') {
     const tabs = exact('[role="tab"]', '15 min');
     if (tabs.length === 1 && tabs[0].getAttribute('aria-selected') !== 'true' && !hubTabClicked) {
@@ -96,7 +96,7 @@ async function inspect(recovery=null) {
   if (!eventPath(location.href)) return null;
   const title = text(document.querySelector('h1'));
   if (!/^BTC 15 min · /.test(title)) {
-    reportDiagnostics({phase:'title_guard',titleRecognized:false,windowVerified:false,termsVerified:false,
+    if(emitDiagnostics)reportDiagnostics({phase:'title_guard',titleRecognized:false,windowVerified:false,termsVerified:false,
       observedSideCount:null,pairedQuoteCount:null,currentControlCount:null,selectedSide:null});
     return {progress:false};
   }
@@ -116,10 +116,14 @@ async function inspect(recovery=null) {
     : dates.length > 1 || (dates.length === 1 && !dateWindow);
   const window = dateConflict ? null : aboutTerms?.window || dateWindow || null;
   const terms = dateConflict ? null : aboutTerms;
+  const identityAt=new Date().toISOString();
+  const identityObservation=window&&terms?{sourceUrl:location.origin+location.pathname,title,window,terms,observedAt:identityAt,
+    roundKey:Market.roundKey(window,terms.threshold,location.origin+location.pathname),pairs:[],selectedSide:null,
+    sourceHealth:{lastReadAt:identityAt,lastSourceUpdateAt:null,sourceStatus:'missing'}}:null;
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || eventPath(element.href));
   if (window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
-    return {window,usableQuote:false,currentControl:buttons[0],diagnostics:{phase:'closed_window',
+    return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{phase:'closed_window',
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
       pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};
   }
@@ -184,12 +188,46 @@ async function inspect(recovery=null) {
     ],
   };
   const current = window && Date.now() >= Date.parse(window.start) && Date.now() < Date.parse(window.end);
-  return {window,observation:current && terms ? observation : null, usableQuote:current && pairs.length >= 1 && !!terms,diagnostics:{phase:'event',
+  if(current&&terms&&globalThis.PublicQuoteBridge&&globalThis.PublicRecords){
+    try{
+      const feed=PublicQuoteBridge.read(observation,healthAt);
+      if(feed.status==='verified'&&feed.sourceHealth?.sourceStatus==='fresh'&&feed.sourceHealth.lastReadAt===new Date(healthAt).toISOString()
+        &&feed.sourceHealth.lastSourceUpdateAt===feed.evidence?.sourceUpdatedAt){
+        const quoteEvidence={...feed.evidence,validatedAt:feed.sourceHealth.lastReadAt};
+        const candidate=PublicRecords.sanitizeObservation({...observation,observedAt:feed.sourceHealth.lastReadAt,
+          sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
+          pairs:feed.pairs.map(pair=>({...pair,quoteEvidence}))});
+        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>pair.provenance==='page-public-feed'))Object.assign(observation,candidate);
+      }
+    }catch{}
+  }
+  return {window,identityObservation,observation:current && terms ? observation : null, usableQuote:current && observation.pairs.length >= 1 && !!terms,diagnostics:{phase:'event',
     titleRecognized:true,windowVerified:!!window,termsVerified:!!terms,
     observedSideCount:Math.min(2,new Set(labels.map(value=>value.startsWith('Yes')?'YES':'NO')).size),
-    pairedQuoteCount:Math.min(2,pairs.length),currentControlCount:Math.min(10,buttons.length),
+    pairedQuoteCount:Math.min(2,observation.pairs.length),currentControlCount:Math.min(10,buttons.length),
     selectedSide:observation.selectedSide},
     currentControl:buttons.length === 1 ? buttons[0] : null};
+}
+
+async function identifyObserverRole(request){
+  const route=location.href;
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+  if(state.enabled!==true)return {status:'inactive'};
+  if(location.origin!=='https://robinhood.com'||location.href!==route)return {status:'unavailable'};
+  const info=await inspect(null,false);
+  const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
+  if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId)return {status:'inactive'};
+  if(!contextAlive||location.href!==route)return {status:'unavailable'};
+  const kind=location.pathname==='/crypto/BTC'?'spot':'event';
+  let value=kind==='spot'?info?.spot:info?.observation||info?.identityObservation;
+  if(!value)return {status:'unavailable'};
+  if(kind==='event'&&!(Date.parse(value.window?.start)<=Date.now()))return {status:'unavailable'};
+  const recoveryOnly=kind==='event'&&Date.now()>=Date.parse(value.window.end);
+  if(recoveryOnly)value=info.identityObservation;
+  return {status:'identified',kind,generation:request.generation,cycleId:request.cycleId,documentId:observerDocumentId,
+    sourceUrl:location.origin+location.pathname,readAt:value.sourceHealth?.lastReadAt||value.lastReadAt,
+    ...(recoveryOnly?{recoveryOnly:true}:{}),
+    ...(kind==='spot'?{spot:value}:{observation:value})};
 }
 
 let busy = false;
@@ -347,6 +385,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
   if(sender.id!==chrome.runtime.id)return false;
+  if(message.type==='identifyObserverRole'){
+    if(typeof message.generation!=='string'||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return false;
+    const respond=value=>{try{void Promise.resolve(sendResponse(value)).catch(()=>{});}catch{}};
+    if(!contextAlive){respond({status:'context_invalidated'});return false;}
+    identifyObserverRole(message).then(respond,error=>respond({status:/extension context invalidated/i.test(String(error?.message||''))?'context_invalidated':'unavailable'}));
+    return true;
+  }
   const reply=value=>replySafely(sendResponse,value);
   if(!contextAlive){reply({status:'context_invalidated'});return false;}
   if(message.type==='catchUp'){

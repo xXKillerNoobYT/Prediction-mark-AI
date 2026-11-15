@@ -26,6 +26,51 @@ function packet(o,now=BASE) {
 const result={choice:'YES',probabilityYes:.64,strength:8};
 const eligible={state:'none',hold:false};
 
+function feedObservation(at=BASE){
+  const sourceUrl='https://robinhood.com/events/dual-fixture',instrumentId='22222222-2222-2222-2222-222222222222';
+  const evidence={kind:'public-marketdata',eventId:'11111111-1111-1111-1111-111111111111',instrumentId,symbol:'KXBTC15M-SYNTHETIC',
+    sourceUrl,roundKey:Market.roundKey(terms.window,terms.threshold,sourceUrl),sourceUpdatedAt:iso(at-1000),receivedAt:iso(at-500),
+    validatedAt:iso(at),domCorroboratedSide:'YES'};
+  return {sourceUrl,title,terms,window:terms.window,observedAt:iso(at),exchangeContractId:instrumentId,selectedSide:'YES',
+    sourceHealth:{lastReadAt:iso(at),lastSourceUpdateAt:evidence.sourceUpdatedAt,sourceStatus:'fresh'},
+    pairs:[{...pair('YES',40,45,at-1000),provenance:'page-public-feed',quoteEvidence:evidence},
+      {...pair('NO',67,71,at-1000),provenance:'page-public-feed',quoteEvidence:evidence}]};
+}
+
+test('explicit feed quotes preserve independent actual values and whitelisted identity evidence through serialization',()=>{
+  const input=feedObservation();input.pairs[0].quoteEvidence.rawPayload='drop';
+  const clean=Public.sanitizeObservation(input);
+  assert.equal(clean.pairs.length,2);assert.equal(clean.selectedSide,'YES');assert.equal(clean.exchangeContractId,input.exchangeContractId);
+  assert.deepEqual(clean.pairs.map(value=>[value.bid,value.ask]),[[40,45],[67,71]]);
+  assert.equal(clean.pairs[0].observedAt,iso(BASE-1000));assert.equal(clean.pairs[0].quoteEvidence.validatedAt,iso(BASE));
+  assert.equal(clean.pairs[0].quoteEvidence.rawPayload,undefined);
+  assert.deepEqual(Public.sanitize({type:'observation',at:clean.observedAt,observation:clean}).observation,clean);
+});
+
+test('feed provenance requires exact event, source time, instrument and bounded receipt evidence',()=>{
+  for(const alter of [
+    o=>{delete o.pairs[0].quoteEvidence;},o=>{o.pairs[0].quoteEvidence.sourceUrl='https://robinhood.com/events/another';},
+    o=>{o.pairs[0].quoteEvidence.roundKey='another-round';},o=>{o.pairs[0].quoteEvidence.eventId='private arbitrary ID';},
+    o=>{o.pairs[0].quoteEvidence.instrumentId='invalid';},o=>{o.pairs[0].quoteEvidence.symbol='UNRELATED';},
+    o=>{o.pairs[0].quoteEvidence.sourceUpdatedAt=iso(BASE);},o=>{o.pairs[0].quoteEvidence.receivedAt=iso(BASE+1);},
+    o=>{o.pairs[0].quoteEvidence.receivedAt=iso(BASE-5000);},o=>{o.pairs[0].quoteEvidence.validatedAt=iso(BASE+1);},
+    o=>{o.exchangeContractId='33333333-3333-3333-3333-333333333333';},
+  ]){
+    const value=structuredClone(feedObservation());alter(value);const invalid=Public.sanitizeObservation(value);
+    assert.equal(invalid.pairs.length,0);assert.equal(invalid.exchangeContractId,null);assert.ok(invalid.conflicts.length);
+  }
+});
+
+test('cached actual feed quotes retain original per-side evidence when a later DOM side arrives',()=>{
+  const prior=Public.sanitizeObservation(feedObservation());
+  const next=observation([pair('YES',41,46,BASE+6000)],BASE+6000,{selectedSide:'YES'});
+  const merged=Public.mergeObservations(prior,next),old=merged.pairs.find(value=>value.side==='NO');
+  assert.equal(old.observedAt,iso(BASE-1000));assert.equal(old.quoteEvidence.validatedAt,iso(BASE));
+  assert.equal(Public.quoteStatuses(merged,BASE+6000,5000).NO.status,'stale');
+  assert.equal(merged.exchangeContractId,prior.exchangeContractId);
+  assert.equal(Public.sanitizeObservation(merged).pairs.length,2);
+});
+
 test('both direct observed sides are usable without inventing a selected side or complementary price',()=>{
   const o=observation([pair('YES',40,45),pair('NO',67,71)]);
   const status=Public.snapshot(o,o.spotContext,false,'recording',BASE);

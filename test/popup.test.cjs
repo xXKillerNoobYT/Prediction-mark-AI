@@ -36,7 +36,11 @@ async function harness(options = {}) {
       removeAttribute(name){delete this.attributes[name];},
       click() { return this.handlers.click?.(); }});
   }
-  const state = {collectorCommandId:1,collectorReadyCommandId:1,...options.state};
+  const state = {eventTabId:1,collectorCommandId:1,collectorReadyCommandId:1,...options.state};
+  if(state.observation&&!Object.hasOwn(options.state||{},'observationBinding')&&state.collectorReadyCommandId===state.collectorCommandId){
+    const current=PublicRecords.sanitizeObservation(state.observation);
+    state.observationBinding={collectorCommandId:state.collectorCommandId,eventTabId:state.eventTabId,sourceUrl:current.sourceUrl,roundKey:current.roundKey};
+  }
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
   const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[];
@@ -184,6 +188,7 @@ test('actual popup activation handler coalesces overlapping clicks and reuses ow
   await f.click('toggleObservations');await f.click('toggleObservations');
   assert.equal(f.created.length, 2);
   assert.equal(f.state.enabled, true);
+  assert.equal(f.state.observationBinding,null);
 });
 
 test('Stop wins while actual activation handler waits for tab creation', async () => {
@@ -384,7 +389,9 @@ test('a newly verified round refreshes panel status without scheduling Jev or st
   const next=pairedObservation({...o,title:'BTC 15 min · 6:45–7:00 PM EST',terms,window:terms.window,observedAt:'2026-11-14T23:45:01Z',
     pairs:o.pairs.map(pair=>({...pair,observedAt:'2026-11-14T23:45:01Z'}))});
   f.setNow(at+3000);await f.setStorage({observation:{...next,terms:null}});f.render();await f.flush();assert.equal(f.modelTicks(),0);
-  await f.setStorage({observation:next,spot:spotObservation(next.observedAt)});f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  const verified=PublicRecords.sanitizeObservation(next);
+  await f.setStorage({observation:next,spot:spotObservation(next.observedAt),observationBinding:{collectorCommandId:f.state.collectorCommandId,
+    eventTabId:f.state.eventTabId,sourceUrl:verified.sourceUrl,roundKey:verified.roundKey}});f.render();await f.flush();assert.equal(f.modelTicks(),0);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
   assert.match(f.elements.get('observationStatus').textContent,/^Sources fresh · /);
   await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),0);
@@ -533,13 +540,13 @@ test('pending Stop transports never turn optimistic intent into a confirmed stop
   assert.match(f.elements.get('observerControlStatus').textContent,/Jev is stopped too/);
 });
 
-test('stale opposite tiles show a live labeled estimate while preserving captured history and independent ages',async()=>{
+test('stale actual quotes retain their captured values and independent ages',async()=>{
   const fixture=estimateFixture(),now=fixture.now;
   const previous={...fixture.state.observation,observedAt:new Date(now-10000).toISOString(),pairs:[{side:'NO',threshold:'63,713.28',condition:'or above',bid:65,ask:66}]};
   const combined=PublicRecords.mergeObservations(previous,fixture.state.observation);
   const f=await harness({panel:true,now,state:{...fixture.state,observation:combined}});
-  assert.equal(f.elements.get('yesAsk').textContent,'90¢');assert.equal(f.elements.get('noAsk').textContent,'11¢');
-  assert.match(f.elements.get('noQuoteStatus').textContent,/Implied estimate from YES.*not observed\/executable/);
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');assert.equal(f.elements.get('noAsk').textContent,'66¢');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/Quote capture stale · 10s old/);
   assert.match(f.elements.get('yesQuoteStatus').textContent,/fresh · 0s old/);
   assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').ask,66);
   assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').observedAt,new Date(now-10000).toISOString());
@@ -549,17 +556,17 @@ test('stale opposite tiles show a live labeled estimate while preserving capture
   assert.match(f.elements.get('quoteContextStatus').textContent,/companion needs an update/);
 });
 
-test('current tiles prefer actual quotes until exactly five seconds then repaint from fresh opposite observations',async()=>{
+test('current actual quote cells age at five seconds without replacement by the opposite side',async()=>{
   const fixture=estimateFixture(),now=fixture.now;
   const previous={...fixture.state.observation,observedAt:new Date(now-4999).toISOString(),pairs:[{side:'NO',threshold:'63,713.28',condition:'or above',bid:65,ask:66}]};
   const combined=PublicRecords.mergeObservations(previous,fixture.state.observation),f=await harness({...fixture,panel:true,state:{...fixture.state,observation:combined}});
   assert.equal(f.elements.get('noAsk').textContent,'66¢');assert.match(f.elements.get('noQuoteStatus').textContent,/fresh/);
   const originalTarget=f.elements.get('noRecommended').textContent;
-  f.setNow(now+1);f.render();await f.flush();assert.equal(f.elements.get('noAsk').textContent,'11¢');
-  assert.match(f.elements.get('noQuoteStatus').textContent,/Implied estimate from YES/);
+  f.setNow(now+1);f.render();await f.flush();assert.equal(f.elements.get('noAsk').textContent,'66¢');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/Quote capture stale · 5s old/);
   f.setNow(now+1000);
   await f.setStorage({observation:{...combined,observedAt:new Date(now+1000).toISOString(),pairs:combined.pairs.map(q=>q.side==='YES'?{...q,bid:20,ask:21,observedAt:new Date(now+1000).toISOString()}:q)}});
-  assert.equal(f.elements.get('noAsk').textContent,'80¢');assert.equal(f.elements.get('noRecommended').textContent,originalTarget);
+  assert.equal(f.elements.get('noAsk').textContent,'66¢');assert.equal(f.elements.get('noRecommended').textContent,originalTarget);
   assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').ask,66);
   assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').observedAt,new Date(now-4999).toISOString());
 });
@@ -594,7 +601,9 @@ test('resume finds the current market before accepting a cached recommendation o
   assert.equal(f.elements.get('observationStatus').textContent,'Finding current market');
   assert.equal(f.elements.get('recommendationTitle').textContent,'Finding current market');
   assert.equal(f.modelTicks(),0);
-  await f.setStorage({collectorReadyCommandId:f.state.collectorCommandId});f.render();await f.flush();
+  const observed=PublicRecords.sanitizeObservation(f.state.observation);
+  await f.setStorage({collectorReadyCommandId:f.state.collectorCommandId,observationBinding:{collectorCommandId:f.state.collectorCommandId,
+    eventTabId:f.state.eventTabId,sourceUrl:observed.sourceUrl,roundKey:observed.roundKey}});f.render();await f.flush();
   assert.equal(f.modelTicks(),0);
   assert.notEqual(f.elements.get('observationStatus').textContent,'Finding current market');
   await f.click('toggleObservations');assert.equal(f.state.enabled,false);
@@ -684,15 +693,15 @@ test('Forget remains available for a failed saved-key restore even when no usabl
   await f.click('forgetSavedKey');assert.match(f.providerRequests.at(-1).url,/provider\/forget$/);
   assert.match(f.elements.get('keyStatus').textContent,/Saved key forgotten/);
 });
-test('implied live quotes and both original target estimates are labeled without promoting an unobserved side',async()=>{
+test('unobserved actual quote cells remain unavailable while implied target scenarios stay separate',async()=>{
   const fixture=estimateFixture(),f=await harness({panel:true,...fixture});
-  assert.equal(f.elements.get('noBid').textContent,'10¢');assert.equal(f.elements.get('noAsk').textContent,'11¢');
-  assert.match(f.elements.get('noQuoteStatus').textContent,/Implied estimate from YES.*not observed\/executable/);
+  assert.equal(f.elements.get('noBid').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/No actual NO quote captured/);
   assert.equal(f.elements.get('noRecommended').textContent,'10¢');assert.match(f.elements.get('noEstimateAge').textContent,/Implied from YES/);
   assert.match(f.elements.get('comparisonStatus').textContent,/NO has better estimated original scenario value/);
   assert.equal(f.state.observation.pairs.length,1);
   await f.setStorage({observation:{...fixture.state.observation,pairs:[{...fixture.state.observation.pairs[0],bid:20,ask:21}]}});
-  assert.equal(f.elements.get('noAsk').textContent,'80¢');assert.equal(f.elements.get('noRecommended').textContent,'10¢');
+  assert.equal(f.elements.get('noAsk').textContent,'—');assert.equal(f.elements.get('noRecommended').textContent,'10¢');
   f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('noAsk').textContent,'—');
 });
 
@@ -741,7 +750,7 @@ test('a selected eligible CLOSE has its own sell limit and strength despite an e
 
 test('navigation invalidates current quote columns until the new round verifies without changing historical forecast inputs',async()=>{
   const fixture=estimateFixture(),f=await harness({...fixture});
-  assert.equal(f.elements.get('yesAsk').textContent,'90¢');await f.setStorage({collectorReadyCommandId:null,collectorStatus:'finding_current_market'});
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');await f.setStorage({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
   assert.equal(f.elements.get('yesAsk').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
   assert.match(f.elements.get('yesQuoteStatus').textContent,/Refreshing current market/);
   assert.equal(f.elements.get('yesRecommended').textContent,'58¢');
@@ -876,4 +885,60 @@ test('manual pause label identifies manual actions without implying observations
   await f.click('checkTicket');
   assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: PAUSED · observation or session changed');
   assert.equal(f.elements.get('observationStatus').textContent,'Sources fresh · 1s');assert.equal(f.state.enabled,true);
+});
+
+test('current actual quote cells stay visible when event or BTC source eligibility is stale',async()=>{
+  for(const staleSource of ['event','BTC']){
+    const fixture=candidateFixture('YES'),updated=new Date(fixture.now-21000).toISOString();
+    fixture.state.observation.pairs=fixture.state.observation.pairs.map(pair=>pair.side==='NO'?{...pair,bid:65,ask:66}:pair);
+    const clean=PublicRecords.sanitizeObservation(fixture.state.observation);
+    fixture.state.observationBinding={collectorCommandId:1,eventTabId:1,sourceUrl:clean.sourceUrl,roundKey:clean.roundKey};
+    fixture.state.collectorReadyCommandId=null;
+    if(staleSource==='event')fixture.state.observation.sourceHealth={...fixture.state.observation.sourceHealth,sourceStatus:'stale',lastSourceUpdateAt:updated};
+    else fixture.state.spot={...fixture.state.spot,sourceStatus:'stale',lastSourceUpdateAt:updated};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+    const original=JSON.stringify(f.state.observation);
+    assert.equal(f.elements.get('yesBid').textContent,`${clean.pairs[0].bid}¢`);
+    assert.equal(f.elements.get('yesAsk').textContent,`${clean.pairs[0].ask}¢`);
+    assert.equal(f.elements.get('noBid').textContent,'65¢');assert.equal(f.elements.get('noAsk').textContent,'66¢');
+    assert.match(f.elements.get('yesQuoteStatus').textContent,/Quote capture fresh · 0s old/);
+    assert.match(f.elements.get('yesQuoteStatus').textContent,staleSource==='event'?/Event source stale · last update 21s old/:/Event source fresh · last update 0s old/);
+    assert.match(f.elements.get('sourceHealth').textContent,staleSource==='event'?/Event source: stale/:/BTC source: stale/);
+    assert.match(f.elements.get('observationStatus').textContent,/^Waiting for current data/);
+    await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    f.render();await f.flush();assert.equal(JSON.stringify(f.state.observation),original);
+    assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);assert.equal(f.modelTicks(),0);
+  }
+});
+
+test('actual quote display rejects missing or mismatched observation binding and expired rounds',async t=>{
+  for(const invalid of ['missing','command','tab','source','round','expired','futureQuote'])await t.test(invalid,async()=>{
+    const fixture=estimateFixture(),o=fixture.state.observation;
+    const binding={collectorCommandId:1,eventTabId:1,sourceUrl:o.sourceUrl,roundKey:o.roundKey};
+    if(invalid==='command')binding.collectorCommandId=2;
+    if(invalid==='tab')binding.eventTabId=2;
+    if(invalid==='source')binding.sourceUrl='https://robinhood.com/events/other';
+    if(invalid==='round')binding.roundKey='different-round';
+    if(invalid==='expired')fixture.now=Date.parse(o.window.end);
+    if(invalid==='futureQuote')o.pairs=o.pairs.map(pair=>({...pair,observedAt:new Date(fixture.now+1000).toISOString()}));
+    fixture.state.observationBinding=invalid==='missing'?null:binding;
+    const f=await harness({...fixture,panel:true});
+    for(const id of ['yesBid','yesAsk','noBid','noAsk'])assert.equal(f.elements.get(id).textContent,'—',id);
+    assert.equal(f.elements.get('yesRecommended').textContent,'58¢');
+  });
+});
+
+test('actual public feed quotes name their provenance and keep original source timestamps',async()=>{
+  const fixture=estimateFixture(),o=fixture.state.observation,updated=new Date(fixture.now-1000).toISOString();
+  const evidence={kind:'public-marketdata',sourceUrl:o.sourceUrl,roundKey:o.roundKey,
+    eventId:'11111111-1111-4111-8111-111111111111',instrumentId:'22222222-2222-4222-8222-222222222222',
+    symbol:'KXBTC15M-26NOV141845-45',sourceUpdatedAt:updated,receivedAt:o.observedAt,validatedAt:o.observedAt,domCorroboratedSide:'YES'};
+  o.exchangeContractId=evidence.instrumentId;
+  o.sourceHealth={...o.sourceHealth,lastSourceUpdateAt:updated};
+  o.pairs=o.pairs.map(pair=>({...pair,provenance:'page-public-feed',observedAt:updated,quoteEvidence:evidence}));
+  const f=await harness({...fixture,panel:true});
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');assert.equal(f.elements.get('noAsk').textContent,'—');
+  assert.match(f.elements.get('yesQuoteStatus').textContent,/Quote capture fresh · 1s old.*Robinhood public feed · page corroborated.*last update 1s old/);
+  assert.doesNotMatch(f.elements.get('yesQuoteStatus').textContent,/legacy observation/);
+  assert.equal(f.state.observation.pairs[0].observedAt,updated);
 });

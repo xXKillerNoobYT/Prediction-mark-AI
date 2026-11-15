@@ -6,10 +6,13 @@ chrome.runtime.onInstalled?.addListener(()=>{
   });
 });
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
+const tabNavigationVersions=new Map(),replacedTabs=new Map();
+chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
 chrome.tabs.onUpdated?.addListener((tabId,change)=>{
   if(!change.url&&change.status!=='loading')return;
+  tabNavigationVersions.set(tabId,(tabNavigationVersions.get(tabId)||0)+1);
   void chrome.storage.local.get(['eventTabId']).then(state=>{
-    if(state.eventTabId===tabId)return chrome.storage.local.set({collectorReadyCommandId:null,collectorStatus:'finding_current_market'});
+    if(state.eventTabId===tabId)return chrome.storage.local.set({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
   });
 });
 
@@ -117,6 +120,7 @@ async function collectFromVisiblePanel() {
 async function saveObservation(message, sender) {
   if (observing) return {status:'busy'};
   observing = true;
+  const navigationVersion=message.navigationVersion??(tabNavigationVersions.get(sender.tab.id)||0);
   try {
     const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history','observation','collectorCommandId']);
     if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
@@ -127,11 +131,16 @@ async function saveObservation(message, sender) {
       || !(start<=observed && observed<=now && now-observed<30000)) return {status:'finding_current_market'};
     const observation = PublicRecords.mergeObservations(state.observation,direct);
     const history = [...(Array.isArray(state.history) ? state.history : []), observation].slice(-20);
-    const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
+    const tab=await chrome.tabs.get(sender.tab.id).catch(()=>null);
+    const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
     if (current.enabled!==true || current.collectorCommandId!==state.collectorCommandId
+      ||current.eventTabId!==sender.tab.id||tab?.url?.split('?')[0]!==direct.sourceUrl
+      ||navigationVersion!==(tabNavigationVersions.get(sender.tab.id)||0)
+      ||message.pairedSpot&&(current.spotTabId!==message.spotTabId||message.spotNavigationVersion!==(tabNavigationVersions.get(message.spotTabId)||0))
       ||message.epoch!==undefined&&(message.epoch!==connectionEpoch
         ||direct.acquisition?.generation!==connectionGeneration||direct.acquisition?.cycleId!==lastSocketCycle)) return {status:'inactive'};
     await chrome.storage.local.set({observation, history,
+      observationBinding:{collectorCommandId:state.collectorCommandId,eventTabId:state.eventTabId,sourceUrl:observation.sourceUrl,roundKey:observation.roundKey},
       ...(message.pairedSpot?{spot:message.pairedSpot}:{}),
       collectorReadyCommandId:message.pairedSpot&&!(direct.sourceHealth?.sourceStatus==='fresh'&&message.pairedSpot.sourceStatus==='fresh')?null:state.collectorCommandId});
     if(message.pairedSpot){
@@ -208,6 +217,75 @@ function currentCollectorSession(current,expected,request,epoch){
     &&current.enabled===true&&current.collectorCommandId===expected.collectorCommandId
     &&current.eventTabId===expected.eventTabId&&current.spotTabId===expected.spotTabId;
 }
+function roleUrl(kind,url){
+  return kind==='event'?/^https:\/\/robinhood\.com\/(?:events\/[A-Za-z0-9-]+(?:\?|$)|prediction-markets(?:\?|$))/.test(url||'')
+    :/^https:\/\/robinhood\.com\/crypto\/BTC(?:\?|$)/.test(url||'');
+}
+async function collectorTab(id){return Number.isInteger(id)?chrome.tabs.get(id).catch(()=>null):null;}
+function verifiedRole(result,kind,tab,request){
+  const now=Date.now(),read=Date.parse(result?.readAt);
+  if(result?.status!=='identified'||result.kind!==kind||result.generation!==request.generation||result.cycleId!==request.cycleId
+    ||typeof result.documentId!=='string'||!result.documentId||result.sourceUrl!==tab.url.split('?')[0]
+    ||!(read<=now&&now-read<5000))return false;
+  if(kind==='spot'){
+    const spot=PublicRecords.sanitizeSpot(result.spot);
+    return !!spot&&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt;
+  }
+  try{
+    const observation=PublicRecords.sanitizeObservation(result.observation),start=Date.parse(observation.window?.start),end=Date.parse(observation.window?.end),observed=Date.parse(observation.observedAt);
+    return /^BTC 15 min · /.test(observation.title)&&!!observation.terms&&!!observation.roundKey
+      &&observation.sourceUrl===result.sourceUrl&&observation.sourceHealth?.lastReadAt===result.readAt
+      &&start<=observed&&observed<=read&&now-observed<5000&&start<=now
+      &&(now<end?result.recoveryOnly!==true:result.recoveryOnly===true)&&end-start===900000&&start%900000===0
+      &&!(observation.conflicts?.length);
+  }catch{return false;}
+}
+function invalidatePrivateRole(){
+  for(const pending of privateRequests){
+    pending.roleInvalidated=true;pending.expiresAt=0;
+    if(pending.tabId!==null)void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
+  }
+  for(const value of privateRounds.values())if(value.order?.kind==='REVIEW_READY')value.order={kind:'PAUSED',reason:'observer_tab_changed'};
+}
+async function reattachCollectorRoles(state,request,epoch){
+  if(typeof chrome.tabs.query!=='function')return null;
+  const kinds=['event','spot'],tabs=await Promise.all(kinds.map(kind=>collectorTab(state[kind+'TabId'])));
+  const titleGuard=state.collectorDiagnostics?.phase==='title_guard'&&state.collectorDiagnostics.titleRecognized===false
+    &&Date.now()-Date.parse(state.collectorDiagnostics.at)>=0&&Date.now()-Date.parse(state.collectorDiagnostics.at)<5000;
+  const missing=kinds.filter((kind,index)=>!roleUrl(kind,tabs[index]?.url)||kind==='event'&&titleGuard);
+  if(!missing.length)return null;
+  const candidates=(await chrome.tabs.query({url:'https://robinhood.com/*'})).filter(tab=>Number.isInteger(tab.id)
+    &&missing.some(kind=>roleUrl(kind,tab.url))&&!tab.discarded&&!tab.frozen);
+  if(candidates.length>24)return null;
+  const identified=await Promise.all(candidates.map(async tab=>{
+    try{
+      const navigationVersion=tabNavigationVersions.get(tab.id)||0;
+      const result=await messageDeadline(chrome.tabs.sendMessage(tab.id,{type:'identifyObserverRole',generation:request.generation,cycleId:request.cycleId}),1800);
+      const current=await chrome.tabs.get(tab.id);
+      if(current?.url!==tab.url||navigationVersion!==(tabNavigationVersions.get(tab.id)||0))return null;
+      const kind=missing.find(value=>roleUrl(value,tab.url)&&verifiedRole(result,value,tab,request));
+      return kind?{kind,tab,result,navigationVersion}:null;
+    }catch{return null;}
+  }));
+  const selected=missing.map(kind=>{
+    const all=identified.filter(value=>value?.kind===kind),current=all.filter(value=>value.result.recoveryOnly!==true);
+    const matches=current.length?current:all,replacement=replacedTabs.get(state[kind+'TabId']);
+    return matches.find(value=>value.tab.id===replacement)||(matches.length===1?matches[0]:null);
+  }).filter(value=>value&&value.tab.id!==state[value.kind+'TabId']);
+  if(!selected.length)return null;
+  const currentTabs=await Promise.all(selected.map(value=>collectorTab(value.tab.id)));
+  const oldTabs=await Promise.all(kinds.map(kind=>collectorTab(state[kind+'TabId'])));
+  const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+  if(!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle
+    ||selected.some((value,index)=>currentTabs[index]?.url!==value.tab.url||value.navigationVersion!==(tabNavigationVersions.get(value.tab.id)||0)
+      ||!verifiedRole(value.result,value.kind,value.tab,request))
+    ||selected.some(value=>oldTabs[kinds.indexOf(value.kind)]?.url!==tabs[kinds.indexOf(value.kind)]?.url))return 'superseded';
+  const patch=Object.fromEntries(selected.map(value=>[value.kind+'TabId',value.tab.id]));
+  invalidatePrivateRole();
+  await chrome.storage.local.set({...patch,collectorCommandId:Math.max(Date.now(),state.collectorCommandId||0)+1,
+    collectorReadyCommandId:null,observationBinding:null});
+  return 'reattached';
+}
 async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,available=false){
   if(typeof chrome.tabs.reload!=='function')return;
   const key=kind==='event'?'eventTransportRecovery':'spotRecovery';
@@ -235,20 +313,21 @@ async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,avai
 }
 async function collectPaired(request,epoch){
   if(pairedCollecting)return {status:'coalesced'};
-  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery']);
+  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics']);
   if(!state.enabled)return {status:'inactive'};
   if(pairedCollecting)return {status:'coalesced'};
   pairedCollecting=true;
   const diagnostics={at:new Date().toISOString(),generation:request.generation,cycleId:request.cycleId,event:{result:'missing'},spot:{result:'missing'}};
   try{
+    const rebound=await reattachCollectorRoles(state,request,epoch);
+    if(rebound)return {status:rebound};
     const results=await Promise.all(['event','spot'].map(async kind=>{
       const id=state[kind==='event'?'eventTabId':'spotTabId'];
       if(!Number.isInteger(id))return null;
       let expectedUrl=null;
       try{
         const tab=await chrome.tabs.get(id);
-        const valid=kind==='event'?/^https:\/\/robinhood\.com\/(?:events\/[A-Za-z0-9-]+(?:\?|$)|prediction-markets(?:\?|$))/.test(tab.url||'')
-          :/^https:\/\/robinhood\.com\/crypto\/BTC(?:\?|$)/.test(tab.url||'');
+        const valid=roleUrl(kind,tab?.url),navigationVersion=tabNavigationVersions.get(id)||0;
         diagnostics[kind]={result:'pending',frozen:tab.frozen===true,discarded:tab.discarded===true};
         if(!valid){diagnostics[kind].result='wrong_tab';return null;}
         expectedUrl=tab.url;
@@ -260,7 +339,7 @@ async function collectPaired(request,epoch){
         if(tab.frozen){diagnostics[kind].result='frozen';await updateTabRecovery(id,kind,state,request,epoch,expectedUrl);return null;}
         const result=await messageDeadline(chrome.tabs.sendMessage(id,{type:'capturePair',generation:request.generation,cycleId:request.cycleId}),1800);
         const currentTab=await chrome.tabs.get(id);
-        if(currentTab.url!==tab.url){diagnostics[kind].result='document_changed';return null;}
+        if(currentTab.url!==tab.url||navigationVersion!==(tabNavigationVersions.get(id)||0)){diagnostics[kind].result='document_changed';return null;}
         if(result?.status!=='captured'){
           const status=['incomplete','coalesced','inactive','context_invalidated','unavailable'].includes(result?.status)?result.status:'unavailable';
           diagnostics[kind].result=status;
@@ -271,20 +350,24 @@ async function collectPaired(request,epoch){
         await updateTabRecovery(id,kind,state,request,epoch,expectedUrl,true);
         diagnostics[kind].result=result.status;
         diagnostics[kind].sourceStatus=(kind==='event'?result?.observation?.sourceHealth:result?.spot)?.sourceStatus||'unknown';
-        return result;
+        return {...result,tabNavigationVersion:navigationVersion};
       }catch(error){
         diagnostics[kind].result=error.message==='content_timeout'?'timeout':'unavailable';
         if(expectedUrl)await updateTabRecovery(id,kind,state,request,epoch,expectedUrl).catch(()=>{});
         return null;
       }
     }));
+    for(let index=0;index<results.length;index++)if(results[index]&&results[index].tabNavigationVersion!==(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0)){
+      results[index]=null;diagnostics[index===0?'event':'spot'].result='document_changed';
+    }
     const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
     if(!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle)return {status:'superseded'};
     const captured=globalThis.Acquisition?.pair(results[0],results[1],request,Date.now())||{status:'unavailable'};
     diagnostics.status=captured.status;
     if(captured.status==='paired'){
       if(captured.spot.sourceStatus==='fresh')await chrome.storage.local.set({spotRecovery:{startedAt:Date.now(),reloads:0,lastReloadAt:null}});
-      const saved=await saveObservation({observation:captured.observation,pairedSpot:captured.spot,collectorCommandId:state.collectorCommandId,epoch},{tab:{id:state.eventTabId}});
+      const saved=await saveObservation({observation:captured.observation,pairedSpot:captured.spot,collectorCommandId:state.collectorCommandId,epoch,
+        navigationVersion:results[0].tabNavigationVersion,spotTabId:state.spotTabId,spotNavigationVersion:results[1].tabNavigationVersion},{tab:{id:state.eventTabId}});
       if(saved.status!=='finding_current_market')return saved;
       diagnostics.status=saved.status;
     }
@@ -299,6 +382,7 @@ async function collectPaired(request,epoch){
       ||latest.eventTabId!==state.eventTabId||latest.spotTabId!==state.spotTabId)return {status:'superseded'};
     const priorRead=Date.parse(latest.spot?.lastReadAt||latest.spot?.observedAt);
     const fresh=spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
+      &&result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
       &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
       &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead);
     await chrome.storage.local.set({collectorReadyCommandId:null,...(fresh?{spot}:{})});
@@ -384,7 +468,10 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       }
       return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
         commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),preparing?8500:manual?2500:1500);
-    }).catch(cancel).then(value=>reply(retainPrivateReply(value,record.commandId))).finally(()=>privateRequests.delete(record));
+    }).catch(cancel).then(async value=>{
+      if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
+      reply(retainPrivateReply(value,record.commandId));
+    }).finally(()=>privateRequests.delete(record));
     return true;
   }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']

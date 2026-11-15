@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const Market = require('../extension/market.js');
 const CollectorPolicy = require('../extension/collector-policy.js');
+const PublicRecords = require('../extension/public-records.js');
 
 const about = "Will the price of Bitcoin be at or above the $63,713.28 target price at the end of the 15-minute window? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
 
@@ -82,7 +83,7 @@ async function fixture(options = {}) {
       if (message.type === 'checkTab') {
         if(options.beforeCheckTab)await options.beforeCheckTab(state,location);
         if(options.pauseBeforeAction && messages.some(value=>value.type==='collectorDiagnostics'))await chrome.storage.local.set({enabled:false});
-        return true;
+        return options.owned!==false;
       }
       messages.push(message);
       return {status:'received'};
@@ -96,14 +97,14 @@ async function fixture(options = {}) {
   const location = {origin:initialUrl.origin, pathname:initialUrl.pathname,search:initialUrl.search,
     href:initialUrl.href, assign(url){navigations.push(url);},reload() { throw Error('unexpected reload'); }};
   const context = {
-    Market, CollectorPolicy, Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
+    Market, CollectorPolicy, PublicRecords, PublicQuoteBridge:options.feed,Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     ...(options.manual ? {
       Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false})},
       LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
     } : {}),
     document:{
       addEventListener(){},
-      querySelector(selector) { return selector === 'h1' ? h1 : null; },
+      querySelector(selector) { if(options.readFault)throw Error('synthetic public read failed');return selector === 'h1' ? h1 : null; },
       querySelectorAll(selector) {
         if (selector === '[data-testid="PortfolioValue"] [aria-label]') return options.spotPrice?[spotQuote]:[];
         if (selector === 'a[href]') return options.hubLinks||[];
@@ -121,13 +122,14 @@ async function fixture(options = {}) {
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
   return {state, chrome, timers, messages, apiCalls, label, quote, flush,navigations,
-    receive(message,reply){return contentListener(message,{id:'fixture-extension'},reply);},
+    receive(message,reply,sender={id:'fixture-extension'}){return contentListener(message,sender,reply);},
     invalidate(target){invalidated=target;},invalidatedSetAttempts:()=>invalidatedSetAttempts,
     clicks:()=>clicks,
     round(title,text){h1.value=title;paragraph.value=text;},
     route(pathname){const url=new URL(pathname,location.origin);location.pathname=url.pathname;location.search=url.search;location.href=url.href;},
     collectNow(){return new Promise(resolve=>contentListener({type:'collectNow'},{id:'fixture-extension'},resolve));},
     capturePair(cycleId=1){return new Promise(resolve=>contentListener({type:'capturePair',generation:'fixture',cycleId},{id:'fixture-extension'},resolve));},
+    identifyRole(){return new Promise(resolve=>{if(!contentListener({type:'identifyObserverRole',generation:'fixture',cycleId:7},{id:'fixture-extension'},resolve))resolve({status:'unsupported'});});},
     setNow(value) { now = value; },
     async fireTimer(advanceClock = true) {
       const [id, timer] = timers.entries().next().value;
@@ -138,6 +140,158 @@ async function fixture(options = {}) {
     },
   };
 }
+
+function feedResult(observation,now){
+  const updatedAt=new Date(now-1000).toISOString(),receivedAt=new Date(now-500).toISOString(),readAt=new Date(now).toISOString();
+  const instrumentId='22222222-2222-2222-2222-222222222222';
+  return {status:'verified',exchangeContractId:instrumentId,
+    sourceHealth:{lastReadAt:readAt,lastSourceUpdateAt:updatedAt,sourceStatus:'fresh'},
+    evidence:{kind:'public-marketdata',eventId:'11111111-1111-1111-1111-111111111111',instrumentId,symbol:'KXBTC15M-SYNTHETIC',
+      sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,sourceUpdatedAt:updatedAt,receivedAt,domCorroboratedSide:'YES'},
+    pairs:[['YES',32,33],['NO',74,75]].map(([side,bid,ask])=>({side,bid,ask,threshold:observation.terms.threshold,condition:'or above',
+      observedAt:updatedAt,provenance:'page-public-feed',thresholdProvenance:'About'}))};
+}
+
+test('validated public feed supplies four independent actual quotes while preserving native selected side and original source time',async()=>{
+  const f=await fixture({feed:{read:feedResult}}),captured=await f.capturePair();
+  assert.equal(captured.status,'captured');assert.equal(captured.observation.selectedSide,'YES');
+  assert.deepEqual(Array.from(captured.observation.pairs,pair=>[pair.side,pair.bid,pair.ask]),[['YES',32,33],['NO',74,75]]);
+  assert.equal(captured.readAt,captured.observation.sourceHealth.lastReadAt);
+  assert.equal(captured.observation.pairs[0].observedAt,'2026-11-14T23:33:59.000Z');
+  assert.equal(captured.observation.sourceHealth.lastSourceUpdateAt,'2026-11-14T23:33:59.000Z');
+  assert.equal(captured.observation.exchangeContractId,'22222222-2222-2222-2222-222222222222');
+  const logged=PublicRecords.sanitize({type:'observation',at:captured.observation.observedAt,observation:captured.observation}).observation;
+  assert.equal(logged.pairs[1].ask,75);assert.equal(logged.pairs[1].quoteEvidence.roundKey,logged.roundKey);
+  assert.equal(f.messages.find(value=>value.type==='collectorDiagnostics').pairedQuoteCount,2);
+});
+
+test('actual public response sanitizer and cache feed the content capture and public log schema without renewing timestamps',async()=>{
+  const Feed=require('../extension/public-quote-feed.js'),now=Date.parse('2026-11-14T23:34:00Z');
+  const eventId='11111111-1111-1111-1111-111111111111',id='22222222-2222-2222-2222-222222222222',symbol='KXBTC15M-SYNTHETIC';
+  const cache=Feed.createCache({now:()=>now,market:Market});
+  const metadata={event:{id:eventId,name:'BTC 15 min · 6:30–6:45 PM EST',urlSlugs:['fixture'],longDescription:about,
+    eventContracts:{'0':{id,eventId,symbol,displayShortName:'$63,713.28 or above',floorStrikeValue:'63713.28',openDate:'2026-11-14T23:30:00Z'}}}};
+  const book={status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:'active',
+    yes_bid_price:'0.32',yes_ask_price:'0.33',no_bid_price:'0.74',no_ask_price:'0.75',updated_at:'2026-11-14T23:33:59Z'}}]};
+  for(const [url,body]of [['https://api.robinhood.com/prediction-markets/v1/events/'+eventId,metadata],
+    ['https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+id,book]]){
+    for(const value of Feed.sanitizeResponse(Feed.classifyRequest(url),body,new Date(now).toISOString()))cache.ingest(value);
+  }
+  const f=await fixture({feed:cache}),capture=await f.capturePair();
+  const logged=PublicRecords.sanitize({type:'observation',at:capture.observation.observedAt,observation:capture.observation}).observation;
+  assert.deepEqual(logged.pairs.map(value=>[value.side,value.bid,value.ask]),[['YES',32,33],['NO',74,75]]);
+  assert.equal(logged.exchangeContractId,id);assert.equal(logged.pairs[1].quoteEvidence.sourceUpdatedAt,'2026-11-14T23:33:59.000Z');
+  f.setNow(now+1000);const repeated=await f.capturePair(2);
+  assert.equal(repeated.observation.pairs[1].observedAt,logged.pairs[1].observedAt);
+  assert.equal(repeated.readAt,'2026-11-14T23:34:01.000Z');
+  f.setNow(now+4000);const stale=await f.capturePair(3);
+  assert.equal(stale.observation.pairs.length,1);assert.equal(stale.observation.pairs[0].provenance,'visible-dom');
+});
+
+test('stale, mismatched, partial or malformed feed evidence leaves direct DOM quotes intact',async()=>{
+  for(const alter of [
+    value=>({...value,status:'unavailable',reason:'stale'}),
+    value=>({...value,evidence:{...value.evidence,sourceUrl:'https://robinhood.com/events/other'}}),
+    value=>({...value,evidence:{...value.evidence,roundKey:'another-round'}}),
+    value=>({...value,evidence:{...value.evidence,receivedAt:'2026-11-14T23:33:50Z'}}),
+    value=>({...value,pairs:[value.pairs[0]]}),
+    value=>({...value,pairs:[value.pairs[0],{...value.pairs[1],ask:null}]}),
+  ]){
+    const f=await fixture({feed:{read:(o,now)=>alter(feedResult(o,now))}}),capture=await f.capturePair();
+    assert.equal(capture.observation.pairs.length,1);assert.equal(capture.observation.pairs[0].provenance,'visible-dom');
+    assert.equal(capture.observation.pairs[0].ask,33);assert.equal(capture.observation.exchangeContractId,null);
+    assert.equal(capture.observation.sourceHealth.sourceStatus,'unknown');
+  }
+});
+
+test('a cached prior-round public book cannot supply the next quarter or retain its opposite side',async()=>{
+  let original;
+  const f=await fixture({feed:{read:(o,now)=>{original??=o;return feedResult(original,now);}}});
+  const prior=(await f.capturePair()).observation;assert.equal(prior.pairs.length,2);
+  f.route('/events/next-quarter');f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));const next=(await f.capturePair(2)).observation;
+  assert.equal(next.pairs.length,1);assert.equal(next.pairs[0].provenance,'visible-dom');
+  const merged=PublicRecords.mergeObservations(prior,next);assert.equal(merged.pairs.length,1);assert.equal(merged.exchangeContractId,null);
+});
+
+test('read-only identity verifies an unowned current event without navigation, publication or storage writes',async()=>{
+  const f=await fixture({owned:false}),before=JSON.stringify(f.state),calls=f.apiCalls.length;
+  const identity=await f.identifyRole();
+  assert.equal(identity.status,'identified');assert.equal(identity.kind,'event');
+  assert.equal(identity.sourceUrl,'https://robinhood.com/events/fixture');assert.equal(identity.generation,'fixture');assert.equal(identity.cycleId,7);
+  assert.equal(identity.observation.terms.provenance,'About');assert.equal(identity.readAt,identity.observation.sourceHealth.lastReadAt);
+  assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),['get','get']);
+  assert.equal(f.messages.length,0);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
+});
+
+test('read-only identity verifies only the dedicated Bitcoin page with its visible public price',async()=>{
+  const f=await fixture({owned:false,url:'https://robinhood.com/crypto/BTC?applink=synthetic',title:'Bitcoin',spotPrice:'$64,123.45'});
+  const calls=f.apiCalls.length,before=JSON.stringify(f.state),identity=await f.identifyRole();
+  assert.equal(identity.status,'identified');assert.equal(identity.kind,'spot');
+  assert.equal(identity.sourceUrl,'https://robinhood.com/crypto/BTC');assert.equal(identity.spot.price,'$64,123.45');
+  assert.equal(identity.spot.sourceStatus,'unknown');assert.equal(identity.spot.lastSourceUpdateAt,null);
+  assert.equal(identity.readAt,identity.spot.lastReadAt);assert.equal(identity.readAt,identity.spot.observedAt);
+  assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),['get','get']);assert.equal(f.messages.length,0);
+});
+
+test('identity rejects unrelated, incomplete, foreign and hub pages without actions',async()=>{
+  for(const options of [
+    {title:'Will Bitcoin reach a new high today?'},{about:'Settlement terms unavailable'},
+    {url:'https://robinhood.com/crypto/BTC',title:'Ethereum',spotPrice:'$64,123.45'},
+    {url:'https://robinhood.com/crypto/BTC',title:'Bitcoin'},
+    {url:'https://other.example/events/fixture'},
+    {url:'https://robinhood.com/prediction-markets',hubLinks:[hubLink('https://robinhood.com/prediction-markets?category=synthetic-btc')]},
+  ]){
+    const f=await fixture({owned:false,...options}),calls=f.apiCalls.length,before=JSON.stringify(f.state);
+    assert.equal((await f.identifyRole()).status,'unavailable');
+    assert.equal(JSON.stringify(f.state),before);assert.ok(f.apiCalls.slice(calls).every(value=>value==='get'));
+    assert.equal(f.messages.length,0);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
+  }
+});
+
+test('identity requires enabled state before and after reading and rejects changed routes and sessions',async()=>{
+  const disabled=await fixture({owned:false,state:{enabled:false}}),before=disabled.apiCalls.length;
+  assert.equal((await disabled.identifyRole()).status,'inactive');assert.deepEqual(disabled.apiCalls.slice(before),['get']);
+  for(const [change,status]of [
+    [f=>{f.state.enabled=false;},'inactive'],[f=>{f.state.collectorCommandId++;},'inactive'],
+    [f=>f.route('/events/other'),'unavailable'],[f=>f.route('/events/fixture?view=changed'),'unavailable'],
+  ]){
+    const f=await fixture({owned:false}),get=f.chrome.storage.local.get;let reads=0;
+    f.chrome.storage.local.get=async keys=>{if(++reads===2)change(f);return get(keys);};
+    const calls=f.apiCalls.length;
+    assert.equal((await f.identifyRole()).status,status);assert.deepEqual(f.apiCalls.slice(calls),['get','get']);
+    assert.equal(f.messages.length,0);assert.equal(f.clicks(),0);assert.equal(f.navigations.length,0);
+  }
+});
+
+test('expired identity is recovery-only and existing catch-up verifies a fresh destination before publication',async()=>{
+  let owned=false;
+  const f=await fixture({owned:false,now:Date.parse('2026-11-14T23:45:05Z'),currentControl:true});
+  const calls=f.apiCalls.length,identity=await f.identifyRole();
+  assert.equal(identity.status,'identified');assert.equal(identity.recoveryOnly,true);assert.equal(identity.observation.pairs.length,0);
+  assert.equal(identity.observation.sourceHealth.sourceStatus,'missing');assert.equal(identity.observation.terms.provenance,'About');
+  assert.equal(f.clicks(),0);assert.equal(f.messages.length,0);assert.deepEqual(f.apiCalls.slice(calls),['get','get']);
+  const send=f.chrome.runtime.sendMessage;f.chrome.runtime.sendMessage=message=>message.type==='checkTab'?Promise.resolve(owned):send(message);
+  owned=true;await f.capturePair();assert.equal(f.clicks(),1);
+  assert.equal(f.messages.some(value=>value.type==='observation'),false);
+  f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));const current=await f.capturePair(2);
+  assert.equal(current.status,'captured');assert.equal(current.observation.window.start,'2026-11-14T23:45:00.000Z');
+  assert.equal((await f.identifyRole()).recoveryOnly,undefined);
+});
+
+test('identity rejects foreign senders and handles read or reply faults without storage writes',async()=>{
+  const f=await fixture({owned:false}),request={type:'identifyObserverRole',generation:'fixture',cycleId:7},calls=f.apiCalls.length;
+  assert.equal(f.receive(request,()=>assert.fail('foreign reply'),{id:'another-extension'}),false);
+  assert.deepEqual(f.apiCalls.slice(calls),[]);
+  f.receive(request,()=>{throw Error('synthetic reply failure');});await f.flush();
+  f.receive(request,()=>Promise.reject(Error('synthetic rejected reply')));await f.flush();
+  assert.ok(f.apiCalls.slice(calls).every(value=>value==='get'));assert.equal(f.messages.length,0);
+  const fault=await fixture({owned:false,readFault:true}),faultCalls=fault.apiCalls.length;
+  assert.equal((await fault.identifyRole()).status,'unavailable');assert.deepEqual(fault.apiCalls.slice(faultCalls),['get']);
+  const invalid=await fixture({owned:false}),invalidCalls=invalid.apiCalls.length;invalid.invalidate('get');
+  assert.equal((await invalid.identifyRole()).status,'context_invalidated');assert.deepEqual(invalid.apiCalls.slice(invalidCalls),['get']);
+});
 
 test('actual collector reads nested selected quotes and derives a missing date from About', async () => {
   const f = await fixture();

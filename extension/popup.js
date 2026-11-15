@@ -91,6 +91,15 @@ if (globalThis.chrome?.storage) {
       && /^BTC 15 min · /.test(o?.title || '') && !!o?.terms
       && Date.parse(o.window?.start)<=now && now<Date.parse(o.window?.end);
   }
+  function currentObservationBound(observation) {
+    const binding=state.observationBinding,now=Date.now();
+    const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end),captured=Date.parse(observation?.observedAt);
+    return state.enabled===true&&Number.isSafeInteger(state.collectorCommandId)&&Number.isInteger(state.eventTabId)
+      &&binding?.collectorCommandId===state.collectorCommandId&&binding.eventTabId===state.eventTabId
+      &&binding.sourceUrl===observation?.sourceUrl&&binding.roundKey===observation?.roundKey
+      &&/^BTC 15 min · /.test(observation?.title||'')&&!!observation?.terms&&!observation.conflicts.length
+      &&start<=now&&now<end&&start<=captured&&captured<=now;
+  }
   function actionProposals(){
     if(!globalThis.Proposals)return null;
     let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
@@ -199,7 +208,8 @@ if (globalThis.chrome?.storage) {
     const issued = providerStatus?.lastForecast;
     const localMatch = issued && issued.roundKey === observation?.roundKey
       && (issued.contractFingerprint||PublicRecords.contractFingerprint(issued.inputObservation)) === PublicRecords.contractFingerprint(observation);
-    const marketReady=currentMarketReady(),findingMarket=state.enabled===true && !marketReady;
+    const marketReady=currentMarketReady(),quoteDisplayBound=currentObservationBound(observation);
+    const findingMarket=state.enabled===true&&!quoteDisplayBound;
     const valid = !pendingJevAction && !stopRequested && marketReady && providerStatus?.running && providerStatus?.configured
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.liveUsable
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
@@ -356,22 +366,22 @@ if (globalThis.chrome?.storage) {
     const selected = status.selectedQuote;
     setText('spotPrice', status.spotContext?.price || 'Unavailable');
     setText('targetPrice', status.threshold ? `$${status.threshold}` : 'Unavailable');
-    const displayQuotes=marketReady?globalThis.Estimates?.quoteScenarios(observation,Date.now(),{maxAgeMs:5000,preferImpliedWhenStale:true}) || {}:{};
+    const displayQuotes={};
     for (const side of ['YES','NO']) {
-      const pair = displayQuotes[side];
+      const quote=liveQuotes[side],captured=Date.parse(quote?.observedAt);
+      const pair=quoteDisplayBound&&captured>=Date.parse(observation.window.start)
+        &&captured<Date.parse(observation.window.end)&&captured<=Date.now()?quote:null;
+      if(pair)displayQuotes[side]=pair;
       setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
       setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
-      const q=liveQuotes[side];
-      setText(side.toLowerCase()+'QuoteStatus',!marketReady?'Refreshing current market; earlier readings remain in history.':pair?.implied
-        ? `Implied estimate from ${pair.sourceSide} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance} · not observed/executable; fees and liquidity unknown`
-        :q?.observedAt
-        ? `Quote capture ${q.status} · ${ageLabel(q.observedAt)} · ${q.observedAt} · ${q.provenance==='visible-dom'?'observed DOM':'legacy observation'}`
-        : 'Quote unavailable; no fresh conflict-free source for an implied estimate');
+      setText(side.toLowerCase()+'QuoteStatus',!quoteDisplayBound?'Refreshing current market; earlier readings remain in history.':pair
+        ? `Quote capture ${pair.status} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance==='page-public-feed'?'Robinhood public feed · page corroborated':pair.provenance==='visible-dom'?'observed DOM':'legacy observation'}. Event source ${eventSource.status} · last update ${eventSource.update}.`
+        : `No actual ${side} quote captured for this market.`);
     }
-    const liveSelected=selected&&liveQuotes[selected.side]?.status==='fresh'?selected:null;
-    setText('quote', !marketReady?'Refreshing current market.':liveSelected
+    const liveSelected=selected&&displayQuotes[selected.side]?.status==='fresh'?selected:null;
+    setText('quote', !quoteDisplayBound?'Refreshing current market.':liveSelected
       ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
-      : liveQuotes.YES?.status==='fresh'&&liveQuotes.NO?.status==='fresh'
+      : displayQuotes.YES?.status==='fresh'&&displayQuotes.NO?.status==='fresh'
         ? 'Both YES and NO quotes observed; no single selected side.'
         : 'No fresh side selected; retained quotes are labeled with their age.');
     setText('quoteContextStatus',companion?.capabilities?.currentQuoteEstimates
@@ -585,7 +595,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold']).then(value => {
     state = value;
     stateLoaded=true;
     render();
@@ -768,7 +778,7 @@ if (globalThis.chrome?.storage) {
     try {
       const current = await chrome.storage.local.get(['eventTabId', 'spotTabId']);
       if (generation !== activationGeneration) return;
-      await chrome.storage.local.set({collectorCommandId:id,collectorReadyCommandId:null});
+      await chrome.storage.local.set({collectorCommandId:id,collectorReadyCommandId:null,observationBinding:null});
       if (generation !== activationGeneration) return;
       async function ensureTab(id, url) {
         if (id) {

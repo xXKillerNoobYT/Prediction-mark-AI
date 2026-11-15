@@ -3,6 +3,7 @@
   const FEE_CENTS = 2;
   const MARGIN_CENTS = 3;
   const Market=typeof module!=='undefined'?require('./market.js'):root.Market;
+  const PublicRecords=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
 
   // Use the model number's canonical decimal form so whole-cent boundaries do
   // not slip a cent because 0.58 * 100 is a binary floating-point approximation.
@@ -35,13 +36,20 @@
     const maxAgeMs=Number.isInteger(options.maxAgeMs)&&options.maxAgeMs>0&&options.maxAgeMs<=30000?options.maxAgeMs:30000;
     const identity=Market.roundKey(o.window,o.threshold,o.sourceUrl);
     const identityValid=!!identity&&(!o.roundKey||o.roundKey===identity);
+    let verifiedFeed=null;
+    if(o.pairs?.some(pair=>pair?.provenance==='page-public-feed')){
+      try{verifiedFeed=PublicRecords?.sanitizeObservation(o);}catch{}
+    }
     for(const side of ['YES','NO']) {
       const pair=Array.isArray(o.pairs)?originalPair(o,side):null;
       if(!pair){result[side]=null;continue;}
       const observedAt=pair.observedAt || o.observedAt,time=Date.parse(observedAt);
       const valid=identityValid&&Market.normalizeThreshold(pair.threshold)===Market.normalizeThreshold(o.threshold)
         &&end-start===900000&&start<=time&&time<=asOfMs&&asOfMs<end&&!o.conflicts?.length
-        &&[undefined,'visible-dom','legacy-observation'].includes(pair.provenance);
+        &&([undefined,'visible-dom','legacy-observation'].includes(pair.provenance)
+          ||pair.provenance==='page-public-feed'&&!verifiedFeed?.conflicts?.length
+            &&verifiedFeed?.pairs.some(value=>value.side===side&&value.provenance==='page-public-feed'
+              &&value.observedAt===observedAt&&value.bid===pair.bid&&value.ask===pair.ask));
       const fresh=valid&&asOfMs-time<maxAgeMs;
       result[side]={bid:pair.bid,ask:pair.ask,observedAt,fresh,stale:valid&&!fresh,implied:false,sourceSide:side,provenance:pair.provenance || 'legacy-observation'};
     }
