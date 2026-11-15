@@ -4,123 +4,42 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const Market = require('../extension/market.js');
+const os = require('node:os');
+const {sanitize, snapshot} = require('../extension/public-records.js');
+const ExportData = require('../extension/export-data.js');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
 const WRITE_ROUTES = ['/records', '/decisions', '/collector'];
-const RECORD_TYPES = new Set([
-  'observation', 'spot', 'signal', 'acknowledgment', 'user_reported_outcome', 'review',
-]);
 
-function timestamp(value) {
-  if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
-    throw Error('invalid timestamp');
+function resolveLogFile(repositoryRoot = path.join(os.homedir(), 'GitHub', 'Prediction-mark-AI')) {
+  if (typeof repositoryRoot !== 'string' || !path.isAbsolute(repositoryRoot)
+    || repositoryRoot.startsWith('\\\\')) throw Error('invalid repository root');
+  const root = fs.realpathSync(repositoryRoot);
+  if (path.basename(root).toLowerCase() !== 'prediction-mark-ai'
+    || !fs.existsSync(path.join(root, '.git'))
+    || !fs.statSync(path.join(root, '.git')).isDirectory()
+    || !fs.existsSync(path.join(root, 'README.md'))) {
+    throw Error('log destination must be the original project repository');
   }
-  return new Date(value).toISOString();
+  return path.join(root, 'runtime', 'records.jsonl');
 }
 
-function validWindow(window) {
-  if (!window || Date.parse(window.end) - Date.parse(window.start) !== 900000) return null;
-  return {start:timestamp(window.start), end:timestamp(window.end)};
-}
-
-function sanitizeSpot(spot) {
-  if (!spot || !/^\$[\d,]+(?:\.\d{2})?$/.test(spot.price || '')) return null;
-  try {
-    return {price:spot.price, observedAt:timestamp(spot.observedAt)};
-  } catch {
-    return null;
-  }
-}
-
-function publicStrings(values, pattern) {
-  return Array.isArray(values)
-    ? [...new Set(values.filter(value => typeof value === 'string'
-      && value.length <= 120 && pattern.test(value)))].slice(0, 2)
-    : [];
-}
-
-function sanitizeObservation(observation) {
-  const o = observation;
-  if (!o || !/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+$/.test(o.sourceUrl)) {
-    throw Error('invalid event URL');
-  }
-  const window = validWindow(o.window);
-  const title = typeof o.title === 'string' && o.title.length < 100 ? o.title : null;
-  let terms = null;
-  if (o.terms && /^[\d,]+\.\d{2}$/.test(o.terms.threshold || '')
-    && typeof o.terms.condition === 'string' && o.terms.condition.length < 1500) {
-    const question = `Will the price of Bitcoin be at or above the $${o.terms.threshold} target price? `;
-    terms = Market.parseAbout(question + o.terms.condition, title, window);
-  }
-  const pairs = [];
-  const conflicts = [];
-  for (const pair of Array.isArray(o.pairs) ? o.pairs.slice(0, 8) : []) {
-    if (!pair || !['YES', 'NO'].includes(pair.side)) continue;
-    const label = `${pair.side === 'YES' ? 'Yes' : 'No'} · $${pair.threshold} ${pair.condition}`;
-    const parsed = Market.quotePair(label, `Bid ${pair.bid}¢ · Ask ${pair.ask}¢`);
-    if (!parsed) continue;
-    if (terms && parsed.threshold !== terms.threshold) {
-      conflicts.push('Quote threshold conflicts with About');
-      continue;
-    }
-    const existing = pairs.find(value => value.side === parsed.side);
-    if (existing && (existing.bid !== parsed.bid || existing.ask !== parsed.ask
-      || existing.threshold !== parsed.threshold)) conflicts.push('Conflicting quotes for one side');
-    if (!existing) pairs.push({...parsed,
-      thresholdProvenance: pair.thresholdProvenance === 'About' && terms ? 'About' : 'quote'});
-  }
-  const thresholds = [...new Set(pairs.map(pair => pair.threshold))];
-  const threshold = terms?.threshold || (thresholds.length === 1 ? thresholds[0] : null);
-  return {
-    sourceUrl:o.sourceUrl,
-    eventId:o.sourceUrl.split('/').pop(),
-    observedAt:timestamp(o.observedAt),
-    title,
-    window,
-    terms,
-    threshold,
-    thresholdProvenance:terms ? 'About' : threshold ? 'quote' : null,
-    roundKey:Market.roundKey(window, threshold, o.sourceUrl),
-    exchangeContractId:null,
-    labels:publicStrings(o.labels, /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/),
-    quotes:publicStrings(o.quotes, /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/),
-    pairs:conflicts.length ? [] : pairs,
-    spotContext:sanitizeSpot(o.spotContext),
-    conflicts:[...new Set(conflicts)],
-    unknownGaps:[
-      ...(!terms ? ['Settlement rules not verified'] : []),
-      'Exchange contract identifier unknown',
-      'Actual fees and outcome forecast unknown',
-    ],
-  };
-}
-
-function sanitize(record) {
-  if (!record || !RECORD_TYPES.has(record.type)) throw Error('invalid record');
-  const out = {type:record.type, at:timestamp(record.at)};
-  if (record.type === 'observation') {
-    out.observation = sanitizeObservation(record.observation);
-  } else if (record.type === 'spot') {
-    out.spot = sanitizeSpot(record.spot);
-    if (!out.spot) throw Error('invalid spot');
-  } else if (record.type === 'signal') {
-    if (record.action !== 'WAIT') throw Error('only WAIT is enabled');
-    out.action = 'WAIT';
-    out.method = 'deterministic hold';
-    if (/^[a-f0-9]{64}$/.test(record.reference || '')) out.reference = record.reference;
-  } else {
-    if (!/^[a-f0-9]{64}$/.test(record.reference || '')) throw Error('invalid reference');
-    out.reference = record.reference;
-    if (record.type === 'user_reported_outcome') {
-      if (!['win', 'loss', 'unknown'].includes(record.outcome)) throw Error('invalid outcome');
-      out.outcome = record.outcome;
-      out.evidence = 'user_reported';
+function recordedExport(logFile, now) {
+  const records = [];
+  let skippedRecordCount = 0;
+  if (fs.existsSync(logFile)) {
+    if (fs.statSync(logFile).size > MAX_LOG_BYTES) throw Error('log too large');
+    for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      try { records.push(JSON.parse(line)); }
+      catch { skippedRecordCount++; }
     }
   }
-  return out;
+  return ExportData.bundle(records, 'companion_recorded_log', new Date(now).toISOString(), {
+    skippedRecordCount, logDestination:logFile,
+  });
 }
 
 function parseDecision(data) {
@@ -143,53 +62,12 @@ function parseDecision(data) {
   };
 }
 
-function snapshot(latest, latestSpot, stopped, logStatus, now) {
-  const spot = latestSpot || latest?.spotContext || null;
-  const spotAgeMs = spot ? now - Date.parse(spot.observedAt) : null;
-  const spotFresh = spotAgeMs !== null && spotAgeMs >= 0 && spotAgeMs < 30000;
-  if (!latest) return {
-    status:'unavailable', usable:false, collector:stopped ? 'stopped' : 'unknown',
-    spotContext:spot, spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
-    spotAgeMs, logStatus, missing:['event', 'window', 'threshold', 'selected quote'],
-  };
-  const ageMs = now - Date.parse(latest.observedAt);
-  const end = Date.parse(latest.window?.end);
-  const start = Date.parse(latest.window?.start);
-  const expiry = Math.min(Date.parse(latest.observedAt) + 30000,
-    Number.isFinite(end) ? end : Infinity);
-  const timely = ageMs >= 0 && ageMs < 30000 && now >= start && now < end
-    && Date.parse(latest.observedAt) >= start;
-  const selected = latest.pairs.length === 1 ? latest.pairs[0] : null;
-  const missing = [
-    ...(!latest.window ? ['window'] : []),
-    ...(!latest.threshold ? ['threshold'] : []),
-    ...(!selected ? ['selected quote'] : []),
-    ...(!latest.terms ? ['settlement terms'] : []),
-    ...(!spotFresh ? ['fresh spot'] : []),
-    ...latest.conflicts,
-  ];
-  const usable = timely && !stopped && missing.length === 0;
-  return {
-    status:stopped ? 'unavailable' : !timely ? 'stale' : missing.length ? 'incomplete' : 'fresh',
-    usable,
-    collector:stopped ? 'stopped' : timely ? 'recent' : 'unconfirmed',
-    observedAt:latest.observedAt, ageMs, expiresAt:new Date(expiry).toISOString(),
-    eventUrl:latest.sourceUrl, window:latest.window,
-    threshold:latest.threshold, thresholdProvenance:latest.thresholdProvenance,
-    selectedQuote:selected, terms:latest.terms,
-    roundKey:latest.roundKey, exchangeContractId:null,
-    spotContext:spot, spotAgeMs,
-    spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
-    logStatus, missing,
-  };
-}
-
 function remember(set, value) {
   set.add(value);
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
-function createServer({extensionId, logFile, providerEnabled = false, providerKey = '',
+function createServer({extensionId, logFile = resolveLogFile(), providerEnabled = false, providerKey = '',
   fetchImpl, now = Date.now}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
   const origin = `chrome-extension://${extensionId}`;
@@ -200,6 +78,7 @@ function createServer({extensionId, logFile, providerEnabled = false, providerKe
   let collectorStopped = false;
   let collectorPhase = 'waiting';
   let collectorPhaseAt = null;
+  let lastCommandId = 0;
   let logStatus = 'unknown';
   const decide = require('./jev.cjs').createAdapter({
     enabled:providerEnabled, key:providerKey, fetchImpl,
@@ -217,7 +96,13 @@ function createServer({extensionId, logFile, providerEnabled = false, providerKe
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
-        collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt});
+        collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
+        logDestination:logFile, providerState:'not_connected'});
+    }
+    if (req.method === 'GET' && req.url === '/export'
+      && (!req.headers.origin || req.headers.origin === origin)) {
+      try { return reply(200, recordedExport(logFile, now())); }
+      catch { return reply(503, {error:'recorded export unavailable'}); }
     }
     if (req.headers.origin !== origin) return reply(403, {error:'forbidden'});
     const requestedHeaders = req.headers['access-control-request-headers'];
@@ -248,6 +133,13 @@ function createServer({extensionId, logFile, providerEnabled = false, providerKe
         const incoming = JSON.parse(body);
         if (req.url === '/collector') {
           if (typeof incoming?.active === 'boolean') {
+            if (incoming.commandId !== undefined) {
+              if (!Number.isSafeInteger(incoming.commandId) || incoming.commandId < 1) throw Error('invalid command');
+              if (incoming.commandId <= lastCommandId) return reply(200, {status:'superseded'});
+              lastCommandId = incoming.commandId;
+            } else if (lastCommandId) {
+              return reply(409, {error:'command ID required'});
+            }
             collectorStopped = !incoming.active;
             collectorPhase = collectorStopped ? 'stopped' : 'waiting';
           } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed'].includes(incoming?.status)) {
@@ -305,9 +197,11 @@ function createServer({extensionId, logFile, providerEnabled = false, providerKe
 
 if (require.main === module) {
   try {
+    const args = process.argv.slice(2);
+    if (args.length && (args.length !== 2 || args[0] !== '--repo-root')) throw Error('invalid option');
     createServer({
       extensionId:process.env.EXTENSION_ID,
-      logFile:path.join(__dirname, '..', 'runtime', 'records.jsonl'),
+      logFile:resolveLogFile(args[1]),
     }).listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
   } catch {
     console.error('Invalid companion configuration');
@@ -315,4 +209,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = {sanitize, parseDecision, createServer, snapshot};
+module.exports = {sanitize, parseDecision, createServer, snapshot, resolveLogFile, recordedExport};

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "BTC Market Observer",
-  "version": "0.1.0",
-  "description": "Read-only BTC event observation with a local WAIT display.",
+  "version": "0.2.0",
+  "description": "Read-only BTC event status and local public-record exports.",
   "permissions": ["storage"],
   "host_permissions": ["https://robinhood.com/*", "http://127.0.0.1:8765/*"],
   "background": {"service_worker": "background.js"},

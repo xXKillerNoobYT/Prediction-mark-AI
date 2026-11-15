@@ -1,9 +1,12 @@
 'use strict';
 const {parseDecision} = require('./server.cjs');
+const {sanitizeSpot} = require('../extension/public-records.js');
 function decisionRequest(observation) {
   const window = observation?.window;
+  const start = Date.parse(window?.start), end = Date.parse(window?.end);
+  const validWindow = Number.isFinite(start) && end - start === 900000;
   const quotes = Array.isArray(observation?.quotes) ? observation.quotes.filter(q => typeof q === 'string' && /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(q)).slice(0,2) : [];
-  return {model:'~typesafe/jev-latest',state:{windowStart:window?.start || null,windowEnd:window?.end || null,quotes,spotContext:observation?.spotContext || null,unknownGaps:['Settlement rules not verified','Actual fees and probability edge unknown','Entry hold active']},questions:{action:{type:'choice',instructions:'Choose WAIT while the entry hold is active or evidence is missing. Do not infer a win probability.',criteria:{WAIT:'Entry hold or missing evidence',YES:'Only if a supported forecast and costs support yes',NO:'Only if a supported forecast and costs support no'}}}};
+  return {model:'~typesafe/jev-latest',state:{windowStart:validWindow ? new Date(start).toISOString() : null,windowEnd:validWindow ? new Date(end).toISOString() : null,quotes,spotContext:sanitizeSpot(observation?.spotContext),unknownGaps:['Settlement rules not verified','Actual fees and probability edge unknown','Entry hold active']},questions:{action:{type:'choice',instructions:'Choose WAIT while the entry hold is active or evidence is missing. Do not infer a win probability.',criteria:{WAIT:'Entry hold or missing evidence',YES:'Only if a supported forecast and costs support yes',NO:'Only if a supported forecast and costs support no'}}}};
 }
 async function offlineDecision(observation, mockProvider) {
   if (typeof mockProvider !== 'function') throw Error('offline mock required');

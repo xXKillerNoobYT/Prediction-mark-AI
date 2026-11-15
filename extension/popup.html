@@ -8,7 +8,22 @@
 <body>
   <main>
     <h1>BTC observer</h1>
-    <div id="signal" class="signal">WAIT · 1/10 · —</div>
+    <div id="signal" class="signal">No prediction</div>
+    <p id="provider">Provider not connected</p>
+    <p id="entryGate">Entry hold active</p>
+    <section aria-label="Current public market status" class="status">
+      <h2 id="event">Current BTC event unavailable</h2>
+      <p id="eventUrl" class="path">Event URL unavailable</p>
+      <p id="window">Verified UTC window unavailable</p>
+      <p id="quote">Selected quote unavailable</p>
+      <p id="observed">Observation unavailable</p>
+      <p id="spot">BTC spot context unavailable</p>
+      <p id="missing">Missing public fields: event, window, quote, spot</p>
+      <p id="collector">Collector waiting</p>
+      <p id="log">Log status unknown</p>
+      <p id="companionState">Companion reachability unknown</p>
+      <p id="logDestination" class="path">Repository log destination unverified</p>
+    </section>
     <button id="activate">Find BTC event</button>
     <button id="stop">Stop observing</button>
     <p>
@@ -17,18 +32,20 @@
       <button id="saveInterval">Apply</button>
       <span id="intervalStatus" role="status"></span>
     </p>
+    <section aria-label="Local public record export">
+      <button id="exportJsonl">Export JSONL</button>
+      <button id="exportCsv">Export CSV</button>
+      <p id="exportStatus" role="status">Local files. Recorded log preferred; last-20 fallback is labeled.</p>
+    </section>
     <details>
       <summary>Reason</summary>
-      <p id="reason">Entry hold is active. Probability edge and actual fees are unknown.</p>
-      <p id="window">Waiting for a verified event window.</p>
-      <p id="spot"></p>
-      <p id="log">Log status unknown</p>
-      <p id="collector">Collector waiting</p>
+      <p id="reason">No forecast provider is connected. The entry hold remains active.</p>
     </details>
-    <p id="observed">Observation unavailable.</p>
     <p class="notice">Quantity: at most one contract. No orders are placed or prepared.</p>
   </main>
   <script src="market.js"></script>
+  <script src="public-records.js"></script>
+  <script src="export-data.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

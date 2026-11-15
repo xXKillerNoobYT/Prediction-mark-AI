@@ -1,46 +1,56 @@
-# Run the BTC collector core
+# Run the BTC observer and local exports
 
-Run `JEV-EXTENSION-20261114-01`. Root owns independent review, the authorized Edge installation, and live acceptance. The builder has not installed the extension or operated Edge for this slice. The existing entry hold remains active and the popup displays WAIT. The installed-core companion always starts with its provider disabled and does not read a provider key.
+Run `JEV-EXTENSION-20261114-02` adds local exports and visible popup status to the reviewed collector core. Root independently verified the earlier core's 25 tests and seven syntax checks. This run needs independent review of its own frozen commit. Desktop installation, real browser downloads, live snapshot freshness, live rollover, and sustained hidden-tab cadence remain NOT_RUN. The builder did not operate a browser in this run.
 
-## Start the local companion
+The popup says **No prediction** while the provider is disconnected. The entry hold remains visible. Stored deterministic hold records are not model predictions. The companion starts with its provider disabled, reads no provider key, and performs no paid requests.
 
-1. After independent review, load the `extension/` directory as an unpacked Edge extension through the authorized installation workflow.
-2. Copy its public extension ID into `EXTENSION_ID` in the terminal environment.
-3. Run `node companion/server.cjs` from this repository. It binds only to `127.0.0.1:8765`. No daemon or scheduled service is installed.
-4. Open the extension popup and select **Find BTC event**. It creates or reuses its own event and BTC spot tabs. It leaves unrelated tabs alone.
-5. Read the public snapshot with `Invoke-RestMethod 'http://127.0.0.1:8765/snapshot'`. This endpoint is a JSON API, separate from the blocked local HTML preview.
+## Start the companion at the original repository
 
-Local reads need no secret or Origin header. Writes require the configured extension Origin, the exact loopback Host, JSON, and the custom request header. Foreign browser Origins are rejected. The extension needs storage and the declared host access; it does not request the broad tabs permission.
+1. Complete independent review and the authorized installation workflow through the existing owner. Existing browser-verification blocks must be resolved without a bypass before another installation attempt.
+2. Set `EXTENSION_ID` in the terminal environment to the installed extension's public ID.
+3. Run `node companion/server.cjs` from the original repository. The server binds only to `127.0.0.1:8765`; it installs no service or schedule.
+4. If the repository is outside the default location, use `node companion/server.cjs --repo-root "C:/path/to/Prediction-mark-AI"`.
+5. Select **Find BTC event** in the extension popup. It creates or reuses its owned BTC event and spot tabs. Overlapping activation clicks are coalesced. Stop cancels an activation that is still waiting for tab creation or a companion response.
 
-## Read snapshot availability
+The default repository root is the user profile's `GitHub/Prediction-mark-AI` directory. An explicit root must be an absolute local project directory with Git metadata and its README. The log is always `<resolved repository root>/runtime/records.jsonl`. Neither the installed extension's location nor the terminal's working directory determines that destination. Browser Downloads is only an export destination, never the authoritative runtime log. The resolved log path appears locally in the popup, snapshot, and export metadata. It is excluded from provider input.
 
-The API returns the event URL, verified UTC window, threshold and provenance, selected-side bid and ask, normalized About terms, public round key, BTC spot context, observation times, age, expiry, missing fields, collector phase, and log status. The opaque exchange instrument ID remains unknown. BTC spot is context and is not the settlement feed.
+Local API reads require no credential. Writes require the configured extension Origin, exact loopback Host, JSON, and the custom request header. Foreign browser Origins are rejected. `--repo-root` is a local startup option; API requests cannot select a file path. The extension adds no downloads, tabs, or screenshot permission. Its only named permission remains storage.
 
-`unavailable` means there is no event observation or the collector was explicitly stopped. `stale` means the event window or thirty-second quote lifetime expired. `incomplete` means the observation is recent but a required field is missing or conflicting. Only `fresh` with `usable: true` has all required public fields. A fresh snapshot is not an entry recommendation. Spot freshness is reported separately.
+## Read public status
 
-The companion starts without a cached event after restart. A late observation or phase notification cannot undo **Stop observing**. Only explicit activation resumes it. Collector state describes received observations, not a process-liveness guarantee. A stopped collector retains its last numbers with unavailable status.
+The compact popup shows the current event and UTC window, selected side and bid/ask, threshold, BTC context, observation age, missing public fields, collector state, provider state, and expected or resolved repository log destination. These fields are visible outside **Reason**. A saved `Recording` value is labeled **Last write report**. Companion reachability is shown separately with its last-check timestamp, so an old write report cannot imply current connectivity.
 
-## Set observation cadence
+Read the JSON snapshot with `Invoke-RestMethod 'http://127.0.0.1:8765/snapshot'`. It includes normalized About terms and provenance, public round key, collector phase, log status, ages, and expiry. The opaque exchange instrument ID remains unknown. BTC spot is context and is not the settlement feed.
 
-The popup persists an integer interval from 1 through 60 seconds. The default is five seconds. The collector uses one timer. It switches to one second during the final minute of a verified round and for up to sixty seconds after its cutoff. Verifying the next current window restores the configured interval. Sixty-second polling still expires quotes after thirty seconds.
+`unavailable` means there is no event observation or the collector is explicitly stopped. `stale` means the window or thirty-second quote lifetime expired. `incomplete` means the observation is recent but a required field is missing or conflicting. Only `fresh` with `usable: true` has all required public fields. A fresh snapshot is not an entry recommendation. Spot freshness is reported separately. A late observation, status message, or superseded activation command cannot clear Stop.
 
-The collector attempts the exact observed **View current event** control before recovery reloads. Recovery is limited to its owned event tab, at least fifteen seconds between reloads, and at most three reloads per transition. Exhaustion reports `recovery_failed` and backs off to at least sixty seconds. Stop overrides burst and recovery. A new explicit activation starts a new recovery attempt; its previous public observations remain in history.
+## Export local records
 
-## Inspect records and checks
+Select **Export JSONL** or **Export CSV**. The popup first requests the available companion repository log. This log may span process restarts, but does not establish full experiment coverage. Every row is re-sanitized through the same public-record schema used for collection. Invalid or unsupported records are skipped and counted. Public observation, spot, deterministic hold, reference, and explicitly user-reported outcome records retain their recorded timestamps and evidence labels. No outcomes are generated by exporting.
 
-Sanitized append-only records go to ignored `runtime/records.jsonl`. The log stops accepting writes at 10 MiB and reports unavailable rather than overwriting records. Snapshot reception continues if logging fails. The extension retains at most twenty snapshots; companion duplicate and signal-reference indexes retain at most one thousand entries. Outcome references are checked within the current companion run and are not reconstructed after restart. There is no outcome-entry UI in this core.
+If the companion export cannot be retrieved or validated, the popup exports only the last twenty retained snapshots. The filename, popup result, JSONL metadata, and CSV coverage column all identify `last_20_snapshots`. This fallback is never called a full session. Its resolved log destination is unverified. Empty exports retain metadata with zero records.
 
-Run `node --test test/*.test.cjs`. The suite includes synthetic nested-DOM collector checks, fake-clock burst and timer checks, HTTP snapshot tests, redaction, stop races, expiry, and a mocked provider. Synthetic fixtures do not prove live Edge behavior.
+JSONL begins with an `export_metadata` line, followed by sanitized records. CSV has one record per row with stable columns and repeated coverage metadata. Both formats include schema version `btc-public-records/v1`, generated UTC time, record and observation counts, recorded time range, skipped and dropped counts, partial-record-set status, and local log provenance. CSV quotes embedded commas and quotes and protects formula-leading text. Provider state and absence of model predictions remain explicit. Export files are local browser download requests; actual file saving is not proven by offline tests.
 
-The dormant experimental recommendation function compares separately supplied YES and NO forecasts with method, version, and assumptions. Strength is a heuristic, not a win probability. Six is a watch; seven or above can qualify subject to the other gates. No outcome forecasting method is connected in the installed core. Jev action confidence is not an outcome probability. The two-cent opening and closing fees in scenario math are hypothetical; entry60 to exit70 yields6 cents after those assumptions.
+`GET http://127.0.0.1:8765/export` returns the sanitized JSON bundle used by both formats. It reads only the companion's configured log. It does not accept arbitrary file paths or remote URLs. User paths in export metadata are local provenance and must not be copied into future provider input.
 
-## Remaining acceptance and next slice
+## Preserve cadence and records
 
-- [100%] Implement collector, snapshot API, cadence, and bounded recovery.
-- [100%] Verify offline behavior with deterministic tests and syntax checks.
-- [0%] Independent review of the frozen commit.
-- [0%] Root-owned Edge installation and live snapshot freshness and rollover verification.
+The popup persists an integer interval from 1 through 60 seconds, default five. The collector uses one timer and bursts at one second in the final verified minute and for at most sixty seconds after cutoff. A verified next window restores the configured cadence. Quotes still expire after thirty seconds even with a sixty-second interval.
 
-Visual HTML preview is NOT_RUN. Browser Use rejected the `file:` URL under its URL security policy with the reason "The requested URL protocol is not allowed. Allowed protocols: http:, https:." It prohibited alternate routes to achieve that preview. The builder did not retry or route around the denial. This was not an automatic approval-review rejection.
+The collector attempts the exact observed **View current event** control before recovery reloads. Only its owned event tab is eligible. Recovery has at least fifteen seconds between reloads and at most three reloads per transition, then reports `recovery_failed` and backs off to at least sixty seconds. Stop overrides cadence, burst, recovery, and an in-flight activation. A new explicit activation starts another bounded attempt.
 
-The immediate next slice is documented browser screenshot support for a public-market-only crop, bounded to the active owned tab, with measured input cost. It is not implemented here. No account screenshots, holdings, credentials, raw DOM, or private transcripts belong in logs or provider input. The future Legend context adapter is outside this core. Paid provider evaluation and financial execution remain unauthorized.
+The append-only repository log is Git-ignored and capped at 10 MiB. A full or unwritable log reports unavailable without overwriting old records; snapshot reception continues. The extension retains twenty snapshots. Duplicate and signal-reference indexes retain one thousand entries. Outcome references are checked within the current companion run and are not reconstructed after restart. This slice adds no outcome-entry UI.
+
+## Verify and review
+
+Run `node --test test/*.test.cjs`. Offline tests exercise real collector and popup handlers with synthetic DOM, browser, transport, and clock fixtures. They check redaction, CSV round trips, coverage, original-repository log resolution, activation reuse and Stop races, API restrictions, expiry, and bounded recovery. They do not prove installed Edge behavior or file saving.
+
+- [100%] Implement local export, visible status, original-repository logging, and activation correctness.
+- [100%] Pass the bounded offline verification suite.
+- [0%] Obtain independent review of this run's frozen commit.
+- [0%] Resolve installation verification blocks and verify live freshness, rollover, cadence, and downloads.
+
+The earlier local HTML preview was rejected by Browser Use URL policy because the `file:` protocol was not allowed, with an explicit prohibition on alternate routes to that preview. Root later reported installation blocked by active-browser URL verification in both native interfaces. This builder did not retry or route around either block.
+
+Screenshots, the future Legend context adapter, and live provider evaluation remain later slices. Hidden-tab timing is a live acceptance gap; fake clocks do not establish sustained polling. No browser flags or anti-throttling workarounds are added. No account information, credentials, holdings, raw DOM, screenshots, or private transcripts belong in these records. Financial execution and order preparation remain outside the extension.

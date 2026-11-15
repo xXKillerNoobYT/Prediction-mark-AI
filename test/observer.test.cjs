@@ -207,3 +207,41 @@ test('snapshot preserves About identity, independent spot and stop through late 
   now += 60000;
   assert.equal((await get()).status, 'stale');
 });
+
+test('HTTP export reads only the configured repository log and rejects foreign origins', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-export-'));
+  const logFile = path.join(dir, 'runtime', 'records.jsonl');
+  const id = 'f'.repeat(32);
+  const server = createServer({extensionId:id, logFile});
+  await new Promise(resolve => server.listen(8765, '127.0.0.1', resolve));
+  t.after(() => { server.close(); fs.rmSync(dir, {recursive:true, force:true}); });
+  const headers = {Origin:'chrome-extension://' + id, 'Content-Type':'application/json',
+    'X-Market-Observer':'1', Connection:'close'};
+  const at = '2026-11-14T23:30:00Z';
+  const record = {type:'observation', at, observation:{
+    sourceUrl:'https://robinhood.com/events/export-fixture', observedAt:at,
+    title:'private-title', rawDOM:'private-DOM', balance:'secret',
+  }};
+  assert.equal((await fetch('http://127.0.0.1:8765/records',
+    {method:'POST', headers, body:JSON.stringify(record)})).status, 201);
+  const response = await fetch('http://127.0.0.1:8765/export', {headers:{Connection:'close'}});
+  const value = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(value.metadata.recordCount, 1);
+  assert.equal(value.metadata.coverage, 'companion_recorded_log');
+  assert.equal(value.metadata.logDestination, logFile);
+  assert.doesNotMatch(JSON.stringify(value), /secret|private-DOM|private-title|balance|rawDOM/);
+  const foreign = await fetch('http://127.0.0.1:8765/export',
+    {headers:{Origin:'https://evil.example', Connection:'close'}});
+  assert.equal(foreign.status, 403);
+  assert.equal((await fetch('http://127.0.0.1:8765/export?path=unrelated',
+    {headers:{Connection:'close'}})).status, 403);
+  const stop = await fetch('http://127.0.0.1:8765/collector',
+    {method:'POST', headers, body:JSON.stringify({active:false, commandId:200})});
+  assert.equal(stop.status, 200);
+  const lateStart = await fetch('http://127.0.0.1:8765/collector',
+    {method:'POST', headers, body:JSON.stringify({active:true, commandId:199})});
+  assert.equal((await lateStart.json()).status, 'superseded');
+  const snapshot = await fetch('http://127.0.0.1:8765/snapshot', {headers:{Connection:'close'}});
+  assert.equal((await snapshot.json()).collector, 'stopped');
+});

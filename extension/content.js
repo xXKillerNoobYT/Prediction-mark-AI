@@ -47,7 +47,7 @@ async function inspect() {
 
   if (!eventPath(location.href)) return null;
   const title = text(document.querySelector('h1'));
-  if (!/^BTC 15 min · /.test(title)) return {progress:false};
+  if (!/^BTC 15 min · /.test(title)) return title ? null : {progress:false};
   const nodes = [...document.querySelectorAll('body *')].filter(visible);
   const leaves = nodes.filter(element => element.children.length === 0).map(text).filter(Boolean);
   const datePattern = /^(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}$/;

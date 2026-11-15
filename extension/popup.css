@@ -1,6 +1,8 @@
 body {
   margin: 0;
-  width: 320px;
+  width: 390px;
+  max-height: 600px;
+  overflow-y: auto;
   background: #111b1c;
   color: #eff7ef;
   font: 14px system-ui, sans-serif;
@@ -8,6 +10,12 @@ body {
 
 main { padding: 20px; }
 h1 { font-size: 16px; margin: 0 0 18px; }
+h2 { font-size: 14px; margin: 10px 0; }
+p { margin: 8px 0; }
+.status { border-top: 1px solid #43514d; padding: 8px 0; }
+.path { overflow-wrap: anywhere; color: #aebdb5; font-size: 11px; }
+#interval { width: 50px; }
+#provider, #entryGate, #missing, #exportStatus { font-size: 12px; }
 .signal { font-size: 21px; font-weight: 750; color: #b7ed9e; }
 details { border-top: 1px solid #43514d; padding-top: 12px; }
 summary { cursor: pointer; }
