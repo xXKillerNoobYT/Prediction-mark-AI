@@ -123,6 +123,8 @@ Run05 builder checks: `node --test --test-reporter=spec test/*.test.cjs` passed8
 
 ## Run06: persistent estimates and in-panel controls
 
+Isaac's requested release label for this update is **0.0.5**. Earlier source labels0.4.0 and0.5.0 remain historical checkpoints; the current manifest now uses0.0.5. The following autofill source unit retains this same requested update version.
+
 `JEV-EXTENSION-20261114-06` keeps the recommendation above observations without moving it when inputs change or a forecast expires. Predictions and Observations show that fixed summary. Settings, Executions and Activity open their own content immediately. Settings now runs inside the sidebar; the standalone options page remains a pop-out shortcut. There is still one visible-panel heartbeat and no standalone Settings heartbeat. Predictions has explicit Start/Pause Jev. Observations has independent Start/Pause controls. Execution controls remain disabled.
 
 The last immutable forecast is separate from the currently eligible recommendation. Original pYES, strength, round, input time, expiry and quotes produce passive price targets for each side. Original estimates remain visible after a price change, Stop, expiry, disconnection or rollover, with current validity and WAIT reasons. The UI never substitutes newer quotes into an older estimate or extends its expiry. Without a valid original forecast there are no estimate numbers. The shared browser helper supports the older running companion's `lastForecast`, so target display does not require a runtime restart or key migration.
