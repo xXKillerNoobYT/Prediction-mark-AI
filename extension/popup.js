@@ -23,6 +23,8 @@ if (globalThis.chrome?.storage) {
   let jevControlError = '';
   let pendingJevAction = null;
   let activationTask = null;
+  let activationTaskGeneration = null;
+  let observationStopGeneration = 0;
   let stateLoaded = false;
   let dependencyStopping = false;
   let stopRequested = false;
@@ -119,7 +121,9 @@ if (globalThis.chrome?.storage) {
     setText('estimateQuote', estimate ? `${side} at issuance: bid ${cents(target?.observedBidCents)}, ask ${cents(target?.observedAskCents)}; scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
-    setText('observerControlStatus',state.enabled===false ? 'Observations stopped. Jev is stopped too.'
+    setText('observerControlStatus',state.enabled===false
+      ? currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
+        : 'Observations stopped locally. Jev stop is unconfirmed.'
       : 'Observations can collect history while Jev is stopped.');
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? `${status.status} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
@@ -447,6 +451,7 @@ if (globalThis.chrome?.storage) {
   });
   async function stopObservations() {
     activationGeneration++;
+    observationStopGeneration++;
     const id = commandId();
     const stopping=providerControl('stop');
     await chrome.storage.local.set({enabled:false, collectorCommandId:id});
@@ -456,9 +461,20 @@ if (globalThis.chrome?.storage) {
   on('stop','click',stopObservations);
   on('pauseObserver','click',stopObservations);
   async function startObservations() {
-    if (activationTask) return activationTask;
-    activationTask=activateObservations();
-    try {return await activationTask;} finally {activationTask=null;}
+    const stopGeneration=observationStopGeneration;
+    while (activationTask) {
+      const pending=activationTask;
+      if (activationTaskGeneration===activationGeneration) return pending;
+      try {await pending;} catch {}
+      if (stopGeneration!==observationStopGeneration) return;
+      if (activationTask===pending) {activationTask=null;activationTaskGeneration=null;}
+    }
+    if (stopGeneration!==observationStopGeneration) return;
+    const pending=activateObservations();
+    activationTask=pending;activationTaskGeneration=activationGeneration;
+    try {return await pending;} finally {
+      if (activationTask===pending) {activationTask=null;activationTaskGeneration=null;}
+    }
   }
   async function activateObservations() {
     if (activating) return;
