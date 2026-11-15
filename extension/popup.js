@@ -273,7 +273,6 @@ if (globalThis.chrome?.storage) {
     render();
     if (changes.logStatus) void refreshCompanion();
   });
-  // Options reads status on opening or explicit refresh; it never owns a heartbeat.
   if (!isSettings) setInterval(()=>{ render(); void visiblePanelTick(); }, 1000);
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
