@@ -19,6 +19,7 @@ function run(args) {
   }
   return result.stdout;
 }
+run(['scripts/build-public-quote-main.cjs', '--check']);
 for (const directory of ['extension', 'companion', 'scripts']) {
   for (const file of fs.readdirSync(path.join(root, directory))) {
     if (/\.(c?js)$/.test(file)) run(['--check', path.join(directory, file)]);

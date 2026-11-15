@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "start": "node companion/server.cjs",
+    "build:extension": "node scripts/build-public-quote-main.cjs",
     "test": "node --test",
     "check": "node scripts/check.cjs"
   },

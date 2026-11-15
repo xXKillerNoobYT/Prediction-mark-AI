@@ -179,7 +179,7 @@ test('cache capacity and manifest keep the passive observer bounded without new 
   assert.deepEqual(manifest.permissions,['storage','sidePanel','activeTab','alarms']);
   assert.deepEqual(manifest.host_permissions,['https://robinhood.com/*','http://127.0.0.1:8765/*']);
   const main=manifest.content_scripts.find(value=>value.world==='MAIN');
-  assert.equal(main.run_at,'document_start');assert.deepEqual(main.js,['public-quote-feed.js','public-quote-bridge.js']);
+  assert.equal(main.run_at,'document_start');assert.deepEqual(main.js,['public-quote-main.js']);
   assert.equal(main.all_frames,undefined);
 });
 
@@ -193,4 +193,75 @@ test('isolated document-start bootstrap exposes the read API before Market loads
   const page=vm.runInContext('globalThis',context);
   for(const record of [...records(EVENT_URL,metadata()),...records(QUOTE_URL,quotes())])context.handlers[0]({source:page,origin:'https://robinhood.com',data:{channel:Feed.CHANNEL,type:'record',record}});
   assert.equal(context.PublicQuoteBridge.read(observation(),T).status,'verified');
+});
+
+test('checked-in MAIN bundle matches canonical sources and stale output is detected without rewriting',()=>{
+  const path=require('node:path'),os=require('node:os');
+  const {renderBundle,checkBundle}=require('../scripts/build-public-quote-main.cjs');
+  assert.match(fs.readFileSync(require.resolve('../.gitattributes'),'utf8'),/^extension\/public-quote-main\.js text eol=lf\r?$/m);
+  const tempRoot=path.resolve(os.tmpdir()),dir=fs.mkdtempSync(path.join(tempRoot,'pmai-quote-build-'));
+  try{
+    fs.mkdirSync(path.join(dir,'extension'));
+    for(const file of ['public-quote-feed.js','public-quote-bridge.js']){
+      const source=fs.readFileSync(require.resolve('../extension/'+file),'utf8').replace(/\r\n?/g,'\n');
+      fs.writeFileSync(path.join(dir,'extension',file),source.replace(/\n/g,'\r\n'));
+    }
+    const expected=renderBundle(),output=path.join(dir,'extension','public-quote-main.js');
+    assert.deepEqual(renderBundle(dir),expected,'source checkout line endings do not change bundle bytes');
+    assert.deepEqual(fs.readFileSync(require.resolve('../extension/public-quote-main.js')),expected);
+    assert.equal(checkBundle(),true);assert.equal(checkBundle(dir),false);
+    fs.writeFileSync(output,expected);assert.equal(checkBundle(dir),true);
+    fs.appendFileSync(output,'// stale output\n');const stale=fs.readFileSync(output);
+    assert.equal(checkBundle(dir),false);assert.deepEqual(fs.readFileSync(output),stale);
+  }finally{
+    if(path.dirname(path.resolve(dir))!==tempRoot)throw Error('Unexpected temporary bundle test path');
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('manifest boots both worlds with Chromium per-file duplicate suppression and delivers verified quotes',async()=>{
+  const manifest=JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'),'utf8'));
+  function boot(entries){
+    const worlds={},executed=new Set(),skipped=[],pending=[];
+    for(const world of ['MAIN','ISOLATED']){
+      const context=vm.createContext({URL,Date:class extends Date{static now(){return T;}},
+        location:{origin:'https://robinhood.com'},...(world==='ISOLATED'?{chrome:{runtime:{id:'synthetic-extension'}}}:{})});
+      context.postAcross=(data,origin)=>pending.push({data,origin});
+      vm.runInContext('globalThis.handlers=[];globalThis.addEventListener=(name,fn)=>{if(name==="message")handlers.push(fn);};'
+        +'globalThis.removeEventListener=()=>{};globalThis.postMessage=(data,origin)=>postAcross(data,origin);'
+        +'globalThis.fetch=function nativeFetch(){return globalThis.nextResponse;};globalThis.originalFetch=fetch;',context);
+      worlds[world]={context,page:vm.runInContext('globalThis',context)};
+    }
+    function deliver(){
+      while(pending.length){const event=pending.shift();for(const {context,page}of Object.values(worlds)){
+        for(const fn of [...context.handlers])fn({source:page,origin:event.origin,data:event.data});
+      }}
+    }
+    for(const entry of entries.filter(value=>value.run_at==='document_start')){
+      for(const file of entry.js){
+        if(executed.has(file)){skipped.push(file);continue;}
+        executed.add(file);vm.runInContext(fs.readFileSync(require.resolve('../extension/'+file),'utf8'),worlds[entry.world||'ISOLATED'].context,{filename:file});
+      }
+    }
+    deliver();return {worlds,skipped,deliver};
+  }
+  const old=clone(manifest.content_scripts);old.find(entry=>entry.world==='MAIN').js=['public-quote-feed.js','public-quote-bridge.js'];
+  const broken=boot(old);
+  assert.deepEqual(broken.skipped,['public-quote-feed.js']);
+  assert.equal(typeof broken.worlds.MAIN.context.PublicQuoteFeed,'object');
+  assert.equal(broken.worlds.ISOLATED.context.PublicQuoteBridge,undefined,'regression reproduces the missing isolated receiver');
+  const fixed=boot(manifest.content_scripts),main=fixed.worlds.MAIN.context,isolated=fixed.worlds.ISOLATED.context;
+  assert.deepEqual(fixed.skipped,[]);assert.equal(typeof main.PublicQuoteFeed,'object');
+  assert.notEqual(main.fetch,main.originalFetch);assert.equal(main.PublicQuoteBridge,undefined);
+  assert.equal(typeof isolated.PublicQuoteFeed,'object');assert.equal(typeof isolated.PublicQuoteBridge.read,'function');
+  assert.equal(isolated.fetch,isolated.originalFetch);assert.equal(isolated.Market,undefined);
+  for(const [url,body]of [[EVENT_URL,metadata()],[QUOTE_URL,quotes()]]){
+    main.nextResponse=Promise.resolve(response(url,body));main.fetch(url);await flush();fixed.deliver();
+  }
+  assert.equal(isolated.PublicQuoteBridge.read(observation(),T).status,'unavailable','Market is loaded by the later isolated entry');
+  isolated.Market=Market;
+  const value=isolated.PublicQuoteBridge.read(observation(),T);
+  assert.equal(value.status,'verified');
+  assert.equal(JSON.stringify(value.pairs.map(pair=>[pair.side,pair.bid,pair.ask])),JSON.stringify([['YES',42,43],['NO',55,60]]));
+  assert.equal(value.evidence.receivedAt,iso(T));assert.equal(value.sourceHealth.lastSourceUpdateAt,iso(T-100));
 });
