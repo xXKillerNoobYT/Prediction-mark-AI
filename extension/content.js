@@ -8,7 +8,8 @@ let hubTabClicked = false;
 let discoveryAttempted=false;
 let recoveryAttemptCount = 0;
 const observerDocumentId=globalThis.crypto?.randomUUID?.()||String(Date.now());
-let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorPath=location.pathname;
+const collectorRoute=()=>location.pathname+(location.search||'');
+let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorRoute=collectorRoute();
 function beginCollectorNavigation(){navigationStartedAt=Date.now();navigationPending=true;}
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
 let liveEnvironment={},liveTabId=null,liveSequence=0;
@@ -49,7 +50,18 @@ function eventPath(href) {
   }
 }
 
-async function inspect() {
+function btcCategoryDestination(link) {
+  try {
+    const url=new URL(link.href,location.origin),categories=url.searchParams.getAll('category');
+    if(url.origin!==location.origin||url.pathname!=='/prediction-markets'||url.username||url.password||url.hash
+      ||categories.length!==1||!categories[0].trim()||categories[0]!==categories[0].trim()
+      ||[...url.searchParams.keys()].some(key=>key!=='category')
+      ||categories[0]===new URL(location.href).searchParams.get('category'))return null;
+    return url.href;
+  } catch { return null; }
+}
+
+async function inspect(recovery=null) {
   if (location.pathname === '/prediction-markets') {
     const tabs = exact('[role="tab"]', '15 min');
     if (tabs.length === 1 && tabs[0].getAttribute('aria-selected') !== 'true' && !hubTabClicked) {
@@ -60,6 +72,11 @@ async function inspect() {
     const destinations = [...new Map(links.map(link => [new URL(link.href).pathname, link])).values()];
     if (destinations.length === 1&&!discoveryAttempted) {
       return {progress:true,discoveryUrl:destinations[0].href};
+    }
+    if(tabs.length===0&&destinations.length===0&&!recovery?.hubCategoryAttempted){
+      const btcLinks=exact('a[href]','BTC');
+      const destination=btcLinks.length===1?btcCategoryDestination(btcLinks[0]):null;
+      if(destination)return {progress:true,discoveryUrl:destination,discoveryCategory:true};
     }
     return {progress:false};
   }
@@ -185,11 +202,11 @@ async function tick(request=null) {
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
     if (!allowed) return;
-    const inspectedPath=location.pathname;
-    if(inspectedPath!==lastCollectorPath){
-      lastCollectorPath=inspectedPath;hubTabClicked=false;discoveryAttempted=false;beginCollectorNavigation();
+    const inspectedRoute=collectorRoute();
+    if(inspectedRoute!==lastCollectorRoute){
+      lastCollectorRoute=inspectedRoute;hubTabClicked=false;discoveryAttempted=false;beginCollectorNavigation();
     }
-    const info = await inspect();
+    const info = await inspect(state.collectorRecovery);
     const capture=(kind,value)=>({status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
       documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
       ...(kind==='event'?{observation:value}:{spot:value})});
@@ -209,16 +226,21 @@ async function tick(request=null) {
     policyDelayMs = decision.delayMs;
     lastVerifiedWindow = info.window || lastVerifiedWindow;
     lastPolicyStatus = decision.status;
+    const categoryDiscovery=info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
+    if(categoryDiscovery)decision.state.hubCategoryAttempted=true;
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
     if (!await chrome.runtime.sendMessage({type:'checkTab'})) return;
     const current = await chrome.storage.local.get(['enabled','collectorCommandId']);
     if (current.enabled !== true || current.collectorCommandId !== state.collectorCommandId) return;
-    if(location.pathname!==inspectedPath)return capture('event',null);
+    if(collectorRoute()!==inspectedRoute)return capture('event',null);
     if(decision.action==='OBSERVE')navigationPending=false;
     if (info.observation&&!request) void chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId}).catch(()=>{});
     if(decision.status!=='verifying'){
       if (info.discoveryControl) {hubTabClicked=true;beginCollectorNavigation();info.discoveryControl.click();}
-      if (info.discoveryUrl) {discoveryAttempted=true;beginCollectorNavigation();location.assign(info.discoveryUrl);}
+      if (info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery)) {
+        if(!info.discoveryCategory)discoveryAttempted=true;
+        beginCollectorNavigation();location.assign(info.discoveryUrl);
+      }
       if (decision.action === 'CLICK_CURRENT') {beginCollectorNavigation();info.currentControl.click();}
       if (decision.action === 'FIND_CURRENT') {beginCollectorNavigation();location.assign('https://robinhood.com/prediction-markets');}
       if (decision.action === 'RELOAD') {beginCollectorNavigation();location.reload();}
@@ -247,12 +269,16 @@ function stopInvalidatedContext() {
   timer = null;
 }
 async function handleCollectionError(error) {
-  if (/extension context invalidated/i.test(String(error?.message || ''))) {
+  if (!contextAlive || /extension context invalidated/i.test(String(error?.message || ''))) {
     stopInvalidatedContext(); return {status:'context_invalidated'};
   }
   try { await chrome.storage.local.set({collectorStatus:'Observation unavailable'}); }
   catch { stopInvalidatedContext(); }
   return {status:'unavailable'};
+}
+function replySafely(sendResponse,value) {
+  try { return Promise.resolve(sendResponse(value)).catch(handleCollectionError); }
+  catch (error) { return handleCollectionError(error); }
 }
 function schedule() {
   if (timer !== null) clearTimeout(timer);
@@ -319,19 +345,22 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
   }
 });
-chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
-  if(sender.id===chrome.runtime.id&&message.type==='catchUp'){
+chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
+  if(sender.id!==chrome.runtime.id)return false;
+  const reply=value=>replySafely(sendResponse,value);
+  if(!contextAlive){reply({status:'context_invalidated'});return false;}
+  if(message.type==='catchUp'){
     lastCycleAt=-Infinity;
-    cycle(true).then(result=>reply(result||{status:'completed'}),()=>reply({status:'unavailable'}));return true;
+    cycle(true).then(result=>reply(result||{status:'completed'}),error=>handleCollectionError(error).then(reply));return true;
   }
-  if(sender.id===chrome.runtime.id&&message.type==='capturePair'){
+  if(message.type==='capturePair'){
     if(typeof message.generation!=='string'||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return false;
     coordinatedUntil=Date.now()+5000;
     if(timer!==null)clearTimeout(timer);timer=null;
     tick(message).then(reply,error=>handleCollectionError(error).then(reply)).finally(schedule);
     return true;
   }
-  if(sender.id===chrome.runtime.id&&message.type==='privateTicket'&&liveSync){
+  if(message.type==='privateTicket'&&liveSync){
     const event=message.event;
     if(!['READ','ARM','UPDATE','PAUSE','OFF','CANCEL','PREPARE','COMMIT','PREPARE_CANCEL'].includes(event))return false;
     const mutation=event!=='READ',sequence=message.commandId,generation=liveSync.status().generation;
@@ -365,11 +394,15 @@ chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
       else if(event==='UPDATE')liveSync.update(message.proposal,message.expiresAt);
       else liveSync.inspect();
       return privateReply();
-    }).then(reply,()=>{orderController?.pause('context_unavailable');reply({status:liveSync.pause('context_unavailable'),...(orderController?{order:orderController.status()}:{})});});
+    }).then(reply,async error=>{
+      await handleCollectionError(error);
+      orderController?.pause('context_unavailable');
+      return reply({status:liveSync.pause('context_unavailable'),...(orderController?{order:orderController.status()}:{})});
+    });
     return true;
   }
-  if (sender.id !== chrome.runtime.id || message.type !== 'collectNow') return false;
-  cycle(true).then(result=>reply(result || {status:'completed'}),()=>reply({status:'unavailable'}));
+  if (message.type !== 'collectNow') return false;
+  cycle(true).then(result=>reply(result || {status:'completed'}),error=>handleCollectionError(error).then(reply));
   return true;
 });
 Promise.resolve().then(()=>chrome.storage.local.get(['intervalSeconds','enabled'])).then(state => {

@@ -25,6 +25,12 @@ class Element {
   getAttribute() { return null; }
 }
 
+function hubLink(href,label='BTC',shown=true) {
+  const link=new Element('a',label);link.href=href;
+  if(!shown)link.getClientRects=()=>[];
+  return link;
+}
+
 async function fixture(options = {}) {
   let now = options.now || Date.parse('2026-11-14T23:34:00Z');
   const label = new Element('div', '', [new Element('span', 'Yes'), new Element('span', '·'), new Element('span', '$TBD or above')]);
@@ -34,6 +40,7 @@ async function fixture(options = {}) {
   let clicks = 0;
   const navigations=[];
   const control = new Element('button','View current event'); control.click=()=>{clicks++;};
+  const spotQuote=new Element('span');spotQuote.getAttribute=name=>name==='aria-label'?options.spotPrice:null;
   const paragraph = new Element('p',options.about || about);
   const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
     new Element('section', '', [new Element('header', '', [h2]), paragraph]),...(options.dates||[]).map(value=>new Element('span',value)),...(options.currentControl?[control]:[])]);
@@ -41,6 +48,7 @@ async function fixture(options = {}) {
   function walk(node) { for (const child of node.children) { nodes.push(child); walk(child); } }
   walk(body);
   const messages = [];
+  const apiCalls = [];
   let contentListener;
   const listeners = [];
   const state = {enabled:true, intervalSeconds:5,collectorCommandId:7,...options.state};
@@ -52,10 +60,12 @@ async function fixture(options = {}) {
     storage:{
       local:{
         async get(keys) {
+          apiCalls.push('get');
           if (invalidated === 'get') throw Error('Extension context invalidated.');
           return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, state[key]]));
         },
         async set(values) {
+          apiCalls.push('set');
           if (invalidated === 'set') { invalidatedSetAttempts++; throw Error('Extension context invalidated.'); }
           const changes = {};
           for (const [key, value] of Object.entries(values)) {
@@ -68,7 +78,12 @@ async function fixture(options = {}) {
       onChanged:{addListener(listener) { listeners.push(listener); }},
     },
     runtime:{id:'fixture-extension',onMessage:{addListener(listener){contentListener=listener;}},async sendMessage(message) {
-      if (message.type === 'checkTab') {if(options.pauseBeforeAction && messages.some(value=>value.type==='collectorDiagnostics'))await chrome.storage.local.set({enabled:false});return true;}
+      apiCalls.push('sendMessage');
+      if (message.type === 'checkTab') {
+        if(options.beforeCheckTab)await options.beforeCheckTab(state,location);
+        if(options.pauseBeforeAction && messages.some(value=>value.type==='collectorDiagnostics'))await chrome.storage.local.set({enabled:false});
+        return true;
+      }
       messages.push(message);
       return {status:'received'};
     }},
@@ -77,13 +92,22 @@ async function fixture(options = {}) {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   }
-  const location = {origin:'https://robinhood.com', pathname:'/events/fixture',
-    href:'https://robinhood.com/events/fixture', assign(url){navigations.push(url);},reload() { throw Error('unexpected reload'); }};
+  const initialUrl=new URL(options.url||'https://robinhood.com/events/fixture');
+  const location = {origin:initialUrl.origin, pathname:initialUrl.pathname,search:initialUrl.search,
+    href:initialUrl.href, assign(url){navigations.push(url);},reload() { throw Error('unexpected reload'); }};
   const context = {
     Market, CollectorPolicy, Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
+    ...(options.manual ? {
+      Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false})},
+      LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
+    } : {}),
     document:{
+      addEventListener(){},
       querySelector(selector) { return selector === 'h1' ? h1 : null; },
       querySelectorAll(selector) {
+        if (selector === '[data-testid="PortfolioValue"] [aria-label]') return options.spotPrice?[spotQuote]:[];
+        if (selector === 'a[href]') return options.hubLinks||[];
+        if (selector === '[role="tab"]') return options.hubTabs||[];
         if (selector === 'body *') return nodes;
         if (selector === 'h2') return [h2];
         if (selector === 'button, a') return options.currentControl ? [control] : [];
@@ -96,11 +120,12 @@ async function fixture(options = {}) {
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'), 'utf8'), context);
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
-  return {state, chrome, timers, messages, label, quote, flush,navigations,
+  return {state, chrome, timers, messages, apiCalls, label, quote, flush,navigations,
+    receive(message,reply){return contentListener(message,{id:'fixture-extension'},reply);},
     invalidate(target){invalidated=target;},invalidatedSetAttempts:()=>invalidatedSetAttempts,
     clicks:()=>clicks,
     round(title,text){h1.value=title;paragraph.value=text;},
-    route(pathname){location.pathname=pathname;location.href=location.origin+pathname;},
+    route(pathname){const url=new URL(pathname,location.origin);location.pathname=url.pathname;location.search=url.search;location.href=url.href;},
     collectNow(){return new Promise(resolve=>contentListener({type:'collectNow'},{id:'fixture-extension'},resolve));},
     capturePair(cycleId=1){return new Promise(resolve=>contentListener({type:'capturePair',generation:'fixture',cycleId},{id:'fixture-extension'},resolve));},
     setNow(value) { now = value; },
@@ -264,6 +289,56 @@ test('initial invalidated storage rejection is handled without further Chrome AP
   assert.equal(gets,1);assert.equal(sets,0);assert.equal(timers,0);
 });
 
+test('invalidated asynchronous replies stop collection and do not retry or reject unhandled',async t=>{
+  for(const type of ['capturePair','catchUp','collectNow','privateTicket']){
+    for(const failedRead of [false,true])await t.test(type+(failedRead?' after failed read':''),async()=>{
+      const f=await fixture({manual:true});
+      f.setNow(Date.parse('2026-11-14T23:34:05Z'));
+      if(failedRead)f.invalidate('get');
+      let replies=0;
+      f.receive({type,generation:'fixture',cycleId:1,event:'READ',expiresAt:Date.parse('2026-11-14T23:35:00Z')},()=>{
+        replies++;throw Error('Extension context invalidated.');
+      });
+      await f.flush();
+      assert.equal(replies,1);
+      assert.equal(f.timers.size,0);
+      const calls=f.apiCalls.length;
+      const stopped=await new Promise(resolve=>f.receive({type:'capturePair',generation:'fixture',cycleId:2},resolve));
+      assert.equal(stopped.status,'context_invalidated');
+      assert.equal(f.apiCalls.length,calls,'a terminated context must not call Chrome again');
+      assert.equal(f.timers.size,0);
+    });
+  }
+});
+
+test('manual pause replies remain synchronous and invalidation stops collection',async()=>{
+  const f=await fixture({manual:true});let replies=0;
+  const retained=f.receive({type:'privateTicket',event:'PAUSE',commandId:1},value=>{
+    replies++;assert.equal(value.status.kind,'PAUSED');throw Error('Extension context invalidated.');
+  });
+  assert.equal(retained,false);
+  assert.equal(replies,1);
+  await f.flush();
+  assert.equal(f.timers.size,0);
+});
+
+test('a rejected reply promise also terminates the invalidated collector',async()=>{
+  const f=await fixture();
+  f.receive({type:'capturePair',generation:'fixture',cycleId:1},()=>Promise.reject(Error('Extension context invalidated.')));
+  await f.flush();
+  assert.equal(f.timers.size,0);
+  assert.equal((await f.collectNow()).status,'context_invalidated');
+});
+
+test('ordinary reply failures keep the existing unavailable report without retrying the reply',async()=>{
+  const f=await fixture();let replies=0;
+  f.receive({type:'capturePair',generation:'fixture',cycleId:1},()=>{replies++;throw Error('Synthetic reply failure');});
+  await f.flush();
+  assert.equal(replies,1);
+  assert.equal(f.state.collectorStatus,'Observation unavailable');
+  assert.equal(f.timers.size,1);
+});
+
 test('paired capture returns public data without a record roundtrip and never renews unchanged source evidence',async()=>{
   const f=await fixture();
   const first=await f.capturePair();
@@ -335,4 +410,104 @@ test('a late current-event click waits for navigation and accepts a verified des
   f.setNow(now+3000);const ready=await f.capturePair(3);
   assert.equal(ready.status,'captured');assert.equal(f.state.collectorStatus,'observing');
   assert.equal(f.state.collectorRecovery.cutoff,null);assert.equal(f.navigations.length,0);
+});
+
+test('hub discovery follows one observed BTC category then the event after query-route hydration',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),category='https://robinhood.com/prediction-markets?category=synthetic-btc';
+  const links=[hubLink(category)],f=await fixture({url:'https://robinhood.com/prediction-markets?category=synthetic-other',hubLinks:links});
+  assert.equal(f.navigations.length,0);
+  f.setNow(now+5000);const hub=await f.capturePair();
+  assert.deepEqual(f.navigations,[category]);assert.equal(f.state.collectorRecovery.hubCategoryAttempted,true);
+  assert.equal(hub.status,'incomplete');assert.equal(hub.sourceUrl,'https://robinhood.com/prediction-markets');
+  f.route(category);links.push(hubLink('https://robinhood.com/events/fixture?view=synthetic','BTC 15 min · 6:30–6:45 PM EST'));
+  f.setNow(now+6000);await f.capturePair(2);
+  assert.equal(f.state.collectorStatus,'verifying');assert.equal(f.navigations.length,1);
+  f.setNow(now+10999);await f.capturePair(3);assert.equal(f.navigations.length,1);
+  f.setNow(now+11000);await f.capturePair(4);assert.equal(f.navigations[1],links[1].href);
+  f.route(links[1].href);f.setNow(now+12000);const event=await f.capturePair(5);
+  assert.equal(event.status,'captured');assert.equal(event.sourceUrl,'https://robinhood.com/events/fixture');
+  assert.equal(event.observation.sourceUrl,event.sourceUrl);
+  assert.equal(event.generation,'fixture');assert.equal(event.cycleId,5);
+});
+
+test('hub category attempts survive redirects and reloads without resetting the reload budget',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),category='https://robinhood.com/prediction-markets?category=synthetic-btc';
+  const recovery={startedAt:now,lastProgressAt:now,lastNow:now,reloads:2,lastReloadAt:now,cutoff:null,windowEnd:null};
+  const f=await fixture({url:'https://robinhood.com/prediction-markets?category=synthetic-other',hubLinks:[hubLink(category)],state:{collectorRecovery:recovery}});
+  f.setNow(now+5000);await f.capturePair();assert.equal(f.navigations.length,1);
+  f.route(category);f.setNow(now+6000);await f.capturePair(2);
+  f.route('/prediction-markets?category=synthetic-other');f.setNow(now+7000);await f.capturePair(3);
+  f.setNow(now+12000);await f.capturePair(4);assert.equal(f.navigations.length,1);
+  assert.equal(f.state.collectorRecovery.reloads,2);
+  const reloaded=await fixture({now:now+13000,url:'https://robinhood.com/prediction-markets?category=synthetic-other',hubLinks:[hubLink(category)],state:{collectorRecovery:f.state.collectorRecovery}});
+  reloaded.setNow(now+18000);await reloaded.capturePair();
+  assert.equal(reloaded.navigations.length,0);assert.equal(reloaded.state.collectorRecovery.reloads,2);
+});
+
+test('hub category fallback rejects ambiguous, hidden, self, off-origin and non-category anchors',async t=>{
+  const base='https://robinhood.com/prediction-markets',url=base+'?category=synthetic-current';
+  const candidates={ambiguous:[hubLink(base+'?category=a'),hubLink(base+'?category=b')],
+    hidden:[hubLink(base+'?category=a','BTC',false)],self:[hubLink(url)],
+    offOrigin:[hubLink('https://example.invalid/prediction-markets?category=a')],
+    wrongPath:[hubLink('https://robinhood.com/crypto/BTC?category=a')],
+    wrongLabel:[hubLink(base+'?category=a','Crypto')],missing:[hubLink(base)],empty:[hubLink(base+'?category=')],
+    duplicateParameter:[hubLink(base+'?category=a&category=b')],extraParameter:[hubLink(base+'?category=a&view=b')],
+    credentials:[hubLink('https://synthetic@robinhood.com/prediction-markets?category=a')]};
+  for(const [name,links]of Object.entries(candidates))await t.test(name,async()=>{
+    const f=await fixture({url,hubLinks:links});f.setNow(Date.parse('2026-11-14T23:34:05Z'));await f.capturePair();
+    assert.equal(f.navigations.length,0);
+  });
+});
+
+test('existing 15 min tabs and event links take priority over BTC category fallback',async()=>{
+  const category=hubLink('https://robinhood.com/prediction-markets?category=synthetic-btc');
+  for(const withTab of [false,true]){
+    let clicks=0;const tab=new Element('div','15 min');tab.click=()=>clicks++;
+    const event=hubLink('https://robinhood.com/events/fixture','BTC 15 min · 6:30–6:45 PM EST');
+    const f=await fixture({url:'https://robinhood.com/prediction-markets',hubLinks:[category,event],hubTabs:withTab?[tab]:[]});
+    f.setNow(Date.parse('2026-11-14T23:34:05Z'));await f.capturePair();
+    assert.equal(clicks,withTab?1:0);assert.deepEqual(f.navigations,withTab?[]:[event.href]);
+    assert.notEqual(f.state.collectorRecovery.hubCategoryAttempted,true);
+  }
+});
+
+test('hub navigation rechecks Stop, session and query route before following a category',async t=>{
+  for(const change of ['stop','session','query'])await t.test(change,async()=>{
+    const f=await fixture({url:'https://robinhood.com/prediction-markets?category=synthetic-other',
+      hubLinks:[hubLink('https://robinhood.com/prediction-markets?category=synthetic-btc')],
+      beforeCheckTab(state,location){if(!state.collectorRecovery?.hubCategoryAttempted)return;
+        if(change==='stop')state.enabled=false;
+        if(change==='session')state.collectorCommandId++;
+        if(change==='query'){location.search='?category=synthetic-new';location.href=location.origin+location.pathname+location.search;}
+      }});
+    f.setNow(Date.parse('2026-11-14T23:34:05Z'));await f.capturePair();
+    assert.equal(f.navigations.length,0);
+  });
+});
+
+test('an exhausted recovery budget does not start category navigation',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  const f=await fixture({url:'https://robinhood.com/prediction-markets',
+    hubLinks:[hubLink('https://robinhood.com/prediction-markets?category=synthetic-btc')],
+    state:{collectorRecovery:{startedAt:now,lastProgressAt:now,lastNow:now,reloads:3,lastReloadAt:now}}});
+  f.setNow(now+5000);await f.capturePair();
+  assert.equal(f.state.collectorStatus,'recovery_failed');assert.equal(f.navigations.length,0);
+  assert.equal(f.state.collectorRecovery.reloads,3);assert.notEqual(f.state.collectorRecovery.hubCategoryAttempted,true);
+});
+
+test('a backward system clock cannot start category navigation',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  const f=await fixture({url:'https://robinhood.com/prediction-markets',
+    hubLinks:[hubLink('https://robinhood.com/prediction-markets?category=synthetic-btc')],
+    state:{collectorRecovery:{startedAt:now,lastProgressAt:now,lastNow:now+10000,reloads:0}}});
+  assert.equal(f.state.collectorStatus,'clock_uncertain');assert.equal(f.navigations.length,0);
+  assert.notEqual(f.state.collectorRecovery.hubCategoryAttempted,true);
+});
+
+test('paired BTC capture keeps the canonical source path when the tab has a query',async()=>{
+  const f=await fixture({url:'https://robinhood.com/crypto/BTC?view=synthetic',title:'Bitcoin',spotPrice:'$64,123.45'});
+  const capture=await f.capturePair(7);
+  assert.equal(capture.status,'captured');assert.equal(capture.kind,'spot');
+  assert.equal(capture.sourceUrl,'https://robinhood.com/crypto/BTC');assert.equal(capture.spot.price,'$64,123.45');
+  assert.equal(capture.generation,'fixture');assert.equal(capture.cycleId,7);
 });
