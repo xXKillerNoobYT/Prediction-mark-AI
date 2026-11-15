@@ -506,18 +506,35 @@ test('pending Stop transports never turn optimistic intent into a confirmed stop
   assert.match(f.elements.get('observerControlStatus').textContent,/Jev is stopped too/);
 });
 
-test('YES and NO tiles preserve their independent observed ages without calculating an opposite ask',async()=>{
+test('stale opposite tiles show a live labeled estimate while preserving captured history and independent ages',async()=>{
   const fixture=estimateFixture(),now=fixture.now;
   const previous={...fixture.state.observation,observedAt:new Date(now-10000).toISOString(),pairs:[{side:'NO',threshold:'63,713.28',condition:'or above',bid:65,ask:66}]};
   const combined=PublicRecords.mergeObservations(previous,fixture.state.observation);
   const f=await harness({panel:true,now,state:{...fixture.state,observation:combined}});
-  assert.equal(f.elements.get('yesAsk').textContent,'90¢');assert.equal(f.elements.get('noAsk').textContent,'66¢');
-  assert.match(f.elements.get('noQuoteStatus').textContent,/fresh · 10s old/);
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');assert.equal(f.elements.get('noAsk').textContent,'11¢');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/Implied estimate from YES.*not observed\/executable/);
   assert.match(f.elements.get('yesQuoteStatus').textContent,/fresh · 0s old/);
+  assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').ask,66);
+  assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').observedAt,new Date(now-10000).toISOString());
   f.setNow(now+31000);f.render();await f.flush();
   assert.match(f.elements.get('noQuoteStatus').textContent,/stale · 41s old/);
   assert.equal(f.elements.get('noAsk').textContent,'66¢');
   assert.match(f.elements.get('quoteContextStatus').textContent,/companion needs an update/);
+});
+
+test('current tiles prefer actual quotes until exactly five seconds then repaint from fresh opposite observations',async()=>{
+  const fixture=estimateFixture(),now=fixture.now;
+  const previous={...fixture.state.observation,observedAt:new Date(now-4999).toISOString(),pairs:[{side:'NO',threshold:'63,713.28',condition:'or above',bid:65,ask:66}]};
+  const combined=PublicRecords.mergeObservations(previous,fixture.state.observation),f=await harness({...fixture,panel:true,state:{...fixture.state,observation:combined}});
+  assert.equal(f.elements.get('noAsk').textContent,'66¢');assert.match(f.elements.get('noQuoteStatus').textContent,/fresh/);
+  const originalTarget=f.elements.get('noRecommended').textContent;
+  f.setNow(now+1);f.render();await f.flush();assert.equal(f.elements.get('noAsk').textContent,'11¢');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/Implied estimate from YES/);
+  f.setNow(now+1000);
+  await f.setStorage({observation:{...combined,observedAt:new Date(now+1000).toISOString(),pairs:combined.pairs.map(q=>q.side==='YES'?{...q,bid:20,ask:21,observedAt:new Date(now+1000).toISOString()}:q)}});
+  assert.equal(f.elements.get('noAsk').textContent,'80¢');assert.equal(f.elements.get('noRecommended').textContent,originalTarget);
+  assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').ask,66);
+  assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').observedAt,new Date(now-4999).toISOString());
 });
 
 test('a nonreplying panel bridge times out without permanently blocking status refresh or the next check',async()=>{

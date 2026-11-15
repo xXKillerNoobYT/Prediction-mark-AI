@@ -38,7 +38,7 @@ function forecastRequest(packet, image = null) {
         instructions:'Estimate whether this exact current contract will settle YES at its cutoff, using only this as-of packet. This is an uncalibrated experimental outcome forecast, not certainty.',
         criteria:{true:'The designated contract settlement condition will hold at cutoff.',
           false:'The designated contract settlement condition will not hold at cutoff.'}},
-      action:{type:'choice', instructions:'Choose a research recommendation using only actual observed executable asks whose per-side quoteStatus is fresh at this packet asOf. Each side has its own immutable observation time; cached stale quotes are historical context only. Labeled derivedQuoteEstimates are reciprocal bid/ask comparison estimates, not observed or executable quotes; they never satisfy entry eligibility or establish liquidity. Do not subtract an ask to invent an opposite ask. WAIT if evidence is stale, incomplete, or insufficient after the labeled fee and margin scenario.',
+      action:{type:'choice', instructions:'Choose a research recommendation using only actual observed executable asks whose per-side quoteStatus is fresh at this packet asOf, and whose liveQuoteStatus is fresh when that field is supplied. Each side has its own immutable observation time; cached stale quotes are historical context only. Labeled derivedQuoteEstimates are reciprocal bid/ask comparison estimates, not observed or executable quotes; they never satisfy entry eligibility or establish liquidity. Do not subtract an ask to invent an opposite ask. WAIT if evidence is stale, incomplete, or insufficient after the labeled fee and margin scenario.',
         criteria:{WAIT:'No supported current entry candidate.', YES:'The actual YES ask supports an experimental entry.',
           NO:'The actual NO ask supports an experimental entry.'}},
       strength:{type:'score', instructions:'Rate research recommendation strength. This rating is not the probability of settlement. Unknown data lowers strength.',
@@ -75,7 +75,8 @@ function recommendation(result, packet, eligibility) {
   eligibility = eligibility || {state:packet.current.entryState || 'unknown', hold:packet.current.entryHold !== false};
   const side = result.choice === 'YES' || result.choice === 'NO' ? result.choice : null;
   const perSide = quoteStatuses(packet.current.observation,Date.parse(packet.asOf));
-  const freshPairs = (packet.current.observation?.pairs || []).filter(value=>perSide[value.side]?.status==='fresh');
+  const freshPairs = (packet.current.observation?.pairs || []).filter(value=>perSide[value.side]?.status==='fresh'
+    &&(!packet.current.liveQuoteStatus||packet.current.liveQuoteStatus[value.side]?.status==='fresh'));
   const pair = freshPairs.find(value => value.side === side);
   const max = sideMaximumCents(result.probabilityYes,side);
   const base = {action:'WAIT', strength:result.strength, side:null, limitCents:null,

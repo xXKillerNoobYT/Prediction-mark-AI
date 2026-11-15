@@ -8,6 +8,9 @@
     function setEnabled(value){enabled=value===true;if(!enabled){binding=null;lastWrite=null;lastProposal=null;pause('disabled');}return status();}
     function validate(p,s,initial=false) {
       if(p?.sessionDeadline&&now()>=Date.parse(p.sessionDeadline))return 'analysis_session_complete';
+      const currentQuoteAt=s?.currentQuoteObservedAt!==undefined?s.currentQuoteObservedAt:p?.currentQuoteObservedAt;
+      if(currentQuoteAt!==undefined&&(!Number.isFinite(Date.parse(currentQuoteAt))
+        ||now()-Date.parse(currentQuoteAt)<0||now()-Date.parse(currentQuoteAt)>=5000))return 'current_quote_stale';
       if(!p||p.eligible!==true||!['BUY','CLOSE'].includes(p.mode)||!Number.isInteger(p.threshold)||p.threshold<1||p.threshold>10
         ||p.threshold!==s?.threshold||!Number.isInteger(p.strength)||p.strength<p.threshold||p.strength>10||p.quoteKind!=='observed')return 'proposal_unavailable';
       if(!Number.isInteger(p.quantity)||p.quantity!==1||!p.limits||!Object.values(p.limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99)
@@ -46,7 +49,7 @@
         ||binding.collectorCommandId!==proposal.collectorCommandId||binding.tabId!==proposal.tabId))return pause('binding_changed');
       const reason=validate(proposal,s,explicit);
       if(reason){
-        if(!explicit&&['proposal_unavailable','proposal_stale','market_inputs_changed'].includes(reason)){
+        if(!explicit&&['proposal_unavailable','proposal_stale','current_quote_stale','market_inputs_changed'].includes(reason)){
           lastProposal=proposal;state={kind:'ARMED',reason};return status();
         }
         return pause(reason);
@@ -81,7 +84,7 @@
         const s=read();
         const reason=validate(lastProposal,s);
         if(!s?.ticket?.verified||s.ticket.stage!=='ENTRY'||key(binding)!==key(s.binding))pause('form_or_binding_changed');
-        else if(reason){if(['proposal_unavailable','proposal_stale','market_inputs_changed'].includes(reason))state={kind:'ARMED',reason};else pause(reason);}
+        else if(reason){if(['proposal_unavailable','proposal_stale','current_quote_stale','market_inputs_changed'].includes(reason))state={kind:'ARMED',reason};else pause(reason);}
         else if(lastWrite!==JSON.stringify([s.ticket.quantity,s.ticket.limitCents]))pause('form_edited');
       }
       return status();

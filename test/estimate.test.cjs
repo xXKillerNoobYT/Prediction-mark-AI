@@ -83,6 +83,35 @@ test('actual quotes take priority and stale, future, conflicting or invalid sour
   assert.equal(sub.NO.bid,90.9);assert.equal(sub.NO.ask,91);
 });
 
+test('current five-second estimates replace stale opposite display without changing raw history or original targets',()=>{
+  const f=original(.64,23,27),o=f.inputObservation,originalEstimate=JSON.stringify(buildEstimate(f));
+  o.pairs.push({...o.pairs[0],side:'NO',bid:65,ask:66,observedAt:new Date(BASE-4999).toISOString()});
+  const before=JSON.stringify(o),options={maxAgeMs:5000,preferImpliedWhenStale:true};
+  const fresh=quoteScenarios(o,BASE,options);assert.equal(fresh.NO.ask,66);assert.equal(fresh.NO.implied,false);
+  const boundary=quoteScenarios(o,BASE+1,options);
+  assert.deepEqual([boundary.NO.bid,boundary.NO.ask],[73,77]);assert.equal(boundary.NO.implied,true);
+  assert.equal(boundary.NO.observedAt,o.pairs[0].observedAt);assert.equal(boundary.NO.retainedActualObservedAt,o.pairs[1].observedAt);
+  assert.equal(quoteScenarios(o,BASE+1).NO.ask,66);assert.equal(JSON.stringify(o),before);
+  const current={...o,pairs:[{...o.pairs[0],bid:31,ask:35,observedAt:new Date(BASE+1000).toISOString()},o.pairs[1]]};
+  assert.deepEqual([quoteScenarios(current,BASE+1000,options).NO.bid,quoteScenarios(current,BASE+1000,options).NO.ask],[65,69]);
+  o.pairs.pop();assert.equal(JSON.stringify(buildEstimate(f)),originalEstimate);
+  assert.equal(f.expiresAt,new Date(BASE+30000).toISOString());
+});
+
+test('current reciprocal estimates reject invalid identities, future prices and implied sources',()=>{
+  const o=original().inputObservation,options={maxAgeMs:5000,preferImpliedWhenStale:true};
+  for(const input of [{...o,roundKey:'wrong-round'},{...o,threshold:'100.00'},
+    {...o,conflicts:['conflicting quote']},{...o,pairs:[{...o.pairs[0],provenance:'implied'}]},
+    {...o,pairs:[{...o.pairs[0],observedAt:new Date(BASE+1).toISOString()}]}]) {
+    assert.equal(quoteScenarios(input,BASE,options).NO,null);
+  }
+  assert.equal(quoteScenarios(o,BASE+5000,options).NO,null);
+  assert.equal(quoteScenarios(o,Date.parse(o.window.end),options).NO,null);
+  const invalidOpposite={...o,pairs:[...o.pairs,{...o.pairs[0],side:'NO',observedAt:new Date(BASE+1).toISOString()}]};
+  assert.equal(quoteScenarios(invalidOpposite,BASE,options).NO.implied,false);
+  assert.equal(quoteScenarios(invalidOpposite,BASE,options).NO.fresh,false);
+});
+
 test('missing, conflicting or invalid side quotes remain unknown and never imply opposite executable quotes',()=>{
   const missing=buildEstimate(original(.64,null,null));
   assert.equal(missing.conditionalMaximumCents.YES,59);assert.equal(missing.conditionalMaximumCents.NO,31);
@@ -119,7 +148,7 @@ test('invalid or partial original forecasts return null; stale clock alone does 
     assert.equal(buildEstimate(value),null);
   }
   assert.equal(buildEstimate(original()).inputAsOf,new Date(BASE).toISOString());
-  const context={};vm.runInNewContext(fs.readFileSync(require.resolve('../extension/estimate.js'),'utf8'),context);
+  const context={Market};vm.runInNewContext(fs.readFileSync(require.resolve('../extension/estimate.js'),'utf8'),context);
   assert.equal(typeof context.Estimates.buildEstimate,'function');
   assert.equal(context.Estimates.buildEstimate(original()).targets.YES.maximumCents,59);
 });

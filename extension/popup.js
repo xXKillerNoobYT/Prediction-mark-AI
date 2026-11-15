@@ -141,6 +141,7 @@ if (globalThis.chrome?.storage) {
     const spot = PublicRecords.sanitizeSpot(state.spot);
     const status = PublicRecords.snapshot(observation, spot, state.enabled === false,
       state.logStatus || 'unknown', Date.now());
+    const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
     const issued = providerStatus?.lastForecast;
     const localMatch = issued && issued.roundKey === observation?.roundKey
       && issued.inputFingerprint === PublicRecords.marketFingerprint(observation,status.spotContext);
@@ -151,7 +152,7 @@ if (globalThis.chrome?.storage) {
     const rec = valid ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
     const entryCandidate=rec?.action?.startsWith('BUY ') && rec.strength>=7 && entryStatus?.state==='none' && entryStatus?.hold===false
-      && status.quoteStatus?.[proposedSide]?.status==='fresh' ? proposedSide : null;
+      && liveQuotes[proposedSide]?.status==='fresh' ? proposedSide : null;
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
     const side = issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
     const target = estimate?.targets?.[side];
@@ -256,6 +257,7 @@ if (globalThis.chrome?.storage) {
       :!localMatch?'market inputs changed; waiting for next forecast'
       :Date.now()>=Date.parse(issued.expiresAt)?'forecast expired; waiting for next forecast'
       :!status.usable?'current observations incomplete or stale'
+      :rec?.action?.startsWith('BUY ')&&liveQuotes[proposedSide]?.status!=='fresh'?'current observed quote exceeds 5s; waiting for a fresh reading'
       :entryStatus?.state!=='none'||entryStatus?.hold!==false?'research entry is held or unknown'
       :issued.strength<7?`strength ${issued.strength}/10; entry requires at least 7/10`
       :policyReasons.length?policyReasons.join('; ')
@@ -299,25 +301,27 @@ if (globalThis.chrome?.storage) {
     const selected = status.selectedQuote;
     setText('spotPrice', status.spotContext?.price || 'Unavailable');
     setText('targetPrice', status.threshold ? `$${status.threshold}` : 'Unavailable');
-    const displayQuotes=marketReady?globalThis.Estimates?.quoteScenarios(observation,Date.now()) || {}:{};
+    const displayQuotes=marketReady?globalThis.Estimates?.quoteScenarios(observation,Date.now(),{maxAgeMs:5000,preferImpliedWhenStale:true}) || {}:{};
     for (const side of ['YES','NO']) {
       const pair = displayQuotes[side];
       setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
       setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
-      const q=status.quoteStatus?.[side];
+      const q=liveQuotes[side];
       setText(side.toLowerCase()+'QuoteStatus',!marketReady?'Refreshing current market; earlier readings remain in history.':pair?.implied
         ? `Implied estimate from ${pair.sourceSide} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance} · not observed/executable; fees and liquidity unknown`
         :q?.observedAt
         ? `${q.status} · ${ageLabel(q.observedAt)} · ${q.observedAt} · ${q.provenance==='visible-dom'?'observed DOM':'legacy observation'}`
         : 'Quote unavailable; no fresh conflict-free source for an implied estimate');
     }
-    setText('quote', !marketReady?'Refreshing current market.':selected
+    const liveSelected=selected&&liveQuotes[selected.side]?.status==='fresh'?selected:null;
+    setText('quote', !marketReady?'Refreshing current market.':liveSelected
       ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
-      : status.quoteStatus?.YES?.status==='fresh'&&status.quoteStatus?.NO?.status==='fresh'
+      : liveQuotes.YES?.status==='fresh'&&liveQuotes.NO?.status==='fresh'
         ? 'Both YES and NO quotes observed; no single selected side.'
         : 'No fresh side selected; retained quotes are labeled with their age.');
-    setText('quoteContextStatus',companion?.capabilities?.perSideQuotes
-      ? 'Jev context includes captured sides with independent quote ages.'
+    setText('quoteContextStatus',companion?.capabilities?.currentQuoteEstimates
+      ? 'Jev receives captured sides plus separately labeled live estimates; implied quotes are not executable.'
+      :companion?.capabilities?.perSideQuotes?'Jev receives captured sides. Live estimated context requires the updated companion.'
       : 'Both-side history is local. The running companion needs an update for both-side Jev context.');
     const bridge=state.panelBridgeDiagnostics;
     const bridgeLabel=value=>`${value?.result || 'unknown'} (frozen ${typeof value?.frozen==='boolean'?value.frozen:'unknown'}, discarded ${typeof value?.discarded==='boolean'?value.discarded:'unknown'})`;

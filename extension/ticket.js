@@ -135,7 +135,9 @@
       const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
         side:c.side,mode:c.mode,threshold:env.strengthThreshold||7,mappingId:[id(c.quantity),id(c.price),c.unit,selected(c.scope,'Buy in'),selected(c.scope,'Time in force')].join('|')};
       const parsed=privateState(o,ticket);fields=c;
-      return {binding,threshold:binding.threshold,observedAt:new Date(time).toISOString(),ticket,...parsed,inputFingerprint:P.marketFingerprint(o,env.spot)};
+      const currentPair=o.pairs?.find(pair=>pair.side===c.side);
+      return {binding,threshold:binding.threshold,observedAt:new Date(time).toISOString(),ticket,...parsed,
+        currentQuoteObservedAt:currentPair?currentPair.observedAt||o.observedAt:null,inputFingerprint:P.marketFingerprint(o,env.spot)};
     }
     function write(values,before,canContinue) {
       const f=fields;if(!f||!before.ticket.verified||!canContinue())return false;

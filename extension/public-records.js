@@ -124,15 +124,16 @@ function mergeObservations(previous, incoming) {
   return sanitizeObservation({...next,pairs:[...next.pairs,...retained]});
 }
 
-function quoteStatuses(observation, now) {
+function quoteStatuses(observation, now, maxAgeMs=30000) {
   const result = {};
   for (const side of ['YES','NO']) {
     const pair = observation?.pairs?.find(value=>value.side===side);
     const observedAt = pair?.observedAt ?? observation?.observedAt;
     const time = pair ? Date.parse(observedAt) : NaN;
     const ageMs = Number.isFinite(time) ? now - time : null;
-    const inWindow = time >= Date.parse(observation?.window?.start) && time < Date.parse(observation?.window?.end);
-    result[side] = {status:!pair ? 'unavailable' : ageMs !== null && ageMs >= 0 && ageMs < 30000 && inWindow ? 'fresh' : 'stale',
+    const inWindow = time >= Date.parse(observation?.window?.start) && time < Date.parse(observation?.window?.end)
+      &&now>=Date.parse(observation?.window?.start)&&now<Date.parse(observation?.window?.end);
+    result[side] = {status:!pair ? 'unavailable' : ageMs !== null && ageMs >= 0 && ageMs < maxAgeMs && inWindow ? 'fresh' : 'stale',
       observedAt:pair ? observedAt : null,ageMs,bid:pair?.bid ?? null,ask:pair?.ask ?? null,
       provenance:pair ? pair.provenance || 'legacy-observation' : null};
   }

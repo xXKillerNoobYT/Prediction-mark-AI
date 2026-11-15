@@ -21,7 +21,7 @@ function fixture() {
   return {history,getContext:settings=>history.packet(current,spot,now,settings),
     now:()=>now, advance(ms){now+=ms;},
     spot(value,time=now){spot={price:value,observedAt:new Date(time).toISOString()};},
-    quoteTime(time=now){current={...current,observedAt:new Date(time).toISOString()};},
+    quoteTime(time=now){const observedAt=new Date(time).toISOString();current={...current,observedAt,pairs:current.pairs.map(pair=>({...pair,observedAt}))};},
     current:()=>current};
 }
 function response() {
@@ -68,7 +68,10 @@ test('input spot expiry is not extended by identical refreshed values, and chang
   const s=session(f,async()=>new Response(JSON.stringify(response())));enable(s);await s.tick();
   const expiry=s.status().lastForecast.expiresAt;
   assert.equal(expiry,'2026-11-14T23:34:10.000Z');
-  f.advance(5000);f.spot('$63,800.00');f.quoteTime();
+  f.advance(5000);f.spot('$63,800.00');
+  assert.equal(s.status().recommendation.action,'WAIT');assert.equal(s.status().estimateValidity.forecastCurrent,true);
+  assert.equal(s.status().estimateValidity.expired,false);
+  assert.equal(s.status().lastForecast.expiresAt,expiry);f.quoteTime();
   assert.equal(s.status().recommendation.limitCents,75);assert.equal(s.status().lastForecast.expiresAt,expiry);
   f.spot('$63,700.00');assert.equal(s.status().recommendation,null);
   f.spot('$63,800.00');f.advance(6000);f.spot('$63,800.00');f.quoteTime();
@@ -88,8 +91,10 @@ test('eligibility and actual two-sided scenario edges constrain Jev independentl
   assert.equal(recommendation(result,packet,{state:'none',hold:true}).action,'WAIT');
   assert.equal(recommendation(result,packet).action,'WAIT');
   packet.current.observation.pairs=[{side:'YES',ask:50},{side:'NO',ask:5}];
+  packet.current.liveQuoteStatus=PublicRecords.quoteStatuses(packet.current.observation,BASE,5000);
   assert.equal(recommendation({...result,choice:'NO'},packet,{state:'none',hold:false}).action,'WAIT');
   packet.current.observation.pairs=[{side:'NO',ask:5}];
+  packet.current.liveQuoteStatus=PublicRecords.quoteStatuses(packet.current.observation,BASE,5000);
   const partial=recommendation({...result,choice:'NO'},packet,{state:'none',hold:false});
   assert.equal(partial.action,'BUY NO');assert.match(partial.comparison,/partial/);
 });

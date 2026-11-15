@@ -2,6 +2,7 @@
   'use strict';
   const FEE_CENTS = 2;
   const MARGIN_CENTS = 3;
+  const Market=typeof module!=='undefined'?require('./market.js'):root.Market;
 
   // Use the model number's canonical decimal form so whole-cent boundaries do
   // not slip a cent because 0.58 * 100 is a binary floating-point approximation.
@@ -29,22 +30,29 @@
     return Number.isFinite(value.bid) && Number.isFinite(value.ask)
       && value.bid >= 0 && value.ask <= 100 && value.bid <= value.ask ? value : null;
   }
-  function quoteScenarios(observation, asOfMs) {
+  function quoteScenarios(observation, asOfMs, options={}) {
     const o=observation || {},result={},start=Date.parse(o.window?.start),end=Date.parse(o.window?.end);
+    const maxAgeMs=Number.isInteger(options.maxAgeMs)&&options.maxAgeMs>0&&options.maxAgeMs<=30000?options.maxAgeMs:30000;
+    const identity=Market.roundKey(o.window,o.threshold,o.sourceUrl);
+    const identityValid=!!identity&&(!o.roundKey||o.roundKey===identity);
     for(const side of ['YES','NO']) {
       const pair=Array.isArray(o.pairs)?originalPair(o,side):null;
       if(!pair){result[side]=null;continue;}
       const observedAt=pair.observedAt || o.observedAt,time=Date.parse(observedAt);
-      const fresh=end-start===900000 && start<=time && time<=asOfMs && asOfMs<end && asOfMs-time<30000
-        && !o.conflicts?.length && [undefined,'visible-dom','legacy-observation'].includes(pair.provenance);
-      result[side]={bid:pair.bid,ask:pair.ask,observedAt,fresh,implied:false,sourceSide:side,provenance:pair.provenance || 'legacy-observation'};
+      const valid=identityValid&&Market.normalizeThreshold(pair.threshold)===Market.normalizeThreshold(o.threshold)
+        &&end-start===900000&&start<=time&&time<=asOfMs&&asOfMs<end&&!o.conflicts?.length
+        &&[undefined,'visible-dom','legacy-observation'].includes(pair.provenance);
+      const fresh=valid&&asOfMs-time<maxAgeMs;
+      result[side]={bid:pair.bid,ask:pair.ask,observedAt,fresh,stale:valid&&!fresh,implied:false,sourceSide:side,provenance:pair.provenance || 'legacy-observation'};
     }
     for(const side of ['YES','NO']) {
-      if(result[side] || o.pairs?.some(pair=>pair?.side===side))continue;
+      const existing=result[side];
+      if(existing?.fresh||existing&&!(options.preferImpliedWhenStale&&existing.stale)||!existing&&o.pairs?.some(pair=>pair?.side===side))continue;
       const other=side==='YES'?'NO':'YES',source=result[other];
       if(!source?.fresh || source.implied)continue;
       result[side]={bid:Number((100-source.ask).toFixed(8)),ask:Number((100-source.bid).toFixed(8)),
-        observedAt:source.observedAt,fresh:true,implied:true,sourceSide:other,provenance:source.provenance};
+        observedAt:source.observedAt,fresh:true,implied:true,sourceSide:other,provenance:source.provenance,
+        ...(existing?{retainedActualObservedAt:existing.observedAt}:{})};
     }
     return result;
   }

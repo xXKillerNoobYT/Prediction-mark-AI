@@ -18,16 +18,17 @@
     const knownPosition=privateFresh&&['none','held'].includes(position?.state);
     const held=knownPosition&&position.state==='held';
     const scenarios=estimate?E.quoteScenarios(forecast.inputObservation,Date.parse(forecast.inputAsOf)):{};
+    const liveQuotes=P.quoteStatuses(observation,now,5000);
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
       const q=scenarios[side],target=estimate?.targets[side],p=estimate?(side==='YES'?estimate.probabilityYes:1-estimate.probabilityYes):null;
-      const actual=s.quoteStatus?.[side]?.status==='fresh'&&q&&!q.implied;
+      const actual=liveQuotes[side]?.status==='fresh'&&q&&!q.implied;
       const buyEdge=q?.fresh?p*100-q.ask-2:null;
       const closeEdge=q?.fresh?q.bid-2-p*100:null;
       const holdEdge=q?.fresh?p*100-(q.bid-2):null;
       const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,tabId,collectorCommandId,
         inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,expiresAt:forecast?.expiresAt||null,
-        quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,
+        quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
         threshold,sessionDeadline,policy:POLICY,ratingLabel:'Price-aware heuristic, not win probability',feeCents:null,hypotheticalFeeCents:2,netProfitCents:null};
       const actions=held&&position.side===side?['BUY_MORE','HOLD','CLOSE']:['BUY'];
       for(const action of actions) {

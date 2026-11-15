@@ -61,6 +61,31 @@ test('stale then fresh identical proposal waits without writes and resumes the s
   const fresh={...r.proposal,inputAsOf:iso(T+31000),quoteObservedAt:iso(T+31000),expiresAt:iso(T+60000)};
   assert.equal(r.machine.update(fresh).kind,'SYNCING');assert.equal(r.writes(),1);assert.equal(r.machine.inspect().kind,'SYNCING');
 });
+
+test('current actual quote freshness blocks fills at five seconds without expiring the original forecast',()=>{
+  const f=fixture(),at=T+5000;
+  assert.equal(Proposals.build(f,at-1).sides.YES[0].eligible,true);
+  const stale=Proposals.build(f,at);assert.equal(stale.current,true);assert.equal(stale.sides.YES[0].eligible,false);
+  assert.ok(stale.sides.YES[0].reasons.includes('fresh_observed_quote_required'));
+  f.observation={...f.observation,pairs:f.observation.pairs.map(q=>({...q,observedAt:iso(T+15000)})),observedAt:iso(T+15000)};
+  const refreshed=Proposals.build(f,T+15000);assert.equal(refreshed.current,true);assert.equal(refreshed.sides.YES[0].eligible,true);
+  assert.equal(refreshed.sides.YES[0].quoteObservedAt,iso(T));assert.equal(refreshed.sides.YES[0].currentQuoteObservedAt,iso(T+15000));
+  assert.equal(refreshed.sides.YES[0].expiresAt,iso(T+30000));
+});
+
+test('authoritative current quote ages wait on an armed binding and fresh readings resume without overriding manual pause',()=>{
+  const r=rig();r.context.currentQuoteObservedAt=iso(T);r.proposal.currentQuoteObservedAt=iso(T);r.machine.setEnabled(true);
+  assert.equal(r.machine.arm(r.proposal).kind,'SYNCING');r.setNow(T+5000);
+  const update={...r.proposal,currentQuoteObservedAt:iso(T+5000),limits:{minimumCents:35,recommendedCents:41,maximumCents:45}};
+  assert.equal(r.machine.update(update).reason,'current_quote_stale');assert.equal(r.machine.status().kind,'ARMED');assert.equal(r.writes(),1);
+  r.context.currentQuoteObservedAt=iso(T+5000);assert.equal(r.machine.update(update).kind,'SYNCING');assert.equal(r.writes(),2);
+  r.machine.pause('manual_edit');r.context.ticket.quantity=0;
+  assert.equal(r.machine.update(update).kind,'PAUSED');assert.equal(r.writes(),2);assert.equal(r.context.ticket.quantity,0);
+  for(const timestamp of [null,iso(T+1),iso(T-5000)]){
+    const blocked=rig();blocked.context.currentQuoteObservedAt=timestamp;blocked.proposal.currentQuoteObservedAt=iso(T);blocked.machine.setEnabled(true);
+    assert.equal(blocked.machine.arm(blocked.proposal).reason,'current_quote_stale');assert.equal(blocked.writes(),0);
+  }
+});
 test('manual edit while stale remains paused after a fresh response and preserves the edited zero',()=>{
   const r=rig();r.machine.setEnabled(true);r.machine.arm(r.proposal);r.setNow(T+31000);r.machine.update(r.proposal);
   r.machine.pause('manual_edit');r.context.ticket.quantity=0;
@@ -100,6 +125,19 @@ test('Jev public context labels a missing reciprocal estimate without changing a
   assert.equal(JSON.stringify(f.observation),before);
   assert.equal(history.packet(f.observation,f.spot,T+30000,{}).current.derivedQuoteEstimates.length,0);
   f.observation.conflicts=['Conflicting quotes for one side'];assert.equal(history.packet(f.observation,f.spot,T,{}).current.derivedQuoteEstimates.length,0);
+});
+
+test('Jev receives five-second live statuses and non-executable reciprocal estimates alongside untouched captured pairs',()=>{
+  const {createHistory}=require('../companion/market-context.cjs'),{recommendation}=require('../companion/forecast.cjs'),f=fixture();
+  f.observation.pairs=f.observation.pairs.map(q=>q.side==='NO'?{...q,observedAt:iso(T-5000)}:q);
+  const before=JSON.stringify(f.observation),packet=createHistory().packet(f.observation,f.spot,T,{});
+  assert.equal(packet.current.liveQuoteFreshnessMs,5000);assert.equal(packet.current.liveQuoteStatus.NO.status,'stale');
+  assert.equal(packet.current.quoteStatus.NO.status,'fresh');assert.equal(packet.current.observation.pairs.length,2);
+  const derived=packet.current.derivedQuoteEstimates[0];assert.equal(derived.side,'NO');
+  assert.deepEqual([derived.bidCents,derived.askCents],[40,41]);assert.equal(derived.executable,false);assert.equal(derived.sourceObservedAt,iso(T));
+  assert.equal(packet.current.observation.pairs.find(q=>q.side==='NO').observedAt,iso(T-5000));assert.equal(JSON.stringify(f.observation),before);
+  const result={choice:'NO',probabilityYes:.1,strength:8};
+  const rec=recommendation(result,packet,{state:'none',hold:false});assert.equal(rec.action,'WAIT');assert.ok(rec.reasonCodes.includes('missing_quotes'));
 });
 test('private owned-tab bridge returns RAM snapshots without storage writes or localhost/provider requests',async()=>{
   let listener;const writes=[],requests=[],messages=[];

@@ -85,7 +85,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:logFile,logArchive:archiveMetadata,collectorDiagnostics,
-        capabilities:{observerStopStopsJev:true,perSideQuotes:true}, providerState:provider.status().state});
+        capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true}, providerState:provider.status().state});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
