@@ -17,10 +17,29 @@ function validWindow(window) {
 function sanitizeSpot(spot) {
   if (!spot || !/^\$[\d,]+(?:\.\d{2})?$/.test(spot.price || '')) return null;
   try {
-    return {price:spot.price, observedAt:timestamp(spot.observedAt)};
+    return {price:spot.price, observedAt:timestamp(spot.observedAt), ...(spot.sourceStatus ? sanitizeSourceHealth(spot) : {})};
   } catch {
     return null;
   }
+}
+
+function sanitizeSourceHealth(value) {
+  const sourceStatus = ['unknown','fresh','stale','missing'].includes(value?.sourceStatus) ? value.sourceStatus : 'unknown';
+  const date = name => {try {return timestamp(value?.[name]);} catch {return null;}};
+  return {sourceStatus,lastReadAt:date('lastReadAt'),lastSourceUpdateAt:date('lastSourceUpdateAt')};
+}
+function sanitizeAcquisition(value) {
+  if (!value || !Number.isSafeInteger(value.cycleId) || value.cycleId<0
+    || typeof value.generation!=='string' || !/^[a-zA-Z0-9-]{1,80}$/.test(value.generation)) return null;
+  try {
+    const eventReadAt=timestamp(value.eventReadAt),spotReadAt=timestamp(value.spotReadAt);
+    return {cycleId:value.cycleId,generation:value.generation,capturedAt:timestamp(value.capturedAt),eventReadAt,spotReadAt,
+      pairSkewMs:Math.abs(Date.parse(eventReadAt)-Date.parse(spotReadAt)),status:value.status==='paired'?'paired':'incomplete'};
+  } catch {return null;}
+}
+function sourceFresh(value, now) {
+  const fresh = field => Number.isFinite(Date.parse(value?.[field])) && now>=Date.parse(value[field]) && now-Date.parse(value[field])<5000;
+  return value?.sourceStatus==='fresh' && fresh('lastReadAt') && fresh('lastSourceUpdateAt');
 }
 
 function publicStrings(values, pattern) {
@@ -28,6 +47,25 @@ function publicStrings(values, pattern) {
     ? [...new Set(values.filter(value => typeof value === 'string'
       && value.length <= 120 && pattern.test(value)))].slice(0, 2)
     : [];
+}
+
+function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
+  const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+  if(!value||value.kind!=='public-marketdata'||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
+    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol||'')||!['YES','NO'].includes(value.domCorroboratedSide)
+    ||!terms||value.sourceUrl!==observation.sourceUrl||value.roundKey!==Market.roundKey(window,terms.threshold,observation.sourceUrl)
+    ||observation.exchangeContractId&&observation.exchangeContractId!==value.instrumentId)return null;
+  try{
+    const sourceUpdatedAt=timestamp(value.sourceUpdatedAt),receivedAt=timestamp(value.receivedAt),validatedAt=timestamp(value.validatedAt);
+    const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),validated=Date.parse(validatedAt);
+    if(sourceUpdatedAt!==pairTime||source<Date.parse(window?.start)||source>=Date.parse(window?.end)
+      ||validated>Date.parse(observation.observedAt)||source>validated||validated-source>=5000
+      ||received>validated||validated-received>=5000)return null;
+    const optional={};
+    for(const key of ['bidVenueTimestamp','askVenueTimestamp'])if(value[key]!=null)optional[key]=timestamp(value[key]);
+    return {kind:'public-marketdata',eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,
+      sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,domCorroboratedSide:value.domCorroboratedSide,...optional};
+  }catch{return null;}
 }
 
 function sanitizeObservation(observation) {
@@ -60,8 +98,10 @@ function sanitizeObservation(observation) {
     if (!parsed) continue;
     let pairTime;
     try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
+    const quoteEvidence=pair.provenance==='page-public-feed'?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime):null;
     if (Date.parse(pairTime) > Date.parse(observedAt)
-      || (pair.provenance !== undefined && !['visible-dom','legacy-observation'].includes(pair.provenance))) {
+      ||pair.provenance==='page-public-feed'&&!quoteEvidence
+      || (pair.provenance !== undefined && !['visible-dom','legacy-observation','page-public-feed'].includes(pair.provenance))) {
       conflicts.push('Quote timestamp or provenance not verified');
       continue;
     }
@@ -74,10 +114,13 @@ function sanitizeObservation(observation) {
       || existing.threshold !== parsed.threshold)) conflicts.push('Conflicting quotes for one side');
     if (!existing) pairs.push({...parsed,
       thresholdProvenance: pair.thresholdProvenance === 'About' && terms ? 'About' : 'quote',
-      observedAt:pairTime,provenance:pair.provenance || 'legacy-observation'});
+      observedAt:pairTime,provenance:pair.provenance || 'legacy-observation',...(quoteEvidence?{quoteEvidence}:{})});
   }
   const thresholds = [...new Set(pairs.map(pair => pair.threshold))];
   const threshold = terms?.threshold || (thresholds.length === 1 ? thresholds[0] : null);
+  const instrumentIds=[...new Set(pairs.map(pair=>pair.quoteEvidence?.instrumentId).filter(Boolean))];
+  if(instrumentIds.length>1)conflicts.push('Quote timestamp or provenance not verified');
+  const exchangeContractId=conflicts.length?null:instrumentIds.length===1?instrumentIds[0]:null;
   return {
     sourceUrl:o.sourceUrl,
     eventId:o.sourceUrl.split('/').pop(),
@@ -88,7 +131,7 @@ function sanitizeObservation(observation) {
     threshold,
     thresholdProvenance:terms ? 'About' : threshold ? 'quote' : null,
     roundKey:Market.roundKey(window, threshold, o.sourceUrl),
-    exchangeContractId:null,
+    exchangeContractId,
     labels:publicStrings(o.labels, /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/),
     quotes:publicStrings(o.quotes, /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/),
     pairs:conflicts.length ? [] : pairs,
@@ -96,10 +139,12 @@ function sanitizeObservation(observation) {
       && pairs.some(pair=>pair.side===o.selectedSide) ? o.selectedSide
         : o.selectedSide === undefined && pairs.length === 1 ? pairs[0].side : null,
     spotContext:sanitizeSpot(o.spotContext),
+    ...(o.sourceHealth ? {sourceHealth:sanitizeSourceHealth(o.sourceHealth)} : {}),
+    ...(o.acquisition ? {acquisition:sanitizeAcquisition(o.acquisition)} : {}),
     conflicts:[...new Set(conflicts)],
     unknownGaps:[
       ...(!terms ? ['Settlement rules not verified'] : []),
-      'Exchange contract identifier unknown',
+      ...(!exchangeContractId?['Exchange contract identifier unknown']:[]),
       'Actual fees and outcome forecast unknown',
     ],
   };
@@ -150,7 +195,7 @@ function inputExpiryMs(observation, spot, asOf, image = null) {
 }
 
 function sanitizeCollectorDiagnostics(value) {
-  const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD'];
+  const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD','FIND_CURRENT'];
   if (!['title_guard','closed_window','event'].includes(value?.phase)
     || !actions.includes(value.plannedAction) || !actions.includes(value.attemptedAction)) throw Error('invalid collector diagnostic');
   const count=(name,max)=>Number.isInteger(value[name])&&value[name]>=0&&value[name]<=max?value[name]:null;
@@ -221,6 +266,7 @@ function sanitize(record) {
       inputTokens:Number.isSafeInteger(f.inputTokens) && f.inputTokens >= 0 ? f.inputTokens : null,
       reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
       inputFingerprint:marketFingerprint(input,input.spotContext),
+      contractFingerprint:contractFingerprint(input),
       roundKey:input.roundKey, expiresAt, recommendation,
       ...(image ? {image,researchOnly:f.researchOnly} : {})};
   } else if (record.type === 'signal') {
@@ -245,7 +291,7 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
   const spotAgeMs = spot ? now - Date.parse(spot.observedAt) : null;
   const spotFresh = spotAgeMs !== null && spotAgeMs >= 0 && spotAgeMs < 30000;
   if (!latest) return {
-    status:'unavailable', usable:false, collector:stopped ? 'stopped' : 'unknown',
+    status:'unavailable', usable:false, liveUsable:false, collector:stopped ? 'stopped' : 'unknown',
     spotContext:spot, spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
     spotAgeMs, logStatus, missing:['event', 'window', 'threshold', 'selected quote'],
     selectedQuote:null,selectedSide:null,quoteStatus:quoteStatuses(null,now),
@@ -269,15 +315,24 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
     ...latest.conflicts,
   ];
   const usable = timely && !stopped && missing.length === 0;
+  const acquisition=latest.acquisition;
+  const paired=acquisition?.status==='paired' && acquisition.pairSkewMs<=2000
+    && [acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt].every(time=>now>=Date.parse(time)&&now-Date.parse(time)<5000)
+    && acquisition.spotReadAt===spot?.lastReadAt && acquisition.eventReadAt===latest.sourceHealth?.lastReadAt;
+  const liveMissing=[...missing,...(!paired?['fresh paired capture']:[]),
+    ...(!sourceFresh(latest.sourceHealth,now)?['event source freshness unverified']:[]),
+    ...(!sourceFresh(spot,now)?['BTC source freshness unverified']:[])];
+  const liveUsable=usable&&paired&&sourceFresh(latest.sourceHealth,now)&&sourceFresh(spot,now);
   return {
     status:stopped ? 'unavailable' : !timely ? 'stale' : missing.length ? 'incomplete' : 'fresh',
     usable,
+    liveUsable,liveMissing,acquisition:acquisition||null,sourceHealth:latest.sourceHealth||null,
     collector:stopped ? 'stopped' : timely ? 'recent' : 'unconfirmed',
     observedAt:latest.observedAt, ageMs, expiresAt:new Date(expiry).toISOString(),
     eventUrl:latest.sourceUrl, window:latest.window,
     threshold:latest.threshold, thresholdProvenance:latest.thresholdProvenance,
     selectedQuote:selected,selectedSide:latest.selectedSide ?? null,quoteStatus, terms:latest.terms,
-    roundKey:latest.roundKey, exchangeContractId:null,
+    roundKey:latest.roundKey, exchangeContractId:latest.exchangeContractId||null,
     spotContext:spot, spotAgeMs,
     spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
     logStatus, missing,
@@ -292,10 +347,14 @@ function marketFingerprint(observation, spot) {
   return JSON.stringify({roundKey:observation?.roundKey,threshold:observation?.threshold,
     terms:canonicalTerms(observation?.terms),pairs,spotPrice:spot?.price});
 }
+function contractFingerprint(observation) {
+  return JSON.stringify({roundKey:observation?.roundKey,sourceUrl:observation?.sourceUrl,
+    threshold:observation?.threshold,terms:canonicalTerms(observation?.terms)});
+}
 function canonicalTerms(value){if(!value)return value;const {displayThreshold,...terms}=value;return terms;}
 
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

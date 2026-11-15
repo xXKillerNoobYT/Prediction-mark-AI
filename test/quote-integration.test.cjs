@@ -35,7 +35,7 @@ test('stale original-side quotes cannot manufacture new preferred offers or scen
   assert.equal(estimate.targets.YES.observedAt,iso(T-31000));assert.equal(estimate.targets.YES.freshAtInput,false);
 });
 
-test('refreshing a formerly stale opposite quote at the same price cannot promote an old model result',async()=>{
+test('new live quotes can use a bounded as-of forecast without rewriting original quote evidence',async()=>{
   let now=T,o=PublicRecords.mergeObservations(observation('NO',T-31000),observation('YES',T));
   const history=createHistory();let calls=0;
   const s=createProviderSession({getContext:settings=>history.packet(o,{price:'$63,800.00',observedAt:iso(now)},now,settings),now:()=>now,
@@ -46,8 +46,10 @@ test('refreshing a formerly stale opposite quote at the same price cannot promot
   assert.equal(s.status().recommendation.action,'WAIT');
   now=T+1000;o=PublicRecords.mergeObservations(o,observation('NO',now));
   assert.equal(s.status().estimateValidity.inputsMatch,true);
-  assert.equal(s.status().recommendation.action,'WAIT');assert.equal(s.status().estimate.targets.NO.freshAtInput,false);
+  assert.equal(s.status().recommendation.action,'BUY NO');assert.equal(s.status().estimate.targets.NO.freshAtInput,false);
+  assert.equal(s.status().lastForecast.inputObservation.pairs.find(pair=>pair.side==='NO').observedAt,iso(T-31000));
   assert.equal(calls,1);
+  now=T+6000;assert.equal(s.status().recommendation.action,'WAIT');
 });
 
 test('same-time conflicting prices stay conflicted through merge and repeated sanitization',()=>{
@@ -84,7 +86,8 @@ test('updated HTTP companion merges direct alternating sides and exposes only bo
 test('background keeps both cached sides locally while posting direct observations for legacy-safe receipt times',async()=>{
   const state={enabled:true,eventTabId:1,spot:{price:'$63,800.00',observedAt:iso(T)}};let listener;const posted=[];
   const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(values){Object.assign(state,values);}}},
-    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},tabs:{}};
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},
+    tabs:{async get(id){assert.equal(id,1);return {url:'https://robinhood.com/events/quote-integration'};}}};
   class ClockDate extends Date {static now(){return T+5000;}}
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
     crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});
@@ -99,7 +102,8 @@ test('background keeps both cached sides locally while posting direct observatio
 test('background resume accepts only current BTC evidence from the current activation and marks readiness after verification',async()=>{
   const state={enabled:true,eventTabId:1,collectorCommandId:7};let listener;const posted=[];
   const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(value){Object.assign(state,value);}}},
-    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},tabs:{}};
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},
+    tabs:{async get(id){assert.equal(id,1);return {url:'https://robinhood.com/events/quote-integration'};}}};
   class ClockDate extends Date {static now(){return T;}}
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
     crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});

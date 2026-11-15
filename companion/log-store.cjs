@@ -5,7 +5,7 @@ const os=require('node:os');
 const crypto=require('node:crypto');
 const {sanitize}=require('../extension/public-records.js');
 
-const LIMITS=Object.freeze({fileBytes:10*1024*1024,totalBytes:32*1024*1024,files:32,
+const LIMITS=Object.freeze({fileBytes:10*1024*1024,totalBytes:32*1024*1024,files:32,segments:32,
   directoryEntries:1024,lines:50000,records:25000,recordBytes:64*1024,outputBytes:10*1024*1024});
 const LEGACY='records.jsonl';
 function safeComputerName(value) {
@@ -14,7 +14,7 @@ function safeComputerName(value) {
   return value.toLowerCase();
 }
 function machineName(filename) {
-  const match=/^records\.(.+)\.jsonl$/i.exec(filename);
+  const match=/^records\.([a-z0-9-]+)(?:\.part-\d{4})?\.jsonl$/i.exec(filename);
   if (!match) return null;
   try {return safeComputerName(match[1]);} catch {return null;}
 }
@@ -58,7 +58,7 @@ function sameFile(a,b) {
   return a.ino>0n && a.ino===b.ino && (a.dev===b.dev
     || (process.platform==='win32' && (a.dev===0n || b.dev===0n)));
 }
-function appendRecord(logFile,record) {
+function appendFile(logFile,record) {
   const directory=path.dirname(logFile),name=path.basename(logFile);
   safeDirectory(directory,true);
   const aliases=entries(directory).filter(value=>value.toLowerCase()===name.toLowerCase());
@@ -81,6 +81,30 @@ function appendRecord(logFile,record) {
     fs.writeFileSync(fd,text);
   } finally {fs.closeSync(fd);}
 }
+function appendRecord(logFile,record) {
+  const directory=path.dirname(logFile),name=path.basename(logFile),computer=machineName(name);
+  if(!computer||name!==`records.${computer}.jsonl`){appendFile(logFile,record);return logFile;}
+  safeDirectory(directory,true);
+  const names=entries(directory),prefix=`records.${computer}.part-`;
+  const candidates=names.filter(value=>value.toLowerCase()===name||value.toLowerCase().startsWith(prefix)&&/^\d{4}\.jsonl$/i.test(value.slice(prefix.length)));
+  if(candidates.some(value=>value!==value.toLowerCase())||new Set(candidates.map(value=>value.toLowerCase())).size!==candidates.length)throw Error('ambiguous log filename');
+  const index=value=>value===name?0:Number(value.slice(prefix.length,prefix.length+4));
+  if(candidates.some(value=>index(value)>LIMITS.segments||value!==name&&index(value)<1))throw Error('invalid log segment');
+  candidates.sort((a,b)=>index(b)-index(a));
+  let target=candidates[0]||name;
+  const size=Buffer.byteLength(JSON.stringify(sanitize(record))+'\n');
+  if(size>LIMITS.recordBytes)throw Error('record too large');
+  if(candidates.length){
+    const stat=fs.lstatSync(path.join(directory,target));
+    if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw Error('unsafe log file');
+    if(stat.size+size>LIMITS.fileBytes){
+      const next=index(target)+1;
+      if(next>LIMITS.segments)throw Error('log segment capacity reached');
+      target=`${prefix}${String(next).padStart(4,'0')}.jsonl`;
+    }
+  }
+  const destination=path.join(directory,target);appendFile(destination,record);return destination;
+}
 function payloadKey(record) {
   return crypto.createHash('sha256').update(JSON.stringify({...record,evidenceReceivedAt:undefined})).digest('hex');
 }
@@ -93,12 +117,16 @@ function readArchive(logFile,now) {
   const all=entries(directory);
   const aggregate=path.basename(directory)==='runtime' && (own===LEGACY || machineName(own));
   const candidates=aggregate ? all.filter(name=>name.toLowerCase()===LEGACY || machineName(name)) : all.filter(name=>name===own);
-  candidates.sort((a,b)=>(a===own?-1:b===own?1:a===LEGACY?-1:b===LEGACY?1:a.localeCompare(b,'en')));
+  const ownComputer=machineName(own),segment=name=>Number(/\.part-(\d{4})\.jsonl$/.exec(name)?.[1]||0);
+  candidates.sort((a,b)=>{
+    const aOwn=ownComputer&&machineName(a)===ownComputer,bOwn=ownComputer&&machineName(b)===ownComputer;
+    return aOwn&&bOwn?segment(b)-segment(a):aOwn?-1:bOwn?1:a===own?-1:b===own?1:a===LEGACY?-1:b===LEGACY?1:a.localeCompare(b,'en');
+  });
   const aliases=new Map();
   for (const name of candidates) {const key=name.toLowerCase();aliases.set(key,(aliases.get(key)||0)+1);}
   for (const [index,filename] of candidates.entries()) {
     const computerName=machineName(filename);
-    const source={filename,computerName,kind:filename===LEGACY?'legacy':filename===own?'this_computer':'shared_computer',
+    const source={filename,computerName,kind:filename===LEGACY?'legacy':filename===own||computerName&&computerName===ownComputer?'this_computer':'shared_computer',
       status:'loaded',bytesRead:0,recordCount:0,skippedRecordCount:0,originalReceiptFrom:null,originalReceiptTo:null};
     if (index>=LIMITS.files) {excludedFileCount++;continue;}
     sources.push(source);

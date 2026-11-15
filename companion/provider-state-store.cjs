@@ -19,13 +19,13 @@ function validSession(s) {
     && new Date(s.anchorStart).toISOString()===s.anchorStart && typeof s.firstPartial==='boolean';
 }
 function validState(v) {
-  if (!v || typeof v !== 'object' || Array.isArray(v) || ![1,2].includes(v.version)) return false;
+  if (!v || typeof v !== 'object' || Array.isArray(v) || ![1,2,3].includes(v.version)) return false;
   const keys=v.version===1 ? 'calls,coverageStartedAt,discarded,reportedCost,settings,version' : 'analysisSession,calls,coverageStartedAt,discarded,reportedCost,settings,version';
   return Object.keys(v).sort().join(',') === keys && validSettings(v.settings,v.version)
     && (v.version===1 || validSession(v.analysisSession))
     && Number.isSafeInteger(v.calls) && v.calls >= 0 && Number.isSafeInteger(v.discarded)
     && v.discarded >= 0 && v.discarded <= v.calls && Number.isFinite(v.reportedCost) && v.reportedCost >= 0
-    && ((v.version===2 && v.coverageStartedAt===null) || (typeof v.coverageStartedAt === 'string'
+    && ((v.version>=2 && v.coverageStartedAt===null) || (typeof v.coverageStartedAt === 'string'
       && Number.isFinite(Date.parse(v.coverageStartedAt)) && new Date(v.coverageStartedAt).toISOString() === v.coverageStartedAt));
 }
 function createStateStore({platform=process.platform, directory=process.env.LOCALAPPDATA}={}) {

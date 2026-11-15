@@ -63,7 +63,7 @@ test('Stop cancels publication of a late provider response without a backlog',as
   assert.equal(s.status().recommendation,null);assert.equal(s.status().running,false);
 });
 
-test('input spot expiry is not extended by identical refreshed values, and changed values hide old results',async()=>{
+test('original input expiry is immutable while live prices can change',async()=>{
   const f=fixture();f.spot('$63,800.00',BASE-20000);
   const s=session(f,async()=>new Response(JSON.stringify(response())));enable(s);await s.tick();
   const expiry=s.status().lastForecast.expiresAt;
@@ -73,16 +73,20 @@ test('input spot expiry is not extended by identical refreshed values, and chang
   assert.equal(s.status().estimateValidity.expired,false);
   assert.equal(s.status().lastForecast.expiresAt,expiry);f.quoteTime();
   assert.equal(s.status().recommendation.limitCents,75);assert.equal(s.status().lastForecast.expiresAt,expiry);
-  f.spot('$63,700.00');assert.equal(s.status().recommendation,null);
+  f.spot('$63,700.00');assert.equal(s.status().estimateValidity.forecastCurrent,true);
+  assert.equal(s.status().estimateValidity.inputsMatch,false);
+  assert.equal(s.status().lastForecast.expiresAt,expiry);
   f.spot('$63,800.00');f.advance(6000);f.spot('$63,800.00');f.quoteTime();
   assert.equal(s.status().recommendation,null);
 });
 
-test('changed spot while a request is in flight discards its response',async()=>{
+test('changed spot while a request is in flight retains a bounded as-of forecast',async()=>{
   const f=fixture();let resolve;const records=[];
   const s=session(f,()=>new Promise(done=>{resolve=done;}),records);enable(s);
   const pending=s.tick();f.spot('$63,600.00');resolve(new Response(JSON.stringify(response())));
-  assert.equal((await pending).status,'discarded');assert.equal(records.length,0);
+  assert.equal((await pending).status,'forecast_recorded');assert.equal(records.length,1);
+  assert.equal(records[0].forecast.inputObservation.spotContext.price,'$63,800.00');
+  assert.equal(s.status().estimateValidity.inputsMatch,false);
 });
 
 test('eligibility and actual two-sided scenario edges constrain Jev independently',()=>{

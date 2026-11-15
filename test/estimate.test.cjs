@@ -83,6 +83,29 @@ test('actual quotes take priority and stale, future, conflicting or invalid sour
   assert.equal(sub.NO.bid,90.9);assert.equal(sub.NO.ask,91);
 });
 
+test('verified public-feed prices remain actual inputs and retain their source expiry',()=>{
+  const f=original(.64,42,43),o=f.inputObservation,at=o.observedAt;
+  const evidence={kind:'public-marketdata',eventId:'11111111-1111-4111-8111-111111111111',
+    instrumentId:'22222222-2222-4222-8222-222222222222',symbol:'KXBTC15M-26NOV141845-45',
+    sourceUrl:o.sourceUrl,roundKey:o.roundKey,sourceUpdatedAt:at,receivedAt:at,validatedAt:at,domCorroboratedSide:'YES'};
+  o.exchangeContractId=evidence.instrumentId;
+  o.pairs=[{...o.pairs[0],provenance:'page-public-feed',quoteEvidence:evidence},
+    {...o.pairs[0],side:'NO',bid:55,ask:59,provenance:'page-public-feed',quoteEvidence:evidence}];
+  const before=JSON.stringify(o),quotes=quoteScenarios(o,BASE+1000,{maxAgeMs:5000});
+  assert.deepEqual([quotes.YES.bid,quotes.YES.ask,quotes.NO.bid,quotes.NO.ask],[42,43,55,59]);
+  assert.equal(quotes.NO.implied,false);assert.equal(quotes.NO.fresh,true);
+  assert.equal(buildEstimate(f).targets.NO.observedAskCents,59);
+  assert.equal(quoteScenarios(o,BASE+5000,{maxAgeMs:5000}).NO.fresh,false);
+  assert.equal(JSON.stringify(o),before);
+  for(const bad of [undefined,{...evidence,roundKey:'other-round'},
+    {...evidence,sourceUpdatedAt:new Date(BASE+1).toISOString()}]){
+    const invalid={...o,pairs:o.pairs.map(pair=>({...pair,quoteEvidence:bad}))};
+    const result=quoteScenarios(invalid,BASE+1000,{maxAgeMs:5000});
+    assert.equal(result.YES.fresh,false);assert.equal(result.NO.fresh,false);
+    assert.equal(result.NO.implied,false);
+  }
+});
+
 test('current five-second estimates replace stale opposite display without changing raw history or original targets',()=>{
   const f=original(.64,23,27),o=f.inputObservation,originalEstimate=JSON.stringify(buildEstimate(f));
   o.pairs.push({...o.pairs[0],side:'NO',bid:65,ask:66,observedAt:new Date(BASE-4999).toISOString()});
@@ -165,8 +188,9 @@ test('provider retains original estimate after changed input, expiry, Stop, disc
   const originalStatus=s.status(),before=JSON.stringify(originalStatus.estimate);
   assert.equal(originalStatus.recommendation.action,'BUY YES');assert.equal(originalStatus.estimateValidity.eligible,true);
   current={...current,pairs:[{...current.pairs[0],bid:89,ask:90}]};
-  assert.equal(s.status().recommendation,null);assert.equal(JSON.stringify(s.status().estimate),before);
-  assert.ok(s.status().estimateValidity.reasonCodes.includes('inputs_changed'));
+  assert.equal(s.status().recommendation.action,'WAIT');assert.equal(JSON.stringify(s.status().estimate),before);
+  assert.equal(s.status().estimateValidity.inputsMatch,false);
+  assert.ok(s.status().recommendation.reasonCodes.includes('ask_above_maximum'));
   assert.equal(s.status().estimate.targets.YES.observedAskCents,45);
   current=f.inputObservation;eligibility={state:'filled',hold:true};
   assert.equal(s.status().recommendation.action,'WAIT');assert.ok(s.status().estimateValidity.reasonCodes.includes('entry_already'));

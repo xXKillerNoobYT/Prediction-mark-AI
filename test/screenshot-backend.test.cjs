@@ -13,6 +13,7 @@ const {createHistory} = require('../companion/market-context.cjs');
 const {createServer} = require('../companion/server.cjs');
 const PublicRecords = require('../extension/public-records.js');
 const Market = require('../extension/market.js');
+const {WebSocket}=require('ws');
 
 const BASE = Date.parse('2026-11-14T23:34:00Z');
 function crc32(bytes) {
@@ -159,7 +160,7 @@ test('Stop, Disconnect, opt-out, and round changes invalidate a pending image an
   }
 });
 
-test('image endpoint keeps Origin/custom-header gates, larger route budget, and never exports image bytes',async t=>{
+test('image endpoint keeps Origin/custom-header gates and cannot bypass production paired-data requirements',async t=>{
   const f=fixture(),dir=fs.mkdtempSync(path.join(os.tmpdir(),'image-http-'));
   const logFile=path.join(dir,'records.jsonl'),id='i'.repeat(32);let calls=0;
   const server=createServer({extensionId:id,logFile,now:f.now,fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
@@ -178,7 +179,29 @@ test('image endpoint keeps Origin/custom-header gates, larger route budget, and 
   const large={...f.image(png(280,280,{noise:true})),captureToken:imageStatus.screenshot.captureToken};assert.ok(JSON.stringify(large).length>8192);
   const accepted=await post('/provider/image',large);assert.equal(accepted.status,200);
   assert.equal((await accepted.json()).screenshot.available,true);assert.equal(calls,0);
-  assert.equal((await (await post('/provider/tick',{})).json()).status,'forecast_recorded');assert.equal(calls,1);
+  assert.equal((await (await post('/provider/tick',{})).json()).status,'waiting_for_current_data');assert.equal(calls,0);
+  const socket=new WebSocket(base.replace('http:','ws:')+'/observer',{origin:'chrome-extension://'+id});
+  t.after(()=>socket.terminate());
+  const cycle=await new Promise((resolve,reject)=>{socket.once('message',bytes=>resolve(JSON.parse(bytes)));socket.once('error',reject);});
+  async function paired(sourceStatus){
+    f.advance(1);const at=new Date(f.now()).toISOString();
+    const health={sourceStatus,lastReadAt:at,lastSourceUpdateAt:new Date(f.now()-(sourceStatus==='fresh'?0:5000)).toISOString()};
+    const observation={...f.current(),observedAt:at,sourceHealth:health,spotContext:{...f.spot(),observedAt:at,...health},
+      acquisition:{generation:cycle.generation,cycleId:cycle.cycleId,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+      pairs:[{side:'YES',threshold:'63,713.28',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'63,713.28',condition:'or above',bid:39,ask:40}]};
+    assert.equal((await post('/records',{type:'observation',at,observation})).status,201);
+  }
+  await paired('stale');
+  const blocked=await (await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
+  assert.equal(blocked.screenshot.available,true);
+  assert.equal((await (await post('/provider/tick',{})).json()).status,'waiting_for_current_data');assert.equal(calls,0);
+  await paired('fresh');
+  for(let i=0;i<20;i++){
+    const status=await(await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
+    if(status.lastForecast&&!status.requestInFlight)break;
+    await new Promise(resolve=>setTimeout(resolve,10));
+  }
+  assert.equal(calls,1);
   for(const route of ['/provider/status','/context','/snapshot','/export']) {
     const value=await fetch(base+route,{headers:{Connection:'close'}});assert.doesNotMatch(await value.text(),/data:image|base64|fake-image-test-key/);
   }

@@ -1,0 +1,311 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const Feed=require('../extension/public-quote-feed.js'),{install}=require('../extension/public-quote-bridge.js');
+const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
+const T=Date.parse('2026-11-14T23:34:00Z'),iso=value=>new Date(value).toISOString();
+const EVENT='11111111-1111-4111-8111-111111111111',CONTRACT='22222222-2222-4222-8222-222222222222';
+const SYMBOL='KXBTC15M-26NOV141845-45',SLUG='btc-synthetic-'+EVENT;
+const EVENT_URL='https://api.robinhood.com/prediction-markets/v1/events/'+EVENT;
+const HYDRATED_EVENT_URL=EVENT_URL+'?hydrateContractGroups=true&experiments=EXPERIMENT_NUMERIC_CONTRACT_REORDERING'
+  +'&experiments=EXPERIMENT_TENNIS_GDP&experiments=EXPERIMENT_BASEBALL_POST_MVP&experiments=EXPERIMENT_CRICKET_GDP&experiments=EXPERIMENT_CONTRACT_GROUP_PANELS';
+const QUOTE_URL='https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+CONTRACT;
+const TITLE='BTC 15 min · 6:30–6:45 PM EST';
+const ABOUT="Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+const clone=value=>JSON.parse(JSON.stringify(value));
+function metadata(){return {event:{id:EVENT,name:TITLE,urlSlugs:[SLUG],longDescription:ABOUT,eventContracts:{'0':{
+  id:CONTRACT,eventId:EVENT,symbol:SYMBOL,displayShortName:'$100.00 or above',floorStrikeValue:'100.00',openDate:'2026-11-14T23:30:00Z',
+  expirationDate:'2026-11-21T23:45:00Z',expectedExpirationTime:'2026-11-14T23:50:00Z'}}}};}
+function quotes(){return {status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:CONTRACT,symbol:SYMBOL,state:'active',
+  yes_bid_price:'0.42',yes_ask_price:'0.43',no_bid_price:'0.55',no_ask_price:'0.60',updated_at:iso(T-100),
+  bid_venue_timestamp:iso(T-120),ask_venue_timestamp:iso(T-110)}}]};}
+function observation(){const terms=Market.parseAbout(ABOUT,TITLE,null);return Public.sanitizeObservation({
+  sourceUrl:'https://robinhood.com/events/'+SLUG,title:TITLE,terms,window:terms.window,observedAt:iso(T),
+  pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:42,ask:43,observedAt:iso(T),provenance:'visible-dom'}]});}
+const records=(url,body,at=T)=>Feed.sanitizeResponse(Feed.classifyRequest(url),body,iso(at));
+function cached(meta=metadata(),book=quotes()){
+  let now=T;const cache=Feed.createCache({now:()=>now,market:Market});
+  for(const r of [...records(EVENT_URL,meta),...records(QUOTE_URL,book)])cache.ingest(r);
+  return {cache,setNow:value=>{now=value;}};
+}
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+function browser(){
+  const listeners=new Set(),messages=[],calls=[];
+  class XHR{
+    constructor(){this.listeners=[];this.status=200;this.responseType='';}
+    open(...args){this.args=args;this.responseURL=args[1];calls.push(['open',...args]);return 'open-result';}
+    send(...args){calls.push(['send',...args]);return 'send-result';}
+    addEventListener(name,fn){if(name==='loadend')this.listeners.push(fn);}
+    finish(body){this.responseText=JSON.stringify(body);for(const fn of this.listeners.splice(0))fn();}
+  }
+  const win={XMLHttpRequest:XHR,addEventListener(name,fn){if(name==='message')listeners.add(fn);},removeEventListener(_name,fn){listeners.delete(fn);},
+    postMessage(data,origin){messages.push(data);for(const fn of [...listeners])fn({source:win,origin,data});},
+    fetch(...args){calls.push(['fetch',...args]);return win.nextResponse;}};
+  return {win,calls,messages,emit(event){for(const fn of [...listeners])fn(event);}};
+}
+function response(url,body,status=200){return {url,status,clone(){return {body:null,async text(){return JSON.stringify(body);}};}};}
+
+test('exact public GET endpoints are the only response candidates',()=>{
+  assert.equal(Feed.classifyRequest(EVENT_URL).kind,'event');assert.equal(Feed.classifyRequest(QUOTE_URL).kind,'quotes');
+  for(const url of [QUOTE_URL+'&account=private',QUOTE_URL.replace('https:','http:'),QUOTE_URL.replace('api.robinhood.com','example.invalid'),
+    QUOTE_URL.replace('/quotes/','/orders/'),QUOTE_URL+'#x',QUOTE_URL.replace('ids=','other='),EVENT_URL+'?extra=1',
+    'https://api.robinhood.com/accounts/',QUOTE_URL.replace('api.robinhood.com','user@api.robinhood.com')])assert.equal(Feed.classifyRequest(url),null,url);
+  assert.equal(Feed.classifyRequest(QUOTE_URL,'POST'),null);
+});
+
+test('event metadata accepts only bounded hydration and unique experiment query parameters',()=>{
+  const request=Feed.classifyRequest(HYDRATED_EVENT_URL);
+  assert.deepEqual(request,{kind:'event',url:HYDRATED_EVENT_URL,eventId:EVENT});
+  assert.equal(records(HYDRATED_EVENT_URL,metadata())[0].value.id,EVENT);
+  for(const suffix of ['?hydrateContractGroups=false','?experiments=EXPERIMENT_A','?hydrateContractGroups=true',
+    '?'+Array.from({length:8},(_,i)=>'experiments=EXPERIMENT_'+i).join('&')]){
+    assert.equal(Feed.classifyRequest(EVENT_URL+suffix)?.kind,'event',suffix);
+  }
+  for(const suffix of ['?account=synthetic','?hydrateContractGroups=true&account=synthetic',
+    '?hydrateContractGroups=true&hydrateContractGroups=false','?hydrateContractGroups=true&hydrateContractGroups=true',
+    '?hydrateContractGroups=1','?hydrateContractGroups=True','?hydrateContractGroups=',
+    '?experiments=EXPERIMENT_A&experiments=EXPERIMENT_A','?experiments=EXPERIMENT_',
+    '?experiments=EXPERIMENT_lower','?experiments=EXPERIMENT_A-B','?experiments=',
+    '?experiments=EXPERIMENT_'+ 'A'.repeat(81),
+    '?'+Array.from({length:9},(_,i)=>'experiments=EXPERIMENT_'+i).join('&')]){
+    assert.equal(Feed.classifyRequest(EVENT_URL+suffix),null,suffix);
+  }
+  for(const url of [HYDRATED_EVENT_URL.replace('/events/','/orders/'),
+    HYDRATED_EVENT_URL.replace('/prediction-markets/v1/events/','/accounts/'),
+    HYDRATED_EVENT_URL.replace(EVENT,'not-a-uuid'),HYDRATED_EVENT_URL.replace('https:','http:')]){
+    assert.equal(Feed.classifyRequest(url),null,url);
+  }
+  assert.equal(Feed.classifyRequest(HYDRATED_EVENT_URL,'POST'),null);
+});
+
+test('hydrated metadata capture preserves exact response URL binding and ignores unknown queries before body access',async()=>{
+  const b=browser(),guard=install(b.win,Feed,{now:()=>T});
+  b.win.nextResponse=Promise.resolve(response(HYDRATED_EVENT_URL,metadata()));
+  b.win.fetch(HYDRATED_EVENT_URL);await flush();
+  assert.equal(b.messages.filter(message=>message.type==='record').length,1);
+  const xhr=new b.win.XMLHttpRequest();xhr.open('GET',HYDRATED_EVENT_URL);xhr.send();xhr.finish(metadata());
+  assert.equal(b.messages.filter(message=>message.type==='record').length,2);
+  let unapprovedReads=0;const forbidden=()=>{unapprovedReads++;throw Error('unapproved response body read');};
+  const mismatched={status:200,url:EVENT_URL};Object.defineProperty(mismatched,'clone',{get:forbidden});
+  b.win.nextResponse=Promise.resolve(mismatched);b.win.fetch(HYDRATED_EVENT_URL);await flush();
+  const unknown={status:200,url:HYDRATED_EVENT_URL+'&account=synthetic'};
+  Object.defineProperty(unknown,'clone',{get:forbidden});
+  b.win.nextResponse=Promise.resolve(unknown);b.win.fetch(unknown.url);await flush();
+  assert.equal(b.messages.filter(message=>message.type==='record').length,2);assert.equal(unapprovedReads,0);
+  guard.stop();
+});
+
+test('sanitization copies only public fields and preserves four independent nullable prices',()=>{
+  const raw=quotes();Object.defineProperty(raw.data[0].data,'privateAccount',{get(){throw Error('private field read');}});
+  const parsed=records(QUOTE_URL,raw)[0];
+  assert.deepEqual(parsed.value.book,{YES:{bid:42,ask:43},NO:{bid:55,ask:60}});
+  assert.equal(parsed.value.updatedAt,iso(T-100));assert.equal(parsed.value.bidVenueTimestamp,iso(T-120));
+  assert.doesNotMatch(JSON.stringify(parsed),/privateAccount/);
+  raw.data[0].data.yes_bid_price=null;raw.data[0].data.yes_ask_price='0.001';raw.data[0].data.no_bid_price='0.999';raw.data[0].data.no_ask_price=null;
+  assert.deepEqual(records(QUOTE_URL,raw)[0].value.book,{YES:{bid:null,ask:.1},NO:{bid:99.9,ask:null}});
+  for(const invalid of ['',false,0,'NaN','Infinity','1.01','-0.1','1e-2',undefined]){
+    const bad=quotes();bad.data[0].data.yes_bid_price=invalid;assert.deepEqual(records(QUOTE_URL,bad),[],String(invalid));
+  }
+  const meta=records(EVENT_URL,metadata())[0];assert.doesNotMatch(JSON.stringify(meta),/expirationDate|expectedExpirationTime/);
+});
+
+test('error, duplicate, oversized and wrong-identity payloads produce no evidence',()=>{
+  for(const mutate of [q=>q.status='ERROR',q=>q.data[0].status='ERROR',q=>q.data.push(clone(q.data[0])),
+    q=>q.data[0].data.instrument_id=EVENT,q=>q.data[0].data.symbol='BTC',q=>q.data[0].data.yes_bid_price='0.9']){
+    const q=quotes();mutate(q);assert.deepEqual(records(QUOTE_URL,q),[]);
+  }
+  for(const mutate of [m=>m.event.longDescription='x'.repeat(5001),m=>m.event.id=CONTRACT,
+    m=>m.event.eventContracts[1]=clone(m.event.eventContracts[0])]){
+    const m=metadata();mutate(m);assert.deepEqual(records(EVENT_URL,m),[]);
+  }
+  const message=records(EVENT_URL,metadata())[0];message.value.eventContracts=Array(17).fill(message.value.eventContracts[0]);
+  assert.equal(Feed.sanitizeRecord(message),null);
+});
+
+test('verified feed quotes bind to DOM terms, target, window, slug, symbol and selected-side prices',()=>{
+  const f=cached(),o=observation(),value=f.cache.read(o,T);
+  assert.equal(value.status,'verified');assert.equal(value.pairs.length,2);assert.equal(value.exchangeContractId,CONTRACT);
+  assert.deepEqual(value.pairs.map(pair=>[pair.side,pair.bid,pair.ask]),[['YES',42,43],['NO',55,60]]);
+  assert.ok(value.pairs.every(pair=>pair.provenance==='page-public-feed'&&pair.observedAt===iso(T-100)));
+  assert.equal(value.sourceHealth.lastSourceUpdateAt,iso(T-100));assert.equal(value.evidence.receivedAt,iso(T));
+  assert.equal(value.evidence.sourceUrl,o.sourceUrl);assert.equal(value.evidence.roundKey,o.roundKey);
+  f.setNow(T+1000);assert.equal(f.cache.read(o,T+1000).pairs[0].observedAt,iso(T-100));
+  for(const mutate of [o=>o.sourceUrl='https://robinhood.com/events/other',o=>o.title='BTC 15 min · 6:45–7:00 PM EST',
+    o=>o.terms.threshold='101.00',o=>o.pairs[0].ask=44,o=>o.pairs=[],o=>o.pairs[0].provenance='page-public-feed']){
+    const bad=observation();mutate(bad);assert.equal(f.cache.read(bad,T).status,'unavailable');
+  }
+  for(const mutate of [m=>m.event.eventContracts[0].openDate=iso(T),m=>m.event.eventContracts[0].symbol='KXBTC15M-OTHER',
+    m=>m.event.longDescription=ABOUT.replace('$100.00','$101.00')]){
+    const m=metadata();mutate(m);assert.equal(cached(m).cache.read(o,T).status,'unavailable');
+  }
+});
+
+test('missing half-books stay nullable and never create a complete opposite pair',()=>{
+  const q=quotes();q.data[0].data.no_bid_price=null;
+  const value=cached(metadata(),q).cache.read(observation(),T);
+  assert.equal(value.status,'verified');assert.equal(value.pairs.length,1);assert.equal(value.book.NO.bid,null);assert.equal(value.book.NO.ask,60);
+});
+
+test('old, future, duplicate, conflicting and expired book responses cannot renew evidence',()=>{
+  const f=cached(),o=observation(),original=records(QUOTE_URL,quotes())[0];
+  f.setNow(T+1000);assert.equal(f.cache.ingest({...original,receivedAt:iso(T+1000)}),false);
+  assert.equal(f.cache.read(o,T+1000).evidence.receivedAt,iso(T));
+  const conflicting=clone(original);conflicting.value.book.NO.ask=61;assert.equal(f.cache.ingest(conflicting),false);
+  assert.equal(f.cache.read(o,T+1000).reason,'conflicting_quote');assert.equal(f.cache.records().some(r=>r.type==='quote'),false);
+  const newer=quotes();newer.data[0].data.updated_at=iso(T+1000);f.cache.ingest(records(QUOTE_URL,newer,T+1000)[0]);
+  assert.equal(f.cache.read(o,T+1000).status,'verified');assert.equal(f.cache.ingest(original),false);
+  assert.equal(f.cache.read(o,T+6000).status,'unavailable');
+  for(const mutate of [q=>q.data[0].data.updated_at=iso(T+1),q=>q.data[0].data.updated_at=iso(T-5000),q=>q.data[0].data.state='expired']){
+    const q=quotes();mutate(q);assert.equal(cached(metadata(),q).cache.read(o,T).status,'unavailable');
+  }
+  assert.equal(cached().cache.read(o,Date.parse(o.window.end)).status,'unavailable');
+});
+
+test('passive fetch preserves promise and arguments and never reads private endpoint bodies or headers',async()=>{
+  const b=browser(),guard=install(b.win,Feed,{now:()=>T});
+  const forbidden=()=>{throw Error('private property read');};
+  const privateResponse={status:200,url:'https://api.robinhood.com/accounts/'};
+  Object.defineProperties(privateResponse,{body:{get:forbidden},headers:{get:forbidden},clone:{get:forbidden}});
+  const init={method:'GET'};Object.defineProperties(init,{headers:{get:forbidden},body:{get:forbidden}});
+  b.win.nextResponse=Promise.resolve(privateResponse);const promise=b.win.fetch(privateResponse.url,init);
+  assert.equal(promise,b.win.nextResponse);assert.equal(b.calls[0][2],init);await flush();assert.equal(b.messages.length,0);
+  b.win.nextResponse=Promise.resolve(response(QUOTE_URL,quotes()));const original=b.win.nextResponse;
+  assert.equal(b.win.fetch(QUOTE_URL),original);await flush();assert.equal(b.messages.filter(m=>m.type==='record').length,1);
+  const before=b.messages.length;b.win.nextResponse=Promise.resolve(response('https://api.robinhood.com/accounts/',quotes()));
+  b.win.fetch(QUOTE_URL);await flush();assert.equal(b.messages.length,before);
+  guard.stop();
+});
+
+test('passive XHR preserves native calls and ignores private, malformed and unsuccessful responses',()=>{
+  const b=browser(),guard=install(b.win,Feed,{now:()=>T});
+  const xhr=new b.win.XMLHttpRequest();assert.equal(xhr.open('GET',QUOTE_URL,true),'open-result');
+  assert.equal(xhr.send(),'send-result');xhr.finish(quotes());assert.equal(b.messages.length,1);
+  const privateXHR=new b.win.XMLHttpRequest();privateXHR.open('GET','https://api.robinhood.com/accounts/');privateXHR.send();
+  Object.defineProperty(privateXHR,'responseText',{get(){throw Error('private response read');}});
+  for(const fn of privateXHR.listeners)fn();assert.equal(b.messages.length,1);
+  const invalid=new b.win.XMLHttpRequest();invalid.open('GET',QUOTE_URL);invalid.send();invalid.status=403;invalid.finish(quotes());assert.equal(b.messages.length,1);
+  guard.stop();assert.equal(new b.win.XMLHttpRequest().open('GET',QUOTE_URL),'open-result');
+});
+
+test('oversized allowed fetch streams are canceled without publishing or affecting the original promise',async()=>{
+  const b=browser();let canceled=0,released=0;
+  const guard=install(b.win,Feed,{now:()=>T});
+  b.win.nextResponse=Promise.resolve({status:200,url:QUOTE_URL,clone(){return {body:{getReader(){return {
+    async read(){return {done:false,value:new Uint8Array(262145)};},async cancel(){canceled++;},releaseLock(){released++;},
+  };}}};}});
+  assert.equal(b.win.fetch(QUOTE_URL),b.win.nextResponse);await flush();
+  assert.equal(canceled,1);assert.equal(released,1);assert.equal(b.messages.length,0);guard.stop();
+});
+
+test('bounded replay reaches a late isolated receiver without refreshing original times or trusting unrelated messages',async()=>{
+  let now=T;const b=browser(),guard=install(b.win,Feed,{now:()=>now});
+  for(const [url,body]of [[EVENT_URL,metadata()],[QUOTE_URL,quotes()]]){b.win.nextResponse=Promise.resolve(response(url,body));b.win.fetch(url);await flush();}
+  now=T+1000;const receiver=Feed.createReceiver(b.win,{now:()=>now,market:Market});
+  const value=receiver.read(observation(),now);assert.equal(value.status,'verified');assert.equal(value.evidence.receivedAt,iso(T));
+  const forged=records(QUOTE_URL,quotes(),now)[0];forged.value.book.YES.ask=99;
+  b.emit({source:{},origin:'https://robinhood.com',data:{channel:Feed.CHANNEL,type:'record',record:forged}});
+  b.emit({source:b.win,origin:'https://example.invalid',data:{channel:Feed.CHANNEL,type:'record',record:forged}});
+  assert.equal(receiver.read(observation(),now).status,'verified');
+  b.emit({source:b.win,origin:'https://robinhood.com',data:{channel:Feed.CHANNEL,type:'record',record:forged}});
+  assert.equal(receiver.read(observation(),now).status,'unavailable');
+  now=T+6000;receiver.clear();b.win.postMessage({channel:Feed.CHANNEL,type:'ready'},'https://robinhood.com');
+  assert.equal(receiver.read(observation(),now).status,'unavailable');receiver.stop();guard.stop();
+});
+
+test('cache capacity and manifest keep the passive observer bounded without new permissions',()=>{
+  const cache=Feed.createCache({now:()=>T,market:Market});
+  for(let i=1;i<=12;i++){
+    const id=String(i).padStart(8,'0')+'-1111-4111-8111-111111111111',m=metadata();
+    m.event.id=id;m.event.eventContracts[0].eventId=id;
+    for(const record of records(EVENT_URL.replace(EVENT,id),m))cache.ingest(record);
+  }
+  assert.equal(cache.records().length,8);
+  const manifest=JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'),'utf8'));
+  assert.deepEqual(manifest.permissions,['storage','sidePanel','activeTab','alarms']);
+  assert.deepEqual(manifest.host_permissions,['https://robinhood.com/*','http://127.0.0.1:8765/*']);
+  const main=manifest.content_scripts.find(value=>value.world==='MAIN');
+  assert.equal(main.run_at,'document_start');assert.deepEqual(main.js,['public-quote-main.js']);
+  assert.equal(main.all_frames,undefined);
+});
+
+test('isolated document-start bootstrap exposes the read API before Market loads and requests bounded replay',()=>{
+  const context=vm.createContext({URL,Date:class extends Date{static now(){return T;}},chrome:{runtime:{id:'synthetic-extension'}}});
+  vm.runInContext('globalThis.handlers=[];globalThis.sent=[];globalThis.addEventListener=(name,fn)=>handlers.push(fn);globalThis.removeEventListener=()=>{};globalThis.postMessage=(data,origin)=>sent.push({data,origin});',context);
+  vm.runInContext(fs.readFileSync(require.resolve('../extension/public-quote-feed.js'),'utf8'),context);
+  assert.equal(typeof context.PublicQuoteBridge.read,'function');assert.equal(context.sent[0].data.type,'ready');
+  assert.equal(context.PublicQuoteBridge.read(observation(),T).status,'unavailable');
+  context.Market=Market;
+  const page=vm.runInContext('globalThis',context);
+  for(const record of [...records(EVENT_URL,metadata()),...records(QUOTE_URL,quotes())])context.handlers[0]({source:page,origin:'https://robinhood.com',data:{channel:Feed.CHANNEL,type:'record',record}});
+  assert.equal(context.PublicQuoteBridge.read(observation(),T).status,'verified');
+});
+
+test('checked-in MAIN bundle matches canonical sources and stale output is detected without rewriting',()=>{
+  const path=require('node:path'),os=require('node:os');
+  const {renderBundle,checkBundle}=require('../scripts/build-public-quote-main.cjs');
+  assert.match(fs.readFileSync(require.resolve('../.gitattributes'),'utf8'),/^extension\/public-quote-main\.js text eol=lf\r?$/m);
+  const tempRoot=path.resolve(os.tmpdir()),dir=fs.mkdtempSync(path.join(tempRoot,'pmai-quote-build-'));
+  try{
+    fs.mkdirSync(path.join(dir,'extension'));
+    for(const file of ['public-quote-feed.js','public-quote-bridge.js']){
+      const source=fs.readFileSync(require.resolve('../extension/'+file),'utf8').replace(/\r\n?/g,'\n');
+      fs.writeFileSync(path.join(dir,'extension',file),source.replace(/\n/g,'\r\n'));
+    }
+    const expected=renderBundle(),output=path.join(dir,'extension','public-quote-main.js');
+    assert.deepEqual(renderBundle(dir),expected,'source checkout line endings do not change bundle bytes');
+    assert.deepEqual(fs.readFileSync(require.resolve('../extension/public-quote-main.js')),expected);
+    assert.equal(checkBundle(),true);assert.equal(checkBundle(dir),false);
+    fs.writeFileSync(output,expected);assert.equal(checkBundle(dir),true);
+    fs.appendFileSync(output,'// stale output\n');const stale=fs.readFileSync(output);
+    assert.equal(checkBundle(dir),false);assert.deepEqual(fs.readFileSync(output),stale);
+  }finally{
+    if(path.dirname(path.resolve(dir))!==tempRoot)throw Error('Unexpected temporary bundle test path');
+    fs.rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('manifest boots both worlds with Chromium per-file duplicate suppression and delivers verified quotes',async()=>{
+  const manifest=JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'),'utf8'));
+  function boot(entries){
+    const worlds={},executed=new Set(),skipped=[],pending=[];
+    for(const world of ['MAIN','ISOLATED']){
+      const context=vm.createContext({URL,Date:class extends Date{static now(){return T;}},
+        location:{origin:'https://robinhood.com'},...(world==='ISOLATED'?{chrome:{runtime:{id:'synthetic-extension'}}}:{})});
+      context.postAcross=(data,origin)=>pending.push({data,origin});
+      vm.runInContext('globalThis.handlers=[];globalThis.addEventListener=(name,fn)=>{if(name==="message")handlers.push(fn);};'
+        +'globalThis.removeEventListener=()=>{};globalThis.postMessage=(data,origin)=>postAcross(data,origin);'
+        +'globalThis.fetch=function nativeFetch(){return globalThis.nextResponse;};globalThis.originalFetch=fetch;',context);
+      worlds[world]={context,page:vm.runInContext('globalThis',context)};
+    }
+    function deliver(){
+      while(pending.length){const event=pending.shift();for(const {context,page}of Object.values(worlds)){
+        for(const fn of [...context.handlers])fn({source:page,origin:event.origin,data:event.data});
+      }}
+    }
+    for(const entry of entries.filter(value=>value.run_at==='document_start')){
+      for(const file of entry.js){
+        if(executed.has(file)){skipped.push(file);continue;}
+        executed.add(file);vm.runInContext(fs.readFileSync(require.resolve('../extension/'+file),'utf8'),worlds[entry.world||'ISOLATED'].context,{filename:file});
+      }
+    }
+    deliver();return {worlds,skipped,deliver};
+  }
+  const old=clone(manifest.content_scripts);old.find(entry=>entry.world==='MAIN').js=['public-quote-feed.js','public-quote-bridge.js'];
+  const broken=boot(old);
+  assert.deepEqual(broken.skipped,['public-quote-feed.js']);
+  assert.equal(typeof broken.worlds.MAIN.context.PublicQuoteFeed,'object');
+  assert.equal(broken.worlds.ISOLATED.context.PublicQuoteBridge,undefined,'regression reproduces the missing isolated receiver');
+  const fixed=boot(manifest.content_scripts),main=fixed.worlds.MAIN.context,isolated=fixed.worlds.ISOLATED.context;
+  assert.deepEqual(fixed.skipped,[]);assert.equal(typeof main.PublicQuoteFeed,'object');
+  assert.notEqual(main.fetch,main.originalFetch);assert.equal(main.PublicQuoteBridge,undefined);
+  assert.equal(typeof isolated.PublicQuoteFeed,'object');assert.equal(typeof isolated.PublicQuoteBridge.read,'function');
+  assert.equal(isolated.fetch,isolated.originalFetch);assert.equal(isolated.Market,undefined);
+  for(const [url,body]of [[HYDRATED_EVENT_URL,metadata()],[QUOTE_URL,quotes()]]){
+    main.nextResponse=Promise.resolve(response(url,body));main.fetch(url);await flush();fixed.deliver();
+  }
+  assert.equal(isolated.PublicQuoteBridge.read(observation(),T).status,'unavailable','Market is loaded by the later isolated entry');
+  isolated.Market=Market;
+  const value=isolated.PublicQuoteBridge.read(observation(),T);
+  assert.equal(value.status,'verified');
+  assert.equal(JSON.stringify(value.pairs.map(pair=>[pair.side,pair.bid,pair.ask])),JSON.stringify([['YES',42,43],['NO',55,60]]));
+  assert.equal(value.evidence.receivedAt,iso(T));assert.equal(value.sourceHealth.lastSourceUpdateAt,iso(T-100));
+});

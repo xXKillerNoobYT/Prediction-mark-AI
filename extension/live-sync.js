@@ -12,8 +12,8 @@
       if(currentQuoteAt!==undefined&&(!Number.isFinite(Date.parse(currentQuoteAt))
         ||now()-Date.parse(currentQuoteAt)<0||now()-Date.parse(currentQuoteAt)>=5000))return 'current_quote_stale';
       if(!p||p.eligible!==true||!['BUY','CLOSE'].includes(p.mode)||!Number.isInteger(p.threshold)||p.threshold<1||p.threshold>10
-        ||p.threshold!==s?.threshold||!Number.isInteger(p.strength)||p.strength<p.threshold||p.strength>10||p.quoteKind!=='observed')return 'proposal_unavailable';
-      if(!Number.isInteger(p.quantity)||p.quantity!==1||!p.limits||!Object.values(p.limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99)
+        ||p.threshold!==s?.threshold||p.mode==='BUY'&&(!Number.isInteger(p.strength)||p.strength<p.threshold||p.strength>10)||p.quoteKind!=='observed')return 'proposal_unavailable';
+      if(!Number.isSafeInteger(p.quantity)||p.quantity<1||p.mode==='BUY'&&p.quantity!==1||!p.limits||!Object.values(p.limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99)
         ||p.limits.minimumCents>p.limits.recommendedCents||p.limits.recommendedCents>p.limits.maximumCents)return 'quantity_or_limit_unavailable';
       if(![p.inputAsOf,p.expiresAt,p.quoteObservedAt].every(value=>Number.isFinite(Date.parse(value)))
         ||Date.parse(p.inputAsOf)>now()||now()>=Date.parse(p.expiresAt)||Date.parse(p.expiresAt)>Date.parse(p.quoteObservedAt)+30000
@@ -22,15 +22,16 @@
       if(s.ticket.stage!=='ENTRY')return 'review_or_submission_boundary';
       if(s.binding.roundKey!==p.roundKey||s.binding.sourceUrl!==p.sourceUrl||s.binding.side!==p.side||s.binding.mode!==p.mode
         ||s.binding.tabId!==p.tabId||s.binding.collectorCommandId!==p.collectorCommandId)return 'binding_changed';
-      if(typeof p.inputFingerprint!=='string'||s.inputFingerprint!==p.inputFingerprint)return 'market_inputs_changed';
+      if(p.contractFingerprint? s.contractFingerprint!==p.contractFingerprint:typeof p.inputFingerprint!=='string'||s.inputFingerprint!==p.inputFingerprint)return 'market_inputs_changed';
       if(s.orders?.state!=='known'||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity']
         .every(field=>Number.isSafeInteger(s.orders[field])&&s.orders[field]>=0))return 'order_state_unknown';
       if(s.orders.submissionPendingQuantity>0)return 'order_submission_pending';
       if(!Number.isFinite(Date.parse(s.observedAt))||now()-Date.parse(s.observedAt)<0||now()-Date.parse(s.observedAt)>=30000)return 'private_snapshot_stale';
       const q=s.ticket.quantity;
-      if(q!==1&&!(initial&&(q===null||q===0)))return 'user_quantity_exceeds_or_changes_cap';
+      if(q!==p.quantity&&!(initial&&(q===null||q===0)))return 'user_quantity_exceeds_or_changes_cap';
       if(p.mode==='BUY') {
-        if(s.position?.state!=='none'||['pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].some(field=>s.orders[field]>0))return 'one_entry_one_contract_cap';
+        if(!['none','held'].includes(s.position?.state)||s.position.state==='held'&&s.position.side!==p.side)return 'matching_position_required';
+        if(s.orders.pendingEntryQuantity>0||s.orders.pendingCloseQuantity>0)return 'order_pending';
       }else {
         if(s.position?.state!=='held'||s.position.side!==p.side)return 'matching_position_required';
         const available=Math.min(s.position.availableCloseQuantity,s.position.quantity-s.orders.pendingCloseQuantity);

@@ -34,8 +34,10 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
       }
       const title=document.querySelector('h1').textContent;
       const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
-      const spot={price:'$101.00',observedAt:new Date(time).toISOString()};
-      const o=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:spot.observedAt,
+      const sourceHealth={sourceStatus:'fresh',lastReadAt:new Date(time).toISOString(),lastSourceUpdateAt:new Date(time).toISOString()};
+      const spot={price:'$101.00',observedAt:new Date(time).toISOString(),...sourceHealth};
+      const acquisition={generation:'fixture-generation',cycleId:1,capturedAt:spot.observedAt,eventReadAt:spot.observedAt,spotReadAt:spot.observedAt,pairSkewMs:0,status:'paired'};
+      const o=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:spot.observedAt,sourceHealth,acquisition,
         pairs:[{side:'YES',threshold:'100',condition:'or above',bid:32,ask:33},{side:'NO',threshold:'100.0',condition:'or above',bid:67,ask:68}]});
       const env={enabled:true,observation:o,spot,collectorCommandId:1,liveSyncEnabled:true,strengthThreshold:7,intervalSeconds:1};
       let listener,finalClicks=0;document.querySelector('#review').addEventListener('click',()=>finalClicks++);

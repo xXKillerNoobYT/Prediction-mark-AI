@@ -9,6 +9,7 @@ const {createHistory} = require('./market-context.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
+const {attachObserver} = require('./observer-transport.cjs');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
@@ -37,6 +38,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
   let collectorPhaseAt = null;
   let lastCommandId = 0;
   let logStatus = 'unknown';
+  let activeLogFile=logFile;
   const entryEligibility = new Map();
   const history = createHistory();
   let archiveMetadata=null;
@@ -60,11 +62,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
   }
   function append(record) {
     try {
-      appendRecord(logFile,record);
+      activeLogFile=appendRecord(logFile,record);
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
-  const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,
+  const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,requireLive:true,
+    requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
     getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
@@ -84,8 +87,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
-        logDestination:logFile,logArchive:archiveMetadata,collectorDiagnostics,
-        capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true}, providerState:provider.status().state});
+        logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
+        capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
+        observerConnection:observerTransport.status(),buildVersion:'0.0.5-background-manual-v2',providerState:provider.status().state});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
@@ -158,7 +162,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
             collectorStopped = !incoming.active;
             if (collectorStopped) provider.stop();
             collectorPhase = collectorStopped ? 'stopped' : 'waiting';
-          } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed'].includes(incoming?.status)) {
+          } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed','boundary_wait','catching_up','verifying','clock_uncertain'].includes(incoming?.status)) {
             if (!collectorStopped) collectorPhase = incoming.status;
           } else {
             throw Error('invalid collector state');
@@ -168,6 +172,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         }
         if (incoming.type === 'forecast') throw Error('forecast must be provider issued');
         const record = sanitize(incoming);
+        if (record.observation?.acquisition && !observerTransport.acceptsRecord(record.observation.acquisition)) {
+          return reply(409,{error:'superseded capture'});
+        }
         if (req.url === '/decisions') {
           return reply(503, {error:'use explicit provider controls'});
         }
@@ -181,12 +188,15 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         if (record.type === 'user_reported_outcome' && !signals.has(record.reference)) {
           throw Error('signal required');
         }
-        if (record.type === 'observation'
+        const acquisition=record.observation?.acquisition;
+        const olderCycle=acquisition&&acquisition.generation===latest?.acquisition?.generation
+          &&acquisition.cycleId<latest.acquisition.cycleId;
+        if (record.type === 'observation'&&!olderCycle
           && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
           record.observation=mergeObservations(latest,record.observation);
           latest = record.observation;
         }
-        if (spot && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
+        if (spot&&!olderCycle && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
           latestSpot = spot;
         }
         provider.reconcileContext();
@@ -199,12 +209,14 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         }
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
         remember(seen, hash);
+        if(record.type==='observation'&&record.observation?.acquisition&&!collectorStopped)void provider.tick().catch(()=>{});
         return reply(201, {status:'recorded'});
       } catch {
         return reply(400, {error:'invalid record'});
       }
     });
   });
+  const observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.status().running});
   return server;
 }
 

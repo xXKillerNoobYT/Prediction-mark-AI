@@ -5,7 +5,9 @@ const T=Date.parse('2026-11-14T23:34:00Z'),iso=t=>new Date(t).toISOString();
 function fixture(){
   const title='BTC 15 min · 6:30–6:45 PM EST';
   const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
-  const spot={price:'$101.00',observedAt:iso(T)},o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:iso(T),pairs:[
+  const sourceHealth={sourceStatus:'fresh',lastReadAt:iso(T),lastSourceUpdateAt:iso(T)};
+  const acquisition={generation:'fixture-generation',cycleId:1,capturedAt:iso(T),eventReadAt:iso(T),spotReadAt:iso(T),pairSkewMs:0,status:'paired'};
+  const spot={price:'$101.00',observedAt:iso(T),...sourceHealth},o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:iso(T),sourceHealth,acquisition,pairs:[
     {side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'100.00',condition:'or above',bid:29,ask:30}]});
   const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',probabilityYes:.8,strength:8,
     inputObservation:{...o,spotContext:spot},inputAsOf:iso(T),expiresAt:iso(T+30000),roundKey:o.roundKey,inputFingerprint:P.marketFingerprint(o,spot)};
@@ -32,11 +34,13 @@ test('per-side price-aware strengths are independent, use asks, and do not rise 
   assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
   assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'price-aware-action-v1');
 });
-test('pending entry is not ownership and filled entry/unknown orders block another entry',()=>{
-  for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{filledEntryQuantity:1},{submissionPendingQuantity:1},{pendingCloseQuantity:1},{filledCloseQuantity:1}]){
+test('pending entry is not ownership and pending or unknown orders block another entry',()=>{
+  for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{submissionPendingQuantity:1},{pendingCloseQuantity:1}]){
     const f=fixture();Object.assign(f.privateContext.orders,patch);const p=Proposals.build(f,T);
     assert.equal(p.position.state,'none');assert.equal(p.sides.YES[0].eligible,false);
   }
+  const f=fixture();f.privateContext.orders.filledEntryQuantity=1;
+  assert.equal(Proposals.build(f,T).sides.YES[0].eligible,true);
 });
 test('held-side actions independently rate Buy more Hold Close; reservations limit close and never erase owned quantity',()=>{
   const f=fixture();f.forecast.probabilityYes=.1;
@@ -49,6 +53,33 @@ test('held-side actions independently rate Buy more Hold Close; reservations lim
   assert.deepEqual(actions[2].limits,{minimumCents:59,recommendedCents:59,maximumCents:60});
   assert.equal(p.position.quantity,2);assert.equal(actions[2].netProfitCents,null);
   f.privateContext.position.availableCloseQuantity=null;assert.equal(Proposals.build(f,T).sides.YES[2].eligible,false);
+});
+
+test('live prices reprice actions without changing the original forecast probability or lifetime',()=>{
+  const f=fixture(),original=JSON.stringify(f.forecast);
+  f.observation=structuredClone(f.observation);
+  f.observation.pairs[0].ask=65;f.observation.pairs[0].bid=64;f.spot={...f.spot,price:'$102.00'};
+  const p=Proposals.build(f,T);assert.equal(p.current,true);assert.equal(p.sides.YES[0].scenarioEdgeCents,13);
+  assert.equal(p.sides.YES[0].probability,.8);assert.equal(p.sides.YES[0].expiresAt,iso(T+30000));
+  assert.equal(JSON.stringify(f.forecast),original);
+});
+
+test('manual close remains available without Jev while actual and hypothetical profit stay distinct',()=>{
+  const f=fixture();f.forecast=null;f.jevRunning=false;f.privateContext.binding.mode='CLOSE';
+  f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2,averageEntryCents:17,entryFeesCents:4};
+  Object.assign(f.privateContext.ticket,{feesCents:3,quantity:2,limitCents:59});
+  const p=Proposals.build(f,T),close=p.sides.YES.find(p=>p.action==='CLOSE');
+  assert.equal(close.eligible,true);assert.equal(close.quantity,2);assert.equal(close.probability,null);assert.equal(close.scenarioEdgeCents,null);
+  assert.equal(close.netProfitCents,77);assert.equal(close.hypotheticalNetProfitCents,78);
+  assert.equal(p.sides.YES.find(p=>p.action==='BUY_MORE').eligible,false);
+  f.privateContext.ticket.quantity=1;assert.equal(Proposals.build(f,T).sides.YES.find(p=>p.action==='CLOSE').netProfitCents,null);
+});
+
+test('a confirmed holding permits one-contract Buy more without reusing a previous submit',()=>{
+  const f=fixture();f.entry={state:'filled',hold:false};f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  f.privateContext.orders.filledEntryQuantity=2;
+  const p=Proposals.build(f,T).sides.YES.find(p=>p.action==='BUY_MORE');
+  assert.equal(p.eligible,true);assert.equal(p.quantity,1);assert.equal(p.resultingQuantity,3);
 });
 test('Live Sync defaults off, fills initial zero only after explicit arm, and repeats identical updates without another write',()=>{
   const r=rig();assert.equal(r.machine.arm(r.proposal).kind,'OFF');assert.equal(r.writes(),0);
@@ -67,9 +98,13 @@ test('current actual quote freshness blocks fills at five seconds without expiri
   assert.equal(Proposals.build(f,at-1).sides.YES[0].eligible,true);
   const stale=Proposals.build(f,at);assert.equal(stale.current,true);assert.equal(stale.sides.YES[0].eligible,false);
   assert.ok(stale.sides.YES[0].reasons.includes('fresh_observed_quote_required'));
-  f.observation={...f.observation,pairs:f.observation.pairs.map(q=>({...q,observedAt:iso(T+15000)})),observedAt:iso(T+15000)};
+  const sourceHealth={sourceStatus:'fresh',lastReadAt:iso(T+15000),lastSourceUpdateAt:iso(T+15000)};
+  f.spot={...f.spot,observedAt:iso(T+15000),...sourceHealth};
+  f.privateContext.observedAt=iso(T+15000);
+  f.observation={...f.observation,pairs:f.observation.pairs.map(q=>({...q,observedAt:iso(T+15000)})),observedAt:iso(T+15000),sourceHealth,
+    acquisition:{...f.observation.acquisition,eventReadAt:iso(T+15000),spotReadAt:iso(T+15000),capturedAt:iso(T+15000)}};
   const refreshed=Proposals.build(f,T+15000);assert.equal(refreshed.current,true);assert.equal(refreshed.sides.YES[0].eligible,true);
-  assert.equal(refreshed.sides.YES[0].quoteObservedAt,iso(T));assert.equal(refreshed.sides.YES[0].currentQuoteObservedAt,iso(T+15000));
+  assert.equal(refreshed.sides.YES[0].quoteObservedAt,iso(T+15000));assert.equal(refreshed.sides.YES[0].currentQuoteObservedAt,iso(T+15000));
   assert.equal(refreshed.sides.YES[0].expiresAt,iso(T+30000));
 });
 
