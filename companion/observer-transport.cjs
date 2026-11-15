@@ -2,7 +2,7 @@
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
 
-function attachObserver(server, {origin, tickProvider, providerRunning, now=Date.now, intervalMs=1000}) {
+function attachObserver(server, {origin, providerRunning, now=Date.now, intervalMs=1000}) {
   const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
   let client=null, generation=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
   function sendCycle() {
@@ -13,7 +13,6 @@ function attachObserver(server, {origin, tickProvider, providerRunning, now=Date
     }
     pending={id:++cycleId,at:now()};
     client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(now()).toISOString(),jevRunning:providerRunning()}));
-    Promise.resolve(tickProvider()).catch(()=>{});
   }
   server.on('upgrade', (request, socket, head) => {
     if (request.url!=='/observer' || request.headers.origin!==origin
@@ -47,9 +46,9 @@ function attachObserver(server, {origin, tickProvider, providerRunning, now=Date
   });
   server.on('close',()=>{clearInterval(timer);client?.terminate();sockets.close();});
   return {
-    status:()=>({connected:!!client,generation,lastReceipt,pendingCycle:pending?.id||null}),
-    accepts:acquisition=>!!client && acquisition?.generation===generation
-      && Number.isSafeInteger(acquisition.cycleId) && acquisition.cycleId>0 && acquisition.cycleId<=cycleId,
+    status:()=>({connected:client?.readyState===WebSocket.OPEN,generation,lastReceipt,pendingCycle:pending?.id||null,latestCycle:cycleId}),
+    accepts:acquisition=>client?.readyState===WebSocket.OPEN && acquisition?.generation===generation
+      && Number.isSafeInteger(acquisition.cycleId) && acquisition.cycleId>0 && acquisition.cycleId===cycleId,
   };
 }
 module.exports={attachObserver};

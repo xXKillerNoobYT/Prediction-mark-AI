@@ -6,7 +6,7 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false}) {
+function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true}) {
   const readContext=settings=>{
     const packet=getContext(settings);
     return requireLive ? {...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
@@ -32,7 +32,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
   }
   let lastForecast = null;
-  let calls = 0, discarded = 0, cost = 0;
+  let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null;
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
@@ -235,6 +235,10 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     reconcileSession(packet);
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
+    if(!requestReady(packet)){state='waiting_for_current_data';return {status:state};}
+    const capture=packet.current?.observation?.acquisition;
+    const captureId=capture?JSON.stringify([capture.generation,capture.cycleId]):null;
+    if(requireLive&&(!captureId||captureId===lastRequestedCapture)){state='waiting_for_current_data';return {status:state};}
     const roundChanged = packet.current?.usable && packet.current.observation?.roundKey
       && lastStartedRound && packet.current.observation.roundKey !== lastStartedRound;
     if (!roundChanged && now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
@@ -254,7 +258,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     const contractSignature=contractFingerprint(observation);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
-    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey; calls++; persist();
+    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
     try {

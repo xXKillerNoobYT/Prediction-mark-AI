@@ -67,6 +67,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
     } catch { logStatus = 'unavailable'; return false; }
   }
   const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,requireLive:true,
+    requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
     getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
@@ -88,7 +89,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
         capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
-        observerConnection:observerTransport.status(),buildVersion:'0.0.5-background-manual-v1',providerState:provider.status().state});
+        observerConnection:observerTransport.status(),buildVersion:'0.0.5-background-manual-v2',providerState:provider.status().state});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
@@ -205,14 +206,14 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         }
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
         remember(seen, hash);
+        if(record.type==='observation'&&record.observation?.acquisition&&!collectorStopped)void provider.tick().catch(()=>{});
         return reply(201, {status:'recorded'});
       } catch {
         return reply(400, {error:'invalid record'});
       }
     });
   });
-  const observerTransport=attachObserver(server,{origin,now,
-    tickProvider:()=>collectorStopped?null:provider.tick(),providerRunning:()=>provider.status().running});
+  const observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.status().running});
   return server;
 }
 

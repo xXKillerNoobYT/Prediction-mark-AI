@@ -26,12 +26,13 @@ function forecastResponse(){
     strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))},
   }}));
 }
-async function harness(t,{allowForecast=false}={}){
-  let time=BASE,calls=0;
+async function harness(t,{allowForecast=false,onForecast=null}={}){
+  let time=BASE,calls=0;const requests=[];
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-paired-runtime-')),sockets=[];
   const id='m'.repeat(32),origin='chrome-extension://'+id;
   const server=createServer({extensionId:id,logFile:path.join(dir,'records.jsonl'),now:()=>time,
-    fetchImpl:async()=>{calls++;assert.equal(allowForecast,true,'unexpected provider call');return forecastResponse();}});
+    fetchImpl:async(url,options)=>{calls++;assert.equal(allowForecast,true,'unexpected provider call');
+      requests.push(JSON.parse(options.body));if(onForecast)await onForecast(calls);return forecastResponse();}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(async()=>{
     for(const socket of sockets)socket.terminate();
@@ -60,7 +61,14 @@ async function harness(t,{allowForecast=false}={}){
       });
     },ack(cycle){socket.send(JSON.stringify({type:'cycle',generation:cycle.generation,cycleId:cycle.cycleId,status:'completed'}));}};
   }
-  return {post,get,connect,calls:()=>calls,now:()=>time,advance:ms=>{time+=ms;}};
+  async function until(predicate){
+    for(let attempt=0;attempt<100;attempt++){
+      const status=await get('/provider/status');if(predicate(status))return status;
+      await new Promise(resolve=>setTimeout(resolve,10));
+    }
+    assert.fail('provider state did not reach the expected checkpoint');
+  }
+  return {post,get,connect,until,requests,calls:()=>calls,now:()=>time,advance:ms=>{time+=ms;}};
 }
 
 test('real HTTP records require an issued current WebSocket generation and expose paired live status',async t=>{
@@ -92,6 +100,7 @@ test('configured production provider blocks missing and stalled source evidence 
   assert.equal((await h.post('/records',legacy)).status,201);
   const historical=await h.get('/snapshot');assert.equal(historical.usable,true);assert.equal(historical.liveUsable,false);
   assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
+  await h.post('/provider/control',{action:'stop',commandId:3});
   const client=h.connect(),cycle=await client.next();
   h.advance(1);
   assert.equal((await h.post('/records',record(cycle,h.now()))).status,201);
@@ -99,6 +108,7 @@ test('configured production provider blocks missing and stalled source evidence 
   h.advance(5000);
   assert.equal((await h.post('/records',record(cycle,h.now(),h.now()-5000))).status,201);
   const stalled=await h.get('/snapshot');assert.equal(stalled.usable,true);assert.equal(stalled.liveUsable,false);
+  await h.post('/provider/control',{action:'start',commandId:4});
   assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
 });
 
@@ -107,8 +117,9 @@ test('Jev pause stops model requests while background paired cycles and observat
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
   await h.post('/provider/control',{action:'start',commandId:2});
   const client=h.connect(),first=await client.next();assert.equal(first.jevRunning,true);
+  assert.equal(h.calls(),0);
   assert.equal((await h.post('/records',record(first))).status,201);
-  assert.equal((await h.post('/provider/tick',{})).body.status,'forecast_recorded');assert.equal(h.calls(),1);
+  await h.until(status=>!!status.lastForecast&&!status.requestInFlight);assert.equal(h.calls(),1);
   assert.equal((await h.post('/provider/control',{action:'stop',commandId:3})).body.running,false);
   const nextPromise=client.next();client.ack(first);const next=await nextPromise;
   assert.equal(next.generation,first.generation);assert.equal(next.cycleId,first.cycleId+1);assert.equal(next.jevRunning,false);
@@ -123,4 +134,69 @@ test('Jev pause stops model requests while background paired cycles and observat
   assert.equal((await h.get('/provider/status')).running,false);
   assert.equal((await h.get('/snapshot')).collector,'stopped');
   assert.equal((await h.post('/provider/tick',{})).body.status,'not_started');assert.equal(h.calls(),1);
+});
+
+test('every Jev request uses the completed newest cycle, never the preceding fresh pair',async t=>{
+  const h=await harness(t,{allowForecast:true});
+  await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
+  await h.post('/provider/settings',{intervalSeconds:1,screenshotEnabled:false,missingScanThreshold:2,roundLimit:0});
+  await h.post('/provider/control',{action:'start',commandId:2});
+  const client=h.connect(),first=await client.next();assert.equal(h.calls(),0);
+  const initial=record(first);
+  assert.equal((await h.post('/records',initial)).status,201);
+  await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===first.cycleId&&!status.requestInFlight);
+  assert.equal(h.calls(),1);
+  h.advance(1000);
+  const nextPromise=client.next();client.ack(first);const next=await nextPromise;
+  assert.equal(h.now()-Date.parse(initial.observation.observedAt),1000,'previous pair is still fresh by age');
+  assert.equal(h.calls(),1,'issuing a capture must not start a model request');
+  assert.equal((await h.get('/snapshot')).liveUsable,true,'previous pair still passes age-based source freshness');
+  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),1);
+  assert.equal((await h.post('/records',initial)).status,409,'late previous-cycle result is rejected');
+  const latest=record(next,h.now());latest.observation.spotContext.price='$63,811.00';
+  latest.observation.pairs[0]={...latest.observation.pairs[0],bid:61,ask:62};
+  latest.observation.pairs[1]={...latest.observation.pairs[1],bid:37,ask:38};
+  assert.equal((await h.post('/records',latest)).status,201);
+  await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===next.cycleId&&!status.requestInFlight);
+  assert.equal(h.calls(),2);
+  const packet=h.requests[1].state;
+  assert.equal(packet.asOf,iso(h.now()));assert.equal(packet.current.spotContext.price,'$63,811.00');
+  assert.deepEqual(packet.current.observation.pairs.map(({side,bid,ask})=>({side,bid,ask})),
+    [{side:'YES',bid:61,ask:62},{side:'NO',bid:37,ask:38}]);
+  assert.equal(packet.current.observation.acquisition.generation,next.generation);
+  assert.equal(packet.current.observation.acquisition.cycleId,next.cycleId);
+  assert.equal((await h.post('/records',latest)).status,200);
+  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),2,'consumed capture must not replay a request');
+  h.advance(1000);
+  assert.equal((await h.post('/records',latest)).status,200);
+  assert.equal((await h.get('/provider/status')).requestInFlight,false);
+  assert.equal(h.calls(),2,'duplicate data cannot replay a request even when the model interval is due');
+  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');
+  assert.equal(h.calls(),2,'manual checks need a new capture even when the model interval is due');
+  const closed=new Promise(resolve=>client.socket.once('close',resolve));client.socket.close();await closed;
+  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');
+  assert.equal(h.calls(),2,'a disconnected generation cannot authorize another request');
+});
+
+test('a busy Jev request creates no capture backlog and the next request uses the newest completed cycle',async t=>{
+  let release;
+  t.after(()=>release?.());
+  const h=await harness(t,{allowForecast:true,onForecast:call=>call===1?new Promise(resolve=>{release=resolve;}):undefined});
+  await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
+  await h.post('/provider/settings',{intervalSeconds:1,screenshotEnabled:false,missingScanThreshold:2,roundLimit:0});
+  await h.post('/provider/control',{action:'start',commandId:2});
+  const client=h.connect(),first=await client.next();
+  assert.equal((await h.post('/records',record(first))).status,201);
+  await h.until(status=>status.requestInFlight);assert.equal(h.calls(),1);
+  h.advance(1000);const secondPromise=client.next();client.ack(first);const second=await secondPromise;
+  const skipped=record(second,h.now());skipped.observation.spotContext.price='$63,822.00';
+  assert.equal((await h.post('/records',skipped)).status,201);assert.equal(h.calls(),1);
+  release();await h.until(status=>!status.requestInFlight);assert.equal(h.calls(),1,'busy capture is not queued for later replay');
+  h.advance(1000);const thirdPromise=client.next();client.ack(second);const third=await thirdPromise;
+  assert.equal(h.calls(),1);
+  const current=record(third,h.now());current.observation.spotContext.price='$63,833.00';
+  assert.equal((await h.post('/records',current)).status,201);
+  await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===third.cycleId&&!status.requestInFlight);
+  assert.equal(h.calls(),2);assert.equal(h.requests[1].state.current.spotContext.price,'$63,833.00');
+  assert.deepEqual(h.requests.map(request=>request.state.current.observation.acquisition.cycleId),[first.cycleId,third.cycleId]);
 });
