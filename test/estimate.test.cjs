@@ -1,0 +1,189 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const {buildEstimate,sideMaximumCents} = require('../extension/estimate.js');
+const {createProviderSession} = require('../companion/provider-session.cjs');
+const {recommendation,parseForecast} = require('../companion/forecast.cjs');
+const {createHistory} = require('../companion/market-context.cjs');
+const PublicRecords = require('../extension/public-records.js');
+const Market = require('../extension/market.js');
+
+const BASE = Date.parse('2026-11-14T23:34:00Z');
+function original(probabilityYes=.64,bid=40,ask=45) {
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const terms=Market.parseAbout(about,title,null);
+  const observation=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/estimate-fixture',
+    observedAt:new Date(BASE).toISOString(),title,window:terms.window,terms,
+    spotContext:{price:'$63,800.00',observedAt:new Date(BASE).toISOString()},
+    pairs:bid===null?[]:[{side:'YES',threshold:'63,713.28',condition:'or above',bid,ask}]});
+  return {kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',probabilityYes,strength:8,
+    roundKey:observation.roundKey,inputObservation:observation,inputAsOf:new Date(BASE).toISOString(),
+    expiresAt:new Date(BASE+30000).toISOString(),inputHash:'a'.repeat(64),
+    inputFingerprint:PublicRecords.marketFingerprint(observation,observation.spotContext)};
+}
+function response(probabilityYes=.64,choice='YES',score=7) {
+  return {model:'typesafe/jev-1.14',usage:{cost:0.001,input_tokens:100},answers:{
+    action:{type:'choice',choice,confidence:.9,probabilities:choice==='WAIT'?{WAIT:.9,YES:.05,NO:.05}:{WAIT:.05,YES:.9,NO:.05}},
+    settlement_yes:{type:'noul',noul:probabilityYes},strength:{type:'score',score,confidence:.9,
+      probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===score?1:0]))}}};
+}
+function packet(forecast) {
+  const history=createHistory();const o=forecast.inputObservation;
+  history.ingest({type:'observation',at:o.observedAt,evidenceReceivedAt:o.observedAt,observation:o});
+  return history.packet(o,o.spotContext,BASE,{});
+}
+
+test('approved passive whole-cent examples keep low <= preferred <= maximum without changing WAIT gates',()=>{
+  for(const [p,bid,ask,expected,action] of [[.64,40,45,[40,42,59],'BUY YES'],
+    [.64,89,90,[57,58,59],'WAIT'],[.64,58,59,[57,58,59],'BUY YES'],[.06,1,2,[1,1,1],'WAIT']]) {
+    const forecast=original(p,bid,ask),estimate=buildEstimate(forecast),target=estimate.targets.YES;
+    assert.deepEqual([target.lowOfferCents,target.preferredCents,target.maximumCents],expected);
+    assert.equal(estimate.policy,'passive-whole-cent-v1');assert.equal(estimate.tickCents,1);
+    assert.equal(estimate.feeScenarioCents,2);assert.equal(estimate.marginCents,3);
+    assert.ok(1<=target.lowOfferCents && target.lowOfferCents<=target.preferredCents
+      && target.preferredCents<=target.maximumCents && target.maximumCents<100);
+    assert.equal(recommendation(parseForecast(response(p)),packet(forecast),{state:'none',hold:false}).action,action);
+  }
+  const noPositive=buildEstimate(original(.05,1,2));
+  assert.equal(noPositive.conditionalMaximumCents.YES,null);
+  assert.deepEqual([noPositive.targets.YES.lowOfferCents,noPositive.targets.YES.preferredCents,noPositive.targets.YES.maximumCents],[null,null,null]);
+  assert.equal(noPositive.targets.YES.observedAskCents,2);
+});
+
+test('net edge is original observed ask after hypothetical opening fee, never preferred offer profit',()=>{
+  const target=buildEstimate(original(.64,89,90)).targets.YES;
+  assert.equal(target.scenarioNetEdgeCents,-28);
+  assert.equal(target.observedBidCents,89);assert.equal(target.observedAskCents,90);
+  assert.equal(target.preferredCents,58);
+});
+
+test('missing, conflicting or invalid side quotes remain unknown and never imply opposite executable quotes',()=>{
+  const missing=buildEstimate(original(.64,null,null));
+  assert.equal(missing.conditionalMaximumCents.YES,59);assert.equal(missing.conditionalMaximumCents.NO,31);
+  for(const side of ['YES','NO']) {
+    assert.equal(missing.targets[side].lowOfferCents,null);assert.equal(missing.targets[side].preferredCents,null);
+    assert.equal(missing.targets[side].observedBidCents,null);assert.equal(missing.targets[side].observedAskCents,null);
+    assert.equal(missing.targets[side].scenarioNetEdgeCents,null);
+  }
+  const oneSide=buildEstimate(original());assert.equal(oneSide.targets.NO.observedAskCents,null);
+  for(const pairs of [[{side:'YES',bid:50,ask:40}],[{side:'YES',bid:-1,ask:40}],
+    [{side:'YES',bid:40,ask:101}],[{side:'YES',bid:40,ask:45},{side:'YES',bid:41,ask:45}]]) {
+    const f=original();f.inputObservation.pairs=pairs;const value=buildEstimate(f).targets.YES;
+    assert.equal(value.maximumCents,59);assert.equal(value.lowOfferCents,null);assert.equal(value.observedAskCents,null);
+  }
+});
+
+test('estimate is detached and deeply frozen; whole-cent decimal boundaries are deterministic',()=>{
+  const f=original(),estimate=buildEstimate(f),before=JSON.stringify(estimate);
+  f.probabilityYes=.9;f.inputObservation.pairs[0].bid=90;f.inputObservation.pairs[0].ask=91;
+  assert.equal(JSON.stringify(estimate),before);
+  assert.throws(()=>{estimate.targets.YES.maximumCents=99;},TypeError);
+  assert.throws(()=>{estimate.conditionalMaximumCents.NO=99;},TypeError);
+  for(const [p,max] of [[.58,53],[.29,24],[.06,1],[.05,null],[0,null],[1,95],[1e-7,null]]) {
+    assert.equal(buildEstimate(original(p)).conditionalMaximumCents.YES,max);
+  }
+});
+
+test('invalid or partial original forecasts return null; stale clock alone does not delete valid original evidence',()=>{
+  for(const value of [null,{}, {...original(),inputObservation:null},{...original(),kind:'prediction'},
+    {...original(),method:'unknown'},{...original(),model:'other-model'},{...original(),probabilityYes:NaN},
+    {...original(),probabilityYes:-.1},{...original(),probabilityYes:1.1},{...original(),strength:0},
+    {...original(),strength:1.5},{...original(),roundKey:'different'},
+    {...original(),inputAsOf:'unknown'},{...original(),expiresAt:new Date(BASE).toISOString()}]) {
+    assert.equal(buildEstimate(value),null);
+  }
+  assert.equal(buildEstimate(original()).inputAsOf,new Date(BASE).toISOString());
+  const context={};vm.runInNewContext(fs.readFileSync(require.resolve('../extension/estimate.js'),'utf8'),context);
+  assert.equal(typeof context.Estimates.buildEstimate,'function');
+  assert.equal(context.Estimates.buildEstimate(original()).targets.YES.maximumCents,59);
+});
+
+test('provider retains original estimate after changed input, expiry, Stop, disconnect and round transition without BUY',async()=>{
+  let now=BASE;const f=original();let current=f.inputObservation,spot=current.spotContext;
+  const history=createHistory();history.ingest({type:'observation',at:current.observedAt,evidenceReceivedAt:current.observedAt,observation:current});
+  let eligibility={state:'none',hold:false};
+  const s=createProviderSession({getContext:settings=>history.packet(current,spot,now,settings),now:()=>now,
+    getEligibility:()=>eligibility,fetchImpl:async()=>new Response(JSON.stringify(response())),appendForecast(){}});
+  assert.equal(s.status().estimate,null);
+  s.configure({key:'fake-estimate-test-key',commandId:1});s.control({action:'start',commandId:2});
+  assert.equal((await s.tick()).status,'forecast_recorded');
+  const originalStatus=s.status(),before=JSON.stringify(originalStatus.estimate);
+  assert.equal(originalStatus.recommendation.action,'BUY YES');assert.equal(originalStatus.estimateValidity.eligible,true);
+  current={...current,pairs:[{...current.pairs[0],bid:89,ask:90}]};
+  assert.equal(s.status().recommendation,null);assert.equal(JSON.stringify(s.status().estimate),before);
+  assert.ok(s.status().estimateValidity.reasonCodes.includes('inputs_changed'));
+  assert.equal(s.status().estimate.targets.YES.observedAskCents,45);
+  current=f.inputObservation;eligibility={state:'filled',hold:true};
+  assert.equal(s.status().recommendation.action,'WAIT');assert.ok(s.status().estimateValidity.reasonCodes.includes('entry_already'));
+  eligibility={state:'none',hold:true};assert.ok(s.status().estimateValidity.reasonCodes.includes('entry_hold'));
+  eligibility={state:'unknown',hold:true};assert.ok(s.status().estimateValidity.reasonCodes.includes('entry_unknown'));
+  now+=31000;assert.equal(s.status().recommendation,null);assert.ok(s.status().estimateValidity.reasonCodes.includes('expired'));
+  assert.equal(JSON.stringify(s.status().estimate),before);
+  s.control({action:'stop',commandId:3});assert.equal(s.status().recommendation,null);
+  assert.ok(s.status().estimateValidity.reasonCodes.includes('provider_stopped'));assert.equal(JSON.stringify(s.status().estimate),before);
+  s.control({action:'disconnect',commandId:4});assert.equal(JSON.stringify(s.status().estimate),before);
+  current={...current,sourceUrl:'https://robinhood.com/events/next-estimate-round'};
+  assert.equal(s.status().recommendation,null);assert.ok(s.status().estimateValidity.reasonCodes.includes('round_changed'));
+  assert.equal(JSON.stringify(s.status().estimate),before);
+});
+
+test('reason codes explain current WAIT without loosening model, quote, strength or entry gates',()=>{
+  const f=original(.64,89,90),input=packet(f),eligible={state:'none',hold:false};
+  assert.ok(recommendation(parseForecast(response()),input,eligible).reasonCodes.includes('ask_above_maximum'));
+  const normal=packet(original());
+  assert.ok(recommendation(parseForecast(response(.64,'WAIT')),normal,eligible).reasonCodes.includes('model_wait'));
+  assert.ok(recommendation(parseForecast(response(.64,'YES',5)),normal,eligible).reasonCodes.includes('strength_watch'));
+  assert.ok(recommendation(parseForecast(response(.64,'YES',4)),normal,eligible).reasonCodes.includes('strength_below_watch'));
+  normal.current.usable=false;normal.current.observation.pairs=[];
+  const blocked=recommendation(parseForecast(response()),normal,eligible);
+  assert.equal(blocked.action,'WAIT');assert.ok(blocked.reasonCodes.includes('incomplete'));assert.ok(blocked.reasonCodes.includes('missing_quotes'));
+});
+
+test('observer pause cancels a late forecast and hides BUY while retaining Jev key/running intent',async()=>{
+  let now=BASE,stopped=false,calls=0,resolve,signal;
+  const f=original(),o=f.inputObservation,records=[];
+  const history=createHistory();history.ingest({type:'observation',at:o.observedAt,evidenceReceivedAt:o.observedAt,observation:o});
+  const s=createProviderSession({getContext:settings=>history.packet(o,o.spotContext,now,{...settings,stopped}),now:()=>now,
+    getEligibility:()=>({state:'none',hold:false}),appendForecast(record){records.push(record);},
+    fetchImpl:async(_url,options)=>{calls++;if(calls===1)return new Response(JSON.stringify(response()));
+      signal=options.signal;return new Promise(done=>{resolve=done;});}});
+  s.configure({key:'fake-observer-pause-key',commandId:1});s.control({action:'start',commandId:2});
+  assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(s.status().recommendation.action,'BUY YES');
+  const estimateBefore=JSON.stringify(s.status().estimate);
+  now+=5000;const pending=s.tick();assert.equal(calls,2);
+  stopped=true;s.pauseForObservation();
+  const paused=s.status();assert.equal(paused.configured,true);assert.equal(paused.running,true);
+  assert.equal(paused.state,'waiting_for_current_data');assert.equal(paused.recommendation,null);
+  assert.equal(signal.aborted,true);assert.equal(JSON.stringify(paused.estimate),estimateBefore);
+  resolve(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');assert.equal(records.length,1);
+  now+=5000;assert.equal((await s.tick()).status,'waiting_for_current_data');assert.equal(calls,2);
+  s.control({action:'stop',commandId:3});assert.equal(s.status().running,false);assert.equal(s.status().configured,true);
+});
+
+test('YES and NO recommendation ceilings share canonical original-probability decimal boundaries',()=>{
+  for(const [p,side,ceiling] of [[.58,'YES',53],[.81,'NO',14],[.06,'YES',1],[.94,'NO',1]]) {
+    const f=original(p,ceiling-1,ceiling);
+    f.inputObservation.pairs[0].side=side;
+    const estimate=buildEstimate(f);
+    assert.equal(sideMaximumCents(p,side),ceiling);
+    assert.equal(estimate.conditionalMaximumCents[side],ceiling);
+    const input=packet(f);
+    const result={...parseForecast(response(p)),choice:side};
+    const eligible={state:'none',hold:false};
+    const atMaximum=recommendation(result,input,eligible);
+    assert.equal(atMaximum.action,'BUY '+side);assert.equal(atMaximum.limitCents,ceiling);
+    input.current.observation.pairs[0].ask=ceiling+1;
+    const above=recommendation(result,input,eligible);
+    assert.equal(above.action,'WAIT');assert.ok(above.reasonCodes.includes('ask_above_maximum'));
+  }
+  for(const [p,side] of [[.05,'YES'],[.95,'NO'],[0,'YES'],[1,'NO']]) {
+    const f=original(p,0,1);f.inputObservation.pairs[0].side=side;
+    assert.equal(sideMaximumCents(p,side),null);
+    assert.equal(buildEstimate(f).conditionalMaximumCents[side],null);
+    assert.equal(recommendation({...parseForecast(response(p)),choice:side},packet(f),{state:'none',hold:false}).action,'WAIT');
+  }
+  assert.equal(sideMaximumCents(NaN,'YES'),null);assert.equal(sideMaximumCents(.64,'invalid'),null);
+});

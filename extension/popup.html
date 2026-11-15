@@ -5,34 +5,61 @@
 <main class="panel">
   <header class="top"><div class="brand"><img class="brand-mark" src="icons/activity.svg" alt=""><div><h1>jev<span>.</span></h1><p class="subtitle">Bitcoin market assistant</p></div></div><span class="pill">READ ONLY</span></header>
   <div class="engines"><div class="engine"><strong>Observations</strong><small id="observationStatus">Not started</small></div><div class="engine"><strong>Jev</strong><small id="jevStatus">Checking connection</small></div></div>
-  <nav class="tabs" aria-label="Assistant sections"><button id="overviewTab" aria-selected="true">Overview</button><button id="openSettings">Settings</button><button id="activityTab" aria-selected="false">Activity</button></nav>
-  <div id="overview" class="body">
+  <nav class="tabs" aria-label="Assistant sections"><button id="overviewTab" aria-selected="true">Predictions</button><button id="observationsTab" aria-selected="false">Observations</button><button id="executionsTab" aria-selected="false">Executions</button><button id="openSettings" aria-selected="false">Settings</button><button id="activityTab" aria-selected="false">Activity</button></nav>
+  <div id="summary" class="body">
     <div class="market-row"><div><p class="eyebrow">BTC · 15 MIN</p><p id="event" class="market-title">Current event unavailable</p></div><span id="countdown" class="clock">—</span></div>
-    <div class="overview-cards">
       <section id="recommendationCard" class="signal-card" aria-label="Experimental recommendation">
         <div class="row"><div><p class="eyebrow">Recommendation</p><h2 id="recommendationTitle" class="signal-title">No prediction</h2></div><div id="strengthNumber" class="strength-number">—</div></div>
         <p id="signal" class="mini">No prediction</p><label id="strengthLabel" for="strengthMeter" class="mini">Strength unavailable</label><meter id="strengthMeter" min="1" max="10" aria-label="Recommendation strength" hidden></meter>
-        <div class="price-grid"><div><p class="label">Suggested maximum limit</p><p id="limit" class="big-price">—</p></div><div><p class="label">Research size</p><p class="value">1 contract</p><p class="mini">Advice only</p></div></div>
+        <label class="label" for="proposalSide">Estimate for side</label><select id="proposalSide"><option value="YES">YES</option><option value="NO">NO</option></select>
+        <div class="targets"><div class="target low"><span>Minimum / low offer</span><strong id="targetLow">—</strong></div><div class="target preferred"><span>Recommended limit</span><strong id="targetPreferred">—</strong></div><div class="target maximum"><span>Maximum limit</span><strong id="limit">—</strong></div></div>
+        <p id="estimateState" class="mini">No original estimate available</p><p id="targetPolicy" class="mini">Passive-price policy · 1¢ steps · hypothetical 2¢ fee + 3¢ margin. Offers below the original ask may not fill. Fill probability is unknown.</p><p id="estimateQuote" class="mini">Original quote unavailable</p>
         <p id="lastSuccess" class="mini">No successful forecast yet</p><p id="provider" class="mini">Provider not connected</p>
         <details><summary>Reason &amp; validity</summary><p id="reason" class="detail-copy">No forecast available.</p><p id="forecastDetails" class="detail-copy">No experimental forecast issued</p></details>
       </section>
+  </div>
+  <div id="overview" class="body">
+    <section class="section"><h2>Predictions</h2><p class="detail-copy">Start or pause Jev independently from observations.</p><div class="actions"><button id="startJev" class="primary">Start Jev</button><button id="stopJev">Pause Jev</button></div><p id="jevControlStatus" role="status" class="mini"></p></section>
+    <section class="section"><h2>Analysis proposal</h2><div class="row"><span class="label">One contract · recommended limit</span><strong id="proposalLimit" class="preferred-text">—</strong></div><p id="proposalStatus" class="detail-copy">No eligible current proposal.</p><p class="mini">Extension preview only. The green target does not mean an entry is eligible.</p></section>
+    <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
+    <button id="openCompact">Compact view</button><p id="cadenceMode" class="mini">Keep the side panel visible for regular updates.</p><p class="notice">Experimental, uncalibrated estimates. BTC context is not the contract settlement feed.</p>
+  </div>
+  <div id="observationsPane" class="body" hidden>
       <section id="observationsCard" class="section observations" aria-label="Current public market status">
         <div class="section-head"><h2>Observations</h2><span class="pill">PUBLIC DATA</span></div><p class="label">BTC context price</p><p id="spotPrice" class="spot-price">Unavailable</p><p id="spot" class="mini">BTC spot context unavailable</p>
         <div class="quotes"><div class="quote"><strong>YES</strong><div class="pair"><span>Bid <b id="yesBid">—</b></span><span>Ask <b id="yesAsk">—</b></span></div></div><div class="quote"><strong>NO</strong><div class="pair"><span>Bid <b id="noBid">—</b></span><span>Ask <b id="noAsk">—</b></span></div></div></div>
         <div class="row"><span class="label">Contract target</span><strong id="targetPrice">Unavailable</strong></div><p id="quote" class="mini">Selected quote unavailable</p><p id="observed" class="mini">Observation unavailable</p>
         <details class="details"><summary>Window, sources &amp; missing data</summary><p id="window" class="detail-copy">Verified UTC window unavailable</p><p id="eventUrl" class="path detail-copy">Event URL unavailable</p><p id="legendStatus" class="detail-copy">Legend fields unavailable</p><p id="missing" class="detail-copy">Missing public fields: unknown</p></details>
       </section>
-    </div>
-    <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
-    <div class="actions"><button id="activate" class="primary">Find BTC event</button><button id="openCompact">Compact view</button></div>
-    <p id="cadenceMode" class="mini">Keep the side panel visible for foreground refresh.</p><p class="notice">Experimental, uncalibrated forecasts. BTC context is not the contract settlement feed.</p>
+    <div class="actions"><button id="activate" class="primary">Start observations</button><button id="pauseObserver">Pause observations</button></div><p id="observerControlStatus" class="mini">Pausing observations keeps Jev's requested session state; it waits for fresh inputs. Pause all stops both.</p>
+  </div>
+  <div id="executionsPane" class="body" hidden><section class="section"><div class="section-head"><h2>Executions</h2><span class="pill">PLANNED</span></div><p class="detail-copy">Order submission and execution are unavailable. No orders are placed by these controls.</p><fieldset disabled><legend class="label">Unavailable</legend><button>Submit order</button><button>Cancel order</button></fieldset></section></div>
+  <div id="settingsPane" class="body" hidden><button id="openOptionsShortcut">Open Settings pop-out</button>
+
+    <div><h2 class="setting-title">Settings</h2><p class="detail-copy">Keep the side panel visible to collect observations and request forecasts. Changing tabs does not start another refresh loop.</p></div>
+    <nav class="subnav" aria-label="Settings sections"><a href="#data">Data &amp; Jev</a><a href="#execution">Execution</a><a href="#limits">Limits &amp; exits</a></nav>
+    <section id="data" class="section"><div class="section-head"><h2>Data &amp; Jev</h2><span class="pill">SESSION ONLY</span></div>
+      <p class="label">Model</p><p class="value">~typesafe/jev-latest</p><p id="sessionState" class="detail-copy">Checking session state.</p>
+      <div class="field"><label for="apiKey">OpenRouter API key</label><input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a session key"><small>Held only in companion memory. Never saved in browser storage, logs or exports.</small></div>
+      <div class="actions"><button id="saveKey">Save key</button><button id="settingsStartJev" class="primary">Start Jev</button><button id="settingsStopJev">Stop Jev</button><button id="disconnectJev">Disconnect</button></div><p id="keyStatus" role="status" class="detail-copy">Saving does not start requests.</p>
+      <p class="note">Start sends public context to OpenRouter and may incur input charges. Save alone sends no model request.</p>
+      <hr>
+      <div class="fields"><div class="field"><label for="interval">Observation interval · seconds</label><input id="interval" type="number" min="1" max="60" step="1" value="5"><small>1–60 seconds. Applies immediately.</small><button id="saveInterval">Apply observations</button><span id="intervalStatus" role="status" class="mini"></span></div><div class="field"><label for="providerInterval">Ask Jev every · seconds</label><input id="providerInterval" type="number" min="1" max="60" step="1" value="5"><small>Independent from observations.</small></div></div>
+      <hr>
+      <label class="toggle-row" for="screenshotEnabled"><span>Request screenshot fallback<small>Off by default. Captures only verified public About / settlement terms.</small></span><input id="screenshotEnabled" type="checkbox"></label>
+      <div class="field"><label for="missingScanThreshold">Incomplete scans among the last ten</label><input id="missingScanThreshold" type="number" min="1" max="10" step="1" value="2"></div>
+      <button id="saveProviderSettings" class="primary full">Apply Jev settings</button><p class="detail-copy">Open the extension from the active event tab and put the entire About section in view. Hidden, changed, covered, or unverified content is rejected. No automatic scrolling.</p><p id="screenshotStatus" class="detail-copy">Image availability unverified.</p>
+    </section>
+    <section id="execution" class="section"><div class="section-head"><h2>Execution</h2><span class="pill">PLANNED</span></div><p class="detail-copy">Automatic order handling is unavailable. Current output is read-only advice for at most one contract.</p><fieldset disabled><legend class="label">Preview only · unavailable</legend><label class="toggle-row">Automatic order submission<input type="checkbox"></label><label class="toggle-row">Lock side after entry<input type="checkbox"></label></fieldset></section>
+    <section id="limits" class="section"><div class="section-head"><h2>Limits &amp; exits</h2><span class="pill">PLANNED</span></div><p class="detail-copy">Sizing caps, strength thresholds and early-close modes await separate design and validation. Current research size remains one contract.</p><fieldset disabled><legend class="label">Preview only · unavailable</legend><label class="toggle-row">Early-close suggestions<input type="checkbox"></label></fieldset></section>
+
   </div>
   <div id="activity" class="body" hidden>
-    <section class="section"><h2>Status &amp; diagnostics</h2><p id="collector" class="detail-copy">Collector waiting</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p><p id="screenshotStatus" class="detail-copy">Safe image capture unavailable. No image sent.</p></section>
+    <section class="section"><h2>Status &amp; diagnostics</h2><p id="collector" class="detail-copy">Collector waiting</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
     <section class="section"><h2>Session usage</h2><div class="usage"><div><p id="usageCalls" class="number">—</p><p class="label">Jev calls</p></div><div><p id="usageCost" class="number">Unknown</p><p class="label">Reported cost</p></div><div><p id="contextSize" class="number">Unknown</p><p class="label">Context size</p></div></div></section>
     <section class="section"><h2>Local public records</h2><p class="detail-copy">Recorded log preferred. Recent-snapshot fallback is labeled with its coverage.</p><div class="actions"><button id="exportJsonl">Export JSONL</button><button id="exportCsv">Export CSV</button><button id="exportContext">Context JSON</button></div><p id="exportStatus" role="status" class="detail-copy">Local files only.</p></section>
   </div>
   <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Pause all</button></footer>
 </main>
-<script src="market.js"></script><script src="public-records.js"></script><script src="export-data.js"></script><script src="popup.js"></script>
+<script src="market.js"></script><script src="public-records.js"></script><script src="export-data.js"></script><script src="estimate.js"></script><script src="popup.js"></script>
 </body></html>

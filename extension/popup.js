@@ -19,6 +19,8 @@ if (globalThis.chrome?.storage) {
   let providerBusy = false;
   let lastProviderTickAt = -Infinity;
   let captureStatus = '';
+  let estimateSide = null;
+  let jevControlError = '';
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -66,12 +68,46 @@ if (globalThis.chrome?.storage) {
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.usable
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
+    const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
+    const side = estimateSide || issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
+    if (byId('proposalSide')) byId('proposalSide').value=side;
+    const target = estimate?.targets?.[side];
+    const cents = value => Number.isFinite(value) ? `${Number(value.toFixed(2))}¢` : '—';
+    const states=[];
+    if (estimate) {
+      if (!providerReachable) states.push('provider unavailable');
+      else if (!providerStatus?.running) states.push('Jev paused');
+      if (state.enabled!==true) states.push('observations paused');
+      if (estimate.roundKey!==observation?.roundKey) states.push('previous round');
+      else if (!localMatch) states.push('inputs changed');
+      if (Date.now()>=Date.parse(estimate.expiresAt)) states.push('expired');
+      if (!status.usable) states.push('incomplete current inputs');
+      if (issued?.researchOnly) states.push('image research only');
+      if (entryStatus?.state==='filled') states.push('entry already reported');
+      else if (entryStatus?.state!=='none') states.push('entry state unknown');
+      if (entryStatus?.hold!==false) states.push('entry held');
+      if (estimate.strength===6) states.push('watch strength');
+      else if (estimate.strength<6) states.push('strength below watch');
+      if (target?.observedAskCents==null) states.push('original ask missing');
+      else if (target.maximumCents==null || target.observedAskCents>target.maximumCents) states.push('original ask above maximum');
+      if (!rec?.action?.startsWith('BUY') && issued?.recommendation?.action==='WAIT') states.push('model/policy WAIT');
+    }
     const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
     const card = byId('recommendationCard');
-    if (card) card.style.order = rec ? '0' : '2';
+    if (card) card.style.order = '0';
     setText('recommendationTitle', rec?.action || (issued ? 'WAIT' : 'No prediction'));
-    setText('limit', rec?.limitCents == null ? '—' : `${rec.limitCents}¢`);
-    setText('strengthNumber', rec ? `${rec.strength}/10` : '—');
+    setText('limit', cents(target?.maximumCents));
+    setText('targetLow', cents(target?.lowOfferCents));
+    setText('targetPreferred', cents(target?.preferredCents));
+    setText('proposalLimit', cents(target?.preferredCents));
+    setText('strengthNumber', estimate ? `${estimate.strength}/10` : '—');
+    setText('estimateState', estimate ? `Last estimate · ${states.length?states.join(' · '):'current inputs match'} · ${estimate.inputAsOf}` : 'No original estimate available');
+    setText('estimateQuote', estimate ? `${side} at issuance: bid ${cents(target?.observedBidCents)}, ask ${cents(target?.observedAskCents)}; scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.` : 'Original quote unavailable');
+    setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
+    setText('jevControlStatus', jevControlError || (providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
+    setText('observerControlStatus',state.enabled===false && !companion?.capabilities?.independentObserverPause
+      ? 'Observations paused locally. No new Jev requests from this panel; an in-flight analysis may finish. Shared pause readback needs a companion update.'
+      : state.enabled===false ? 'Observations paused. Jev waits for fresh inputs.' : 'Observation and Jev controls are independent.');
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? `${status.status} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
@@ -86,13 +122,17 @@ if (globalThis.chrome?.storage) {
       : providerStatus?.configured ? 'Key configured in session memory. Saving a key keeps requests stopped.'
         : 'No key configured. Saving a key keeps requests stopped.');
     hydrateSettings();
-    setText('signal', rec ? `${rec.action} · ${rec.strength}/10 · ${rec.limitCents == null ? '—' : rec.limitCents+'¢'}`
+    const recommendedSide = rec?.side || rec?.action?.split(' ')[1];
+    const recommendedTarget = estimate?.targets?.[recommendedSide]?.preferredCents;
+    setText('signal', rec ? rec.action.startsWith('BUY ')
+      ? `${rec.action} · recommended target ${cents(recommendedTarget)} · ${rec.strength}/10`
+      : 'WAIT · no eligible entry'
       : providerStatus?.lastForecast ? 'WAIT · forecast stopped, stale, or changed' : 'No prediction');
     setText('provider', providerStatus?.configured
       ? `Jev ~typesafe/jev-latest ${providerStatus.state} · key configured in companion RAM` : 'Provider not connected · no model prediction');
     const meter = document.getElementById('strengthMeter');
-    if (meter) { meter.hidden = !rec; if (rec) meter.value = rec.strength; }
-    setText('strengthLabel',rec ? `Strength ${rec.strength}/10 · heuristic, not win probability` : 'Strength unavailable');
+    if (meter) { meter.hidden = !estimate; if (estimate) meter.value = estimate.strength; }
+    setText('strengthLabel',estimate ? `Last estimate strength ${estimate.strength}/10 · heuristic, not win probability` : 'Strength unavailable');
     setText('entryGate', `Research entry: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Existing experiment restrictions remain active.`);
     setText('forecastDetails', providerStatus?.lastForecast
       ? `Last issued uncalibrated pYES ${providerStatus.lastForecast.probabilityYes}; action confidence is separate. `
@@ -190,6 +230,7 @@ if (globalThis.chrome?.storage) {
   }
   async function providerControl(action) {
     const generation = ++providerGeneration;
+    jevControlError='';
     cancelCapture();
     if (action === 'disconnect' && byId('apiKey')) byId('apiKey').value = '';
     if (action !== 'start' && providerStatus) providerStatus = {...providerStatus,running:false,recommendation:null};
@@ -199,7 +240,10 @@ if (globalThis.chrome?.storage) {
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
       lastProviderTickAt = -Infinity; render();
-    } catch { setText('keyStatus','Jev control unavailable; no key echoed.'); }
+    } catch {
+      providerReachable=false;jevControlError='Jev control unavailable; refresh connection status.';
+      setText('keyStatus','Jev control unavailable; no key echoed.');render();
+    }
   }
   async function visiblePanelTick() {
     if (!isPanel || document.visibilityState !== 'visible' || panelBusy) return;
@@ -207,7 +251,7 @@ if (globalThis.chrome?.storage) {
     try { await chrome.runtime.sendMessage({type:'panelTick'}); }
     catch {} finally { panelBusy = false; }
     const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds)*1000;
-    if (providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
+    if (state.enabled===true && providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
       providerBusy = true;
       lastProviderTickAt = Date.now();
       try {
@@ -223,12 +267,12 @@ if (globalThis.chrome?.storage) {
     await refreshCompanion();
   }
 
-  async function notifyCollector(active, id) {
+  async function notifyCollector(active, id, stopProvider = true) {
     try {
       const response = await fetch('http://127.0.0.1:8765/collector', {
         method:'POST',
         headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
-        body:JSON.stringify({active, commandId:id}), signal:AbortSignal.timeout(3000),
+        body:JSON.stringify({active, commandId:id,stopProvider}), signal:AbortSignal.timeout(3000),
       });
       if (!response.ok) throw Error('unavailable');
     } catch {
@@ -281,16 +325,22 @@ if (globalThis.chrome?.storage) {
     on(id,'input',()=>dirtyInputs.add(id));
     on(id,'change',()=>dirtyInputs.add(id));
   }
-  on('openSettings','click',()=>chrome.runtime.openOptionsPage());
+  on('openSettings','click',()=>showTab('settings'));
+  on('openOptionsShortcut','click',()=>chrome.runtime.openOptionsPage());
   on('refreshSettings','click',()=>refreshCompanion());
-  function showTab(activity) {
-    byId('overview').hidden = activity;
-    byId('activity').hidden = !activity;
-    byId('overviewTab').setAttribute('aria-selected',String(!activity));
-    byId('activityTab').setAttribute('aria-selected',String(activity));
+  function showTab(selected) {
+    for (const [tab,pane,button] of [['predictions','overview','overviewTab'],['observations','observationsPane','observationsTab'],
+      ['executions','executionsPane','executionsTab'],['settings','settingsPane','openSettings'],['activity','activity','activityTab']]) {
+      if (byId(pane)) byId(pane).hidden=tab!==selected;
+      byId(button)?.setAttribute('aria-selected',String(tab===selected));
+    }
+    if (byId('summary')) byId('summary').hidden=!['predictions','observations'].includes(selected);
   }
-  on('overviewTab','click',()=>showTab(false));
-  on('activityTab','click',()=>showTab(true));
+  on('overviewTab','click',()=>showTab('predictions'));
+  on('observationsTab','click',()=>showTab('observations'));
+  on('executionsTab','click',()=>showTab('executions'));
+  on('activityTab','click',()=>showTab('activity'));
+  on('proposalSide','change',()=>{estimateSide=byId('proposalSide').value;render();});
 
   on('exportJsonl','click', () => saveExport('jsonl'));
   on('exportCsv','click', () => saveExport('csv'));
@@ -310,6 +360,8 @@ if (globalThis.chrome?.storage) {
   });
   on('startJev','click',()=>providerControl('start'));
   on('stopJev','click',()=>providerControl('stop'));
+  on('settingsStartJev','click',()=>providerControl('start'));
+  on('settingsStopJev','click',()=>providerControl('stop'));
   on('disconnectJev','click',()=>providerControl('disconnect'));
   on('saveProviderSettings','click',async()=>{
     if (!byId('screenshotEnabled').checked) cancelCapture();
@@ -364,6 +416,13 @@ if (globalThis.chrome?.storage) {
     await chrome.storage.local.set({enabled:false, collectorCommandId:id});
     await notifyCollector(false, id);
     await providerControl('stop');
+  });
+  on('pauseObserver','click',async()=>{
+    activationGeneration++;cancelCapture();
+    const id=commandId();
+    await chrome.storage.local.set({enabled:false,collectorCommandId:id});
+    if (companion?.capabilities?.independentObserverPause) await notifyCollector(false,id,false);
+    await refreshCompanion();
   });
   on('activate','click', async () => {
     if (activating) return;

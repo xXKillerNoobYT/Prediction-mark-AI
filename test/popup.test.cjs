@@ -5,6 +5,7 @@ const vm = require('node:vm');
 const Market = require('../extension/market.js');
 const PublicRecords = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
+const Estimates = require('../extension/estimate.js');
 
 function deferred() {
   let resolve;
@@ -68,6 +69,7 @@ async function harness(options = {}) {
       if (options.offlineSnapshot) throw Error('offline');
       return new Response(JSON.stringify({
       logDestination:'/original/Prediction-mark-AI/runtime/records.jsonl', logStatus:'recording',
+      capabilities:options.legacyCompanion?{}:{independentObserverPause:true},
       }));
     }
     if (url.endsWith('/collector')) {
@@ -104,7 +106,7 @@ async function harness(options = {}) {
   };
   class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){return now;} }
   const context = {
-    Market, PublicRecords, ExportData, chrome, fetch, Blob, AbortSignal, Date:ClockDate,
+    Market, PublicRecords, ExportData, Estimates, chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
       visibilityState:'visible',
       getElementById(id) { return elements.get(id) || null; },
@@ -212,11 +214,14 @@ test('render independently expires cached BUY and hides it on changed local data
   const spot={price:'$63,800.00',observedAt:o.observedAt};
   const clean=PublicRecords.sanitizeObservation(o);
   const providerStatus={configured:true,running:true,state:'running',recommendation:{action:'BUY NO',strength:8,limitCents:85},
-    lastForecast:{roundKey:clean.roundKey,inputFingerprint:PublicRecords.marketFingerprint(clean,spot),
+    lastForecast:{kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',strength:8,
+      inputObservation:{...clean,spotContext:spot},roundKey:clean.roundKey,inputFingerprint:PublicRecords.marketFingerprint(clean,spot),
       expiresAt:'2026-11-14T23:34:30Z',inputAsOf:o.observedAt,probabilityYes:.1}};
   const options={now:at,state:{observation:o,spot,enabled:true},providerStatus};
   const f=await harness(options);
   assert.match(f.elements.get('signal').textContent,/BUY NO/);
+  assert.match(f.elements.get('signal').textContent,/recommended target 65¢/);
+  assert.doesNotMatch(f.elements.get('signal').textContent,/85¢/);
   assert.equal(f.elements.get('recommendationCard').style.order,'0');
   assert.equal(f.elements.get('strengthMeter').value,8);
   await f.setStorage({spot:{...spot,price:'$63,700.00'}});
@@ -225,7 +230,10 @@ test('render independently expires cached BUY and hides it on changed local data
   assert.match(f.elements.get('signal').textContent,/WAIT/);
   f.setNow(at);options.offlineSnapshot=true;await f.setStorage({logStatus:'Recording'});await f.flush();
   assert.match(f.elements.get('signal').textContent,/WAIT/);
-  assert.equal(f.elements.get('strengthMeter').hidden,true);
+  assert.equal(f.elements.get('strengthMeter').hidden,false);
+  assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+  assert.equal(f.elements.get('limit').textContent,'85¢');
+  assert.match(f.elements.get('estimateState').textContent,/provider unavailable/);
 });
 
 test('settings key save clears password without storage or model request; settings never drives heartbeats',async()=>{
@@ -236,20 +244,25 @@ test('settings key save clears password without storage or model request; settin
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
   await f.click('startJev');f.render();await f.flush();
   assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.modelTicks(),0);assert.equal(f.intervals.length,0);
-  const panel=await harness({panel:true,providerStatus:{configured:true,running:true,state:'running'}});
+  const panel=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running'}});
   panel.render();await panel.flush();
   assert.equal(panel.panelMessages[0].type,'panelTick');assert.equal(panel.modelTicks(),1);
   await f.click('stopJev');f.render();await f.flush();assert.equal(f.modelTicks(),0);
 });
 
-test('actual Settings button opens registered extension options from panel and compact view',async()=>{
+test('Settings stays inside the sidebar with a working optional pop-out and standard section tabs',async()=>{
   const manifest=JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'),'utf8'));
   assert.deepEqual(manifest.options_ui,{page:'settings.html',open_in_tab:true});
   for(const panel of [true,false]){
-    const f=await harness({panel});await f.click('openSettings');assert.equal(f.optionsOpened.length,1);
+    const f=await harness({panel});await f.click('openSettings');assert.equal(f.optionsOpened.length,0);
+    assert.equal(f.elements.get('settingsPane').hidden,false);assert.equal(f.elements.get('overview').hidden,true);
+    await f.click('openOptionsShortcut');assert.equal(f.optionsOpened.length,1);
     await f.click('activityTab');assert.equal(f.elements.get('overview').hidden,true);
     assert.equal(f.elements.get('activity').hidden,false);
     await f.click('overviewTab');assert.equal(f.elements.get('overview').hidden,false);
+    await f.click('observationsTab');assert.equal(f.elements.get('observationsPane').hidden,false);
+    assert.equal(f.elements.get('summary').hidden,false);
+    await f.click('executionsTab');assert.equal(f.elements.get('executionsPane').hidden,false);
   }
 });
 
@@ -281,7 +294,7 @@ test('settings hydrates actual config, preserves focused and unsaved input, and 
 
 test('missing provider prioritizes observations and options shows actual disconnected state',async()=>{
   const f=await harness({panel:true,offlineSnapshot:true});
-  assert.equal(f.elements.get('recommendationCard').style.order,'2');
+  assert.equal(f.elements.get('recommendationCard').style.order,'0');
   assert.equal(f.elements.get('limit').textContent,'—');
   assert.equal(f.elements.get('jevStatus').textContent,'Unavailable');
   const settings=await harness({settings:true,offlineSnapshot:true});
@@ -308,9 +321,61 @@ test('a delayed Settings command shows its successful session readback without s
 
 test('shortening Jev cadence uses time since the last request instead of waiting out the previous interval',async()=>{
   const t=Date.parse('2026-11-14T23:34:00Z');
-  const f=await harness({panel:true,now:t,providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
+  const f=await harness({panel:true,now:t,state:{enabled:true},providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
   f.render();await f.flush();assert.equal(f.modelTicks(),1);
   f.setNow(t+6000);f.updateProviderSettings({intervalSeconds:5});
   await f.setStorage({logStatus:'Recording'});await f.flush();
   f.render();await f.flush();assert.equal(f.modelTicks(),2);
+});
+
+function estimateFixture() {
+  const now=Date.parse('2026-11-14T23:34:00Z'),o=observation();
+  const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  o.terms=Market.parseAbout(about,o.title,null);o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid:89,ask:90}];
+  const spot={price:'$63,800.00',observedAt:o.observedAt},clean=PublicRecords.sanitizeObservation(o);
+  const lastForecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',strength:6,probabilityYes:.64,
+    roundKey:clean.roundKey,inputFingerprint:PublicRecords.marketFingerprint(clean,spot),inputAsOf:o.observedAt,
+    inputObservation:{...clean,spotContext:spot},expiresAt:'2026-11-14T23:34:30Z',recommendation:{action:'WAIT',side:null}};
+  return {now,state:{enabled:true,observation:o,spot},providerStatus:{configured:true,running:true,state:'running',lastForecast,
+    recommendation:{action:'WAIT',strength:6,limitCents:null}}};
+}
+
+test('last estimate keeps its three original targets across changed inputs, expiry, Stop and missing opposite quotes',async()=>{
+  const options=estimateFixture(),f=await harness({...options,panel:true});
+  assert.equal(f.elements.get('targetLow').textContent,'57¢');assert.equal(f.elements.get('targetPreferred').textContent,'58¢');
+  assert.equal(f.elements.get('limit').textContent,'59¢');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');
+  assert.match(f.elements.get('estimateQuote').textContent,/-28¢/);assert.match(f.elements.get('estimateState').textContent,/ask above maximum/);
+  await f.setStorage({spot:{...options.state.spot,price:'$63,900.00'}});
+  assert.match(f.elements.get('estimateState').textContent,/inputs changed/);
+  assert.equal(f.elements.get('limit').textContent,'59¢');assert.equal(f.elements.get('recommendationCard').style.order,'0');
+  f.setNow(options.now+31000);f.render();assert.match(f.elements.get('estimateState').textContent,/expired/);
+  assert.equal(f.elements.get('targetPreferred').textContent,'58¢');assert.match(f.elements.get('proposalStatus').textContent,/historical/);
+  await f.click('stopJev');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');assert.match(f.elements.get('signal').textContent,/WAIT/);
+  f.elements.get('proposalSide').value='NO';f.elements.get('proposalSide').handlers.change();
+  assert.equal(f.elements.get('limit').textContent,'31¢');assert.equal(f.elements.get('targetPreferred').textContent,'—');
+  assert.equal(f.elements.get('targetLow').textContent,'—');
+});
+
+test('inline Settings uses the existing handlers and one panel loop; observer pause keeps Jev intent separate',async()=>{
+  const f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running',settings:{intervalSeconds:60}}});
+  await f.click('openSettings');assert.equal(f.elements.get('summary').hidden,true);
+  f.edit('providerInterval','9');await f.click('saveProviderSettings');
+  assert.equal(f.providerRequests.at(-1).body.intervalSeconds,9);
+  assert.equal(f.intervals.length,1);assert.equal(f.optionsOpened.length,0);
+  await f.click('pauseObserver');assert.equal(f.state.enabled,false);
+  assert.equal(f.commands.at(-1).active,false);assert.equal(f.commands.at(-1).stopProvider,false);
+  assert.equal(f.providerRequests.some(value=>value.url.endsWith('/control')),false);
+  const before=f.modelTicks();f.render();await f.flush();assert.equal(f.modelTicks(),before);
+  await f.click('startJev');assert.equal(f.state.enabled,false);
+  assert.equal(f.providerRequests.at(-1).body.action,'start');
+});
+
+test('legacy companion keeps observer pause local and never starts new provider ticks while paused',async()=>{
+  const f=await harness({panel:true,legacyCompanion:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running'}});
+  await f.click('pauseObserver');assert.equal(f.commands.length,0);
+  assert.match(f.elements.get('observerControlStatus').textContent,/paused locally/);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  assert.match(f.elements.get('jevStatus').textContent,/Running/);
+  assert.equal(f.html.match(/id="startJev"/g).length,1);
+  const ids=[...f.html.matchAll(/id="([^"]+)"/g)].map(match=>match[1]);assert.equal(ids.length,new Set(ids).size);
 });

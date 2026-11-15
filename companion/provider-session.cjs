@@ -2,6 +2,7 @@
 const crypto = require('node:crypto');
 const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
+const {buildEstimate} = require('../extension/estimate.js');
 
 function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now}) {
   let key = '';
@@ -94,6 +95,10 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     return status();
   }
   function stop() { cancel(); running = false; state = key ? 'configured_stopped' : 'not_connected'; }
+  function pauseForObservation() {
+    cancel();
+    if (running) state = 'waiting_for_current_data';
+  }
   function updateSettings(body) {
     if (!Number.isInteger(body.intervalSeconds) || body.intervalSeconds < 1 || body.intervalSeconds > 60
       || typeof body.screenshotEnabled !== 'boolean' || !Number.isInteger(body.missingScanThreshold)
@@ -112,11 +117,25 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
       && fingerprint(current) === lastForecast.forecast.inputFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
+    const eligibleRecommendation = valid ? recommendation(lastForecast.result,current,
+      getEligibility(current.current.observation.roundKey)) : null;
+    const estimate = buildEstimate(lastForecast?.forecast);
+    const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
+    const inputsMatch = !!(sameRound && fingerprint(current) === lastForecast.forecast.inputFingerprint);
+    const expired = !!(estimate && now() >= Date.parse(estimate.expiresAt));
+    const reasonCodes = [
+      ...(!estimate ? ['no_estimate'] : []),...(!running || !key ? ['provider_stopped'] : []),
+      ...(!current || state === 'provider_unavailable' ? ['provider_unavailable'] : []),
+      ...(estimate && !sameRound ? ['round_changed'] : []),...(sameRound && !inputsMatch ? ['inputs_changed'] : []),
+      ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
+      ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
+    ];
     return {configured:!!key, running, requestInFlight:busy, state, settings:{...settings},
       calls, discarded, reportedCost:cost,
-      recommendation:valid ? recommendation(lastForecast.result, current,
-        getEligibility(current.current.observation.roundKey)) : null,
+      recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
+      estimate,estimateValidity:{forecastCurrent:!!valid,eligible:!!eligibleRecommendation?.action?.startsWith('BUY '),
+        sameRound,inputsMatch,expired,reasonCodes:[...new Set(reasonCodes)]},
       screenshot,
       incompleteScans:current?.incompleteScans || null,
       contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null};
@@ -178,6 +197,6 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       clearTimeout(timeout); if (controller === active) controller = null; busy = false;
     }
   }
-  return {configure, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
+  return {configure, control, stop, pauseForObservation, updateSettings, status, tick, acceptImage, reconcileContext};
 }
 module.exports = {createProviderSession};

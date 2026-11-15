@@ -2,6 +2,7 @@
 const {parseDecision} = require('./decision-parser.cjs');
 const {marketFingerprint} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
+const {sideMaximumCents} = require('../extension/estimate.js');
 
 function parseForecast(data) {
   const decision = parseDecision(data);
@@ -74,26 +75,29 @@ function recommendation(result, packet, eligibility) {
   eligibility = eligibility || {state:packet.current.entryState || 'unknown', hold:packet.current.entryHold !== false};
   const side = result.choice === 'YES' || result.choice === 'NO' ? result.choice : null;
   const pair = packet.current.observation?.pairs?.find(value => value.side === side);
-  const probability = side === 'YES' ? result.probabilityYes : 1 - result.probabilityYes;
-  const max = Math.min(99, Math.floor(probability * 100 - 2 - 3));
+  const max = sideMaximumCents(result.probabilityYes,side);
   const base = {action:'WAIT', strength:result.strength, side:null, limitCents:null,
     method:'jev-noul-v1', uncalibrated:true, executionEnabled:false,
-    reasons:['2¢ opening fee and 3¢ margin are hypothetical', 'Luna hold and execution restrictions unchanged']};
+    reasons:['2¢ opening fee and 3¢ margin are hypothetical', 'Luna hold and execution restrictions unchanged'],reasonCodes:[]};
   if (eligibility.state !== 'none' || eligibility.hold !== false) {
-    return {...base, reasons:['Round entry eligibility is held, filled, or unknown', ...base.reasons]};
+    return {...base, reasons:['Round entry eligibility is held, filled, or unknown', ...base.reasons],
+      reasonCodes:[eligibility.state === 'filled' ? 'entry_already' : eligibility.state !== 'none' ? 'entry_unknown' : 'entry_hold']};
   }
   const ranked = (packet.current.observation?.pairs || []).filter(value=>Number.isFinite(value.ask))
     .map(value=>({side:value.side, edge:(value.side==='YES'?result.probabilityYes:1-result.probabilityYes)*100-2-value.ask}))
     .sort((a,b)=>b.edge-a.edge);
   base.comparison = ranked.length > 1 ? 'both observed asks' : 'partial; opposite ask unknown';
   if (ranked.length > 1 && ranked[0].side !== side) {
-    return {...base, reasons:['Action conflicts with the higher observed scenario net value', ...base.reasons]};
+    return {...base, reasons:['Action conflicts with the higher observed scenario net value', ...base.reasons],reasonCodes:['better_scenario_other_side']};
   }
-  if (!packet.current.usable || !pair || result.choice === 'WAIT' || max < pair.ask || max <= 0) {
-    return {...base, reasons:['Missing executable quote or insufficient scenario value', ...base.reasons]};
+  if (!packet.current.usable || !pair || result.choice === 'WAIT' || max === null || max < pair.ask) {
+    return {...base, reasons:['Missing executable quote or insufficient scenario value', ...base.reasons],reasonCodes:[
+      ...(!packet.current.usable ? ['incomplete'] : []),...(!pair ? ['missing_quotes'] : []),
+      ...(result.choice === 'WAIT' ? ['model_wait'] : []),...(max === null ? ['no_positive_maximum'] : []),
+      ...(pair && max !== null && max < pair.ask ? ['ask_above_maximum'] : [])]};
   }
-  if (result.strength < 6) return {...base, reasons:['Strength below watch threshold', ...base.reasons]};
-  if (result.strength === 6) return {...base, watchSide:side, watchLimitCents:max};
+  if (result.strength < 6) return {...base, reasons:['Strength below watch threshold', ...base.reasons],reasonCodes:['strength_below_watch']};
+  if (result.strength === 6) return {...base, watchSide:side, watchLimitCents:max,reasonCodes:['strength_watch']};
   return {...base, action:'BUY ' + side, side, limitCents:max};
 }
 function fingerprint(packet) {
