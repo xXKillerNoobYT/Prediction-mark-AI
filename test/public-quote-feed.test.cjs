@@ -6,6 +6,8 @@ const T=Date.parse('2026-11-14T23:34:00Z'),iso=value=>new Date(value).toISOStrin
 const EVENT='11111111-1111-4111-8111-111111111111',CONTRACT='22222222-2222-4222-8222-222222222222';
 const SYMBOL='KXBTC15M-26NOV141845-45',SLUG='btc-synthetic-'+EVENT;
 const EVENT_URL='https://api.robinhood.com/prediction-markets/v1/events/'+EVENT;
+const HYDRATED_EVENT_URL=EVENT_URL+'?hydrateContractGroups=true&experiments=EXPERIMENT_NUMERIC_CONTRACT_REORDERING'
+  +'&experiments=EXPERIMENT_TENNIS_GDP&experiments=EXPERIMENT_BASEBALL_POST_MVP&experiments=EXPERIMENT_CRICKET_GDP&experiments=EXPERIMENT_CONTRACT_GROUP_PANELS';
 const QUOTE_URL='https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+CONTRACT;
 const TITLE='BTC 15 min · 6:30–6:45 PM EST';
 const ABOUT="Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
@@ -48,6 +50,48 @@ test('exact public GET endpoints are the only response candidates',()=>{
     QUOTE_URL.replace('/quotes/','/orders/'),QUOTE_URL+'#x',QUOTE_URL.replace('ids=','other='),EVENT_URL+'?extra=1',
     'https://api.robinhood.com/accounts/',QUOTE_URL.replace('api.robinhood.com','user@api.robinhood.com')])assert.equal(Feed.classifyRequest(url),null,url);
   assert.equal(Feed.classifyRequest(QUOTE_URL,'POST'),null);
+});
+
+test('event metadata accepts only bounded hydration and unique experiment query parameters',()=>{
+  const request=Feed.classifyRequest(HYDRATED_EVENT_URL);
+  assert.deepEqual(request,{kind:'event',url:HYDRATED_EVENT_URL,eventId:EVENT});
+  assert.equal(records(HYDRATED_EVENT_URL,metadata())[0].value.id,EVENT);
+  for(const suffix of ['?hydrateContractGroups=false','?experiments=EXPERIMENT_A','?hydrateContractGroups=true',
+    '?'+Array.from({length:8},(_,i)=>'experiments=EXPERIMENT_'+i).join('&')]){
+    assert.equal(Feed.classifyRequest(EVENT_URL+suffix)?.kind,'event',suffix);
+  }
+  for(const suffix of ['?account=synthetic','?hydrateContractGroups=true&account=synthetic',
+    '?hydrateContractGroups=true&hydrateContractGroups=false','?hydrateContractGroups=true&hydrateContractGroups=true',
+    '?hydrateContractGroups=1','?hydrateContractGroups=True','?hydrateContractGroups=',
+    '?experiments=EXPERIMENT_A&experiments=EXPERIMENT_A','?experiments=EXPERIMENT_',
+    '?experiments=EXPERIMENT_lower','?experiments=EXPERIMENT_A-B','?experiments=',
+    '?experiments=EXPERIMENT_'+ 'A'.repeat(81),
+    '?'+Array.from({length:9},(_,i)=>'experiments=EXPERIMENT_'+i).join('&')]){
+    assert.equal(Feed.classifyRequest(EVENT_URL+suffix),null,suffix);
+  }
+  for(const url of [HYDRATED_EVENT_URL.replace('/events/','/orders/'),
+    HYDRATED_EVENT_URL.replace('/prediction-markets/v1/events/','/accounts/'),
+    HYDRATED_EVENT_URL.replace(EVENT,'not-a-uuid'),HYDRATED_EVENT_URL.replace('https:','http:')]){
+    assert.equal(Feed.classifyRequest(url),null,url);
+  }
+  assert.equal(Feed.classifyRequest(HYDRATED_EVENT_URL,'POST'),null);
+});
+
+test('hydrated metadata capture preserves exact response URL binding and ignores unknown queries before body access',async()=>{
+  const b=browser(),guard=install(b.win,Feed,{now:()=>T});
+  b.win.nextResponse=Promise.resolve(response(HYDRATED_EVENT_URL,metadata()));
+  b.win.fetch(HYDRATED_EVENT_URL);await flush();
+  assert.equal(b.messages.filter(message=>message.type==='record').length,1);
+  const xhr=new b.win.XMLHttpRequest();xhr.open('GET',HYDRATED_EVENT_URL);xhr.send();xhr.finish(metadata());
+  assert.equal(b.messages.filter(message=>message.type==='record').length,2);
+  let unapprovedReads=0;const forbidden=()=>{unapprovedReads++;throw Error('unapproved response body read');};
+  const mismatched={status:200,url:EVENT_URL};Object.defineProperty(mismatched,'clone',{get:forbidden});
+  b.win.nextResponse=Promise.resolve(mismatched);b.win.fetch(HYDRATED_EVENT_URL);await flush();
+  const unknown={status:200,url:HYDRATED_EVENT_URL+'&account=synthetic'};
+  Object.defineProperty(unknown,'clone',{get:forbidden});
+  b.win.nextResponse=Promise.resolve(unknown);b.win.fetch(unknown.url);await flush();
+  assert.equal(b.messages.filter(message=>message.type==='record').length,2);assert.equal(unapprovedReads,0);
+  guard.stop();
 });
 
 test('sanitization copies only public fields and preserves four independent nullable prices',()=>{
@@ -255,7 +299,7 @@ test('manifest boots both worlds with Chromium per-file duplicate suppression an
   assert.notEqual(main.fetch,main.originalFetch);assert.equal(main.PublicQuoteBridge,undefined);
   assert.equal(typeof isolated.PublicQuoteFeed,'object');assert.equal(typeof isolated.PublicQuoteBridge.read,'function');
   assert.equal(isolated.fetch,isolated.originalFetch);assert.equal(isolated.Market,undefined);
-  for(const [url,body]of [[EVENT_URL,metadata()],[QUOTE_URL,quotes()]]){
+  for(const [url,body]of [[HYDRATED_EVENT_URL,metadata()],[QUOTE_URL,quotes()]]){
     main.nextResponse=Promise.resolve(response(url,body));main.fetch(url);await flush();fixed.deliver();
   }
   assert.equal(isolated.PublicQuoteBridge.read(observation(),T).status,'unavailable','Market is loaded by the later isolated entry');

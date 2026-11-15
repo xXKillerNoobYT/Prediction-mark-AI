@@ -31,7 +31,13 @@
         return {kind:'quotes',url:url.href,ids};
       }
       const event=/^\/prediction-markets\/v1\/events\/([^/]+)$/.exec(url.pathname);
-      return event&&UUID.test(event[1])&&!url.search?{kind:'event',url:url.href,eventId:event[1]}:null;
+      if(!event||!UUID.test(event[1]))return null;
+      const hydration=url.searchParams.getAll('hydrateContractGroups'),experiments=url.searchParams.getAll('experiments');
+      if([...url.searchParams.keys()].some(key=>key!=='hydrateContractGroups'&&key!=='experiments')
+        ||hydration.length>1||(hydration.length===1&&!/^(?:true|false)$/.test(hydration[0]))
+        ||experiments.length>8||new Set(experiments).size!==experiments.length
+        ||experiments.some(value=>!/^EXPERIMENT_[A-Z0-9_]{1,80}$/.test(value)))return null;
+      return {kind:'event',url:url.href,eventId:event[1]};
     }catch{return null;}
   }
   function metadata(raw,eventId){
