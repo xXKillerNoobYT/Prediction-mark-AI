@@ -28,16 +28,13 @@ async function inspect() {
   if (location.pathname === '/prediction-markets') {
     const tabs = exact('[role="tab"]', '15 min');
     if (tabs.length === 1 && tabs[0].getAttribute('aria-selected') !== 'true' && !hubTabClicked) {
-      hubTabClicked = true;
-      tabs[0].click();
-      return {progress:true};
+      return {progress:true,discoveryControl:tabs[0]};
     }
     const links = [...document.querySelectorAll('a[href]')]
       .filter(element => visible(element) && Market.discoveryCandidate(element.href, text(element)));
     const destinations = [...new Map(links.map(link => [new URL(link.href).pathname, link])).values()];
     if (destinations.length === 1) {
-      location.assign(destinations[0].href);
-      return {progress:true};
+      return {progress:true,discoveryUrl:destinations[0].href};
     }
     return {progress:false};
   }
@@ -134,8 +131,8 @@ async function inspect() {
         ? ['Current window not verified'] : []),
     ],
   };
-  await chrome.runtime.sendMessage({type:'observation', observation});
-  return {window, usableQuote:pairs.length >= 1 && !!terms,diagnostics:{phase:'event',
+  const current = window && Date.now() >= Date.parse(window.start) && Date.now() < Date.parse(window.end);
+  return {window,observation:current && terms ? observation : null, usableQuote:current && pairs.length >= 1 && !!terms,diagnostics:{phase:'event',
     titleRecognized:true,windowVerified:!!window,termsVerified:!!terms,
     observedSideCount:Math.min(2,new Set(labels.map(value=>value.startsWith('Yes')?'YES':'NO')).size),
     pairedQuoteCount:Math.min(2,pairs.length),currentControlCount:Math.min(10,buttons.length),
@@ -148,7 +145,7 @@ async function tick() {
   if (busy) return;
   busy = true;
   try {
-    const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery']);
+    const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId']);
     if (state.enabled !== true) return {status:'inactive'};
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
@@ -156,7 +153,7 @@ async function tick() {
     const info = await inspect();
     if (!info || location.pathname === '/crypto/BTC') return;
     const decision = CollectorPolicy.nextStep(state.collectorRecovery, {
-      now:Date.now(), enabled:true, intervalSeconds:interval,
+      now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
       currentControlObserved:!!info.currentControl, progress:info.progress,
     });
@@ -165,8 +162,12 @@ async function tick() {
     lastVerifiedWindow = info.window || lastVerifiedWindow;
     lastPolicyStatus = decision.status;
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
-    const current = await chrome.storage.local.get('enabled');
-    if (current.enabled !== true || !await chrome.runtime.sendMessage({type:'checkTab'})) return;
+    if (!await chrome.runtime.sendMessage({type:'checkTab'})) return;
+    const current = await chrome.storage.local.get(['enabled','collectorCommandId']);
+    if (current.enabled !== true || current.collectorCommandId !== state.collectorCommandId) return;
+    if (info.observation) await chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId});
+    if (info.discoveryControl) {hubTabClicked=true;info.discoveryControl.click();}
+    if (info.discoveryUrl) location.assign(info.discoveryUrl);
     if (decision.action === 'CLICK_CURRENT') info.currentControl.click();
     if (decision.action === 'RELOAD') location.reload();
     recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));

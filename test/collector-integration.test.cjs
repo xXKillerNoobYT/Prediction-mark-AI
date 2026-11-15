@@ -42,7 +42,7 @@ async function fixture(options = {}) {
   const messages = [];
   let contentListener;
   const listeners = [];
-  const state = {enabled:true, intervalSeconds:5};
+  const state = {enabled:true, intervalSeconds:5,collectorCommandId:7,...options.state};
   let invalidated = null;
   let invalidatedSetAttempts = 0;
   const timers = new Map();
@@ -67,7 +67,7 @@ async function fixture(options = {}) {
       onChanged:{addListener(listener) { listeners.push(listener); }},
     },
     runtime:{id:'fixture-extension',onMessage:{addListener(listener){contentListener=listener;}},async sendMessage(message) {
-      if (message.type === 'checkTab') return true;
+      if (message.type === 'checkTab') {if(options.pauseBeforeAction && messages.some(value=>value.type==='collectorDiagnostics'))await chrome.storage.local.set({enabled:false});return true;}
       messages.push(message);
       return {status:'received'};
     }},
@@ -190,6 +190,32 @@ test('resuming observations scans immediately even when the previous interval is
   await f.chrome.storage.local.set({enabled:true});await f.flush();
   assert.equal(f.messages.filter(message=>message.type==='observation').length,2);
   assert.equal(f.timers.size,1);assert.equal([...f.timers.values()][0].delay,60000);
+});
+
+test('resume on an expired page without a current-event control never publishes its old readings',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:45:01Z')});
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,0);
+  assert.equal(f.state.collectorRecovery.reloads,0);assert.equal(f.timers.size,1);
+});
+
+test('resume accepts an already-current BTC page promptly and binds its reading to the activation',async()=>{
+  const f=await fixture();const readings=f.messages.filter(message=>message.type==='observation');
+  assert.equal(readings.length,1);assert.equal(readings[0].collectorCommandId,7);
+  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,0);
+});
+
+test('pause during rollover discovery prevents the current-event click and leaves no timer',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:45:01Z'),currentControl:true,pauseBeforeAction:true});
+  assert.equal(f.clicks(),0);assert.equal(f.messages.filter(message=>message.type==='observation').length,0);
+  assert.equal(f.timers.size,0);
+});
+
+test('explicit resume retries the observed current-event control once while preserving an exhausted reload budget',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:45:01Z'),currentControl:true,state:{collectorRecovery:{
+    startedAt:0,lastProgressAt:0,reloads:3,lastReloadAt:1,controlAttempted:true,controlCommandId:6,cutoff:Date.parse('2026-11-14T23:45:00Z')}}});
+  assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.reloads,3);
+  f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
+  assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.reloads,3);
 });
 
 test('invalidated extension storage get/set stops the old collector without a rescheduled loop',async()=>{

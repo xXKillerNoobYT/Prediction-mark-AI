@@ -29,6 +29,25 @@
     return Number.isFinite(value.bid) && Number.isFinite(value.ask)
       && value.bid >= 0 && value.ask <= 100 && value.bid <= value.ask ? value : null;
   }
+  function quoteScenarios(observation, asOfMs) {
+    const o=observation || {},result={},start=Date.parse(o.window?.start),end=Date.parse(o.window?.end);
+    for(const side of ['YES','NO']) {
+      const pair=Array.isArray(o.pairs)?originalPair(o,side):null;
+      if(!pair){result[side]=null;continue;}
+      const observedAt=pair.observedAt || o.observedAt,time=Date.parse(observedAt);
+      const fresh=end-start===900000 && start<=time && time<=asOfMs && asOfMs<end && asOfMs-time<30000
+        && !o.conflicts?.length && [undefined,'visible-dom','legacy-observation'].includes(pair.provenance);
+      result[side]={bid:pair.bid,ask:pair.ask,observedAt,fresh,implied:false,sourceSide:side,provenance:pair.provenance || 'legacy-observation'};
+    }
+    for(const side of ['YES','NO']) {
+      if(result[side] || o.pairs?.some(pair=>pair?.side===side))continue;
+      const other=side==='YES'?'NO':'YES',source=result[other];
+      if(!source?.fresh || source.implied)continue;
+      result[side]={bid:Number((100-source.ask).toFixed(8)),ask:Number((100-source.bid).toFixed(8)),
+        observedAt:source.observedAt,fresh:true,implied:true,sourceSide:other,provenance:source.provenance};
+    }
+    return result;
+  }
   function buildEstimate(forecast) {
     const f = forecast;
     const o = f?.inputObservation;
@@ -47,12 +66,12 @@
       || f.roundKey !== roundKey || (o.roundKey !== undefined && o.roundKey !== roundKey)) return null;
     const conditionalMaximumCents = {};
     const targets = {};
+    const scenarios=quoteScenarios(o,asOf);
     for (const side of ['YES','NO']) {
       const maximum = sideMaximumCents(f.probabilityYes,side);
-      const pair = originalPair(o,side);
-      const quoteAt=pair ? pair.observedAt || o.observedAt : null;
-      const quoteTime=Date.parse(quoteAt);
-      const quoteFresh=!!pair && Number.isFinite(quoteTime) && quoteTime>=start && quoteTime<=asOf && asOf-quoteTime<30000;
+      const pair = scenarios[side];
+      const quoteAt=pair?.observedAt || null;
+      const quoteFresh=pair?.fresh===true;
       let low = null, preferred = null;
       if (maximum !== null && quoteFresh) {
         low = Math.max(1,Math.min(Math.floor(pair.bid),maximum - 2));
@@ -61,10 +80,11 @@
       const probability = side === 'YES' ? f.probabilityYes : 1 - f.probabilityYes;
       conditionalMaximumCents[side] = maximum;
       targets[side] = Object.freeze({lowOfferCents:low,preferredCents:preferred,maximumCents:maximum,
-        observedBidCents:pair?.bid ?? null,observedAskCents:pair?.ask ?? null,
+        observedBidCents:pair && !pair.implied ? pair.bid : null,observedAskCents:pair && !pair.implied ? pair.ask : null,
+        quoteBidCents:pair?.bid ?? null,quoteAskCents:pair?.ask ?? null,
+        quoteKind:pair ? pair.implied?'implied':'observed' : 'unavailable',sourceSide:pair?.sourceSide || null,sourceProvenance:pair?.provenance || null,
         observedAt:quoteAt,freshAtInput:quoteFresh,
-        // This is the original observed ask scenario, never an assumed fill at
-        // the preferred bid and never a comparison with a later market quote.
+        // The original-input ask scenario may be implied; it is never a fill.
         scenarioNetEdgeCents:quoteFresh ? probability * 100 - FEE_CENTS - pair.ask : null});
     }
     return Object.freeze({roundKey:f.roundKey,inputAsOf:f.inputAsOf,expiresAt:f.expiresAt,
@@ -72,7 +92,7 @@
       marginCents:MARGIN_CENTS,tickCents:1,policy:'passive-whole-cent-v1',
       conditionalMaximumCents:Object.freeze(conditionalMaximumCents),targets:Object.freeze(targets)});
   }
-  const api = {buildEstimate,sideMaximumCents};
+  const api = {buildEstimate,sideMaximumCents,quoteScenarios};
   if (typeof module !== 'undefined') module.exports = api;
   root.Estimates = api;
 })(globalThis);

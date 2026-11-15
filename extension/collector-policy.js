@@ -35,8 +35,10 @@
       || (next.cutoff && now <= next.cutoff + 60000)
       || (!verified && now - next.startedAt < 60000);
     const delayMs = burst ? 1000 : normalMs;
-    if (expired && input.currentControlObserved && !next.controlAttempted) {
+    const resumed = Number.isSafeInteger(input.collectorCommandId) && next.controlCommandId !== input.collectorCommandId;
+    if (expired && input.currentControlObserved && (!next.controlAttempted || resumed)) {
       next.controlAttempted = true;
+      next.controlCommandId = input.collectorCommandId;
       next.lastProgressAt = now;
       return {action:'CLICK_CURRENT', status:'recovering', delayMs, state:next};
     }

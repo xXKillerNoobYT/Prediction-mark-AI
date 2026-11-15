@@ -85,7 +85,8 @@ test('background keeps both cached sides locally while posting direct observatio
   const state={enabled:true,eventTabId:1,spot:{price:'$63,800.00',observedAt:iso(T)}};let listener;const posted=[];
   const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(values){Object.assign(state,values);}}},
     runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},tabs:{}};
-  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date,AbortSignal,setTimeout,clearTimeout,
+  class ClockDate extends Date {static now(){return T+5000;}}
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
     crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});
   const sender={id:'owned',url:'https://robinhood.com/events/quote-integration',tab:{id:1,url:'https://robinhood.com/events/quote-integration'}};
   const invoke=o=>new Promise(resolve=>listener({type:'observation',observation:o},sender,resolve));
@@ -93,4 +94,22 @@ test('background keeps both cached sides locally while posting direct observatio
   assert.equal(state.observation.pairs.length,2);assert.equal(state.observation.pairs.find(p=>p.side==='YES').observedAt,iso(T));
   const sent=posted.filter(r=>r.type==='observation');assert.equal(sent[1].observation.pairs.length,1);
   assert.equal(sent[1].observation.pairs[0].side,'NO');assert.equal(sent[1].observation.observedAt,iso(T+5000));
+});
+
+test('background resume accepts only current BTC evidence from the current activation and marks readiness after verification',async()=>{
+  const state={enabled:true,eventTabId:1,collectorCommandId:7};let listener;const posted=[];
+  const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(value){Object.assign(state,value);}}},
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
+  class ClockDate extends Date {static now(){return T;}}
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
+    crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});
+  const sender={id:'owned',tab:{id:1,url:'https://robinhood.com/events/quote-integration'}};
+  const invoke=(o,collectorCommandId=7)=>new Promise(resolve=>listener({type:'observation',observation:o,collectorCommandId},sender,resolve));
+  const old=observation('YES');old.window={start:iso(T-1800000),end:iso(T-900000)};
+  assert.equal((await invoke(old)).status,'finding_current_market');
+  assert.equal((await invoke(observation('YES'),6)).status,'inactive');
+  assert.equal(state.observation,undefined);assert.equal(state.collectorReadyCommandId,undefined);assert.equal(posted.length,0);
+  assert.equal((await invoke(observation('YES'))).status,'received');assert.equal(state.collectorReadyCommandId,7);
+  assert.equal(state.observation.title,title);assert.equal(posted.filter(r=>r.type==='observation').length,1);
+  state.enabled=false;assert.equal((await invoke(observation('NO'))).status,'inactive');
 });

@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const {buildEstimate,sideMaximumCents} = require('../extension/estimate.js');
+const {buildEstimate,sideMaximumCents,quoteScenarios} = require('../extension/estimate.js');
 const {createProviderSession} = require('../companion/provider-session.cjs');
 const {recommendation,parseForecast} = require('../companion/forecast.cjs');
 const {createHistory} = require('../companion/market-context.cjs');
@@ -58,6 +58,29 @@ test('net edge is original observed ask after hypothetical opening fee, never pr
   assert.equal(target.scenarioNetEdgeCents,-28);
   assert.equal(target.observedBidCents,89);assert.equal(target.observedAskCents,90);
   assert.equal(target.preferredCents,58);
+});
+
+test('missing-side original targets use a labeled reciprocal scenario while raw observed fields stay unknown',()=>{
+  const f=original(),before=JSON.stringify(f.inputObservation),estimate=buildEstimate(f),no=estimate.targets.NO;
+  assert.deepEqual([no.lowOfferCents,no.preferredCents,no.maximumCents],[29,30,31]);
+  assert.equal(no.quoteKind,'implied');assert.equal(no.sourceSide,'YES');assert.equal(no.quoteBidCents,55);assert.equal(no.quoteAskCents,60);
+  assert.equal(no.observedAskCents,null);assert.equal(no.scenarioNetEdgeCents,-26);assert.equal(no.observedAt,f.inputObservation.observedAt);
+  assert.equal(JSON.stringify(f.inputObservation),before);
+});
+
+test('actual quotes take priority and stale, future, conflicting or invalid sources cannot create implied offers',()=>{
+  const f=original(),o=f.inputObservation;
+  const first=quoteScenarios(o,BASE);assert.equal(first.NO.ask,60);assert.equal(first.NO.implied,true);
+  o.pairs.push({...o.pairs[0],side:'NO',bid:54,ask:61});
+  assert.equal(quoteScenarios(o,BASE).NO.ask,61);assert.equal(quoteScenarios(o,BASE).NO.implied,false);
+  o.pairs.pop();
+  for(const input of [{...o,conflicts:['conflicting quote']},{...o,pairs:[{...o.pairs[0],observedAt:new Date(BASE+1).toISOString()}]},
+    {...o,pairs:[{...o.pairs[0],bid:46,ask:45}]},{...o,pairs:[{...o.pairs[0],provenance:'unknown'}]}]) {
+    assert.equal(quoteScenarios(input,BASE).NO,null);
+  }
+  assert.equal(quoteScenarios(o,BASE+30000).NO,null);
+  const sub=quoteScenarios({...o,pairs:[{...o.pairs[0],bid:9,ask:9.1}]},BASE);
+  assert.equal(sub.NO.bid,90.9);assert.equal(sub.NO.ask,91);
 });
 
 test('missing, conflicting or invalid side quotes remain unknown and never imply opposite executable quotes',()=>{

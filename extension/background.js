@@ -63,12 +63,18 @@ async function saveObservation(message, sender) {
   if (observing) return {status:'busy'};
   observing = true;
   try {
-    const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history','observation']);
+    const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history','observation','collectorCommandId']);
     if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
+    if (message.collectorCommandId !== state.collectorCommandId) return {status:'inactive'};
     const direct=PublicRecords.sanitizeObservation({...message.observation,spotContext:state.spot||null});
+    const now=Date.now(),start=Date.parse(direct.window?.start),end=Date.parse(direct.window?.end),observed=Date.parse(direct.observedAt);
+    if (!/^BTC 15 min · /.test(direct.title) || !direct.terms || !(start<=now && now<end)
+      || !(start<=observed && observed<=now && now-observed<30000)) return {status:'finding_current_market'};
     const observation = PublicRecords.mergeObservations(state.observation,direct);
     const history = [...(Array.isArray(state.history) ? state.history : []), observation].slice(-20);
-    await chrome.storage.local.set({observation, history});
+    const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
+    if (current.enabled!==true || current.collectorCommandId!==state.collectorCommandId) return {status:'inactive'};
+    await chrome.storage.local.set({observation, history,collectorReadyCommandId:state.collectorCommandId});
     const observationSaved = await writeRecord({
       type:'observation', at:direct.observedAt, observation:direct,
     });

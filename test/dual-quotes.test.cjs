@@ -134,7 +134,8 @@ test('actual content collector pairs both visible sections and records immutable
     document:{querySelector:s=>s==='h1'?h1:null,querySelectorAll:s=>s==='body *'?nodes:s==='h2'?[h2]:[]}};
   const source=fs.readFileSync(require.resolve('../extension/content.js'),'utf8').split('\nlet busy = false;')[0];
   vm.runInNewContext(source+'\nglobalThis.inspectActual=inspect;',context);const info=await context.inspectActual();
-  const o=messages.find(m=>m.type==='observation').observation;
+  const o=info.observation;
+  assert.equal(messages.some(m=>m.type==='observation'),false,'inspection must not publish before the activation check');
   assert.equal(o.pairs.length,2);assert.equal(o.selectedSide,null);
   assert.equal(o.pairs[0].observedAt,iso(BASE));assert.equal(o.pairs[1].provenance,'visible-dom');
   assert.deepEqual(Array.from(o.pairs,v=>v.ask),[45,71]);

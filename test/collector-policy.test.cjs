@@ -72,3 +72,12 @@ test('an observed current-event control remains eligible once after reloads exha
   const verified=nextStep(result.state,{...input,window:next,now:start+1001000});
   assert.equal(verified.action,'OBSERVE');assert.equal(verified.state.reloads,0);
 });
+
+test('explicit resume allows one current-event attempt with exhausted reloads and never grants another reload',()=>{
+  const state={startedAt:start,lastProgressAt:start,lastReloadAt:start+420000,reloads:3,cutoff:start+900000,
+    controlAttempted:true,controlCommandId:6,windowEnd:start+900000};
+  const resume={...input,usableQuote:false,currentControlObserved:true,now:start+1000000,collectorCommandId:7};
+  const first=nextStep(state,resume);assert.equal(first.action,'CLICK_CURRENT');assert.equal(first.state.reloads,3);
+  const repeated=nextStep(first.state,{...resume,now:resume.now+1000});
+  assert.equal(repeated.action,'WAIT');assert.equal(repeated.status,'recovery_failed');assert.equal(repeated.state.reloads,3);
+});

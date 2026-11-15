@@ -25,7 +25,7 @@ async function harness(options = {}) {
       setAttribute(name,value) { this.attributes[name]=value; },
       click() { return this.handlers.click?.(); }});
   }
-  const state = {...options.state};
+  const state = {collectorCommandId:1,collectorReadyCommandId:1,...options.state};
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
   const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [];
@@ -82,7 +82,7 @@ async function harness(options = {}) {
       return new Response(JSON.stringify({status:'received'}));
     }
     if (url.endsWith('/provider/status')) return new Response(JSON.stringify(mockProvider));
-    if (url.endsWith('/entry')) return new Response(JSON.stringify({state:'none',hold:false}));
+    if (url.endsWith('/entry')) return new Response(JSON.stringify(options.entryStatus || {state:'none',hold:false}));
     if (url.includes('/provider/')) {
       const body=JSON.parse(config.body);providerRequests.push({url,body});
       if(options.failedControls&&url.endsWith('/control'))throw Error('fixture control offline');
@@ -252,7 +252,7 @@ test('settings key save clears password without storage or model request; settin
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
   await f.click('startJev');f.render();await f.flush();
   assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.modelTicks(),0);assert.equal(f.intervals.length,0);
-  const panel=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running'}});
+  const panel=await harness({panel:true,now:estimateFixture().now,state:estimateFixture().state,providerStatus:{configured:true,running:true,state:'running'}});
   panel.render();await panel.flush();
   assert.equal(panel.panelMessages[0].type,'panelTick');assert.equal(panel.modelTicks(),1);
   await f.click('stopJev');f.render();await f.flush();assert.equal(f.modelTicks(),0);
@@ -269,7 +269,7 @@ test('Settings stays inside the sidebar with a working optional pop-out and stan
     assert.equal(f.elements.get('activity').hidden,false);
     await f.click('overviewTab');assert.equal(f.elements.get('overview').hidden,false);
     await f.click('observationsTab');assert.equal(f.elements.get('observationsPane').hidden,false);
-    assert.equal(f.elements.get('summary').hidden,false);
+    assert.equal(f.elements.get('summary').hidden,true);
     await f.click('executionsTab');assert.equal(f.elements.get('executionsPane').hidden,false);
   }
 });
@@ -329,7 +329,7 @@ test('a delayed Settings command shows its successful session readback without s
 
 test('shortening Jev cadence uses time since the last request instead of waiting out the previous interval',async()=>{
   const t=Date.parse('2026-11-14T23:34:00Z');
-  const f=await harness({panel:true,now:t,state:{enabled:true},providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
+  const f=await harness({panel:true,now:t,state:estimateFixture().state,providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
   f.render();await f.flush();assert.equal(f.modelTicks(),1);
   f.setNow(t+6000);f.updateProviderSettings({intervalSeconds:5});
   await f.setStorage({logStatus:'Recording'});await f.flush();
@@ -359,8 +359,8 @@ test('last estimate keeps its three original targets across changed inputs, expi
   f.setNow(options.now+31000);f.render();assert.match(f.elements.get('estimateState').textContent,/expired/);
   assert.equal(f.elements.get('yesRecommended').textContent,'58¢');assert.match(f.elements.get('proposalStatus').textContent,/historical/);
   await f.click('toggleJev');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');assert.match(f.elements.get('signal').textContent,/Stopped — waiting for Jev/);
-  assert.equal(f.elements.get('noMaximum').textContent,'31¢');assert.equal(f.elements.get('noRecommended').textContent,'—');
-  assert.equal(f.elements.get('noMinimum').textContent,'—');assert.equal(f.html.includes('id="proposalSide"'),false);
+  assert.equal(f.elements.get('noMaximum').textContent,'31¢');assert.equal(f.elements.get('noRecommended').textContent,'10¢');
+  assert.equal(f.elements.get('noMinimum').textContent,'10¢');assert.equal(f.html.includes('id="proposalSide"'),false);
 });
 
 test('inline Settings uses one panel loop; stopping observations stops Jev and starting Jev restarts observations',async()=>{
@@ -513,4 +513,63 @@ test('pending overview observation actions ignore repeated toggles and preserve 
   assert.equal(f.elements.get('toggleObservations').textContent,'Pause observations');
   assert.equal(f.elements.get('toggleObservations').disabled,false);
   assert.equal(f.html.includes('id="activate"'),false);assert.equal(f.html.includes('id="pauseObserver"'),false);
+});
+
+test('resume finds the current market before accepting a cached recommendation or calling Jev',async()=>{
+  const fixture=estimateFixture();fixture.state.enabled=false;
+  const f=await harness({panel:true,...fixture});
+  await f.click('toggleJev');f.render();await f.flush();
+  assert.equal(f.elements.get('observationStatus').textContent,'Finding current market');
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Finding current market');
+  assert.equal(f.modelTicks(),0);
+  await f.setStorage({collectorReadyCommandId:f.state.collectorCommandId});f.render();await f.flush();
+  assert.equal(f.modelTicks(),1);
+  await f.click('toggleObservations');assert.equal(f.state.enabled,false);
+});
+
+function candidateFixture(side) {
+  const f=estimateFixture(),o=f.state.observation;
+  o.selectedSide=null;o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid:40,ask:45},
+    {side:'NO',threshold:'63,713.28',condition:'or above',bid:55,ask:60}];
+  const clean=PublicRecords.sanitizeObservation(o),rec={action:'BUY '+side,side,strength:8};
+  Object.assign(f.providerStatus.lastForecast,{strength:8,probabilityYes:side==='YES'?.64:.1,
+    inputObservation:{...clean,spotContext:f.state.spot},inputFingerprint:PublicRecords.marketFingerprint(clean,f.state.spot),recommendation:rec});
+  f.providerStatus.recommendation=rec;return f;
+}
+test('YES and NO outlined boxes highlight only the eligible explicit BUY side and stay off the observations page',async()=>{
+  for(const side of ['YES','NO']) {
+    const fixture=candidateFixture(side),f=await harness({panel:true,...fixture});
+    assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
+    assert.match(f.elements.get('signal').textContent,new RegExp('BUY '+side+' · recommended target .* · 8/10'));
+    for(const view of ['YES','NO']) {
+      assert.equal(f.elements.get(view.toLowerCase()+'EstimateBox').attributes['data-recommended'],String(view===side));
+      assert.equal(f.elements.get(view.toLowerCase()+'Candidate').textContent,view===side?'Recommended side':'Estimate only');
+      assert.notEqual(f.elements.get(view.toLowerCase()+'Recommended').textContent,'—');
+    }
+    await f.click('observationsTab');assert.equal(f.elements.get('summary').hidden,true);
+    await f.click('overviewTab');assert.equal(f.elements.get('summary').hidden,false);
+  }
+});
+test('WAIT, low strength, stale and held forecasts keep both side boxes neutral with a specific current reason',async()=>{
+  for(const reason of ['WAIT','low','stale','held']) {
+    const fixture=candidateFixture('YES');
+    if(reason==='WAIT')fixture.providerStatus.recommendation.action='WAIT';
+    if(reason==='low'){fixture.providerStatus.recommendation.strength=4;fixture.providerStatus.lastForecast.strength=4;}
+    const f=await harness({panel:true,...fixture,entryStatus:reason==='held'?{state:'filled',hold:true}:undefined});
+    if(reason==='stale'){f.setNow(fixture.now+31000);f.render();await f.flush();}
+    for(const side of ['yes','no'])assert.equal(f.elements.get(side+'EstimateBox').attributes['data-recommended'],'false');
+    assert.match(f.elements.get('signal').textContent,/WAIT/);assert.doesNotMatch(f.elements.get('signal').textContent,/forecast stopped/);
+    assert.match(f.elements.get('signal').textContent,reason==='low'?/strength 4\/10/:reason==='stale'?/expired/:reason==='held'?/held/:/recommends waiting/);
+  }
+});
+test('implied live quotes and both original target estimates are labeled without promoting an unobserved side',async()=>{
+  const fixture=estimateFixture(),f=await harness({panel:true,...fixture});
+  assert.equal(f.elements.get('noBid').textContent,'10¢');assert.equal(f.elements.get('noAsk').textContent,'11¢');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/Implied estimate from YES.*not observed\/executable/);
+  assert.equal(f.elements.get('noRecommended').textContent,'10¢');assert.match(f.elements.get('noEstimateAge').textContent,/Implied from YES/);
+  assert.match(f.elements.get('comparisonStatus').textContent,/NO has better estimated original scenario value/);
+  assert.equal(f.state.observation.pairs.length,1);
+  await f.setStorage({observation:{...fixture.state.observation,pairs:[{...fixture.state.observation.pairs[0],bid:20,ask:21}]}});
+  assert.equal(f.elements.get('noAsk').textContent,'80¢');assert.equal(f.elements.get('noRecommended').textContent,'10¢');
+  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('noAsk').textContent,'—');
 });
