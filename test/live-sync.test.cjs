@@ -33,7 +33,7 @@ test('per-side price-aware strengths are independent, use asks, and do not rise 
   assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'price-aware-action-v1');
 });
 test('pending entry is not ownership and filled entry/unknown orders block another entry',()=>{
-  for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{filledEntryQuantity:1},{submissionPendingQuantity:1}]){
+  for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{filledEntryQuantity:1},{submissionPendingQuantity:1},{pendingCloseQuantity:1},{filledCloseQuantity:1}]){
     const f=fixture();Object.assign(f.privateContext.orders,patch);const p=Proposals.build(f,T);
     assert.equal(p.position.state,'none');assert.equal(p.sides.YES[0].eligible,false);
   }

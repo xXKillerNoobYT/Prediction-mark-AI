@@ -55,7 +55,7 @@
           quantity=0;reasons.push('hold_has_no_form_action');
         }else {
           limits=target?{minimumCents:target.lowOfferCents,recommendedCents:target.preferredCents,maximumCents:target.maximumCents}:null;
-          if(held||knownOrders&&(orders.filledEntryQuantity>0||orders.pendingEntryQuantity>0))reasons.push('one_entry_one_contract_cap');
+          if(held||knownOrders&&['filledEntryQuantity','pendingEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].some(field=>orders[field]>0))reasons.push('one_entry_one_contract_cap');
           if(entry?.state!=='none'||entry?.hold!==false)reasons.push('research_entry_held');
           if(!limits||limits.maximumCents===null||!q||q.ask>limits.maximumCents)reasons.push('ask_above_maximum');
         }

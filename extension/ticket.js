@@ -7,6 +7,7 @@
   const visible=node=>!!node?.getClientRects?.().length;
   const all=(node,selector)=>Array.from(node.querySelectorAll(selector)).filter(visible);
   const count=value=>/^\d+$/.test(normalized(value))?Number(value):null;
+  const contractTitle=value=>normalized(value).replace(/^BTC 15 min(?: ·)? /,'BTC 15 min · ');
   function cents(value){const m=/^(\$)?(\d+(?:\.\d+)?)(¢)?$/.exec(normalized(value));return m&&(m[1]||m[3])?Number(m[2])*(m[1]?100:1):null;}
   function create({document,location,documentId,readPublic,now=Date.now}) {
     let nodeId=0,writing=false,fields=null;const nodes=new WeakMap();
@@ -69,9 +70,9 @@
         if(matches.length===1){
           const row=matches[0],compact=/^(\d+) (Yes|No) · (BTC 15 min(?: ·)? .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(row));
           const thresholdMatches=targetMatches(row,positions,o);
-          const validCompact=compact&&compact[3].replace(/^BTC 15 min /,'BTC 15 min · ').replace('BTC 15 min · · ','BTC 15 min · ')===o.title&&thresholdMatches;
+          const validCompact=compact&&contractTitle(compact[3])===o.title&&thresholdMatches;
           const structuredTitle=value(row,['Market','Contract']);
-          const identityMatched=thresholdMatches&&(validCompact||structuredTitle===o.title);
+          const identityMatched=thresholdMatches&&(validCompact||contractTitle(structuredTitle)===o.title);
           const side=value(row,['Side'])||(validCompact?compact[2]:null),quantity=count(value(row,['Contracts','Quantity']))??(validCompact?Number(compact[1]):null);
           const available=count(value(row,['Available contracts','Available to close']));
           const average=cents(value(row,['Average price','Average entry']))??(validCompact?Number(compact[4]):null);
@@ -87,6 +88,7 @@
         if(matches.length>0&&!all(orderSection,'button, a').some(node=>/^(Load more|Next)$/i.test(text(node)))){
           let valid=true;const result={...zero};
           for(const row of matches){
+            if(!targetMatches(row,orderSection,o)||contractTitle(value(row,['Market','Contract']))!==o.title){valid=false;break;}
             const action=value(row,['Action']),status=value(row,['Status']),quantity=count(value(row,['Contracts','Quantity']));
             if(!['Buy','Close','Sell'].includes(action)||!['Submitting','Pending','Open','Placed','Filled'].includes(status)||!Number.isSafeInteger(quantity)||quantity<1){valid=false;break;}
             if(status==='Submitting')result.submissionPendingQuantity+=quantity;

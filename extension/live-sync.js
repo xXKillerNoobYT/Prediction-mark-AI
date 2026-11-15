@@ -27,7 +27,7 @@
       const q=s.ticket.quantity;
       if(q!==1&&!(initial&&(q===null||q===0)))return 'user_quantity_exceeds_or_changes_cap';
       if(p.mode==='BUY') {
-        if(s.position?.state!=='none'||s.orders.pendingEntryQuantity>0||s.orders.filledEntryQuantity>0)return 'one_entry_one_contract_cap';
+        if(s.position?.state!=='none'||['pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].some(field=>s.orders[field]>0))return 'one_entry_one_contract_cap';
       }else {
         if(s.position?.state!=='held'||s.position.side!==p.side)return 'matching_position_required';
         const available=Math.min(s.position.availableCloseQuantity,s.position.quantity-s.orders.pendingCloseQuantity);

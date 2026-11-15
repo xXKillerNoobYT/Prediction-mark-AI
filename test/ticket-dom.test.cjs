@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 let chromium;try{({chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright'));}catch{}
-for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CLOSE_CONFLICT_TARGET'])test(`offline actual DOM ${mode} mapping and safety boundaries`,{skip:!chromium&&'Set PMAI_PLAYWRIGHT_MODULE to the installed Playwright module'},async()=>{
+for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CLOSE_CONFLICT_TARGET','ORDER_VALID','ORDER_PENDING_CLOSE','ORDER_WRONG_TARGET','ORDER_UNKNOWN_TARGET','ORDER_WRONG_CONTRACT'])test(`offline actual DOM ${mode} mapping and safety boundaries`,{skip:!chromium&&'Set PMAI_PLAYWRIGHT_MODULE to the installed Playwright module'},async()=>{
   const browser=await chromium.launch({headless:true});
   try{
     const page=await browser.newPage();await page.route('**/*',route=>route.abort());
@@ -12,12 +12,24 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
       const time=Date.parse('2026-11-14T23:34:00Z');Date.now=()=>time;
       if(mode!=='BUY'){
         document.querySelector('form h2').textContent='No · $100.0 or above';
+        document.querySelector('#review').textContent='Close all';
         document.querySelector('[role=tab]').textContent='Close';document.querySelector('select').closest('label').remove();
         const quantity=document.querySelector('#quantity');quantity.closest('label').prepend('1 available ');quantity.setAttribute('aria-label','Contracts');
         document.querySelector('#positions').innerHTML='<h2>Your positions</h2><div>$100.0 or above</div><a href="https://robinhood.com/events/synthetic-ticket">1 No · BTC 15 min 6:30–6:45 PM EST @ 30¢</a>';
-        if(mode!=='CLOSE'){
+        if(mode.startsWith('CLOSE_')){
           const target=mode==='CLOSE_WRONG_TARGET'?'<div>$99.0 or above</div>':mode==='CLOSE_CONFLICT_TARGET'?'<div>$99.0 or above</div><div>$100.0 or above</div>':'';
           document.querySelector('#positions').innerHTML='<h2>Your positions</h2><div>'+target+'<a href="https://robinhood.com/events/synthetic-ticket">1 No · BTC 15 min 6:30–6:45 PM EST @ 30¢</a></div><div><div>$100.0 or above</div><a href="https://robinhood.com/events/unrelated">1 Yes · BTC 15 min 6:30–6:45 PM EST @ 30¢</a></div>';
+        }
+        if(mode.startsWith('ORDER_')){
+          const target=mode==='ORDER_UNKNOWN_TARGET'?'':`<div>$${mode==='ORDER_WRONG_TARGET'?'99.0':'100.0'} or above</div>`;
+          const contract=mode==='ORDER_WRONG_CONTRACT'?'BTC 15 min · 6:15–6:30 PM EST':'BTC 15 min 6:30–6:45 PM EST';
+          document.querySelector('#orders').innerHTML='<h2>Your orders</h2><div>'+target+'<article><a href="https://robinhood.com/events/synthetic-ticket">Order</a><dl><dt>Contract</dt><dd>'+contract+'</dd><dt>Action</dt><dd>Buy</dd><dt>Status</dt><dd>Filled</dd><dt>Contracts</dt><dd>1</dd></dl></article></div><div><div>$100.0 or above</div><article><a href="https://robinhood.com/events/unrelated">Other order</a></article></div>';
+          if(mode==='ORDER_PENDING_CLOSE'){
+            document.querySelector('#positions a').textContent='2 No · BTC 15 min 6:30–6:45 PM EST @ 30¢';
+            document.querySelector('#quantity').closest('label').firstChild.textContent='2 available ';
+            const group=document.querySelector('#orders>div');group.querySelector('dd:last-child').textContent='2';
+            group.insertAdjacentHTML('beforeend','<article><a href="https://robinhood.com/events/synthetic-ticket">Pending close</a><dl><dt>Contract</dt><dd>'+contract+'</dd><dt>Action</dt><dd>Close</dd><dt>Status</dt><dd>Pending</dd><dt>Contracts</dt><dd>1</dd></dl></article>');
+          }
         }
       }
       const title=document.querySelector('h1').textContent;
@@ -38,7 +50,7 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
       const proposal=model.sides[mode==='BUY'?'YES':'NO'].find(p=>p.mode===(mode==='BUY'?'BUY':'CLOSE'))||model.sides.NO[0];
       const armed=await call('ARM',2,proposal);
       const filled={quantity:document.querySelector('#quantity').value,price:document.querySelector('#limit').value,finalClicks};
-      if(!['BUY','CLOSE'].includes(mode))return {before:before.snapshot,proposal,armed:armed.status,filled};
+      if(!['BUY','CLOSE','ORDER_VALID','ORDER_PENDING_CLOSE'].includes(mode))return {before:before.snapshot,proposal,armed:armed.status,filled};
       const q=document.querySelector('#quantity');q.value='0';q.dispatchEvent(new Event('input',{bubbles:true}));
       const afterEdit=await call('UPDATE',3,proposal),editedQuantity=q.value;
       const rearmed=await call('ARM',4,proposal);document.querySelector('#review').click();
@@ -46,8 +58,9 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
       return {before:before.snapshot,proposal,armed:armed.status,filled,afterEdit:afterEdit.status,editedQuantity,rearmed:rearmed.status,afterReview:afterReview.status,finalClicks};
     },{mode,source});
     assert.equal(result.before.ticket.verified,true);
-    if(!['BUY','CLOSE'].includes(mode)){
-      assert.equal(result.before.position.state,'unknown');assert.equal(result.proposal.eligible,false);assert.equal(result.armed.kind,'PAUSED');
+    if(!['BUY','CLOSE','ORDER_VALID','ORDER_PENDING_CLOSE'].includes(mode)){
+      if(mode.startsWith('CLOSE_'))assert.equal(result.before.position.state,'unknown');else{assert.equal(result.before.position.state,'held');assert.equal(result.before.orders.state,'unknown');}
+      assert.equal(result.proposal.eligible,false);assert.equal(result.armed.kind,'PAUSED');
       assert.equal(result.filled.quantity,'0');assert.equal(result.filled.price,'32¢');assert.equal(result.filled.finalClicks,0);return;
     }
     assert.equal(result.proposal.eligible,true);
@@ -55,6 +68,8 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
     assert.equal(result.filled.price,result.proposal.limits.recommendedCents+'¢');
     assert.equal(result.afterEdit.kind,'PAUSED');assert.equal(result.editedQuantity,'0');assert.equal(result.rearmed.kind,'SYNCING');
     assert.equal(result.afterReview.kind,'PAUSED');assert.equal(result.finalClicks,1);
-    if(mode==='CLOSE'){assert.equal(result.before.position.side,'NO');assert.equal(result.before.position.quantity,1);assert.equal(result.proposal.availableCloseQuantity,1);}
+    if(mode!=='BUY'){assert.equal(result.before.position.side,'NO');assert.equal(result.before.position.quantity,mode==='ORDER_PENDING_CLOSE'?2:1);assert.equal(result.proposal.availableCloseQuantity,1);}
+    if(mode==='ORDER_VALID'){assert.equal(result.before.orders.state,'known');assert.equal(result.before.orders.filledEntryQuantity,1);}
+    if(mode==='ORDER_PENDING_CLOSE'){assert.equal(result.before.orders.filledEntryQuantity,2);assert.equal(result.before.orders.pendingCloseQuantity,1);}
   }finally{await browser.close();}
 });
