@@ -1,6 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
-const {marketFingerprint} = require('../extension/public-records.js');
+const {marketFingerprint,quoteStatuses} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
 
@@ -38,7 +38,7 @@ function forecastRequest(packet, image = null) {
         instructions:'Estimate whether this exact current contract will settle YES at its cutoff, using only this as-of packet. This is an uncalibrated experimental outcome forecast, not certainty.',
         criteria:{true:'The designated contract settlement condition will hold at cutoff.',
           false:'The designated contract settlement condition will not hold at cutoff.'}},
-      action:{type:'choice', instructions:'Choose a research recommendation using only actual observed executable quotes. WAIT if evidence is stale, incomplete, or insufficient after the labeled fee and margin scenario.',
+      action:{type:'choice', instructions:'Choose a research recommendation using only actual observed executable asks whose per-side quoteStatus is fresh at this packet asOf. Each side has its own immutable observation time; cached stale quotes are historical context only. Never infer an opposite price from 100 minus another quote. WAIT if evidence is stale, incomplete, or insufficient after the labeled fee and margin scenario.',
         criteria:{WAIT:'No supported current entry candidate.', YES:'The actual YES ask supports an experimental entry.',
           NO:'The actual NO ask supports an experimental entry.'}},
       strength:{type:'score', instructions:'Rate research recommendation strength. This rating is not the probability of settlement. Unknown data lowers strength.',
@@ -74,7 +74,9 @@ async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch
 function recommendation(result, packet, eligibility) {
   eligibility = eligibility || {state:packet.current.entryState || 'unknown', hold:packet.current.entryHold !== false};
   const side = result.choice === 'YES' || result.choice === 'NO' ? result.choice : null;
-  const pair = packet.current.observation?.pairs?.find(value => value.side === side);
+  const perSide = quoteStatuses(packet.current.observation,Date.parse(packet.asOf));
+  const freshPairs = (packet.current.observation?.pairs || []).filter(value=>perSide[value.side]?.status==='fresh');
+  const pair = freshPairs.find(value => value.side === side);
   const max = sideMaximumCents(result.probabilityYes,side);
   const base = {action:'WAIT', strength:result.strength, side:null, limitCents:null,
     method:'jev-noul-v1', uncalibrated:true, executionEnabled:false,
@@ -83,10 +85,10 @@ function recommendation(result, packet, eligibility) {
     return {...base, reasons:['Round entry eligibility is held, filled, or unknown', ...base.reasons],
       reasonCodes:[eligibility.state === 'filled' ? 'entry_already' : eligibility.state !== 'none' ? 'entry_unknown' : 'entry_hold']};
   }
-  const ranked = (packet.current.observation?.pairs || []).filter(value=>Number.isFinite(value.ask))
+  const ranked = freshPairs.filter(value=>Number.isFinite(value.ask))
     .map(value=>({side:value.side, edge:(value.side==='YES'?result.probabilityYes:1-result.probabilityYes)*100-2-value.ask}))
     .sort((a,b)=>b.edge-a.edge);
-  base.comparison = ranked.length > 1 ? 'both observed asks' : 'partial; opposite ask unknown';
+  base.comparison = ranked.length > 1 ? 'both fresh observed asks' : 'partial; opposite ask unknown or stale';
   if (ranked.length > 1 && ranked[0].side !== side) {
     return {...base, reasons:['Action conflicts with the higher observed scenario net value', ...base.reasons],reasonCodes:['better_scenario_other_side']};
   }

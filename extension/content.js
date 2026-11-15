@@ -5,6 +5,14 @@ const text = element => (element?.innerText || '').trim().replace(/\s+/g, ' ');
 const exact = (selector, value) => [...document.querySelectorAll(selector)]
   .filter(element => visible(element) && text(element) === value);
 let hubTabClicked = false;
+let recoveryAttemptCount = 0;
+function reportDiagnostics(value, plannedAction = 'NONE', attemptedAction = 'NONE') {
+  if (!value) return;
+  try {
+    void chrome.runtime.sendMessage({type:'collectorDiagnostics',at:new Date().toISOString(),...value,
+      plannedAction,attemptedAction,recoveryAttemptCount}).catch(()=>{});
+  } catch {}
+}
 
 function eventPath(href) {
   try {
@@ -47,7 +55,11 @@ async function inspect() {
 
   if (!eventPath(location.href)) return null;
   const title = text(document.querySelector('h1'));
-  if (!/^BTC 15 min · /.test(title)) return title ? null : {progress:false};
+  if (!/^BTC 15 min · /.test(title)) {
+    reportDiagnostics({phase:'title_guard',titleRecognized:false,windowVerified:false,termsVerified:false,
+      observedSideCount:null,pairedQuoteCount:null,currentControlCount:null,selectedSide:null});
+    return title ? null : {progress:false};
+  }
   const nodes = [...document.querySelectorAll('body *')].filter(visible);
   const leaves = nodes.filter(element => element.children.length === 0).map(text).filter(Boolean);
   const datePattern = /^(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}$/;
@@ -64,7 +76,9 @@ async function inspect() {
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || eventPath(element.href));
   if (window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
-    return {window,usableQuote:false,currentControl:buttons[0]};
+    return {window,usableQuote:false,currentControl:buttons[0],diagnostics:{phase:'closed_window',
+      titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
+      pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};
   }
 
   const labelPattern = /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/;
@@ -72,6 +86,7 @@ async function inspect() {
   const labels = [...new Set(nodes.map(text).filter(value => labelPattern.test(value)))];
   const quotes = [...new Set(nodes.map(text).filter(value => quotePattern.test(value)))];
   const pairs = [];
+  const observedAt = new Date().toISOString();
   for (const label of labels) {
     const starts = nodes.filter(element => text(element) === label);
     const candidates = [];
@@ -93,12 +108,13 @@ async function inspect() {
     const effective = terms ? label.replace('$TBD', '$' + terms.threshold) : label;
     const pair = Market.quotePair(effective, unique[0]);
     if (pair && (!terms || pair.threshold === terms.threshold)) {
-      pairs.push({...pair, thresholdProvenance:label.includes('$TBD') ? 'About' : 'quote'});
+      pairs.push({...pair, thresholdProvenance:label.includes('$TBD') ? 'About' : 'quote',
+        observedAt,provenance:'visible-dom'});
     }
   }
   const observation = {
     sourceUrl:location.origin + location.pathname,
-    observedAt:new Date().toISOString(),
+    observedAt,
     window,
     eventId:location.pathname.split('/').pop(),
     roundKey:Market.roundKey(window, terms?.threshold, location.origin + location.pathname),
@@ -108,6 +124,7 @@ async function inspect() {
     labels:labels.slice(0, 2),
     quotes:quotes.slice(0, 2),
     pairs,
+    selectedSide:pairs.length === 1 ? pairs[0].side : null,
     spotContext:null,
     unknownGaps:[
       ...(!terms ? ['Settlement rules not verified'] : []),
@@ -118,7 +135,11 @@ async function inspect() {
     ],
   };
   await chrome.runtime.sendMessage({type:'observation', observation});
-  return {window, usableQuote:pairs.length === 1 && !!terms,
+  return {window, usableQuote:pairs.length >= 1 && !!terms,diagnostics:{phase:'event',
+    titleRecognized:true,windowVerified:!!window,termsVerified:!!terms,
+    observedSideCount:Math.min(2,new Set(labels.map(value=>value.startsWith('Yes')?'YES':'NO')).size),
+    pairedQuoteCount:Math.min(2,pairs.length),currentControlCount:Math.min(10,buttons.length),
+    selectedSide:observation.selectedSide},
     currentControl:buttons.length === 1 ? buttons[0] : null};
 }
 
@@ -129,6 +150,7 @@ async function tick() {
   try {
     const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery']);
     if (state.enabled !== true) return {status:'inactive'};
+    recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
     if (!allowed) return;
     const info = await inspect();
@@ -138,6 +160,7 @@ async function tick() {
       window:info.window, usableQuote:info.usableQuote,
       currentControlObserved:!!info.currentControl, progress:info.progress,
     });
+    reportDiagnostics(info.diagnostics,decision.action);
     policyDelayMs = decision.delayMs;
     lastVerifiedWindow = info.window || lastVerifiedWindow;
     lastPolicyStatus = decision.status;
@@ -146,6 +169,8 @@ async function tick() {
     if (current.enabled !== true || !await chrome.runtime.sendMessage({type:'checkTab'})) return;
     if (decision.action === 'CLICK_CURRENT') info.currentControl.click();
     if (decision.action === 'RELOAD') location.reload();
+    recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));
+    if (['CLICK_CURRENT','RELOAD'].includes(decision.action)) reportDiagnostics(info.diagnostics,decision.action,decision.action);
     void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});
   } finally {
     busy = false;

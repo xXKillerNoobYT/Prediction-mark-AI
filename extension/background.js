@@ -1,5 +1,5 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('capture-background.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js');
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 
 async function writeRecord(record) {
@@ -19,6 +19,11 @@ async function writeRecord(record) {
 let observing = false;
 let panelCollecting = false;
 let lastPanelCollection = -Infinity;
+function messageDeadline(promise,ms) {
+  let timer;
+  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('content_timeout')),ms);})])
+    .finally(()=>clearTimeout(timer));
+}
 async function collectFromVisiblePanel() {
   const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','intervalSeconds','observation','collectorStatus']);
   await chrome.storage.local.set({panelLastTickAt:Date.now()});
@@ -30,32 +35,42 @@ async function collectFromVisiblePanel() {
   const delay = state.collectorStatus === 'recovery_failed' ? Math.max(60000,normal) : burst ? 1000 : normal;
   if (panelCollecting || now-lastPanelCollection < delay) return {status:'coalesced'};
   panelCollecting = true; lastPanelCollection = now;
+  const bridge={at:new Date().toISOString(),event:{result:'not_checked'},spot:{result:'not_checked'}};
   try {
     for (const [kind,id] of [['event',state.eventTabId],['spot',state.spotTabId]]) {
       if (!Number.isInteger(id)) continue;
       try {
         const tab = await chrome.tabs.get(id);
+        bridge[kind]={result:'pending',discarded:typeof tab.discarded==='boolean'?tab.discarded:null,
+          frozen:typeof tab.frozen==='boolean'?tab.frozen:null};
         const valid = kind === 'spot' ? tab.url?.startsWith('https://robinhood.com/crypto/BTC')
           : tab.url === 'https://robinhood.com/prediction-markets'
             || /^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url || '');
         const current = await chrome.storage.local.get('enabled');
-        if (valid && current.enabled === true) await chrome.tabs.sendMessage(id,{type:'collectNow'});
-      } catch {}
+        if (valid && current.enabled === true) {
+          const result=await messageDeadline(chrome.tabs.sendMessage(id,{type:'collectNow'}),1500);
+          bridge[kind].result=['completed','coalesced','inactive','context_invalidated','unavailable'].includes(result?.status)?result.status:'replied';
+        } else bridge[kind].result='inactive_or_other_tab';
+      } catch(error) {bridge[kind]={...bridge[kind],result:error.message==='content_timeout'?'timeout':'unavailable'};}
     }
     return {status:'requested',nextDelayMs:delay};
-  } finally { panelCollecting = false; }
+  } finally {
+    panelCollecting = false;
+    await chrome.storage.local.set({panelBridgeDiagnostics:bridge}).catch(()=>{});
+  }
 }
 async function saveObservation(message, sender) {
   if (observing) return {status:'busy'};
   observing = true;
   try {
-    const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history']);
+    const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history','observation']);
     if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
-    const observation = {...message.observation, spotContext:state.spot || null};
+    const direct=PublicRecords.sanitizeObservation({...message.observation,spotContext:state.spot||null});
+    const observation = PublicRecords.mergeObservations(state.observation,direct);
     const history = [...(Array.isArray(state.history) ? state.history : []), observation].slice(-20);
     await chrome.storage.local.set({observation, history});
     const observationSaved = await writeRecord({
-      type:'observation', at:observation.observedAt, observation,
+      type:'observation', at:direct.observedAt, observation:direct,
     });
     let reference;
     if (observation.roundKey) {
@@ -75,6 +90,16 @@ async function saveObservation(message, sender) {
 }
 
 async function handleMessage(message, sender) {
+  if (message.type==='collectorDiagnostics') {
+    const state=await chrome.storage.local.get(['enabled','eventTabId']);
+    if (state.enabled!==true || sender.tab.id!==state.eventTabId) return {status:'inactive'};
+    const diagnostics=PublicRecords.sanitizeCollectorDiagnostics(message);
+    await chrome.storage.local.set({collectorDiagnostics:diagnostics});
+    void fetch('http://127.0.0.1:8765/collector',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Market-Observer':'1'},body:JSON.stringify({diagnostics}),
+      signal:AbortSignal.timeout(3000)}).catch(()=>{});
+    return {status:'received'};
+  }
   if (message.type === 'checkTab') {
     const state = await chrome.storage.local.get(['enabled', 'eventTabId', 'spotTabId']);
     return state.enabled === true

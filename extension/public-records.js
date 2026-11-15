@@ -46,12 +46,22 @@ function sanitizeObservation(observation) {
     terms = Market.parseAbout(question + o.terms.condition, title, window);
   }
   const pairs = [];
-  const conflicts = [];
+  const allowedConflicts = ['Quote threshold conflicts with About','Conflicting quotes for one side',
+    'Quote timestamp or provenance not verified'];
+  const conflicts = Array.isArray(o.conflicts) ? o.conflicts.filter(value=>allowedConflicts.includes(value)) : [];
+  const observedAt = timestamp(o.observedAt);
   for (const pair of Array.isArray(o.pairs) ? o.pairs.slice(0, 8) : []) {
     if (!pair || !['YES', 'NO'].includes(pair.side)) continue;
     const label = `${pair.side === 'YES' ? 'Yes' : 'No'} · $${pair.threshold} ${pair.condition}`;
     const parsed = Market.quotePair(label, `Bid ${pair.bid}¢ · Ask ${pair.ask}¢`);
     if (!parsed) continue;
+    let pairTime;
+    try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
+    if (Date.parse(pairTime) > Date.parse(observedAt)
+      || (pair.provenance !== undefined && !['visible-dom','legacy-observation'].includes(pair.provenance))) {
+      conflicts.push('Quote timestamp or provenance not verified');
+      continue;
+    }
     if (terms && parsed.threshold !== terms.threshold) {
       conflicts.push('Quote threshold conflicts with About');
       continue;
@@ -60,14 +70,15 @@ function sanitizeObservation(observation) {
     if (existing && (existing.bid !== parsed.bid || existing.ask !== parsed.ask
       || existing.threshold !== parsed.threshold)) conflicts.push('Conflicting quotes for one side');
     if (!existing) pairs.push({...parsed,
-      thresholdProvenance: pair.thresholdProvenance === 'About' && terms ? 'About' : 'quote'});
+      thresholdProvenance: pair.thresholdProvenance === 'About' && terms ? 'About' : 'quote',
+      observedAt:pairTime,provenance:pair.provenance || 'legacy-observation'});
   }
   const thresholds = [...new Set(pairs.map(pair => pair.threshold))];
   const threshold = terms?.threshold || (thresholds.length === 1 ? thresholds[0] : null);
   return {
     sourceUrl:o.sourceUrl,
     eventId:o.sourceUrl.split('/').pop(),
-    observedAt:timestamp(o.observedAt),
+    observedAt,
     title,
     window,
     terms,
@@ -78,6 +89,9 @@ function sanitizeObservation(observation) {
     labels:publicStrings(o.labels, /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/),
     quotes:publicStrings(o.quotes, /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/),
     pairs:conflicts.length ? [] : pairs,
+    selectedSide:conflicts.length ? null : ['YES','NO'].includes(o.selectedSide)
+      && pairs.some(pair=>pair.side===o.selectedSide) ? o.selectedSide
+        : o.selectedSide === undefined && pairs.length === 1 ? pairs[0].side : null,
     spotContext:sanitizeSpot(o.spotContext),
     conflicts:[...new Set(conflicts)],
     unknownGaps:[
@@ -86,6 +100,62 @@ function sanitizeObservation(observation) {
       'Actual fees and outcome forecast unknown',
     ],
   };
+}
+
+function mergeObservations(previous, incoming) {
+  const next = sanitizeObservation(incoming);
+  let prior;
+  try { prior = sanitizeObservation(previous); } catch { return next; }
+  // A cached opposite side is only meaningful within the same verified event.
+  // Current terms remain authoritative; a missing/conflicting new About block
+  // cannot be repaired by silently carrying an earlier one forward.
+  if (!prior.terms || !next.terms || !prior.roundKey || prior.roundKey !== next.roundKey
+    || prior.sourceUrl !== next.sourceUrl || prior.threshold !== next.threshold
+    || prior.conflicts.length || next.conflicts.length) return next;
+  const sameTimeConflict=next.pairs.some(pair=>prior.pairs.some(old=>old.side===pair.side
+    && old.observedAt===pair.observedAt && (old.bid!==pair.bid || old.ask!==pair.ask)));
+  if(sameTimeConflict)return sanitizeObservation({...next,pairs:[...next.pairs,...prior.pairs]});
+  const sides = new Set(next.pairs.map(pair=>pair.side));
+  const retained = prior.pairs.filter(pair=>!sides.has(pair.side)
+    && Date.parse(pair.observedAt) <= Date.parse(next.observedAt));
+  return sanitizeObservation({...next,pairs:[...next.pairs,...retained]});
+}
+
+function quoteStatuses(observation, now) {
+  const result = {};
+  for (const side of ['YES','NO']) {
+    const pair = observation?.pairs?.find(value=>value.side===side);
+    const observedAt = pair?.observedAt ?? observation?.observedAt;
+    const time = pair ? Date.parse(observedAt) : NaN;
+    const ageMs = Number.isFinite(time) ? now - time : null;
+    const inWindow = time >= Date.parse(observation?.window?.start) && time < Date.parse(observation?.window?.end);
+    result[side] = {status:!pair ? 'unavailable' : ageMs !== null && ageMs >= 0 && ageMs < 30000 && inWindow ? 'fresh' : 'stale',
+      observedAt:pair ? observedAt : null,ageMs,bid:pair?.bid ?? null,ask:pair?.ask ?? null,
+      provenance:pair ? pair.provenance || 'legacy-observation' : null};
+  }
+  return result;
+}
+
+function inputExpiryMs(observation, spot, asOf, image = null) {
+  const quotes = quoteStatuses(observation,asOf);
+  const fresh = ['YES','NO'].filter(side=>quotes[side].status==='fresh')
+    .map(side=>Date.parse(quotes[side].observedAt)+30000);
+  return Math.min(Date.parse(observation?.observedAt)+30000,Date.parse(spot?.observedAt)+30000,
+    Date.parse(observation?.window?.end),...fresh,
+    image ? Date.parse(image.capturedAt)+15000 : Infinity);
+}
+
+function sanitizeCollectorDiagnostics(value) {
+  const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD'];
+  if (!['title_guard','closed_window','event'].includes(value?.phase)
+    || !actions.includes(value.plannedAction) || !actions.includes(value.attemptedAction)) throw Error('invalid collector diagnostic');
+  const count=(name,max)=>Number.isInteger(value[name])&&value[name]>=0&&value[name]<=max?value[name]:null;
+  const flag=name=>typeof value[name]==='boolean'?value[name]:null;
+  return {at:timestamp(value.at),phase:value.phase,titleRecognized:flag('titleRecognized'),
+    windowVerified:flag('windowVerified'),termsVerified:flag('termsVerified'),observedSideCount:count('observedSideCount',2),
+    pairedQuoteCount:count('pairedQuoteCount',2),currentControlCount:count('currentControlCount',1000),
+    selectedSide:['YES','NO'].includes(value.selectedSide)?value.selectedSide:null,
+    plannedAction:value.plannedAction,attemptedAction:value.attemptedAction,recoveryAttemptCount:count('recoveryAttemptCount',3)};
 }
 
 function sanitize(record) {
@@ -138,17 +208,15 @@ function sanitize(record) {
         sourceUrl:input.sourceUrl,width:value.width,height:value.height,bytes:value.bytes};
       if (f.researchOnly && recommendation.action !== 'WAIT') throw Error('image research cannot authorize entry');
     } else if (f.researchOnly) throw Error('image required for research');
-    const expiresAt = new Date(Math.min(Date.parse(input.observedAt)+30000,
-      Date.parse(input.spotContext?.observedAt)+30000, Date.parse(input.window?.end),
+    const expiresAt = new Date(Math.min(inputExpiryMs(input,input.spotContext,Date.parse(inputAsOf),image),
       f.expiresAt === undefined ? Infinity : Date.parse(timestamp(f.expiresAt)),
-      image ? Date.parse(image.capturedAt)+15000 : Infinity)).toISOString();
+    )).toISOString();
     out.reference = record.reference;
     out.forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:f.probabilityYes,
       actionConfidence:f.actionConfidence, strength:f.strength, model:f.model,
       inputTokens:Number.isSafeInteger(f.inputTokens) && f.inputTokens >= 0 ? f.inputTokens : null,
       reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
-      inputFingerprint:JSON.stringify({roundKey:input.roundKey,threshold:input.threshold,
-        terms:input.terms,pairs:input.pairs,spotPrice:input.spotContext?.price}),
+      inputFingerprint:marketFingerprint(input,input.spotContext),
       roundKey:input.roundKey, expiresAt, recommendation,
       ...(image ? {image,researchOnly:f.researchOnly} : {})};
   } else if (record.type === 'signal') {
@@ -176,19 +244,22 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
     status:'unavailable', usable:false, collector:stopped ? 'stopped' : 'unknown',
     spotContext:spot, spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
     spotAgeMs, logStatus, missing:['event', 'window', 'threshold', 'selected quote'],
+    selectedQuote:null,selectedSide:null,quoteStatus:quoteStatuses(null,now),
   };
   const ageMs = now - Date.parse(latest.observedAt);
   const end = Date.parse(latest.window?.end);
   const start = Date.parse(latest.window?.start);
+  const quoteStatus = quoteStatuses(latest,now);
+  const freshPairs = latest.pairs.filter(pair=>quoteStatus[pair.side]?.status==='fresh');
   const expiry = Math.min(Date.parse(latest.observedAt) + 30000,
-    Number.isFinite(end) ? end : Infinity);
+    Number.isFinite(end) ? end : Infinity,...freshPairs.map(pair=>Date.parse(pair.observedAt ?? latest.observedAt)+30000));
   const timely = ageMs >= 0 && ageMs < 30000 && now >= start && now < end
     && Date.parse(latest.observedAt) >= start;
-  const selected = latest.pairs.length === 1 ? latest.pairs[0] : null;
+  const selected = freshPairs.find(pair=>pair.side===latest.selectedSide) || (freshPairs.length===1 ? freshPairs[0] : null);
   const missing = [
     ...(!latest.window ? ['window'] : []),
     ...(!latest.threshold ? ['threshold'] : []),
-    ...(!selected ? ['selected quote'] : []),
+    ...(!freshPairs.length ? ['selected quote'] : []),
     ...(!latest.terms ? ['settlement terms'] : []),
     ...(!spotFresh ? ['fresh spot'] : []),
     ...latest.conflicts,
@@ -201,7 +272,7 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
     observedAt:latest.observedAt, ageMs, expiresAt:new Date(expiry).toISOString(),
     eventUrl:latest.sourceUrl, window:latest.window,
     threshold:latest.threshold, thresholdProvenance:latest.thresholdProvenance,
-    selectedQuote:selected, terms:latest.terms,
+    selectedQuote:selected,selectedSide:latest.selectedSide ?? null,quoteStatus, terms:latest.terms,
     roundKey:latest.roundKey, exchangeContractId:null,
     spotContext:spot, spotAgeMs,
     spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
@@ -210,12 +281,16 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
 }
 
 function marketFingerprint(observation, spot) {
+  const pairs = Array.isArray(observation?.pairs) ? observation.pairs.map(pair=>({
+    side:pair.side,threshold:pair.threshold,condition:pair.condition,bid:pair.bid,ask:pair.ask,
+    ...(pair.thresholdProvenance !== undefined ? {thresholdProvenance:pair.thresholdProvenance} : {}),
+  })).sort((a,b)=>a.side===b.side ? 0 : a.side==='YES' ? -1 : 1) : observation?.pairs;
   return JSON.stringify({roundKey:observation?.roundKey,threshold:observation?.threshold,
-    terms:observation?.terms,pairs:observation?.pairs,spotPrice:spot?.price});
+    terms:observation?.terms,pairs,spotPrice:spot?.price});
 }
 
 
-  const api = {sanitize, sanitizeObservation, sanitizeSpot, snapshot, timestamp, marketFingerprint};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

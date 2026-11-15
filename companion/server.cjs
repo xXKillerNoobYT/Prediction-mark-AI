@@ -2,7 +2,7 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {sanitize, snapshot} = require('../extension/public-records.js');
+const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
@@ -40,6 +40,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
   const entryEligibility = new Map();
   const history = createHistory();
   let archiveMetadata=null;
+  let collectorDiagnostics=null;
   try {
     const archive=readArchive(logFile,now());archiveMetadata=archive.metadata;
     if (archive.metadata.archivePartial) logStatus='restore_partial';
@@ -83,7 +84,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
-        logDestination:logFile,logArchive:archiveMetadata,capabilities:{observerStopStopsJev:true}, providerState:provider.status().state});
+        logDestination:logFile,logArchive:archiveMetadata,collectorDiagnostics,
+        capabilities:{observerStopStopsJev:true,perSideQuotes:true}, providerState:provider.status().state});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
@@ -138,6 +140,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         if (req.url === '/provider/image') return reply(200, provider.acceptImage(incoming));
         if (req.url === '/provider/tick') return reply(200, await provider.tick());
         if (req.url === '/collector') {
+          if (incoming.diagnostics) {
+            const value=sanitizeCollectorDiagnostics(incoming.diagnostics);
+            if (!collectorDiagnostics || value.at>collectorDiagnostics.at
+              || (value.at===collectorDiagnostics.at&&value.attemptedAction!=='NONE'))collectorDiagnostics=value;
+            return reply(200,{status:'diagnostics_received'});
+          }
           if (typeof incoming?.active === 'boolean') {
             if (incoming.commandId !== undefined) {
               if (!Number.isSafeInteger(incoming.commandId) || incoming.commandId < 1) throw Error('invalid command');
@@ -173,7 +181,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
           throw Error('signal required');
         }
         if (record.type === 'observation'
-          && (!latest || Date.parse(record.observation.observedAt) > Date.parse(latest.observedAt))) {
+          && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
+          record.observation=mergeObservations(latest,record.observation);
           latest = record.observation;
         }
         if (spot && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {

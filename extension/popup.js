@@ -28,6 +28,7 @@ if (globalThis.chrome?.storage) {
   let stateLoaded = false;
   let dependencyStopping = false;
   let stopRequested = false;
+  let panelBridgeWarning = '';
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -101,6 +102,7 @@ if (globalThis.chrome?.storage) {
       if (estimate.strength===6) states.push('watch strength');
       else if (estimate.strength<6) states.push('strength below watch');
       if (target?.observedAskCents==null) states.push('original ask missing');
+      else if (target.freshAtInput===false) states.push('original side quote was stale');
       else if (target.maximumCents==null || target.observedAskCents>target.maximumCents) states.push('original ask above maximum');
       if (!rec?.action?.startsWith('BUY') && issued?.recommendation?.action==='WAIT') states.push('model/policy WAIT');
     }
@@ -120,7 +122,7 @@ if (globalThis.chrome?.storage) {
     setText('proposalLimit', cents(target?.preferredCents));
     setText('strengthNumber', estimate ? `${estimate.strength}/10` : '—');
     setText('estimateState', estimate ? `Last estimate · ${states.length?states.join(' · '):'current inputs match'} · ${estimate.inputAsOf}` : 'No original estimate available');
-    setText('estimateQuote', estimate ? `${side} at issuance: bid ${cents(target?.observedBidCents)}, ask ${cents(target?.observedAskCents)}; scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.` : 'Original quote unavailable');
+    setText('estimateQuote', estimate ? `${side} quote observed ${target?.observedAt || 'at an unknown time'}: bid ${cents(target?.observedBidCents)}, ask ${cents(target?.observedAskCents)}; ${target?.freshAtInput===false?'stale at forecast input; offers unavailable.':`scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled===false
@@ -186,10 +188,24 @@ if (globalThis.chrome?.storage) {
       const pair = observation?.pairs?.find(value => value.side === side);
       setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
       setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
+      const q=status.quoteStatus?.[side];
+      setText(side.toLowerCase()+'QuoteStatus',q?.observedAt
+        ? `${q.status} · ${ageLabel(q.observedAt)} · ${q.observedAt} · ${q.provenance==='visible-dom'?'observed DOM':'legacy observation'}`
+        : 'Quote unavailable; not inferred from the opposite side');
     }
     setText('quote', selected
       ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
-      : 'Selected side, bid/ask, or target unavailable');
+      : status.quoteStatus?.YES?.status==='fresh'&&status.quoteStatus?.NO?.status==='fresh'
+        ? 'Both YES and NO quotes observed; no single selected side.'
+        : 'No fresh side selected; retained quotes are labeled with their age.');
+    setText('quoteContextStatus',companion?.capabilities?.perSideQuotes
+      ? 'Jev context includes captured sides with independent quote ages.'
+      : 'Both-side history is local. The running companion needs an update for both-side Jev context.');
+    const bridge=state.panelBridgeDiagnostics;
+    const bridgeLabel=value=>`${value?.result || 'unknown'} (frozen ${typeof value?.frozen==='boolean'?value.frozen:'unknown'}, discarded ${typeof value?.discarded==='boolean'?value.discarded:'unknown'})`;
+    setText('bridgeStatus',panelBridgeWarning || (bridge ? `Last tab check ${bridge.at}: event ${bridgeLabel(bridge.event)}, BTC ${bridgeLabel(bridge.spot)}. Sleeping tabs may require waking.` : 'Owned-tab response status unavailable.'));
+    const diagnostics=state.collectorDiagnostics || companion?.collectorDiagnostics;
+    setText('collectorDiagnostics',diagnostics ? `Extraction ${diagnostics.phase} at ${diagnostics.at}: title ${diagnostics.titleRecognized}, window ${diagnostics.windowVerified}, terms ${diagnostics.termsVerified}; sides ${diagnostics.observedSideCount}, quotes ${diagnostics.pairedQuoteCount}, current-event controls ${diagnostics.currentControlCount}; action ${diagnostics.plannedAction}, attempted ${diagnostics.attemptedAction}; reloads ${diagnostics.recoveryAttemptCount}/3.` : 'Extraction diagnostics unavailable.');
     setText('observed', observation
       ? `Observed ${observation.observedAt} · ${ageLabel(observation.observedAt)} · ${status.status}`
       : 'Observation unavailable');
@@ -283,8 +299,13 @@ if (globalThis.chrome?.storage) {
   async function visiblePanelTick() {
     if (!isPanel || document.visibilityState !== 'visible' || panelBusy) return;
     panelBusy = true;
-    try { await chrome.runtime.sendMessage({type:'panelTick'}); }
-    catch {} finally { panelBusy = false; }
+    let timer;
+    try {
+      await Promise.race([chrome.runtime.sendMessage({type:'panelTick'}),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('tab_check_timeout')),4500);
+      })]);panelBridgeWarning='';
+    } catch(error) {panelBridgeWarning=error.message==='tab_check_timeout'?'Tab check timed out; observer status will refresh. Owned tabs may be sleeping.':'Owned-tab check unavailable.';}
+    finally {clearTimeout(timer);panelBusy = false;}
     const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds)*1000;
     if (!stopRequested && state.enabled===true && providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
       providerBusy = true;
@@ -342,7 +363,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId']).then(value => {
+  chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorDiagnostics','panelBridgeDiagnostics']).then(value => {
     state = value;
     stateLoaded=true;
     render();

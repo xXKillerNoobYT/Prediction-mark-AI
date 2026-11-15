@@ -29,6 +29,7 @@ async function harness(options = {}) {
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
   const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [];
+  const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
   const changes = [];
   const listeners = [];
@@ -41,7 +42,7 @@ async function harness(options = {}) {
   const chrome = {
     runtime:{id:'fixture',getURL:page=>'chrome-extension://fixture/'+page,
       async openOptionsPage(){optionsOpened.push(true);},
-      async sendMessage(message){panelMessages.push(message);return {status:'requested'};}},
+      async sendMessage(message){panelMessages.push(message);if(options.hangingPanel&&message.type==='panelTick')return new Promise(()=>{});return {status:'requested'};}},
     windows:{async create(){return {id:1};}},
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
@@ -123,13 +124,15 @@ async function harness(options = {}) {
     },
     URL:{createObjectURL(blob) { const key = 'blob:offline-' + blobs.size; blobs.set(key, blob); return key; },
       revokeObjectURL(key) { blobs.delete(key); }},
-    setInterval(callback) { intervals.push(callback);return 1; }, setTimeout() { return 1; },
+    setInterval(callback) { intervals.push(callback);return 1; },
+    setTimeout(callback,delay) {const id=++timeoutId;timeouts.set(id,{callback,delay});return id;},clearTimeout(id){timeouts.delete(id);},
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
   return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
     updateProviderSettings(value){mockProvider={...mockProvider,settings:{...mockProvider.settings,...value}};},
+    fireTimeout(delay){for(const [id,timer]of timeouts)if(timer.delay===delay){timeouts.delete(id);timer.callback();return true;}return false;},
     focus(id){context.document.activeElement=elements.get(id);},blur(){context.document.activeElement=null;},
     edit(id,value,checkbox=false){elements.get(id)[checkbox?'checked':'value']=value;elements.get(id).handlers.input?.();},
     setStorage(value){return chrome.storage.local.set(value);},
@@ -474,4 +477,27 @@ test('pending Stop transports never turn optimistic intent into a confirmed stop
   providerStopGate.resolve();collectorStopGate.resolve();await stopping;
   assert.equal(f.elements.get('recommendationTitle').textContent,'Stopped — waiting for Jev');
   assert.match(f.elements.get('observerControlStatus').textContent,/Jev is stopped too/);
+});
+
+test('YES and NO tiles preserve their independent observed ages without calculating an opposite ask',async()=>{
+  const fixture=estimateFixture(),now=fixture.now;
+  const previous={...fixture.state.observation,observedAt:new Date(now-10000).toISOString(),pairs:[{side:'NO',threshold:'63,713.28',condition:'or above',bid:65,ask:66}]};
+  const combined=PublicRecords.mergeObservations(previous,fixture.state.observation);
+  const f=await harness({panel:true,now,state:{...fixture.state,observation:combined}});
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');assert.equal(f.elements.get('noAsk').textContent,'66¢');
+  assert.match(f.elements.get('noQuoteStatus').textContent,/fresh · 10s old/);
+  assert.match(f.elements.get('yesQuoteStatus').textContent,/fresh · 0s old/);
+  f.setNow(now+31000);f.render();await f.flush();
+  assert.match(f.elements.get('noQuoteStatus').textContent,/stale · 41s old/);
+  assert.equal(f.elements.get('noAsk').textContent,'66¢');
+  assert.match(f.elements.get('quoteContextStatus').textContent,/companion needs an update/);
+});
+
+test('a nonreplying panel bridge times out without permanently blocking status refresh or the next check',async()=>{
+  const f=await harness({panel:true,hangingPanel:true,state:{enabled:true}});
+  f.render();await f.flush();assert.equal(f.panelMessages.length,1);
+  assert.equal(f.fireTimeout(4500),true);await f.flush();
+  assert.match(f.elements.get('bridgeStatus').textContent,/Tab check timed out/);
+  f.render();await f.flush();assert.equal(f.panelMessages.length,2);
+  f.fireTimeout(4500);await f.flush();assert.equal(f.modelTicks(),0);
 });

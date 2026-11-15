@@ -50,8 +50,11 @@
     for (const side of ['YES','NO']) {
       const maximum = sideMaximumCents(f.probabilityYes,side);
       const pair = originalPair(o,side);
+      const quoteAt=pair ? pair.observedAt || o.observedAt : null;
+      const quoteTime=Date.parse(quoteAt);
+      const quoteFresh=!!pair && Number.isFinite(quoteTime) && quoteTime>=start && quoteTime<=asOf && asOf-quoteTime<30000;
       let low = null, preferred = null;
-      if (maximum !== null && pair) {
+      if (maximum !== null && quoteFresh) {
         low = Math.max(1,Math.min(Math.floor(pair.bid),maximum - 2));
         preferred = Math.max(low,Math.min(Math.floor((pair.bid + pair.ask) / 2),Math.max(low,maximum - 1)));
       }
@@ -59,9 +62,10 @@
       conditionalMaximumCents[side] = maximum;
       targets[side] = Object.freeze({lowOfferCents:low,preferredCents:preferred,maximumCents:maximum,
         observedBidCents:pair?.bid ?? null,observedAskCents:pair?.ask ?? null,
+        observedAt:quoteAt,freshAtInput:quoteFresh,
         // This is the original observed ask scenario, never an assumed fill at
         // the preferred bid and never a comparison with a later market quote.
-        scenarioNetEdgeCents:pair ? probability * 100 - FEE_CENTS - pair.ask : null});
+        scenarioNetEdgeCents:quoteFresh ? probability * 100 - FEE_CENTS - pair.ask : null});
     }
     return Object.freeze({roundKey:f.roundKey,inputAsOf:f.inputAsOf,expiresAt:f.expiresAt,
       strength:f.strength,probabilityYes:f.probabilityYes,feeScenarioCents:FEE_CENTS,

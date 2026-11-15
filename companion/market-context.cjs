@@ -128,7 +128,7 @@ function createHistory() {
     const result = {
       schemaVersion:'btc-context/v1', asOf,
       current:{observation:safe, spotContext:sanitizeSpot(spot), status:status.status,
-        usable:status.usable, missing:status.missing,
+        usable:status.usable, missing:status.missing,quoteStatus:status.quoteStatus,selectedSide:safe?.selectedSide ?? null,
         legend:{status:'unavailable; safe public DOM provenance unverified',current:null,
           todayRange:null,range52Week:null,rolling24hRange:null,quote:null,volume24h:null},
         units:{quote:'US cents per contract', spot:'USD per BTC'}},

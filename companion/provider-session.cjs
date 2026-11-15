@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
+const {inputExpiryMs,quoteStatuses} = require('../extension/public-records.js');
 
 function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now}) {
   let key = '';
@@ -113,7 +114,10 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
       && fingerprint(current) === lastForecast.forecast.inputFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
-    const eligibleRecommendation = valid ? recommendation(lastForecast.result,current,
+    const originalQuotePacket=valid ? {...current,current:{...current.current,
+      observation:lastForecast.forecast.inputObservation,
+      quoteStatus:quoteStatuses(lastForecast.forecast.inputObservation,now())}} : current;
+    const eligibleRecommendation = valid ? recommendation(lastForecast.result,originalQuotePacket,
       getEligibility(current.current.observation.roundKey)) : null;
     const estimate = buildEstimate(lastForecast?.forecast);
     const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
@@ -154,9 +158,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     }
     const token = generation;
     const signature = fingerprint(packet);
-    const expiry = Math.min(Date.parse(observation.observedAt) + 30000,
-      Date.parse(packet.current.spotContext?.observedAt) + 30000, Date.parse(observation.window.end),
-      attachedImage ? Date.parse(attachedImage.metadata.capturedAt) + IMAGE_TTL_MS : Infinity);
+    const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
     busy = true; state = 'requesting'; lastStartedAt = now(); calls++;
     const active = new AbortController(); controller = active;
