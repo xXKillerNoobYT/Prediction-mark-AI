@@ -2,17 +2,41 @@
   'use strict';
   const PublicRecords = typeof module !== 'undefined' ? require('./public-records.js') : root.PublicRecords;
   const SCHEMA_VERSION = 'btc-public-records/v1';
-  const LOG_HINT = 'original repository/runtime/records.jsonl';
+  const LOG_HINT = 'original repository/runtime/records.<computer-name>.jsonl';
   const COVERAGE = {
-    companion_recorded_log:'Available companion repository log; may span restarts, with unrecorded periods excluded',
+    companion_recorded_log:'Available public repository logs; may span restarts and computers, with unrecorded periods excluded',
     last_20_snapshots:'Fallback: last 20 retained snapshots only; not a full session',
   };
+  const nonnegative=value=>Number.isSafeInteger(value)&&value>=0?value:0;
+  const sourceName=value=>typeof value==='string'&&/^[a-z0-9][a-z0-9._-]{0,99}$/i.test(value);
+  function archiveMetadata(options) {
+    const receipt=value=>{try{return value?PublicRecords.timestamp(value):null;}catch{return null;}};
+    const sources=Array.isArray(options.logSources)?options.logSources.slice(0,32).filter(source=>sourceName(source?.filename)
+      && ['legacy','this_computer','shared_computer'].includes(source.kind)
+      && ['loaded','unsafe_or_ambiguous','size_limit','record_limit','unreadable'].includes(source.status)).map(source=>({
+        filename:source.filename,kind:source.kind,status:source.status,
+        computerName:typeof source.computerName==='string'&&/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(source.computerName)?source.computerName:null,
+        bytesRead:nonnegative(source.bytesRead),recordCount:nonnegative(source.recordCount),skippedRecordCount:nonnegative(source.skippedRecordCount),
+        originalReceiptFrom:receipt(source.originalReceiptFrom),originalReceiptTo:receipt(source.originalReceiptTo),
+      })):[];
+    const conflicts=Array.isArray(options.referenceConflicts)?options.referenceConflicts.slice(0,128)
+      .filter(value=>/^[a-f0-9]{64}$/.test(value?.reference||'')&&nonnegative(value.distinctRecordCount)>1)
+      .map(value=>({reference:value.reference,distinctRecordCount:nonnegative(value.distinctRecordCount),
+        sources:Array.isArray(value.sources)?value.sources.filter(sourceName).slice(0,32):[]})):[];
+    let loadedAt=null;
+    try {if(options.loadedAt)loadedAt=PublicRecords.timestamp(options.loadedAt);}catch{}
+    return {loadedAt,logSources:sources,duplicateRecordCount:nonnegative(options.duplicateRecordCount),
+      excludedFileCount:nonnegative(options.excludedFileCount),futureRecordCount:nonnegative(options.futureRecordCount),
+      referenceConflicts:conflicts,referenceConflictCount:nonnegative(options.referenceConflictCount),
+      historyWithheldRecordCount:nonnegative(options.historyWithheldRecordCount),archivePartial:options.archivePartial===true};
+  }
 
   function bundle(values, coverage, generatedAt, options = {}) {
     if (!Object.hasOwn(COVERAGE, coverage) || !Array.isArray(values)) throw Error('invalid export');
     const fallback = coverage === 'last_20_snapshots';
     const candidates = fallback ? values.slice(-20) : values;
     const records = [];
+    const archive=archiveMetadata(options);
     let skipped = Number.isSafeInteger(options.skippedRecordCount) && options.skippedRecordCount >= 0
       ? options.skippedRecordCount : 0;
     for (const value of candidates) {
@@ -33,7 +57,7 @@
         spotRecordCount:records.filter(record => record.type === 'spot').length,
         skippedRecordCount:skipped,
         droppedRecordCount:fallback ? Math.max(0, values.length - 20) : 0,
-        partialRecordSet:fallback || skipped > 0,
+        partialRecordSet:fallback || skipped > 0 || archive.archivePartial,
         fullExperimentCoverage:false,
         snapshotLimit:fallback ? 20 : null,
         firstRecordAt:times[0] || null,
@@ -41,13 +65,14 @@
         firstObservationAt:observationTimes[0] || null,
         lastObservationAt:observationTimes.at(-1) || null,
         logDestination:typeof options.logDestination === 'string'
-          && /[\\/]runtime[\\/]records\.jsonl$/.test(options.logDestination)
+          && /[\\/]runtime[\\/]records(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?\.jsonl$/.test(options.logDestination)
           && options.logDestination.length < 1024 && !/[\r\n\0]/.test(options.logDestination)
           ? options.logDestination : null,
         logDestinationHint:LOG_HINT,
         logDestinationStatus:fallback ? 'expected_unverified' : 'configured',
         providerState:'runtime_state_not_exported',
         predictionsIncluded:records.some(record => record.type === 'forecast'),
+        ...archive,
       },
       records,
     };
@@ -82,6 +107,8 @@
     'reference', 'action', 'method', 'outcome', 'evidence',
     'evidence_received_at', 'forecast_probability_yes', 'action_confidence', 'strength',
     'forecast_kind', 'input_as_of', 'input_hash', 'forecast_expires_at', 'resolved_model', 'reported_model_cost',
+    'archive_loaded_at','log_sources_json','duplicate_record_count','excluded_file_count','future_record_count',
+    'reference_conflicts_json','withheld_history_records','archive_partial',
   ];
 
   function csv(value) {
@@ -105,6 +132,8 @@
         record.reference, record.action || f?.recommendation?.action, record.method || f?.method, record.outcome, record.evidence,
         record.evidenceReceivedAt, f?.probabilityYes, f?.actionConfidence, f?.strength,
         f?.kind, f?.inputAsOf, f?.inputHash, f?.expiresAt, f?.model, f?.reportedCost,
+        m.loadedAt,JSON.stringify(m.logSources),m.duplicateRecordCount,m.excludedFileCount,m.futureRecordCount,
+        JSON.stringify(m.referenceConflicts),m.historyWithheldRecordCount,m.archivePartial,
       ];
       return fields.map(csvCell).join(',');
     });
@@ -135,8 +164,7 @@
         throw Error('invalid coverage');
       }
       return bundle(raw.records, 'companion_recorded_log', raw.metadata.generatedAt, {
-        skippedRecordCount:raw.metadata.skippedRecordCount,
-        logDestination:raw.metadata.logDestination,
+        ...raw.metadata,
       });
     } catch {
       const state = await storage.get(['history', 'observation']);

@@ -6,6 +6,7 @@ const path = require('node:path');
 const childProcess = require('node:child_process');
 const ExportData = require('../extension/export-data.js');
 const {recordedExport, resolveLogFile} = require('../companion/server.cjs');
+const {safeComputerName} = require('../companion/log-store.cjs');
 
 function observation(second = 0) {
   return {
@@ -109,7 +110,7 @@ test('canonical repository log is independent of cwd and installed extension dir
   fs.mkdirSync(path.join(root, '.git'), {recursive:true});
   fs.mkdirSync(installed, {recursive:true});
   fs.writeFileSync(path.join(root, 'README.md'), 'fixture');
-  const expected = path.join(fs.realpathSync(root), 'runtime', 'records.jsonl');
+  const expected = path.join(fs.realpathSync(root), 'runtime', `records.${safeComputerName(os.hostname())}.jsonl`);
   const server = require.resolve('../companion/server.cjs');
   const program = 'process.stdout.write(require(process.argv[1]).resolveLogFile(process.argv[2]))';
   const result = childProcess.execFileSync(process.execPath, ['-e', program, server, root],
@@ -126,7 +127,7 @@ test('canonical repository log is independent of cwd and installed extension dir
   const defaultRoot = path.join(fixtureHome, 'GitHub', 'Prediction-mark-AI');
   fs.mkdirSync(path.join(defaultRoot, '.git'), {recursive:true});
   fs.writeFileSync(path.join(defaultRoot, 'README.md'), 'fixture');
-  const defaultExpected = path.join(fs.realpathSync(defaultRoot), 'runtime', 'records.jsonl');
+  const defaultExpected = path.join(fs.realpathSync(defaultRoot), 'runtime', `records.${safeComputerName(os.hostname())}.jsonl`);
   const defaultProgram = [
     "require('node:os').homedir = () => process.argv[2];",
     'process.stdout.write(require(process.argv[1]).resolveLogFile());',

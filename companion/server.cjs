@@ -1,49 +1,23 @@
 'use strict';
 
 const http = require('node:http');
-const fs = require('node:fs');
-const path = require('node:path');
 const crypto = require('node:crypto');
-const os = require('node:os');
 const {sanitize, snapshot} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
+const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const MAX_LOG_BYTES = 10 * 1024 * 1024;
 const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry'];
 
-function resolveLogFile(repositoryRoot = path.join(os.homedir(), 'GitHub', 'Prediction-mark-AI')) {
-  if (typeof repositoryRoot !== 'string' || !path.isAbsolute(repositoryRoot)
-    || repositoryRoot.startsWith('\\\\')) throw Error('invalid repository root');
-  const root = fs.realpathSync(repositoryRoot);
-  if (path.basename(root).toLowerCase() !== 'prediction-mark-ai'
-    || !fs.existsSync(path.join(root, '.git'))
-    || !fs.statSync(path.join(root, '.git')).isDirectory()
-    || !fs.existsSync(path.join(root, 'README.md'))) {
-    throw Error('log destination must be the original project repository');
-  }
-  return path.join(root, 'runtime', 'records.jsonl');
-}
-
 function recordedExport(logFile, now) {
-  const records = [];
-  let skippedRecordCount = 0;
-  if (fs.existsSync(logFile)) {
-    if (fs.statSync(logFile).size > MAX_LOG_BYTES) throw Error('log too large');
-    for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try { records.push(JSON.parse(line)); }
-      catch { skippedRecordCount++; }
-    }
-  }
-  return ExportData.bundle(records, 'companion_recorded_log', new Date(now).toISOString(), {
-    skippedRecordCount, logDestination:logFile,
-  });
+  const archive=readArchive(logFile,now);
+  return ExportData.bundle(archive.records, 'companion_recorded_log', new Date(now).toISOString(),
+    {...archive.metadata,logDestination:logFile});
 }
 
 function remember(set, value) {
@@ -65,8 +39,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
   let logStatus = 'unknown';
   const entryEligibility = new Map();
   const history = createHistory();
+  let archiveMetadata=null;
   try {
-    for (const record of recordedExport(logFile, now()).records) {
+    const archive=readArchive(logFile,now());archiveMetadata=archive.metadata;
+    if (archive.metadata.archivePartial) logStatus='restore_partial';
+    for (const record of archive.restoreRecords) {
       history.ingest(record, new Date(now()).toISOString());
       if ((record.type === 'signal' || record.type === 'forecast') && record.reference) remember(signals, record.reference);
     }
@@ -74,15 +51,15 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
   function context(settings = {}) {
     const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
     packet.evidenceAvailability.archiveStatus = logStatus;
+    packet.evidenceAvailability.importedArchive = archiveMetadata ? {
+      loadedAt:archiveMetadata.loadedAt,partial:archiveMetadata.archivePartial,
+      duplicateRecords:archiveMetadata.duplicateRecordCount,withheldForAmbiguousReference:archiveMetadata.historyWithheldRecordCount,
+    } : {status:'unavailable'};
     return packet;
   }
   function append(record) {
     try {
-      const line = JSON.stringify(record);
-      fs.mkdirSync(path.dirname(logFile), {recursive:true});
-      const bytes = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
-      if (bytes + Buffer.byteLength(line) + 1 > MAX_LOG_BYTES) throw Error('log full');
-      fs.appendFileSync(logFile, line + '\n', {mode:0o600});
+      appendRecord(logFile,record);
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
@@ -106,7 +83,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
-        logDestination:logFile, providerState:provider.status().state});
+        logDestination:logFile,logArchive:archiveMetadata, providerState:provider.status().state});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
