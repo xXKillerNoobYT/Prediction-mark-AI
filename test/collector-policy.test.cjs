@@ -102,3 +102,48 @@ test('invalid quarter alignment and backward clocks never establish a current ma
   const reversed=nextStep(first.state,{...input,now:start+9000});
   assert.equal(reversed.status,'clock_uncertain');assert.equal(reversed.action,'WAIT');
 });
+
+test('a transient missing quote or title in an established current round never triggers early catch-up',()=>{
+  const old=nextStep(null,{...input,now:start+240000});
+  const healthy=nextStep(old.state,{...input,now:start+840000});
+  for(const value of [window,null]){
+    const missing=nextStep(healthy.state,{...input,window:value,usableQuote:false,now:start+858000});
+    assert.equal(missing.action,'WAIT');assert.equal(missing.state.hubAttempted,false);
+    assert.notEqual(missing.status,'catching_up');assert.equal(missing.state.reloads,0);
+  }
+});
+
+test('a current round with sustained missing quotes uses bounded reloads instead of hub discovery',()=>{
+  const healthy=nextStep(null,{...input,now:start+240000});
+  const missing=nextStep(healthy.state,{...input,usableQuote:false,now:start+300000});
+  assert.equal(missing.action,'RELOAD');assert.equal(missing.state.reloads,1);
+  assert.equal(missing.state.hubAttempted,false);
+  const repeated=nextStep(missing.state,{...input,usableQuote:false,now:start+301000});
+  assert.equal(repeated.action,'WAIT');assert.equal(repeated.state.reloads,1);
+});
+
+test('navigation and new-document hydration receive five seconds without renewing the reload budget',()=>{
+  const at=start+1080000;
+  const state={startedAt:start,lastProgressAt:start,reloads:2,lastReloadAt:start+60000,cutoff:start+900000,
+    windowEnd:start+900000,controlAttempted:true,hubAttempted:false};
+  for(const value of [null,window]){
+    let result;
+    for(const offset of [0,1,4999]){
+      result=nextStep(result?.state||state,{...input,window:value,usableQuote:false,now:at+offset,
+        navigationStartedAt:at,navigationPending:true});
+      assert.equal(result.action,'WAIT');assert.equal(result.status,'verifying');
+      assert.equal(result.state.reloads,2);assert.equal(result.state.hubAttempted,false);
+    }
+    const expired=nextStep(result.state,{...input,window:value,usableQuote:false,now:at+5000,navigationStartedAt:at,navigationPending:true});
+    assert.equal(expired.action,'FIND_CURRENT');assert.equal(expired.state.reloads,2);
+  }
+  const next={start:new Date(start+900000).toISOString(),end:new Date(start+1800000).toISOString()};
+  assert.equal(nextStep(state,{...input,window:next,now:at,navigationStartedAt:at,navigationPending:true}).action,'OBSERVE');
+});
+
+test('missing title after a known cutoff still permits catch-up exactly two minutes after the cutoff',()=>{
+  const healthy=nextStep(null,{...input,now:start+840000});
+  const state={...healthy.state,lastProgressAt:start+1019999};
+  assert.notEqual(nextStep(state,{...input,window:null,usableQuote:false,now:start+1019999}).action,'FIND_CURRENT');
+  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+1020000}).action,'FIND_CURRENT');
+});

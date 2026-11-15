@@ -32,6 +32,7 @@ async function fixture(options = {}) {
   const h1 = new Element('h1', options.title || 'BTC 15 min · 6:30–6:45 PM EST');
   const h2 = new Element('h2', 'About');
   let clicks = 0;
+  const navigations=[];
   const control = new Element('button','View current event'); control.click=()=>{clicks++;};
   const paragraph = new Element('p',options.about || about);
   const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
@@ -77,7 +78,7 @@ async function fixture(options = {}) {
     static now() { return now; }
   }
   const location = {origin:'https://robinhood.com', pathname:'/events/fixture',
-    href:'https://robinhood.com/events/fixture', reload() { throw Error('unexpected reload'); }};
+    href:'https://robinhood.com/events/fixture', assign(url){navigations.push(url);},reload() { throw Error('unexpected reload'); }};
   const context = {
     Market, CollectorPolicy, Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     document:{
@@ -95,10 +96,11 @@ async function fixture(options = {}) {
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'), 'utf8'), context);
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
-  return {state, chrome, timers, messages, label, quote, flush,
+  return {state, chrome, timers, messages, label, quote, flush,navigations,
     invalidate(target){invalidated=target;},invalidatedSetAttempts:()=>invalidatedSetAttempts,
     clicks:()=>clicks,
     round(title,text){h1.value=title;paragraph.value=text;},
+    route(pathname){location.pathname=pathname;location.href=location.origin+pathname;},
     collectNow(){return new Promise(resolve=>contentListener({type:'collectNow'},{id:'fixture-extension'},resolve));},
     capturePair(cycleId=1){return new Promise(resolve=>contentListener({type:'capturePair',generation:'fixture',cycleId},{id:'fixture-extension'},resolve));},
     setNow(value) { now = value; },
@@ -291,4 +293,46 @@ test('switching to a previously unseen quote side is not evidence of a live pric
   f.quote.children[0].value='Bid 66¢';f.quote.children[2].value='Ask 67¢';
   f.setNow(Date.parse('2026-11-14T23:34:02Z'));
   assert.equal((await f.capturePair(2)).observation.sourceHealth.sourceStatus,'fresh');
+});
+
+test('paired polls do not leave a healthy current round when its quote and title temporarily disappear before cutoff',async()=>{
+  const f=await fixture();
+  f.setNow(Date.parse('2026-11-14T23:44:00Z'));await f.capturePair();
+  f.quote.value='Loading quote';f.setNow(Date.parse('2026-11-14T23:44:18Z'));
+  const missing=await f.capturePair(2);
+  assert.equal(missing.observation.pairs.length,0);assert.equal(missing.observation.sourceHealth.sourceStatus,'missing');
+  assert.equal(f.navigations.length,0);assert.equal(f.state.collectorRecovery.reloads,0);
+  assert.equal(f.state.collectorRecovery.hubAttempted,false);
+  f.round('Loading event',about);f.setNow(Date.parse('2026-11-14T23:44:19Z'));
+  assert.equal((await f.capturePair(3)).status,'incomplete');assert.equal(f.navigations.length,0);
+  assert.equal(f.state.collectorReadyCommandId,null);
+  f.quote.value='';f.round('BTC 15 min · 6:30–6:45 PM EST',about);f.setNow(Date.parse('2026-11-14T23:44:20Z'));
+  const resumed=await f.capturePair(4);
+  assert.equal(resumed.status,'captured');assert.equal(resumed.observation.sourceHealth.sourceStatus,'unknown');
+  assert.equal(f.navigations.length,0);assert.equal(f.state.collectorRecovery.reloads,0);
+});
+
+test('an old cutoff does not divert a new document during its five-second hydration grace',async()=>{
+  const now=Date.parse('2026-11-14T23:48:00Z'),cutoff=Date.parse('2026-11-14T23:45:00Z');
+  const f=await fixture({now,title:'Loading event',state:{collectorRecovery:{startedAt:cutoff,lastProgressAt:cutoff,
+    windowEnd:cutoff,cutoff,reloads:2,lastReloadAt:cutoff,controlAttempted:true,hubAttempted:false}}});
+  assert.equal(f.state.collectorStatus,'verifying');assert.equal(f.navigations.length,0);
+  f.setNow(now+4999);assert.equal((await f.capturePair()).status,'incomplete');assert.equal(f.navigations.length,0);
+  f.setNow(now+5000);await f.capturePair(2);
+  assert.deepEqual(f.navigations,['https://robinhood.com/prediction-markets']);
+  assert.equal(f.state.collectorRecovery.reloads,2);
+  f.setNow(now+6000);await f.capturePair(3);assert.equal(f.navigations.length,1);
+});
+
+test('a late current-event click waits for navigation and accepts a verified destination without a hub detour',async()=>{
+  const now=Date.parse('2026-11-14T23:48:00Z');
+  const f=await fixture({now,currentControl:true});assert.equal(f.clicks(),1);
+  f.setNow(now+1000);await f.capturePair();
+  assert.equal(f.state.collectorStatus,'verifying');assert.equal(f.clicks(),1);assert.equal(f.navigations.length,0);
+  f.route('/events/fixture-next');f.round('Loading event',about);f.setNow(now+2000);await f.capturePair(2);
+  assert.equal(f.state.collectorStatus,'verifying');assert.equal(f.navigations.length,0);
+  f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
+  f.setNow(now+3000);const ready=await f.capturePair(3);
+  assert.equal(ready.status,'captured');assert.equal(f.state.collectorStatus,'observing');
+  assert.equal(f.state.collectorRecovery.cutoff,null);assert.equal(f.navigations.length,0);
 });

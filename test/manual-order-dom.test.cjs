@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright');
-for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_TICKET','PARTIAL_ORDER','OLD_ROUND','CANCEL','CONTENT_PREPARE','CONTENT_EDIT']){
+for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_TICKET','PARTIAL_ORDER','OLD_ROUND','CANCEL','CONTENT_PREPARE','CONTENT_EDIT','LABEL_QUOTES','LABEL_QUOTES_NO_UNIT','LABEL_QUOTES_AMBIGUOUS','LABEL_QUOTES_NO_IDENTITY','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_NO_MODE','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET','LABEL_QUOTES_CONFLICT_UNIT','LABEL_QUOTES_BUY_PRESENTATION','LABEL_QUOTES_BUY_WITH_CLOSE','LABEL_QUOTES_BUY_MISSING_REVIEW','LABEL_QUOTES_BUY_DUP_CONTROL']){
   test(`offline manual order DOM ${scenario}`,async()=>{
     const browser=await chromium.launch({headless:true});
     try{
@@ -22,6 +22,37 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
         const location={origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'};
         const adapter=Ticket.create({document,location,documentId:'fixture-document',readPublic:()=>env,now:()=>time});
         let controller=OrderController.create({adapter,now:()=>time});
+        if(scenario.startsWith('LABEL_QUOTES')){
+          const quantity=document.querySelector('#quantity'),limit=document.querySelector('#limit');
+          quantity.closest('label').firstChild.textContent='';quantity.type='text';quantity.removeAttribute('id');
+          const quantityName=document.createElement('span');quantityName.id='contracts-name';quantityName.textContent='Contracts';quantity.before(quantityName);quantity.setAttribute('aria-labelledby',quantityName.id);
+          limit.closest('label').firstChild.textContent='';limit.removeAttribute('id');
+          const limitName=document.createElement('span');limitName.id='limit-name';limitName.innerHTML='<span>Limit Price</span><span>Bid 31¢ · Ask 32¢</span>';limit.before(limitName);limit.setAttribute('aria-labelledby',limitName.id);
+          if(scenario==='LABEL_QUOTES_NO_UNIT')limit.value='';
+          if(scenario==='LABEL_QUOTES_AMBIGUOUS')limit.after(limit.cloneNode());
+          if(scenario==='LABEL_QUOTES_NO_IDENTITY')document.querySelector('form h2').remove();
+          if(['LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_NO_MODE','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET'].includes(scenario)||scenario.startsWith('LABEL_QUOTES_BUY_')){
+            const heading=document.createElement('div');heading.innerHTML=`<span>Yes · $${scenario==='LABEL_QUOTES_WRONG_TARGET'?'99.00':'100.00'} or above</span>`;
+            document.querySelector('form h2').replaceWith(heading);limit.value='';limit.placeholder='42¢';
+            if(scenario==='LABEL_QUOTES_DUP_TARGET')heading.after(heading.cloneNode(true));
+            for(const [index,select] of [...document.querySelectorAll('select')].entries()){
+              const parent=select.closest('label'),option=select.selectedOptions[0].textContent,name=index===0?'Buy In':'Time in force';
+              parent.innerHTML=`<span id="combo-label-${index}">${name}</span><button type="button" role="combobox" aria-labelledby="combo-label-${index}">${option}</button>`;
+            }
+            if(scenario==='LABEL_QUOTES_NO_MODE'||scenario.startsWith('LABEL_QUOTES_BUY_')){
+              const selected=document.querySelector('[role=tab]'),button=document.createElement('div');button.setAttribute('role','button');button.setAttribute('aria-disabled','false');button.textContent='Buy Yes';selected.replaceWith(button);
+              if(scenario.startsWith('LABEL_QUOTES_BUY_')){
+                const no=button.cloneNode(true);no.textContent='Buy No';button.after(no);
+                if(scenario==='LABEL_QUOTES_BUY_WITH_CLOSE'){const close=button.cloneNode(true);close.textContent='Close';no.after(close);}
+                if(scenario==='LABEL_QUOTES_BUY_MISSING_REVIEW')document.querySelector('#review').remove();
+                if(scenario==='LABEL_QUOTES_BUY_DUP_CONTROL')no.after(no.cloneNode(true));
+              }
+            }
+          }
+          if(scenario==='LABEL_QUOTES_CONFLICT_UNIT')limit.placeholder='$0.40';
+          document.querySelector('#positions').remove();document.querySelector('#orders').remove();
+          return {account:adapter.read(1),review:adapter.readReview(1,'BUY')};
+        }
         if(scenario.startsWith('CONTENT_')){
           let listener,commandId=0;
           window.chrome={storage:{local:{async get(keys){return keys.length===2?{enabled:false,intervalSeconds:1}:Object.fromEntries(keys.map(key=>[key,env[key]]));},async set(){}},onChanged:{addListener(){}}},
@@ -93,6 +124,14 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
         if(prepared.review)await controller.submit(prepared.review.id,1);
         return {prepared,submitted,clicksBefore,finalClicks,reviewClicks};
       },{scenario,contentSource});
+      if(scenario.startsWith('LABEL_QUOTES')){
+        assert.equal(result.account.position.state,'unknown');assert.equal(result.account.orders.state,'unknown');assert.equal(result.review.verified,false);
+        if(['LABEL_QUOTES','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_BUY_PRESENTATION'].includes(scenario)){assert.equal(result.account.ticket.verified,true);assert.equal(result.account.ticket.limitCents,scenario==='LABEL_QUOTES'?32:null);assert.equal(result.account.binding.mode,'BUY');}
+        else {assert.equal(result.account.ticket.verified,false);assert.equal(result.account.ticket.reason,
+          ['LABEL_QUOTES_NO_UNIT','LABEL_QUOTES_CONFLICT_UNIT'].includes(scenario)?'limit_price_unit':scenario==='LABEL_QUOTES_NO_MODE'||scenario.startsWith('LABEL_QUOTES_BUY_')?'selected_side_or_action':
+            ['LABEL_QUOTES_NO_IDENTITY','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET'].includes(scenario)?'ticket_contract_identity':'contracts_or_limit_price_label');}
+        return;
+      }
       if(scenario==='NO_TICKET'){
         assert.equal(result.account.position.state,'held');assert.equal(result.account.position.quantity,3);assert.equal(result.account.position.entryFeesCents,6);
         assert.equal(result.account.orders.state,'known');assert.equal(result.account.ticket.verified,false);return;

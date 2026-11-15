@@ -12,13 +12,18 @@
   function create({document,location,documentId,readPublic,now=Date.now}) {
     let nodeId=0,writing=false,fields=null;const nodes=new WeakMap(),accountHistory=new Map();
     const id=node=>{if(!nodes.has(node))nodes.set(node,++nodeId);return nodes.get(node);};
+    function fieldName(value){
+      const name=normalized(value);
+      const quoted=/^(Limit Price(?: \([¢$]\))?)\s*Bid\s+(?:\d+(?:\.\d+)?¢|\$\d+(?:\.\d+)?|—)\s*·\s*Ask\s+(?:\d+(?:\.\d+)?¢|\$\d+(?:\.\d+)?|—)$/i.exec(name);
+      return quoted?quoted[1]:name;
+    }
     function label(input){
-      const aria=input.getAttribute('aria-label');if(aria)return normalized(aria);
+      const aria=input.getAttribute('aria-label');if(aria)return fieldName(aria);
       const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
-      if(ids.length){const names=ids.map(value=>document.getElementById(value));if(names.every(Boolean))return normalized(names.map(text).join(' '));}
+      if(ids.length){const names=ids.map(value=>document.getElementById(value));if(names.every(Boolean))return fieldName(names.map(text).join(' '));}
       const labels=Array.from(input.labels||[]);
       if(!labels.length&&input.id)labels.push(...Array.from(document.querySelectorAll('label')).filter(node=>node.htmlFor===input.id));
-      return normalized(labels.map(node=>{
+      return fieldName(labels.map(node=>{
         const copy=node.cloneNode(true);for(const control of copy.querySelectorAll('input, select, textarea, button, [role="combobox"]'))control.remove();
         return copy.textContent;
       }).join(' '));
@@ -29,6 +34,20 @@
       if(found.length===1)return text(found[0].selectedOptions?.[0]);
       const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
       return combos.length===1?normalized(combos[0].getAttribute('aria-valuetext')||text(combos[0])):null;
+    }
+    function ticketIdentity(scope,o){
+      const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
+      const leaves=found.filter(item=>!found.some(other=>other!==item&&item.node.contains(other.node)));
+      if(leaves.length!==1)return null;
+      const match=leaves[0].match;
+      return M.normalizeThreshold(match[2])===o.terms.threshold&&o.pairs?.some(pair=>pair.side===match[1].toUpperCase()&&pair.condition===match[3])?match:null;
+    }
+    function buyOnlyPresentation(scope){
+      const buttons=all(scope,'button, [role="button"]');
+      if(buttons.some(node=>/^(?:Close|Sell)(?:\b|$)|^Buy more$/i.test(text(node))))return false;
+      const enabled=buttons.filter(node=>!node.disabled&&node.getAttribute('aria-disabled')!=='true');
+      return ['Buy Yes','Buy No'].every(name=>enabled.filter(node=>text(node)===name).length===1)
+        &&selected(scope,'Buy in')==='Contracts'&&!!uniqueButton(scope,/^Review order$/);
     }
     function section(name){
       const found=all(document,'h2, h3').filter(node=>text(node)===name).map(node=>node.closest('section, [role="region"]')).filter(Boolean);
@@ -131,9 +150,8 @@
       if(parsed.position.state==='held'&&parsed.position.availableCloseQuantity===null){
         const quantities=[];
         for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
-          const headings=all(scope,'h2, h3, [role="heading"]').map(text);
-          const own=headings.some(value=>{const m=/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(value);return m&&m[1].toUpperCase()===parsed.position.side&&M.normalizeThreshold(m[2])===o.terms.threshold&&o.pairs?.some(q=>q.side===parsed.position.side&&q.condition===m[3]);});
-          if(!own)continue;
+          const identity=ticketIdentity(scope,o);
+          if(!identity||identity[1].toUpperCase()!==parsed.position.side)continue;
           const input=field(scope,/^Contracts(?: \d+ available)?$/i),m=input&&/\b(\d+) available\b/.exec(text(input.closest('label')||input.parentElement));
           if(m)quantities.push(Number(m[1]));
         }
@@ -152,20 +170,24 @@
       const url=location.origin+location.pathname;
       if(!env.enabled||!o?.terms||url!==o.sourceUrl||text(document.querySelector('h1'))!==o.title
         ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
-      const candidates=[];
+      const candidates=[];let mappingReason='contracts_or_limit_price_label';
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
         const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
         if(!quantity||!price)continue;
-        const headings=all(scope,'h2, h3, [role="heading"]').map(text).filter(value=>/^(Yes|No) · \$/.test(value));
-        const matches=headings.map(value=>/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(value))
-          .filter(match=>match&&M.normalizeThreshold(match[2])===o.terms.threshold&&o.pairs?.some(pair=>pair.side===match[1].toUpperCase()&&pair.condition===match[3]));
-        if(matches.length!==1)continue;
-        const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"]').map(text);
-        const side=matches[0][1].toUpperCase();
-        const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY':null;
+        mappingReason='ticket_contract_identity';
+        const identity=ticketIdentity(scope,o);
+        if(!identity)continue;
+        const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(text);
+        const side=identity[1].toUpperCase();
+        const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
+          :modes.length===0&&buyOnlyPresentation(scope)?'BUY':null;
         const priceText=normalized(price.value),adornment=text(price.closest('label')||price.parentElement);
-        const unit=label(price).includes('¢')||/^\d+(?:\.\d+)?¢$/.test(priceText)||/^Limit [Pp]rice\s*¢$/.test(adornment)?'cents'
-          :label(price).includes('$')||/^\$\d+(?:\.\d+)?$/.test(priceText)||/^Limit [Pp]rice\s*\$$/.test(adornment)?'dollars':null;
+        const placeholder=normalized(price.getAttribute('placeholder'));
+        const unitEvidence=new Set([
+          ...(label(price).includes('¢')||[priceText,placeholder].some(value=>/^\d+(?:\.\d+)?¢$/.test(value))||/^Limit [Pp]rice\s*¢$/.test(adornment)?['cents']:[]),
+          ...(label(price).includes('$')||[priceText,placeholder].some(value=>/^\$\d+(?:\.\d+)?$/.test(value))||/^Limit [Pp]rice\s*\$$/.test(adornment)?['dollars']:[]),
+        ]);
+        const unit=unitEvidence.size===1?[...unitEvidence][0]:null;
         const quantityMode=selected(scope,'Buy in');
         const tif=selected(scope,'Time in force');
         const stage=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Order submitted|Confirm order)$/i.test(text(node)))?'REVIEW':'ENTRY';
@@ -174,7 +196,7 @@
         candidates.push({scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null});
       }
       const unique=[...new Map(candidates.map(c=>[id(c.quantity)+'|'+id(c.price),c])).values()];
-      if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':'contracts_or_limit_price_label'}};
+      if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason}};
       const c=unique[0],q=normalized(c.quantity.value),priceValue=normalized(c.price.value);
       const ticket={verified:!c.reason,reason:c.reason,stage:c.stage,quantity:q===''?null:count(q),
         limitCents:priceValue===''?null:/[¢$]/.test(priceValue)?cents(priceValue):Number(priceValue)*(c.unit==='dollars'?100:1),available:c.available,

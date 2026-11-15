@@ -8,6 +8,8 @@ let hubTabClicked = false;
 let discoveryAttempted=false;
 let recoveryAttemptCount = 0;
 const observerDocumentId=globalThis.crypto?.randomUUID?.()||String(Date.now());
+let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorPath=location.pathname;
+function beginCollectorNavigation(){navigationStartedAt=Date.now();navigationPending=true;}
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
 let liveEnvironment={},liveTabId=null,liveSequence=0;
 const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),readPublic:()=>liveEnvironment});
@@ -183,6 +185,10 @@ async function tick(request=null) {
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
     if (!allowed) return;
+    const inspectedPath=location.pathname;
+    if(inspectedPath!==lastCollectorPath){
+      lastCollectorPath=inspectedPath;hubTabClicked=false;discoveryAttempted=false;beginCollectorNavigation();
+    }
     const info = await inspect();
     const capture=(kind,value)=>({status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
       documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
@@ -197,6 +203,7 @@ async function tick(request=null) {
       now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
       currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
+      navigationStartedAt,navigationPending,
     });
     reportDiagnostics(info.diagnostics,decision.action);
     policyDelayMs = decision.delayMs;
@@ -206,12 +213,16 @@ async function tick(request=null) {
     if (!await chrome.runtime.sendMessage({type:'checkTab'})) return;
     const current = await chrome.storage.local.get(['enabled','collectorCommandId']);
     if (current.enabled !== true || current.collectorCommandId !== state.collectorCommandId) return;
+    if(location.pathname!==inspectedPath)return capture('event',null);
+    if(decision.action==='OBSERVE')navigationPending=false;
     if (info.observation&&!request) void chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId}).catch(()=>{});
-    if (info.discoveryControl) {hubTabClicked=true;info.discoveryControl.click();}
-    if (info.discoveryUrl) {discoveryAttempted=true;location.assign(info.discoveryUrl);}
-    if (decision.action === 'CLICK_CURRENT') info.currentControl.click();
-    if (decision.action === 'FIND_CURRENT') location.assign('https://robinhood.com/prediction-markets');
-    if (decision.action === 'RELOAD') location.reload();
+    if(decision.status!=='verifying'){
+      if (info.discoveryControl) {hubTabClicked=true;beginCollectorNavigation();info.discoveryControl.click();}
+      if (info.discoveryUrl) {discoveryAttempted=true;beginCollectorNavigation();location.assign(info.discoveryUrl);}
+      if (decision.action === 'CLICK_CURRENT') {beginCollectorNavigation();info.currentControl.click();}
+      if (decision.action === 'FIND_CURRENT') {beginCollectorNavigation();location.assign('https://robinhood.com/prediction-markets');}
+      if (decision.action === 'RELOAD') {beginCollectorNavigation();location.reload();}
+    }
     recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));
     if (['CLICK_CURRENT','RELOAD'].includes(decision.action)) reportDiagnostics(info.diagnostics,decision.action,decision.action);
     void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});

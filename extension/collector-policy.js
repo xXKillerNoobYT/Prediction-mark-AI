@@ -39,13 +39,21 @@
       || (!verified && now - next.startedAt < 60000);
     const delayMs = burst ? 1000 : normalMs;
     if(expired&&now<end+5000)return {action:'WAIT',status:'boundary_wait',delayMs:Math.min(1000,end+5000-now),state:next};
+    const navigationAge=now-input.navigationStartedAt;
+    if(navigationAge>=0&&navigationAge<5000&&(!verified||input.navigationPending)){
+      return {action:'WAIT',status:'verifying',delayMs:Math.min(1000,5000-navigationAge),state:next};
+    }
     if (expired && input.currentControlObserved && !next.controlAttempted) {
       next.controlAttempted = true;
       next.controlCommandId = input.collectorCommandId;
       next.lastProgressAt = now;
       return {action:'CLICK_CURRENT', status:'recovering', delayMs, state:next};
     }
-    const late=now-(next.cutoff||next.startedAt)>=120000;
+    const expectedCurrent=!verified&&Number.isFinite(next.windowEnd)&&now<next.windowEnd;
+    const cutoff=expired?end:Number.isFinite(next.cutoff)?next.cutoff
+      :Number.isFinite(next.windowEnd)&&now>=next.windowEnd?next.windowEnd:null;
+    const late=!current&&!expectedCurrent&&(cutoff!==null?now-cutoff>=120000
+      :!verified&&now-Math.max(next.startedAt,next.lastProgressAt)>=120000);
     if(late&&!next.hubAttempted&&!input.atHub){
       next.hubAttempted=true;next.lastProgressAt=now;
       return {action:'FIND_CURRENT',status:'catching_up',delayMs:1000,state:next};
