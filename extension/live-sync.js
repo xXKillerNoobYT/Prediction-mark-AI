@@ -35,7 +35,8 @@
       }
       return null;
     }
-    function apply(proposal,explicit) {
+    function apply(proposal,explicit,requestExpiresAt=Infinity) {
+      if(!(now()<requestExpiresAt))return pause('request_expired');
       if(!enabled)return status();
       if(!explicit&&!['ARMED','SYNCING'].includes(state.kind))return status();
       const s=read();
@@ -65,7 +66,7 @@
       const token=generation;
       try {
         const result=write({quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents},s,()=>{
-          const current=read();return token===generation&&enabled&&validate(proposal,current,explicit)===null&&key(binding)===key(current?.binding);
+          const current=read();return now()<requestExpiresAt&&token===generation&&enabled&&validate(proposal,current,explicit)===null&&key(binding)===key(current?.binding);
         });
         if(token!==generation)return status();
         if(result!==true)return pause('partial_or_uncertain_write');
@@ -85,7 +86,7 @@
       }
       return status();
     }
-    return {status,setEnabled,pause,inspect,arm:p=>apply(p,true),update:p=>apply(p,false)};
+    return {status,setEnabled,pause,inspect,arm:(p,expiry)=>apply(p,true,expiry),update:(p,expiry)=>apply(p,false,expiry)};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.LiveSync=api;
 })(globalThis);

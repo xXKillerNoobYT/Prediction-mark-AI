@@ -449,10 +449,10 @@ if (globalThis.chrome?.storage) {
     let timer;
     try {
       privateSequence=Math.max(privateSequence+1,Date.now());
-      const response=await Promise.race([chrome.runtime.sendMessage({type:'privateTicket',event,proposal,commandId:privateSequence}),
+      const response=await Promise.race([chrome.runtime.sendMessage({type:'privateTicket',event,proposal,commandId:privateSequence,expiresAt:Date.now()+2000}),
         new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('ticket_timeout')),2500);})]);
       return response;
-    }catch{return {status:{kind:'PAUSED',reason:'ticket_unavailable'}};}
+    }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
     finally{clearTimeout(timer);}
   }
   function acceptPrivate(value){

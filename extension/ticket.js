@@ -11,7 +11,17 @@
   function create({document,location,documentId,readPublic,now=Date.now}) {
     let nodeId=0,writing=false,fields=null;const nodes=new WeakMap();
     const id=node=>{if(!nodes.has(node))nodes.set(node,++nodeId);return nodes.get(node);};
-    const label=input=>normalized(input.getAttribute('aria-label')||Array.from(input.labels||[]).map(text).join(' '));
+    function label(input){
+      const aria=input.getAttribute('aria-label');if(aria)return normalized(aria);
+      const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
+      if(ids.length){const names=ids.map(value=>document.getElementById(value));if(names.every(Boolean))return normalized(names.map(text).join(' '));}
+      const labels=Array.from(input.labels||[]);
+      if(!labels.length&&input.id)labels.push(...Array.from(document.querySelectorAll('label')).filter(node=>node.htmlFor===input.id));
+      return normalized(labels.map(node=>{
+        const copy=node.cloneNode(true);for(const control of copy.querySelectorAll('input, select, textarea, button, [role="combobox"]'))control.remove();
+        return copy.textContent;
+      }).join(' '));
+    }
     function field(scope,pattern){const found=all(scope,'input').filter(input=>pattern.test(label(input))&&!input.disabled&&!input.readOnly);return found.length===1?found[0]:null;}
     function selected(scope,name){
       const found=all(scope,'select').filter(input=>label(input).toLowerCase()===name.toLowerCase());
@@ -42,9 +52,9 @@
         const matches=rows(positions,o.sourceUrl);
         if(matches.length===0&&/^Your positions No positions(?: in this market)?\.?$/i.test(text(positions)))position={state:'none'};
         if(matches.length===1){
-          const row=matches[0],compact=/^(\d+) (Yes|No) · (BTC 15 min · .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(row));
+          const row=matches[0],compact=/^(\d+) (Yes|No) · (BTC 15 min(?: ·)? .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(row));
           const thresholdMatches=Array.from(text(positions).matchAll(/\$([\d,.]+)/g)).some(match=>M.normalizeThreshold(match[1])===o.terms.threshold);
-          const validCompact=compact&&compact[3]===o.title&&thresholdMatches;
+          const validCompact=compact&&compact[3].replace(/^BTC 15 min /,'BTC 15 min · ').replace('BTC 15 min · · ','BTC 15 min · ')===o.title&&thresholdMatches;
           const side=value(row,['Side'])||(validCompact?compact[2]:null),quantity=count(value(row,['Contracts','Quantity']))??(validCompact?Number(compact[1]):null);
           const available=count(value(row,['Available contracts','Available to close']));
           const average=cents(value(row,['Average price','Average entry']))??(validCompact?Number(compact[4]):null);

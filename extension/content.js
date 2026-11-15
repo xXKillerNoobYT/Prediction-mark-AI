@@ -280,16 +280,23 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
   if(sender.id===chrome.runtime.id&&message.type==='privateTicket'&&liveSync){
     const event=message.event;
-    if(!['READ','ARM','UPDATE','PAUSE','OFF'].includes(event))return false;
+    if(!['READ','ARM','UPDATE','PAUSE','OFF','CANCEL'].includes(event))return false;
     const mutation=event!=='READ',sequence=message.commandId,generation=liveSync.status().generation;
+    if(event==='CANCEL'){
+      if(Number.isSafeInteger(sequence)&&sequence>=liveSequence){liveSequence=sequence;liveSync.pause('request_timeout');}
+      reply({status:liveSync.status()});return false;
+    }
     if(mutation){if(!Number.isSafeInteger(sequence)||sequence<=liveSequence){reply({status:liveSync.status()});return false;}liveSequence=sequence;}
-    if(event==='PAUSE'||event==='OFF')liveSync.pause('user_pause');
+    if(event==='PAUSE'||event==='OFF'){
+      if(event==='OFF')liveSync.setEnabled(false);else liveSync.pause('user_pause');
+      reply({status:liveSync.status()});return false;
+    }
     Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold'])).then(env=>{
-      if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&!['READ','PAUSE','OFF'].includes(event))return {status:liveSync.status()};
+      if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&event!=='READ')return {status:liveSync.status()};
+      if(!Number.isFinite(message.expiresAt)||Date.now()>=message.expiresAt)return {status:liveSync.pause('request_expired')};
       liveEnvironment=env;liveTabId=message.tabId;liveSync.setEnabled(env.liveSyncEnabled===true);
-      if(event==='ARM')liveSync.arm(message.proposal);
-      else if(event==='UPDATE')liveSync.update(message.proposal);
-      else if(event==='OFF')liveSync.setEnabled(false);
+      if(event==='ARM')liveSync.arm(message.proposal,message.expiresAt);
+      else if(event==='UPDATE')liveSync.update(message.proposal,message.expiresAt);
       else liveSync.inspect();
       return {snapshot:ticketAdapter.read(liveTabId),status:liveSync.status()};
     }).then(reply,()=>reply({status:liveSync.pause('context_unavailable')}));

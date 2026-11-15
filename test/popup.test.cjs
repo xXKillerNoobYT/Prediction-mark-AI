@@ -194,7 +194,8 @@ test('Stop wins while actual activation handler waits for companion response', a
 });
 
 test('actual popup export buttons request local files with source metadata', async () => {
-  const f = await harness({now:Date.parse(observation().observedAt),state:{observation:observation(), enabled:true}});
+  const o=observation();o.terms=estimateFixture().state.observation.terms;
+  const f = await harness({now:Date.parse(o.observedAt),state:{observation:o, enabled:true}});
   await f.click('exportJsonl');
   await f.click('exportCsv');
   assert.equal(f.downloads.length, 2);

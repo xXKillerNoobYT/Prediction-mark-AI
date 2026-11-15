@@ -99,7 +99,7 @@ test('background keeps both cached sides locally while posting direct observatio
 test('background resume accepts only current BTC evidence from the current activation and marks readiness after verification',async()=>{
   const state={enabled:true,eventTabId:1,collectorCommandId:7};let listener;const posted=[];
   const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,state[k]]));},async set(value){Object.assign(state,value);}}},
-    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
+    runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}},tabs:{}};
   class ClockDate extends Date {static now(){return T;}}
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,
     crypto:require('node:crypto').webcrypto,TextEncoder,fetch:async(_url,config)=>{posted.push(JSON.parse(config.body));return new Response('{}');}});

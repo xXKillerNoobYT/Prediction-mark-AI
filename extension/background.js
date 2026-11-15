@@ -30,6 +30,7 @@ async function writeRecord(record) {
 let observing = false;
 let panelCollecting = false;
 let lastPanelCollection = -Infinity;
+const privateRequests=new Set();
 function messageDeadline(promise,ms) {
   let timer;
   return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('content_timeout')),ms);})])
@@ -151,14 +152,29 @@ async function handleMessage(message, sender) {
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html'].some(page=>sender.url===chrome.runtime.getURL(page))&&message.type==='privateTicket'){
+    const record={commandId:message.commandId,tabId:null,expiresAt:Math.min(Date.now()+1000,Number.isFinite(message.expiresAt)?message.expiresAt:Infinity)};
+    if(['PAUSE','OFF','ARM'].includes(message.event))for(const pending of privateRequests){
+      if(pending.tabId!==null&&pending.commandId<record.commandId)
+        void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
+    }
+    privateRequests.add(record);
+    async function cancel(){
+      if(record.tabId===null)return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};
+      try{
+        const result=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'privateTicket',event:'CANCEL',commandId:record.commandId}),500);
+        return result?.status&&typeof result.status==='object'?{status:result.status}:{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};
+      }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
+    }
     Promise.resolve().then(async()=>{
       const state=await chrome.storage.local.get(['eventTabId','enabled']);
       if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
+      record.tabId=state.eventTabId;
       const tab=await chrome.tabs.get(state.eventTabId);
       if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||''))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
+      if(Date.now()>=record.expiresAt)return cancel();
       return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
-        commandId:message.commandId,proposal:message.proposal,tabId:state.eventTabId}),1500);
-    }).then(reply,()=>reply({status:{kind:'PAUSED',reason:'ticket_unavailable'}}));
+        commandId:message.commandId,proposal:message.proposal,tabId:state.eventTabId,expiresAt:record.expiresAt}),1500);
+    }).catch(cancel).then(reply).finally(()=>privateRequests.delete(record));
     return true;
   }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']
