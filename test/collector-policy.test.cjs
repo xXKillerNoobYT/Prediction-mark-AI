@@ -30,15 +30,27 @@ test('rollover control is attempted before bounded recovery reloads', () => {
   assert.equal(result.action, 'CLICK_CURRENT');
   assert.equal(nextStep(result.state, {...input, usableQuote:false, now:start + 914999}).action, 'WAIT');
   for (let attempt=1; attempt<=3; attempt++) {
-    result = nextStep(result.state, {...input, usableQuote:false, now:start + 900000 + attempt*15000});
+    result = nextStep(result.state, {...input, usableQuote:false, now:start + 900000 + [60000,180000,420000][attempt-1]});
     assert.equal(result.action, 'RELOAD');
     assert.equal(result.state.reloads, attempt);
   }
-  const failed = nextStep(result.state, {...input, usableQuote:false, now:start + 960001});
+  const failed = nextStep(result.state, {...input, usableQuote:false, now:start + 1320001});
   assert.equal(failed.action, 'WAIT');
   assert.equal(failed.status, 'recovery_failed');
   assert.equal(failed.delayMs, 60000);
-  assert.equal(nextStep(failed.state, {...input, enabled:false, now:start + 970000}).action, 'STOP');
+  assert.equal(nextStep(failed.state, {...input, enabled:false, now:start + 1330000}).action, 'STOP');
+});
+
+test('healthy polls and interval edits preserve same-window reload attempts and never reload a healthy page',()=>{
+  let result=nextStep(null,{...input,usableQuote:false,now:start});
+  assert.equal(nextStep(result.state,{...input,usableQuote:false,now:start+59999}).action,'WAIT');
+  result=nextStep(result.state,{...input,usableQuote:false,now:start+60000});assert.equal(result.action,'RELOAD');
+  const healthy=nextStep(result.state,{...input,now:start+61000});assert.equal(healthy.action,'OBSERVE');
+  assert.equal(healthy.state.reloads,1);assert.equal(healthy.state.lastReloadAt,start+60000);
+  const edited=nextStep(healthy.state,{...input,intervalSeconds:1,usableQuote:false,now:start+62000});
+  assert.equal(edited.action,'WAIT');assert.equal(edited.state.reloads,1);
+  const expired=nextStep(edited.state,{...input,usableQuote:true,now:start+900001});
+  assert.equal(expired.state.reloads,1);assert.notEqual(expired.action,'OBSERVE');
 });
 
 test('discovery burst expires and missing data cannot create an endless fast loop', () => {

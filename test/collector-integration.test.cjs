@@ -183,6 +183,15 @@ test('an expired BTC check clicks the observed current-event control once and ve
   assert.equal(f.messages.filter(message=>message.type==='observation').at(-1).observation.window.start,'2026-11-14T23:45:00.000Z');
 });
 
+test('resuming observations scans immediately even when the previous interval is sixty seconds',async()=>{
+  const f=await fixture();
+  await f.chrome.storage.local.set({intervalSeconds:60,enabled:false});
+  f.setNow(Date.parse('2026-11-14T23:34:01Z'));
+  await f.chrome.storage.local.set({enabled:true});await f.flush();
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,2);
+  assert.equal(f.timers.size,1);assert.equal([...f.timers.values()][0].delay,60000);
+});
+
 test('invalidated extension storage get/set stops the old collector without a rescheduled loop',async()=>{
   for(const target of ['get','set']){
     const f=await fixture();assert.equal(f.timers.size,1);

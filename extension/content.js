@@ -247,7 +247,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes.enabled) {
     enabled = changes.enabled.newValue === true;
-    if (!running) schedule();
+    if (!running) {
+      if(enabled){lastCycleAt=-Infinity;void cycle(true);}else schedule();
+    }
   }
 });
 chrome.runtime.onMessage?.addListener((message,sender,reply)=>{

@@ -141,12 +141,12 @@ async function harness(options = {}) {
 
 test('actual popup activation handler coalesces overlapping clicks and reuses owned tabs', async () => {
   const f = await harness();
-  await Promise.all([f.click('activate'), f.click('activate')]);
+  await Promise.all([f.click('toggleObservations'), f.click('toggleObservations')]);
   assert.equal(f.created.length, 2);
   assert.deepEqual(f.created.map(value => value.url), [
     'https://robinhood.com/prediction-markets', 'https://robinhood.com/crypto/BTC',
   ]);
-  await f.click('activate');
+  await f.click('toggleObservations');await f.click('toggleObservations');
   assert.equal(f.created.length, 2);
   assert.equal(f.state.enabled, true);
 });
@@ -154,7 +154,7 @@ test('actual popup activation handler coalesces overlapping clicks and reuses ow
 test('Stop wins while actual activation handler waits for tab creation', async () => {
   const createGate = deferred();
   const f = await harness({createGate});
-  const activation = f.click('activate');
+  const activation = f.click('toggleObservations');
   await f.flush();
   assert.equal(f.created.length, 1);
   await f.click('stop');
@@ -168,7 +168,7 @@ test('Stop wins while actual activation handler waits for tab creation', async (
 test('Stop wins while actual activation handler waits for companion response', async () => {
   const startGate = deferred();
   const f = await harness({startGate});
-  const activation = f.click('activate');
+  const activation = f.click('toggleObservations');
   await f.flush();
   assert.equal(f.commands[0].active, true);
   await f.click('stop');
@@ -240,7 +240,7 @@ test('render independently expires cached BUY and hides it on changed local data
   assert.match(f.elements.get('signal').textContent,/WAIT/);
   assert.equal(f.elements.get('strengthMeter').hidden,false);
   assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
-  assert.equal(f.elements.get('limit').textContent,'85¢');
+  assert.equal(f.elements.get('noMaximum').textContent,'85¢');
   assert.match(f.elements.get('estimateState').textContent,/provider unavailable/);
 });
 
@@ -303,7 +303,7 @@ test('settings hydrates actual config, preserves focused and unsaved input, and 
 test('missing provider prioritizes observations and options shows actual disconnected state',async()=>{
   const f=await harness({panel:true,offlineSnapshot:true});
   assert.equal(f.elements.get('recommendationCard').style.order,'0');
-  assert.equal(f.elements.get('limit').textContent,'—');
+  assert.equal(f.elements.get('yesMaximum').textContent,'—');
   assert.equal(f.elements.get('jevStatus').textContent,'Unavailable');
   const settings=await harness({settings:true,offlineSnapshot:true});
   assert.match(settings.elements.get('sessionState').textContent,/unverified/);
@@ -350,18 +350,17 @@ function estimateFixture() {
 
 test('last estimate keeps its three original targets across changed inputs, expiry, Stop and missing opposite quotes',async()=>{
   const options=estimateFixture(),f=await harness({...options,panel:true});
-  assert.equal(f.elements.get('targetLow').textContent,'57¢');assert.equal(f.elements.get('targetPreferred').textContent,'58¢');
-  assert.equal(f.elements.get('limit').textContent,'59¢');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');
+  assert.equal(f.elements.get('yesMinimum').textContent,'57¢');assert.equal(f.elements.get('yesRecommended').textContent,'58¢');
+  assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');
   assert.match(f.elements.get('estimateQuote').textContent,/-28¢/);assert.match(f.elements.get('estimateState').textContent,/ask above maximum/);
   await f.setStorage({spot:{...options.state.spot,price:'$63,900.00'}});
   assert.match(f.elements.get('estimateState').textContent,/inputs changed/);
-  assert.equal(f.elements.get('limit').textContent,'59¢');assert.equal(f.elements.get('recommendationCard').style.order,'0');
+  assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('recommendationCard').style.order,'0');
   f.setNow(options.now+31000);f.render();assert.match(f.elements.get('estimateState').textContent,/expired/);
-  assert.equal(f.elements.get('targetPreferred').textContent,'58¢');assert.match(f.elements.get('proposalStatus').textContent,/historical/);
+  assert.equal(f.elements.get('yesRecommended').textContent,'58¢');assert.match(f.elements.get('proposalStatus').textContent,/historical/);
   await f.click('toggleJev');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');assert.match(f.elements.get('signal').textContent,/Stopped — waiting for Jev/);
-  f.elements.get('proposalSide').value='NO';f.elements.get('proposalSide').handlers.change();
-  assert.equal(f.elements.get('limit').textContent,'31¢');assert.equal(f.elements.get('targetPreferred').textContent,'—');
-  assert.equal(f.elements.get('targetLow').textContent,'—');
+  assert.equal(f.elements.get('noMaximum').textContent,'31¢');assert.equal(f.elements.get('noRecommended').textContent,'—');
+  assert.equal(f.elements.get('noMinimum').textContent,'—');assert.equal(f.html.includes('id="proposalSide"'),false);
 });
 
 test('inline Settings uses one panel loop; stopping observations stops Jev and starting Jev restarts observations',async()=>{
@@ -370,7 +369,7 @@ test('inline Settings uses one panel loop; stopping observations stops Jev and s
   f.edit('providerInterval','9');await f.click('saveProviderSettings');
   assert.equal(f.providerRequests.at(-1).body.intervalSeconds,9);
   assert.equal(f.intervals.length,1);assert.equal(f.optionsOpened.length,0);
-  await f.click('pauseObserver');assert.equal(f.state.enabled,false);
+  await f.click('toggleObservations');assert.equal(f.state.enabled,false);
   assert.equal(f.commands.at(-1).active,false);
   assert.equal(f.providerRequests.find(value=>value.url.endsWith('/control')).body.action,'stop');
   const before=f.modelTicks();f.render();await f.flush();assert.equal(f.modelTicks(),before);
@@ -380,7 +379,7 @@ test('inline Settings uses one panel loop; stopping observations stops Jev and s
 
 test('legacy companion receives Stop for both and no provider ticks run while observations are stopped',async()=>{
   const f=await harness({panel:true,legacyCompanion:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running'}});
-  await f.click('pauseObserver');assert.equal(f.commands.length,1);assert.equal(f.commands[0].active,false);
+  await f.click('toggleObservations');assert.equal(f.commands.length,1);assert.equal(f.commands[0].active,false);
   assert.match(f.elements.get('observerControlStatus').textContent,/Jev is stopped too/);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
   assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
@@ -391,30 +390,30 @@ test('legacy companion receives Stop for both and no provider ticks run while ob
 
 test('prominent overview toggles implement the four explicit observation/Jev transitions',async()=>{
   const f=await harness({panel:true,state:{enabled:false},providerStatus:{configured:true,running:false}});
-  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev');
+  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
   assert.equal(f.elements.get('toggleObservations').textContent,'Start observations');
   assert.equal(f.elements.get('recommendationTitle').textContent,'Stopped — waiting for Jev');
   await f.click('toggleObservations');assert.equal(f.state.enabled,true);
   assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
-  await f.click('toggleJev');assert.equal(f.elements.get('toggleJev').textContent,'Stop Jev');
+  await f.click('toggleJev');assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
   await f.click('toggleJev');assert.equal(f.state.enabled,true);
-  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev');
+  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
   await f.click('toggleJev');await f.click('toggleObservations');
-  assert.equal(f.state.enabled,false);assert.equal(f.elements.get('toggleJev').textContent,'Start Jev');
+  assert.equal(f.state.enabled,false);assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
   assert.equal(f.elements.get('signal').textContent,'Stopped — waiting for Jev');
 });
 
 test('Stop Jev cancels a queued Start while leaving observation activation available for history',async()=>{
   const createGate=deferred();const f=await harness({panel:true,createGate,state:{enabled:false},providerStatus:{configured:true}});
   const starting=f.click('toggleJev');await f.flush();
-  assert.equal(f.created.length,1);assert.equal(f.elements.get('toggleJev').textContent,'Stop Jev');
+  assert.equal(f.created.length,1);assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
   await f.click('toggleJev');createGate.resolve();await starting;
   assert.equal(f.state.enabled,true);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
 });
 
 test('Stop observations prevents a queued Jev Start and incomplete activation from reviving either',async()=>{
   const createGate=deferred();const f=await harness({panel:true,createGate,state:{enabled:false},providerStatus:{configured:true}});
-  const starting=f.click('toggleJev');await f.flush();await f.click('toggleObservations');
+  const starting=f.click('toggleJev');await f.flush();await f.click('stop');
   createGate.resolve();await starting;
   assert.equal(f.state.enabled,false);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
 });
@@ -423,7 +422,7 @@ test('reopening with a running provider but stopped observations reconciles to s
   const f=await harness({panel:true,state:{enabled:false},providerStatus:{configured:true,running:true}});
   await f.flush();assert.equal(f.modelTicks(),0);
   assert.equal(f.providerRequests.find(value=>value.url.endsWith('/control')).body.action,'stop');
-  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev');
+  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
 });
 
 test('a late Start response cannot undo the overview Stop button',async()=>{
@@ -431,7 +430,7 @@ test('a late Start response cannot undo the overview Stop button',async()=>{
   const starting=f.click('toggleJev');await f.flush();await f.click('toggleJev');
   providerStartGate.resolve();await starting;
   assert.equal(f.elements.get('signal').textContent,'Stopped — waiting for Jev');
-  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev');assert.equal(f.state.enabled,true);
+  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');assert.equal(f.state.enabled,true);
 });
 
 test('an unconfirmed Stop never claims success or resumes model requests from a stale running readback',async()=>{
@@ -452,16 +451,16 @@ test('both failed Stop transports leave observer text unconfirmed without claimi
 
 test('a new Start after canceled activation starts fresh rather than reusing the canceled task',async()=>{
   const createGate=deferred(),f=await harness({panel:true,createGate,state:{enabled:false},providerStatus:{configured:true}});
-  const first=f.click('toggleJev');await f.flush();await f.click('toggleObservations');
+  const first=f.click('toggleJev');await f.flush();await f.click('stop');
   const newest=f.click('toggleJev');await f.flush();createGate.resolve();await Promise.all([first,newest]);
   assert.equal(f.state.enabled,true);assert.equal(f.providerRequests.filter(value=>value.body.action==='start').length,1);
-  assert.equal(f.elements.get('toggleJev').textContent,'Stop Jev');
+  assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
 });
 
 test('a later observation Stop cancels a fresh Start waiting for an earlier canceled activation',async()=>{
   const createGate=deferred(),f=await harness({panel:true,createGate,state:{enabled:false},providerStatus:{configured:true}});
-  const first=f.click('toggleJev');await f.flush();await f.click('toggleObservations');
-  const newest=f.click('toggleJev');await f.flush();await f.click('toggleObservations');
+  const first=f.click('toggleJev');await f.flush();await f.click('stop');
+  const newest=f.click('toggleJev');await f.flush();await f.click('stop');
   createGate.resolve();await Promise.all([first,newest]);
   assert.equal(f.state.enabled,false);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
 });
@@ -500,4 +499,18 @@ test('a nonreplying panel bridge times out without permanently blocking status r
   assert.match(f.elements.get('bridgeStatus').textContent,/Tab check timed out/);
   f.render();await f.flush();assert.equal(f.panelMessages.length,2);
   f.fireTimeout(4500);await f.flush();assert.equal(f.modelTicks(),0);
+});
+
+test('pending overview observation actions ignore repeated toggles and preserve recovery attempts on restart',async()=>{
+  const createGate=deferred(),recovery={reloads:2,lastReloadAt:123,controlAttempted:true};
+  const f=await harness({panel:true,createGate,state:{enabled:false,collectorRecovery:recovery}});
+  const starting=f.click('toggleObservations');await f.flush();
+  assert.equal(f.elements.get('toggleObservations').disabled,true);
+  assert.equal(f.elements.get('toggleObservations').textContent,'Starting observations…');
+  await f.click('toggleObservations');assert.equal(f.commands.some(command=>!command.active),false);
+  createGate.resolve();await starting;
+  assert.equal(f.state.enabled,true);assert.deepEqual(f.state.collectorRecovery,recovery);
+  assert.equal(f.elements.get('toggleObservations').textContent,'Pause observations');
+  assert.equal(f.elements.get('toggleObservations').disabled,false);
+  assert.equal(f.html.includes('id="activate"'),false);assert.equal(f.html.includes('id="pauseObserver"'),false);
 });

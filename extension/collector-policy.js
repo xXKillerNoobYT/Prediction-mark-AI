@@ -12,19 +12,20 @@
     const current = verified && now >= start && now < end;
     const expired = verified && now >= end;
     const oldCutoff = state?.cutoff;
+    const transitioned = current && ((Number.isFinite(state?.windowEnd) && start>=state.windowEnd)
+      || (Number.isFinite(oldCutoff) && start>=oldCutoff));
     const destinationVerified = current && (!oldCutoff || start >= oldCutoff);
+    const initial={startedAt:now,lastProgressAt:now,lastReloadAt:null,reloads:0,cutoff:null,controlAttempted:false,windowEnd:verified?end:null};
     if (destinationVerified && input.usableQuote) {
+      const observed={...(transitioned?initial:state||initial),lastProgressAt:now,windowEnd:end};
       return {
         action:'OBSERVE', status:end - now <= 60000 ? 'burst' : 'observing',
         delayMs:end - now <= 60000 ? 1000 : normalMs,
-        state:{startedAt:now, lastProgressAt:now, lastReloadAt:null, reloads:0,
-          cutoff:null, controlAttempted:false},
+        state:observed,
       };
     }
-    const next = {...((destinationVerified && oldCutoff ? null : state) || {
-      startedAt:now, lastProgressAt:now, lastReloadAt:null, reloads:0,
-      cutoff:null, controlAttempted:false,
-    })};
+    const next = {...(transitioned?initial:state||initial)};
+    if(verified&&!Number.isFinite(next.windowEnd))next.windowEnd=end;
     if (expired && !next.cutoff) {
       next.cutoff = end;
       next.startedAt = end;
@@ -45,7 +46,8 @@
     if (input.progress) next.lastProgressAt = now;
     const cooldownFrom = Math.max(next.lastProgressAt,
       Number.isFinite(next.lastReloadAt) ? next.lastReloadAt : -Infinity);
-    if (now - cooldownFrom >= 15000) {
+    const reloadCooldown=60000*Math.pow(2,Math.min(next.reloads,2));
+    if (now - cooldownFrom >= reloadCooldown) {
       next.reloads += 1;
       next.lastReloadAt = now;
       return {action:'RELOAD', status:'recovering', delayMs, state:next};

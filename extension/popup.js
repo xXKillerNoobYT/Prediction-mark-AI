@@ -19,7 +19,8 @@ if (globalThis.chrome?.storage) {
   let providerBusy = false;
   let lastProviderTickAt = -Infinity;
   let captureStatus = '';
-  let estimateSide = null;
+  let observationAction = null;
+  let observationActionId = 0;
   let jevControlError = '';
   let pendingJevAction = null;
   let activationTask = null;
@@ -82,8 +83,7 @@ if (globalThis.chrome?.storage) {
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
-    const side = estimateSide || issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
-    if (byId('proposalSide')) byId('proposalSide').value=side;
+    const side = issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
     const target = estimate?.targets?.[side];
     const cents = value => Number.isFinite(value) ? `${Number(value.toFixed(2))}¢` : '—';
     const states=[];
@@ -114,12 +114,16 @@ if (globalThis.chrome?.storage) {
       :pendingJevAction==='start'?'Starting Jev…':null;
     setText('recommendationTitle', pendingLabel ? pendingLabel
       : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : rec?.action || (issued ? 'WAIT' : 'No prediction'));
-    setText('toggleJev',pendingJevAction==='start'||providerStatus?.running ? 'Stop Jev' : 'Start Jev');
-    setText('toggleObservations',state.enabled===true||activating ? 'Stop observations' : 'Start observations');
-    setText('limit', cents(target?.maximumCents));
-    setText('targetLow', cents(target?.lowOfferCents));
-    setText('targetPreferred', cents(target?.preferredCents));
-    setText('proposalLimit', cents(target?.preferredCents));
+    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : 'Start Jev recommendations');
+    if(byId('toggleJev'))byId('toggleJev').disabled=pendingJevAction==='stop'||pendingJevAction==='disconnect';
+    setText('toggleObservations',observationAction==='start'?'Starting observations…':observationAction==='stop'?'Pausing observations…':state.enabled===true?'Pause observations':'Start observations');
+    if(byId('toggleObservations'))byId('toggleObservations').disabled=!!observationAction;
+    for(const viewSide of ['YES','NO']){
+      const prices=estimate?.targets?.[viewSide],prefix=viewSide.toLowerCase();
+      setText(prefix+'Minimum',cents(prices?.lowOfferCents));setText(prefix+'Recommended',cents(prices?.preferredCents));setText(prefix+'Maximum',cents(prices?.maximumCents));
+      setText(prefix+'EstimateAge',prices?.observedAt?`Original quote ${prices.observedAt}${prices.freshAtInput?'':' · stale at input'}`:'Original quote unknown');
+    }
+    setText('proposalLimit',rec?.action?.startsWith('BUY')?cents(estimate?.targets?.[rec.side || rec.action.split(' ')[1]]?.preferredCents):'—');
     setText('strengthNumber', estimate ? `${estimate.strength}/10` : '—');
     setText('estimateState', estimate ? `Last estimate · ${states.length?states.join(' · '):'current inputs match'} · ${estimate.inputAsOf}` : 'No original estimate available');
     setText('estimateQuote', estimate ? `${side} quote observed ${target?.observedAt || 'at an unknown time'}: bid ${cents(target?.observedBidCents)}, ask ${cents(target?.observedAskCents)}; ${target?.freshAtInput===false?'stale at forecast input; offers unavailable.':`scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
@@ -399,7 +403,6 @@ if (globalThis.chrome?.storage) {
   on('observationsTab','click',()=>showTab('observations'));
   on('executionsTab','click',()=>showTab('executions'));
   on('activityTab','click',()=>showTab('activity'));
-  on('proposalSide','change',()=>{estimateSide=byId('proposalSide').value;render();});
 
   on('exportJsonl','click', () => saveExport('jsonl'));
   on('exportCsv','click', () => saveExport('csv'));
@@ -419,8 +422,8 @@ if (globalThis.chrome?.storage) {
   });
   on('startJev','click',()=>providerControl('start'));
   on('stopJev','click',()=>providerControl('stop'));
-  on('toggleJev','click',()=>providerControl(pendingJevAction==='start'||providerStatus?.running?'stop':'start'));
-  on('toggleObservations','click',()=>state.enabled===true||activating?stopObservations():startObservations());
+  on('toggleJev','click',()=>{if(pendingJevAction==='stop'||pendingJevAction==='disconnect')return;return providerControl(pendingJevAction==='start'||providerStatus?.running?'stop':'start');});
+  on('toggleObservations','click',()=>{if(observationAction)return;return state.enabled===true?stopObservations():startObservations();});
   on('settingsStartJev','click',()=>providerControl('start'));
   on('settingsStopJev','click',()=>providerControl('stop'));
   on('disconnectJev','click',()=>providerControl('disconnect'));
@@ -472,13 +475,16 @@ if (globalThis.chrome?.storage) {
     setText('intervalStatus', `Saved ${value}s.`);
   });
   async function stopObservations() {
+    const actionId=++observationActionId;observationAction='stop';
     activationGeneration++;
     observationStopGeneration++;
     const id = commandId();
     const stopping=providerControl('stop');
-    await chrome.storage.local.set({enabled:false, collectorCommandId:id});
-    await notifyCollector(false, id);
-    await stopping;
+    try {
+      await chrome.storage.local.set({enabled:false, collectorCommandId:id});
+      await notifyCollector(false, id);
+      await stopping;
+    } finally {if(actionId===observationActionId)observationAction=null;render();}
   }
   on('stop','click',stopObservations);
   on('pauseObserver','click',stopObservations);
@@ -503,6 +509,7 @@ if (globalThis.chrome?.storage) {
     const generation = ++activationGeneration;
     const id = commandId();
     activating = true;
+    const actionId=++observationActionId;observationAction='start';
     if (byId('activate')) byId('activate').disabled = true;
     render();
     try {
@@ -530,7 +537,7 @@ if (globalThis.chrome?.storage) {
       const spotTabId = await ensureTab(current.spotTabId, 'https://robinhood.com/crypto/BTC');
       await chrome.storage.local.set({spotTabId});
       if (generation !== activationGeneration) return;
-      await chrome.storage.local.remove(['rolloverPending', 'collectorRecovery']);
+      await chrome.storage.local.remove(['rolloverPending']);
       if (generation !== activationGeneration) return;
       await notifyCollector(true, id);
       if (generation !== activationGeneration) return;
@@ -538,6 +545,7 @@ if (globalThis.chrome?.storage) {
       if (generation !== activationGeneration) await chrome.storage.local.set({enabled:false});
     } finally {
       activating = false;
+      if(actionId===observationActionId)observationAction=null;
       if (byId('activate')) byId('activate').disabled = false;
       render();
     }
