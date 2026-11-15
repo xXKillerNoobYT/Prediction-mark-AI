@@ -83,7 +83,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
-        logDestination:logFile,logArchive:archiveMetadata,capabilities:{independentObserverPause:true}, providerState:provider.status().state});
+        logDestination:logFile,logArchive:archiveMetadata,capabilities:{observerStopStopsJev:true}, providerState:provider.status().state});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
@@ -147,8 +147,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
               return reply(409, {error:'command ID required'});
             }
             collectorStopped = !incoming.active;
-            if (collectorStopped && incoming.stopProvider!==false) provider.stop();
-            else if (collectorStopped) provider.pauseForObservation();
+            if (collectorStopped) provider.stop();
             collectorPhase = collectorStopped ? 'stopped' : 'waiting';
           } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed'].includes(incoming?.status)) {
             if (!collectorStopped) collectorPhase = incoming.status;

@@ -142,7 +142,7 @@ test('reason codes explain current WAIT without loosening model, quote, strength
   assert.equal(blocked.action,'WAIT');assert.ok(blocked.reasonCodes.includes('incomplete'));assert.ok(blocked.reasonCodes.includes('missing_quotes'));
 });
 
-test('observer pause cancels a late forecast and hides BUY while retaining Jev key/running intent',async()=>{
+test('stopping observations cancels a late forecast, stops Jev and retains its key and historical estimate',async()=>{
   let now=BASE,stopped=false,calls=0,resolve,signal;
   const f=original(),o=f.inputObservation,records=[];
   const history=createHistory();history.ingest({type:'observation',at:o.observedAt,evidenceReceivedAt:o.observedAt,observation:o});
@@ -154,12 +154,12 @@ test('observer pause cancels a late forecast and hides BUY while retaining Jev k
   assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(s.status().recommendation.action,'BUY YES');
   const estimateBefore=JSON.stringify(s.status().estimate);
   now+=5000;const pending=s.tick();assert.equal(calls,2);
-  stopped=true;s.pauseForObservation();
-  const paused=s.status();assert.equal(paused.configured,true);assert.equal(paused.running,true);
-  assert.equal(paused.state,'waiting_for_current_data');assert.equal(paused.recommendation,null);
+  stopped=true;s.stop();
+  const paused=s.status();assert.equal(paused.configured,true);assert.equal(paused.running,false);
+  assert.equal(paused.state,'configured_stopped');assert.equal(paused.recommendation,null);
   assert.equal(signal.aborted,true);assert.equal(JSON.stringify(paused.estimate),estimateBefore);
   resolve(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');assert.equal(records.length,1);
-  now+=5000;assert.equal((await s.tick()).status,'waiting_for_current_data');assert.equal(calls,2);
+  now+=5000;assert.equal((await s.tick()).status,'not_started');assert.equal(calls,2);
   s.control({action:'stop',commandId:3});assert.equal(s.status().running,false);assert.equal(s.status().configured,true);
 });
 

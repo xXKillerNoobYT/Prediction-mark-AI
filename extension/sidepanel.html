@@ -4,7 +4,7 @@
 <body data-surface="panel">
 <main class="panel">
   <header class="top"><div class="brand"><img class="brand-mark" src="icons/activity.svg" alt=""><div><h1>jev<span>.</span></h1><p class="subtitle">Bitcoin market assistant</p></div></div><span class="pill">READ ONLY</span></header>
-  <div class="engines"><div class="engine"><strong>Observations</strong><small id="observationStatus">Not started</small></div><div class="engine"><strong>Jev</strong><small id="jevStatus">Checking connection</small></div></div>
+  <div class="engines"><div class="engine"><span><strong>Observations</strong><small id="observationStatus">Not started</small></span><button id="toggleObservations">Start observations</button></div><div class="engine"><span><strong>Jev</strong><small id="jevStatus">Checking connection</small></span><button id="toggleJev">Start Jev</button></div></div>
   <nav class="tabs" aria-label="Assistant sections"><button id="overviewTab" aria-selected="true">Predictions</button><button id="observationsTab" aria-selected="false">Observations</button><button id="executionsTab" aria-selected="false">Executions</button><button id="openSettings" aria-selected="false">Settings</button><button id="activityTab" aria-selected="false">Activity</button></nav>
   <div id="summary" class="body">
     <div class="market-row"><div><p class="eyebrow">BTC · 15 MIN</p><p id="event" class="market-title">Current event unavailable</p></div><span id="countdown" class="clock">—</span></div>
@@ -19,7 +19,7 @@
       </section>
   </div>
   <div id="overview" class="body">
-    <section class="section"><h2>Predictions</h2><p class="detail-copy">Start or pause Jev independently from observations.</p><div class="actions"><button id="startJev" class="primary">Start Jev</button><button id="stopJev">Pause Jev</button></div><p id="jevControlStatus" role="status" class="mini"></p></section>
+    <section class="section"><h2>Predictions</h2><p class="detail-copy">Starting Jev starts observations. Stopping Jev leaves observations collecting history.</p><div class="actions"><button id="startJev" class="primary">Start Jev</button><button id="stopJev">Pause Jev</button></div><p id="jevControlStatus" role="status" class="mini"></p></section>
     <section class="section"><h2>Analysis proposal</h2><div class="row"><span class="label">One contract · recommended limit</span><strong id="proposalLimit" class="preferred-text">—</strong></div><p id="proposalStatus" class="detail-copy">No eligible current proposal.</p><p class="mini">Extension preview only. The green target does not mean an entry is eligible.</p></section>
     <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
     <button id="openCompact">Compact view</button><p id="cadenceMode" class="mini">Keep the side panel visible for regular updates.</p><p class="notice">Experimental, uncalibrated estimates. BTC context is not the contract settlement feed.</p>
@@ -31,7 +31,7 @@
         <div class="row"><span class="label">Contract target</span><strong id="targetPrice">Unavailable</strong></div><p id="quote" class="mini">Selected quote unavailable</p><p id="observed" class="mini">Observation unavailable</p>
         <details class="details"><summary>Window, sources &amp; missing data</summary><p id="window" class="detail-copy">Verified UTC window unavailable</p><p id="eventUrl" class="path detail-copy">Event URL unavailable</p><p id="legendStatus" class="detail-copy">Legend fields unavailable</p><p id="missing" class="detail-copy">Missing public fields: unknown</p></details>
       </section>
-    <div class="actions"><button id="activate" class="primary">Start observations</button><button id="pauseObserver">Pause observations</button></div><p id="observerControlStatus" class="mini">Pausing observations keeps Jev's requested session state; it waits for fresh inputs. Pause all stops both.</p>
+    <div class="actions"><button id="activate" class="primary">Start observations</button><button id="pauseObserver">Pause observations</button></div><p id="observerControlStatus" class="mini">Stopping observations also stops Jev. Starting observations alone does not start Jev.</p>
   </div>
   <div id="executionsPane" class="body" hidden><section class="section"><div class="section-head"><h2>Executions</h2><span class="pill">PLANNED</span></div><p class="detail-copy">Order submission and execution are unavailable. No orders are placed by these controls.</p><fieldset disabled><legend class="label">Unavailable</legend><button>Submit order</button><button>Cancel order</button></fieldset></section></div>
   <div id="settingsPane" class="body" hidden><button id="openOptionsShortcut">Open Settings pop-out</button>

@@ -40,3 +40,19 @@ test('real CLI entry point starts without circular-dependency warnings on an iso
   assert.match(result.stdout,/Collector companion/);
   assert.doesNotMatch(result.stderr,/circular|Warning|parseDecision/);
 });
+
+test('collector Stop always stops Jev even when an older client requests preserved running intent',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'coupled-stop-')),id='h'.repeat(32);let calls=0;
+  const server=createServer({extensionId:id,logFile:path.join(dir,'log'),fetchImpl:async()=>{calls++;throw Error('no model call');}});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const base='http://127.0.0.1:'+server.address().port;
+  const post=async(route,body)=>(await fetch(base+route,{method:'POST',headers:{Origin:'chrome-extension://'+id,
+    'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)})).json();
+  await post('/provider/key',{key:'fake-stop-test-key',commandId:1});
+  assert.equal((await post('/provider/control',{action:'start',commandId:2})).running,true);
+  await post('/collector',{active:false,commandId:3,stopProvider:false});
+  const status=await(await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
+  assert.equal(status.running,false);assert.equal(status.configured,true);
+  assert.equal((await post('/provider/tick',{})).status,'not_started');assert.equal(calls,0);
+});

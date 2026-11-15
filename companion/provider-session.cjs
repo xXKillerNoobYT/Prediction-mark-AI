@@ -95,10 +95,6 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     return status();
   }
   function stop() { cancel(); running = false; state = key ? 'configured_stopped' : 'not_connected'; }
-  function pauseForObservation() {
-    cancel();
-    if (running) state = 'waiting_for_current_data';
-  }
   function updateSettings(body) {
     if (!Number.isInteger(body.intervalSeconds) || body.intervalSeconds < 1 || body.intervalSeconds > 60
       || typeof body.screenshotEnabled !== 'boolean' || !Number.isInteger(body.missingScanThreshold)
@@ -197,6 +193,6 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       clearTimeout(timeout); if (controller === active) controller = null; busy = false;
     }
   }
-  return {configure, control, stop, pauseForObservation, updateSettings, status, tick, acceptImage, reconcileContext};
+  return {configure, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
 }
 module.exports = {createProviderSession};

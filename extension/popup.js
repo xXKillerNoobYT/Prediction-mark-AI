@@ -21,6 +21,11 @@ if (globalThis.chrome?.storage) {
   let captureStatus = '';
   let estimateSide = null;
   let jevControlError = '';
+  let pendingJevAction = null;
+  let activationTask = null;
+  let stateLoaded = false;
+  let dependencyStopping = false;
+  let stopRequested = false;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -29,6 +34,11 @@ if (globalThis.chrome?.storage) {
   const cancelCapture = () => {void chrome.runtime.sendMessage({type:'cancelCapture'}).catch(()=>{});};
   function acceptProviderStatus(value) {
     providerStatus=value;providerReachable=true;providerCheckedAt=Date.now();
+  }
+  async function reconcileDependency() {
+    if (!stateLoaded || dependencyStopping || state.enabled===true || !providerStatus?.running || pendingJevAction==='start') return;
+    dependencyStopping=true;
+    try {await providerControl('stop');} finally {dependencyStopping=false;}
   }
   function commandId() {
     lastCommandId = Math.max(Date.now(), lastCommandId, state.collectorCommandId || 0) + 1;
@@ -64,7 +74,7 @@ if (globalThis.chrome?.storage) {
     const issued = providerStatus?.lastForecast;
     const localMatch = issued && issued.roundKey === observation?.roundKey
       && issued.inputFingerprint === PublicRecords.marketFingerprint(observation,status.spotContext);
-    const valid = state.enabled === true && providerStatus?.running && providerStatus?.configured
+    const valid = !stopRequested && state.enabled === true && providerStatus?.running && providerStatus?.configured
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.usable
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
@@ -95,7 +105,11 @@ if (globalThis.chrome?.storage) {
     const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
     const card = byId('recommendationCard');
     if (card) card.style.order = '0';
-    setText('recommendationTitle', rec?.action || (issued ? 'WAIT' : 'No prediction'));
+    const stopped = currentProvider && providerStatus?.running===false;
+    setText('recommendationTitle', pendingJevAction==='stop' ? 'Stopping Jev…'
+      : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : rec?.action || (issued ? 'WAIT' : 'No prediction'));
+    setText('toggleJev',pendingJevAction==='start'||providerStatus?.running ? 'Stop Jev' : 'Start Jev');
+    setText('toggleObservations',state.enabled===true||activating ? 'Stop observations' : 'Start observations');
     setText('limit', cents(target?.maximumCents));
     setText('targetLow', cents(target?.lowOfferCents));
     setText('targetPreferred', cents(target?.preferredCents));
@@ -105,9 +119,8 @@ if (globalThis.chrome?.storage) {
     setText('estimateQuote', estimate ? `${side} at issuance: bid ${cents(target?.observedBidCents)}, ask ${cents(target?.observedAskCents)}; scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
-    setText('observerControlStatus',state.enabled===false && !companion?.capabilities?.independentObserverPause
-      ? 'Observations paused locally. No new Jev requests from this panel; an in-flight analysis may finish. Shared pause readback needs a companion update.'
-      : state.enabled===false ? 'Observations paused. Jev waits for fresh inputs.' : 'Observation and Jev controls are independent.');
+    setText('observerControlStatus',state.enabled===false ? 'Observations stopped. Jev is stopped too.'
+      : 'Observations can collect history while Jev is stopped.');
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? `${status.status} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
@@ -124,7 +137,10 @@ if (globalThis.chrome?.storage) {
     hydrateSettings();
     const recommendedSide = rec?.side || rec?.action?.split(' ')[1];
     const recommendedTarget = estimate?.targets?.[recommendedSide]?.preferredCents;
-    setText('signal', rec ? rec.action.startsWith('BUY ')
+    setText('signal', pendingJevAction==='stop' ? 'Stopping Jev; no new requests from this panel.'
+      : stopped ? 'Stopped — waiting for Jev'
+      : stopRequested ? 'Stop not confirmed; new requests are blocked in this panel.'
+      : rec ? rec.action.startsWith('BUY ')
       ? `${rec.action} · recommended target ${cents(recommendedTarget)} · ${rec.strength}/10`
       : 'WAIT · no eligible entry'
       : providerStatus?.lastForecast ? 'WAIT · forecast stopped, stale, or changed' : 'No prediction');
@@ -217,6 +233,7 @@ if (globalThis.chrome?.storage) {
       companionCheckedAt = new Date().toISOString();
       refreshing = false;
       render();
+      void reconcileDependency();
     }
   }
 
@@ -230,12 +247,23 @@ if (globalThis.chrome?.storage) {
   }
   async function providerControl(action) {
     const generation = ++providerGeneration;
+    pendingJevAction=action;
+    stopRequested=action!=='start';
     jevControlError='';
     cancelCapture();
     if (action === 'disconnect' && byId('apiKey')) byId('apiKey').value = '';
     if (action !== 'start' && providerStatus) providerStatus = {...providerStatus,running:false,recommendation:null};
     render();
     try {
+      if (action==='start') {
+        const current=await chrome.storage.local.get('enabled');
+        if (current.enabled!==true) await startObservations();
+        if (generation!==providerGeneration) return;
+        const ready=await chrome.storage.local.get('enabled');
+        if (generation!==providerGeneration) return;
+        if (ready.enabled!==true) throw Error('observations did not start');
+        state.enabled=true;
+      }
       const value = await providerPost('/provider/control',{action,commandId:commandId()});
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
@@ -243,6 +271,8 @@ if (globalThis.chrome?.storage) {
     } catch {
       providerReachable=false;jevControlError='Jev control unavailable; refresh connection status.';
       setText('keyStatus','Jev control unavailable; no key echoed.');render();
+    } finally {
+      if (generation===providerGeneration) {pendingJevAction=null;render();}
     }
   }
   async function visiblePanelTick() {
@@ -251,7 +281,7 @@ if (globalThis.chrome?.storage) {
     try { await chrome.runtime.sendMessage({type:'panelTick'}); }
     catch {} finally { panelBusy = false; }
     const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds)*1000;
-    if (state.enabled===true && providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
+    if (!stopRequested && state.enabled===true && providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
       providerBusy = true;
       lastProviderTickAt = Date.now();
       try {
@@ -267,12 +297,12 @@ if (globalThis.chrome?.storage) {
     await refreshCompanion();
   }
 
-  async function notifyCollector(active, id, stopProvider = true) {
+  async function notifyCollector(active, id) {
     try {
       const response = await fetch('http://127.0.0.1:8765/collector', {
         method:'POST',
         headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
-        body:JSON.stringify({active, commandId:id,stopProvider}), signal:AbortSignal.timeout(3000),
+        body:JSON.stringify({active, commandId:id}), signal:AbortSignal.timeout(3000),
       });
       if (!response.ok) throw Error('unavailable');
     } catch {
@@ -309,12 +339,15 @@ if (globalThis.chrome?.storage) {
 
   chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId']).then(value => {
     state = value;
+    stateLoaded=true;
     render();
+    void reconcileDependency();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const [key, value] of Object.entries(changes)) state[key] = value.newValue;
     render();
+    if (changes.enabled) void reconcileDependency();
     if (changes.logStatus) void refreshCompanion();
   });
   if (!isSettings) setInterval(()=>{ render(); void visiblePanelTick(); }, 1000);
@@ -360,6 +393,8 @@ if (globalThis.chrome?.storage) {
   });
   on('startJev','click',()=>providerControl('start'));
   on('stopJev','click',()=>providerControl('stop'));
+  on('toggleJev','click',()=>providerControl(pendingJevAction==='start'||providerStatus?.running?'stop':'start'));
+  on('toggleObservations','click',()=>state.enabled===true||activating?stopObservations():startObservations());
   on('settingsStartJev','click',()=>providerControl('start'));
   on('settingsStopJev','click',()=>providerControl('stop'));
   on('disconnectJev','click',()=>providerControl('disconnect'));
@@ -410,26 +445,28 @@ if (globalThis.chrome?.storage) {
     dirtyInputs.delete('interval');
     setText('intervalStatus', `Saved ${value}s.`);
   });
-  on('stop','click', async () => {
+  async function stopObservations() {
     activationGeneration++;
     const id = commandId();
+    const stopping=providerControl('stop');
     await chrome.storage.local.set({enabled:false, collectorCommandId:id});
     await notifyCollector(false, id);
-    await providerControl('stop');
-  });
-  on('pauseObserver','click',async()=>{
-    activationGeneration++;cancelCapture();
-    const id=commandId();
-    await chrome.storage.local.set({enabled:false,collectorCommandId:id});
-    if (companion?.capabilities?.independentObserverPause) await notifyCollector(false,id,false);
-    await refreshCompanion();
-  });
-  on('activate','click', async () => {
+    await stopping;
+  }
+  on('stop','click',stopObservations);
+  on('pauseObserver','click',stopObservations);
+  async function startObservations() {
+    if (activationTask) return activationTask;
+    activationTask=activateObservations();
+    try {return await activationTask;} finally {activationTask=null;}
+  }
+  async function activateObservations() {
     if (activating) return;
     const generation = ++activationGeneration;
     const id = commandId();
     activating = true;
-    document.getElementById('activate').disabled = true;
+    if (byId('activate')) byId('activate').disabled = true;
+    render();
     try {
       const current = await chrome.storage.local.get(['eventTabId', 'spotTabId']);
       if (generation !== activationGeneration) return;
@@ -463,9 +500,11 @@ if (globalThis.chrome?.storage) {
       if (generation !== activationGeneration) await chrome.storage.local.set({enabled:false});
     } finally {
       activating = false;
-      document.getElementById('activate').disabled = false;
+      if (byId('activate')) byId('activate').disabled = false;
+      render();
     }
-  });
+  }
+  on('activate','click',startObservations);
 } else {
   for (const id of ['activate', 'stop', 'saveInterval', 'exportJsonl', 'exportCsv']) {
     const element = document.getElementById(id); if (element) element.disabled = true;
