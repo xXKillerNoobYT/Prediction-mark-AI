@@ -263,6 +263,26 @@ test('duplicate and changed-generation ticks are ignored within a connection',as
   f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});assert.equal(f.sockets.length,2);
 });
 
+test('failed lifecycle status writes do not escape as unhandled rejections or prevent reconnect collection',async()=>{
+  const f=worker(),save=f.chrome.storage.local.set,get=f.chrome.storage.local.get;
+  f.chrome.storage.local.set=async value=>{
+    if(value.observerConnection||Object.hasOwn(value,'jevRunning'))throw Error('No SW');
+    return save(value);
+  };
+  f.socket.close();await f.flush();
+  f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});
+  const socket=f.sockets.at(-1);socket.readyState=1;socket.onopen();await f.flush();
+  f.chrome.storage.local.get=async keys=>{
+    if(Array.isArray(keys)&&keys.length===1&&keys[0]==='eventTabId')throw Error('No SW');
+    return get(keys);
+  };
+  f.chrome.tabs.onUpdated.fire(1,{status:'loading'});await f.flush();
+  socket.onmessage({data:JSON.stringify({type:'collect',generation:'new-session',cycleId:1,at:iso(0),jevRunning:false})});
+  await f.flush();await f.flush();
+  assert.equal(socket.sent.at(-1).status,'received');assert.equal(f.state.observation.acquisition.generation,'new-session');
+  assert.deepEqual(f.writes.map(value=>value.type),['spot','observation']);
+});
+
 test('frozen tabs recover without focus changes and preserve the three-reload budget',async()=>{
   const f=worker();f.tabMap.set(1,{url:'https://robinhood.com/events/example',frozen:true});
   f.tick();await f.flush();assert.equal(f.reloads.length,0);assert.equal(f.state.collectorReadyCommandId,null);

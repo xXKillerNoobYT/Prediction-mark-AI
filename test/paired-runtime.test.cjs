@@ -68,7 +68,8 @@ async function harness(t,{allowForecast=false,onForecast=null}={}){
     }
     assert.fail('provider state did not reach the expected checkpoint');
   }
-  return {post,get,connect,until,requests,calls:()=>calls,now:()=>time,advance:ms=>{time+=ms;}};
+  return {post,get,connect,until,requests,calls:()=>calls,now:()=>time,advance:ms=>{time+=ms;},
+    records:()=>fs.readFileSync(path.join(dir,'records.jsonl'),'utf8').trim().split(/\r?\n/).map(JSON.parse)};
 }
 
 test('real HTTP records require an issued current WebSocket generation and expose paired live status',async t=>{
@@ -152,7 +153,8 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   assert.equal(h.calls(),1,'issuing a capture must not start a model request');
   assert.equal((await h.get('/snapshot')).liveUsable,true,'previous pair still passes age-based source freshness');
   assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),1);
-  assert.equal((await h.post('/records',initial)).status,409,'late previous-cycle result is rejected');
+  assert.equal((await h.post('/records',initial)).status,200,'late previous-cycle duplicate remains archival only');
+  assert.equal(h.calls(),1,'archival acceptance cannot authorize a provider request');
   const latest=record(next,h.now());latest.observation.spotContext.price='$63,811.00';
   latest.observation.pairs[0]={...latest.observation.pairs[0],bid:61,ask:62};
   latest.observation.pairs[1]={...latest.observation.pairs[1],bid:37,ask:38};
@@ -176,6 +178,52 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   const closed=new Promise(resolve=>client.socket.once('close',resolve));client.socket.close();await closed;
   assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');
   assert.equal(h.calls(),2,'a disconnected generation cannot authorize another request');
+});
+
+test('a delayed queued observation is archived after the next cycle without renewing time or authorizing Jev',async t=>{
+  const h=await harness(t);
+  await h.post('/provider/key',{key:'fake-delayed-record-key',commandId:1});
+  await h.post('/provider/control',{action:'start',commandId:2});
+  const client=h.connect(),first=await client.next(),queued=record(first);
+  assert.equal((await h.post('/records',{type:'spot',at:queued.at,spot:queued.observation.spotContext})).status,201);
+  h.advance(1000);const nextPromise=client.next();client.ack(first);const second=await nextPromise;
+  assert.equal((await h.post('/records',queued)).status,201,'the spot-first queue cannot lose its event when a new cycle is issued');
+  assert.equal((await h.get('/snapshot')).observedAt,queued.observation.observedAt);
+  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
+  await h.post('/provider/control',{action:'stop',commandId:3});
+  const latest=record(second,h.now());latest.observation.spotContext.price='$63,811.00';
+  assert.equal((await h.post('/records',latest)).status,201);
+  h.advance(6000);const thirdPromise=client.next();client.ack(second);await thirdPromise;
+  const older=record(first,BASE+100);
+  assert.equal((await h.post('/records',older)).status,201);
+  const after=await h.get('/snapshot');
+  assert.equal(after.observedAt,latest.observation.observedAt);assert.equal(after.spotContext.observedAt,latest.observation.spotContext.observedAt);
+  assert.equal(after.spotContext.price,'$63,811.00');assert.equal(after.liveUsable,false);
+  const archived=h.records().find(value=>value.type==='observation'&&value.observation.observedAt===older.observation.observedAt);
+  assert.equal(archived.observation.sourceHealth.lastReadAt,iso(BASE+100));
+  assert.equal(archived.observation.sourceHealth.lastSourceUpdateAt,iso(BASE+100));assert.equal(archived.evidenceReceivedAt,iso(h.now()));
+  await h.post('/provider/control',{action:'start',commandId:4});
+  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
+  h.advance(24000);assert.equal((await h.post('/records',queued)).status,409,'archive acceptance expires thirty seconds after issue');
+});
+
+test('lower issued cycles are archive-only even with equal or later event and spot timestamps',async t=>{
+  const h=await harness(t),client=h.connect(),first=await client.next();
+  const secondPromise=client.next();client.ack(first);const second=await secondPromise;
+  const latest=record(second);latest.observation.pairs[0]={...latest.observation.pairs[0],bid:61,ask:62};
+  latest.observation.spotContext.price='$63,811.00';
+  assert.equal((await h.post('/records',latest)).status,201);
+  for(const offset of [0,1]){
+    h.advance(offset);const older=record(first,BASE+offset);older.observation.spotContext.price='$63,700.00';
+    assert.equal((await h.post('/records',older)).status,201);
+    const snapshot=await h.get('/snapshot');
+    assert.equal(snapshot.acquisition.cycleId,second.cycleId);assert.equal(snapshot.observedAt,iso(BASE));
+    assert.equal(snapshot.quoteStatus.YES.ask,62);assert.equal(snapshot.spotContext.price,'$63,811.00');
+    assert.equal(snapshot.spotContext.observedAt,iso(BASE));assert.equal(snapshot.liveUsable,true);
+  }
+  const records=h.records().filter(value=>value.type==='observation');
+  assert.deepEqual(records.map(value=>value.observation.acquisition.cycleId),[second.cycleId,first.cycleId,first.cycleId]);
+  assert.equal(records.at(-1).observation.observedAt,iso(BASE+1));assert.equal(h.calls(),0);
 });
 
 test('a busy Jev request creates no capture backlog and the next request uses the newest completed cycle',async t=>{

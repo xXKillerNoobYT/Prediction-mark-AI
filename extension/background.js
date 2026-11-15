@@ -3,7 +3,7 @@ if (typeof importScripts === 'function') importScripts('market.js','public-recor
 chrome.runtime.onInstalled?.addListener(()=>{
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
-  });
+  }).catch(()=>{});
 });
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 const tabNavigationVersions=new Map(),replacedTabs=new Map();
@@ -13,7 +13,7 @@ chrome.tabs.onUpdated?.addListener((tabId,change)=>{
   tabNavigationVersions.set(tabId,(tabNavigationVersions.get(tabId)||0)+1);
   void chrome.storage.local.get(['eventTabId']).then(state=>{
     if(state.eventTabId===tabId)return chrome.storage.local.set({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
-  });
+  }).catch(()=>{});
 });
 
 async function writeRecord(record) {
@@ -63,7 +63,7 @@ let observerSocket=null,connectionEpoch=0,pairedCollecting=false,connectionGener
 let recordDrain=false;
 const pendingRecords=[];
 function queueRecord(record){
-  if(pendingRecords.length>=20){void chrome.storage.local.set({logStatus:'Log backlog full'});return;}
+  if(pendingRecords.length>=20){void chrome.storage.local.set({logStatus:'Log backlog full'}).catch(()=>{});return;}
   pendingRecords.push(record);
   if(!recordDrain)void drainRecords();
 }
@@ -397,7 +397,7 @@ function connectObserver(){
   if(typeof WebSocket==='undefined'||observerSocket&&observerSocket.readyState<2)return;
   const socket=new WebSocket('ws://127.0.0.1:8765/observer');observerSocket=socket;
   const epoch=++connectionEpoch;connectionGeneration=null;lastSocketCycle=-1;
-  socket.onopen=()=>{void chrome.storage.local.set({observerConnection:{status:'connected',at:new Date().toISOString()}});};
+  socket.onopen=()=>{void chrome.storage.local.set({observerConnection:{status:'connected',at:new Date().toISOString()}}).catch(()=>{});};
   socket.onmessage=event=>{
     let message;try{message=JSON.parse(event.data);}catch{return;}
     if(epoch!==connectionEpoch||message.type!=='collect'||typeof message.generation!=='string'||message.generation.length>100
@@ -405,7 +405,7 @@ function connectObserver(){
     const age=Date.now()-Date.parse(message.at);
     if(!(age>=0&&age<5000)||connectionGeneration&&message.generation!==connectionGeneration||message.cycleId<=lastSocketCycle)return;
     connectionGeneration=message.generation;lastSocketCycle=message.cycleId;
-    if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning});
+    if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning}).catch(()=>{});
     void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(result=>{
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status}));
     });
@@ -413,7 +413,7 @@ function connectObserver(){
   socket.onclose=()=>{
     if(epoch!==connectionEpoch)return;
     connectionEpoch++;observerSocket=null;
-    void chrome.storage.local.set({collectorReadyCommandId:null,observerConnection:{status:'disconnected',at:new Date().toISOString()}});
+    void chrome.storage.local.set({collectorReadyCommandId:null,observerConnection:{status:'disconnected',at:new Date().toISOString()}}).catch(()=>{});
   };
   socket.onerror=()=>socket.close();
 }

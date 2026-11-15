@@ -172,7 +172,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         }
         if (incoming.type === 'forecast') throw Error('forecast must be provider issued');
         const record = sanitize(incoming);
-        if (record.observation?.acquisition && !observerTransport.accepts(record.observation.acquisition)) {
+        if (record.observation?.acquisition && !observerTransport.acceptsRecord(record.observation.acquisition)) {
           return reply(409,{error:'superseded capture'});
         }
         if (req.url === '/decisions') {
@@ -188,12 +188,15 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         if (record.type === 'user_reported_outcome' && !signals.has(record.reference)) {
           throw Error('signal required');
         }
-        if (record.type === 'observation'
+        const acquisition=record.observation?.acquisition;
+        const olderCycle=acquisition&&acquisition.generation===latest?.acquisition?.generation
+          &&acquisition.cycleId<latest.acquisition.cycleId;
+        if (record.type === 'observation'&&!olderCycle
           && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
           record.observation=mergeObservations(latest,record.observation);
           latest = record.observation;
         }
-        if (spot && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
+        if (spot&&!olderCycle && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
           latestSpot = spot;
         }
         provider.reconcileContext();

@@ -3,6 +3,54 @@ const test=require('node:test'),assert=require('node:assert/strict'),http=requir
 const {WebSocket}=require('ws');
 const {attachObserver}=require('../companion/observer-transport.cjs');
 const next=socket=>new Promise((resolve,reject)=>{socket.once('message',data=>resolve(JSON.parse(data)));socket.once('error',reject);});
+
+function offlineTransport(){
+  const vm=require('node:vm'),fs=require('node:fs'),{EventEmitter}=require('node:events');
+  let now=Date.parse('2026-11-14T23:34:00Z'),sockets,advanceCycle;
+  class SocketServer extends EventEmitter{constructor(){super();sockets=this;}close(){}}
+  const context={module:{exports:{}},require:id=>id==='ws'?{WebSocketServer:SocketServer,WebSocket:{OPEN:1}}:require(id),
+    setInterval(fn){advanceCycle=fn;return {unref(){}};},clearInterval(){}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../companion/observer-transport.cjs'),'utf8'),context);
+  const server=new EventEmitter();server.address=()=>({port:12345});
+  const transport=context.module.exports.attachObserver(server,{origin:'chrome-extension://synthetic',providerRunning:()=>false,now:()=>now});
+  function connect(){const socket=new EventEmitter();socket.readyState=1;socket.messages=[];
+    socket.send=value=>socket.messages.push(JSON.parse(value));socket.terminate=()=>{socket.readyState=3;socket.emit('close');};
+    sockets.emit('connection',socket);return socket;}
+  const capture=cycle=>({generation:cycle.generation,cycleId:cycle.cycleId,capturedAt:cycle.at,eventReadAt:cycle.at,spotReadAt:cycle.at});
+  return {transport,connect,capture,advance(ms){now+=ms;},issueNext(socket){const cycle=socket.messages.at(-1);
+    socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received'})));advanceCycle();return socket.messages.at(-1);}};
+}
+
+test('issued records remain accepted after a later cycle while provider acceptance stays exact-current',()=>{
+  const f=offlineTransport(),socket=f.connect(),first=socket.messages[0],capture=f.capture(first);
+  assert.equal(f.transport.acceptsRecord(capture),true);f.advance(1000);const second=f.issueNext(socket);
+  assert.equal(f.transport.acceptsRecord(capture),true);assert.equal(f.transport.accepts(capture),false);
+  assert.equal(f.transport.accepts(f.capture(second)),true);
+});
+
+test('record acceptance rejects unissued, expired, reconnected and temporally inconsistent captures',()=>{
+  const f=offlineTransport(),socket=f.connect(),first=socket.messages[0],capture=f.capture(first);
+  for(const invalid of [
+    {...capture,cycleId:0},{...capture,cycleId:2},{...capture,generation:'unknown'},
+    {...capture,eventReadAt:new Date(Date.parse(first.at)-1).toISOString()},
+    {...capture,spotReadAt:new Date(Date.parse(first.at)+1).toISOString()},
+    {...capture,capturedAt:new Date(Date.parse(first.at)+1).toISOString()},
+    {...capture,capturedAt:'invalid'},
+  ])assert.equal(f.transport.acceptsRecord(invalid),false);
+  f.advance(29999);assert.equal(f.transport.acceptsRecord(capture),true);
+  f.advance(1);assert.equal(f.transport.acceptsRecord(capture),false);
+  const replacement=f.connect();assert.equal(f.transport.acceptsRecord(capture),false);
+  assert.equal(f.transport.acceptsRecord(f.capture(replacement.messages[0])),true);
+  replacement.terminate();assert.equal(f.transport.acceptsRecord(f.capture(replacement.messages[0])),false);
+});
+
+test('issued record registry retains at most sixty-four cycles',()=>{
+  const f=offlineTransport(),socket=f.connect(),first=f.capture(socket.messages[0]);
+  for(let cycle=1;cycle<64;cycle++){f.advance(1);f.issueNext(socket);}
+  assert.equal(f.transport.acceptsRecord(first),true);
+  f.advance(1);f.issueNext(socket);assert.equal(f.transport.acceptsRecord(first),false);
+  assert.equal(f.transport.acceptsRecord(f.capture(socket.messages[1])),true);
+});
 test('loopback coordinator drives capture cycles without model ticks and rejects stale acknowledgments',async t=>{
   const server=http.createServer();let ticks=0;
   const origin='chrome-extension://'+'a'.repeat(32);

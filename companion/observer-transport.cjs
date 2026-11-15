@@ -5,6 +5,7 @@ const {WebSocketServer, WebSocket} = require('ws');
 function attachObserver(server, {origin, providerRunning, now=Date.now, intervalMs=1000}) {
   const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
   let client=null, generation=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
+  const issued=new Map();
   function sendCycle() {
     if (!client || client.readyState!==WebSocket.OPEN) return;
     if (pending) {
@@ -12,7 +13,9 @@ function attachObserver(server, {origin, providerRunning, now=Date.now, interval
       return;
     }
     pending={id:++cycleId,at:now()};
-    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(now()).toISOString(),jevRunning:providerRunning()}));
+    issued.set(cycleId,pending.at);
+    for(const [id,at]of issued)if(issued.size>64||pending.at-at>=30000)issued.delete(id);
+    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning()}));
   }
   server.on('upgrade', (request, socket, head) => {
     if (request.url!=='/observer' || request.headers.origin!==origin
@@ -24,7 +27,7 @@ function attachObserver(server, {origin, providerRunning, now=Date.now, interval
   });
   sockets.on('connection', connection => {
     client?.terminate();
-    client=connection; generation=randomUUID(); cycleId=0; pending=null;
+    client=connection; generation=randomUUID(); cycleId=0; pending=null;issued.clear();
     if (timer) clearInterval(timer);
     timer=setInterval(sendCycle,intervalMs); timer.unref?.();
     connection.on('message', bytes => {
@@ -39,7 +42,7 @@ function attachObserver(server, {origin, providerRunning, now=Date.now, interval
     connection.on('error',()=>{});
     connection.on('close',()=>{
       if (connection!==client) return;
-      client=null;pending=null;generation=null;
+      client=null;pending=null;generation=null;issued.clear();
       clearInterval(timer);timer=null;
     });
     sendCycle();
@@ -49,6 +52,14 @@ function attachObserver(server, {origin, providerRunning, now=Date.now, interval
     status:()=>({connected:client?.readyState===WebSocket.OPEN,generation,lastReceipt,pendingCycle:pending?.id||null,latestCycle:cycleId}),
     accepts:acquisition=>client?.readyState===WebSocket.OPEN && acquisition?.generation===generation
       && Number.isSafeInteger(acquisition.cycleId) && acquisition.cycleId>0 && acquisition.cycleId===cycleId,
+    acceptsRecord:acquisition=>{
+      if(client?.readyState!==WebSocket.OPEN||acquisition?.generation!==generation
+        ||!Number.isSafeInteger(acquisition?.cycleId)||!issued.has(acquisition.cycleId))return false;
+      const at=now(),started=issued.get(acquisition.cycleId),captured=Date.parse(acquisition.capturedAt);
+      const reads=[acquisition.eventReadAt,acquisition.spotReadAt].map(Date.parse);
+      return at>=started&&at-started<30000&&Number.isFinite(captured)&&captured>=started&&captured<=at
+        &&reads.every(time=>Number.isFinite(time)&&time>=started&&time<=captured&&at-time<30000);
+    },
   };
 }
 module.exports={attachObserver};
