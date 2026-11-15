@@ -17,14 +17,35 @@ if (globalThis.chrome?.storage) {
   let providerGeneration = 0;
   let panelBusy = false;
   let providerBusy = false;
-  let nextProviderTick = 0;
+  let lastProviderTickAt = -Infinity;
+  let captureStatus = '';
   const isPanel = document.body.dataset?.surface === 'panel';
+  const isSettings = document.body.dataset?.surface === 'settings';
+  const dirtyInputs = new Set();
+  const byId = id => document.getElementById(id);
+  const on = (id, event, handler) => byId(id)?.addEventListener(event, handler);
+  const cancelCapture = () => {void chrome.runtime.sendMessage({type:'cancelCapture'}).catch(()=>{});};
+  function acceptProviderStatus(value) {
+    providerStatus=value;providerReachable=true;providerCheckedAt=Date.now();
+  }
   function commandId() {
     lastCommandId = Math.max(Date.now(), lastCommandId, state.collectorCommandId || 0) + 1;
     return lastCommandId;
   }
 
-  function setText(id, value) { document.getElementById(id).textContent = value; }
+  function setText(id, value) { const element = byId(id); if (element) element.textContent = value; }
+  function hydrate(id, value, checkbox = false) {
+    const element = byId(id);
+    if (!element || element === document.activeElement || dirtyInputs.has(id)) return;
+    element[checkbox ? 'checked' : 'value'] = value;
+  }
+  function hydrateSettings() {
+    hydrate('interval', Market.intervalSeconds(state.intervalSeconds));
+    if (!providerStatus?.settings) return;
+    hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds));
+    hydrate('screenshotEnabled', providerStatus.settings.screenshotEnabled === true, true);
+    hydrate('missingScanThreshold', providerStatus.settings.missingScanThreshold ?? 2);
+  }
   function ageLabel(value) {
     const age = Date.now() - Date.parse(value);
     return Number.isFinite(age) ? `${Math.floor(age / 1000)}s old` : 'age unknown';
@@ -45,33 +66,65 @@ if (globalThis.chrome?.storage) {
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.usable
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
+    const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
+    const card = byId('recommendationCard');
+    if (card) card.style.order = rec ? '0' : '2';
+    setText('recommendationTitle', rec?.action || (issued ? 'WAIT' : 'No prediction'));
+    setText('limit', rec?.limitCents == null ? '—' : `${rec.limitCents}¢`);
+    setText('strengthNumber', rec ? `${rec.strength}/10` : '—');
+    setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
+      ? `${status.status} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
+    setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
+      : `${providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds)}s`);
+    setText('lastSuccess', issued ? `Last forecast ${issued.inputAsOf} · ${ageLabel(issued.inputAsOf)}` : 'No successful forecast yet');
+    setText('providerChecked', Number.isFinite(providerCheckedAt)
+      ? `Session last checked ${new Date(providerCheckedAt).toISOString()}` : 'Session has not been verified');
+    setText('usageCalls', providerStatus?.calls ?? '—');
+    setText('usageCost', providerStatus?.reportedCost == null ? 'Unknown' : `$${providerStatus.reportedCost}`);
+    setText('contextSize', providerStatus?.contextBytes == null ? 'Unknown' : `${providerStatus.contextBytes} bytes`);
+    setText('sessionState', !currentProvider ? 'Companion unavailable; session state unverified.'
+      : providerStatus?.configured ? 'Key configured in session memory. Saving a key keeps requests stopped.'
+        : 'No key configured. Saving a key keeps requests stopped.');
+    hydrateSettings();
     setText('signal', rec ? `${rec.action} · ${rec.strength}/10 · ${rec.limitCents == null ? '—' : rec.limitCents+'¢'}`
       : providerStatus?.lastForecast ? 'WAIT · forecast stopped, stale, or changed' : 'No prediction');
     setText('provider', providerStatus?.configured
       ? `Jev ~typesafe/jev-latest ${providerStatus.state} · key configured in companion RAM` : 'Provider not connected · no model prediction');
     const meter = document.getElementById('strengthMeter');
-    meter.hidden = !rec;
-    if (rec) meter.value = rec.strength;
+    if (meter) { meter.hidden = !rec; if (rec) meter.value = rec.strength; }
     setText('strengthLabel',rec ? `Strength ${rec.strength}/10 · heuristic, not win probability` : 'Strength unavailable');
-    setText('entryGate', `Research entry: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Luna hold unchanged.`);
+    setText('entryGate', `Research entry: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Existing experiment restrictions remain active.`);
     setText('forecastDetails', providerStatus?.lastForecast
       ? `Last issued uncalibrated pYES ${providerStatus.lastForecast.probabilityYes}; action confidence is separate. `
         + `Input asOf ${providerStatus.lastForecast.inputAsOf}; expires ${providerStatus.lastForecast.expiresAt}. `
         + `Scenario only: 2¢ fee + 3¢ margin. No execution.` : 'No experimental outcome forecast issued.');
     setText('cadenceMode', isPanel && document.visibilityState === 'visible'
-      ? 'Visible panel drives owned-tab collection; live cadence must be verified.'
-      : 'Panel closed or hidden: page timers may have reduced cadence. Jev requests require a visible panel.');
-    setText('screenshotStatus', `Screenshot capture unavailable; no image sent. Missing scans: `
-      + `${providerStatus?.incompleteScans?.numerator || 0}/${providerStatus?.incompleteScans?.denominator || 0}. Legend ranges unavailable: safe DOM provenance unverified.`);
+      ? 'Keep this side panel open for regular updates.'
+      : 'Open the side panel for regular updates and Jev forecasts.');
+    const image = providerStatus?.screenshot;
+    setText('screenshotStatus', `About / settlement terms image: ${!currentProvider ? 'availability unverified'
+      : image?.available ? 'temporarily available in session memory'
+        : image?.optedIn ? image.reason || 'waiting for an eligible visible public region' : 'off'}. `
+      + `Incomplete scans ${providerStatus?.incompleteScans?.numerator || 0}/${providerStatus?.incompleteScans?.denominator || 0}. `
+      + `${captureStatus} This image does not establish current quotes. Legend ranges remain unavailable.`);
     setText('event', observation?.title || 'Current BTC event unavailable');
     setText('eventUrl', observation?.sourceUrl || 'Event URL unavailable');
     if (observation?.window) {
       const seconds = Math.max(0, Math.ceil((Date.parse(observation.window.end) - Date.now()) / 1000));
+      setText('countdown', `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`);
       setText('window', `UTC ${observation.window.start} to ${observation.window.end} · ${seconds}s remaining`);
     } else {
+      setText('countdown', '—');
       setText('window', 'Verified UTC window unavailable');
     }
     const selected = status.selectedQuote;
+    setText('spotPrice', status.spotContext?.price || 'Unavailable');
+    setText('targetPrice', status.threshold ? `$${status.threshold}` : 'Unavailable');
+    for (const side of ['YES','NO']) {
+      const pair = observation?.pairs?.find(value => value.side === side);
+      setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
+      setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
+    }
     setText('quote', selected
       ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
       : 'Selected side, bid/ask, or target unavailable');
@@ -91,7 +144,7 @@ if (globalThis.chrome?.storage) {
     setText('logDestination', companion?.logDestination
       ? `Repository log: ${companion.logDestination}`
       : `Expected repository log: ${ExportData.LOG_HINT} · resolved destination unverified`);
-    setText('reason', rec?.reasons?.join('. ') || 'Outcome forecasts are experimental and uncalibrated. No trade controls are exposed. BTC context is not the settlement source.');
+    setText('reason', rec?.reasons?.join('. ').replace(/Luna/gi,'existing experiment') || 'Outcome forecasts are experimental and uncalibrated. BTC context is not the settlement source.');
   }
 
   async function refreshCompanion() {
@@ -110,7 +163,7 @@ if (globalThis.chrome?.storage) {
         if (statusResponse.ok) {
           const value = await statusResponse.json();
           if (generation === providerGeneration) {
-            providerStatus = value; providerReachable = true; providerCheckedAt = Date.now();
+            acceptProviderStatus(value);
           }
         } else providerReachable = false;
         const entryResponse = await fetch('http://127.0.0.1:8765/entry', {cache:'no-store',signal:AbortSignal.timeout(3000)});
@@ -137,14 +190,15 @@ if (globalThis.chrome?.storage) {
   }
   async function providerControl(action) {
     const generation = ++providerGeneration;
-    if (action === 'disconnect') document.getElementById('apiKey').value = '';
+    cancelCapture();
+    if (action === 'disconnect' && byId('apiKey')) byId('apiKey').value = '';
     if (action !== 'start' && providerStatus) providerStatus = {...providerStatus,running:false,recommendation:null};
     render();
     try {
       const value = await providerPost('/provider/control',{action,commandId:commandId()});
       if (generation !== providerGeneration) return;
-      providerStatus = value;
-      nextProviderTick = 0; render();
+      acceptProviderStatus(value);
+      lastProviderTickAt = -Infinity; render();
     } catch { setText('keyStatus','Jev control unavailable; no key echoed.'); }
   }
   async function visiblePanelTick() {
@@ -152,10 +206,18 @@ if (globalThis.chrome?.storage) {
     panelBusy = true;
     try { await chrome.runtime.sendMessage({type:'panelTick'}); }
     catch {} finally { panelBusy = false; }
-    if (providerStatus?.running && !providerBusy && Date.now() >= nextProviderTick) {
+    const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds)*1000;
+    if (providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
       providerBusy = true;
-      nextProviderTick = Date.now() + Market.intervalSeconds(providerStatus.settings?.intervalSeconds)*1000;
-      try { await providerPost('/provider/tick',{}); }
+      lastProviderTickAt = Date.now();
+      try {
+        if (providerStatus.settings?.screenshotEnabled && providerStatus.screenshot?.requested && !providerStatus.screenshot.available) {
+          const capture = await chrome.runtime.sendMessage({type:'captureFallback'});
+          captureStatus = capture?.status === 'received' ? 'Public About image accepted for this session.'
+            : `Capture unavailable: ${capture?.reason || 'eligible visible region or permission missing'}.`;
+        }
+        await providerPost('/provider/tick',{});
+      }
       catch {} finally { providerBusy = false; }
     }
     await refreshCompanion();
@@ -203,7 +265,6 @@ if (globalThis.chrome?.storage) {
 
   chrome.storage.local.get(['observation', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId']).then(value => {
     state = value;
-    document.getElementById('interval').value = Market.intervalSeconds(value.intervalSeconds);
     render();
   });
   chrome.storage.onChanged.addListener((changes, area) => {
@@ -212,13 +273,30 @@ if (globalThis.chrome?.storage) {
     render();
     if (changes.logStatus) void refreshCompanion();
   });
-  setInterval(()=>{ render(); void visiblePanelTick(); }, 1000);
-  document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
+  // Options reads status on opening or explicit refresh; it never owns a heartbeat.
+  if (!isSettings) setInterval(()=>{ render(); void visiblePanelTick(); }, 1000);
+  if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
 
-  document.getElementById('exportJsonl').addEventListener('click', () => saveExport('jsonl'));
-  document.getElementById('exportCsv').addEventListener('click', () => saveExport('csv'));
-  document.getElementById('saveKey').addEventListener('click', async () => {
+  for (const id of ['interval','providerInterval','screenshotEnabled','missingScanThreshold']) {
+    on(id,'input',()=>dirtyInputs.add(id));
+    on(id,'change',()=>dirtyInputs.add(id));
+  }
+  on('openSettings','click',()=>chrome.runtime.openOptionsPage());
+  on('refreshSettings','click',()=>refreshCompanion());
+  function showTab(activity) {
+    byId('overview').hidden = activity;
+    byId('activity').hidden = !activity;
+    byId('overviewTab').setAttribute('aria-selected',String(!activity));
+    byId('activityTab').setAttribute('aria-selected',String(activity));
+  }
+  on('overviewTab','click',()=>showTab(false));
+  on('activityTab','click',()=>showTab(true));
+
+  on('exportJsonl','click', () => saveExport('jsonl'));
+  on('exportCsv','click', () => saveExport('csv'));
+  on('saveKey','click', async () => {
+    cancelCapture();
     const input = document.getElementById('apiKey');
     const key = input.value;
     input.value = '';
@@ -226,36 +304,41 @@ if (globalThis.chrome?.storage) {
     try {
       const value = await providerPost('/provider/key',{key,commandId:commandId()});
       if (generation !== providerGeneration) return;
-      providerStatus = value;
+      acceptProviderStatus(value);
       setText('keyStatus','Key configured in companion RAM only. Requests remain stopped.');
       render();
     } catch { setText('keyStatus','Key setup unavailable. The input was cleared.'); }
   });
-  document.getElementById('startJev').addEventListener('click',()=>providerControl('start'));
-  document.getElementById('stopJev').addEventListener('click',()=>providerControl('stop'));
-  document.getElementById('disconnectJev').addEventListener('click',()=>providerControl('disconnect'));
-  document.getElementById('saveProviderSettings').addEventListener('click',async()=>{
+  on('startJev','click',()=>providerControl('start'));
+  on('stopJev','click',()=>providerControl('stop'));
+  on('disconnectJev','click',()=>providerControl('disconnect'));
+  on('saveProviderSettings','click',async()=>{
+    if (!byId('screenshotEnabled').checked) cancelCapture();
+    const generation=providerGeneration;
     try {
-      providerStatus = await providerPost('/provider/settings',{
+      const value = await providerPost('/provider/settings',{
         intervalSeconds:Number(document.getElementById('providerInterval').value),
         screenshotEnabled:document.getElementById('screenshotEnabled').checked,
         missingScanThreshold:Number(document.getElementById('missingScanThreshold').value),
       });
-      setText('keyStatus','Settings saved. Screenshot capture remains unavailable.'); render();
+      if (generation!==providerGeneration) return;
+      acceptProviderStatus(value);
+      for (const id of ['providerInterval','screenshotEnabled','missingScanThreshold']) dirtyInputs.delete(id);
+      setText('keyStatus','Settings saved. About capture requires an eligible visible public region.'); render();
     } catch { setText('keyStatus','Use integer cadence 1–60 and missing-scan threshold 1–10.'); }
   });
   for (const [id,value] of [['allowResearchEntry',{state:'none',hold:false}],['reportEntry',{state:'filled',hold:true}],['holdResearchEntry',{state:'unknown',hold:true}]]) {
-    document.getElementById(id).addEventListener('click',async()=>{
+    on(id,'click',async()=>{
       try {
         await providerPost('/entry',{...value,roundKey:companion?.roundKey});
         await refreshCompanion();
       } catch { setText('keyStatus','Current round acknowledgement unavailable.'); }
     });
   }
-  document.getElementById('openCompact').addEventListener('click',()=>{
+  on('openCompact','click',()=>{
     chrome.windows.create({url:chrome.runtime.getURL('popup.html'),type:'popup',width:430,height:700});
   });
-  document.getElementById('exportContext').addEventListener('click',async()=>{
+  on('exportContext','click',async()=>{
     try {
       const response = await fetch('http://127.0.0.1:8765/context',{cache:'no-store',signal:AbortSignal.timeout(3000)});
       if (!response.ok) throw Error('unavailable');
@@ -266,23 +349,24 @@ if (globalThis.chrome?.storage) {
       setText('exportStatus','Current public context export requested; each Jev call freezes its own asOf packet.');
     } catch { setText('exportStatus','Current public context unavailable.'); }
   });
-  document.getElementById('saveInterval').addEventListener('click', async () => {
+  on('saveInterval','click', async () => {
     const value = Number(document.getElementById('interval').value);
     if (!Number.isInteger(value) || value < 1 || value > 60) {
       setText('intervalStatus', 'Enter an integer from 1 to 60.');
       return;
     }
     await chrome.storage.local.set({intervalSeconds:value});
+    dirtyInputs.delete('interval');
     setText('intervalStatus', `Saved ${value}s.`);
   });
-  document.getElementById('stop').addEventListener('click', async () => {
+  on('stop','click', async () => {
     activationGeneration++;
     const id = commandId();
     await chrome.storage.local.set({enabled:false, collectorCommandId:id});
     await notifyCollector(false, id);
     await providerControl('stop');
   });
-  document.getElementById('activate').addEventListener('click', async () => {
+  on('activate','click', async () => {
     if (activating) return;
     const generation = ++activationGeneration;
     const id = commandId();
@@ -326,6 +410,6 @@ if (globalThis.chrome?.storage) {
   });
 } else {
   for (const id of ['activate', 'stop', 'saveInterval', 'exportJsonl', 'exportCsv']) {
-    document.getElementById(id).disabled = true;
+    const element = document.getElementById(id); if (element) element.disabled = true;
   }
 }

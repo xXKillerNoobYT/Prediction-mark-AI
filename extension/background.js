@@ -1,4 +1,6 @@
 'use strict';
+if (typeof importScripts === 'function') importScripts('capture-background.js');
+const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 
 async function writeRecord(record) {
   try {
@@ -106,6 +108,16 @@ async function handleMessage(message, sender) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']
+    .some(page=>sender.url===chrome.runtime.getURL(page)) && message.type==='cancelCapture') {
+    publicCapture?.cancel();reply({status:'cancelled'});return false;
+  }
+  if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('sidepanel.html')
+    && message.type === 'captureFallback') {
+    if (!publicCapture) {reply({status:'unavailable',reason:'Capture module unavailable'});return false;}
+    publicCapture.run().then(reply,()=>reply({status:'unavailable',reason:'Capture unavailable'}));
+    return true;
+  }
   if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('sidepanel.html')
     && message.type === 'panelTick') {
     collectFromVisiblePanel().then(reply,()=>reply({status:'unavailable'}));

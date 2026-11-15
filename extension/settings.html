@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jev · Settings</title><link rel="stylesheet" href="popup.css"></head>
+<body data-surface="settings">
+<main class="panel">
+  <header class="top"><div class="brand"><img class="brand-mark" src="icons/activity.svg" alt=""><div><h1>jev<span>.</span></h1><p class="subtitle">Bitcoin market assistant</p></div></div><span class="pill">SETTINGS</span></header>
+  <div class="engines"><div class="engine"><strong>Observations</strong><small id="observationStatus">Not started</small></div><div class="engine"><strong>Jev</strong><small id="jevStatus">Checking connection</small></div></div>
+  <div class="body">
+    <div><h2 class="setting-title">Settings</h2><p class="detail-copy">Keep the side panel visible to collect observations and request forecasts. This page does not run either heartbeat.</p></div>
+    <nav class="subnav" aria-label="Settings sections"><a href="#data">Data &amp; Jev</a><a href="#execution">Execution</a><a href="#limits">Limits &amp; exits</a></nav>
+    <section id="data" class="section"><div class="section-head"><h2>Data &amp; Jev</h2><span class="pill">SESSION ONLY</span></div>
+      <p class="label">Model</p><p class="value">~typesafe/jev-latest</p><p id="sessionState" class="detail-copy">Checking session state.</p>
+      <div class="field"><label for="apiKey">OpenRouter API key</label><input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a session key"><small>Held only in companion memory. Never saved in browser storage, logs or exports.</small></div>
+      <div class="actions"><button id="saveKey">Save key</button><button id="startJev" class="primary">Start Jev</button><button id="stopJev">Stop Jev</button><button id="disconnectJev">Disconnect</button></div><p id="keyStatus" role="status" class="detail-copy">Saving does not start requests.</p>
+      <p class="note">Start sends public context to OpenRouter and may incur input charges. Save alone sends no model request.</p>
+      <hr>
+      <div class="fields"><div class="field"><label for="interval">Observation interval · seconds</label><input id="interval" type="number" min="1" max="60" step="1" value="5"><small>1–60 seconds. Applies immediately.</small><button id="saveInterval">Apply observations</button><span id="intervalStatus" role="status" class="mini"></span></div><div class="field"><label for="providerInterval">Ask Jev every · seconds</label><input id="providerInterval" type="number" min="1" max="60" step="1" value="5"><small>Independent from observations.</small></div></div>
+      <hr>
+      <label class="toggle-row" for="screenshotEnabled"><span>Request screenshot fallback<small>Off by default. Captures only verified public About / settlement terms.</small></span><input id="screenshotEnabled" type="checkbox"></label>
+      <div class="field"><label for="missingScanThreshold">Incomplete scans among the last ten</label><input id="missingScanThreshold" type="number" min="1" max="10" step="1" value="2"></div>
+      <button id="saveProviderSettings" class="primary full">Apply Jev settings</button><p class="detail-copy">Open the extension from the active event tab and put the entire About section in view. Hidden, changed, covered, or unverified content is rejected. No automatic scrolling.</p><p id="screenshotStatus" class="detail-copy">Image availability unverified.</p>
+    </section>
+    <section id="execution" class="section"><div class="section-head"><h2>Execution</h2><span class="pill">PLANNED</span></div><p class="detail-copy">Automatic order handling is unavailable. Current output is read-only advice for at most one contract.</p><fieldset disabled><legend class="label">Preview only · unavailable</legend><label class="toggle-row">Automatic order submission<input type="checkbox"></label><label class="toggle-row">Lock side after entry<input type="checkbox"></label></fieldset></section>
+    <section id="limits" class="section"><div class="section-head"><h2>Limits &amp; exits</h2><span class="pill">PLANNED</span></div><p class="detail-copy">Sizing caps, strength thresholds and early-close modes await separate design and validation. Current research size remains one contract.</p><fieldset disabled><legend class="label">Preview only · unavailable</legend><label class="toggle-row">Early-close suggestions<input type="checkbox"></label></fieldset></section>
+    <section class="section"><div class="section-head"><h2>Connection readback</h2><button id="refreshSettings">Refresh status</button></div><p id="provider" class="detail-copy">Provider not connected</p><p id="providerChecked" class="detail-copy">Session has not been verified</p><p id="lastSuccess" class="detail-copy">No successful forecast yet</p><p id="companionState" class="detail-copy">Checking companion</p><p class="mini">Status reflects this page's last check. Use Refresh status for a fresh readback.</p></section>
+  </div>
+  <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Pause all</button></footer>
+</main>
+<script src="market.js"></script><script src="public-records.js"></script><script src="export-data.js"></script><script src="popup.js"></script>
+</body></html>

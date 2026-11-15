@@ -16,17 +16,18 @@ function observation() {
     pairs:[{side:'NO', threshold:'63,713.28', condition:'or above', bid:65, ask:66}]};
 }
 async function harness(options = {}) {
-  const html = fs.readFileSync(require.resolve('../extension/popup.html'), 'utf8');
+  const html = fs.readFileSync(require.resolve('../extension/' + (options.settings ? 'settings.html' : options.panel ? 'sidepanel.html' : 'popup.html')), 'utf8');
   const elements = new Map();
   for (const [, id] of html.matchAll(/id="([^"]+)"/g)) {
-    elements.set(id, {value:id === 'interval' ? '5' : '', disabled:false, textContent:'', handlers:{},
+    elements.set(id, {value:id === 'interval' ? '5' : '', checked:false, disabled:false, textContent:'', handlers:{},style:{},attributes:{},
       addEventListener(event, handler) { this.handlers[event] = handler; },
+      setAttribute(name,value) { this.attributes[name]=value; },
       click() { return this.handlers.click?.(); }});
   }
   const state = {...options.state};
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
-  const providerRequests = [], panelMessages = [], intervals = [];
+  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [];
   let modelTicks = 0;
   const changes = [];
   const listeners = [];
@@ -38,6 +39,7 @@ async function harness(options = {}) {
   const flush = () => new Promise(resolve => setImmediate(resolve));
   const chrome = {
     runtime:{id:'fixture',getURL:page=>'chrome-extension://fixture/'+page,
+      async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){panelMessages.push(message);return {status:'requested'};}},
     windows:{async create(){return {id:1};}},
     storage:{local:{
@@ -86,6 +88,7 @@ async function harness(options = {}) {
         return new Response(value);
       }
       if(url.endsWith('/tick')) modelTicks++;
+      if(url.endsWith('/settings')) mockProvider={...mockProvider,settings:body};
       return new Response(JSON.stringify(mockProvider));
     }
     if (url.endsWith('/export')) {
@@ -104,12 +107,12 @@ async function harness(options = {}) {
     Market, PublicRecords, ExportData, chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
       visibilityState:'visible',
-      getElementById(id) { if (!elements.has(id)) throw Error('missing element ' + id); return elements.get(id); },
+      getElementById(id) { return elements.get(id) || null; },
       createElement(tag) {
         assert.equal(tag, 'a');
         return {click() { downloads.push({name:this.download, blob:blobs.get(this.href)}); }, remove() {}};
       },
-      body:{dataset:{surface:options.panel?'panel':'popup'},appendChild() {}},
+      body:{dataset:{surface:options.settings?'settings':options.panel?'panel':'popup'},appendChild() {}},
     },
     URL:{createObjectURL(blob) { const key = 'blob:offline-' + blobs.size; blobs.set(key, blob); return key; },
       revokeObjectURL(key) { blobs.delete(key); }},
@@ -117,8 +120,11 @@ async function harness(options = {}) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,
-    modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]();},
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,
+    modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
+    updateProviderSettings(value){mockProvider={...mockProvider,settings:{...mockProvider.settings,...value}};},
+    focus(id){context.document.activeElement=elements.get(id);},blur(){context.document.activeElement=null;},
+    edit(id,value,checkbox=false){elements.get(id)[checkbox?'checked':'value']=value;elements.get(id).handlers.input?.();},
     setStorage(value){return chrome.storage.local.set(value);},
     click(id) { return elements.get(id).click(); }};
 }
@@ -177,9 +183,7 @@ test('actual popup export buttons request local files with source metadata', asy
   assert.equal(f.elements.get('signal').textContent, 'No prediction');
   assert.match(f.elements.get('provider').textContent, /not connected/);
   assert.match(f.elements.get('quote').textContent, /NO · Bid 65¢ · Ask 66¢/);
-  for (const id of ['window', 'quote', 'spot', 'observed', 'collector', 'log', 'provider', 'missing']) {
-    assert.ok(f.html.indexOf(`id="${id}"`) < f.html.indexOf('<details>'));
-  }
+  assert.match(f.elements.get('spot').textContent,/unavailable/);
 });
 
 test('actual popup fallback download labels last twenty snapshots only', async () => {
@@ -190,7 +194,7 @@ test('actual popup fallback download labels last twenty snapshots only', async (
   assert.equal(metadata.snapshotLimit, 20);
   assert.match(f.elements.get('exportStatus').textContent, /not a full session/);
   const manifest = JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel']);
+  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab']);
 });
 
 test('saved Recording is a last-write report when current companion fetch fails', async () => {
@@ -213,6 +217,7 @@ test('render independently expires cached BUY and hides it on changed local data
   const options={now:at,state:{observation:o,spot,enabled:true},providerStatus};
   const f=await harness(options);
   assert.match(f.elements.get('signal').textContent,/BUY NO/);
+  assert.equal(f.elements.get('recommendationCard').style.order,'0');
   assert.equal(f.elements.get('strengthMeter').value,8);
   await f.setStorage({spot:{...spot,price:'$63,700.00'}});
   assert.match(f.elements.get('signal').textContent,/WAIT/);
@@ -223,13 +228,89 @@ test('render independently expires cached BUY and hides it on changed local data
   assert.equal(f.elements.get('strengthMeter').hidden,true);
 });
 
-test('panel key save clears password without storage or requests; explicit Start drives visible-panel ticks',async()=>{
-  const f=await harness({panel:true});
+test('settings key save clears password without storage or model request; settings never drives heartbeats',async()=>{
+  const f=await harness({settings:true});
   f.elements.get('apiKey').value='fake-panel-test-key';await f.click('saveKey');
   assert.equal(f.elements.get('apiKey').value,'');
   assert.doesNotMatch(JSON.stringify(f.state)+JSON.stringify(f.changes),/fake-panel-test-key/);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
   await f.click('startJev');f.render();await f.flush();
-  assert.equal(f.panelMessages[0].type,'panelTick');assert.equal(f.modelTicks(),1);
-  await f.click('stopJev');f.render();await f.flush();assert.equal(f.modelTicks(),1);
+  assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.modelTicks(),0);assert.equal(f.intervals.length,0);
+  const panel=await harness({panel:true,providerStatus:{configured:true,running:true,state:'running'}});
+  panel.render();await panel.flush();
+  assert.equal(panel.panelMessages[0].type,'panelTick');assert.equal(panel.modelTicks(),1);
+  await f.click('stopJev');f.render();await f.flush();assert.equal(f.modelTicks(),0);
+});
+
+test('actual Settings button opens registered extension options from panel and compact view',async()=>{
+  const manifest=JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'),'utf8'));
+  assert.deepEqual(manifest.options_ui,{page:'settings.html',open_in_tab:true});
+  for(const panel of [true,false]){
+    const f=await harness({panel});await f.click('openSettings');assert.equal(f.optionsOpened.length,1);
+    await f.click('activityTab');assert.equal(f.elements.get('overview').hidden,true);
+    assert.equal(f.elements.get('activity').hidden,false);
+    await f.click('overviewTab');assert.equal(f.elements.get('overview').hidden,false);
+  }
+});
+
+test('settings hydrates actual config, preserves focused and unsaved input, and applies both cadence handlers',async()=>{
+  const saved={intervalSeconds:17,screenshotEnabled:true,missingScanThreshold:4};
+  const f=await harness({settings:true,state:{intervalSeconds:12},providerStatus:{settings:saved}});
+  assert.equal(f.elements.get('interval').value,12);
+  assert.equal(f.elements.get('providerInterval').value,17);
+  assert.equal(f.elements.get('screenshotEnabled').checked,true);
+  assert.equal(f.elements.get('missingScanThreshold').value,4);
+  f.focus('providerInterval');f.elements.get('providerInterval').value='9';
+  await f.click('refreshSettings');assert.equal(f.elements.get('providerInterval').value,'9');
+  f.edit('providerInterval','8');f.blur();await f.click('refreshSettings');
+  assert.equal(f.elements.get('providerInterval').value,'8');
+  f.edit('interval','5');await f.click('saveInterval');assert.equal(f.state.intervalSeconds,5);
+  f.edit('screenshotEnabled',false,true);f.edit('missingScanThreshold','3');
+  await f.click('saveProviderSettings');await f.click('refreshSettings');
+  assert.deepEqual(f.providerRequests.find(v=>v.url.endsWith('/settings')).body,
+    {intervalSeconds:8,screenshotEnabled:false,missingScanThreshold:3});
+  const reopened=await harness({settings:true,state:f.state,providerStatus:{settings:{intervalSeconds:8,screenshotEnabled:false,missingScanThreshold:3}}});
+  assert.equal(reopened.elements.get('providerInterval').value,8);
+  assert.equal(reopened.elements.get('interval').value,5);
+  assert.equal(reopened.elements.get('missingScanThreshold').value,3);
+  f.edit('interval','0');await f.click('saveInterval');assert.equal(f.state.intervalSeconds,5);
+  assert.match(f.elements.get('intervalStatus').textContent,/1 to 60/);
+  await f.click('disconnectJev');assert.equal(f.elements.get('apiKey').value,'');
+  assert.match(f.elements.get('sessionState').textContent,/No key configured/);
+});
+
+test('missing provider prioritizes observations and options shows actual disconnected state',async()=>{
+  const f=await harness({panel:true,offlineSnapshot:true});
+  assert.equal(f.elements.get('recommendationCard').style.order,'2');
+  assert.equal(f.elements.get('limit').textContent,'—');
+  assert.equal(f.elements.get('jevStatus').textContent,'Unavailable');
+  const settings=await harness({settings:true,offlineSnapshot:true});
+  assert.match(settings.elements.get('sessionState').textContent,/unverified/);
+  assert.doesNotMatch(settings.html,/Luna|Demo connected|8\/10|63,800/);
+  assert.equal(settings.intervals.length,0);
+});
+
+test('a delayed Settings command shows its successful session readback without starting any heartbeat',async()=>{
+  const t=Date.parse('2026-11-14T23:34:00Z');
+  const f=await harness({settings:true,now:t});f.setNow(t+30000);
+  f.elements.get('apiKey').value='offline-fixture-key';await f.click('saveKey');
+  assert.match(f.elements.get('sessionState').textContent,/Key configured/);
+  assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
+  assert.match(f.elements.get('providerChecked').textContent,/23:34:30/);
+  f.setNow(t+60000);await f.click('startJev');
+  assert.match(f.elements.get('jevStatus').textContent,/Running/);
+  assert.match(f.elements.get('providerChecked').textContent,/23:35:00/);
+  f.setNow(t+90000);await f.click('stopJev');
+  assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
+  assert.match(f.elements.get('providerChecked').textContent,/23:35:30/);
+  assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.intervals.length,0);
+});
+
+test('shortening Jev cadence uses time since the last request instead of waiting out the previous interval',async()=>{
+  const t=Date.parse('2026-11-14T23:34:00Z');
+  const f=await harness({panel:true,now:t,providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
+  f.render();await f.flush();assert.equal(f.modelTicks(),1);
+  f.setNow(t+6000);f.updateProviderSettings({intervalSeconds:5});
+  await f.setStorage({logStatus:'Recording'});await f.flush();
+  f.render();await f.flush();assert.equal(f.modelTicks(),2);
 });

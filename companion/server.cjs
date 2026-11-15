@@ -10,11 +10,12 @@ const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
+const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/control', '/provider/settings', '/provider/tick', '/entry'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry'];
 
 function resolveLogFile(repositoryRoot = path.join(os.homedir(), 'GitHub', 'Prediction-mark-AI')) {
   if (typeof repositoryRoot !== 'string' || !path.isAbsolute(repositoryRoot)
@@ -139,7 +140,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
     req.setTimeout(3000, () => req.destroy());
     req.on('data', chunk => {
       size += chunk.length;
-      if (size > MAX_BODY) req.destroy();
+      if (size > (req.url === '/provider/image' ? MAX_IMAGE_BODY : MAX_BODY)) req.destroy();
       else body += chunk;
     });
     req.on('end', async () => {
@@ -157,6 +158,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         if (req.url === '/provider/key') return reply(200, provider.configure(incoming));
         if (req.url === '/provider/control') return reply(200, provider.control(incoming));
         if (req.url === '/provider/settings') return reply(200, provider.updateSettings(incoming));
+        if (req.url === '/provider/image') return reply(200, provider.acceptImage(incoming));
         if (req.url === '/provider/tick') return reply(200, await provider.tick());
         if (req.url === '/collector') {
           if (typeof incoming?.active === 'boolean') {
@@ -200,6 +202,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
         if (spot && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
           latestSpot = spot;
         }
+        provider.reconcileContext();
         const line = JSON.stringify(record);
         const hash = crypto.createHash('sha256').update(JSON.stringify({...record,evidenceReceivedAt:undefined})).digest('hex');
         if (seen.has(hash)) return reply(200, {status:'duplicate'});

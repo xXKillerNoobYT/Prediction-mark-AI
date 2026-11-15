@@ -1,6 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
+const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 
 function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now}) {
   let key = '';
@@ -14,8 +15,62 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   let state = 'not_connected';
   let calls = 0, discarded = 0, cost = 0;
   let settings = {intervalSeconds:5, screenshotEnabled:false, missingScanThreshold:2};
+  let image = null;
+  let lastImageAt = -Infinity;
+  let imageReason = 'Screenshot fallback is off';
+  let captureGrant = null;
 
-  function cancel() { generation++; controller?.abort(); }
+  function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  function eligibleImageContext(packet) {
+    return running && !!key && settings.screenshotEnabled && packet?.incompleteScans?.thresholdReached === true
+      && freshResearchContext(packet, now()) && packet.evidenceAvailability?.archiveStatus !== 'unavailable';
+  }
+  function currentImage(packet) {
+    const o = packet?.current?.observation;
+    const staleImage = image && (image.metadata.roundKey !== o?.roundKey || image.metadata.sourceUrl !== o?.sourceUrl
+      || now() < Date.parse(image.metadata.capturedAt) || now() - Date.parse(image.metadata.capturedAt) >= IMAGE_TTL_MS);
+    const staleGrant = captureGrant && (captureGrant.generation !== generation
+      || captureGrant.roundKey !== o?.roundKey || captureGrant.sourceUrl !== o?.sourceUrl
+      || now() < captureGrant.issuedAt || now() - captureGrant.issuedAt >= IMAGE_TTL_MS);
+    if ((image || captureGrant) && (!eligibleImageContext(packet) || staleImage || staleGrant)) {
+      cancel(); imageReason = 'Image expired or current event changed; capture required';
+    }
+    return image;
+  }
+  function screenshotStatus(packet) {
+    const availableImage = currentImage(packet);
+    const requested = eligibleImageContext(packet);
+    if (requested && !availableImage && !busy && now() - lastImageAt >= IMAGE_TTL_MS && !captureGrant) {
+      captureGrant = {token:crypto.randomBytes(32).toString('hex'),issuedAt:now(),generation,
+        roundKey:packet.current.observation.roundKey,sourceUrl:packet.current.observation.sourceUrl};
+    }
+    return {optedIn:settings.screenshotEnabled,requested,available:!!availableImage,
+      kind:'about-settlement-terms',
+      reason:!settings.screenshotEnabled ? 'Screenshot fallback is off' : !running || !key
+        ? 'Start Jev before requesting a public About image' : !requested
+          ? 'Waiting for repeated missing data and a fresh verified event' : availableImage
+            ? 'About / settlement terms image ready; it does not verify prices or quotes' : imageReason,
+      ...(availableImage ? {metadata:{...availableImage.metadata}} : {}),
+      captureToken:captureGrant?.token || null,
+      cooldownRemainingMs:Math.max(0, IMAGE_TTL_MS - (now() - lastImageAt))};
+  }
+  function acceptImage(body) {
+    const packet = getContext(settings);
+    currentImage(packet);
+    if (!eligibleImageContext(packet)) throw Error('image capture not requested');
+    if (busy || now() - lastImageAt < IMAGE_TTL_MS) throw Error('image capture cooldown');
+    if (!captureGrant || body?.captureToken !== captureGrant.token
+      || captureGrant.generation !== generation || Date.parse(body?.capturedAt) < captureGrant.issuedAt) {
+      throw Error('capture token no longer current');
+    }
+    const candidate = validateImage(body,packet,now());
+    image = candidate; captureGrant = null; lastImageAt = now(); imageReason = 'About / settlement terms image ready';
+    return status();
+  }
+  function reconcileContext() {
+    try { currentImage(getContext(settings)); }
+    catch { if (image || captureGrant) { cancel(); imageReason = 'Current context unavailable; capture discarded'; } }
+  }
   function command(body) {
     if (!Number.isSafeInteger(body.commandId) || body.commandId < 1) throw Error('invalid command');
     if (body.commandId <= lastCommand) return false;
@@ -45,12 +100,15 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       || body.missingScanThreshold < 1 || body.missingScanThreshold > 10) throw Error('invalid settings');
     settings = {intervalSeconds:body.intervalSeconds, screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold};
+    if (!settings.screenshotEnabled && (image || captureGrant)) cancel();
+    imageReason = settings.screenshotEnabled ? 'Put the public About section in view to permit a verified crop' : 'Screenshot fallback is off';
     return status();
   }
   function status() {
     let current = null;
     try { current = getContext(settings); } catch {}
-    const valid = running && ['running','requesting'].includes(state) && lastForecast && current?.current.usable
+    const screenshot = screenshotStatus(current);
+    const valid = running && ['running','requesting'].includes(state) && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
       && fingerprint(current) === lastForecast.forecast.inputFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
@@ -59,7 +117,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       recommendation:valid ? recommendation(lastForecast.result, current,
         getEligibility(current.current.observation.roundKey)) : null,
       lastForecast:lastForecast?.forecast || null,
-      screenshot:current?.screenshot || {available:false},
+      screenshot,
       incompleteScans:current?.incompleteScans || null,
       contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null};
   }
@@ -69,22 +127,32 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     if (now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
     const packet = getContext(settings);
     const observation = packet.current.observation;
-    if (!packet.current.usable || !observation?.roundKey || packet.evidenceAvailability?.archiveStatus === 'unavailable') {
+    const attachedImage = currentImage(packet);
+    const researchOnly = !packet.current.usable && !!attachedImage && eligibleImageContext(packet);
+    if ((!packet.current.usable && !researchOnly) || !observation?.roundKey || packet.evidenceAvailability?.archiveStatus === 'unavailable') {
       state = 'waiting_for_current_data'; return {status:state};
+    }
+    if (attachedImage) {
+      const {captureToken:unusedCaptureToken,...imageStatus} = screenshotStatus(packet);
+      packet.screenshot = {...imageStatus,metadata:{...attachedImage.metadata},
+        scope:'About / settlement terms only; not chart, current price, or executable quotes',researchOnly};
     }
     const token = generation;
     const signature = fingerprint(packet);
     const expiry = Math.min(Date.parse(observation.observedAt) + 30000,
-      Date.parse(packet.current.spotContext?.observedAt) + 30000, Date.parse(observation.window.end));
+      Date.parse(packet.current.spotContext?.observedAt) + 30000, Date.parse(observation.window.end),
+      attachedImage ? Date.parse(attachedImage.metadata.capturedAt) + IMAGE_TTL_MS : Infinity);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
     busy = true; state = 'requesting'; lastStartedAt = now(); calls++;
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
     try {
-      const result = await requestForecast(packet, key, active.signal, fetchImpl);
+      const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage);
       cost += result.cost;
       const current = getContext(settings);
-      if (token !== generation || !running || now() >= expiry || !current.current.usable
+      currentImage(current);
+      if (token !== generation || !running || now() >= expiry || (!current.current.usable && !researchOnly)
+        || (researchOnly && !eligibleImageContext(current))
         || current.current.observation?.roundKey !== observation.roundKey
         || fingerprint(current) !== signature) {
         discarded++; return {status:'discarded'};
@@ -94,12 +162,14 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
         actionConfidence:result.confidence, strength:result.strength, model:result.model,
         inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
         inputHash, inputFingerprint:signature, inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
-        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey))};
+        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey)),
+        ...(attachedImage ? {image:{...attachedImage.metadata},researchOnly} : {})};
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
       const record = {type:'forecast', at, reference, forecast};
       await appendForecast(record);
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
       lastForecast = {...record, result}; state = 'running';
+      if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
       return {status:'forecast_recorded'};
     } catch {
       if (token === generation) state = 'provider_unavailable';
@@ -108,6 +178,6 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       clearTimeout(timeout); if (controller === active) controller = null; busy = false;
     }
   }
-  return {configure, control, stop, updateSettings, status, tick};
+  return {configure, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
 }
 module.exports = {createProviderSession};

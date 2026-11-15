@@ -122,8 +122,26 @@ function sanitize(record) {
     if (f.strength === 6 && ['YES','NO'].includes(r.watchSide)) {
       recommendation.watchSide = r.watchSide; recommendation.watchLimitCents = limit(r.watchLimitCents);
     }
+    let image = null;
+    if (f.image) {
+      const value = f.image;
+      const capturedAt = timestamp(value.capturedAt);
+      if (value.kind !== 'about-settlement-terms' || !/^[a-f0-9]{64}$/.test(value.imageHash || '')
+        || value.roundKey !== input.roundKey || value.sourceUrl !== input.sourceUrl
+        || !Number.isInteger(value.width) || value.width < 256 || value.width > 1024
+        || !Number.isInteger(value.height) || value.height < 256 || value.height > 1024
+        || value.width * value.height < 78400 || !Number.isInteger(value.bytes)
+        || value.bytes < 1 || value.bytes > 512 * 1024
+        || Date.parse(capturedAt) > Date.parse(inputAsOf) || Date.parse(capturedAt) < Date.parse(input.window?.start)
+        || typeof f.researchOnly !== 'boolean') throw Error('invalid forecast image binding');
+      image = {kind:value.kind,imageHash:value.imageHash,capturedAt,roundKey:input.roundKey,
+        sourceUrl:input.sourceUrl,width:value.width,height:value.height,bytes:value.bytes};
+      if (f.researchOnly && recommendation.action !== 'WAIT') throw Error('image research cannot authorize entry');
+    } else if (f.researchOnly) throw Error('image required for research');
     const expiresAt = new Date(Math.min(Date.parse(input.observedAt)+30000,
-      Date.parse(input.spotContext?.observedAt)+30000, Date.parse(input.window?.end))).toISOString();
+      Date.parse(input.spotContext?.observedAt)+30000, Date.parse(input.window?.end),
+      f.expiresAt === undefined ? Infinity : Date.parse(timestamp(f.expiresAt)),
+      image ? Date.parse(image.capturedAt)+15000 : Infinity)).toISOString();
     out.reference = record.reference;
     out.forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:f.probabilityYes,
       actionConfidence:f.actionConfidence, strength:f.strength, model:f.model,
@@ -131,7 +149,8 @@ function sanitize(record) {
       reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
       inputFingerprint:JSON.stringify({roundKey:input.roundKey,threshold:input.threshold,
         terms:input.terms,pairs:input.pairs,spotPrice:input.spotContext?.price}),
-      roundKey:input.roundKey, expiresAt, recommendation};
+      roundKey:input.roundKey, expiresAt, recommendation,
+      ...(image ? {image,researchOnly:f.researchOnly} : {})};
   } else if (record.type === 'signal') {
     if (record.action !== 'WAIT') throw Error('only WAIT is enabled');
     out.action = 'WAIT';

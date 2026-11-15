@@ -1,6 +1,7 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
 const {marketFingerprint} = require('../extension/public-records.js');
+const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 
 function parseForecast(data) {
   const decision = parseDecision(data);
@@ -23,12 +24,14 @@ function parseForecast(data) {
     inputTokens:Number.isSafeInteger(data.usage?.input_tokens) ? data.usage.input_tokens : null};
 }
 
-function forecastRequest(packet) {
+function forecastRequest(packet, image = null) {
   if (packet.schemaVersion !== 'btc-context/v1' || Buffer.byteLength(JSON.stringify(packet)) > 49152) {
     throw Error('invalid context');
   }
-  return {
-    model:'~typesafe/jev-latest', state:packet,
+  if (image) validatePng(image.dataUrl);
+  const request = {
+    model:'~typesafe/jev-latest', state:image
+      ? [JSON.stringify(packet), {type:'image_url',image_url:{url:image.dataUrl}}] : packet,
     questions:{
       settlement_yes:{type:'noul',
         instructions:'Estimate whether this exact current contract will settle YES at its cutoff, using only this as-of packet. This is an uncalibrated experimental outcome forecast, not certainty.',
@@ -42,13 +45,15 @@ function forecastRequest(packet) {
           'Entry candidate', 'Strong candidate', 'Very strong candidate', 'Strongest speculative candidate; no guarantee']},
     },
   };
+  if (Buffer.byteLength(JSON.stringify(request)) > MAX_IMAGE_BODY + 49152) throw Error('request budget exceeded');
+  return request;
 }
 
-async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch) {
+async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch, image = null) {
   try {
     const response = await fetchImpl('https://openrouter.ai/api/alpha/decisions', {
       method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer ' + key},
-      body:JSON.stringify(forecastRequest(packet)), signal,
+      body:JSON.stringify(forecastRequest(packet, image)), signal,
     });
     if (!response.ok) throw Error('unavailable');
     const reader = response.body.getReader();

@@ -1,85 +1,38 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>BTC observer</title>
-  <link rel="stylesheet" href="popup.css">
-</head>
-<body>
-  <main>
-    <h1>BTC observer</h1>
-    <section aria-label="Current public market status" class="status">
-      <h2>Current information</h2>
-      <h2 id="event">Current BTC event unavailable</h2>
-      <p id="eventUrl" class="path">Event URL unavailable</p>
-      <p id="window">Verified UTC window unavailable</p>
-      <p id="quote">Selected quote unavailable</p>
-      <p id="observed">Observation unavailable</p>
-      <p id="spot">BTC spot context unavailable</p>
-      <p id="legendStatus">Legend fields unavailable</p>
-      <p id="missing">Missing public fields: event, window, quote, spot</p>
-      <p id="collector">Collector waiting</p>
-      <p id="log">Log status unknown</p>
-      <p id="companionState">Companion reachability unknown</p>
-      <p id="logDestination" class="path">Repository log destination unverified</p>
-    </section>
-    <section aria-label="Experimental recommendation" class="status">
-      <h2>Recommendation</h2>
-      <div id="signal" class="signal">No prediction</div>
-      <label id="strengthLabel" for="strengthMeter">Strength unavailable</label>
-      <meter id="strengthMeter" min="1" max="10" aria-label="Recommendation strength" hidden></meter>
-      <p id="provider">Provider not connected</p>
-      <p id="entryGate">Research entry unknown; Luna hold unchanged</p>
-      <p id="forecastDetails">No experimental forecast issued</p>
-      <p id="cadenceMode">Visible panel is required for foreground cadence</p>
-      <p>These buttons record your state for this round. They do not place or verify a trade.</p>
-      <button id="allowResearchEntry">No entry yet</button>
-      <button id="reportEntry">I entered this round</button>
-      <button id="holdResearchEntry">Pause entry signals</button>
-    </section>
-    <button id="activate">Find BTC event</button>
-    <button id="stop">Stop observing</button>
-    <button id="openCompact">Open compact view</button>
-    <p>
-      <label for="interval">Refresh seconds</label>
-      <input id="interval" type="number" min="1" max="60" step="1" value="5">
-      <button id="saveInterval">Apply</button>
-      <span id="intervalStatus" role="status"></span>
-    </p>
-    <section aria-label="Local public record export">
-      <button id="exportJsonl">Export JSONL</button>
-      <button id="exportCsv">Export CSV</button>
-      <button id="exportContext">Export current context JSON</button>
-      <p id="exportStatus" role="status">Local files. Recorded log preferred; last-20 fallback is labeled.</p>
-    </section>
-    <details>
-      <summary>Jev settings</summary>
-      <p>Model <code>~typesafe/jev-latest</code></p>
-      <p>Start sends public JSON to OpenRouter and can incur input charges. Save alone sends no provider request.</p>
-      <label for="apiKey">OpenRouter API key (RAM only)</label>
-      <input id="apiKey" type="password" autocomplete="off" spellcheck="false">
-      <button id="saveKey">Save key; keep stopped</button>
-      <button id="startJev">Start Jev</button>
-      <button id="stopJev">Stop Jev</button>
-      <button id="disconnectJev">Disconnect</button>
-      <p id="keyStatus" role="status">No key configured. Saving does not start requests.</p>
-      <label for="providerInterval">Jev cadence seconds</label>
-      <input id="providerInterval" type="number" min="1" max="60" value="5">
-      <label><input id="screenshotEnabled" type="checkbox">Request screenshot fallback when available</label>
-      <label for="missingScanThreshold">Incomplete scans in last ten</label>
-      <input id="missingScanThreshold" type="number" min="1" max="10" value="2">
-      <button id="saveProviderSettings">Apply Jev settings</button>
-      <p id="screenshotStatus">Safe image capture unavailable. No image sent.</p>
-    </details>
-    <details>
-      <summary>Reason</summary>
-      <p id="reason">No forecast provider is connected. The entry hold remains active.</p>
-    </details>
-    <p class="notice">Quantity: at most one contract. No orders are placed or prepared.</p>
-  </main>
-  <script src="market.js"></script>
-  <script src="public-records.js"></script>
-  <script src="export-data.js"></script>
-  <script src="popup.js"></script>
-</body>
-</html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Jev · Bitcoin market assistant</title><link rel="stylesheet" href="popup.css"></head>
+<body data-surface="popup">
+<main class="panel">
+  <header class="top"><div class="brand"><img class="brand-mark" src="icons/activity.svg" alt=""><div><h1>jev<span>.</span></h1><p class="subtitle">Bitcoin market assistant</p></div></div><span class="pill">READ ONLY</span></header>
+  <div class="engines"><div class="engine"><strong>Observations</strong><small id="observationStatus">Not started</small></div><div class="engine"><strong>Jev</strong><small id="jevStatus">Checking connection</small></div></div>
+  <nav class="tabs" aria-label="Assistant sections"><button id="overviewTab" aria-selected="true">Overview</button><button id="openSettings">Settings</button><button id="activityTab" aria-selected="false">Activity</button></nav>
+  <div id="overview" class="body">
+    <div class="market-row"><div><p class="eyebrow">BTC · 15 MIN</p><p id="event" class="market-title">Current event unavailable</p></div><span id="countdown" class="clock">—</span></div>
+    <div class="overview-cards">
+      <section id="recommendationCard" class="signal-card" aria-label="Experimental recommendation">
+        <div class="row"><div><p class="eyebrow">Recommendation</p><h2 id="recommendationTitle" class="signal-title">No prediction</h2></div><div id="strengthNumber" class="strength-number">—</div></div>
+        <p id="signal" class="mini">No prediction</p><label id="strengthLabel" for="strengthMeter" class="mini">Strength unavailable</label><meter id="strengthMeter" min="1" max="10" aria-label="Recommendation strength" hidden></meter>
+        <div class="price-grid"><div><p class="label">Suggested maximum limit</p><p id="limit" class="big-price">—</p></div><div><p class="label">Research size</p><p class="value">1 contract</p><p class="mini">Advice only</p></div></div>
+        <p id="lastSuccess" class="mini">No successful forecast yet</p><p id="provider" class="mini">Provider not connected</p>
+        <details><summary>Reason &amp; validity</summary><p id="reason" class="detail-copy">No forecast available.</p><p id="forecastDetails" class="detail-copy">No experimental forecast issued</p></details>
+      </section>
+      <section id="observationsCard" class="section observations" aria-label="Current public market status">
+        <div class="section-head"><h2>Observations</h2><span class="pill">PUBLIC DATA</span></div><p class="label">BTC context price</p><p id="spotPrice" class="spot-price">Unavailable</p><p id="spot" class="mini">BTC spot context unavailable</p>
+        <div class="quotes"><div class="quote"><strong>YES</strong><div class="pair"><span>Bid <b id="yesBid">—</b></span><span>Ask <b id="yesAsk">—</b></span></div></div><div class="quote"><strong>NO</strong><div class="pair"><span>Bid <b id="noBid">—</b></span><span>Ask <b id="noAsk">—</b></span></div></div></div>
+        <div class="row"><span class="label">Contract target</span><strong id="targetPrice">Unavailable</strong></div><p id="quote" class="mini">Selected quote unavailable</p><p id="observed" class="mini">Observation unavailable</p>
+        <details class="details"><summary>Window, sources &amp; missing data</summary><p id="window" class="detail-copy">Verified UTC window unavailable</p><p id="eventUrl" class="path detail-copy">Event URL unavailable</p><p id="legendStatus" class="detail-copy">Legend fields unavailable</p><p id="missing" class="detail-copy">Missing public fields: unknown</p></details>
+      </section>
+    </div>
+    <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
+    <div class="actions"><button id="activate" class="primary">Find BTC event</button><button id="openCompact">Compact view</button></div>
+    <p id="cadenceMode" class="mini">Keep the side panel visible for foreground refresh.</p><p class="notice">Experimental, uncalibrated forecasts. BTC context is not the contract settlement feed.</p>
+  </div>
+  <div id="activity" class="body" hidden>
+    <section class="section"><h2>Status &amp; diagnostics</h2><p id="collector" class="detail-copy">Collector waiting</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p><p id="screenshotStatus" class="detail-copy">Safe image capture unavailable. No image sent.</p></section>
+    <section class="section"><h2>Session usage</h2><div class="usage"><div><p id="usageCalls" class="number">—</p><p class="label">Jev calls</p></div><div><p id="usageCost" class="number">Unknown</p><p class="label">Reported cost</p></div><div><p id="contextSize" class="number">Unknown</p><p class="label">Context size</p></div></div></section>
+    <section class="section"><h2>Local public records</h2><p class="detail-copy">Recorded log preferred. Recent-snapshot fallback is labeled with its coverage.</p><div class="actions"><button id="exportJsonl">Export JSONL</button><button id="exportCsv">Export CSV</button><button id="exportContext">Context JSON</button></div><p id="exportStatus" role="status" class="detail-copy">Local files only.</p></section>
+  </div>
+  <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Pause all</button></footer>
+</main>
+<script src="market.js"></script><script src="public-records.js"></script><script src="export-data.js"></script><script src="popup.js"></script>
+</body></html>
