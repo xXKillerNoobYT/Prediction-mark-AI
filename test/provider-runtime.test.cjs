@@ -31,11 +31,17 @@ test('key API is Origin restricted, RAM only, never echoed/exported, and Save ma
 
 test('real CLI entry point starts without circular-dependency warnings on an isolated test port',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cli-smoke-'));
-  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  t.after(()=>{
+    const resolved=fs.realpathSync(dir), tempRoot=fs.realpathSync(os.tmpdir());
+    assert.equal(path.dirname(resolved),tempRoot);
+    assert.match(path.basename(resolved),/^cli-smoke-/);
+    fs.rmSync(resolved,{recursive:true,force:true});
+  });
   const root=path.join(dir,'Prediction-mark-AI');fs.mkdirSync(path.join(root,'.git'),{recursive:true});fs.writeFileSync(path.join(root,'README.md'),'fixture');
   const preload=path.join(dir,'preload.cjs');
   fs.writeFileSync(preload,`process.env.EXTENSION_ID='a'.repeat(32);\nconst http=require('node:http');const original=http.createServer;\nhttp.createServer=(...args)=>{const server=original(...args);const listen=server.listen;server.listen=function(port,host,done){return listen.call(this,0,host,()=>{done();server.close();});};return server;};\n`);
-  const result=childProcess.spawnSync(process.execPath,['--trace-warnings','-r',preload,require.resolve('../companion/server.cjs'),'--repo-root',root],{encoding:'utf8',timeout:10000});
+  const localAppData=path.join(dir,'local-app-data');fs.mkdirSync(localAppData);
+  const result=childProcess.spawnSync(process.execPath,['--trace-warnings','-r',preload,require.resolve('../companion/server.cjs'),'--repo-root',root],{encoding:'utf8',timeout:10000,env:{...process.env,LOCALAPPDATA:localAppData}});
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/Collector companion/);
   assert.doesNotMatch(result.stderr,/circular|Warning|parseDecision/);

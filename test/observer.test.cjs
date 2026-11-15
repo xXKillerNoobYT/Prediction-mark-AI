@@ -70,6 +70,19 @@ test('midnight and noon windows use the correct Eastern meridiem',()=>{
   assert.deepEqual(windowUtc('November 14, 2026','BTC 15 min · 11:45–12:00 PM EST'),{start:'2026-11-14T16:45:00.000Z',end:'2026-11-14T17:00:00.000Z'});
   assert.deepEqual(windowUtc('November 14, 2026','BTC 15 min · 11:45–12:00 AM EST'),{start:'2026-11-15T04:45:00.000Z',end:'2026-11-15T05:00:00.000Z'});
 });
+
+test('About accepts exact midnight cross-date settlement terms and rejects unrelated dates or invalid intervals',()=>{
+  const {parseAbout}=require('../extension/market.js');
+  const title='BTC 15 min · 11:45–12:00 AM EST';
+  const make=(end,start)=>`Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 12:00 AM EST on ${end} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 11:45 PM EST on ${start}, then the market resolves to Yes.`;
+  for(const [end,start,expected] of [['Nov 15, 2026','November 14, 2026','2026-11-15T04:45:00.000Z'],
+    ['Dec 1, 2026','November 30, 2026','2026-12-01T04:45:00.000Z'],['Jan 1, 2027','December 31, 2026','2027-01-01T04:45:00.000Z']]) {
+    const value=parseAbout(make(end,start),title,null);assert.ok(value);assert.equal(value.window.start,expected);
+    assert.equal(Date.parse(value.window.end)-Date.parse(value.window.start),900000);assert.match(value.condition,/is at least/);
+  }
+  for(const text of [make('Nov 16, 2026','November 14, 2026'),make('Nov 31, 2026','November 30, 2026'),
+    make('Nov 15, 2026','November 14, 2026').replace('12:00 AM','12:15 AM')])assert.equal(parseAbout(text,title,null),null);
+});
 test('quote pairs require an unambiguous labeled side and bounded bid ask',()=>{
   const {quotePair,roundKey}=require('../extension/market.js');
   const q=quotePair('Yes · $63,703.82 or above','Bid 69¢ · Ask 70¢');

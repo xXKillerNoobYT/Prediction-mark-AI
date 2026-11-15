@@ -12,7 +12,7 @@ const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry'];
 
 function recordedExport(logFile, now) {
   const archive=readArchive(logFile,now);
@@ -25,7 +25,7 @@ function remember(set, value) {
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
-function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now = Date.now}) {
+function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now = Date.now, credentialStore = null}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
@@ -64,7 +64,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
-  const provider = createProviderSession({getContext:context, fetchImpl, now,
+  const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore,
     getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
@@ -135,6 +135,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
           return reply(200,{state:incoming.state,hold:incoming.hold});
         }
         if (req.url === '/provider/key') return reply(200, provider.configure(incoming));
+        if (req.url === '/provider/forget') return reply(200, provider.forget(incoming));
         if (req.url === '/provider/control') return reply(200, provider.control(incoming));
         if (req.url === '/provider/settings') return reply(200, provider.updateSettings(incoming));
         if (req.url === '/provider/image') return reply(200, provider.acceptImage(incoming));
@@ -213,6 +214,7 @@ if (require.main === module) {
     if (args.length && (args.length !== 2 || args[0] !== '--repo-root')) throw Error('invalid option');
     createServer({
       extensionId:process.env.EXTENSION_ID,
+      credentialStore:require('./credential-store.cjs').createCredentialStore(),
       logFile:resolveLogFile(args[1]),
     }).listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
   } catch {

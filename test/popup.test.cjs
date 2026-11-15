@@ -86,7 +86,12 @@ async function harness(options = {}) {
     if (url.includes('/provider/')) {
       const body=JSON.parse(config.body);providerRequests.push({url,body});
       if(options.failedControls&&url.endsWith('/control'))throw Error('fixture control offline');
-      if(url.endsWith('/key')) mockProvider={...mockProvider,configured:true,running:false,state:'configured_stopped'};
+      if(url.endsWith('/key')) {
+        if(body.remember&&options.failedRemember)throw Error('fixture protected save failed');
+        mockProvider={...mockProvider,configured:true,running:false,state:'configured_stopped',
+          ...(body.remember?{savedKey:{supported:true,saved:true,reason:'saved'}}:{})};
+      }
+      if(url.endsWith('/forget'))mockProvider={...mockProvider,savedKey:{supported:true,saved:false,reason:'forgotten'}};
       if(url.endsWith('/control')) {
         if(body.action==='start')assert.equal(state.enabled,true,'Jev can start only after observations start');
         mockProvider={...mockProvider,running:body.action==='start',configured:body.action!=='disconnect',state:body.action==='start'?'running':'configured_stopped'};
@@ -336,6 +341,19 @@ test('shortening Jev cadence uses time since the last request instead of waiting
   f.render();await f.flush();assert.equal(f.modelTicks(),2);
 });
 
+test('a newly verified round refreshes running Jev immediately without starting a paused Jev',async()=>{
+  const fixture=estimateFixture(),at=Date.parse('2026-11-14T23:44:58Z');
+  const f=await harness({panel:true,now:at,state:fixture.state,providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
+  f.render();await f.flush();assert.equal(f.modelTicks(),1);
+  const o=fixture.state.observation,terms=Market.parseAbout(o.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
+    .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If '),'BTC 15 min · 6:45–7:00 PM EST',null);
+  const next={...o,title:'BTC 15 min · 6:45–7:00 PM EST',terms,window:terms.window,observedAt:'2026-11-14T23:45:01Z'};
+  f.setNow(at+3000);await f.setStorage({observation:{...next,terms:null}});f.render();await f.flush();assert.equal(f.modelTicks(),1);
+  await f.setStorage({observation:next});f.render();await f.flush();assert.equal(f.modelTicks(),2);
+  f.render();await f.flush();assert.equal(f.modelTicks(),2);
+  await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),2);
+});
+
 function estimateFixture() {
   const now=Date.parse('2026-11-14T23:34:00Z'),o=observation();
   const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
@@ -561,6 +579,55 @@ test('WAIT, low strength, stale and held forecasts keep both side boxes neutral 
     assert.match(f.elements.get('signal').textContent,/WAIT/);assert.doesNotMatch(f.elements.get('signal').textContent,/forecast stopped/);
     assert.match(f.elements.get('signal').textContent,reason==='low'?/strength 4\/10/:reason==='stale'?/expired/:reason==='held'?/held/:/recommends waiting/);
   }
+});
+
+test('WAIT explains existing ask-limit and better-side policy reason codes without calling a running Jev stopped',async()=>{
+  for(const [code,expected] of [['ask_above_maximum',/ask exceeds the maximum/],['better_scenario_other_side',/other observed side has better/],['model_wait',/Jev recommends waiting/]]) {
+    const fixture=candidateFixture('YES');fixture.providerStatus.recommendation={action:'WAIT',side:null,strength:8,reasonCodes:[code]};
+    const f=await harness({panel:true,...fixture});assert.match(f.elements.get('signal').textContent,expected);
+    assert.doesNotMatch(f.elements.get('signal').textContent,/stopped/);
+    assert.match(f.elements.get('jevStatus').textContent,/Running/);
+  }
+});
+
+test('optional protected key save is explicit, clears the field and makes no model request or browser-storage write',async()=>{
+  const f=await harness({settings:true,providerStatus:{savedKey:{supported:true,saved:false,reason:'empty'}}});
+  assert.equal(f.elements.get('rememberKey').checked,false);assert.equal(f.elements.get('forgetSavedKey').disabled,false);
+  f.elements.get('apiKey').value='fake-protected-key';f.edit('rememberKey',true,true);await f.click('saveKey');
+  assert.equal(f.providerRequests.at(-1).body.remember,true);assert.equal(f.elements.get('apiKey').value,'');
+  assert.equal(f.elements.get('rememberKey').checked,false);assert.equal(f.elements.get('forgetSavedKey').disabled,false);
+  assert.match(f.elements.get('keyStatus').textContent,/saved in protected storage/);
+  assert.doesNotMatch(JSON.stringify(f.state)+JSON.stringify(f.changes)+f.elements.get('keyStatus').textContent,/fake-protected-key/);
+  assert.equal(f.modelTicks(),0);assert.equal(f.providerRequests.some(r=>r.body.action==='start'),false);
+  f.elements.get('apiKey').value='fake-ram-replacement';await f.click('saveKey');
+  assert.equal(f.providerRequests.at(-1).body.remember,undefined);assert.equal(f.elements.get('forgetSavedKey').disabled,false);
+  assert.match(f.elements.get('keyStatus').textContent,/remembered key is unchanged/);assert.equal(f.elements.get('apiKey').value,'');
+});
+
+test('old companion cannot silently accept Remember as a RAM-only save and Forget leaves a live RAM session running',async()=>{
+  const old=await harness({settings:true});old.elements.get('apiKey').value='fake-not-sent';old.edit('rememberKey',true,true);
+  await old.click('saveKey');assert.equal(old.providerRequests.length,0);assert.equal(old.elements.get('apiKey').value,'');
+  assert.match(old.elements.get('keyStatus').textContent,/No key was sent/);assert.equal(old.elements.get('forgetSavedKey').disabled,true);
+  const f=await harness({settings:true,state:{enabled:true},providerStatus:{configured:true,running:true,savedKey:{supported:true,saved:true,reason:'saved'}}});
+  await f.click('forgetSavedKey');assert.match(f.providerRequests.at(-1).url,/provider\/forget$/);
+  assert.equal(Object.keys(f.providerRequests.at(-1).body).join(','),'commandId');
+  assert.match(f.elements.get('jevStatus').textContent,/Running/);assert.match(f.elements.get('keyStatus').textContent,/RAM session is unchanged/);
+  assert.equal(f.providerRequests.some(r=>r.body.action==='disconnect'),false);assert.equal(f.modelTicks(),0);
+});
+
+test('protected save failure reports an unconfirmed result without echoing the key or claiming a successful save',async()=>{
+  const f=await harness({settings:true,failedRemember:true,providerStatus:{configured:true,savedKey:{supported:true,saved:true,reason:'saved'}}});
+  f.elements.get('apiKey').value='fake-replacement-key';f.edit('rememberKey',true,true);await f.click('saveKey');
+  assert.equal(f.elements.get('apiKey').value,'');assert.match(f.elements.get('keyStatus').textContent,/not confirmed/);
+  assert.doesNotMatch(f.elements.get('keyStatus').textContent,/fake-replacement-key|Key saved/);
+  assert.equal(f.elements.get('forgetSavedKey').disabled,false);assert.equal(f.modelTicks(),0);
+});
+
+test('Forget remains available for a failed saved-key restore even when no usable saved key is reported',async()=>{
+  const f=await harness({settings:true,providerStatus:{savedKey:{supported:true,saved:false,reason:'restore_failed'}}});
+  assert.equal(f.elements.get('forgetSavedKey').disabled,false);assert.match(f.elements.get('savedKeyStatus').textContent,/No usable saved key/);
+  await f.click('forgetSavedKey');assert.match(f.providerRequests.at(-1).url,/provider\/forget$/);
+  assert.match(f.elements.get('keyStatus').textContent,/Saved key forgotten/);
 });
 test('implied live quotes and both original target estimates are labeled without promoting an unobserved side',async()=>{
   const fixture=estimateFixture(),f=await harness({panel:true,...fixture});

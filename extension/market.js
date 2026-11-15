@@ -28,13 +28,15 @@
     if (!target || !rule) return null;
     const months={Jan:'January',Feb:'February',Mar:'March',Apr:'April',May:'May',Jun:'June',Jul:'July',Aug:'August',Sep:'September',Oct:'October',Nov:'November',Dec:'December'};
     const expand = date => date.replace(/^[A-Za-z]+/,m => months[m] || m);
-    if (expand(rule[2]) !== expand(rule[4])) return null;
     const zone = /(EST|EDT)$/.exec(rule[1])?.[1];
     if (!zone || !rule[3].endsWith(zone)) return null;
     const reconstructed = 'BTC 15 min · ' + rule[3].replace(/ (EST|EDT)$/,'') + '–' + rule[1];
     const parsed = windowUtc(expand(rule[4]),reconstructed);
     const titleWindow = windowUtc(expand(rule[4]),title);
     if (!parsed || !titleWindow || parsed.start !== titleWindow.start || parsed.end !== titleWindow.end) return null;
+    const endParts=Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',
+      year:'numeric',month:'long',day:'numeric',timeZoneName:'short'}).formatToParts(Date.parse(parsed.end)).map(part=>[part.type,part.value]));
+    if (`${endParts.month} ${Number(endParts.day)}, ${endParts.year}`!==expand(rule[2]) || endParts.timeZoneName!==zone) return null;
     if (window && (parsed.start !== window.start || parsed.end !== window.end)) return null;
     return {window:parsed,threshold:target[1],source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
   }

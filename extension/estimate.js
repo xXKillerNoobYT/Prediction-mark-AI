@@ -84,7 +84,6 @@
         quoteBidCents:pair?.bid ?? null,quoteAskCents:pair?.ask ?? null,
         quoteKind:pair ? pair.implied?'implied':'observed' : 'unavailable',sourceSide:pair?.sourceSide || null,sourceProvenance:pair?.provenance || null,
         observedAt:quoteAt,freshAtInput:quoteFresh,
-        // The original-input ask scenario may be implied; it is never a fill.
         scenarioNetEdgeCents:quoteFresh ? probability * 100 - FEE_CENTS - pair.ask : null});
     }
     return Object.freeze({roundKey:f.roundKey,inputAsOf:f.inputAsOf,expiresAt:f.expiresAt,

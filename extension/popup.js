@@ -18,6 +18,7 @@ if (globalThis.chrome?.storage) {
   let panelBusy = false;
   let providerBusy = false;
   let lastProviderTickAt = -Infinity;
+  let lastProviderRoundKey = null;
   let captureStatus = '';
   let observationAction = null;
   let observationActionId = 0;
@@ -30,6 +31,7 @@ if (globalThis.chrome?.storage) {
   let dependencyStopping = false;
   let stopRequested = false;
   let panelBridgeWarning = '';
+  let keyBusy = false;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -126,7 +128,7 @@ if (globalThis.chrome?.storage) {
     setText('recommendationTitle', pendingLabel ? pendingLabel
       : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : 'No prediction');
     setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : 'Start Jev recommendations');
-    if(byId('toggleJev'))byId('toggleJev').disabled=pendingJevAction==='stop'||pendingJevAction==='disconnect';
+    if(byId('toggleJev'))byId('toggleJev').disabled=keyBusy||pendingJevAction==='stop'||pendingJevAction==='disconnect';
     setText('toggleObservations',observationAction==='start'?'Starting observations…':observationAction==='stop'?'Pausing observations…':state.enabled===true?'Pause observations':'Start observations');
     if(byId('toggleObservations'))byId('toggleObservations').disabled=!!observationAction;
     for(const viewSide of ['YES','NO']){
@@ -161,11 +163,25 @@ if (globalThis.chrome?.storage) {
     setText('usageCost', providerStatus?.reportedCost == null ? 'Unknown' : `$${providerStatus.reportedCost}`);
     setText('contextSize', providerStatus?.contextBytes == null ? 'Unknown' : `${providerStatus.contextBytes} bytes`);
     setText('sessionState', !currentProvider ? 'Companion unavailable; session state unverified.'
-      : providerStatus?.configured ? 'Key configured in session memory. Saving a key keeps requests stopped.'
+      : providerStatus?.configured ? 'Key configured for this session. Saving a key keeps requests stopped. Disconnect clears this RAM session; forgetting a saved key is separate.'
         : 'No key configured. Saving a key keeps requests stopped.');
+    const savedKey=providerStatus?.savedKey,persistenceAvailable=currentProvider && savedKey?.supported===true;
+    if(byId('rememberKey'))byId('rememberKey').disabled=keyBusy||!persistenceAvailable;
+    if(byId('forgetSavedKey'))byId('forgetSavedKey').disabled=keyBusy||!persistenceAvailable;
+    if(byId('saveKey'))byId('saveKey').disabled=keyBusy;
+    setText('savedKeyStatus',!currentProvider?'Saved-key status unavailable; refresh connection status.'
+      :!persistenceAvailable?'Protected key storage unavailable. Update the companion if this option is needed; RAM-only Save remains available.'
+      :savedKey.saved?'A key is saved in protected storage on this computer. Restored sessions start stopped. Forget removes the saved copy; Disconnect clears the current RAM session.'
+      :'No usable saved key reported. Forget can remove any saved copy. Remember is optional and off by default.');
     hydrateSettings();
     const recommendedSide = rec?.side || rec?.action?.split(' ')[1];
     const recommendedTarget = estimate?.targets?.[recommendedSide]?.preferredCents;
+    const reasonLabels={ask_above_maximum:'the observed ask exceeds the maximum limit',better_scenario_other_side:'the other observed side has better estimated scenario value',
+      missing_quotes:'a fresh observed quote is missing',model_wait:'Jev recommends waiting',no_positive_maximum:'no positive limit remains after the fee and margin scenario',
+      incomplete:'current inputs are incomplete',strength_watch:'watch strength 6/10; entry requires at least 7/10',strength_below_watch:'strength is below the watch threshold',
+      entry_already:'an entry is already reported for this round',entry_hold:'research entries are paused',entry_unknown:'the entry state is unknown',image_research:'image research does not establish an executable quote'};
+    const policyReasons=[...new Set([...(rec?.reasonCodes || []),...(providerStatus?.estimateValidity?.reasonCodes || [])]
+      .map(code=>reasonLabels[code]).filter(Boolean))];
     const waitReason=!providerReachable?'Jev connection unavailable':!providerStatus?.configured?'Jev not connected'
       :state.enabled!==true?'observations paused':!issued?'waiting for first forecast'
       :!localMatch?'market inputs changed; waiting for next forecast'
@@ -173,6 +189,7 @@ if (globalThis.chrome?.storage) {
       :!status.usable?'current observations incomplete or stale'
       :entryStatus?.state!=='none'||entryStatus?.hold!==false?'research entry is held or unknown'
       :issued.strength<7?`strength ${issued.strength}/10; entry requires at least 7/10`
+      :policyReasons.length?policyReasons.join('; ')
       :'Jev/policy recommends waiting; no eligible entry';
     setText('signal', pendingJevAction==='stop' ? 'Stopping Jev; no new requests from this panel.'
       : stopped ? 'Stopped — waiting for Jev'
@@ -339,9 +356,11 @@ if (globalThis.chrome?.storage) {
     } catch(error) {panelBridgeWarning=error.message==='tab_check_timeout'?'Tab check timed out; observer status will refresh. Owned tabs may be sleeping.':'Owned-tab check unavailable.';}
     finally {clearTimeout(timer);panelBusy = false;}
     const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds)*1000;
-    if (!stopRequested && currentMarketReady() && providerStatus?.running && !providerBusy && Date.now() >= providerDue) {
+    const currentRound=state.observation?.roundKey || Market.roundKey(state.observation?.window,state.observation?.terms?.threshold,state.observation?.sourceUrl);
+    if (!stopRequested && currentMarketReady() && providerStatus?.running && !providerBusy && (Date.now() >= providerDue || currentRound!==lastProviderRoundKey)) {
       providerBusy = true;
       lastProviderTickAt = Date.now();
+      lastProviderRoundKey = currentRound;
       try {
         if (providerStatus.settings?.screenshotEnabled && providerStatus.screenshot?.requested && !providerStatus.screenshot.available) {
           const capture = await chrome.runtime.sendMessage({type:'captureFallback'});
@@ -435,18 +454,38 @@ if (globalThis.chrome?.storage) {
   on('exportJsonl','click', () => saveExport('jsonl'));
   on('exportCsv','click', () => saveExport('csv'));
   on('saveKey','click', async () => {
+    if(keyBusy)return;
     cancelCapture();
     const input = document.getElementById('apiKey');
     const key = input.value;
     input.value = '';
+    const remember=byId('rememberKey')?.checked===true;
+    if(remember && (!providerReachable || providerStatus?.savedKey?.supported!==true)) {
+      setText('keyStatus','Protected key storage unavailable; update or refresh the companion. No key was sent and the input was cleared.');return;
+    }
+    keyBusy=true;render();
     const generation = ++providerGeneration;
     try {
-      const value = await providerPost('/provider/key',{key,commandId:commandId()});
+      const value = await providerPost('/provider/key',{key,commandId:commandId(),...(remember?{remember:true}:{})});
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
-      setText('keyStatus','Key configured in companion RAM only. Requests remain stopped.');
+      setText('keyStatus',remember && value.savedKey?.saved===true?'Key saved in protected storage on this computer and configured for this session. Requests remain stopped.'
+        :remember?'Protected key save not confirmed. Refresh status.':'Key configured in companion RAM only. Any existing remembered key is unchanged. Requests remain stopped.');
+      if(byId('rememberKey'))byId('rememberKey').checked=false;
       render();
-    } catch { setText('keyStatus','Key setup unavailable. The input was cleared.'); }
+    } catch { setText('keyStatus','Key setup not confirmed. The input was cleared; refresh status.'); }
+    finally {keyBusy=false;render();}
+  });
+  on('forgetSavedKey','click',async()=>{
+    if(keyBusy||!providerReachable||providerStatus?.savedKey?.supported!==true)return;
+    keyBusy=true;const generation=++providerGeneration;render();
+    try {
+      const value=await providerPost('/provider/forget',{commandId:commandId()});
+      if(generation!==providerGeneration)return;
+      acceptProviderStatus(value);
+      setText('keyStatus',value.savedKey?.saved===false?'Saved key forgotten. The current RAM session is unchanged; Disconnect clears that session.':'Saved-key removal not confirmed. Refresh status.');
+    } catch {setText('keyStatus','Saved-key removal not confirmed. Refresh status.');}
+    finally {keyBusy=false;render();}
   });
   on('startJev','click',()=>providerControl('start'));
   on('stopJev','click',()=>providerControl('stop'));

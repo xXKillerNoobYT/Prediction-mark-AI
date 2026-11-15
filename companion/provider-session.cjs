@@ -5,16 +5,27 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,quoteStatuses} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now}) {
+function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null}) {
   let key = '';
   let running = false;
   let generation = 0;
   let busy = false;
   let controller = null;
   let lastCommand = 0;
-  let lastStartedAt = -Infinity;
-  let lastForecast = null;
   let state = 'not_connected';
+  let lastStartedAt = -Infinity;
+  let lastStartedRound = null;
+  let savedKey = {supported:!!credentialStore?.supported, saved:false, reason:credentialStore?.supported ? 'not_saved' : 'unsupported'};
+  if (credentialStore?.supported) {
+    try {
+      const restored = credentialStore.load();
+      if (restored !== null) {
+        if (!validKey(restored)) throw Error('invalid saved credential');
+        key = restored; state = 'configured_stopped'; savedKey = {supported:true,saved:true,reason:'saved'};
+      }
+    } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
+  }
+  let lastForecast = null;
   let calls = 0, discarded = 0, cost = 0;
   let settings = {intervalSeconds:5, screenshotEnabled:false, missingScanThreshold:2};
   let image = null;
@@ -78,12 +89,25 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     if (body.commandId <= lastCommand) return false;
     lastCommand = body.commandId; return true;
   }
+  function validKey(value) {
+    return typeof value === 'string' && value.length >= 8 && value.length <= 512 && !/\s/.test(value);
+  }
   function configure(body) {
+    if (!validKey(body?.key) || (body.remember !== undefined && typeof body.remember !== 'boolean')) throw Error('invalid provider configuration');
     if (!command(body)) return status();
-    if (typeof body.key !== 'string' || body.key.length < 8 || body.key.length > 512 || /[\s]/.test(body.key)) {
-      throw Error('invalid provider configuration');
+    if (body.remember) {
+      if (!credentialStore?.supported) { savedKey = {supported:false,saved:false,reason:'unsupported'}; throw Error('credential storage unavailable'); }
+      try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
+      catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
     }
     cancel(); key = body.key; running = false; state = 'configured_stopped';
+    return status();
+  }
+  function forget(body) {
+    if (!command(body)) return status();
+    if (!credentialStore?.supported) throw Error('credential storage unavailable');
+    try { credentialStore.forget(); savedKey = {supported:true,saved:false,reason:'not_saved'}; }
+    catch { savedKey = {...savedKey,reason:'forget_failed'}; throw Error('credential storage unavailable'); }
     return status();
   }
   function control(body) {
@@ -130,7 +154,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
     ];
-    return {configured:!!key, running, requestInFlight:busy, state, settings:{...settings},
+    return {configured:!!key, running, requestInFlight:busy, state, savedKey:{...savedKey}, settings:{...settings},
       calls, discarded, reportedCost:cost,
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
@@ -143,8 +167,10 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   async function tick() {
     if (!running || !key) return {status:'not_started'};
     if (busy) return {status:'busy'};
-    if (now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
     const packet = getContext(settings);
+    const roundChanged = packet.current?.usable && packet.current.observation?.roundKey
+      && lastStartedRound && packet.current.observation.roundKey !== lastStartedRound;
+    if (!roundChanged && now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
     const observation = packet.current.observation;
     const attachedImage = currentImage(packet);
     const researchOnly = !packet.current.usable && !!attachedImage && eligibleImageContext(packet);
@@ -160,7 +186,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     const signature = fingerprint(packet);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
-    busy = true; state = 'requesting'; lastStartedAt = now(); calls++;
+    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey; calls++;
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
     try {
@@ -195,6 +221,6 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       clearTimeout(timeout); if (controller === active) controller = null; busy = false;
     }
   }
-  return {configure, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
+  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
 }
 module.exports = {createProviderSession};

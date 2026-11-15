@@ -29,13 +29,13 @@ async function fixture(options = {}) {
   let now = options.now || Date.parse('2026-11-14T23:34:00Z');
   const label = new Element('div', '', [new Element('span', 'Yes'), new Element('span', '·'), new Element('span', '$TBD or above')]);
   const quote = new Element('div', '', [new Element('span', 'Bid 32¢'), new Element('span', '·'), new Element('span', 'Ask 33¢')]);
-  const h1 = new Element('h1', 'BTC 15 min · 6:30–6:45 PM EST');
+  const h1 = new Element('h1', options.title || 'BTC 15 min · 6:30–6:45 PM EST');
   const h2 = new Element('h2', 'About');
   let clicks = 0;
   const control = new Element('button','View current event'); control.click=()=>{clicks++;};
-  const paragraph = new Element('p',about);
+  const paragraph = new Element('p',options.about || about);
   const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
-    new Element('section', '', [new Element('header', '', [h2]), paragraph]),...(options.currentControl?[control]:[])]);
+    new Element('section', '', [new Element('header', '', [h2]), paragraph]),...(options.dates||[]).map(value=>new Element('span',value)),...(options.currentControl?[control]:[])]);
   const nodes = [];
   function walk(node) { for (const child of node.children) { nodes.push(child); walk(child); } }
   walk(body);
@@ -216,6 +216,16 @@ test('explicit resume retries the observed current-event control once while pres
   assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.reloads,3);
   f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
   assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.reloads,3);
+});
+
+test('midnight rollover accepts exact About dates with either verified boundary date and rejects a conflicting date',async()=>{
+  const midnight=about.replace('6:45 PM EST on Nov 14','12:00 AM EST on Nov 15').replace('6:30 PM EST on November 14','11:45 PM EST on November 14');
+  for(const dates of [[],['November 14, 2026'],['November 15, 2026'],['November 14, 2026','November 15, 2026'],['November 16, 2026']]) {
+    const f=await fixture({now:Date.parse('2026-11-15T04:50:00Z'),title:'BTC 15 min · 11:45–12:00 AM EST',about:midnight,dates});
+    const readings=f.messages.filter(message=>message.type==='observation');
+    if(dates.includes('November 16, 2026'))assert.equal(readings.length,0);
+    else {assert.equal(readings.length,1);assert.equal(readings[0].observation.window.end,'2026-11-15T05:00:00.000Z');}
+  }
 });
 
 test('invalidated extension storage get/set stops the old collector without a rescheduled loop',async()=>{

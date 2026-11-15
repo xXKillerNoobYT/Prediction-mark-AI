@@ -66,9 +66,12 @@ async function inspect() {
     .filter(element => visible(element) && element.textContent.trim() === 'About');
   const sections = headers.map(element => element.closest('section')).filter(Boolean);
   const aboutTerms = sections.length === 1
-    ? Market.parseAbout(text(sections[0]), title, dateWindow) : null;
-  const dateConflict = dates.length > 1 || (dates.length === 1 && !dateWindow);
-  const window = dateConflict ? null : dateWindow || aboutTerms?.window || null;
+    ? Market.parseAbout(text(sections[0]), title, null) : null;
+  const boundaryDates=aboutTerms ? [...new Set([aboutTerms.window.start,aboutTerms.window.end].map(value=>
+    new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric'}).format(Date.parse(value))))] : [];
+  const dateConflict = aboutTerms ? dates.some(value=>!boundaryDates.includes(value))
+    : dates.length > 1 || (dates.length === 1 && !dateWindow);
+  const window = dateConflict ? null : aboutTerms?.window || dateWindow || null;
   const terms = dateConflict ? null : aboutTerms;
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || eventPath(element.href));
