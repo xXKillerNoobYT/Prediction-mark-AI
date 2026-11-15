@@ -1,0 +1,42 @@
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const os=require('node:os');
+const path=require('node:path');
+const childProcess=require('node:child_process');
+const {createServer}=require('../companion/server.cjs');
+
+test('key API is Origin restricted, RAM only, never echoed/exported, and Save makes no provider request',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'provider-http-'));
+  const logFile=path.join(dir,'runtime','records.jsonl');let calls=0;
+  const id='k'.repeat(32);
+  const server=createServer({extensionId:id,logFile,fetchImpl:async()=>{calls++;throw Error('must not call');}});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const base='http://127.0.0.1:'+server.address().port;
+  const post=(route,body,origin='chrome-extension://'+id)=>fetch(base+route,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)});
+  assert.equal((await post('/provider/key',{key:'fake-http-test-key',commandId:1},'https://evil.example')).status,403);
+  const configured=await post('/provider/key',{key:'fake-http-test-key',commandId:2});
+  const state=await configured.json();assert.equal(state.configured,true);assert.equal(state.running,false);
+  assert.equal((await (await post('/provider/tick',{})).json()).status,'not_started');assert.equal(calls,0);
+  for(const route of ['/provider/status','/snapshot','/context','/export']){
+    const response=await fetch(base+route,{headers:{Connection:'close'}});
+    assert.doesNotMatch(await response.text(),/fake-http-test-key|Authorization/);
+  }
+  assert.equal(fs.existsSync(logFile),false);
+  await post('/provider/control',{action:'disconnect',commandId:3});
+  const status=await fetch(base+'/provider/status',{headers:{Connection:'close'}});
+  assert.equal((await status.json()).configured,false);
+});
+
+test('real CLI entry point starts without circular-dependency warnings on an isolated test port',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cli-smoke-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const root=path.join(dir,'Prediction-mark-AI');fs.mkdirSync(path.join(root,'.git'),{recursive:true});fs.writeFileSync(path.join(root,'README.md'),'fixture');
+  const preload=path.join(dir,'preload.cjs');
+  fs.writeFileSync(preload,`process.env.EXTENSION_ID='a'.repeat(32);\nconst http=require('node:http');const original=http.createServer;\nhttp.createServer=(...args)=>{const server=original(...args);const listen=server.listen;server.listen=function(port,host,done){return listen.call(this,0,host,()=>{done();server.close();});};return server;};\n`);
+  const result=childProcess.spawnSync(process.execPath,['--trace-warnings','-r',preload,require.resolve('../companion/server.cjs'),'--repo-root',root],{encoding:'utf8',timeout:10000});
+  assert.equal(result.status,0,result.stderr);
+  assert.match(result.stdout,/Collector companion/);
+  assert.doesNotMatch(result.stderr,/circular|Warning|parseDecision/);
+});

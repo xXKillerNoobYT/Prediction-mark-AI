@@ -1,5 +1,32 @@
 # Run the BTC observer and local exports
 
+Run `JEV-EXTENSION-20261114-03` adds the shared side panel, visible-panel collection requests, RAM-only Jev configuration, experimental outcome forecasts, and bounded public context/history. Builder verification uses fixtures only. Independent review and root-owned runtime restart are pending. The builder did not operate Edge, capture images, restart the existing companion, use a real key, or make a real provider request.
+
+- [100%] Implement the bounded panel, configuration, packet, and request lifecycle.
+- [100%] Verify security, stale-response, history, cadence, CLI, and regression behavior offline.
+- [0%] Independent review of this run's frozen head.
+- [0%] Root-owned runtime update and live verification.
+
+## Run 03 controls and limitations
+
+The toolbar opens the side panel. **Open compact view** preserves access to the shared compact UI. Current information and Recommendation are separate. The accessible strength meter appears only for a current guarded recommendation, with an explicit uncalibrated label. Save the password field directly to the fixed loopback companion; the field is immediately cleared. The key lives only in companion RAM. It is not stored in browser storage, files, logs, exports, or returned state. **Save** leaves requests stopped. **Start Jev**, **Stop Jev**, and **Disconnect** are explicit controls. Disconnect clears the RAM key. No actual key or provider request was used in builder tests.
+
+The model alias is `~typesafe/jev-latest`. An explicit [Noul settlement question](https://openrouter.ai/docs/guides/community/jev-tutorial) produces an uncalibrated pYES, separately from action confidence and the heuristic 1–10 rating. Deterministic guards compare available actual asks, enforce a hypothetical 2¢ opening fee plus 3¢ margin, and floor maximum limits to whole cents. Missing opposite asks stay unknown. A contradictory action versus the observed scenario edge yields WAIT. These are one-contract research previews with no order controls. Human entry-state buttons are round-bound and RAM-only; reported entry blocks another entry candidate. They do not clear the separate Luna hold or verify a fill.
+
+Start permits requests only through visible-panel ticks, at the selected 1–60 second provider cadence, without overlap or backlog. Stop, Disconnect, stale inputs, changed round/terms/quotes/spot, or expired original input lifetimes suppress late and cached candidates. Expiry uses the oldest original spot timestamp, quote timestamp, or cutoff. Refreshed identical values do not extend that forecast's original lifetime. A network failure hides cached BUY output. Closed or hidden panels disclose reduced cadence; no timer-throttling workaround is used.
+
+Changing collection seconds runs an already-overdue scan immediately. An expired BTC check prioritizes the observed **View current event** control before network logging, even if the three-reload budget is exhausted; it still clicks once and requires a verified new window. No fourth recovery reload is introduced. After an extension update, root must reload the two owned tabs so their content scripts match the accepted source.
+
+An invalidated extension context terminates its old collector timer without further Chrome API calls. Initial storage rejection is handled too. Ordinary collection errors remain visible while the extension context is valid. Root still owns the controlled tab reload and runtime verification.
+
+`GET /context` and **Export current context JSON** expose the public packet supplied inline as documented Decisions state, not a local file path. It has current, price-history, round-history, and versioned-strategy sections. Retention covers at most 3600 spot timestamps and eleven round buckets; packets include available last-minute samples, scrape-derived short/minute OHLC, ten prior observed rounds, original forecasts, and separately labeled later outcomes. Historical evidence is cut off by both source time and receipt time. Legacy records become known at restore time. Conflicting duplicate spot timestamps are flagged rather than silently selected. Startup restores sanitized available repository records once.
+
+The useful-context target is 5–10k tokens, an estimate until actual usage is reported. JSON is bounded at 48 KiB without padding; bytes are not presented as measured tokens. Missing month/year backfill, full-day regime evidence, balanced similar cases, top-result rankings, and lessons remain explicit unknowns. The 10 MiB append-only log cap remains a capacity limitation; no records are silently overwritten. JSONL and CSV preserve issued forecast fields, source timestamps and receipt times, model usage, and input fingerprints/hashes. Earlier forecasts are not rewritten after outcomes.
+
+Screenshot fallback defaults off, with an adjustable 1–10 incomplete-scan threshold over the last ten distinct completed attempts (default two). Unknown-round attempts count separately and reset on verified transition. Capture remains unavailable because a safe visible public-only region has not been verified. No image bytes are captured, stored, exported, or sent. Legend's labeled-field parser preserves Today, 52W, and 24h-volume provenance, but live selectors are unverified: actual Legend data remain unavailable. Today is never relabeled as a rolling 24h range.
+
+The [Side Panel API](https://developer.chrome.com/docs/extensions/reference/api/sidePanel) adds only the sidePanel permission. There is no activeTab/screenshot grant in this candidate. Visible-panel ticks address the two owned content tabs through fixed collection messages; they do not create fake tab activity. The real CLI smoke test uses an isolated ephemeral loopback port, never the running companion's port. PR creation remains awaiting the user's interactive form submission; it is not an approval denial and was not retried.
+
 Run `JEV-EXTENSION-20261114-02` adds local exports and visible popup status to the reviewed collector core. Root independently verified the earlier core's 25 tests and seven syntax checks. This run needs independent review of its own frozen commit. Desktop installation, real browser downloads, live snapshot freshness, live rollover, and sustained hidden-tab cadence remain NOT_RUN. The builder did not operate a browser in this run.
 
 The popup says **No prediction** while the provider is disconnected. The entry hold remains visible. Stored deterministic hold records are not model predictions. The companion starts with its provider disabled, reads no provider key, and performs no paid requests.
@@ -14,7 +41,7 @@ The popup says **No prediction** while the provider is disconnected. The entry h
 
 The default repository root is the user profile's `GitHub/Prediction-mark-AI` directory. An explicit root must be an absolute local project directory with Git metadata and its README. The log is always `<resolved repository root>/runtime/records.jsonl`. Neither the installed extension's location nor the terminal's working directory determines that destination. Browser Downloads is only an export destination, never the authoritative runtime log. The resolved log path appears locally in the popup, snapshot, and export metadata. It is excluded from provider input.
 
-Local API reads require no credential. Writes require the configured extension Origin, exact loopback Host, JSON, and the custom request header. Foreign browser Origins are rejected. `--repo-root` is a local startup option; API requests cannot select a file path. The extension adds no downloads, tabs, or screenshot permission. Its only named permission remains storage.
+Local API reads require no credential. Writes require the configured extension Origin, exact loopback Host, JSON, and the custom request header. Foreign browser Origins are rejected. `--repo-root` is a local startup option; API requests cannot select a file path. The extension adds no downloads, tabs, or screenshot permission. Its named permissions are storage and sidePanel.
 
 ## Read public status
 

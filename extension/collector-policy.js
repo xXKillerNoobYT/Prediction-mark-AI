@@ -34,13 +34,13 @@
       || (next.cutoff && now <= next.cutoff + 60000)
       || (!verified && now - next.startedAt < 60000);
     const delayMs = burst ? 1000 : normalMs;
-    if (next.reloads >= 3) {
-      return {action:'WAIT', status:'recovery_failed', delayMs:Math.max(normalMs, 60000), state:next};
-    }
     if (expired && input.currentControlObserved && !next.controlAttempted) {
       next.controlAttempted = true;
       next.lastProgressAt = now;
       return {action:'CLICK_CURRENT', status:'recovering', delayMs, state:next};
+    }
+    if (next.reloads >= 3) {
+      return {action:'WAIT', status:'recovery_failed', delayMs:Math.max(normalMs, 60000), state:next};
     }
     if (input.progress) next.lastProgressAt = now;
     const cooldownFrom = Math.max(next.lastProgressAt,

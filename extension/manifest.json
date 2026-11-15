@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "BTC Market Observer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Read-only BTC event status and local public-record exports.",
-  "permissions": ["storage"],
+  "permissions": ["storage", "sidePanel"],
   "host_permissions": ["https://robinhood.com/*", "http://127.0.0.1:8765/*"],
   "background": {"service_worker": "background.js"},
   "content_scripts": [{"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*", "https://robinhood.com/crypto/BTC*"], "js": ["market.js", "collector-policy.js", "content.js"]}],
-  "action": {"default_popup": "popup.html"}
+  "side_panel": {"default_path":"sidepanel.html"},
+  "action": {"default_title":"Open BTC observer side panel"}
 }

@@ -46,8 +46,8 @@
           ? options.logDestination : null,
         logDestinationHint:LOG_HINT,
         logDestinationStatus:fallback ? 'expected_unverified' : 'configured',
-        providerState:'not_connected',
-        predictionsIncluded:false,
+        providerState:'runtime_state_not_exported',
+        predictionsIncluded:records.some(record => record.type === 'forecast'),
       },
       records,
     };
@@ -80,13 +80,16 @@
     'pairs_json', 'spot_price', 'spot_observed_at', 'terms_source', 'terms_condition',
     'terms_averaging', 'cutoff_label', 'round_key', 'unknown_gaps_json',
     'reference', 'action', 'method', 'outcome', 'evidence',
+    'evidence_received_at', 'forecast_probability_yes', 'action_confidence', 'strength',
+    'forecast_kind', 'input_as_of', 'input_hash', 'forecast_expires_at', 'resolved_model', 'reported_model_cost',
   ];
 
   function csv(value) {
     const m = value.metadata;
     const rows = value.records.length ? value.records : [{type:'export_metadata'}];
     const lines = rows.map(record => {
-      const o = record.observation;
+      const f = record.forecast;
+      const o = record.observation || f?.inputObservation;
       const selected = o?.pairs?.length === 1 ? o.pairs[0] : null;
       const spot = record.spot || o?.spotContext;
       const fields = [
@@ -99,7 +102,9 @@
         o ? JSON.stringify(o.pairs) : null, spot?.price, spot?.observedAt,
         o?.terms?.source, o?.terms?.condition, o?.terms?.averaging, o?.terms?.cutoff,
         o?.roundKey, o ? JSON.stringify(o.unknownGaps) : null,
-        record.reference, record.action, record.method, record.outcome, record.evidence,
+        record.reference, record.action || f?.recommendation?.action, record.method || f?.method, record.outcome, record.evidence,
+        record.evidenceReceivedAt, f?.probabilityYes, f?.actionConfidence, f?.strength,
+        f?.kind, f?.inputAsOf, f?.inputHash, f?.expiresAt, f?.model, f?.reportedCost,
       ];
       return fields.map(csvCell).join(',');
     });

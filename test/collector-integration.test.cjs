@@ -25,29 +25,37 @@ class Element {
   getAttribute() { return null; }
 }
 
-async function fixture() {
-  let now = Date.parse('2026-11-14T23:34:00Z');
+async function fixture(options = {}) {
+  let now = options.now || Date.parse('2026-11-14T23:34:00Z');
   const label = new Element('div', '', [new Element('span', 'Yes'), new Element('span', '·'), new Element('span', '$TBD or above')]);
   const quote = new Element('div', '', [new Element('span', 'Bid 32¢'), new Element('span', '·'), new Element('span', 'Ask 33¢')]);
   const h1 = new Element('h1', 'BTC 15 min · 6:30–6:45 PM EST');
   const h2 = new Element('h2', 'About');
+  let clicks = 0;
+  const control = new Element('button','View current event'); control.click=()=>{clicks++;};
+  const paragraph = new Element('p',about);
   const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
-    new Element('section', '', [new Element('header', '', [h2]), new Element('p', about)])]);
+    new Element('section', '', [new Element('header', '', [h2]), paragraph]),...(options.currentControl?[control]:[])]);
   const nodes = [];
   function walk(node) { for (const child of node.children) { nodes.push(child); walk(child); } }
   walk(body);
   const messages = [];
+  let contentListener;
   const listeners = [];
   const state = {enabled:true, intervalSeconds:5};
+  let invalidated = null;
+  let invalidatedSetAttempts = 0;
   const timers = new Map();
   let timerId = 0;
   const chrome = {
     storage:{
       local:{
         async get(keys) {
+          if (invalidated === 'get') throw Error('Extension context invalidated.');
           return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(key => [key, state[key]]));
         },
         async set(values) {
+          if (invalidated === 'set') { invalidatedSetAttempts++; throw Error('Extension context invalidated.'); }
           const changes = {};
           for (const [key, value] of Object.entries(values)) {
             changes[key] = {newValue:value, oldValue:state[key]};
@@ -58,7 +66,7 @@ async function fixture() {
       },
       onChanged:{addListener(listener) { listeners.push(listener); }},
     },
-    runtime:{async sendMessage(message) {
+    runtime:{id:'fixture-extension',onMessage:{addListener(listener){contentListener=listener;}},async sendMessage(message) {
       if (message.type === 'checkTab') return true;
       messages.push(message);
       return {status:'received'};
@@ -77,6 +85,7 @@ async function fixture() {
       querySelectorAll(selector) {
         if (selector === 'body *') return nodes;
         if (selector === 'h2') return [h2];
+        if (selector === 'button, a') return options.currentControl ? [control] : [];
         return [];
       },
     },
@@ -87,10 +96,15 @@ async function fixture() {
   const flush = () => new Promise(resolve => setImmediate(resolve));
   await flush();
   return {state, chrome, timers, messages, label, quote, flush,
+    invalidate(target){invalidated=target;},invalidatedSetAttempts:()=>invalidatedSetAttempts,
+    clicks:()=>clicks,
+    round(title,text){h1.value=title;paragraph.value=text;},
+    collectNow(){return new Promise(resolve=>contentListener({type:'collectNow'},{id:'fixture-extension'},resolve));},
     setNow(value) { now = value; },
-    async fireTimer() {
+    async fireTimer(advanceClock = true) {
       const [id, timer] = timers.entries().next().value;
       timers.delete(id);
+      if (advanceClock) now += timer.delay;
       await timer.callback();
       await flush();
     },
@@ -125,9 +139,68 @@ test('interval changes use one timer, burst overrides sixty seconds, and stop cl
   assert.equal(f.timers.size, 1);
   assert.equal([...f.timers.values()][0].delay, 60000);
   f.setNow(Date.parse('2026-11-14T23:44:30Z'));
-  await f.fireTimer();
+  await f.fireTimer(false);
   assert.equal(f.timers.size, 1);
   assert.equal([...f.timers.values()][0].delay, 1000);
   await f.chrome.storage.local.set({enabled:false});
   assert.equal(f.timers.size, 0);
+});
+
+test('visible-panel content requests coalesce with the page timer and respect Stop',async()=>{
+  const f=await fixture();
+  assert.equal((await f.collectNow()).status,'coalesced');
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,1);
+  f.setNow(Date.parse('2026-11-14T23:34:05Z'));
+  await f.collectNow();
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,2);
+  assert.equal(f.timers.size,1);
+  await f.chrome.storage.local.set({enabled:false});
+  f.setNow(Date.parse('2026-11-14T23:34:10Z'));
+  assert.equal((await f.collectNow()).status,'inactive');
+  assert.equal(f.timers.size,0);
+});
+
+test('a shorter interval triggers an overdue scan immediately without waiting for the old sixty seconds',async()=>{
+  const f=await fixture();
+  await f.chrome.storage.local.set({intervalSeconds:60});
+  f.setNow(Date.parse('2026-11-14T23:34:06Z'));
+  await f.chrome.storage.local.set({intervalSeconds:5});
+  await f.flush();
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,2);
+  assert.equal(f.timers.size,1);
+});
+
+test('an expired BTC check clicks the observed current-event control once and verifies the new window',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:45:00Z'),currentControl:true});
+  assert.equal(f.clicks(),1);
+  assert.equal(f.state.collectorRecovery.controlAttempted,true);
+  f.setNow(Date.parse('2026-11-14T23:45:01Z'));await f.collectNow();
+  assert.equal(f.clicks(),1);
+  f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
+  f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
+  assert.equal(f.state.collectorRecovery.cutoff,null);
+  assert.equal(f.state.collectorStatus,'observing');
+  assert.equal(f.messages.filter(message=>message.type==='observation').at(-1).observation.window.start,'2026-11-14T23:45:00.000Z');
+});
+
+test('invalidated extension storage get/set stops the old collector without a rescheduled loop',async()=>{
+  for(const target of ['get','set']){
+    const f=await fixture();assert.equal(f.timers.size,1);
+    f.invalidate(target);await f.fireTimer();
+    assert.equal(f.timers.size,0);
+    assert.equal((await f.collectNow()).status,'context_invalidated');
+    assert.equal(f.invalidatedSetAttempts(),target==='get'?0:1);
+  }
+});
+
+test('initial invalidated storage rejection is handled without further Chrome API calls',async()=>{
+  let gets=0,sets=0,timers=0;
+  const chrome={storage:{local:{async get(){gets++;throw Error('Extension context invalidated.');},async set(){sets++;throw Error('Extension context invalidated.');}},onChanged:{addListener(){}}},
+    runtime:{id:'old',onMessage:{addListener(){}}}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'),'utf8'),{
+    chrome,Market,CollectorPolicy,Date,URL,document:{},location:{},
+    setTimeout(){timers++;return 1;},clearTimeout(){},
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(gets,1);assert.equal(sets,0);assert.equal(timers,0);
 });

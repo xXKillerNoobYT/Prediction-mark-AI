@@ -63,6 +63,9 @@ async function inspect() {
   const terms = dateConflict ? null : aboutTerms;
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || eventPath(element.href));
+  if (window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
+    return {window,usableQuote:false,currentControl:buttons[0]};
+  }
 
   const labelPattern = /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/;
   const quotePattern = /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/;
@@ -125,7 +128,7 @@ async function tick() {
   busy = true;
   try {
     const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery']);
-    if (state.enabled !== true) return;
+    if (state.enabled !== true) return {status:'inactive'};
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
     if (!allowed) return;
     const info = await inspect();
@@ -136,12 +139,14 @@ async function tick() {
       currentControlObserved:!!info.currentControl, progress:info.progress,
     });
     policyDelayMs = decision.delayMs;
+    lastVerifiedWindow = info.window || lastVerifiedWindow;
+    lastPolicyStatus = decision.status;
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
-    await chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status});
     const current = await chrome.storage.local.get('enabled');
     if (current.enabled !== true || !await chrome.runtime.sendMessage({type:'checkTab'})) return;
     if (decision.action === 'CLICK_CURRENT') info.currentControl.click();
     if (decision.action === 'RELOAD') location.reload();
+    void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});
   } finally {
     busy = false;
   }
@@ -151,38 +156,82 @@ let running = false;
 let interval = 5;
 let enabled = false;
 let policyDelayMs = null;
+let lastVerifiedWindow = null;
+let lastPolicyStatus = null;
+let lastCycleAt = -Infinity;
+let contextAlive = true;
+function stopInvalidatedContext() {
+  contextAlive = false; enabled = false;
+  if (timer !== null) clearTimeout(timer);
+  timer = null;
+}
+async function handleCollectionError(error) {
+  if (/extension context invalidated/i.test(String(error?.message || ''))) {
+    stopInvalidatedContext(); return {status:'context_invalidated'};
+  }
+  try { await chrome.storage.local.set({collectorStatus:'Observation unavailable'}); }
+  catch { stopInvalidatedContext(); }
+  return {status:'unavailable'};
+}
 function schedule() {
   if (timer !== null) clearTimeout(timer);
-  timer = enabled ? setTimeout(cycle, policyDelayMs || interval * 1000) : null;
+  timer = enabled && contextAlive ? setTimeout(cycle, policyDelayMs || interval * 1000) : null;
 }
-async function cycle() {
+async function cycle(external = false) {
+  if (!contextAlive) return {status:'context_invalidated'};
   if (running) return;
+  const remaining = (policyDelayMs || interval*1000) - (Date.now()-lastCycleAt);
+  if (remaining > 0) {
+    if (!external) {
+      if (timer !== null) clearTimeout(timer);
+      timer = enabled ? setTimeout(cycle,remaining) : null;
+    }
+    return {status:'coalesced'};
+  }
   if (timer !== null) clearTimeout(timer);
   timer = null;
   running = true;
+  lastCycleAt = Date.now();
   try {
-    await tick();
-  } catch {
-    await chrome.storage.local.set({collectorStatus:'Observation unavailable'});
+    return await tick();
+  } catch (error) {
+    return await handleCollectionError(error);
   } finally {
     running = false;
     schedule();
   }
 }
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'local') return;
+  if (area !== 'local' || !contextAlive) return;
+  if (changes.collectorRecovery && changes.collectorRecovery.newValue === undefined && enabled) {
+    lastPolicyStatus = null; policyDelayMs = null; lastCycleAt = -Infinity;
+    if (!running) void cycle(true);
+  }
   if (changes.intervalSeconds) {
     interval = Market.intervalSeconds(changes.intervalSeconds.newValue);
-    if (policyDelayMs !== 1000) policyDelayMs = interval * 1000;
-    if (!running) schedule();
+    const end = Date.parse(lastVerifiedWindow?.end);
+    const burst = Number.isFinite(end) && Date.now() >= end-60000 && Date.now() <= end+60000;
+    policyDelayMs = lastPolicyStatus === 'recovery_failed' ? Math.max(60000,interval*1000) : burst ? 1000 : interval*1000;
+    if (!running) {
+      if (enabled && Date.now()-lastCycleAt >= policyDelayMs) void cycle();
+      else {
+        if (timer !== null) clearTimeout(timer);
+        timer = enabled ? setTimeout(cycle,Math.max(0,policyDelayMs-(Date.now()-lastCycleAt))) : null;
+      }
+    }
   }
   if (changes.enabled) {
     enabled = changes.enabled.newValue === true;
     if (!running) schedule();
   }
 });
-chrome.storage.local.get(['intervalSeconds','enabled']).then(state => {
+chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
+  if (sender.id !== chrome.runtime.id || message.type !== 'collectNow') return false;
+  cycle(true).then(result=>reply(result || {status:'completed'}),()=>reply({status:'unavailable'}));
+  return true;
+});
+Promise.resolve().then(()=>chrome.storage.local.get(['intervalSeconds','enabled'])).then(state => {
   interval = Market.intervalSeconds(state.intervalSeconds);
   enabled = state.enabled === true;
   if (enabled) void cycle();
-});
+}).catch(handleCollectionError);

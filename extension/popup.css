@@ -20,3 +20,4 @@ p { margin: 8px 0; }
 details { border-top: 1px solid #43514d; padding-top: 12px; }
 summary { cursor: pointer; }
 .notice { color: #aebdb5; font-size: 12px; }
+body[data-surface="panel"] { width: auto; max-height: none; min-width: 280px; }

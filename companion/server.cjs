@@ -7,11 +7,14 @@ const crypto = require('node:crypto');
 const os = require('node:os');
 const {sanitize, snapshot} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
+const {parseDecision} = require('./decision-parser.cjs');
+const {createHistory} = require('./market-context.cjs');
+const {createProviderSession} = require('./provider-session.cjs');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
 const MAX_LOG_BYTES = 10 * 1024 * 1024;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/control', '/provider/settings', '/provider/tick', '/entry'];
 
 function resolveLogFile(repositoryRoot = path.join(os.homedir(), 'GitHub', 'Prediction-mark-AI')) {
   if (typeof repositoryRoot !== 'string' || !path.isAbsolute(repositoryRoot)
@@ -42,33 +45,12 @@ function recordedExport(logFile, now) {
   });
 }
 
-function parseDecision(data) {
-  const answer = data?.answers?.action;
-  const choices = ['WAIT', 'YES', 'NO'];
-  if (!data || typeof data.model !== 'string' || !data.model || data.model.length > 120
-    || !Number.isFinite(data.usage?.cost) || data.usage.cost < 0
-    || answer?.type !== 'choice' || !choices.includes(answer.choice)
-    || !Number.isFinite(answer.confidence) || answer.confidence < 0 || answer.confidence > 1
-    || !answer.probabilities
-    || Object.keys(answer.probabilities).length !== 3
-    || !choices.every(key => Number.isFinite(answer.probabilities[key])
-      && answer.probabilities[key] >= 0 && answer.probabilities[key] <= 1)
-    || Math.abs(choices.reduce((sum, key) => sum + answer.probabilities[key], 0) - 1) > 0.001) {
-    throw Error('invalid decision');
-  }
-  return {
-    choice:answer.choice, confidence:answer.confidence,
-    probabilities:answer.probabilities, model:data.model, cost:data.usage.cost,
-  };
-}
-
 function remember(set, value) {
   set.add(value);
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
-function createServer({extensionId, logFile = resolveLogFile(), providerEnabled = false, providerKey = '',
-  fetchImpl, now = Date.now}) {
+function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now = Date.now}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
@@ -80,10 +62,36 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
   let collectorPhaseAt = null;
   let lastCommandId = 0;
   let logStatus = 'unknown';
-  const decide = require('./jev.cjs').createAdapter({
-    enabled:providerEnabled, key:providerKey, fetchImpl,
-  });
-  return http.createServer((req, res) => {
+  const entryEligibility = new Map();
+  const history = createHistory();
+  try {
+    for (const record of recordedExport(logFile, now()).records) {
+      history.ingest(record, new Date(now()).toISOString());
+      if ((record.type === 'signal' || record.type === 'forecast') && record.reference) remember(signals, record.reference);
+    }
+  } catch { logStatus = 'restore_unavailable'; }
+  function context(settings = {}) {
+    const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
+    packet.evidenceAvailability.archiveStatus = logStatus;
+    return packet;
+  }
+  function append(record) {
+    try {
+      const line = JSON.stringify(record);
+      fs.mkdirSync(path.dirname(logFile), {recursive:true});
+      const bytes = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+      if (bytes + Buffer.byteLength(line) + 1 > MAX_LOG_BYTES) throw Error('log full');
+      fs.appendFileSync(logFile, line + '\n', {mode:0o600});
+      logStatus = 'recording'; return true;
+    } catch { logStatus = 'unavailable'; return false; }
+  }
+  const provider = createProviderSession({getContext:context, fetchImpl, now,
+    getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
+    const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
+    if (!append(clean)) throw Error('archive unavailable');
+    history.ingest(clean); remember(signals, clean.reference);
+  }});
+  const server = http.createServer((req, res) => {
     const reply = (code, body) => {
       res.writeHead(code, {
         'Content-Type':'application/json', 'Cache-Control':'no-store',
@@ -92,12 +100,18 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
       });
       res.end(JSON.stringify(body));
     };
-    if (req.headers.host !== `127.0.0.1:${PORT}`) return reply(403, {error:'forbidden'});
+    if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
-        logDestination:logFile, providerState:'not_connected'});
+        logDestination:logFile, providerState:provider.status().state});
+    }
+    if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
+      && (!req.headers.origin || req.headers.origin === origin)) {
+      if (req.url === '/entry') return reply(200,{roundKey:latest?.roundKey || null,
+        ...(entryEligibility.get(latest?.roundKey) || {state:'unknown',hold:true})});
+      return reply(200, req.url === '/context' ? context(provider.status().settings) : provider.status());
     }
     if (req.method === 'GET' && req.url === '/export'
       && (!req.headers.origin || req.headers.origin === origin)) {
@@ -131,6 +145,19 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
     req.on('end', async () => {
       try {
         const incoming = JSON.parse(body);
+        if (req.url === '/entry') {
+          if (!latest?.roundKey || incoming.roundKey !== latest.roundKey
+            || !['none','filled','unknown'].includes(incoming.state) || typeof incoming.hold !== 'boolean') throw Error('invalid entry acknowledgement');
+          const previous = entryEligibility.get(incoming.roundKey);
+          if (previous?.state === 'filled' && incoming.state !== 'filled') return reply(409,{error:'entry already reported'});
+          entryEligibility.set(incoming.roundKey,{state:incoming.state,hold:incoming.hold});
+          if (entryEligibility.size > 11) entryEligibility.delete(entryEligibility.keys().next().value);
+          return reply(200,{state:incoming.state,hold:incoming.hold});
+        }
+        if (req.url === '/provider/key') return reply(200, provider.configure(incoming));
+        if (req.url === '/provider/control') return reply(200, provider.control(incoming));
+        if (req.url === '/provider/settings') return reply(200, provider.updateSettings(incoming));
+        if (req.url === '/provider/tick') return reply(200, await provider.tick());
         if (req.url === '/collector') {
           if (typeof incoming?.active === 'boolean') {
             if (incoming.commandId !== undefined) {
@@ -141,6 +168,7 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
               return reply(409, {error:'command ID required'});
             }
             collectorStopped = !incoming.active;
+            if (collectorStopped) provider.stop();
             collectorPhase = collectorStopped ? 'stopped' : 'waiting';
           } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed'].includes(incoming?.status)) {
             if (!collectorStopped) collectorPhase = incoming.status;
@@ -150,12 +178,12 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
           collectorPhaseAt = new Date(now()).toISOString();
           return reply(200, {status:collectorStopped ? 'stopped' : collectorPhase});
         }
+        if (incoming.type === 'forecast') throw Error('forecast must be provider issued');
         const record = sanitize(incoming);
         if (req.url === '/decisions') {
-          if (record.type !== 'observation') throw Error('invalid decision input');
-          try { return reply(200, await decide(record.observation)); }
-          catch { return reply(503, {error:'provider unavailable'}); }
+          return reply(503, {error:'use explicit provider controls'});
         }
+        record.evidenceReceivedAt = new Date(now()).toISOString();
         const observedAt = record.observation?.observedAt || record.spot?.observedAt;
         if (observedAt && Date.parse(observedAt) > now() + 2000) {
           throw Error('future observation');
@@ -173,16 +201,10 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
           latestSpot = spot;
         }
         const line = JSON.stringify(record);
-        const hash = crypto.createHash('sha256').update(line).digest('hex');
+        const hash = crypto.createHash('sha256').update(JSON.stringify({...record,evidenceReceivedAt:undefined})).digest('hex');
         if (seen.has(hash)) return reply(200, {status:'duplicate'});
-        try {
-          fs.mkdirSync(path.dirname(logFile), {recursive:true});
-          const bytes = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
-          if (bytes + Buffer.byteLength(line) + 1 > MAX_LOG_BYTES) throw Error('log full');
-          fs.appendFileSync(logFile, line + '\n', {mode:0o600});
-          logStatus = 'recording';
-        } catch {
-          logStatus = 'unavailable';
+        history.ingest(record);
+        if (!append(record)) {
           return reply(507, {error:'log unavailable'});
         }
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
@@ -193,6 +215,7 @@ function createServer({extensionId, logFile = resolveLogFile(), providerEnabled 
       }
     });
   });
+  return server;
 }
 
 if (require.main === module) {

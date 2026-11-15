@@ -1,0 +1,102 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {createProviderSession} = require('../companion/provider-session.cjs');
+const {parseForecast, recommendation} = require('../companion/forecast.cjs');
+const {createHistory} = require('../companion/market-context.cjs');
+const PublicRecords = require('../extension/public-records.js');
+const Market = require('../extension/market.js');
+
+const BASE = Date.parse('2026-11-14T23:34:00Z');
+function fixture() {
+  let now = BASE;
+  const title = 'BTC 15 min · 6:30–6:45 PM EST';
+  const about = "Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const terms = Market.parseAbout(about,title,null);
+  let spot = {price:'$63,800.00',observedAt:new Date(now).toISOString()};
+  let current = PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/session',
+    observedAt:new Date(now).toISOString(),title,window:terms.window,terms,
+    pairs:[{side:'YES',threshold:'63,713.28',condition:'or above',bid:59,ask:60}],spotContext:spot});
+  const history=createHistory();
+  history.ingest({type:'observation',at:current.observedAt,evidenceReceivedAt:current.observedAt,observation:current});
+  return {history,getContext:settings=>history.packet(current,spot,now,settings),
+    now:()=>now, advance(ms){now+=ms;},
+    spot(value,time=now){spot={price:value,observedAt:new Date(time).toISOString()};},
+    quoteTime(time=now){current={...current,observedAt:new Date(time).toISOString()};},
+    current:()=>current};
+}
+function response() {
+  return {model:'typesafe/jev-1.14',usage:{cost:0.001,input_tokens:100},answers:{
+    action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
+    settlement_yes:{type:'noul',noul:.806},
+    strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))},
+  }};
+}
+function session(f, fetchImpl, records=[]) {
+  return createProviderSession({getContext:f.getContext,now:f.now,fetchImpl,
+    getEligibility:()=>({state:'none',hold:false}),appendForecast(record){records.push(PublicRecords.sanitize(record));}});
+}
+function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
+
+test('key configuration never starts requests or exposes key; explicit start records an uncalibrated forecast',async()=>{
+  const f=fixture(), records=[];let calls=0;
+  const s=session(f,async(url,options)=>{calls++;assert.equal(url,'https://openrouter.ai/api/alpha/decisions');
+    const body=JSON.parse(options.body);assert.equal(body.questions.settlement_yes.type,'noul');
+    assert.equal(body.state.schemaVersion,'btc-context/v1');assert.doesNotMatch(options.body,/fake-test-key-only|logDestination/);
+    return new Response(JSON.stringify(response()));},records);
+  assert.equal(s.configure({key:'fake-test-key-only',commandId:1}).running,false);
+  assert.equal((await s.tick()).status,'not_started');assert.equal(calls,0);
+  s.control({action:'start',commandId:2});
+  assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.equal(records[0].forecast.probabilityYes,.806);
+  assert.equal(s.status().recommendation.limitCents,75);
+  assert.doesNotMatch(JSON.stringify(records)+JSON.stringify(s.status()),/fake-test-key-only|Authorization/);
+  s.control({action:'disconnect',commandId:3});assert.equal(s.status().configured,false);
+});
+
+test('Stop cancels publication of a late provider response without a backlog',async()=>{
+  const f=fixture(),records=[];let resolve;
+  const s=session(f,()=>new Promise(done=>{resolve=done;}),records);enable(s);
+  const pending=s.tick();assert.equal((await s.tick()).status,'busy');
+  s.control({action:'stop',commandId:3});
+  resolve(new Response(JSON.stringify(response())));
+  assert.equal((await pending).status,'discarded');assert.equal(records.length,0);
+  assert.equal(s.status().recommendation,null);assert.equal(s.status().running,false);
+});
+
+test('input spot expiry is not extended by identical refreshed values, and changed values hide old results',async()=>{
+  const f=fixture();f.spot('$63,800.00',BASE-20000);
+  const s=session(f,async()=>new Response(JSON.stringify(response())));enable(s);await s.tick();
+  const expiry=s.status().lastForecast.expiresAt;
+  assert.equal(expiry,'2026-11-14T23:34:10.000Z');
+  f.advance(5000);f.spot('$63,800.00');f.quoteTime();
+  assert.equal(s.status().recommendation.limitCents,75);assert.equal(s.status().lastForecast.expiresAt,expiry);
+  f.spot('$63,700.00');assert.equal(s.status().recommendation,null);
+  f.spot('$63,800.00');f.advance(6000);f.spot('$63,800.00');f.quoteTime();
+  assert.equal(s.status().recommendation,null);
+});
+
+test('changed spot while a request is in flight discards its response',async()=>{
+  const f=fixture();let resolve;const records=[];
+  const s=session(f,()=>new Promise(done=>{resolve=done;}),records);enable(s);
+  const pending=s.tick();f.spot('$63,600.00');resolve(new Response(JSON.stringify(response())));
+  assert.equal((await pending).status,'discarded');assert.equal(records.length,0);
+});
+
+test('eligibility and actual two-sided scenario edges constrain Jev independently',()=>{
+  const packet=fixture().getContext({});const result=parseForecast(response());
+  assert.equal(recommendation(result,packet,{state:'filled',hold:false}).action,'WAIT');
+  assert.equal(recommendation(result,packet,{state:'none',hold:true}).action,'WAIT');
+  assert.equal(recommendation(result,packet).action,'WAIT');
+  packet.current.observation.pairs=[{side:'YES',ask:50},{side:'NO',ask:5}];
+  assert.equal(recommendation({...result,choice:'NO'},packet,{state:'none',hold:false}).action,'WAIT');
+  packet.current.observation.pairs=[{side:'NO',ask:5}];
+  const partial=recommendation({...result,choice:'NO'},packet,{state:'none',hold:false});
+  assert.equal(partial.action,'BUY NO');assert.match(partial.comparison,/partial/);
+});
+
+test('invalid Score probabilities, confidence and negative token counts are rejected',()=>{
+  for(const mutate of [r=>r.answers.strength.confidence=-1,r=>r.answers.strength.probabilities[0]=2,r=>r.usage.input_tokens=-1]){
+    const data=response();mutate(data);assert.throws(()=>parseForecast(data));
+  }
+});
+module.exports={fixture,response};

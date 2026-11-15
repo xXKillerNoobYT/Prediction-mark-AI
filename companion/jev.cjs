@@ -1,5 +1,5 @@
 'use strict';
-const {parseDecision} = require('./server.cjs');
+const {parseDecision} = require('./decision-parser.cjs');
 const {sanitizeSpot} = require('../extension/public-records.js');
 function decisionRequest(observation) {
   const window = observation?.window;

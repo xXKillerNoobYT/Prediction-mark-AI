@@ -1,7 +1,7 @@
 (function (root) {
   'use strict';
   const Market = typeof module !== 'undefined' ? require('./market.js') : root.Market;
-  const RECORD_TYPES = new Set(['observation','spot','signal','acknowledgment','user_reported_outcome','review']);
+  const RECORD_TYPES = new Set(['observation','spot','signal','forecast','acknowledgment','user_reported_outcome','review']);
 function timestamp(value) {
   if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
     throw Error('invalid timestamp');
@@ -91,11 +91,47 @@ function sanitizeObservation(observation) {
 function sanitize(record) {
   if (!record || !RECORD_TYPES.has(record.type)) throw Error('invalid record');
   const out = {type:record.type, at:timestamp(record.at)};
+  if (record.evidenceReceivedAt) out.evidenceReceivedAt = timestamp(record.evidenceReceivedAt);
   if (record.type === 'observation') {
     out.observation = sanitizeObservation(record.observation);
   } else if (record.type === 'spot') {
     out.spot = sanitizeSpot(record.spot);
     if (!out.spot) throw Error('invalid spot');
+  } else if (record.type === 'forecast') {
+    const f = record.forecast;
+    if (!f || !/^[a-f0-9]{64}$/.test(record.reference || '')
+      || !Number.isFinite(f.probabilityYes) || f.probabilityYes < 0 || f.probabilityYes > 1
+      || !Number.isFinite(f.actionConfidence) || f.actionConfidence < 0 || f.actionConfidence > 1
+      || !Number.isInteger(f.strength) || f.strength < 1 || f.strength > 10
+      || !/^(?:~)?typesafe\/jev[-\w.]+$/.test(f.model || '')
+      || !/^[a-f0-9]{64}$/.test(f.inputHash || '')
+      || !Number.isFinite(f.reportedCost) || f.reportedCost < 0) throw Error('invalid forecast');
+    const input = sanitizeObservation(f.inputObservation);
+    const inputAsOf = timestamp(f.inputAsOf);
+    if (!input.roundKey || input.roundKey !== f.roundKey || Date.parse(inputAsOf) > Date.parse(out.at)
+      || Date.parse(input.observedAt) > Date.parse(inputAsOf)) throw Error('invalid forecast binding');
+    const r = f.recommendation;
+    if (!r || !['WAIT','BUY YES','BUY NO'].includes(r.action)) throw Error('invalid recommendation');
+    const limit = value => Number.isInteger(value) && value >= 1 && value <= 99 ? value : null;
+    const recommendation = {action:r.action, strength:f.strength,
+      side:r.action === 'WAIT' ? null : r.action.slice(4),
+      limitCents:r.action === 'WAIT' ? null : limit(r.limitCents),
+      method:'jev-noul-v1', uncalibrated:true, executionEnabled:false,
+      reasons:['2¢ opening fee and 3¢ margin are hypothetical', 'No financial execution']};
+    if (r.action !== 'WAIT' && (recommendation.limitCents === null || f.strength < 7)) throw Error('invalid entry candidate');
+    if (f.strength === 6 && ['YES','NO'].includes(r.watchSide)) {
+      recommendation.watchSide = r.watchSide; recommendation.watchLimitCents = limit(r.watchLimitCents);
+    }
+    const expiresAt = new Date(Math.min(Date.parse(input.observedAt)+30000,
+      Date.parse(input.spotContext?.observedAt)+30000, Date.parse(input.window?.end))).toISOString();
+    out.reference = record.reference;
+    out.forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:f.probabilityYes,
+      actionConfidence:f.actionConfidence, strength:f.strength, model:f.model,
+      inputTokens:Number.isSafeInteger(f.inputTokens) && f.inputTokens >= 0 ? f.inputTokens : null,
+      reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
+      inputFingerprint:JSON.stringify({roundKey:input.roundKey,threshold:input.threshold,
+        terms:input.terms,pairs:input.pairs,spotPrice:input.spotContext?.price}),
+      roundKey:input.roundKey, expiresAt, recommendation};
   } else if (record.type === 'signal') {
     if (record.action !== 'WAIT') throw Error('only WAIT is enabled');
     out.action = 'WAIT';
@@ -154,8 +190,13 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
   };
 }
 
+function marketFingerprint(observation, spot) {
+  return JSON.stringify({roundKey:observation?.roundKey,threshold:observation?.threshold,
+    terms:observation?.terms,pairs:observation?.pairs,spotPrice:spot?.price});
+}
 
-  const api = {sanitize, sanitizeObservation, sanitizeSpot, snapshot, timestamp};
+
+  const api = {sanitize, sanitizeObservation, sanitizeSpot, snapshot, timestamp, marketFingerprint};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

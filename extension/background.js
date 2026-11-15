@@ -15,6 +15,34 @@ async function writeRecord(record) {
 }
 
 let observing = false;
+let panelCollecting = false;
+let lastPanelCollection = -Infinity;
+async function collectFromVisiblePanel() {
+  const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','intervalSeconds','observation','collectorStatus']);
+  await chrome.storage.local.set({panelLastTickAt:Date.now()});
+  if (!state.enabled) return {status:'inactive'};
+  const end = Date.parse(state.observation?.window?.end);
+  const now = Date.now();
+  const burst = Number.isFinite(end) && now >= end-60000 && now <= end+60000;
+  const normal = Number.isInteger(state.intervalSeconds) && state.intervalSeconds>=1 && state.intervalSeconds<=60 ? state.intervalSeconds*1000 : 5000;
+  const delay = state.collectorStatus === 'recovery_failed' ? Math.max(60000,normal) : burst ? 1000 : normal;
+  if (panelCollecting || now-lastPanelCollection < delay) return {status:'coalesced'};
+  panelCollecting = true; lastPanelCollection = now;
+  try {
+    for (const [kind,id] of [['event',state.eventTabId],['spot',state.spotTabId]]) {
+      if (!Number.isInteger(id)) continue;
+      try {
+        const tab = await chrome.tabs.get(id);
+        const valid = kind === 'spot' ? tab.url?.startsWith('https://robinhood.com/crypto/BTC')
+          : tab.url === 'https://robinhood.com/prediction-markets'
+            || /^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url || '');
+        const current = await chrome.storage.local.get('enabled');
+        if (valid && current.enabled === true) await chrome.tabs.sendMessage(id,{type:'collectNow'});
+      } catch {}
+    }
+    return {status:'requested',nextDelayMs:delay};
+  } finally { panelCollecting = false; }
+}
 async function saveObservation(message, sender) {
   if (observing) return {status:'busy'};
   observing = true;
@@ -78,9 +106,17 @@ async function handleMessage(message, sender) {
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('sidepanel.html')
+    && message.type === 'panelTick') {
+    collectFromVisiblePanel().then(reply,()=>reply({status:'unavailable'}));
+    return true;
+  }
   if (sender.id !== chrome.runtime.id || !sender.tab?.url?.startsWith('https://robinhood.com/')) {
     return false;
   }
   handleMessage(message, sender).then(reply, () => reply({status:'unavailable'}));
   return true;
 });
+if (chrome.sidePanel?.setPanelBehavior) {
+  chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true}).catch(()=>{});
+}

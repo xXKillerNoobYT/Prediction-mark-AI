@@ -49,3 +49,14 @@ test('discovery burst expires and missing data cannot create an endless fast loo
   assert.equal(later.delayMs, 5000);
   assert.equal(later.action, 'RELOAD');
 });
+
+test('an observed current-event control remains eligible once after reloads exhaust, without a fourth reload',()=>{
+  const state={startedAt:start,lastProgressAt:start,lastReloadAt:start+45000,reloads:3,cutoff:null,controlAttempted:false};
+  const result=nextStep(state,{...input,usableQuote:false,currentControlObserved:true,now:start+1000000});
+  assert.equal(result.action,'CLICK_CURRENT');assert.equal(result.state.reloads,3);
+  const failed=nextStep(result.state,{...input,usableQuote:false,currentControlObserved:true,now:start+1001000});
+  assert.equal(failed.action,'WAIT');assert.equal(failed.status,'recovery_failed');
+  const next={start:new Date(start+900000).toISOString(),end:new Date(start+1800000).toISOString()};
+  const verified=nextStep(result.state,{...input,window:next,now:start+1001000});
+  assert.equal(verified.action,'OBSERVE');assert.equal(verified.state.reloads,0);
+});

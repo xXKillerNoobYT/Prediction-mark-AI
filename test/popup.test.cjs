@@ -24,6 +24,10 @@ async function harness(options = {}) {
       click() { return this.handlers.click?.(); }});
   }
   const state = {...options.state};
+  let now = options.now || Date.now();
+  let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
+  const providerRequests = [], panelMessages = [], intervals = [];
+  let modelTicks = 0;
   const changes = [];
   const listeners = [];
   const tabs = new Map();
@@ -33,6 +37,9 @@ async function harness(options = {}) {
   const blobs = new Map();
   const flush = () => new Promise(resolve => setImmediate(resolve));
   const chrome = {
+    runtime:{id:'fixture',getURL:page=>'chrome-extension://fixture/'+page,
+      async sendMessage(message){panelMessages.push(message);return {status:'requested'};}},
+    windows:{async create(){return {id:1};}},
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
       async set(values) {
@@ -67,6 +74,20 @@ async function harness(options = {}) {
       if (command.active && options.startGate) await options.startGate.promise;
       return new Response(JSON.stringify({status:'received'}));
     }
+    if (url.endsWith('/provider/status')) return new Response(JSON.stringify(mockProvider));
+    if (url.endsWith('/entry')) return new Response(JSON.stringify({state:'none',hold:false}));
+    if (url.includes('/provider/')) {
+      const body=JSON.parse(config.body);providerRequests.push({url,body});
+      if(url.endsWith('/key')) mockProvider={...mockProvider,configured:true,running:false,state:'configured_stopped'};
+      if(url.endsWith('/control')) {
+        mockProvider={...mockProvider,running:body.action==='start',configured:body.action!=='disconnect'};
+        const value=JSON.stringify(mockProvider);
+        if(body.action==='start' && options.providerStartGate) await options.providerStartGate.promise;
+        return new Response(value);
+      }
+      if(url.endsWith('/tick')) modelTicks++;
+      return new Response(JSON.stringify(mockProvider));
+    }
     if (url.endsWith('/export')) {
       if (options.offlineExport) throw Error('offline');
       const o = observation();
@@ -78,23 +99,27 @@ async function harness(options = {}) {
     }
     throw Error('unexpected URL');
   };
+  class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){return now;} }
   const context = {
-    Market, PublicRecords, ExportData, chrome, fetch, Blob, AbortSignal, Date,
+    Market, PublicRecords, ExportData, chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
+      visibilityState:'visible',
       getElementById(id) { if (!elements.has(id)) throw Error('missing element ' + id); return elements.get(id); },
       createElement(tag) {
         assert.equal(tag, 'a');
         return {click() { downloads.push({name:this.download, blob:blobs.get(this.href)}); }, remove() {}};
       },
-      body:{appendChild() {}},
+      body:{dataset:{surface:options.panel?'panel':'popup'},appendChild() {}},
     },
     URL:{createObjectURL(blob) { const key = 'blob:offline-' + blobs.size; blobs.set(key, blob); return key; },
       revokeObjectURL(key) { blobs.delete(key); }},
-    setInterval() { return 1; }, setTimeout() { return 1; },
+    setInterval(callback) { intervals.push(callback);return 1; }, setTimeout() { return 1; },
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,
+    modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]();},
+    setStorage(value){return chrome.storage.local.set(value);},
     click(id) { return elements.get(id).click(); }};
 }
 
@@ -165,7 +190,7 @@ test('actual popup fallback download labels last twenty snapshots only', async (
   assert.equal(metadata.snapshotLimit, 20);
   assert.match(f.elements.get('exportStatus').textContent, /not a full session/);
   const manifest = JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions, ['storage']);
+  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel']);
 });
 
 test('saved Recording is a last-write report when current companion fetch fails', async () => {
@@ -174,4 +199,37 @@ test('saved Recording is a last-write report when current companion fetch fails'
   assert.match(f.elements.get('companionState').textContent, /Companion unavailable at last check/);
   assert.equal(f.elements.get('collector').textContent, 'Collector stopped');
   assert.match(f.elements.get('logDestination').textContent, /resolved destination unverified/);
+});
+
+test('render independently expires cached BUY and hides it on changed local data or failed connectivity',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z');const o=observation();
+  const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  o.terms=Market.parseAbout(about,o.title,null);
+  const spot={price:'$63,800.00',observedAt:o.observedAt};
+  const clean=PublicRecords.sanitizeObservation(o);
+  const providerStatus={configured:true,running:true,state:'running',recommendation:{action:'BUY NO',strength:8,limitCents:85},
+    lastForecast:{roundKey:clean.roundKey,inputFingerprint:PublicRecords.marketFingerprint(clean,spot),
+      expiresAt:'2026-11-14T23:34:30Z',inputAsOf:o.observedAt,probabilityYes:.1}};
+  const options={now:at,state:{observation:o,spot,enabled:true},providerStatus};
+  const f=await harness(options);
+  assert.match(f.elements.get('signal').textContent,/BUY NO/);
+  assert.equal(f.elements.get('strengthMeter').value,8);
+  await f.setStorage({spot:{...spot,price:'$63,700.00'}});
+  assert.match(f.elements.get('signal').textContent,/WAIT/);
+  await f.setStorage({spot});f.setNow(at+31000);f.render();
+  assert.match(f.elements.get('signal').textContent,/WAIT/);
+  f.setNow(at);options.offlineSnapshot=true;await f.setStorage({logStatus:'Recording'});await f.flush();
+  assert.match(f.elements.get('signal').textContent,/WAIT/);
+  assert.equal(f.elements.get('strengthMeter').hidden,true);
+});
+
+test('panel key save clears password without storage or requests; explicit Start drives visible-panel ticks',async()=>{
+  const f=await harness({panel:true});
+  f.elements.get('apiKey').value='fake-panel-test-key';await f.click('saveKey');
+  assert.equal(f.elements.get('apiKey').value,'');
+  assert.doesNotMatch(JSON.stringify(f.state)+JSON.stringify(f.changes),/fake-panel-test-key/);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  await f.click('startJev');f.render();await f.flush();
+  assert.equal(f.panelMessages[0].type,'panelTick');assert.equal(f.modelTicks(),1);
+  await f.click('stopJev');f.render();await f.flush();assert.equal(f.modelTicks(),1);
 });

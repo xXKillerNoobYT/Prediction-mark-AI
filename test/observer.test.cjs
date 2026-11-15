@@ -29,8 +29,9 @@ test('provider response validation is offline',()=>{
 });
 test('loopback rejects wrong origin and buy route and deduplicates', async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'observer-')); const id='a'.repeat(32); const server=createServer({extensionId:id,logFile:path.join(dir,'log')});
-  await new Promise(resolve=>server.listen(8765,'127.0.0.1',resolve)); t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
-  const post=(url,origin,body)=>fetch('http://127.0.0.1:8765'+url,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'},body:JSON.stringify(body)});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port; t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const post=(url,origin,body)=>fetch(testOrigin+url,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'},body:JSON.stringify(body)});
   const record={type:'signal',at:'2026-11-14T23:15:00Z',action:'WAIT'};
   assert.equal((await post('/records','https://evil.example',record)).status,403);
   assert.equal((await post('/buy','chrome-extension://'+id,record)).status,404);
@@ -87,8 +88,9 @@ test('live adapter is disabled by default and mock transport is bounded',async()
 
 test('reported outcomes require a preceding signal reference',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'observer-')); const id='b'.repeat(32); const server=createServer({extensionId:id,logFile:path.join(dir,'log')});
-  await new Promise(resolve=>server.listen(8765,'127.0.0.1',resolve)); t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
-  const post=body=>fetch('http://127.0.0.1:8765/records',{method:'POST',headers:{Origin:'chrome-extension://'+id,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'},body:JSON.stringify(body)});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port; t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const post=body=>fetch(testOrigin + '/records',{method:'POST',headers:{Origin:'chrome-extension://'+id,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'},body:JSON.stringify(body)});
   const at='2026-11-14T23:15:00Z',reference='c'.repeat(64),result={type:'user_reported_outcome',at,reference,outcome:'loss'};
   assert.equal((await post(result)).status,400);
   assert.equal((await post({type:'signal',at,reference,action:'WAIT'})).status,201);
@@ -139,17 +141,18 @@ test('strength six watches, seven qualifies, and reported entry prevents re-entr
 test('snapshot reports unavailable, fresh, stale and stopped without private fields',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'observer-')); const id='d'.repeat(32); let now=Date.parse('2026-11-14T23:26:36Z');
   const server=createServer({extensionId:id,logFile:path.join(dir,'log'),now:()=>now});
-  await new Promise(resolve=>server.listen(8765,'127.0.0.1',resolve)); t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port; t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
   const headers={Origin:'chrome-extension://'+id,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'};
-  const get=()=>fetch('http://127.0.0.1:8765/snapshot',{headers:{Connection:'close'}}).then(r=>r.json());
+  const get=()=>fetch(testOrigin + '/snapshot',{headers:{Connection:'close'}}).then(r=>r.json());
   assert.equal((await get()).status,'unavailable');
   const at='2026-11-14T23:26:36Z';
   const record={type:'observation',at,observation:{sourceUrl:'https://robinhood.com/events/abc',observedAt:at,window:{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},pairs:[{side:'YES',threshold:'63,703.82',condition:'or above',bid:69,ask:70}],spotContext:{price:'$63,778.61',observedAt:at},balance:'private'}};
-  assert.equal((await fetch('http://127.0.0.1:8765/records',{method:'POST',headers,body:JSON.stringify(record)})).status,201);
+  assert.equal((await fetch(testOrigin + '/records',{method:'POST',headers,body:JSON.stringify(record)})).status,201);
   const fresh=await get(); assert.equal(fresh.status,'incomplete'); assert.equal(fresh.usable,false); assert.equal(fresh.selectedQuote.ask,70); assert.equal(fresh.spotStatus,'fresh'); assert.doesNotMatch(JSON.stringify(fresh),/private/);
-  assert.equal((await fetch('http://127.0.0.1:8765/snapshot',{headers:{Origin:'https://evil.example',Connection:'close'}})).status,403);
+  assert.equal((await fetch(testOrigin + '/snapshot',{headers:{Origin:'https://evil.example',Connection:'close'}})).status,403);
   now+=30000; assert.equal((await get()).status,'stale');
-  assert.equal((await fetch('http://127.0.0.1:8765/collector',{method:'POST',headers,body:JSON.stringify({active:false})})).status,200);
+  assert.equal((await fetch(testOrigin + '/collector',{method:'POST',headers,body:JSON.stringify({active:false})})).status,200);
   assert.equal((await get()).collector,'stopped');
 });
 
@@ -160,13 +163,14 @@ test('snapshot preserves About identity, independent spot and stop through late 
   let providerCalls = 0;
   const server = createServer({extensionId:id, logFile:path.join(dir, 'log'), now:() => now,
     fetchImpl:async () => { providerCalls++; throw Error('should not run'); }});
-  await new Promise(resolve => server.listen(8765, '127.0.0.1', resolve));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port;
   t.after(() => { server.close(); fs.rmSync(dir, {recursive:true, force:true}); });
   const headers = {Origin:'chrome-extension://' + id, 'Content-Type':'application/json',
     'X-Market-Observer':'1', Connection:'close'};
-  const post = (route, body) => fetch('http://127.0.0.1:8765' + route,
+  const post = (route, body) => fetch(testOrigin + route,
     {method:'POST', headers, body:JSON.stringify(body)});
-  const get = () => fetch('http://127.0.0.1:8765/snapshot',
+  const get = () => fetch(testOrigin + '/snapshot',
     {headers:{Connection:'close'}}).then(response => response.json());
   const text = "Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
   const title = 'BTC 15 min · 6:30–6:45 PM EST';
@@ -213,7 +217,8 @@ test('HTTP export reads only the configured repository log and rejects foreign o
   const logFile = path.join(dir, 'runtime', 'records.jsonl');
   const id = 'f'.repeat(32);
   const server = createServer({extensionId:id, logFile});
-  await new Promise(resolve => server.listen(8765, '127.0.0.1', resolve));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port;
   t.after(() => { server.close(); fs.rmSync(dir, {recursive:true, force:true}); });
   const headers = {Origin:'chrome-extension://' + id, 'Content-Type':'application/json',
     'X-Market-Observer':'1', Connection:'close'};
@@ -222,26 +227,26 @@ test('HTTP export reads only the configured repository log and rejects foreign o
     sourceUrl:'https://robinhood.com/events/export-fixture', observedAt:at,
     title:'private-title', rawDOM:'private-DOM', balance:'secret',
   }};
-  assert.equal((await fetch('http://127.0.0.1:8765/records',
+  assert.equal((await fetch(testOrigin + '/records',
     {method:'POST', headers, body:JSON.stringify(record)})).status, 201);
-  const response = await fetch('http://127.0.0.1:8765/export', {headers:{Connection:'close'}});
+  const response = await fetch(testOrigin + '/export', {headers:{Connection:'close'}});
   const value = await response.json();
   assert.equal(response.status, 200);
   assert.equal(value.metadata.recordCount, 1);
   assert.equal(value.metadata.coverage, 'companion_recorded_log');
   assert.equal(value.metadata.logDestination, logFile);
   assert.doesNotMatch(JSON.stringify(value), /secret|private-DOM|private-title|balance|rawDOM/);
-  const foreign = await fetch('http://127.0.0.1:8765/export',
+  const foreign = await fetch(testOrigin + '/export',
     {headers:{Origin:'https://evil.example', Connection:'close'}});
   assert.equal(foreign.status, 403);
-  assert.equal((await fetch('http://127.0.0.1:8765/export?path=unrelated',
+  assert.equal((await fetch(testOrigin + '/export?path=unrelated',
     {headers:{Connection:'close'}})).status, 403);
-  const stop = await fetch('http://127.0.0.1:8765/collector',
+  const stop = await fetch(testOrigin + '/collector',
     {method:'POST', headers, body:JSON.stringify({active:false, commandId:200})});
   assert.equal(stop.status, 200);
-  const lateStart = await fetch('http://127.0.0.1:8765/collector',
+  const lateStart = await fetch(testOrigin + '/collector',
     {method:'POST', headers, body:JSON.stringify({active:true, commandId:199})});
   assert.equal((await lateStart.json()).status, 'superseded');
-  const snapshot = await fetch('http://127.0.0.1:8765/snapshot', {headers:{Connection:'close'}});
+  const snapshot = await fetch(testOrigin + '/snapshot', {headers:{Connection:'close'}});
   assert.equal((await snapshot.json()).collector, 'stopped');
 });
