@@ -3,7 +3,7 @@
   const P=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
   const M=typeof module!=='undefined'?require('./market.js'):root.Market;
   const normalized=value=>String(value||'').trim().replace(/\s+/g,' ');
-  const text=node=>normalized(node?.innerText||node?.textContent);
+  const text=node=>normalized(typeof node?.innerText==='string'?node.innerText:node?.textContent);
   const visible=node=>!!node?.getClientRects?.().length;
   const all=(node,selector)=>Array.from(node.querySelectorAll(selector)).filter(visible);
   const count=value=>/^\d+$/.test(normalized(value))?Number(value):null;
@@ -45,6 +45,21 @@
       return [...structured.filter(row=>!structured.some(other=>other!==row&&row.contains(other))),
         ...candidates.filter(row=>row.tagName==='A'&&!structured.some(parent=>parent.contains(row)))];
     }
+    function targetMatches(row,scope,o){
+      for(let container=row;container&&scope.contains(container);container=container.parentElement){
+        const links=[...(container.tagName==='A'?[container]:[]),...all(container,'a[href]')];
+        if(links.some(link=>{
+          try{const u=new URL(link.href,location.origin);return u.origin===location.origin&&/^\/events\/[^/]+$/.test(u.pathname)&&u.origin+u.pathname!==o.sourceUrl;}catch{return true;}
+        }))return false;
+        const evidence=[container,...all(container,'*')].filter(visible).map(node=>/^(?:(?:Yes|No) · )?\$([\d,.]+) (or above|or below)$/.exec(text(node))).filter(Boolean);
+        if(evidence.length){
+          const targets=new Set(evidence.map(match=>JSON.stringify([M.normalizeThreshold(match[1]),match[2]])));
+          return targets.size===1&&targets.has(JSON.stringify([o.terms.threshold,'or above']));
+        }
+        if(container===scope)break;
+      }
+      return false;
+    }
     function privateState(o,ticket) {
       let position={state:'unknown'},orders={state:'unknown'};
       const positions=section('Your positions');
@@ -53,12 +68,14 @@
         if(matches.length===0&&/^Your positions No positions(?: in this market)?\.?$/i.test(text(positions)))position={state:'none'};
         if(matches.length===1){
           const row=matches[0],compact=/^(\d+) (Yes|No) · (BTC 15 min(?: ·)? .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(row));
-          const thresholdMatches=Array.from(text(positions).matchAll(/\$([\d,.]+)/g)).some(match=>M.normalizeThreshold(match[1])===o.terms.threshold);
+          const thresholdMatches=targetMatches(row,positions,o);
           const validCompact=compact&&compact[3].replace(/^BTC 15 min /,'BTC 15 min · ').replace('BTC 15 min · · ','BTC 15 min · ')===o.title&&thresholdMatches;
+          const structuredTitle=value(row,['Market','Contract']);
+          const identityMatched=thresholdMatches&&(validCompact||structuredTitle===o.title);
           const side=value(row,['Side'])||(validCompact?compact[2]:null),quantity=count(value(row,['Contracts','Quantity']))??(validCompact?Number(compact[1]):null);
           const available=count(value(row,['Available contracts','Available to close']));
           const average=cents(value(row,['Average price','Average entry']))??(validCompact?Number(compact[4]):null);
-          if(['YES','NO'].includes(side?.toUpperCase())&&Number.isSafeInteger(quantity)&&quantity>0)
+          if(identityMatched&&['YES','NO'].includes(side?.toUpperCase())&&Number.isSafeInteger(quantity)&&quantity>0)
             position={state:'held',side:side.toUpperCase(),quantity,availableCloseQuantity:available,averageEntryCents:average,observedAt:new Date(now()).toISOString()};
         }
       }
