@@ -20,12 +20,14 @@ function dom(options={}) {
       closest(){return section;}};
     return n;
   }
-  const body=node('BODY',{left:0,top:0,right:1000,bottom:800});
+  const html=node('HTML',{left:0,top:0,right:1000,bottom:800});
+  const body=node('BODY',{left:0,top:0,right:1000,bottom:800},html);
   const section=node('SECTION',rect,body,about+(options.extra||''));
   const heading=node('H2',rect,section,'About');
   const paragraph=node(options.tag || 'P',rect,section,about.slice(6));
   Object.assign(paragraph.style,options.style);
-  const nodes=[body,section,heading,paragraph];
+  // Real `body *` excludes both page roots.
+  const nodes=[section,heading,paragraph];
   if(options.externalPseudo || options.externalOverflow) {
     const external=node('DIV',{left:600,top:600,right:610,bottom:610},body,'Private account data');
     external.external=true;
@@ -33,11 +35,16 @@ function dom(options={}) {
     nodes.push(external);
   }
   if(options.overlay) nodes.push(node('DIV',{left:30,top:110,right:300,bottom:160},body,'Private account data'));
-  const document={visibilityState:'visible',defaultView:{innerWidth:1000,innerHeight:options.shortViewport?200:800,scrollX:0,scrollY:0},
+  const document={documentElement:html,body,visibilityState:'visible',defaultView:{innerWidth:1000,innerHeight:options.shortViewport?200:800,scrollX:0,scrollY:0},
     querySelector(){return {innerText:title};},querySelectorAll(selector){return selector==='h2'?[heading]:nodes;},
     elementFromPoint(){return options.occluded?body:paragraph;}};
   const location=new URL(sourceUrl);
-  return ()=>inspectAbout(document,location,Market,at,(n,pseudo)=>pseudo?{content:(n.external&&options.externalPseudo)?'"private"':options.pseudo||'none'}:n.style);
+  return ()=>inspectAbout(document,location,Market,at,(n,pseudo)=>{
+    if (pseudo && options.rootPseudo?.tag===n.tagName && options.rootPseudo.pseudo===pseudo) {
+      return {content:'"Private account text"',position:'fixed',pointerEvents:'none'};
+    }
+    return pseudo?{content:(n.external&&options.externalPseudo)?'"private"':options.pseudo||'none'}:n.style;
+  });
 }
 
 test('About crop boundary accepts exact public terms and rejects private overlays, extra text, controls and paint',()=>{
@@ -46,6 +53,13 @@ test('About crop boundary accepts exact public terms and rejects private overlay
     {tag:'IMG'},{tag:'CANVAS'},{style:{backgroundImage:'url(private.png)'}},{style:{position:'sticky'}},
     {style:{opacity:'.5'}},{pseudo:'"private text"'},{shortViewport:true},{occluded:true},{externalPseudo:true},{externalOverflow:true}]) {
     assert.throws(dom(options),/About|paint|view|generated/);
+  }
+});
+
+test('page-root generated content is rejected even when it ignores pointer hit-testing',()=>{
+  assert.equal(dom()().roundKey,roundKey);
+  for (const tag of ['HTML','BODY']) for (const pseudo of ['::before','::after']) {
+    assert.throws(dom({rootPseudo:{tag,pseudo}}),/generated content/,`${tag}${pseudo}`);
   }
 });
 

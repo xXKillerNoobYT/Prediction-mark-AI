@@ -23,7 +23,7 @@
     if (view.visualViewport && (view.visualViewport.scale !== 1 || view.visualViewport.offsetLeft !== 0 || view.visualViewport.offsetTop !== 0)) throw Error('Viewport scale unavailable');
     if (![rect.left,rect.top,rect.right,rect.bottom].every(Number.isFinite) || rect.left < 0 || rect.top < 0
       || rect.right > view.innerWidth || rect.bottom > view.innerHeight || rect.width < 100 || rect.height < 50) throw Error('Put the whole About section in view');
-    const nodes = [...document.querySelectorAll('body *')];
+    const nodes = [...new Set([document.documentElement,document.body,...document.querySelectorAll('body *')])].filter(Boolean);
     for (const node of nodes) {
       const style = getStyle(node);
       if (style.display === 'none') continue;
