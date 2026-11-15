@@ -165,8 +165,9 @@ test('provider retains original estimate after changed input, expiry, Stop, disc
   const originalStatus=s.status(),before=JSON.stringify(originalStatus.estimate);
   assert.equal(originalStatus.recommendation.action,'BUY YES');assert.equal(originalStatus.estimateValidity.eligible,true);
   current={...current,pairs:[{...current.pairs[0],bid:89,ask:90}]};
-  assert.equal(s.status().recommendation,null);assert.equal(JSON.stringify(s.status().estimate),before);
-  assert.ok(s.status().estimateValidity.reasonCodes.includes('inputs_changed'));
+  assert.equal(s.status().recommendation.action,'WAIT');assert.equal(JSON.stringify(s.status().estimate),before);
+  assert.equal(s.status().estimateValidity.inputsMatch,false);
+  assert.ok(s.status().recommendation.reasonCodes.includes('ask_above_maximum'));
   assert.equal(s.status().estimate.targets.YES.observedAskCents,45);
   current=f.inputObservation;eligibility={state:'filled',hold:true};
   assert.equal(s.status().recommendation.action,'WAIT');assert.ok(s.status().estimateValidity.reasonCodes.includes('entry_already'));

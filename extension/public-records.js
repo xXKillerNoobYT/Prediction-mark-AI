@@ -17,10 +17,29 @@ function validWindow(window) {
 function sanitizeSpot(spot) {
   if (!spot || !/^\$[\d,]+(?:\.\d{2})?$/.test(spot.price || '')) return null;
   try {
-    return {price:spot.price, observedAt:timestamp(spot.observedAt)};
+    return {price:spot.price, observedAt:timestamp(spot.observedAt), ...(spot.sourceStatus ? sanitizeSourceHealth(spot) : {})};
   } catch {
     return null;
   }
+}
+
+function sanitizeSourceHealth(value) {
+  const sourceStatus = ['unknown','fresh','stale','missing'].includes(value?.sourceStatus) ? value.sourceStatus : 'unknown';
+  const date = name => {try {return timestamp(value?.[name]);} catch {return null;}};
+  return {sourceStatus,lastReadAt:date('lastReadAt'),lastSourceUpdateAt:date('lastSourceUpdateAt')};
+}
+function sanitizeAcquisition(value) {
+  if (!value || !Number.isSafeInteger(value.cycleId) || value.cycleId<0
+    || typeof value.generation!=='string' || !/^[a-zA-Z0-9-]{1,80}$/.test(value.generation)) return null;
+  try {
+    const eventReadAt=timestamp(value.eventReadAt),spotReadAt=timestamp(value.spotReadAt);
+    return {cycleId:value.cycleId,generation:value.generation,capturedAt:timestamp(value.capturedAt),eventReadAt,spotReadAt,
+      pairSkewMs:Math.abs(Date.parse(eventReadAt)-Date.parse(spotReadAt)),status:value.status==='paired'?'paired':'incomplete'};
+  } catch {return null;}
+}
+function sourceFresh(value, now) {
+  const fresh = field => Number.isFinite(Date.parse(value?.[field])) && now>=Date.parse(value[field]) && now-Date.parse(value[field])<5000;
+  return value?.sourceStatus==='fresh' && fresh('lastReadAt') && fresh('lastSourceUpdateAt');
 }
 
 function publicStrings(values, pattern) {
@@ -96,6 +115,8 @@ function sanitizeObservation(observation) {
       && pairs.some(pair=>pair.side===o.selectedSide) ? o.selectedSide
         : o.selectedSide === undefined && pairs.length === 1 ? pairs[0].side : null,
     spotContext:sanitizeSpot(o.spotContext),
+    ...(o.sourceHealth ? {sourceHealth:sanitizeSourceHealth(o.sourceHealth)} : {}),
+    ...(o.acquisition ? {acquisition:sanitizeAcquisition(o.acquisition)} : {}),
     conflicts:[...new Set(conflicts)],
     unknownGaps:[
       ...(!terms ? ['Settlement rules not verified'] : []),
@@ -150,7 +171,7 @@ function inputExpiryMs(observation, spot, asOf, image = null) {
 }
 
 function sanitizeCollectorDiagnostics(value) {
-  const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD'];
+  const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD','FIND_CURRENT'];
   if (!['title_guard','closed_window','event'].includes(value?.phase)
     || !actions.includes(value.plannedAction) || !actions.includes(value.attemptedAction)) throw Error('invalid collector diagnostic');
   const count=(name,max)=>Number.isInteger(value[name])&&value[name]>=0&&value[name]<=max?value[name]:null;
@@ -221,6 +242,7 @@ function sanitize(record) {
       inputTokens:Number.isSafeInteger(f.inputTokens) && f.inputTokens >= 0 ? f.inputTokens : null,
       reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
       inputFingerprint:marketFingerprint(input,input.spotContext),
+      contractFingerprint:contractFingerprint(input),
       roundKey:input.roundKey, expiresAt, recommendation,
       ...(image ? {image,researchOnly:f.researchOnly} : {})};
   } else if (record.type === 'signal') {
@@ -245,7 +267,7 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
   const spotAgeMs = spot ? now - Date.parse(spot.observedAt) : null;
   const spotFresh = spotAgeMs !== null && spotAgeMs >= 0 && spotAgeMs < 30000;
   if (!latest) return {
-    status:'unavailable', usable:false, collector:stopped ? 'stopped' : 'unknown',
+    status:'unavailable', usable:false, liveUsable:false, collector:stopped ? 'stopped' : 'unknown',
     spotContext:spot, spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',
     spotAgeMs, logStatus, missing:['event', 'window', 'threshold', 'selected quote'],
     selectedQuote:null,selectedSide:null,quoteStatus:quoteStatuses(null,now),
@@ -269,9 +291,18 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
     ...latest.conflicts,
   ];
   const usable = timely && !stopped && missing.length === 0;
+  const acquisition=latest.acquisition;
+  const paired=acquisition?.status==='paired' && acquisition.pairSkewMs<=2000
+    && [acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt].every(time=>now>=Date.parse(time)&&now-Date.parse(time)<5000)
+    && acquisition.spotReadAt===spot?.lastReadAt && acquisition.eventReadAt===latest.sourceHealth?.lastReadAt;
+  const liveMissing=[...missing,...(!paired?['fresh paired capture']:[]),
+    ...(!sourceFresh(latest.sourceHealth,now)?['event source freshness unverified']:[]),
+    ...(!sourceFresh(spot,now)?['BTC source freshness unverified']:[])];
+  const liveUsable=usable&&paired&&sourceFresh(latest.sourceHealth,now)&&sourceFresh(spot,now);
   return {
     status:stopped ? 'unavailable' : !timely ? 'stale' : missing.length ? 'incomplete' : 'fresh',
     usable,
+    liveUsable,liveMissing,acquisition:acquisition||null,sourceHealth:latest.sourceHealth||null,
     collector:stopped ? 'stopped' : timely ? 'recent' : 'unconfirmed',
     observedAt:latest.observedAt, ageMs, expiresAt:new Date(expiry).toISOString(),
     eventUrl:latest.sourceUrl, window:latest.window,
@@ -292,10 +323,14 @@ function marketFingerprint(observation, spot) {
   return JSON.stringify({roundKey:observation?.roundKey,threshold:observation?.threshold,
     terms:canonicalTerms(observation?.terms),pairs,spotPrice:spot?.price});
 }
+function contractFingerprint(observation) {
+  return JSON.stringify({roundKey:observation?.roundKey,sourceUrl:observation?.sourceUrl,
+    threshold:observation?.threshold,terms:canonicalTerms(observation?.terms)});
+}
 function canonicalTerms(value){if(!value)return value;const {displayThreshold,...terms}=value;return terms;}
 
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

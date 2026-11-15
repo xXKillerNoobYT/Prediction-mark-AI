@@ -1,0 +1,13 @@
+{
+  "name": "prediction-market-observer",
+  "version": "0.0.5",
+  "private": true,
+  "scripts": {
+    "start": "node companion/server.cjs",
+    "test": "node --test",
+    "check": "node scripts/check.cjs"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": { "ws": "8.23.0" },
+  "devDependencies": { "playwright": "1.65.1" }
+}

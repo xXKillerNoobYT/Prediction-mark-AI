@@ -21,7 +21,7 @@
     const start = Date.UTC(Number(d[3]), months.indexOf(d[1]), Number(d[2]), startHour + offset, Number(t[2]));
     let end = Date.UTC(Number(d[3]), months.indexOf(d[1]), Number(d[2]), endHour + offset, Number(t[5]));
     if (end <= start) end += 86400000;
-    if (end - start !== 900000) return null;
+    if (end - start !== 900000 || start % 900000 !== 0 || end % 900000 !== 0) return null;
     const format = new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'});
     const parts = Object.fromEntries(format.formatToParts(start).map(x => [x.type,x.value]));
     if (parts.month !== d[1] || Number(parts.day) !== Number(d[2]) || Number(parts.year) !== Number(d[3]) || Number(parts.hour) !== Number(t[1]) || Number(parts.minute) !== Number(t[2]) || parts.timeZoneName !== t[7]) return null;
@@ -52,7 +52,7 @@
   }
   function validDestination(previous, next, now) {
     const oldEnd=Date.parse(previous?.end), start=Date.parse(next?.start), end=Date.parse(next?.end);
-    return [oldEnd,start,end].every(Number.isFinite) && end-start===900000 && start>=oldEnd && now>=start && now<end;
+    return [oldEnd,start,end].every(Number.isFinite) && end-start===900000 && start%900000===0 && start>=oldEnd && now>=start && now<end;
   }
   function quotePair(label, quote) {
     const side = /^(Yes|No) · \$([\d,]+(?:\.\d{1,2})?) (or above|or below)$/.exec(label || '');
@@ -66,7 +66,7 @@
     try { url = new URL(sourceUrl); } catch { return null; }
     if (url.origin !== 'https://robinhood.com' || !/^\/events\/[A-Za-z0-9-]+$/.test(url.pathname) || !/^[\d,]+\.\d{2}$/.test(threshold || '')) return null;
     const start=Date.parse(window?.start), end=Date.parse(window?.end);
-    if (!Number.isFinite(start) || end-start !== 900000) return null;
+    if (!Number.isFinite(start) || end-start !== 900000 || start%900000!==0) return null;
     return [url.origin+url.pathname,new Date(start).toISOString(),new Date(end).toISOString(),threshold].join('|');
   }
   function assess(input, now = Date.now()) {

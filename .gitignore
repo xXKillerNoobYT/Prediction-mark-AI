@@ -2,3 +2,5 @@ node_modules/
 runtime/
 *.log
 *.local.json
+.test-browsers/
+.test-artifacts/

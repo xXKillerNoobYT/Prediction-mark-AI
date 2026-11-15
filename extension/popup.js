@@ -17,7 +17,6 @@ if (globalThis.chrome?.storage) {
   let providerGeneration = 0;
   let panelBusy = false;
   let providerBusy = false;
-  let lastProviderTickAt = -Infinity;
   let lastProviderRoundKey = null;
   let captureStatus = '';
   let observationAction = null;
@@ -33,6 +32,7 @@ if (globalThis.chrome?.storage) {
   let panelBridgeWarning = '';
   let keyBusy = false;
   let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateBusy=false,privateUiGeneration=0,privateSequence=0;
+  let manualStatus={kind:'IDLE'},manualBusy=false;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -67,7 +67,7 @@ if (globalThis.chrome?.storage) {
     hydrate('strengthThreshold',Number.isInteger(state.strengthThreshold)?state.strengthThreshold:7);
     if (!providerStatus?.settings) return;
     hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds,15));
-    hydrate('roundLimit',Number.isInteger(providerStatus.settings.roundLimit)?providerStatus.settings.roundLimit:5);
+    hydrate('roundLimit',Number.isInteger(providerStatus.settings.roundLimit)?providerStatus.settings.roundLimit:0);
     hydrate('screenshotEnabled', providerStatus.settings.screenshotEnabled === true, true);
     hydrate('missingScanThreshold', providerStatus.settings.missingScanThreshold ?? 2);
   }
@@ -86,14 +86,14 @@ if (globalThis.chrome?.storage) {
     if(!globalThis.Proposals)return null;
     let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
     return Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
-      running:currentMarketReady()&&providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
+      running:currentMarketReady(),jevRunning:providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
         &&!stopRequested&&!pendingJevAction&&providerStatus?.analysisSession?.phase!=='completed',entry:entryStatus,privateContext:privateSnapshot,
       tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:state.strengthThreshold||7,
       sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null},Date.now());
   }
   function renderActions(){
     const model=actionProposals();
-    setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. Quantity/limit only; review and submission remain yours.`);
+    setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. Select an action, review the exact order, then submit.`);
     setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
     const position=model?.position;
     setText('positionStatus',position?.state==='held'?`Matching ${position.side} position · ${position.quantity} contracts · available to close ${position.availableCloseQuantity??'unknown'} · actual fees/net profit unknown.`
@@ -115,7 +115,7 @@ if (globalThis.chrome?.storage) {
         :p?`${p.reasons.join(', ').replaceAll('_',' ')}. Ratings are not fill probabilities.`:'No fresh proposal.');
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
-        if(button){button.hidden=!proposal;button.disabled=privateBusy||!!pendingJevAction||stopRequested;button.textContent=proposal?`${actionName.replace('_',' ')} ${proposal.strength??'—'}/10`:actionName;}
+        if(button){button.hidden=!proposal;button.disabled=privateBusy||manualBusy||!!pendingJevAction||state.enabled!==true||actionName!=='HOLD'&&!proposal?.eligible;button.textContent=proposal?`${actionName.replace('_',' ')} ${proposal.strength??'—'}/10`:actionName;}
       }
       if(state.liveSyncEnabled===true){
         const chosen=selectedIntent?.side===side&&selectedIntent.action===p?.action&&p?.eligible&&['ARMED','SYNCING'].includes(privateStatus.kind);
@@ -128,6 +128,50 @@ if (globalThis.chrome?.storage) {
         setText('recommendationTitle',p.action==='HOLD'?`HOLD ${side}`:p.eligible?`${label} ${side}`:`WAIT · ${label} ${side}`);
         setText('signal',`${label} ${side} · ${p.mode==='CLOSE'?'sell limit':p.mode==='BUY'?'buy limit':'no order limit'} ${Number.isFinite(p.limits?.recommendedCents)?p.limits.recommendedCents+'¢':'—'} · price-aware ${p.strength??'unknown'}/10 · ${p.eligible?'fill eligible':'fill blocked; see action details'}`);
         setText('strengthNumber',p.strength==null?'—':`${p.strength}/10`);
+      }
+    }
+    renderManualOrder(model);
+  }
+
+  function renderManualOrder(model){
+    const position=model?.position,held=position?.state==='held';
+    if(byId('positionChoices'))byId('positionChoices').hidden=!held;
+    const money=value=>Number.isFinite(value)?`$${(value/100).toFixed(2)}`:'unknown';
+    const options=held?model.sides[position.side]||[]:[];
+    for(const action of ['BUY_MORE','CLOSE','HOLD']){
+      const proposal=options.find(p=>p.action===action),id='held'+action;
+      const latestForecast=providerStatus?.lastForecast;
+      const probability=latestForecast?.roundKey===state.observation?.roundKey&&Date.now()<Date.parse(latestForecast?.expiresAt)
+        &&(latestForecast.contractFingerprint||PublicRecords.contractFingerprint(latestForecast.inputObservation))===PublicRecords.contractFingerprint(state.observation)
+        ?latestForecast.probabilityYes:null;
+      const p=Number.isFinite(probability)?position?.side==='YES'?probability:1-probability:null;
+      setText(id+'Rating',proposal?.strength==null?'Rating unavailable':`${proposal.strength}/10 action strength`);
+      const q=proposal?.quantity||0,limit=proposal?.limits?.recommendedCents;
+      const detail=action==='BUY_MORE'?`Add one contract at ${money(limit)}. Resulting exposure ${(position?.quantity||0)+1} contracts. Fees confirmed in review.`
+        :action==='CLOSE'?`${q} available contracts. Gross proceeds ${money(Number.isFinite(limit)?q*limit:null)}. Estimated net profit/loss if filled: ${money(proposal?.netProfitCents)}. ${Number.isFinite(proposal?.netProfitCents)?'Verified cost basis and fees required.':'Entry basis or actual fees unavailable.'}`
+        :`Estimated chance of this side winning: ${p===null?'unknown':(p*100).toFixed(1)+'%'}. Uncalibrated, as of ${providerStatus?.lastForecast?.inputAsOf||'unknown'}. Settlement payout if this side wins: ${money((position?.quantity||0)*100)}.`;
+      setText(id+'Values',detail);
+      const button=byId(id+'Select');if(button)button.disabled=manualBusy||privateBusy||action!=='HOLD'&&!proposal?.eligible;
+    }
+    const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
+    if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
+    setText('manualOrderStatus',`${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
+    const reviewedMarket=review&&state.observation&&review.binding?.roundKey===state.observation.roundKey?`${state.observation.title} · Target $${state.observation.threshold}`:'Previously reviewed market';
+    setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
+    setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
+    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||manualBusy||state.enabled!==true;submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
+    const orders=privateSnapshot?.orders?.items||[],orderList=byId('openOrderList');
+    if(orderList?.replaceChildren){
+      orderList.replaceChildren();
+      for(const order of orders){
+        const row=document.createElement('div'),label=document.createElement('p');
+        label.textContent=`${order.side||''} ${order.action||''} · ${order.status} · ${order.quantity??'unknown'} contracts`;
+        row.appendChild(label);
+        if(['PENDING','PARTIALLY_FILLED'].includes(order.status)&&order.id){
+          const button=document.createElement('button');button.textContent='Review cancellation';button.disabled=manualBusy;
+          button.addEventListener('click',()=>prepareCancellation(order.id));row.appendChild(button);
+        }
+        orderList.appendChild(row);
       }
     }
   }
@@ -144,10 +188,10 @@ if (globalThis.chrome?.storage) {
     const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
     const issued = providerStatus?.lastForecast;
     const localMatch = issued && issued.roundKey === observation?.roundKey
-      && issued.inputFingerprint === PublicRecords.marketFingerprint(observation,status.spotContext);
+      && (issued.contractFingerprint||PublicRecords.contractFingerprint(issued.inputObservation)) === PublicRecords.contractFingerprint(observation);
     const marketReady=currentMarketReady(),findingMarket=state.enabled===true && !marketReady;
     const valid = !pendingJevAction && !stopRequested && marketReady && providerStatus?.running && providerStatus?.configured
-      && providerReachable && Date.now()-providerCheckedAt < 3000 && status.usable
+      && providerReachable && Date.now()-providerCheckedAt < 3000 && status.liveUsable
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
@@ -163,9 +207,9 @@ if (globalThis.chrome?.storage) {
       else if (!providerStatus?.running) states.push('Jev paused');
       if (state.enabled!==true) states.push('observations paused');
       if (estimate.roundKey!==observation?.roundKey) states.push('previous round');
-      else if (!localMatch) states.push('inputs changed');
+      else if (!localMatch) states.push('contract terms changed');
       if (Date.now()>=Date.parse(estimate.expiresAt)) states.push('expired');
-      if (!status.usable) states.push('incomplete current inputs');
+      if (!status.liveUsable) states.push('live source evidence incomplete');
       if (issued?.researchOnly) states.push('image research only');
       if (entryStatus?.state==='filled') states.push('entry already reported');
       else if (entryStatus?.state!=='none') states.push('entry state unknown');
@@ -179,7 +223,7 @@ if (globalThis.chrome?.storage) {
     }
     const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
     const observationAge=Date.now()-Date.parse(observation?.observedAt);
-    const headerReady=currentMarketReady()&&observationAge>=0&&observationAge<30000&&status.spotStatus==='fresh';
+    const headerReady=currentMarketReady()&&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
     const price=Number(status.spotContext?.price?.replace(/[$,]/g,'')),threshold=Number(status.threshold?.replace(/,/g,''));
     const relation=headerReady&&Number.isFinite(price)&&Number.isFinite(threshold)?price>threshold?'above':price<threshold?'below':'equal':'unknown';
     setText('headerTarget',status.threshold?`Round target $${status.threshold}`:'Round target unavailable');
@@ -279,9 +323,10 @@ if (globalThis.chrome?.storage) {
       ? `Last issued uncalibrated pYES ${providerStatus.lastForecast.probabilityYes}; action confidence is separate. `
         + `Input asOf ${providerStatus.lastForecast.inputAsOf}; expires ${providerStatus.lastForecast.expiresAt}. `
         + `Scenario only: 2¢ fee + 3¢ margin. No execution.` : 'No experimental outcome forecast issued.');
-    setText('cadenceMode', isPanel && document.visibilityState === 'visible'
-      ? 'Keep this side panel open for regular updates.'
-      : 'Open the side panel for regular updates and Jev forecasts.');
+    setText('cadenceMode',companion?.observerConnection?.connected
+      ?'Background observer connected. Closing this panel does not pause observations or Jev.'
+      :'Background connection unavailable. Live actions wait for paired source evidence.');
+    setText('sourceHealth',`Event source: ${status.sourceHealth?.sourceStatus||'unknown'} · BTC source: ${status.spotContext?.sourceStatus||'unknown'}. ${status.liveUsable?'Fresh paired data.':(status.liveMissing||[]).join(', ')} Last source update ${status.spotContext?.lastSourceUpdateAt||'unverified'}.`);
     const image = providerStatus?.screenshot;
     setText('screenshotStatus', `About / settlement terms image: ${!currentProvider ? 'availability unverified'
       : image?.available ? 'temporarily available in session memory'
@@ -391,7 +436,7 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action) {
-    if(action!=='start'&&globalThis.Proposals){privateUiGeneration++;void privateRequest('PAUSE');}
+    if(action!=='start'&&globalThis.Proposals){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'jev_paused'};void privateRequest('PAUSE');}
     const generation = ++providerGeneration;
     pendingJevAction=action;
     stopRequested=action!=='start';
@@ -412,7 +457,7 @@ if (globalThis.chrome?.storage) {
       const value = await providerPost('/provider/control',{action,commandId:commandId()});
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
-      lastProviderTickAt = -Infinity; render();
+      render();
     } catch {
       providerReachable=false;jevControlError='Jev control unavailable; refresh connection status.';
       setText('keyStatus','Jev control unavailable; no key echoed.');render();
@@ -423,48 +468,38 @@ if (globalThis.chrome?.storage) {
   async function visiblePanelTick() {
     if (!isPanel || document.visibilityState !== 'visible' || panelBusy) return;
     panelBusy = true;
-    let timer;
     try {
-      await Promise.race([chrome.runtime.sendMessage({type:'panelTick'}),new Promise((_,reject)=>{
-        timer=setTimeout(()=>reject(Error('tab_check_timeout')),4500);
-      })]);panelBridgeWarning='';
-    } catch(error) {panelBridgeWarning=error.message==='tab_check_timeout'?'Tab check timed out; observer status will refresh. Owned tabs may be sleeping.':'Owned-tab check unavailable.';}
-    finally {clearTimeout(timer);panelBusy = false;}
-    const providerDue = lastProviderTickAt + Market.intervalSeconds(providerStatus?.settings?.intervalSeconds,15)*1000;
-    const currentRound=state.observation?.roundKey || Market.roundKey(state.observation?.window,state.observation?.terms?.threshold,state.observation?.sourceUrl);
-    if (!stopRequested && currentMarketReady() && providerStatus?.running && !providerBusy && (Date.now() >= providerDue || currentRound!==lastProviderRoundKey)) {
-      providerBusy = true;
-      lastProviderTickAt = Date.now();
-      lastProviderRoundKey = currentRound;
-      try {
-        if (providerStatus.settings?.screenshotEnabled && providerStatus.screenshot?.requested && !providerStatus.screenshot.available) {
-          const capture = await chrome.runtime.sendMessage({type:'captureFallback'});
-          captureStatus = capture?.status === 'received' ? 'Public About image accepted for this session.'
-            : `Capture unavailable: ${capture?.reason || 'eligible visible region or permission missing'}.`;
-        }
-        await providerPost('/provider/tick',{});
+      await refreshCompanion();
+      if (!stopRequested && currentMarketReady() && providerStatus?.running && providerStatus.settings?.screenshotEnabled
+        && providerStatus.screenshot?.requested && !providerStatus.screenshot.available && !providerBusy) {
+        providerBusy=true;
+        try {
+          const capture=await chrome.runtime.sendMessage({type:'captureFallback'});
+          captureStatus=capture?.status==='received'?'Public About image accepted for this session.':`Capture unavailable: ${capture?.reason||'verified region missing'}.`;
+        } finally {providerBusy=false;}
       }
-      catch {} finally { providerBusy = false; }
-    }
-    await refreshCompanion();
-    await refreshPrivateTicket();
+      await refreshPrivateTicket();
+    } catch {panelBridgeWarning='Status refresh unavailable.';}
+    finally {panelBusy=false;}
   }
-  async function privateRequest(event,proposal){
+  async function privateRequest(event,proposal,extra={}){
     let timer;
     try {
       privateSequence=Math.max(privateSequence+1,Date.now());
-      const response=await Promise.race([chrome.runtime.sendMessage({type:'privateTicket',event,proposal,commandId:privateSequence,expiresAt:Date.now()+2000}),
-        new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('ticket_timeout')),2500);})]);
+      const lifetime=['PREPARE','PREPARE_CANCEL'].includes(event)?8000:2000;
+      const response=await Promise.race([chrome.runtime.sendMessage({type:'privateTicket',event,proposal,...extra,commandId:privateSequence,expiresAt:Date.now()+lifetime}),
+        new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('ticket_timeout')),lifetime+1000);})]);
       return response;
-    }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
+    }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};}
     finally{clearTimeout(timer);}
   }
   function acceptPrivate(value){
     if(value?.snapshot)privateSnapshot=value.snapshot;
     if(value?.status&&typeof value.status==='object')privateStatus=value.status;
+    if(value?.order&&typeof value.order==='object')manualStatus=value.order;
   }
   async function refreshPrivateTicket(){
-    if(!globalThis.Proposals||privateBusy||isSettings)return;
+    if(!globalThis.Proposals||privateBusy||manualBusy||isSettings)return;
     privateBusy=true;const generation=privateUiGeneration;
     try{
       const response=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(response);
@@ -475,16 +510,29 @@ if (globalThis.chrome?.storage) {
     }finally{privateBusy=false;render();}
   }
   async function selectProposal(side,action){
-    if(privateBusy||pendingJevAction||stopRequested)return;
-    const generation=++privateUiGeneration;selectedIntent={side,action};privateBusy=true;
+    if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true)return;
+    const generation=++privateUiGeneration;selectedIntent={side,action};privateBusy=true;manualBusy=true;
     try{
       await privateRequest('PAUSE');if(generation!==privateUiGeneration)return;
       const value=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(value);
+      if(action==='HOLD'){manualStatus={kind:'IDLE',reason:'holding_confirmed_position'};return;}
       const proposal=actionProposals()?.sides[side]?.find(value=>value.action===action);
-      if(state.liveSyncEnabled!==true){privateStatus={kind:'OFF',reason:'Enable Live Sync in Settings to sync this selection'};return;}
-      if(!proposal?.eligible){privateStatus={kind:'PAUSED',reason:proposal?.reasons?.[0]||'proposal_unavailable'};return;}
-      const result=await privateRequest('ARM',proposal);if(generation!==privateUiGeneration)return;acceptPrivate(result);
-    }finally{privateBusy=false;render();}
+      if(!proposal?.eligible){manualStatus={kind:'PAUSED',reason:proposal?.reasons?.[0]||'proposal_unavailable'};return;}
+      manualStatus={kind:'PREPARING'};render();
+      const result=await privateRequest('PREPARE',proposal);if(generation!==privateUiGeneration)return;acceptPrivate(result);
+    }finally{privateBusy=false;manualBusy=false;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
+  }
+  async function submitManualOrder(){
+    if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;
+    const reviewId=manualStatus.review.id;manualBusy=true;manualStatus={...manualStatus,kind:'SUBMITTING'};render();
+    try {acceptPrivate(await privateRequest('COMMIT',undefined,{reviewId}));}
+    finally {manualBusy=false;render();}
+  }
+  async function prepareCancellation(orderId){
+    if(manualBusy||privateBusy)return;
+    manualBusy=true;manualStatus={kind:'PREPARING'};render();
+    try {acceptPrivate(await privateRequest('PREPARE_CANCEL',undefined,{orderId}));}
+    finally {manualBusy=false;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
 
   async function notifyCollector(active, id) {
@@ -565,6 +613,10 @@ if (globalThis.chrome?.storage) {
   on('activityTab','click',()=>showTab('activity'));
   for(const side of ['YES','NO'])for(const action of ['BUY','BUY_MORE','HOLD','CLOSE'])on(side.toLowerCase()+'Select'+action,'click',()=>selectProposal(side,action));
   on('checkTicket','click',()=>refreshPrivateTicket());
+  on('submitManualOrder','click',submitManualOrder);
+  on('cancelManualReview','click',async()=>{privateUiGeneration++;acceptPrivate(await privateRequest('PAUSE'));render();});
+  on('catchUp','click',async()=>{const value=await chrome.runtime.sendMessage({type:'catchUp'});setText('catchUpStatus',value?.status||'Catch-up requested');});
+  for(const action of ['BUY_MORE','CLOSE','HOLD'])on('held'+action+'Select','click',()=>{const side=privateSnapshot?.position?.side;if(side)void selectProposal(side,action);});
   on('pauseLiveSync','click',async()=>{privateUiGeneration++;acceptPrivate(await privateRequest('PAUSE'));render();});
   on('saveLiveSync','click',async()=>{
     const threshold=Number(byId('strengthThreshold').value);

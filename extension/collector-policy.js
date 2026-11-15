@@ -8,16 +8,18 @@
     if (!input.enabled) return {action:'STOP', status:'stopped', delayMs:null, state};
     const start = Date.parse(input.window?.start);
     const end = Date.parse(input.window?.end);
-    const verified = Number.isFinite(start) && end - start === 900000;
+    const verified = Number.isFinite(start) && end - start === 900000 && start % 900000 === 0;
     const current = verified && now >= start && now < end;
     const expired = verified && now >= end;
     const oldCutoff = state?.cutoff;
     const transitioned = current && ((Number.isFinite(state?.windowEnd) && start>=state.windowEnd)
       || (Number.isFinite(oldCutoff) && start>=oldCutoff));
     const destinationVerified = current && (!oldCutoff || start >= oldCutoff);
-    const initial={startedAt:now,lastProgressAt:now,lastReloadAt:null,reloads:0,cutoff:null,controlAttempted:false,windowEnd:verified?end:null};
+    const initial={startedAt:now,lastProgressAt:now,lastReloadAt:null,reloads:0,cutoff:null,controlAttempted:false,
+      hubAttempted:false,windowEnd:verified?end:null,lastNow:now};
+    if(Number.isFinite(state?.lastNow)&&now<state.lastNow)return {action:'WAIT',status:'clock_uncertain',delayMs:1000,state:{...state,lastNow:now}};
     if (destinationVerified && input.usableQuote) {
-      const observed={...(transitioned?initial:state||initial),lastProgressAt:now,windowEnd:end};
+      const observed={...(transitioned?initial:state||initial),lastProgressAt:now,windowEnd:end,lastNow:now};
       return {
         action:'OBSERVE', status:end - now <= 60000 ? 'burst' : 'observing',
         delayMs:end - now <= 60000 ? 1000 : normalMs,
@@ -25,6 +27,7 @@
       };
     }
     const next = {...(transitioned?initial:state||initial)};
+    next.lastNow=now;
     if(verified&&!Number.isFinite(next.windowEnd))next.windowEnd=end;
     if (expired && !next.cutoff) {
       next.cutoff = end;
@@ -35,12 +38,17 @@
       || (next.cutoff && now <= next.cutoff + 60000)
       || (!verified && now - next.startedAt < 60000);
     const delayMs = burst ? 1000 : normalMs;
-    const resumed = Number.isSafeInteger(input.collectorCommandId) && next.controlCommandId !== input.collectorCommandId;
-    if (expired && input.currentControlObserved && (!next.controlAttempted || resumed)) {
+    if(expired&&now<end+5000)return {action:'WAIT',status:'boundary_wait',delayMs:Math.min(1000,end+5000-now),state:next};
+    if (expired && input.currentControlObserved && !next.controlAttempted) {
       next.controlAttempted = true;
       next.controlCommandId = input.collectorCommandId;
       next.lastProgressAt = now;
       return {action:'CLICK_CURRENT', status:'recovering', delayMs, state:next};
+    }
+    const late=now-(next.cutoff||next.startedAt)>=120000;
+    if(late&&!next.hubAttempted&&!input.atHub){
+      next.hubAttempted=true;next.lastProgressAt=now;
+      return {action:'FIND_CURRENT',status:'catching_up',delayMs:1000,state:next};
     }
     if (next.reloads >= 3) {
       return {action:'WAIT', status:'recovery_failed', delayMs:Math.max(normalMs, 60000), state:next};
@@ -54,7 +62,7 @@
       next.lastReloadAt = now;
       return {action:'RELOAD', status:'recovering', delayMs, state:next};
     }
-    return {action:'WAIT', status:burst ? 'burst' : 'waiting', delayMs, state:next};
+    return {action:'WAIT', status:late?'catching_up':burst ? 'burst' : 'waiting', delayMs, state:next};
   }
 
   const api = {nextStep};

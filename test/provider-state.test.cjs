@@ -15,7 +15,7 @@ test('restart preserves settings, activity, coverage and stays stopped',async()=
  assert.equal((await a.tick()).status,'forecast_recorded');a.control({action:'stop',commandId:3});
  const b=make(db,f), status=b.status();assert.equal(status.running,false);assert.equal(status.requestInFlight,false);
  assert.equal(status.calls,4);assert.equal(status.discarded,1);assert.equal(status.reportedCost,.251);
- assert.deepEqual(status.settings,{...initial.settings,roundLimit:5});assert.equal(status.persistence.coverageStartedAt,initial.coverageStartedAt);
+ assert.deepEqual(status.settings,{...initial.settings,roundLimit:0});assert.equal(status.persistence.coverageStartedAt,initial.coverageStartedAt);
  assert.equal(status.persistence.priorCoverage,'unknown');assert.equal((await b.tick()).status,'not_started');
  assert.doesNotMatch(JSON.stringify(db.value()),/synthetic-key|forecast|position|captureToken/);
 });

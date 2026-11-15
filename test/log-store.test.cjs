@@ -172,6 +172,33 @@ test('append rejects an identity swap between lstat and open before writing',t=>
   assert.equal(fs.readFileSync(own,'utf8'),'replacement');
 });
 
+test('full machine logs rotate without changing existing bytes and restore newest local receipts first',t=>{
+  const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a');
+  write(own,[spot(T-1000)]);const original=fs.readFileSync(own);
+  fs.truncateSync(own,LIMITS.fileBytes);
+  const destination=appendRecord(own,spot(T));
+  assert.equal(path.basename(destination),'records.host-a.part-0001.jsonl');
+  assert.equal(fs.statSync(own).size,LIMITS.fileBytes);
+  const fd=fs.openSync(own,'r'),prefix=Buffer.alloc(original.length);
+  try{fs.readSync(fd,prefix,0,prefix.length,0);}finally{fs.closeSync(fd);}
+  assert.deepEqual(prefix,original);
+  assert.equal(appendRecord(own,spot(T+1)),destination);
+  const archive=readArchive(own,T+2000);
+  assert.equal(archive.metadata.logSources[0].filename,path.basename(destination));
+  assert.equal(archive.metadata.logSources[0].kind,'this_computer');
+  assert.ok(archive.records.some(record=>record.at===iso(T)&&record.evidenceReceivedAt===iso(T)));
+});
+
+test('rotation refuses linked segments and stops at a bounded capacity without deleting files',t=>{
+  const {root,runtime,dir}=directory(t),own=resolveLogFile(root,'host-a');
+  const segment=path.join(runtime,'records.host-a.part-0032.jsonl'),outside=path.join(dir,'outside');
+  fs.writeFileSync(outside,'unchanged');fs.linkSync(outside,segment);
+  assert.throws(()=>appendRecord(own,spot(T)),/unsafe/);
+  fs.unlinkSync(segment);fs.writeFileSync(segment,'');fs.truncateSync(segment,LIMITS.fileBytes);
+  assert.throws(()=>appendRecord(own,spot(T)),/capacity/);
+  assert.equal(fs.statSync(segment).size,LIMITS.fileBytes);assert.equal(fs.readFileSync(outside,'utf8'),'unchanged');
+});
+
 test('context restores only at startup, leaves current live state empty and excludes machine/path provenance',async t=>{
   const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a');
   write(path.join(runtime,'records.sky-computer.jsonl'),[spot(T-1000)]);

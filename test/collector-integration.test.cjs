@@ -79,7 +79,7 @@ async function fixture(options = {}) {
   const location = {origin:'https://robinhood.com', pathname:'/events/fixture',
     href:'https://robinhood.com/events/fixture', reload() { throw Error('unexpected reload'); }};
   const context = {
-    Market, CollectorPolicy, chrome, URL, Date:ClockDate, location,
+    Market, CollectorPolicy, Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     document:{
       querySelector(selector) { return selector === 'h1' ? h1 : null; },
       querySelectorAll(selector) {
@@ -100,6 +100,7 @@ async function fixture(options = {}) {
     clicks:()=>clicks,
     round(title,text){h1.value=title;paragraph.value=text;},
     collectNow(){return new Promise(resolve=>contentListener({type:'collectNow'},{id:'fixture-extension'},resolve));},
+    capturePair(cycleId=1){return new Promise(resolve=>contentListener({type:'capturePair',generation:'fixture',cycleId},{id:'fixture-extension'},resolve));},
     setNow(value) { now = value; },
     async fireTimer(advanceClock = true) {
       const [id, timer] = timers.entries().next().value;
@@ -172,12 +173,14 @@ test('a shorter interval triggers an overdue scan immediately without waiting fo
 
 test('an expired BTC check clicks the observed current-event control once and verifies the new window',async()=>{
   const f=await fixture({now:Date.parse('2026-11-14T23:45:00Z'),currentControl:true});
+  assert.equal(f.clicks(),0);assert.equal(f.state.collectorStatus,'boundary_wait');
+  f.setNow(Date.parse('2026-11-14T23:45:05Z'));await f.collectNow();
   assert.equal(f.clicks(),1);
   assert.equal(f.state.collectorRecovery.controlAttempted,true);
-  f.setNow(Date.parse('2026-11-14T23:45:01Z'));await f.collectNow();
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));await f.collectNow();
   assert.equal(f.clicks(),1);
   f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
-  f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
+  f.setNow(Date.parse('2026-11-14T23:45:07Z'));await f.collectNow();
   assert.equal(f.state.collectorRecovery.cutoff,null);
   assert.equal(f.state.collectorStatus,'observing');
   assert.equal(f.messages.filter(message=>message.type==='observation').at(-1).observation.window.start,'2026-11-14T23:45:00.000Z');
@@ -210,12 +213,12 @@ test('pause during rollover discovery prevents the current-event click and leave
   assert.equal(f.timers.size,0);
 });
 
-test('explicit resume retries the observed current-event control once while preserving an exhausted reload budget',async()=>{
+test('explicit resume preserves the attempted control and exhausted reload budget',async()=>{
   const f=await fixture({now:Date.parse('2026-11-14T23:45:01Z'),currentControl:true,state:{collectorRecovery:{
     startedAt:0,lastProgressAt:0,reloads:3,lastReloadAt:1,controlAttempted:true,controlCommandId:6,cutoff:Date.parse('2026-11-14T23:45:00Z')}}});
-  assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.reloads,3);
+  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,3);
   f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
-  assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.reloads,3);
+  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,3);
 });
 
 test('midnight rollover accepts exact About dates with either verified boundary date and rejects a conflicting date',async()=>{
@@ -229,9 +232,9 @@ test('midnight rollover accepts exact About dates with either verified boundary 
 });
 
 test('rollover replaces the old round with a verified one-decimal threshold without carrying the opposite quote',async()=>{
-  const f=await fixture({now:Date.parse('2026-11-14T23:45:00Z'),currentControl:true});assert.equal(f.clicks(),1);
+  const f=await fixture({now:Date.parse('2026-11-14T23:45:05Z'),currentControl:true});assert.equal(f.clicks(),1);
   f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('63,713.28','100.2').replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
-  f.setNow(Date.parse('2026-11-14T23:45:01Z'));await f.collectNow();
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));await f.collectNow();
   const o=f.messages.filter(m=>m.type==='observation').at(-1).observation;
   assert.equal(o.terms.threshold,'100.20');assert.equal(o.pairs[0].threshold,'100.20');assert.equal(o.pairs.length,1);
   assert.equal(o.window.start,'2026-11-14T23:45:00.000Z');
@@ -257,4 +260,35 @@ test('initial invalidated storage rejection is handled without further Chrome AP
   });
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(gets,1);assert.equal(sets,0);assert.equal(timers,0);
+});
+
+test('paired capture returns public data without a record roundtrip and never renews unchanged source evidence',async()=>{
+  const f=await fixture();
+  const first=await f.capturePair();
+  assert.equal(first.status,'captured');assert.equal(first.kind,'event');assert.equal(first.generation,'fixture');
+  assert.equal(first.readAt,first.observation.sourceHealth.lastReadAt);
+  assert.equal(first.observation.sourceHealth.sourceStatus,'unknown');
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,1);
+  f.quote.children[0].value='Bid 33¢';f.quote.children[2].value='Ask 34¢';
+  f.setNow(Date.parse('2026-11-14T23:34:01Z'));
+  const changed=await f.capturePair(2);
+  assert.equal(changed.observation.sourceHealth.sourceStatus,'fresh');
+  assert.equal(changed.observation.sourceHealth.lastSourceUpdateAt,'2026-11-14T23:34:01.000Z');
+  f.setNow(Date.parse('2026-11-14T23:34:06Z'));
+  const repeated=await f.capturePair(3);
+  assert.equal(repeated.observation.sourceHealth.sourceStatus,'stale');
+  assert.equal(repeated.observation.sourceHealth.lastSourceUpdateAt,'2026-11-14T23:34:01.000Z');
+  assert.equal(repeated.observation.sourceHealth.lastReadAt,'2026-11-14T23:34:06.000Z');
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,1);
+});
+
+test('switching to a previously unseen quote side is not evidence of a live price update',async()=>{
+  const f=await fixture();
+  f.label.children[0].value='No';f.quote.children[0].value='Bid 65¢';f.quote.children[2].value='Ask 66¢';
+  f.setNow(Date.parse('2026-11-14T23:34:01Z'));
+  const firstNo=await f.capturePair();
+  assert.equal(firstNo.observation.sourceHealth.sourceStatus,'unknown');
+  f.quote.children[0].value='Bid 66¢';f.quote.children[2].value='Ask 67¢';
+  f.setNow(Date.parse('2026-11-14T23:34:02Z'));
+  assert.equal((await f.capturePair(2)).observation.sourceHealth.sourceStatus,'fresh');
 });

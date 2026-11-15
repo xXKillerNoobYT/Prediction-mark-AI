@@ -1,0 +1,120 @@
+const test=require('node:test'),assert=require('node:assert/strict');
+const {create}=require('../extension/order-controller.js');
+const T=Date.parse('2026-11-14T23:34:00Z');
+function rig(action='BUY'){
+  let time=T,clicks=0,prepares=0,afterSubmit=null,onPrepare=null;
+  const binding={tabId:1,documentId:'document-1',collectorCommandId:4,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'contract'};
+  const account={binding,contractFingerprint:'contract',liveUsable:true,observedAt:new Date(T).toISOString(),quotes:{YES:{status:'fresh'}},
+    position:action==='CLOSE'?{state:'held',side:'YES',quantity:3,availableCloseQuantity:2}:{state:'none'},
+    orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:action==='CLOSE'?1:0,items:[]}};
+  const proposal={...binding,action,mode:action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:action==='CLOSE'?2:1,eligible:true,
+    expiresAt:new Date(T+30000).toISOString(),limits:{minimumCents:30,recommendedCents:40,maximumCents:50}};
+  const review={verified:true,binding,action,side:'YES',quantity:proposal.quantity,limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'November 15, 2026 3:00 AM EST'};
+  const adapter={readAccount:()=>account,readReview:()=>review,
+    async prepare(p,tabId,check){prepares++;if(onPrepare)await onPrepare();return check()?review:{verified:false};},
+    async prepareCancel(orderId,tabId,check){prepares++;return check()?review:{verified:false};},
+    async submit(){clicks++;if(afterSubmit)return afterSubmit();return {clicked:true};}};
+  const controller=create({adapter,now:()=>time});
+  return {controller,account,proposal,review,clicks:()=>clicks,prepares:()=>prepares,setTime:v=>{time=v;},onSubmit:f=>{afterSubmit=f;},onPrepare:f=>{onPrepare=f;}};
+}
+test('manual preparation never submits, explicit submit clicks once, and a lost receipt cannot replay',async()=>{
+  const r=rig(),ready=await r.controller.prepare(r.proposal,1);
+  assert.equal(ready.kind,'REVIEW_READY');assert.equal(r.clicks(),0);
+  const results=await Promise.all([r.controller.submit(ready.review.id,1),r.controller.submit(ready.review.id,1)]);
+  assert.equal(r.clicks(),1);assert.equal(results[0].kind,'UNKNOWN');
+  await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
+  assert.equal(r.prepares(),1);assert.equal(r.clicks(),1);
+});
+test('confirmed placed order remains pending until an explicit filled record arrives',async()=>{
+  const r=rig(),ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
+  const item={id:'order-new',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'PENDING',filledQuantity:0,remainingQuantity:1};
+  r.account.orders.items=[item];r.account.orders.pendingEntryQuantity=1;
+  assert.equal(r.controller.reconcile(1).kind,'PENDING');assert.equal(r.account.position.state,'none');
+  item.status='FILLED';item.filledQuantity=1;item.remainingQuantity=0;r.account.orders.pendingEntryQuantity=0;
+  assert.equal(r.controller.reconcile(1).kind,'FILLED');
+  const next=await r.controller.prepare(r.proposal,1);assert.equal(next.kind,'REVIEW_READY');assert.notEqual(next.review.id,ready.review.id);
+});
+test('ambiguous receipts and unrelated existing order IDs do not establish a fill',async()=>{
+  const r=rig();r.account.orders.items=[{id:'existing',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'}];
+  const ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
+  assert.equal(r.controller.reconcile(1).kind,'UNKNOWN');
+  r.account.orders.items.push({id:'new1',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'},
+    {id:'new2',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'});
+  assert.equal(r.controller.reconcile(1).kind,'UNKNOWN');
+});
+for(const field of ['quantity','limitCents','feesCents','side','timeInForce','expiration'])test(`changed review ${field} requires another explicit review`,async()=>{
+  const r=rig(),ready=await r.controller.prepare(r.proposal,1);
+  r.review[field]=typeof r.review[field]==='number'?r.review[field]+1:'changed';
+  assert.equal((await r.controller.submit(ready.review.id,1)).kind,'PAUSED');assert.equal(r.clicks(),0);
+});
+test('a changed document or reservation cannot submit the old close-all review',async()=>{
+  for(const mutation of [r=>{r.account.binding={...r.account.binding,documentId:'document-2'};},r=>{r.account.orders.pendingCloseQuantity=2;}]){
+    const r=rig('CLOSE'),ready=await r.controller.prepare(r.proposal,1);mutation(r);
+    assert.equal((await r.controller.submit(ready.review.id,1)).kind,'PAUSED');assert.equal(r.clicks(),0);
+  }
+});
+test('partial close fills reconcile without another submission',async()=>{
+  const r=rig('CLOSE'),ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
+  r.account.orders.items=[{id:'new-close',action:'CLOSE',side:'YES',quantity:2,limitCents:40,status:'PARTIALLY_FILLED',filledQuantity:1,remainingQuantity:1}];
+  assert.equal(r.controller.reconcile(1).kind,'PARTIALLY_FILLED');await r.controller.submit(ready.review.id,1);assert.equal(r.clicks(),1);
+  r.account.orders.items[0].status='FILLED';assert.equal(r.controller.reconcile(1).kind,'FILLED');
+});
+test('stale observations and non-one-contract additions fail before native preparation',async()=>{
+  for(const mutation of [r=>{r.account.liveUsable=false;},r=>{r.account.quotes.YES.status='stale';},r=>{r.proposal.quantity=2;},r=>{r.setTime(T+5000);}]){
+    const r=rig('BUY_MORE');mutation(r);assert.equal((await r.controller.prepare(r.proposal,1)).kind,'PAUSED');assert.equal(r.prepares(),0);
+  }
+});
+test('pause cancels an in-flight preparation and never creates a ready review',async()=>{
+  const r=rig();let release;r.onPrepare(()=>new Promise(resolve=>{release=resolve;}));
+  const pending=r.controller.prepare(r.proposal,1);r.controller.pause();release();
+  assert.equal((await pending).kind,'PAUSED');assert.equal(r.clicks(),0);
+});
+test('duplicate preparation coalesces while the original native preparation is pending',async()=>{
+  const r=rig();let release;r.onPrepare(()=>new Promise(resolve=>{release=resolve;}));
+  const pending=r.controller.prepare(r.proposal,1);
+  assert.equal((await r.controller.prepare(r.proposal,1)).kind,'PREPARING');assert.equal(r.prepares(),1);
+  release();assert.equal((await pending).kind,'REVIEW_READY');
+});
+test('a thrown submission result stays unknown and cannot be submitted again',async()=>{
+  const r=rig();r.onSubmit(()=>{throw Error('lost response');});
+  const ready=await r.controller.prepare(r.proposal,1);assert.equal((await r.controller.submit(ready.review.id,1)).kind,'UNKNOWN');
+  await r.controller.submit(ready.review.id,1);assert.equal(r.clicks(),1);
+});
+test('unresolved prior-round submission stays unknown after rollover',async()=>{
+  const r=rig(),ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
+  r.account.binding={...r.account.binding,roundKey:'next'};r.account.orders.items=[];
+  assert.equal(r.controller.reconcile(1).kind,'UNKNOWN');assert.equal(r.controller.status().review.binding.roundKey,'round');
+});
+test('cancellation needs an explicit frozen confirmation and reconciled matching order',async()=>{
+  const r=rig();r.account.orders.items=[{id:'cancel-me',action:'BUY',side:'YES',quantity:1,remainingQuantity:1,status:'PENDING'}];
+  Object.assign(r.review,{action:'CANCEL',orderId:'cancel-me',timeInForce:null,expiration:null,feesCents:0});
+  const ready=await r.controller.prepareCancel('cancel-me',1);assert.equal(ready.kind,'REVIEW_READY');assert.equal(r.clicks(),0);
+  await r.controller.submit(ready.review.id,1);assert.equal(r.clicks(),1);
+  r.account.orders.items[0].status='CANCELED';assert.equal(r.controller.reconcile(1).kind,'CANCELED');
+});
+
+for(const pendingStatus of ['PENDING','PARTIALLY_FILLED'])test(`an explicitly selected ${pendingStatus} order can be canceled after our own submission`,async()=>{
+  const r=rig(),ready=await r.controller.prepare(r.proposal,1);
+  await r.controller.submit(ready.review.id,1);
+  const item={id:'our-entry',action:'BUY',side:'YES',quantity:1,limitCents:40,status:pendingStatus,filledQuantity:0,remainingQuantity:1};
+  r.account.orders.items=[item];r.account.orders.pendingEntryQuantity=1;
+  assert.equal(r.controller.reconcile(1).kind,pendingStatus);
+  assert.equal((await r.controller.prepareCancel('unrelated',1)).kind,pendingStatus);
+  Object.assign(r.review,{action:'CANCEL',orderId:item.id,timeInForce:null,expiration:null,feesCents:0});
+  const canceled=await r.controller.prepareCancel(item.id,1);
+  assert.equal(canceled.kind,'REVIEW_READY');assert.equal(r.clicks(),1);
+  r.onSubmit(()=>{item.status='CANCELED';item.remainingQuantity=0;r.account.orders.pendingEntryQuantity=0;return {clicked:true};});
+  assert.equal((await r.controller.submit(canceled.review.id,1)).kind,'CANCELED');
+  await r.controller.submit(canceled.review.id,1);assert.equal(r.clicks(),2);
+});
+
+test('pausing cancellation review retains the pending order and unknown submission cannot be canceled',async()=>{
+  const r=rig(),ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
+  assert.equal((await r.controller.prepareCancel('our-entry',1)).kind,'UNKNOWN');
+  const item={id:'our-entry',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'PENDING',remainingQuantity:1};
+  r.account.orders.items=[item];r.account.orders.pendingEntryQuantity=1;r.controller.reconcile(1);
+  Object.assign(r.review,{action:'CANCEL',orderId:item.id,timeInForce:null,expiration:null,feesCents:0});
+  assert.equal((await r.controller.prepareCancel(item.id,1)).kind,'REVIEW_READY');
+  assert.equal(r.controller.pause().kind,'PENDING');
+  item.status='FILLED';assert.equal(r.controller.reconcile(1).kind,'FILLED');assert.equal(r.clicks(),1);
+});

@@ -35,7 +35,7 @@ test('stale original-side quotes cannot manufacture new preferred offers or scen
   assert.equal(estimate.targets.YES.observedAt,iso(T-31000));assert.equal(estimate.targets.YES.freshAtInput,false);
 });
 
-test('refreshing a formerly stale opposite quote at the same price cannot promote an old model result',async()=>{
+test('new live quotes can use a bounded as-of forecast without rewriting original quote evidence',async()=>{
   let now=T,o=PublicRecords.mergeObservations(observation('NO',T-31000),observation('YES',T));
   const history=createHistory();let calls=0;
   const s=createProviderSession({getContext:settings=>history.packet(o,{price:'$63,800.00',observedAt:iso(now)},now,settings),now:()=>now,
@@ -46,8 +46,10 @@ test('refreshing a formerly stale opposite quote at the same price cannot promot
   assert.equal(s.status().recommendation.action,'WAIT');
   now=T+1000;o=PublicRecords.mergeObservations(o,observation('NO',now));
   assert.equal(s.status().estimateValidity.inputsMatch,true);
-  assert.equal(s.status().recommendation.action,'WAIT');assert.equal(s.status().estimate.targets.NO.freshAtInput,false);
+  assert.equal(s.status().recommendation.action,'BUY NO');assert.equal(s.status().estimate.targets.NO.freshAtInput,false);
+  assert.equal(s.status().lastForecast.inputObservation.pairs.find(pair=>pair.side==='NO').observedAt,iso(T-31000));
   assert.equal(calls,1);
+  now=T+6000;assert.equal(s.status().recommendation.action,'WAIT');
 });
 
 test('same-time conflicting prices stay conflicted through merge and repeated sanitization',()=>{

@@ -5,13 +5,23 @@ const text = element => (element?.innerText || '').trim().replace(/\s+/g, ' ');
 const exact = (selector, value) => [...document.querySelectorAll(selector)]
   .filter(element => visible(element) && text(element) === value);
 let hubTabClicked = false;
+let discoveryAttempted=false;
 let recoveryAttemptCount = 0;
+const observerDocumentId=globalThis.crypto?.randomUUID?.()||String(Date.now());
+const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
 let liveEnvironment={},liveTabId=null,liveSequence=0;
 const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),readPublic:()=>liveEnvironment});
 const liveSync=ticketAdapter&&globalThis.LiveSync?.create({read:()=>ticketAdapter.read(liveTabId),write:ticketAdapter.write});
+const orderController=ticketAdapter&&globalThis.OrderController?.create({adapter:ticketAdapter});
+function privateReply(){
+  const reconciled=orderController?.reconcile(liveTabId),snapshot=ticketAdapter.read(liveTabId);
+  if(!reconciled)return {snapshot,status:liveSync.status()};
+  const {snapshot:account,...order}=reconciled;
+  return {snapshot:{...snapshot,...account,binding:{...snapshot.binding,...account.binding},ticket:snapshot.ticket},status:liveSync.status(),order};
+}
 if(liveSync){
   for(const event of ['input','change'])document.addEventListener(event,e=>{
-    if(!ticketAdapter.isWriting()&&ticketAdapter.owns(e.target))liveSync.pause('manual_edit');
+    if(!ticketAdapter.isWriting()&&ticketAdapter.owns(e.target)){liveSync.pause('manual_edit');orderController?.pause('manual_edit');}
   },true);
   document.addEventListener('click',e=>{
     const button=e.target.closest?.('button');
@@ -46,21 +56,22 @@ async function inspect() {
     const links = [...document.querySelectorAll('a[href]')]
       .filter(element => visible(element) && Market.discoveryCandidate(element.href, text(element)));
     const destinations = [...new Map(links.map(link => [new URL(link.href).pathname, link])).values()];
-    if (destinations.length === 1) {
+    if (destinations.length === 1&&!discoveryAttempted) {
       return {progress:true,discoveryUrl:destinations[0].href};
     }
     return {progress:false};
   }
 
   if (location.pathname === '/crypto/BTC') {
-    if (text(document.querySelector('h1')) !== 'Bitcoin') return;
+    if (text(document.querySelector('h1')) !== 'Bitcoin') return {spot:null};
     const values = [...document.querySelectorAll('[data-testid="PortfolioValue"] [aria-label]')]
       .filter(visible);
     const price = values[0]?.getAttribute('aria-label');
     if (values.length === 1 && /^\$[\d,]+(?:\.\d{2})?$/.test(price)) {
-      await chrome.runtime.sendMessage({type:'spot', price, observedAt:new Date().toISOString()});
+      const now=Date.now();
+      return {spot:{price,observedAt:new Date(now).toISOString(),...trackSource('BTC',price,now)}};
     }
-    return null;
+    return {spot:null,sourceHealth:trackSource('BTC',null,Date.now())};
   }
 
   if (!eventPath(location.href)) return null;
@@ -68,7 +79,7 @@ async function inspect() {
   if (!/^BTC 15 min · /.test(title)) {
     reportDiagnostics({phase:'title_guard',titleRecognized:false,windowVerified:false,termsVerified:false,
       observedSideCount:null,pairedQuoteCount:null,currentControlCount:null,selectedSide:null});
-    return title ? null : {progress:false};
+    return {progress:false};
   }
   const nodes = [...document.querySelectorAll('body *')].filter(visible);
   const leaves = nodes.filter(element => element.children.length === 0).map(text).filter(Boolean);
@@ -125,6 +136,11 @@ async function inspect() {
         observedAt,provenance:'visible-dom'});
     }
   }
+  const healthAt=Date.now(),roundIdentity=Market.roundKey(window,terms?.threshold,location.origin+location.pathname);
+  const quoteHealth=pairs.map(pair=>trackSource(roundIdentity+'|'+pair.side,JSON.stringify([pair.bid,pair.ask]),healthAt));
+  const sourceUpdate=quoteHealth.map(health=>Date.parse(health.lastSourceUpdateAt)).filter(Number.isFinite).sort((a,b)=>b-a)[0];
+  const sourceHealth={lastReadAt:new Date(healthAt).toISOString(),lastSourceUpdateAt:Number.isFinite(sourceUpdate)?new Date(sourceUpdate).toISOString():null,
+    sourceStatus:quoteHealth.some(health=>health.sourceStatus==='fresh')?'fresh':Number.isFinite(sourceUpdate)?'stale':pairs.length?'unknown':'missing'};
   const observation = {
     sourceUrl:location.origin + location.pathname,
     observedAt,
@@ -139,6 +155,7 @@ async function inspect() {
     pairs,
     selectedSide:pairs.length === 1 ? pairs[0].side : null,
     spotContext:null,
+    sourceHealth,
     unknownGaps:[
       ...(!terms ? ['Settlement rules not verified'] : []),
       'Exchange contract identifier unknown',
@@ -157,8 +174,8 @@ async function inspect() {
 }
 
 let busy = false;
-async function tick() {
-  if (busy) return;
+async function tick(request=null) {
+  if (busy) return {status:'coalesced'};
   busy = true;
   try {
     const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId']);
@@ -167,13 +184,19 @@ async function tick() {
     const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
     if (!allowed) return;
     const info = await inspect();
-    if (location.pathname === '/crypto/BTC')return;
+    const capture=(kind,value)=>({status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
+      documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
+      ...(kind==='event'?{observation:value}:{spot:value})});
+    if (location.pathname === '/crypto/BTC'){
+      if(!request&&info?.spot)void chrome.runtime.sendMessage({type:'spot',...info.spot}).catch(()=>{});
+      return capture('spot',info?.spot||null);
+    }
     if(!info){await chrome.storage.local.set({collectorReadyCommandId:null});return;}
     if(!info.observation)await chrome.storage.local.set({collectorReadyCommandId:null});
     const decision = CollectorPolicy.nextStep(state.collectorRecovery, {
       now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
-      currentControlObserved:!!info.currentControl, progress:info.progress,
+      currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
     });
     reportDiagnostics(info.diagnostics,decision.action);
     policyDelayMs = decision.delayMs;
@@ -183,14 +206,16 @@ async function tick() {
     if (!await chrome.runtime.sendMessage({type:'checkTab'})) return;
     const current = await chrome.storage.local.get(['enabled','collectorCommandId']);
     if (current.enabled !== true || current.collectorCommandId !== state.collectorCommandId) return;
-    if (info.observation) await chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId});
+    if (info.observation&&!request) void chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId}).catch(()=>{});
     if (info.discoveryControl) {hubTabClicked=true;info.discoveryControl.click();}
-    if (info.discoveryUrl) location.assign(info.discoveryUrl);
+    if (info.discoveryUrl) {discoveryAttempted=true;location.assign(info.discoveryUrl);}
     if (decision.action === 'CLICK_CURRENT') info.currentControl.click();
+    if (decision.action === 'FIND_CURRENT') location.assign('https://robinhood.com/prediction-markets');
     if (decision.action === 'RELOAD') location.reload();
     recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));
     if (['CLICK_CURRENT','RELOAD'].includes(decision.action)) reportDiagnostics(info.diagnostics,decision.action,decision.action);
     void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});
+    return capture('event',info.observation||null);
   } finally {
     busy = false;
   }
@@ -204,6 +229,7 @@ let lastVerifiedWindow = null;
 let lastPolicyStatus = null;
 let lastCycleAt = -Infinity;
 let contextAlive = true;
+let coordinatedUntil=0;
 function stopInvalidatedContext() {
   contextAlive = false; enabled = false;
   if (timer !== null) clearTimeout(timer);
@@ -219,7 +245,7 @@ async function handleCollectionError(error) {
 }
 function schedule() {
   if (timer !== null) clearTimeout(timer);
-  timer = enabled && contextAlive ? setTimeout(cycle, policyDelayMs || interval * 1000) : null;
+  timer = enabled && contextAlive ? setTimeout(cycle,Math.max(policyDelayMs||interval*1000,coordinatedUntil-Date.now())) : null;
 }
 async function cycle(external = false) {
   if (!contextAlive) return {status:'context_invalidated'};
@@ -250,8 +276,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
   for(const [key,value]of Object.entries(changes))liveEnvironment[key]=value.newValue;
   if(liveSync){
     if(changes.liveSyncEnabled)liveSync.setEnabled(changes.liveSyncEnabled.newValue===true);
+    if(changes.jevRunning?.newValue===false)liveSync.pause('jev_paused');
     if(changes.enabled?.newValue===false||changes.collectorCommandId||changes.strengthThreshold)liveSync.pause('observation_or_settings_changed');
     liveSync.inspect();
+  }
+  if(orderController && (changes.enabled?.newValue===false||changes.collectorCommandId||changes.jevRunning?.newValue===false
+    ||changes.observation?.oldValue?.roundKey&&changes.observation.oldValue.roundKey!==changes.observation.newValue?.roundKey)){
+    orderController.pause('observation_or_session_changed');
   }
   if (changes.collectorRecovery && changes.collectorRecovery.newValue === undefined && enabled) {
     lastPolicyStatus = null; policyDelayMs = null; lastCycleAt = -Infinity;
@@ -278,28 +309,52 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 chrome.runtime.onMessage?.addListener((message,sender,reply)=>{
+  if(sender.id===chrome.runtime.id&&message.type==='catchUp'){
+    lastCycleAt=-Infinity;
+    cycle(true).then(result=>reply(result||{status:'completed'}),()=>reply({status:'unavailable'}));return true;
+  }
+  if(sender.id===chrome.runtime.id&&message.type==='capturePair'){
+    if(typeof message.generation!=='string'||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return false;
+    coordinatedUntil=Date.now()+5000;
+    if(timer!==null)clearTimeout(timer);timer=null;
+    tick(message).then(reply,error=>handleCollectionError(error).then(reply)).finally(schedule);
+    return true;
+  }
   if(sender.id===chrome.runtime.id&&message.type==='privateTicket'&&liveSync){
     const event=message.event;
-    if(!['READ','ARM','UPDATE','PAUSE','OFF','CANCEL'].includes(event))return false;
+    if(!['READ','ARM','UPDATE','PAUSE','OFF','CANCEL','PREPARE','COMMIT','PREPARE_CANCEL'].includes(event))return false;
     const mutation=event!=='READ',sequence=message.commandId,generation=liveSync.status().generation;
     if(event==='CANCEL'){
-      if(Number.isSafeInteger(sequence)&&sequence>=liveSequence){liveSequence=sequence;liveSync.pause('request_timeout');}
-      reply({status:liveSync.status()});return false;
+      if(Number.isSafeInteger(sequence)&&sequence>=liveSequence){liveSequence=sequence;liveSync.pause('request_timeout');orderController?.pause('request_timeout');}
+      reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;
     }
     if(mutation){if(!Number.isSafeInteger(sequence)||sequence<=liveSequence){reply({status:liveSync.status()});return false;}liveSequence=sequence;}
     if(event==='PAUSE'||event==='OFF'){
       if(event==='OFF')liveSync.setEnabled(false);else liveSync.pause('user_pause');
-      reply({status:liveSync.status()});return false;
+      orderController?.pause('user_pause');
+      reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;
     }
-    Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold'])).then(env=>{
+    Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold','jevRunning'])).then(async env=>{
       if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&event!=='READ')return {status:liveSync.status()};
       if(!Number.isFinite(message.expiresAt)||Date.now()>=message.expiresAt)return {status:liveSync.pause('request_expired')};
       liveEnvironment=env;liveTabId=message.tabId;liveSync.setEnabled(env.liveSyncEnabled===true);
+      if(['PREPARE','COMMIT','PREPARE_CANCEL'].includes(event)){
+        if(!orderController||env.enabled!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'observer_or_controller_unavailable'}};
+        if(event==='PREPARE'&&message.proposal?.action!=='CLOSE'&&env.jevRunning!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'jev_paused'}};
+        liveSync.pause('manual_order_review');
+        const deadline=setTimeout(()=>orderController.pause('request_expired'),Math.max(0,message.expiresAt-Date.now()));
+        try{
+          if(event==='PREPARE')await orderController.prepare(message.proposal,liveTabId);
+          else if(event==='PREPARE_CANCEL')await orderController.prepareCancel(message.orderId,liveTabId);
+          else await orderController.submit(message.reviewId,liveTabId);
+          return privateReply();
+        }finally{clearTimeout(deadline);}
+      }
       if(event==='ARM')liveSync.arm(message.proposal,message.expiresAt);
       else if(event==='UPDATE')liveSync.update(message.proposal,message.expiresAt);
       else liveSync.inspect();
-      return {snapshot:ticketAdapter.read(liveTabId),status:liveSync.status()};
-    }).then(reply,()=>reply({status:liveSync.pause('context_unavailable')}));
+      return privateReply();
+    }).then(reply,()=>{orderController?.pause('context_unavailable');reply({status:liveSync.pause('context_unavailable'),...(orderController?{order:orderController.status()}:{})});});
     return true;
   }
   if (sender.id !== chrome.runtime.id || message.type !== 'collectNow') return false;

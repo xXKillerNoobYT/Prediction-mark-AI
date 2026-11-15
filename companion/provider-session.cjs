@@ -4,9 +4,14 @@ const {validState,validSettings} = require('./provider-state-store.cjs');
 const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
-const {inputExpiryMs,quoteStatuses} = require('../extension/public-records.js');
+const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout}) {
+function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false}) {
+  const readContext=settings=>{
+    const packet=getContext(settings);
+    return requireLive ? {...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
+      missing:packet.current?.liveMissing||packet.current?.missing||[]}} : packet;
+  };
   let key = '';
   let running = false;
   let generation = 0;
@@ -28,7 +33,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   }
   let lastForecast = null;
   let calls = 0, discarded = 0, cost = 0;
-  let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:5};
+  let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
   let coverageStartedAt = new Date(now()).toISOString();
@@ -39,12 +44,13 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       const saved = stateStore.load();
       if (saved !== null) {
         if (!validState(saved) || (saved.coverageStartedAt !== null && Date.parse(saved.coverageStartedAt) > now())) throw Error('invalid state');
-        if (saved.version === 2 && ['active','completed'].includes(saved.analysisSession.phase)) {
+        if (saved.version >= 2 && ['active','completed'].includes(saved.analysisSession.phase)) {
           const anchor = Date.parse(saved.analysisSession.anchorStart);
           if (anchor > now() || (saved.analysisSession.phase === 'completed' && anchor + 900000 > now())) throw Error('invalid state');
         }
-        settings = {...saved.settings,roundLimit:saved.settings.roundLimit ?? 5};
-        if (saved.version===2) analysisSession = {...saved.analysisSession};
+        settings = {...saved.settings,roundLimit:saved.version<3?0:saved.settings.roundLimit};
+        if (saved.version>=2) analysisSession = {...saved.analysisSession};
+        if (saved.version<3 && analysisSession.phase==='completed') analysisSession={phase:'idle',anchorStart:null,firstPartial:false};
         calls = saved.calls; discarded = saved.discarded;
         cost = saved.reportedCost; coverageStartedAt = saved.coverageStartedAt;
       }
@@ -53,7 +59,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   function persist() {
     if (!stateStore?.supported || persistenceBlocked) return;
     try {
-      stateStore.save({version:2,settings:{...settings},calls,discarded,reportedCost:cost,coverageStartedAt,analysisSession:{...analysisSession}});
+      stateStore.save({version:3,settings:{...settings},calls,discarded,reportedCost:cost,coverageStartedAt,analysisSession:{...analysisSession}});
       persistence = {available:true,reason:'saved'};
     } catch { persistence = {available:false,reason:'save_failed'}; }
   }
@@ -121,7 +127,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       cooldownRemainingMs:Math.max(0, IMAGE_TTL_MS - (now() - lastImageAt))};
   }
   function acceptImage(body) {
-    const packet = getContext(settings);
+    const packet = readContext(settings);
     currentImage(packet);
     if (!eligibleImageContext(packet)) throw Error('image capture not requested');
     if (busy || now() - lastImageAt < IMAGE_TTL_MS) throw Error('image capture cooldown');
@@ -134,7 +140,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     return status();
   }
   function reconcileContext() {
-    try { currentImage(getContext(settings)); }
+    try { currentImage(readContext(settings)); }
     catch { if (image || captureGrant) { cancel(); imageReason = 'Current context unavailable; capture discarded'; } }
   }
   function command(body) {
@@ -190,26 +196,24 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   }
   function status() {
     let current = null;
-    try { current = getContext(settings); } catch {}
+    try { current = readContext(settings); } catch {}
     const sessionStatus = reconcileSession(current);
     const screenshot = screenshotStatus(current);
     const valid = running && ['running','requesting'].includes(state) && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
-      && fingerprint(current) === lastForecast.forecast.inputFingerprint
+      && contractFingerprint(current.current.observation) === lastForecast.forecast.contractFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
-    const originalQuotePacket=valid ? {...current,current:{...current.current,
-      observation:lastForecast.forecast.inputObservation,
-      quoteStatus:quoteStatuses(lastForecast.forecast.inputObservation,now())}} : current;
-    const eligibleRecommendation = valid ? recommendation(lastForecast.result,originalQuotePacket,
+    const eligibleRecommendation = valid ? recommendation(lastForecast.result,current,
       getEligibility(current.current.observation.roundKey)) : null;
     const estimate = buildEstimate(lastForecast?.forecast);
     const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
     const inputsMatch = !!(sameRound && fingerprint(current) === lastForecast.forecast.inputFingerprint);
+    const termsMatch = !!(sameRound && contractFingerprint(current.current.observation)===lastForecast.forecast.contractFingerprint);
     const expired = !!(estimate && now() >= Date.parse(estimate.expiresAt));
     const reasonCodes = [
       ...(!estimate ? ['no_estimate'] : []),...(!running || !key ? ['provider_stopped'] : []),
       ...(!current || state === 'provider_unavailable' ? ['provider_unavailable'] : []),
-      ...(estimate && !sameRound ? ['round_changed'] : []),...(sameRound && !inputsMatch ? ['inputs_changed'] : []),
+      ...(estimate && !sameRound ? ['round_changed'] : []),...(sameRound && !termsMatch ? ['terms_changed'] : []),
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
     ];
@@ -219,7 +223,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
       estimate,estimateValidity:{forecastCurrent:!!valid,eligible:!!eligibleRecommendation?.action?.startsWith('BUY '),
-        sameRound,inputsMatch,expired,reasonCodes:[...new Set(reasonCodes)]},
+        sameRound,inputsMatch,termsMatch,expired,asOfEstimate:true,reasonCodes:[...new Set(reasonCodes)]},
       screenshot,
       incompleteScans:current?.incompleteScans || null,
       contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null};
@@ -227,7 +231,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   async function tick() {
     if (!running || !key) return {status:'not_started'};
     if (busy) return {status:'busy'};
-    const packet = getContext(settings);
+    const packet = readContext(settings);
     reconcileSession(packet);
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
@@ -247,6 +251,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     }
     const token = generation;
     const signature = fingerprint(packet);
+    const contractSignature=contractFingerprint(observation);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
     busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey; calls++; persist();
@@ -255,19 +260,19 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     try {
       const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage);
       cost += result.cost;
-      const current = getContext(settings);
+      const current = readContext(settings);
       currentImage(current);
       if (token !== generation || !running || now() >= expiry || (!current.current.usable && !researchOnly)
         || (researchOnly && !eligibleImageContext(current))
         || current.current.observation?.roundKey !== observation.roundKey
-        || fingerprint(current) !== signature) {
+        || contractFingerprint(current.current.observation) !== contractSignature) {
         discarded++; return {status:'discarded'};
       }
       const at = new Date(now()).toISOString();
       const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
         actionConfidence:result.confidence, strength:result.strength, model:result.model,
         inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
-        inputHash, inputFingerprint:signature, inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
+        inputHash, inputFingerprint:signature,contractFingerprint:contractSignature,inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
         expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey)),
         ...(attachedImage ? {image:{...attachedImage.metadata},researchOnly} : {})};
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');

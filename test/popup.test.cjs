@@ -11,10 +11,20 @@ function deferred() {
   let resolve;
   return {promise:new Promise(done => { resolve = done; }), resolve:() => resolve()};
 }
+function freshSource(at) {
+  return {lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+}
+function pairedObservation(value,at=value.observedAt) {
+  return {...value,sourceHealth:freshSource(at),acquisition:{status:'paired',generation:'fixture',cycleId:1,
+    capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}};
+}
+function spotObservation(at,price='$63,800.00') {
+  return {price,observedAt:at,...freshSource(at)};
+}
 function observation() {
-  return {sourceUrl:'https://robinhood.com/events/popup-fixture', observedAt:'2026-11-14T23:34:00Z',
+  return pairedObservation({sourceUrl:'https://robinhood.com/events/popup-fixture', observedAt:'2026-11-14T23:34:00Z',
     title:'BTC 15 min · 6:30–6:45 PM EST', window:{start:'2026-11-14T23:30:00Z', end:'2026-11-14T23:45:00Z'},
-    pairs:[{side:'NO', threshold:'63,713.28', condition:'or above', bid:65, ask:66}]};
+    pairs:[{side:'NO', threshold:'63,713.28', condition:'or above', bid:65, ask:66}]});
 }
 async function harness(options = {}) {
   const html = fs.readFileSync(require.resolve('../extension/' + (options.settings ? 'settings.html' : options.panel ? 'sidepanel.html' : 'popup.html')), 'utf8');
@@ -29,10 +39,11 @@ async function harness(options = {}) {
   const state = {collectorCommandId:1,collectorReadyCommandId:1,...options.state};
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
-  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [];
+  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[];
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
   let privatePhase='OFF';
+  let privateOrder={kind:'IDLE'};
   const changes = [];
   const listeners = [];
   const tabs = new Map();
@@ -45,10 +56,19 @@ async function harness(options = {}) {
     runtime:{id:'fixture',getURL:page=>'chrome-extension://fixture/'+page,
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
-        panelMessages.push(message);if(options.hangingPanel&&message.type==='panelTick')return new Promise(()=>{});
+        panelMessages.push(message);
         if(message.type==='privateTicket'&&options.privateSnapshot){
-          if(message.event==='PAUSE')privatePhase='PAUSED';if(message.event==='ARM')privatePhase='SYNCING';
-          return {snapshot:options.privateSnapshot,status:{kind:privatePhase}};
+          if(message.event==='PAUSE'){privatePhase='PAUSED';privateOrder={kind:'PAUSED'};}
+          if(message.event==='PREPARE') {
+            privateOrder={kind:'REVIEW_READY',review:{id:'fixture-review',action:message.proposal.action,side:message.proposal.side,
+              quantity:message.proposal.quantity,limitCents:message.proposal.limits.recommendedCents,feesCents:2,
+              timeInForce:'Good till date',expiration:'2026-11-14T23:44:00Z',binding:options.privateSnapshot.binding}};
+          }
+          if(message.event==='COMMIT') {
+            if(options.commitGate)await options.commitGate.promise;
+            privateOrder=options.commitOutcome||{kind:'SUBMITTED',reason:'order_pending'};
+          }
+          return {snapshot:options.privateSnapshot,status:{kind:privatePhase},order:privateOrder};
         }
         return {status:'requested'};
       }},
@@ -76,6 +96,7 @@ async function harness(options = {}) {
   };
   const fetch = async (url, config = {}) => {
     if (url.endsWith('/snapshot')) {
+      snapshotReads.push(now);
       if (options.offlineSnapshot) throw Error('offline');
       return new Response(JSON.stringify({
       logDestination:'/original/Prediction-mark-AI/runtime/records.jsonl', logStatus:'recording',
@@ -143,7 +164,7 @@ async function harness(options = {}) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
     updateProviderSettings(value){mockProvider={...mockProvider,settings:{...mockProvider.settings,...value}};},
     fireTimeout(delay){for(const [id,timer]of timeouts)if(timer.delay===delay){timeouts.delete(id);timer.callback();return true;}return false;},
@@ -219,7 +240,7 @@ test('actual popup fallback download labels last twenty snapshots only', async (
   assert.equal(metadata.snapshotLimit, 20);
   assert.match(f.elements.get('exportStatus').textContent, /not a full session/);
   const manifest = JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab']);
+  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab', 'alarms']);
 });
 
 test('saved Recording is a last-write report when current companion fetch fails', async () => {
@@ -230,15 +251,15 @@ test('saved Recording is a last-write report when current companion fetch fails'
   assert.match(f.elements.get('logDestination').textContent, /resolved destination unverified/);
 });
 
-test('render independently expires cached BUY and hides it on changed local data or failed connectivity',async()=>{
+test('render retains a contract-matched forecast across spot changes and hides it on expiry or failed connectivity',async()=>{
   const at=Date.parse('2026-11-14T23:34:00Z');const o=observation();
   const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
   o.terms=Market.parseAbout(about,o.title,null);
-  const spot={price:'$63,800.00',observedAt:o.observedAt};
+  const spot=spotObservation(o.observedAt);
   const clean=PublicRecords.sanitizeObservation(o);
   const providerStatus={configured:true,running:true,state:'running',recommendation:{action:'BUY NO',strength:8,limitCents:85},
     lastForecast:{kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',strength:8,
-      inputObservation:{...clean,spotContext:spot},roundKey:clean.roundKey,inputFingerprint:PublicRecords.marketFingerprint(clean,spot),
+      inputObservation:{...clean,spotContext:spot},roundKey:clean.roundKey,contractFingerprint:PublicRecords.contractFingerprint(clean),inputFingerprint:PublicRecords.marketFingerprint(clean,spot),
       expiresAt:'2026-11-14T23:34:30Z',inputAsOf:o.observedAt,probabilityYes:.1}};
   const options={now:at,state:{observation:o,spot,enabled:true},providerStatus};
   const f=await harness(options);
@@ -248,7 +269,7 @@ test('render independently expires cached BUY and hides it on changed local data
   assert.equal(f.elements.get('recommendationCard').style.order,'0');
   assert.equal(f.elements.get('strengthMeter').value,8);
   await f.setStorage({spot:{...spot,price:'$63,700.00'}});
-  assert.match(f.elements.get('signal').textContent,/WAIT/);
+  assert.match(f.elements.get('signal').textContent,/BUY NO/);
   await f.setStorage({spot});f.setNow(at+31000);f.render();
   assert.match(f.elements.get('signal').textContent,/WAIT/);
   f.setNow(at);options.offlineSnapshot=true;await f.setStorage({logStatus:'Recording'});await f.flush();
@@ -269,7 +290,8 @@ test('settings key save clears password without storage or model request; settin
   assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.modelTicks(),0);assert.equal(f.intervals.length,0);
   const panel=await harness({panel:true,now:estimateFixture().now,state:estimateFixture().state,providerStatus:{configured:true,running:true,state:'running'}});
   panel.render();await panel.flush();
-  assert.equal(panel.panelMessages[0].type,'panelTick');assert.equal(panel.modelTicks(),1);
+  assert.equal(panel.panelMessages.some(m=>m.type==='panelTick'),false);assert.equal(panel.modelTicks(),0);
+  assert.ok(panel.snapshotReads.length>=2,'visible panel refreshes status without scheduling acquisition or Jev');
   await f.click('stopJev');f.render();await f.flush();assert.equal(f.modelTicks(),0);
 });
 
@@ -342,37 +364,42 @@ test('a delayed Settings command shows its successful session readback without s
   assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.intervals.length,0);
 });
 
-test('shortening Jev cadence uses time since the last request instead of waiting out the previous interval',async()=>{
+test('changing Jev cadence refreshes panel configuration without panel-driven provider requests',async()=>{
   const t=Date.parse('2026-11-14T23:34:00Z');
   const f=await harness({panel:true,now:t,state:estimateFixture().state,providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
-  f.render();await f.flush();assert.equal(f.modelTicks(),1);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
   f.setNow(t+6000);f.updateProviderSettings({intervalSeconds:5});
   await f.setStorage({logStatus:'Recording'});await f.flush();
-  f.render();await f.flush();assert.equal(f.modelTicks(),2);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  assert.equal(f.elements.get('providerInterval').value,5);
+  assert.equal(f.panelMessages.some(m=>m.type==='panelTick'),false);
 });
 
-test('a newly verified round refreshes running Jev immediately without starting a paused Jev',async()=>{
+test('a newly verified round refreshes panel status without scheduling Jev or starting a paused provider',async()=>{
   const fixture=estimateFixture(),at=Date.parse('2026-11-14T23:44:58Z');
   const f=await harness({panel:true,now:at,state:fixture.state,providerStatus:{configured:true,running:true,settings:{intervalSeconds:60}}});
-  f.render();await f.flush();assert.equal(f.modelTicks(),1);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
   const o=fixture.state.observation,terms=Market.parseAbout(o.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
     .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If '),'BTC 15 min · 6:45–7:00 PM EST',null);
-  const next={...o,title:'BTC 15 min · 6:45–7:00 PM EST',terms,window:terms.window,observedAt:'2026-11-14T23:45:01Z'};
-  f.setNow(at+3000);await f.setStorage({observation:{...next,terms:null}});f.render();await f.flush();assert.equal(f.modelTicks(),1);
-  await f.setStorage({observation:next});f.render();await f.flush();assert.equal(f.modelTicks(),2);
-  f.render();await f.flush();assert.equal(f.modelTicks(),2);
-  await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),2);
+  const next=pairedObservation({...o,title:'BTC 15 min · 6:45–7:00 PM EST',terms,window:terms.window,observedAt:'2026-11-14T23:45:01Z',
+    pairs:o.pairs.map(pair=>({...pair,observedAt:'2026-11-14T23:45:01Z'}))});
+  f.setNow(at+3000);await f.setStorage({observation:{...next,terms:null}});f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  await f.setStorage({observation:next,spot:spotObservation(next.observedAt)});f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  assert.match(f.elements.get('observationStatus').textContent,/^fresh · /);
+  await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  assert.equal(f.state.enabled,true);assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
 });
 
 function estimateFixture() {
   const now=Date.parse('2026-11-14T23:34:00Z'),o=observation();
   const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
   o.terms=Market.parseAbout(about,o.title,null);o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid:89,ask:90}];
-  const spot={price:'$63,800.00',observedAt:o.observedAt},clean=PublicRecords.sanitizeObservation(o);
+  const spot=spotObservation(o.observedAt),clean=PublicRecords.sanitizeObservation(o);
   const lastForecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',strength:6,probabilityYes:.64,
-    roundKey:clean.roundKey,inputFingerprint:PublicRecords.marketFingerprint(clean,spot),inputAsOf:o.observedAt,
+    roundKey:clean.roundKey,contractFingerprint:PublicRecords.contractFingerprint(clean),inputFingerprint:PublicRecords.marketFingerprint(clean,spot),inputAsOf:o.observedAt,
     inputObservation:{...clean,spotContext:spot},expiresAt:'2026-11-14T23:34:30Z',recommendation:{action:'WAIT',side:null}};
-  return {now,state:{enabled:true,observation:o,spot},providerStatus:{configured:true,running:true,state:'running',lastForecast,
+  return {now,state:{enabled:true,observation:clean,spot},providerStatus:{configured:true,running:true,state:'running',lastForecast,
     recommendation:{action:'WAIT',strength:6,limitCents:null}}};
 }
 
@@ -382,7 +409,7 @@ test('last estimate keeps its three original targets across changed inputs, expi
   assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');
   assert.match(f.elements.get('estimateQuote').textContent,/-28¢/);assert.match(f.elements.get('estimateState').textContent,/ask above maximum/);
   await f.setStorage({spot:{...options.state.spot,price:'$63,900.00'}});
-  assert.match(f.elements.get('estimateState').textContent,/inputs changed/);
+  assert.doesNotMatch(f.elements.get('estimateState').textContent,/contract terms changed|inputs changed/);
   assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('recommendationCard').style.order,'0');
   f.setNow(options.now+31000);f.render();assert.match(f.elements.get('estimateState').textContent,/expired/);
   assert.equal(f.elements.get('yesRecommended').textContent,'58¢');assert.match(f.elements.get('proposalStatus').textContent,/historical/);
@@ -537,13 +564,13 @@ test('current tiles prefer actual quotes until exactly five seconds then repaint
   assert.equal(f.state.observation.pairs.find(q=>q.side==='NO').observedAt,new Date(now-4999).toISOString());
 });
 
-test('a nonreplying panel bridge times out without permanently blocking status refresh or the next check',async()=>{
-  const f=await harness({panel:true,hangingPanel:true,state:{enabled:true}});
-  f.render();await f.flush();assert.equal(f.panelMessages.length,1);
-  assert.equal(f.fireTimeout(4500),true);await f.flush();
-  assert.match(f.elements.get('bridgeStatus').textContent,/Tab check timed out/);
-  f.render();await f.flush();assert.equal(f.panelMessages.length,2);
-  f.fireTimeout(4500);await f.flush();assert.equal(f.modelTicks(),0);
+test('passive panel refresh never waits on the former collection bridge or dispatches provider ticks',async()=>{
+  const f=await harness({panel:true,state:{enabled:true}});
+  const initial=f.snapshotReads.length;
+  for(let i=0;i<3;i++){f.render();await f.flush();}
+  assert.equal(f.snapshotReads.length,initial+3);
+  assert.equal(f.panelMessages.some(m=>m.type==='panelTick'),false);
+  assert.equal(f.fireTimeout(4500),false);assert.equal(f.modelTicks(),0);
 });
 
 test('pending overview observation actions ignore repeated toggles and preserve recovery attempts on restart',async()=>{
@@ -568,7 +595,8 @@ test('resume finds the current market before accepting a cached recommendation o
   assert.equal(f.elements.get('recommendationTitle').textContent,'Finding current market');
   assert.equal(f.modelTicks(),0);
   await f.setStorage({collectorReadyCommandId:f.state.collectorCommandId});f.render();await f.flush();
-  assert.equal(f.modelTicks(),1);
+  assert.equal(f.modelTicks(),0);
+  assert.notEqual(f.elements.get('observationStatus').textContent,'Finding current market');
   await f.click('toggleObservations');assert.equal(f.state.enabled,false);
 });
 
@@ -673,20 +701,20 @@ function privateFixture(f){
   return {observedAt:new Date(f.now).toISOString(),binding:{tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:o.roundKey,sourceUrl:o.sourceUrl,side:'YES',mode:'BUY'},
     position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0},ticket:{verified:true,stage:'ENTRY'}};
 }
-test('selecting another ineligible side revokes a prior arm before reading the new proposal',async()=>{
+test('selecting another ineligible side revokes a prior review before reading the new proposal',async()=>{
   const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
-  await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='ARM').length,1);
+  await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
   assert.equal(f.elements.get('yesActionStrength').textContent,'8');assert.equal(f.elements.get('noActionStrength').textContent,'1');
   await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
   assert.equal(messages.at(-2).event,'PAUSE');assert.equal(messages.at(-1).event,'READ');
-  assert.equal(messages.filter(m=>m.event==='ARM').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
+  assert.equal(messages.filter(m=>m.event==='PREPARE').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
 });
-test('a pending Jev Stop cannot re-arm a candidate and unavailable gauges do not announce numeric strength',async()=>{
+test('a pending Jev Stop cannot prepare another candidate and unavailable gauges do not announce numeric strength',async()=>{
   const fixture=candidateFixture('YES'),providerStopGate=deferred();fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),providerStopGate});
   await f.click('yesSelectBUY');const stopping=f.click('toggleJev');await f.flush();await f.click('yesSelectBUY');
-  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='ARM').length,1);
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);providerStopGate.resolve();await stopping;
   const empty=await harness({proposals:true});assert.equal(empty.elements.get('yesStrengthGauge').attributes['aria-valuenow'],undefined);
   assert.equal(empty.elements.get('yesStrengthGauge').attributes['aria-valuetext'],'Unavailable');
@@ -695,7 +723,7 @@ test('observer header compares fresh spot with the current target while Jev is s
   const fixture=estimateFixture(),f=await harness({...fixture,providerStatus:{configured:true,running:false,reportedCost:.10000000000000002}});
   assert.equal(f.elements.get('headerPriceComparison').attributes['data-relation'],'above');assert.match(f.elements.get('headerRelation').textContent,/Above target/);
   assert.equal(f.elements.get('usageCost').textContent,'$0.10');
-  await f.setStorage({spot:{price:'$63,713.28',observedAt:fixture.state.spot.observedAt}});assert.equal(f.elements.get('headerRelation').textContent,'At target');
+  await f.setStorage({spot:spotObservation(fixture.state.spot.observedAt,'$63,713.28')});assert.equal(f.elements.get('headerRelation').textContent,'At target');
   f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('headerPriceComparison').attributes['data-relation'],'unknown');
 });
 
@@ -706,7 +734,7 @@ test('a selected eligible CLOSE has its own sell limit and strength despite an e
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus:{state:'filled',hold:true}});
   await f.click('yesSelectCLOSE');assert.equal(f.elements.get('recommendationTitle').textContent,'CLOSE YES');
   assert.match(f.elements.get('signal').textContent,/sell limit 40¢.*8\/10/);
-  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='ARM').at(-1).proposal.mode,'CLOSE');
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').at(-1).proposal.mode,'CLOSE');
   await f.click('yesSelectHOLD');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket').at(-2).event,'PAUSE');
   assert.equal(f.elements.get('recommendationTitle').textContent,'HOLD YES');
 });
@@ -717,4 +745,87 @@ test('navigation invalidates current quote columns until the new round verifies 
   assert.equal(f.elements.get('yesAsk').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
   assert.match(f.elements.get('yesQuoteStatus').textContent,/Refreshing current market/);
   assert.equal(f.elements.get('yesRecommended').textContent,'58¢');
+});
+
+test('manual entry requires selection then a separate exact-review submission, with no submit from render or refresh',async()=>{
+  const fixture=candidateFixture('YES'),commitGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate});
+  const events=()=>f.panelMessages.filter(m=>m.type==='privateTicket');
+  f.render();await f.flush();
+  assert.equal(events().some(m=>['PREPARE','COMMIT','ARM'].includes(m.event)),false);
+  assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  await f.click('yesSelectBUY');
+  assert.deepEqual(events().slice(-3).map(m=>m.event),['PAUSE','READ','PREPARE']);
+  assert.equal(events().at(-1).proposal.side,'YES');assert.equal(events().at(-1).proposal.quantity,1);
+  assert.equal(f.elements.get('manualOrderStatus').textContent,'REVIEW READY');
+  assert.match(f.elements.get('manualReviewTerms').textContent,/BUY YES · 1 contracts/);
+  assert.match(f.elements.get('manualReviewTerms').textContent,/BTC 15 min · 6:30–6:45 PM EST · Target \$63,713\.28/);
+  assert.match(f.elements.get('manualReviewTerms').textContent,/Fees \$0\.02/);
+  assert.match(f.elements.get('manualReviewTerms').textContent,/Good till date/);
+  assert.equal(f.elements.get('submitManualOrder').disabled,false);
+  for(let i=0;i<3;i++){f.render();await f.flush();}
+  await f.setStorage({logStatus:'Recording'});await f.flush();
+  assert.equal(events().filter(m=>m.event==='PREPARE').length,1);
+  assert.equal(events().filter(m=>m.event==='COMMIT').length,0);
+  const submitting=f.click('submitManualOrder');await f.flush();
+  await f.click('submitManualOrder');f.render();await f.flush();
+  assert.equal(events().filter(m=>m.event==='COMMIT').length,1);
+  assert.equal(events().at(-1).reviewId,'fixture-review');
+  assert.equal(events().at(-1).proposal,undefined,'commit references only the exact prepared review');
+  assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  commitGate.resolve();await submitting;
+  assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
+  assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  assert.match(f.elements.get('positionStatus').textContent,/No matching position/,'submission does not invent a fill');
+});
+
+test('unknown submission outcomes remain visible and are never replayed by refresh or a second submit click',async()=>{
+  const fixture=candidateFixture('YES');
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    commitOutcome:{kind:'UNKNOWN',reason:'submission_outcome_unconfirmed'}});
+  await f.click('yesSelectBUY');await f.click('submitManualOrder');
+  for(let i=0;i<3;i++){f.render();await f.flush();await f.click('submitManualOrder');}
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN.*submission outcome unconfirmed/);
+  assert.equal(f.elements.get('submitManualOrder').disabled,true);
+});
+
+test('pausing Jev preserves observation updates and permits a fresh manual close without an active forecast',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  snapshot.orders.filledEntryQuantity=2;
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus:{state:'filled',hold:true}});
+  await f.click('toggleJev');assert.equal(f.state.enabled,true);
+  assert.equal(f.commands.some(command=>command.active===false),false);
+  const at=new Date(fixture.now+1000).toISOString();f.setNow(fixture.now+1000);
+  const updated=pairedObservation({...fixture.state.observation,observedAt:at});
+  await f.setStorage({observation:updated,spot:spotObservation(at,'$63,810.00')});
+  snapshot.observedAt=at;f.render();await f.flush();
+  assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
+  assert.match(f.elements.get('sourceHealth').textContent,/Fresh paired data/);
+  assert.equal(f.elements.get('yesSelectBUY_MORE').disabled,true);
+  assert.equal(f.elements.get('yesSelectCLOSE').disabled,false);
+  await f.click('yesSelectCLOSE');
+  const prepared=f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE');
+  assert.equal(prepared.length,1);assert.equal(prepared[0].proposal.mode,'CLOSE');
+  assert.equal(prepared[0].proposal.quantity,2);
+  assert.equal(f.elements.get('manualOrderStatus').textContent,'REVIEW READY');
+  assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
+  assert.equal(f.modelTicks(),0);
+});
+
+test('recent timestamps alone cannot enable a manual entry without paired live source evidence',async()=>{
+  for(const missing of ['pair','event-source','spot-source']) {
+    const fixture=candidateFixture('YES');
+    if(missing==='pair')delete fixture.state.observation.acquisition;
+    if(missing==='event-source')fixture.state.observation.sourceHealth={...freshSource(fixture.state.observation.observedAt),sourceStatus:'unknown',lastSourceUpdateAt:null};
+    if(missing==='spot-source')fixture.state.spot={...fixture.state.spot,lastSourceUpdateAt:new Date(fixture.now-5000).toISOString()};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true,missing);
+    await f.click('yesSelectBUY');
+    assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,missing);
+    assert.match(f.elements.get('manualOrderStatus').textContent,/live inputs unavailable/);
+  }
 });

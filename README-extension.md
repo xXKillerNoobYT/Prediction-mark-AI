@@ -1,5 +1,23 @@
 # Run the BTC observer and local exports
 
+## Current 0.0.5 completion candidate
+
+Run `PMAI-005-IMPLEMENT-20261115` adds the background observer and manual order workflow. The sections below this one are historical checkpoints and may describe superseded behavior.
+
+- The local companion drives a one-second WebSocket collection cycle while Edge and the computer are awake. The two owned tabs are read concurrently without activation. Each accepted pair carries a connection generation, cycle, read times, source-change times and a bounded skew. A reread alone does not prove that either page is updating. Missing, stale or unproven source data blocks entry preparation.
+- Contract windows are verified against the system clock in UTC using the displayed Eastern time and About terms. Rollover waits five seconds after cutoff, uses the observed current-event control, and attempts current-market discovery after two minutes behind. Recovery has a persisted three-reload budget with backoff; **Catch up** does not erase that budget.
+- **Pause Jev** pauses recommendations and invalidates an unsubmitted review while observation continues. **Stop observations** stops both. The default analysis session runs until paused. A forecast remains an explicitly dated estimate for its original bounded lifetime; current quotes change action values without rewriting its original inputs.
+- Selecting Buy, Buy more or Close prepares and reads back the native review. The second, explicit **Submit order** click validates that exact review before one native submission. Buy and Buy more add one contract. Close uses the available confirmed quantity minus pending reservations. Unknown submission outcomes block replay. Cancellation also requires its own review and confirmation. Unsupported native markup blocks the action.
+- Confirmed holdings show Buy more, Close and Hold together. Ratings and model probabilities remain uncalibrated. Close proceeds are conditional on execution; net profit/loss remains unknown without verified entry basis and actual fees. No displayed exit is a guaranteed fill or guaranteed profit.
+- Position, order and review information remains in memory and is excluded from public logs, exports and model packets. Navigation retains unresolved order intent in the extension worker; an extension/browser restart loses that memory and requires fresh account reconciliation.
+- A full machine log rolls forward to numbered 10 MiB segments without changing or deleting earlier files. There are at most 32 additional segments per machine. Archive loading remains bounded to 32 MiB and reports omitted history; capacity exhaustion is visible and stops recording. This is bounded retention, not unlimited storage.
+
+Install dependencies with `npm ci`. For offline browser checks, set `PLAYWRIGHT_BROWSERS_PATH` to the repository's `.test-browsers` directory and run `npx playwright install chromium`, then `npm run check`. The check runs syntax and all tests and rejects skipped browser cases. `npm start` runs the companion using the existing local extension-ID configuration; no key belongs in a shell command or repository file.
+
+Full auto trading, multi-market operation and new loss controls remain outside 0.0.5. Installed Edge compatibility, sustained hidden-tab operation and four consecutive live quarter-hour transitions require separate acceptance. Offline fixtures do not establish those outcomes, and no real order was placed during implementation.
+
+Source verification: `npm run check` passed 299/299 tests with zero skips, including real loopback HTTP/WebSocket integration and offline native DOM cases. Syntax checks and `git diff --check` passed. The actual side-panel files were rendered at 380px with synthetic data: cold state, held actions, exact review visibility, pane changes, overflow and browser errors were checked. Installed update and live acceptance remain NOT_RUN: automatic approval review rejected whole-window Edge inspection because other open content could expose private account data. The existing companion was read-only checked and still reports the earlier build and unavailable log; this source result does not claim it was restarted.
+
 Run `JEV-EXTENSION-20261114-03` adds the shared side panel, visible-panel collection requests, RAM-only Jev configuration, experimental outcome forecasts, and bounded public context/history. Builder verification uses fixtures only. Independent review and root-owned runtime restart are pending. The builder did not operate Edge, capture images, restart the existing companion, use a real key, or make a real provider request.
 
 - [100%] Implement the bounded panel, configuration, packet, and request lifecycle.
