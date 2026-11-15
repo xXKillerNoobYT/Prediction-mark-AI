@@ -75,6 +75,15 @@ if (globalThis.chrome?.storage) {
     const age = Date.now() - Date.parse(value);
     return Number.isFinite(age) ? `${Math.floor(age / 1000)}s old` : 'age unknown';
   }
+  function sourceDisplay(value) {
+    const ages=['lastReadAt','lastSourceUpdateAt'].map(field=>Date.now()-Date.parse(value?.[field]));
+    const status=PublicRecords.sourceFresh(value,Date.now())?'fresh'
+      :['stale','missing'].includes(value?.sourceStatus)?value.sourceStatus
+        :value?.sourceStatus==='fresh'&&ages.every(age=>Number.isFinite(age)&&age>=0)?'stale':'unknown';
+    const updated=value?.lastSourceUpdateAt;
+    const update=Number.isFinite(ages[1])&&ages[1]>=0?`${ageLabel(updated)} (${updated})`:`unverified${updated?` (${updated})`:''}`;
+    return {status,update};
+  }
   function currentMarketReady() {
     const o=state.observation,now=Date.now();
     return state.enabled===true && Number.isSafeInteger(state.collectorCommandId)
@@ -155,7 +164,7 @@ if (globalThis.chrome?.storage) {
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
     if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
-    setText('manualOrderStatus',`${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
+    setText('manualOrderStatus',`Manual actions: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
     const reviewedMarket=review&&state.observation&&review.binding?.roundKey===state.observation.roundKey?`${state.observation.title} · Target $${state.observation.threshold}`:'Previously reviewed market';
     setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
     setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
@@ -185,6 +194,7 @@ if (globalThis.chrome?.storage) {
     const spot = PublicRecords.sanitizeSpot(state.spot);
     const status = PublicRecords.snapshot(observation, spot, state.enabled === false,
       state.logStatus || 'unknown', Date.now());
+    const eventSource=sourceDisplay(status.sourceHealth),btcSource=sourceDisplay(status.spotContext);
     const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
     const issued = providerStatus?.lastForecast;
     const localMatch = issued && issued.roundKey === observation?.roundKey
@@ -230,7 +240,7 @@ if (globalThis.chrome?.storage) {
     setText('headerSpotPrice',status.spotContext?.price||'BTC price unavailable');
     setText('headerRelation',relation==='above'?'↑ Above target':relation==='below'?'↓ Below target':relation==='equal'?'At target':'Comparison unavailable');
     byId('headerPriceComparison')?.setAttribute('data-relation',relation);
-    setText('headerPriceAge',status.spotContext?`${ageLabel(status.spotContext.observedAt)} · ${status.spotContext.observedAt} · ${observation?.title||'round unknown'}`:'Fresh observation required.');
+    setText('headerPriceAge',status.spotContext?`Captured ${ageLabel(status.spotContext.observedAt)} · source ${btcSource.status} · ${status.spotContext.observedAt} · ${observation?.title||'round unknown'}`:'BTC observation unavailable.');
     const card = byId('recommendationCard');
     if (card) card.style.order = '0';
     const stopped = currentProvider && providerStatus?.running===false;
@@ -264,7 +274,7 @@ if (globalThis.chrome?.storage) {
         : 'Observations stopped locally. Jev stop is unconfirmed.'
       : 'Observations can collect history while Jev is stopped.');
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
-      ? findingMarket ? 'Finding current market' : `${status.status} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
+      ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
       : `${providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', issued ? `Last forecast ${issued.inputAsOf} · ${ageLabel(issued.inputAsOf)}` : 'No successful forecast yet');
@@ -326,7 +336,7 @@ if (globalThis.chrome?.storage) {
     setText('cadenceMode',companion?.observerConnection?.connected
       ?'Background observer connected. Closing this panel does not pause observations or Jev.'
       :'Background connection unavailable. Live actions wait for paired source evidence.');
-    setText('sourceHealth',`Event source: ${status.sourceHealth?.sourceStatus||'unknown'} · BTC source: ${status.spotContext?.sourceStatus||'unknown'}. ${status.liveUsable?'Fresh paired data.':(status.liveMissing||[]).join(', ')} Last source update ${status.spotContext?.lastSourceUpdateAt||'unverified'}.`);
+    setText('sourceHealth',`Event source: ${eventSource.status} · BTC source: ${btcSource.status}. ${status.liveUsable?'Fresh paired data.':(status.liveMissing||[]).join(', ')}`);
     const image = providerStatus?.screenshot;
     setText('screenshotStatus', `About / settlement terms image: ${!currentProvider ? 'availability unverified'
       : image?.available ? 'temporarily available in session memory'
@@ -355,7 +365,7 @@ if (globalThis.chrome?.storage) {
       setText(side.toLowerCase()+'QuoteStatus',!marketReady?'Refreshing current market; earlier readings remain in history.':pair?.implied
         ? `Implied estimate from ${pair.sourceSide} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance} · not observed/executable; fees and liquidity unknown`
         :q?.observedAt
-        ? `${q.status} · ${ageLabel(q.observedAt)} · ${q.observedAt} · ${q.provenance==='visible-dom'?'observed DOM':'legacy observation'}`
+        ? `Quote capture ${q.status} · ${ageLabel(q.observedAt)} · ${q.observedAt} · ${q.provenance==='visible-dom'?'observed DOM':'legacy observation'}`
         : 'Quote unavailable; no fresh conflict-free source for an implied estimate');
     }
     const liveSelected=selected&&liveQuotes[selected.side]?.status==='fresh'?selected:null;
@@ -374,10 +384,10 @@ if (globalThis.chrome?.storage) {
     const diagnostics=state.collectorDiagnostics || companion?.collectorDiagnostics;
     setText('collectorDiagnostics',diagnostics ? `Extraction ${diagnostics.phase} at ${diagnostics.at}: title ${diagnostics.titleRecognized}, window ${diagnostics.windowVerified}, terms ${diagnostics.termsVerified}; sides ${diagnostics.observedSideCount}, quotes ${diagnostics.pairedQuoteCount}, current-event controls ${diagnostics.currentControlCount}; action ${diagnostics.plannedAction}, attempted ${diagnostics.attemptedAction}; reloads ${diagnostics.recoveryAttemptCount}/3.` : 'Extraction diagnostics unavailable.');
     setText('observed', observation
-      ? `Observed ${observation.observedAt} · ${ageLabel(observation.observedAt)} · ${status.status}`
+      ? `Event captured ${observation.observedAt} · ${ageLabel(observation.observedAt)}. Source ${eventSource.status} · last update ${eventSource.update}.`
       : 'Observation unavailable');
     setText('spot', status.spotContext
-      ? `BTC context ${status.spotContext.price} · ${ageLabel(status.spotContext.observedAt)} · ${status.spotStatus}`
+      ? `BTC context ${status.spotContext.price} · captured ${ageLabel(status.spotContext.observedAt)}. Source ${btcSource.status} · last update ${btcSource.update}.`
       : 'BTC spot context unavailable');
     setText('legendStatus','Legend price/ranges unavailable: safe public DOM provenance unverified. Today is not rolling 24h.');
     setText('missing', `Missing public fields: ${status.missing.length ? status.missing.join(', ') : 'none'}`);

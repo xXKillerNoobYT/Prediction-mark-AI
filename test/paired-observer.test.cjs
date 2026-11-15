@@ -4,6 +4,7 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const Acquisition=require('../extension/acquisition.js');
 const Market=require('../extension/market.js');
+const PublicRecords=require('../extension/public-records.js');
 const now=Date.parse('2026-11-14T23:34:00Z');
 const iso=offset=>new Date(now+offset).toISOString();
 const request={generation:'session-a',cycleId:1,at:iso(0)};
@@ -61,7 +62,7 @@ function worker({reply,blockedLogs=false}={}){
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
     chrome,Date:ClockDate,WebSocket:Socket,Acquisition,AbortSignal,setTimeout,clearTimeout,TextEncoder,
     crypto:require('node:crypto').webcrypto,
-    PublicRecords:{sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
+    PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{writes.push(JSON.parse(options.body));return blockedLogs?new Promise(()=>{}):new Response('{}');},
   });
   const socket=sockets[0];socket.readyState=1;socket.onopen();
@@ -117,4 +118,102 @@ test('source responses from another page cannot form a paired observation',async
     sourceUrl:id===1?'https://robinhood.com/events/another':'https://robinhood.com/crypto/BTC'})});
   f.tick();await f.flush();assert.equal(f.state.observation,undefined);
   assert.equal(f.state.acquisitionDiagnostics.event.result,'document_changed');
+});
+
+function freshSpot(message,overrides={}){
+  const readAt=overrides.readAt||iso(0);
+  const value={...capture('spot'),readAt,generation:message.generation,cycleId:message.cycleId,
+    spot:{price:'$64,123.45',observedAt:readAt,lastReadAt:readAt,lastSourceUpdateAt:readAt,sourceStatus:'fresh'}};
+  return {...value,...overrides,spot:{...value.spot,...overrides.spot}};
+}
+function incompleteEvent(message){return {...capture('event'),generation:message.generation,cycleId:message.cycleId,status:'incomplete'};}
+
+test('an incomplete event keeps independently captured BTC current without refreshing the prior pair',async()=>{
+  const f=worker({reply:(id,message)=>id===1?incompleteEvent(message):freshSpot(message)});
+  const priorSpot={price:'$64,120.00',observedAt:iso(-1000),lastReadAt:iso(-1000),lastSourceUpdateAt:iso(-1000),sourceStatus:'fresh'};
+  const prior={...f.observation,observedAt:iso(-1000),conflicts:[],pairs:[{side:'YES',bid:45,ask:46,observedAt:iso(-1000)}],selectedSide:'YES',threshold:'64100',
+    sourceHealth:{lastReadAt:iso(-1000),lastSourceUpdateAt:iso(-1000),sourceStatus:'fresh'},spotContext:priorSpot,
+    acquisition:{status:'paired',generation:'session-a',cycleId:0,eventReadAt:iso(-1000),spotReadAt:iso(-1000),capturedAt:iso(-1000),pairSkewMs:0}};
+  f.state.observation=prior;f.state.spot=priorSpot;f.state.history=[prior];
+  assert.equal(PublicRecords.snapshot(prior,priorSpot,false,'Recording',now).liveUsable,true);
+  f.tick();await f.flush();
+  assert.equal(f.state.spot.price,'$64,123.45');assert.equal(f.state.spot.lastReadAt,iso(0));
+  assert.equal(f.state.observation,prior);assert.deepEqual(f.state.history,[prior]);
+  assert.equal(f.state.collectorReadyCommandId,null);
+  const snapshot=PublicRecords.snapshot(prior,f.state.spot,false,'Recording',now);
+  assert.equal(snapshot.spotStatus,'fresh');assert.equal(snapshot.liveUsable,false);
+  assert.deepEqual(f.writes.map(record=>record.type),['spot']);
+  assert.equal(f.writes[0].spot.lastSourceUpdateAt,iso(0));
+  assert.equal(f.socket.sent[0].status,'incomplete');
+});
+
+test('standalone BTC rejects stale, mismatched, or replayed captures without freshening prior evidence',async()=>{
+  const cases=[
+    {generation:'old'}, {cycleId:99}, {kind:'event'}, {documentId:''}, {status:'incomplete'},
+    {sourceUrl:'https://robinhood.com/crypto/ETH'},
+    {readAt:iso(-5000),spot:{observedAt:iso(-5000),lastReadAt:iso(-5000)}},
+    {readAt:iso(1001),spot:{observedAt:iso(1001),lastReadAt:iso(1001)}},
+    {spot:{lastSourceUpdateAt:iso(-5000)}}, {spot:{sourceStatus:'unknown'}},
+    {spot:{sourceStatus:'stale'}}, {spot:{observedAt:iso(-5000)}},
+    {spot:{lastReadAt:iso(-1000)}}, {spot:{price:'invalid'}}, {readAt:iso(0)},
+  ];
+  for(const rejected of cases){
+    let overrides=null;
+    const f=worker({reply:(id,message)=>id===1?incompleteEvent(message):freshSpot(message,overrides===null?{}:{readAt:iso(1000),...overrides})});
+    f.tick();await f.flush();assert.equal(f.state.spot?.price,'$64,123.45');
+    const prior=f.state.spot;overrides=rejected;f.setNow(now+1000);f.tick(2);await f.flush();
+    assert.equal(f.state.spot,prior);assert.equal(f.writes.length,1);
+    assert.equal(f.state.collectorReadyCommandId,null);
+  }
+});
+
+test('an expired captured event cannot prevent fresh standalone BTC or replace the old event',async()=>{
+  let expired;
+  const f=worker({reply:(id,message)=>id===1?{...capture('event'),generation:message.generation,cycleId:message.cycleId,observation:expired}:freshSpot(message)});
+  expired={...f.observation,window:{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'}};
+  f.state.observation=expired;
+  f.tick();await f.flush();
+  assert.equal(f.state.spot.price,'$64,123.45');assert.equal(f.state.observation,expired);
+  assert.deepEqual(f.writes.map(record=>record.type),['spot']);
+  assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.socket.sent[0].status,'finding_current_market');
+});
+
+test('standalone BTC cannot publish after Stop, session replacement, tab reassignment, or disconnect',async()=>{
+  for(const change of [f=>{f.state.enabled=false;},f=>{f.state.collectorCommandId++;},
+    f=>{f.state.spotTabId=3;},f=>{f.state.eventTabId=3;},f=>f.socket.close()]){
+    const pending=[];
+    const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve}))});
+    f.tick();await f.flush();change(f);
+    for(const value of pending)value.resolve(value.id===1?incompleteEvent(value.message):freshSpot(value.message));
+    await f.flush();assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
+    if(f.socket.readyState===1)assert.equal(f.socket.sent[0].status,'superseded');
+  }
+});
+
+test('a superseded capture cannot publish standalone BTC after a newer tick coalesces',async()=>{
+  const pending=[];
+  const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve}))});
+  f.tick();await f.flush();f.tick(2);await f.flush();
+  assert.equal(f.socket.sent[0].status,'coalesced');
+  for(const value of pending)value.resolve(value.id===1?incompleteEvent(value.message):freshSpot(value.message));
+  await f.flush();assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
+  assert.equal(f.socket.sent.at(-1).status,'superseded');
+});
+
+test('standalone BTC rechecks its tab URL after the event capture finishes',async()=>{
+  const pending=[];
+  const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve}))});
+  f.tick();await f.flush();
+  const spot=pending.find(value=>value.id===2);spot.resolve(freshSpot(spot.message));await f.flush();
+  f.tabMap.set(2,{url:'https://robinhood.com/crypto/ETH'});
+  const event=pending.find(value=>value.id===1);event.resolve(incompleteEvent(event.message));await f.flush();
+  assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
+  assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.socket.sent[0].status,'incomplete');
+});
+
+test('a healthy pair publishes exactly one BTC record and one event record',async()=>{
+  const f=worker();f.tick();await f.flush();
+  assert.deepEqual(f.writes.map(record=>record.type),['spot','observation']);
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  assert.equal(f.socket.sent[0].status,'received');
 });

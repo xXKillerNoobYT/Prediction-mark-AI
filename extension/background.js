@@ -251,12 +251,28 @@ async function collectPaired(request,epoch){
       ||current.eventTabId!==state.eventTabId||current.spotTabId!==state.spotTabId)return {status:'superseded'};
     const captured=globalThis.Acquisition?.pair(results[0],results[1],request,Date.now())||{status:'unavailable'};
     diagnostics.status=captured.status;
-    if(captured.status!=='paired'){
-      await chrome.storage.local.set({collectorReadyCommandId:null});
-      return {status:captured.status};
+    if(captured.status==='paired'){
+      if(captured.spot.sourceStatus==='fresh')await chrome.storage.local.set({spotRecovery:{startedAt:Date.now(),reloads:0,lastReloadAt:null}});
+      const saved=await saveObservation({observation:captured.observation,pairedSpot:captured.spot,collectorCommandId:state.collectorCommandId,epoch},{tab:{id:state.eventTabId}});
+      if(saved.status!=='finding_current_market')return saved;
+      diagnostics.status=saved.status;
     }
-    if(captured.spot.sourceStatus==='fresh')await chrome.storage.local.set({spotRecovery:{startedAt:Date.now(),reloads:0,lastReloadAt:null}});
-    return saveObservation({observation:captured.observation,pairedSpot:captured.spot,collectorCommandId:state.collectorCommandId,epoch},{tab:{id:state.eventTabId}});
+    const result=results[1];
+    const spot=result?.kind==='spot'&&result.status==='captured'&&result.generation===request.generation
+      &&result.cycleId===request.cycleId&&typeof result.documentId==='string'&&result.documentId
+      ?PublicRecords.sanitizeSpot(result.spot):null;
+    const tab=spot?await chrome.tabs.get(state.spotTabId).catch(()=>null):null;
+    const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']);
+    if(epoch!==connectionEpoch||request.generation!==connectionGeneration||request.cycleId!==lastSocketCycle
+      ||!latest.enabled||latest.collectorCommandId!==state.collectorCommandId
+      ||latest.eventTabId!==state.eventTabId||latest.spotTabId!==state.spotTabId)return {status:'superseded'};
+    const priorRead=Date.parse(latest.spot?.lastReadAt||latest.spot?.observedAt);
+    const fresh=spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
+      &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
+      &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead);
+    await chrome.storage.local.set({collectorReadyCommandId:null,...(fresh?{spot}:{})});
+    if(fresh)queueRecord({type:'spot',at:spot.observedAt,spot});
+    return {status:diagnostics.status};
   }finally{
     pairedCollecting=false;
     if(epoch===connectionEpoch)await chrome.storage.local.set({acquisitionDiagnostics:diagnostics}).catch(()=>{});

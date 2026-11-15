@@ -43,7 +43,7 @@ async function harness(options = {}) {
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
   let privatePhase='OFF';
-  let privateOrder={kind:'IDLE'};
+  let privateOrder=options.privateOrder||{kind:'IDLE'};
   const changes = [];
   const listeners = [];
   const tabs = new Map();
@@ -386,7 +386,7 @@ test('a newly verified round refreshes panel status without scheduling Jev or st
   f.setNow(at+3000);await f.setStorage({observation:{...next,terms:null}});f.render();await f.flush();assert.equal(f.modelTicks(),0);
   await f.setStorage({observation:next,spot:spotObservation(next.observedAt)});f.render();await f.flush();assert.equal(f.modelTicks(),0);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
-  assert.match(f.elements.get('observationStatus').textContent,/^fresh · /);
+  assert.match(f.elements.get('observationStatus').textContent,/^Sources fresh · /);
   await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),0);
   assert.equal(f.state.enabled,true);assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
 });
@@ -757,7 +757,7 @@ test('manual entry requires selection then a separate exact-review submission, w
   await f.click('yesSelectBUY');
   assert.deepEqual(events().slice(-3).map(m=>m.event),['PAUSE','READ','PREPARE']);
   assert.equal(events().at(-1).proposal.side,'YES');assert.equal(events().at(-1).proposal.quantity,1);
-  assert.equal(f.elements.get('manualOrderStatus').textContent,'REVIEW READY');
+  assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: REVIEW READY');
   assert.match(f.elements.get('manualReviewTerms').textContent,/BUY YES · 1 contracts/);
   assert.match(f.elements.get('manualReviewTerms').textContent,/BTC 15 min · 6:30–6:45 PM EST · Target \$63,713\.28/);
   assert.match(f.elements.get('manualReviewTerms').textContent,/Fees \$0\.02/);
@@ -810,7 +810,7 @@ test('pausing Jev preserves observation updates and permits a fresh manual close
   const prepared=f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE');
   assert.equal(prepared.length,1);assert.equal(prepared[0].proposal.mode,'CLOSE');
   assert.equal(prepared[0].proposal.quantity,2);
-  assert.equal(f.elements.get('manualOrderStatus').textContent,'REVIEW READY');
+  assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: REVIEW READY');
   assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
   assert.equal(f.modelTicks(),0);
 });
@@ -828,4 +828,52 @@ test('recent timestamps alone cannot enable a manual entry without paired live s
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,missing);
     assert.match(f.elements.get('manualOrderStatus').textContent,/live inputs unavailable/);
   }
+});
+
+test('freshness labels distinguish a new capture from a stale original source update',async()=>{
+  for(const reported of ['stale','fresh']){
+    const fixture=estimateFixture(),updated='2026-11-14T23:33:39.000Z';
+    fixture.state.observation.sourceHealth={...freshSource(fixture.state.observation.observedAt),sourceStatus:reported,lastSourceUpdateAt:updated};
+    fixture.state.spot={...fixture.state.spot,sourceStatus:reported,lastSourceUpdateAt:updated};
+    const f=await harness({...fixture,panel:true});
+    assert.equal(f.elements.get('observationStatus').textContent,'Waiting for current data · 1s');
+    assert.equal(f.elements.get('observed').textContent,'Event captured 2026-11-14T23:34:00.000Z · 0s old. Source stale · last update 21s old (2026-11-14T23:33:39.000Z).');
+    assert.match(f.elements.get('spot').textContent,/captured 0s old\. Source stale · last update 21s old/);
+    assert.match(f.elements.get('sourceHealth').textContent,/Event source: stale · BTC source: stale/);
+    assert.equal(f.state.spot.lastSourceUpdateAt,updated);
+    assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,updated);
+  }
+});
+
+test('freshness labels preserve unknown sources and keep current BTC visible while the event refreshes',async()=>{
+  const fixture=estimateFixture();
+  fixture.state.observation.sourceHealth={sourceStatus:'unknown',lastReadAt:fixture.state.observation.observedAt,lastSourceUpdateAt:null};
+  fixture.state.spot={...fixture.state.spot,sourceStatus:'unknown',lastSourceUpdateAt:null};
+  const f=await harness({...fixture,panel:true});
+  assert.match(f.elements.get('observed').textContent,/Source unknown · last update unverified/);
+  assert.match(f.elements.get('spot').textContent,/Source unknown · last update unverified/);
+  assert.doesNotMatch(f.elements.get('sourceHealth').textContent,/Fresh paired data/);
+  await f.setStorage({observation:null,collectorReadyCommandId:null,spot:spotObservation('2026-11-14T23:34:00Z','$63,810.00')});
+  assert.equal(f.elements.get('observationStatus').textContent,'Finding current market');
+  assert.equal(f.elements.get('headerSpotPrice').textContent,'$63,810.00');assert.equal(f.elements.get('spotPrice').textContent,'$63,810.00');
+  assert.equal(f.elements.get('yesAsk').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
+  assert.match(f.elements.get('spot').textContent,/BTC context \$63,810\.00 · captured 0s old\. Source fresh/);
+  assert.match(f.elements.get('sourceHealth').textContent,/Event source: unknown · BTC source: fresh/);
+});
+
+test('freshness labels age source evidence at five seconds without altering stored timestamps',async()=>{
+  const fixture=estimateFixture(),f=await harness({...fixture,panel:true});
+  assert.match(f.elements.get('spot').textContent,/Source fresh/);
+  f.setNow(fixture.now+5000);f.render();await f.flush();
+  assert.match(f.elements.get('spot').textContent,/captured 5s old\. Source stale · last update 5s old/);
+  assert.match(f.elements.get('sourceHealth').textContent,/Event source: stale · BTC source: stale/);
+  assert.equal(f.state.spot.lastSourceUpdateAt,'2026-11-14T23:34:00Z');
+});
+
+test('manual pause label identifies manual actions without implying observations are paused',async()=>{
+  const fixture=candidateFixture('YES');
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),privateOrder:{kind:'PAUSED',reason:'observation_or_session_changed'}});
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: PAUSED · observation or session changed');
+  assert.equal(f.elements.get('observationStatus').textContent,'Sources fresh · 1s');assert.equal(f.state.enabled,true);
 });
