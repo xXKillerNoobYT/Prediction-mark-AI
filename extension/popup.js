@@ -38,7 +38,7 @@ if (globalThis.chrome?.storage) {
     providerStatus=value;providerReachable=true;providerCheckedAt=Date.now();
   }
   async function reconcileDependency() {
-    if (!stateLoaded || dependencyStopping || state.enabled===true || !providerStatus?.running || pendingJevAction==='start') return;
+    if (!stateLoaded || dependencyStopping || state.enabled===true || !providerStatus?.running || pendingJevAction) return;
     dependencyStopping=true;
     try {await providerControl('stop');} finally {dependencyStopping=false;}
   }
@@ -76,7 +76,7 @@ if (globalThis.chrome?.storage) {
     const issued = providerStatus?.lastForecast;
     const localMatch = issued && issued.roundKey === observation?.roundKey
       && issued.inputFingerprint === PublicRecords.marketFingerprint(observation,status.spotContext);
-    const valid = !stopRequested && state.enabled === true && providerStatus?.running && providerStatus?.configured
+    const valid = !pendingJevAction && !stopRequested && state.enabled === true && providerStatus?.running && providerStatus?.configured
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.usable
       && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
@@ -108,7 +108,9 @@ if (globalThis.chrome?.storage) {
     const card = byId('recommendationCard');
     if (card) card.style.order = '0';
     const stopped = currentProvider && providerStatus?.running===false;
-    setText('recommendationTitle', pendingJevAction==='stop' ? 'Stopping Jev…'
+    const pendingLabel=pendingJevAction==='stop'?'Stopping Jev…':pendingJevAction==='disconnect'?'Disconnecting Jev…'
+      :pendingJevAction==='start'?'Starting Jev…':null;
+    setText('recommendationTitle', pendingLabel ? pendingLabel
       : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : rec?.action || (issued ? 'WAIT' : 'No prediction'));
     setText('toggleJev',pendingJevAction==='start'||providerStatus?.running ? 'Stop Jev' : 'Start Jev');
     setText('toggleObservations',state.enabled===true||activating ? 'Stop observations' : 'Start observations');
@@ -122,7 +124,7 @@ if (globalThis.chrome?.storage) {
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled===false
-      ? currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
+      ? !pendingJevAction && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
         : 'Observations stopped locally. Jev stop is unconfirmed.'
       : 'Observations can collect history while Jev is stopped.');
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
@@ -256,7 +258,6 @@ if (globalThis.chrome?.storage) {
     jevControlError='';
     cancelCapture();
     if (action === 'disconnect' && byId('apiKey')) byId('apiKey').value = '';
-    if (action !== 'start' && providerStatus) providerStatus = {...providerStatus,running:false,recommendation:null};
     render();
     try {
       if (action==='start') {

@@ -76,6 +76,7 @@ async function harness(options = {}) {
       const command = JSON.parse(config.body);
       commands.push(command);
       if(options.failedCollector)throw Error('fixture collector offline');
+      if(!command.active&&options.collectorStopGate)await options.collectorStopGate.promise;
       if (command.active && options.startGate) await options.startGate.promise;
       return new Response(JSON.stringify({status:'received'}));
     }
@@ -89,6 +90,7 @@ async function harness(options = {}) {
         if(body.action==='start')assert.equal(state.enabled,true,'Jev can start only after observations start');
         mockProvider={...mockProvider,running:body.action==='start',configured:body.action!=='disconnect',state:body.action==='start'?'running':'configured_stopped'};
         const value=JSON.stringify(mockProvider);
+        if(body.action==='stop'&&options.providerStopGate)await options.providerStopGate.promise;
         if(body.action==='start' && options.providerStartGate) await options.providerStartGate.promise;
         return new Response(value);
       }
@@ -175,7 +177,7 @@ test('Stop wins while actual activation handler waits for companion response', a
 });
 
 test('actual popup export buttons request local files with source metadata', async () => {
-  const f = await harness({state:{observation:observation(), enabled:true}});
+  const f = await harness({now:Date.parse(observation().observedAt),state:{observation:observation(), enabled:true}});
   await f.click('exportJsonl');
   await f.click('exportCsv');
   assert.equal(f.downloads.length, 2);
@@ -459,4 +461,17 @@ test('a later observation Stop cancels a fresh Start waiting for an earlier canc
   const newest=f.click('toggleJev');await f.flush();await f.click('toggleObservations');
   createGate.resolve();await Promise.all([first,newest]);
   assert.equal(f.state.enabled,false);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
+});
+
+test('pending Stop transports never turn optimistic intent into a confirmed stopped state',async()=>{
+  const providerStopGate=deferred(),collectorStopGate=deferred();
+  const f=await harness({panel:true,providerStopGate,collectorStopGate,state:{enabled:true},providerStatus:{configured:true,running:true}});
+  const stopping=f.click('toggleObservations');await f.flush();
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Stopping Jev…');
+  assert.match(f.elements.get('observerControlStatus').textContent,/Jev stop is unconfirmed/);
+  assert.doesNotMatch(f.elements.get('observerControlStatus').textContent,/Jev is stopped too/);
+  f.render();await f.flush();assert.equal(f.modelTicks(),0);
+  providerStopGate.resolve();collectorStopGate.resolve();await stopping;
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Stopped — waiting for Jev');
+  assert.match(f.elements.get('observerControlStatus').textContent,/Jev is stopped too/);
 });
