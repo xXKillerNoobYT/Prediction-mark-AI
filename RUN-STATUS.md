@@ -5,8 +5,10 @@
 Run PMAI-GITHUB-SYNC-20261115-01 preserves the current project files on their two existing branches under Isaac's explicit sync request. The extension source branch is codex/jev-extension-builder-20261114; reviewer instructions and status use codex/jev-market-extension-20261114. Keep unfinished delivery and live verification visible. Runtime history, credentials, local settings and debug logs stay out of Git. This bounded sync does not resume implementation, providers, trading or the paused signal worker.
 
 - [100%] Identify both worktrees, current heads and uncommitted project files.
-- [50%] Check and commit the current documentation and research references without runtime artifacts.
-- [0%] Push both branches and compare their GitHub heads to the local commits.
+- [100%] Check and commit the current documentation and research references without runtime artifacts.
+- [100%] Push both branches and compare their GitHub heads to the local commits.
+
+Both branch pushes succeeded atomically and were read back from GitHub: extension branch 150f7b381802d91044c2fb92b718b52422a13911 and reviewer branch 6ba31b74e71196234b07c43a055ad2666ffab17d. This completion note is a follow-up documentation commit on the reviewer branch. Source code remains the reviewed 0b73498 tree; the extension branch adds the supplied references and workflow documents. The PDF is explicitly binary to preserve its bytes. Both worktrees had no remaining uncommitted project files; ignored runtime data, local settings and debug logs remain local. No merge or deployment is claimed.
 
 Run ID `BTC-SIGNALS-20261114-01`. Reviewer chat `01a1dbe9-6979-7952-9c4d-4bf1f6668fbc`, host `local`.
 
