@@ -13,11 +13,14 @@ const bool=value=>typeof value==='boolean'?value:null;
 const roundKey=value=>typeof value==='string'&&value.length<400&&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+\|[\d:T.Z-]+\|[\d:T.Z-]+\|[\d,.]+$/.test(value)?value:null;
 const fresh=(value,now)=>Number.isFinite(time(value))&&now>=time(value)&&now-time(value)<Observer.FRESH_MS;
 
-function plan(startAt,intervalSeconds=5){
+function plan(startAt,intervalSeconds=5,anchorStart=Math.floor(startAt/Q)*Q){
   if(!Number.isSafeInteger(startAt)||startAt<0||!Number.isInteger(intervalSeconds)||intervalSeconds<1||intervalSeconds>60)throw Error('invalid_plan');
-  const anchorStart=Math.floor(startAt/Q)*Q,first=anchorStart+Q,deadline=first+5*Q;
-  return {runId:RUN_ID,startAt,anchorStart,first,deadline,finishAt:deadline+COMPLETION_MS,intervalSeconds,
-    expectedRoundLimit:6,forecastStallMs:Math.max(30000,2*intervalSeconds*1000+10000),
+  const openingQuarterStart=Math.floor(startAt/Q)*Q,first=openingQuarterStart+Q,deadline=first+5*Q;
+  const expectedRoundLimit=(deadline-anchorStart)/Q;
+  if(!Number.isSafeInteger(anchorStart)||anchorStart<0||anchorStart%Q!==0||anchorStart>openingQuarterStart
+    ||!Number.isSafeInteger(expectedRoundLimit)||expectedRoundLimit<6||expectedRoundLimit>20)throw Error('invalid_session_anchor');
+  return {runId:RUN_ID,startAt,anchorStart,openingQuarterStart,first,deadline,finishAt:deadline+COMPLETION_MS,intervalSeconds,
+    expectedRoundLimit,forecastStallMs:Math.max(30000,2*intervalSeconds*1000+10000),
     rounds:Array.from({length:5},(_,index)=>({start:first+index*Q,end:first+(index+1)*Q}))};
 }
 function providerFrame(value,before,after,error=null){
@@ -58,9 +61,15 @@ async function readSample(fetchImpl=fetch,now=Date.now){
 }
 function sessionMatches(p,target){
   const s=p?.analysisSession;
-  return p?.intervalSeconds===target.intervalSeconds&&p?.roundLimit===6&&s?.limit===6
+  return p?.intervalSeconds===target.intervalSeconds&&p?.roundLimit===target.expectedRoundLimit&&s?.limit===target.expectedRoundLimit
     &&time(s.anchorStart)===target.anchorStart&&time(s.deadline)===target.deadline
     &&['active','completed'].includes(s.phase);
+}
+function planFromProvider(startAt,intervalSeconds,p){
+  if(p?.error||p?.analysisSession?.phase!=='active'||!date(p.analysisSession.anchorStart))throw Error('active_session_required');
+  const target=plan(startAt,intervalSeconds,time(p.analysisSession.anchorStart));
+  if(!sessionMatches(p,target))throw Error('session_target_mismatch');
+  return target;
 }
 function forecastCurrent(row,now){
   const f=row.provider?.lastForecast,s=row.snapshot,start=time(s?.window?.start),end=time(s?.window?.end);
@@ -161,21 +170,33 @@ function summarize(rows,target,endedAt,options={}){
   return tracker.summary(endedAt,options);
 }
 async function run(intervalSeconds=5){
-  const root=path.resolve(__dirname,'..'),startAt=Date.now(),target=plan(startAt,intervalSeconds),initialSource=Observer.sourceBinding(root);
+  const root=path.resolve(__dirname,'..'),startAt=Date.now(),initialSource=Observer.sourceBinding(root);
   const artifactRoot=path.join(root,'.test-artifacts');fs.mkdirSync(artifactRoot,{recursive:true});
   const dir=fs.mkdtempSync(path.join(artifactRoot,RUN_ID+'-'+startAt+'-')),stopFile=path.join(dir,'stop-requested.json');
-  const tracker=createTracker(target);let samples=0,stopReason='in_progress',lastNotice=startAt-60000,finalSource=initialSource,sourceUnchanged=!initialSource.dirty,interrupted=false;
+  let target=null,tracker=null,samples=0,stopReason='in_progress',lastNotice=startAt-60000,finalSource=initialSource,sourceUnchanged=!initialSource.dirty,interrupted=false;
   const write=(name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(value,null,2));
   const stop=()=>{interrupted=true;};process.once('SIGINT',stop);process.once('SIGTERM',stop);
-  write('config.json',{...target,source:initialSource,intervalMs:SAMPLE_MS,sourceFreshnessMs:Observer.FRESH_MS,maxPairSkewMs:2000,
+  const config={runId:RUN_ID,startAt,expectedIntervalSeconds:intervalSeconds,target:null,source:initialSource,intervalMs:SAMPLE_MS,sourceFreshnessMs:Observer.FRESH_MS,maxPairSkewMs:2000,
     recoveryDeadlineMs:GRACE,maxSamplingGapMs:MAX_GAP_MS,wholeSampleTimeoutMs:READ_TIMEOUT_MS,
     endpoints:['http://127.0.0.1:8765/snapshot',PROVIDER_URL],stopFile:'stop-requested.json',
     authority:'GET only; this harness never starts, stops, acknowledges, arms, resumes, or submits',
-    deadlineCounterPolicy:'Any call-count increase across or after the deadline fails; a crossing request is not assumed safe.'});
-  console.log(JSON.stringify({runId:RUN_ID,directory:dir,source:initialSource,firstFullRoundAt:iso(target.first),finishAt:iso(target.finishAt)}));
+    deadlineCounterPolicy:'Any call-count increase across or after the deadline fails; a crossing request is not assumed safe.'};
+  write('config.json',config);
+  console.log(JSON.stringify({runId:RUN_ID,directory:dir,source:initialSource,setup:'verifying_existing_active_session'}));
   try{
     if(initialSource.dirty)stopReason='dirty_source_refused';
-    while(stopReason==='in_progress'&&Date.now()<target.finishAt){
+    if(stopReason==='in_progress'){
+      const setup=await readSample();samples++;fs.appendFileSync(path.join(dir,'samples.jsonl'),JSON.stringify(setup)+'\n');
+      if(setup.error||setup.snapshot.error||setup.provider.error)stopReason='setup_unverified';
+      else try{target=planFromProvider(startAt,intervalSeconds,setup.provider);}catch{stopReason='session_setup_refused';}
+      if(target){
+        tracker=createTracker(target);tracker.add(setup);write('config.json',{...config,target});
+        console.log(JSON.stringify({firstFullRoundAt:iso(target.first),finishAt:iso(target.finishAt),
+          retainedAnchor:iso(target.anchorStart),expectedRoundLimit:target.expectedRoundLimit}));
+        if(Object.keys(tracker.summary(Date.now()).failureCounts).length)stopReason='verification_failed';
+      }
+    }
+    while(stopReason==='in_progress'&&target&&Date.now()<target.finishAt){
       if(interrupted||fs.existsSync(stopFile)){stopReason='stop_requested';break;}
       const before=Date.now(),row=await readSample();tracker.add(row);samples++;fs.appendFileSync(path.join(dir,'samples.jsonl'),JSON.stringify(row)+'\n');
       const summary=tracker.summary(Date.now(),{sourceUnchanged});
@@ -194,7 +215,9 @@ async function run(intervalSeconds=5){
   finally{process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',stop);}
   try{finalSource=Observer.sourceBinding(root);}catch{finalSource=null;}
   sourceUnchanged=sameSource(initialSource,finalSource);
-  const summary=tracker.summary(Date.now(),{stopReason,sourceUnchanged});
+  const endedAt=Date.now(),summary=tracker?tracker.summary(endedAt,{stopReason,sourceUnchanged}):{
+    runId:RUN_ID,startAt:iso(startAt),endedAt:iso(endedAt),stopReason,samples,sourceUnchanged,pass:false,complete:false,
+    completedFullRounds:0,verifiedFullRounds:0,rounds:[],failureCounts:{[stopReason]:1}};
   write('summary.json',summary);write('checkpoint.json',{runId:RUN_ID,initialSource,finalSource,stopReason,endedAt:summary.endedAt,
     pass:summary.pass,samples:summary.samples,completedFullRounds:summary.completedFullRounds,failures:Object.keys(summary.failureCounts)});
   console.log(JSON.stringify({finished:stopReason,pass:summary.pass,completedFullRounds:summary.completedFullRounds,
@@ -206,4 +229,4 @@ if(require.main===module){
     run(Number(process.argv[4])).then(code=>{process.exitCode=code;}).catch(()=>{console.error('Five-round soak refused or stopped; inspect its public checkpoint.');process.exitCode=1;});
   else{console.log('Usage: node scripts/jev-round-soak.cjs --run --interval-seconds 5 (GET only; five full quarters after the opening partial).');process.exitCode=2;}
 }
-module.exports={RUN_ID,plan,providerFrame,readProvider,readSample,sessionMatches,forecastCurrent,sameSource,createTracker,summarize};
+module.exports={RUN_ID,plan,planFromProvider,providerFrame,readProvider,readSample,sessionMatches,forecastCurrent,sameSource,createTracker,summarize};

@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
 const Observer=require('../scripts/rollover-soak.cjs');
-const {plan,providerFrame,readSample,forecastCurrent,sameSource,createTracker,summarize}=require('../scripts/jev-round-soak.cjs');
+const {plan,planFromProvider,providerFrame,readSample,sessionMatches,forecastCurrent,sameSource,createTracker,summarize}=require('../scripts/jev-round-soak.cjs');
 const Market=require('../extension/market.js');
 const Q=Observer.QUARTER,BASE=Date.parse('2026-01-01T00:00:00.000Z'),iso=value=>new Date(value).toISOString();
 const TARGET=plan(BASE+Q-1000,5),ID='11111111-1111-4111-8111-111111111111';
@@ -21,15 +21,15 @@ function publicInput(now,target=TARGET){
       eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',automaticState:'disarmed'}}},
     liveUsable:true,status:'fresh',providerState:completed?'configured_stopped':'running',providerRunning:!completed,safety:{state:completed?'stopped':'healthy'}};
   const p={configured:true,running:!completed,requestInFlight:false,state:completed?'configured_stopped':'running',
-    settings:{intervalSeconds:5,roundLimit:6},safety:{state:completed?'stopped':'healthy',ready:!completed,boundaryGrace:false},
-    analysisSession:{phase:completed?'completed':'active',anchorStart:iso(target.anchorStart),deadline:iso(target.deadline),limit:6,
-      elapsedWindows:Math.min(6,Math.floor((now-target.anchorStart)/Q)+1),firstPartial:true,coverage:'elapsed_windows_not_observed_count'},
+    settings:{intervalSeconds:5,roundLimit:target.expectedRoundLimit},safety:{state:completed?'stopped':'healthy',ready:!completed,boundaryGrace:false},
+    analysisSession:{phase:completed?'completed':'active',anchorStart:iso(target.anchorStart),deadline:iso(target.deadline),limit:target.expectedRoundLimit,
+      elapsedWindows:Math.min(target.expectedRoundLimit,Math.floor((now-target.anchorStart)/Q)+1),firstPartial:true,coverage:'elapsed_windows_not_observed_count'},
     calls:1+Math.floor((Math.min(now,target.deadline-1)-target.startAt)/5000),discarded:0,reportedCost:.01,
     lastForecast:{inputAsOf:iso(forecastAt),roundKey,expiresAt:iso(Math.min(begin+Q,forecastAt+5000))}};
   return {snapshot,provider:p};
 }
-function row(now,edit){
-  const input=publicInput(now);edit?.(input);
+function row(now,edit,target=TARGET){
+  const input=publicInput(now,target);edit?.(input);
   return {receivedAtBefore:iso(now-5),receivedAtAfter:iso(now),error:null,
     snapshot:Observer.frame(input.snapshot,now-5,now),provider:providerFrame(input.provider,now-5,now)};
 }
@@ -47,6 +47,43 @@ test('target excludes opening partial and requires exactly five full consecutive
   assert.equal(result.complete,true);assert.equal(result.openingPartialExcluded,true);
   assert.ok(result.rounds.every(r=>r.withinTwoMinutes&&r.distinctForecastInputs>100));
   assert.deepEqual(result.failureCounts,{});
+});
+test('retained active anchor derives finite seven and eight quarter limits without resetting history or counters',()=>{
+  for(const [startAt,limit]of [[BASE+2*Q-1000,7],[BASE+2*Q,8]]){
+    const target=plan(startAt,5,BASE),input=publicInput(startAt+100,target).provider;
+    input.calls=501;input.discarded=4;input.reportedCost=.25;
+    const p=providerFrame(input,startAt,startAt+100),before=JSON.stringify(p);
+    const derived=planFromProvider(startAt,5,p);
+    assert.equal(derived.expectedRoundLimit,limit);assert.equal(derived.anchorStart,BASE);
+    assert.equal(derived.first,Math.floor(startAt/Q)*Q+Q);assert.equal(derived.deadline,BASE+limit*Q);
+    assert.equal(derived.deadline-derived.first,5*Q);assert.equal(derived.rounds.length,5);
+    assert.equal(sessionMatches(p,derived),true);assert.equal(JSON.stringify(p),before);
+  }
+  const target=plan(BASE+2*Q-1000,5,BASE),rows=Array.from({length:Math.ceil((target.finishAt-target.startAt-100)/1000)},(_,i)=>{
+    return row(target.startAt+100+i*1000,value=>{value.provider.calls+=500;value.provider.discarded=4;value.provider.reportedCost=.25;},target);
+  });
+  const result=summarize(rows,target,target.finishAt,{stopReason:'finished'});
+  assert.equal(result.pass,true);assert.equal(result.verifiedFullRounds,5);
+  assert.equal(rows[0].provider.calls,501);assert.equal(rows[0].provider.discarded,4);assert.equal(rows[0].provider.reportedCost,.25);
+});
+test('retained-anchor setup refuses malformed, completed, changed, mismatched and over-cap sessions',()=>{
+  const startAt=BASE+2*Q-1000,target=plan(startAt,5,BASE),p=providerFrame(publicInput(startAt+100,target).provider,startAt,startAt+100);
+  for(const edit of [
+    value=>{value.analysisSession=null;},value=>{value.analysisSession.phase='completed';},
+    value=>{value.analysisSession.phase='waiting';},value=>{value.analysisSession.phase='idle';},
+    value=>{value.analysisSession.anchorStart=null;},value=>{value.analysisSession.anchorStart='invalid';},
+    value=>{value.analysisSession.anchorStart=iso(BASE+2*Q);},value=>{value.analysisSession.anchorStart=iso(BASE+1);},
+    value=>{value.analysisSession.anchorStart=iso(BASE-20*Q);},value=>{value.analysisSession.deadline=iso(target.deadline-Q);},
+    value=>{value.analysisSession.limit=6;},value=>{value.roundLimit=6;},value=>{value.intervalSeconds=15;},
+    value=>{value.error='request_failed';},
+  ]){const changed=structuredClone(p);edit(changed);assert.throws(()=>planFromProvider(startAt,5,changed));}
+  assert.equal(plan(BASE+14*Q,5,BASE).expectedRoundLimit,20);
+  assert.throws(()=>plan(BASE+15*Q,5,BASE));
+  assert.throws(()=>planFromProvider(BASE+2*Q,5,p),'crossing a setup quarter requires a newly verified limit and deadline');
+  for(const edit of [value=>{value.analysisSession.anchorStart=iso(BASE-Q);},
+    value=>{value.analysisSession.deadline=iso(target.deadline+Q);},value=>{value.roundLimit=8;}]){
+    const changed=structuredClone(p);edit(changed);assert.equal(sessionMatches(changed,target),false);
+  }
 });
 test('incremental live checks match final analysis without reprocessing history or mutating progress reports',()=>{
   const tracker=createTracker(TARGET);

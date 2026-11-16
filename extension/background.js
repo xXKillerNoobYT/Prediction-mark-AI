@@ -510,10 +510,12 @@ async function collectPaired(request,epoch){
     }
     const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
     if(Date.now()>=expiresAt||!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
-    if(!results[0]&&diagnostics.event.result==='timeout'&&results[1]&&expiresAt-Date.now()>=500){
+    const retryIndex=!results[0]&&diagnostics.event.result==='timeout'&&results[1]?0
+      :!results[1]&&diagnostics.spot.result==='timeout'&&results[0]?1:-1;
+    if(retryIndex>=0&&expiresAt-Date.now()>=500){
       // A short retry must have its own content expiry. The first readonly task
       // cannot resume publishing after its deadline, even if its reply arrives late.
-      results[0]=await captureRole('event');
+      results[retryIndex]=await captureRole(retryIndex===0?'event':'spot');
       const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
       if(Date.now()>=expiresAt||!currentCollectorSession(latest,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
       for(let i=0;i<results.length;i++)if(initialNavigation[i]!==(tabNavigationVersions.get(state[i===0?'eventTabId':'spotTabId'])||0)){

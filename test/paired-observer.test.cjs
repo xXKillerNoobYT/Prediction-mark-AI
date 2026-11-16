@@ -425,16 +425,42 @@ test('a failed event retry releases fresh BTC by three seconds and late first re
   assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.state.observation,undefined);
 });
 
-test('Stop, changed sessions and navigation during an event retry cancel both pending publications',async()=>{
-  for(const change of ['stop','session','eventNavigation','spotNavigation']){
+test('one timed-out BTC attempt retries within the same cycle and ignores its late first reply',async()=>{
+  const deadlines=[];let spotReads=0,late;
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>{
+    if(id===1)return freshEvent(f.observation,message);
+    spotReads++;if(spotReads===1)return new Promise(resolve=>{late=()=>resolve(freshSpot(message,{spot:{price:'$1.00'}}));});
+    assert.equal(message.expiresAt,now+3000);
+    return freshSpot(message,{readAt:iso(1500),spot:{lastSourceUpdateAt:iso(0)}});
+  }});
+  f.tick();await f.flush();assert.equal(spotReads,1);assert.equal(f.writes.length,0);
+  f.setNow(now+1500);deadlines.filter(t=>t.ms===1500).at(-1).fn();await f.flush();
+  assert.equal(spotReads,2);assert.equal(f.socket.sent[0].status,'received');
+  assert.deepEqual(f.writes.map(r=>r.type),['observation']);assert.equal(f.state.observation.acquisition.pairSkewMs,1500);
+  assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(0));
+  late();await f.flush();assert.equal(f.writes.length,1);assert.equal(f.state.observation.spotContext.price,'$64,123.45');
+});
+
+test('simultaneous role timeouts do not trigger a speculative retry or publish either half',async()=>{
+  const deadlines=[],f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:()=>new Promise(()=>{})});
+  f.tick();await f.flush();f.setNow(now+1500);for(const t of deadlines.filter(t=>t.ms===1500))t.fn();await f.flush();
+  assert.equal(f.requests.filter(r=>r.message.type==='capturePair').length,2);assert.equal(f.writes.length,0);
+  assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');assert.equal(f.socket.sent[0].diagnostics.spotResult,'timeout');
+});
+
+test('Stop, changed sessions, navigation and newer cycles cancel either role retry before publication',async()=>{
+  for(const role of ['event','spot'])for(const change of ['stop','session','eventNavigation','spotNavigation','newerCycle']){
     const deadlines=[],pending=[];
-    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message)
-      :new Promise(resolve=>pending.push({message,resolve}))});
-    f.tick();await f.flush();f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
+    const value=(message,offset)=>role==='event'?freshEvent(f.observation,message,offset):freshSpot(message,{readAt:iso(offset)});
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>
+      id===(role==='event'?1:2)?new Promise(resolve=>pending.push({message,resolve})):id===1?freshEvent(f.observation,message):freshSpot(message)});
+    f.tick();await f.flush();f.setNow(now+1500);
+    deadlines.filter(t=>t.ms===1500)[role==='event'?0:1].fn();await f.flush();
     if(change==='stop')f.state.enabled=false;if(change==='session')f.state.collectorCommandId++;
     if(change.endsWith('Navigation'))f.chrome.tabs.onUpdated.fire(change==='eventNavigation'?1:2,{status:'loading'});
-    f.setNow(now+2000);pending[1].resolve(freshEvent(f.observation,pending[1].message,2000));await f.flush();
-    pending[0].resolve(freshEvent(f.observation,pending[0].message));await f.flush();
+    if(change==='newerCycle'){f.tick(2);await f.flush();}
+    f.setNow(now+2000);pending[1].resolve(value(pending[1].message,2000));await f.flush();
+    pending[0].resolve(value(pending[0].message,0));await f.flush();
     assert.equal(f.writes.length,0,change);assert.equal(f.state.observation,undefined,change);
     assert.equal(f.socket.sent.at(-1).status,'superseded',change);
   }
