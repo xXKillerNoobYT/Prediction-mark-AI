@@ -39,7 +39,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,onWrite,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[];
@@ -70,7 +70,8 @@ function worker({reply,identify,publicBtc,blockedLogs=false,deadlineTimer=setTim
     PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
       if(url==='http://127.0.0.1:8765/public-btc'){publicRequests.push({url,options});return publicBtc?publicBtc(url,options):new Response('{}');}
-      writes.push(JSON.parse(options.body));return blockedLogs?new Promise(()=>{}):new Response('{}');},
+      const record=JSON.parse(options.body);writes.push(record);onWrite?.(record);
+      return blockedLogs?new Promise(()=>{}):new Response('{}');},
   });
   const socket=sockets[0];socket.readyState=1;socket.onopen();
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
@@ -142,7 +143,7 @@ test('missing role IDs reattach to unique verified existing tabs across windows 
   assert.equal(f.socket.sent.at(-1).status,'received');assert.equal(f.state.observationBinding.eventTabId,11);
   assert.equal(f.state.observationBinding.collectorCommandId,f.state.collectorCommandId);
   assert.equal(f.state.observationBinding.sourceUrl,'https://robinhood.com/events/current-quarter');
-  assert.deepEqual(f.writes.map(value=>value.type),['spot','observation']);
+  assert.deepEqual(f.writes.map(value=>value.type),['observation']);
 });
 
 test('ambiguous verified event candidates never choose an arbitrary tab or change focus',async()=>{
@@ -326,7 +327,7 @@ test('failed lifecycle status writes do not escape as unhandled rejections or pr
   socket.onmessage({data:JSON.stringify({type:'collect',generation:'new-session',cycleId:1,at:iso(0),jevRunning:false})});
   await f.flush();await f.flush();
   assert.equal(socket.sent.at(-1).status,'received');assert.equal(f.state.observation.acquisition.generation,'new-session');
-  assert.deepEqual(f.writes.map(value=>value.type),['spot','observation']);
+  assert.deepEqual(f.writes.map(value=>value.type),['observation']);
 });
 
 test('frozen tabs recover without focus changes and preserve the three-reload budget',async()=>{
@@ -528,11 +529,33 @@ test('standalone BTC rechecks its tab URL after the event capture finishes',asyn
   assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.socket.sent[0].status,'incomplete');
 });
 
-test('a healthy pair publishes exactly one BTC record and one event record',async()=>{
+test('a healthy pair publishes one atomic event record with its exact embedded BTC capture',async()=>{
   const f=worker();f.tick();await f.flush();
-  assert.deepEqual(f.writes.map(record=>record.type),['spot','observation']);
+  assert.deepEqual(f.writes.map(record=>record.type),['observation']);
+  assert.deepEqual(f.writes[0].observation.spotContext,f.state.spot);
+  assert.equal(f.writes[0].observation.acquisition.spotReadAt,f.state.spot.lastReadAt);
   assert.equal(f.state.observation.acquisition.status,'paired');
   assert.equal(f.socket.sent[0].status,'received');
+});
+
+test('successive background pairs never expose a mixed capture or latch safety between writes',async()=>{
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+  let clock=now,latest=null,latestSpot=null;const observed=[];
+  const safety=createSafetySupervisor({now:()=>clock});
+  const f=worker({onWrite(record){
+    if(record.type==='observation')latest=PublicRecords.sanitizeObservation(record.observation);
+    const spot=record.spot||record.observation?.spotContext;if(spot)latestSpot=PublicRecords.sanitizeSpot(spot);
+    const snapshot=PublicRecords.snapshot(latest,latestSpot,false,'recording',clock);
+    observed.push({snapshot,safety:safety.observe({snapshot,connection:{connected:true,generation:'session-a'}})});
+  }});
+  const known=roleIdentity('https://robinhood.com/events/example',request).observation;
+  Object.assign(f.observation,known,{pairs:['YES','NO'].map((side,index)=>({side,threshold:known.threshold,condition:'or above',
+    bid:index?39:59,ask:index?40:60,thresholdProvenance:'About',provenance:'visible-dom'}))});
+  f.tick();await f.flush();clock+=1000;f.setNow(clock);f.tick(2);await f.flush();
+  assert.equal(observed.length,2);assert.ok(observed.every(value=>value.snapshot.liveUsable&&value.safety.ready));
+  assert.ok(observed.every(value=>value.safety.incidentId===null));
+  assert.equal(observed[1].snapshot.acquisition.cycleId,2);
+  assert.equal(observed[1].snapshot.acquisition.spotReadAt,observed[1].snapshot.spotContext.lastReadAt);
 });
 
 test('missing receivers recover both owned tabs with persisted cooldowns and at most three reloads',async()=>{

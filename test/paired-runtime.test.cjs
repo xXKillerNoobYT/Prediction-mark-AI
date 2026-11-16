@@ -91,6 +91,27 @@ test('real HTTP records require an issued current WebSocket generation and expos
   assert.equal(current.acquisition.generation,next.generation);assert.equal(h.calls(),0);
 });
 
+test('atomic paired observation commits preserve healthy snapshots while incomplete recovery still advances standalone BTC',async t=>{
+  const h=await harness(t),client=h.connect(),first=await client.next();
+  assert.equal((await h.post('/records',record(first))).status,201);
+  const initial=await h.get('/snapshot');assert.equal(initial.liveUsable,true);assert.equal(initial.safety.ready,true);
+  h.advance(1000);const nextPromise=client.next();client.ack(first);const next=await nextPromise;
+  const waiting=await h.get('/snapshot');assert.equal(waiting.liveUsable,true);assert.equal(waiting.safety.incidentId,null);
+  const pair=record(next,h.now());pair.observation.spotContext.price='$63,811.00';
+  assert.equal((await h.post('/records',pair)).status,201);
+  const committed=await h.get('/snapshot');assert.equal(committed.liveUsable,true);assert.equal(committed.safety.ready,true);
+  assert.equal(committed.safety.incidentId,null);assert.equal(committed.spotContext.price,'$63,811.00');
+  assert.equal(committed.acquisition.spotReadAt,committed.spotContext.lastReadAt);
+  const context=await h.get('/context');assert.equal(context.current.spotContext.price,'$63,811.00');
+  assert.equal(context.priceHistory.lastMinuteSamples.at(-1).price,'$63,811.00','embedded BTC is archived without a duplicate spot record');
+  h.advance(1000);const at=iso(h.now()),spot={...pair.observation.spotContext,price:'$63,822.00',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at};
+  assert.equal((await h.post('/records',{type:'spot',at,spot})).status,201);
+  const incomplete=await h.get('/snapshot');assert.equal(incomplete.spotContext.price,'$63,822.00');
+  assert.equal(incomplete.spotContext.lastReadAt,at);assert.equal(incomplete.observedAt,pair.observation.observedAt);
+  assert.equal(incomplete.liveUsable,false,'independent BTC cannot pretend to refresh an incomplete pair');
+  assert.deepEqual(h.records().map(value=>value.type),['observation','observation','spot']);assert.equal(h.calls(),0);
+});
+
 test('configured production provider blocks missing and stalled source evidence even when historical snapshot is usable',async t=>{
   const h=await harness(t);
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});

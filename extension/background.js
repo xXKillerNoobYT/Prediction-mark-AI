@@ -205,7 +205,8 @@ async function saveObservation(message, sender) {
       ...(message.pairedSpot?{spot:message.pairedSpot}:{}),
       collectorReadyCommandId:message.pairedSpot&&!(direct.sourceHealth?.sourceStatus==='fresh'&&message.pairedSpot.sourceStatus==='fresh')?null:state.collectorCommandId});
     if(message.pairedSpot){
-      queueRecord({type:'spot',at:message.pairedSpot.observedAt,spot:message.pairedSpot});
+      // The embedded spot and event must reach the companion in one commit.
+      // A separate spot write temporarily invalidates the preceding pair.
       queueRecord({type:'observation',at:direct.observedAt,observation:direct});
       return {status:'received'};
     }
