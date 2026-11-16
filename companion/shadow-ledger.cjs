@@ -4,6 +4,7 @@ const {isDeepStrictEqual}=require('node:util');
 const Public=require('../extension/public-records.js');
 const Auto=require('../extension/auto-policy.js');
 const {sanitizeIdentity,identityFromObservation}=require('./public-settlement.cjs');
+const {cleanResearchRecord}=require('./research-store.cjs');
 const Q=900000,MAX_ROUNDS=128,MAX_FILE=32*1024*1024;
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const iso=value=>typeof value==='string'&&value.length<=40&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
@@ -118,7 +119,7 @@ function economics(round,at){
 function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
   if(typeof filePath!=='string'||!filePath.endsWith('.shadow.jsonl'))throw Error('shadow file path required');
   let cohort=null,error=null,closed=false,pending=null,lastClock=null;
-  const rounds=new Map(),seen=new Set();
+  const rounds=new Map(),seen=new Set(),researchPlans=new Map(),researchStudies=new Map(),researchReferences=new Map();
   function retain(){while(rounds.size>MAX_ROUNDS)rounds.delete(rounds.keys().next().value);}
   function cleanCoverageRecord(value){
     const old=rounds.get(value?.id),at=iso(value?.at);
@@ -129,11 +130,17 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     return {id:value.id,revision:value.revision,at,coverage,hasGap:value.hasGap};
   }
   function apply(record,replay=false){
-    if(record?.version!==1||!['cohort','round','coverage'].includes(record.type))throw Error('invalid shadow record');
+    if(record?.version!==1||!['cohort','round','coverage','research_plan','research_study'].includes(record.type))throw Error('invalid shadow record');
     const key=hash(record);if(seen.has(key))return false;
-    const value=record.type==='cohort'?cleanCohort(record.value):record.type==='coverage'?cleanCoverageRecord(record.value):cleanRound(record.value);
+    const research=record.type.startsWith('research_');
+    const value=research?cleanResearchRecord(record.type,record.value):record.type==='cohort'?cleanCohort(record.value):record.type==='coverage'?cleanCoverageRecord(record.value):cleanRound(record.value);
     if(!value||!isDeepStrictEqual(record,{version:1,type:record.type,value}))throw Error('invalid shadow record');
-    if(record.type==='cohort')cohort=value;
+    if(research){const records=record.type==='research_plan'?researchPlans:researchStudies,old=records.get(value.id);
+      if(old&&!isDeepStrictEqual(old,value))throw Error('research revision conflict');records.set(value.id,value);
+      if(record.type==='research_plan'){const original=researchReferences.get(value.forecastReference);
+        if(original&&original!==value.id)throw Error('research reference conflict');researchReferences.set(value.forecastReference,value.id);}
+      while(records.size>(record.type==='research_plan'?128:32))records.delete(records.keys().next().value);
+    }else if(record.type==='cohort')cohort=value;
     else if(record.type==='coverage')rounds.set(value.id,{...rounds.get(value.id),...value});
     else{
       const old=rounds.get(value.id);
@@ -141,7 +148,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
         ||JSON.stringify(old.policy)!==JSON.stringify(value.policy)||old.identity&&value.identity?.fingerprint!==old.identity.fingerprint))throw Error('shadow revision conflict');
       rounds.set(value.id,value);retain();
     }
-    lastClock=Math.max(lastClock??-Infinity,Date.parse(value.at||value.startedAt));
+    lastClock=Math.max(lastClock??-Infinity,Date.parse(value.at||value.startedAt||value.recordedAt||value.createdAt));
     if(replay)seen.add(key);return true;
   }
   try{
@@ -154,7 +161,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
   function persist(type,value){
     if(error||closed)return false;
     try{
-      const clean=type==='cohort'?cleanCohort(value):type==='coverage'?cleanCoverageRecord(value):cleanRound(value);
+      const clean=type.startsWith('research_')?cleanResearchRecord(type,value):type==='cohort'?cleanCohort(value):type==='coverage'?cleanCoverageRecord(value):cleanRound(value);
       if(!clean||!isDeepStrictEqual(clean,value))throw Error('invalid shadow record');
       const record={version:1,type,value:clean},line=JSON.stringify(record)+'\n';
       if(Buffer.byteLength(line)>16384)throw Error('invalid shadow record');
@@ -286,7 +293,16 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
       return status();
     })().finally(()=>{pending=null;});return pending;
   }
-  return {observe,status,export(at=now()){return {...status(at),history:[...rounds.values()].map(r=>({...clone(r),...economics(r,at)}))};},resolvePending,
+  function research(at=now()){return {plans:[...researchPlans.values()].filter(v=>Date.parse(v.recordedAt)<=at).map(clone),
+    studies:[...researchStudies.values()].filter(v=>Date.parse(v.createdAt)<=at).map(clone),planRetentionLimit:128,studyRetentionLimit:32,olderRecordsRemainInArchive:true};}
+  function recordResearch(type,value){
+    const clean=cleanResearchRecord(type,value),at=Date.parse(clean?.recordedAt||clean?.createdAt);
+    if(!clean||!Number.isFinite(at)||at>now()||lastClock!==null&&at<lastClock)return false;
+    const records=type==='research_plan'?researchPlans:researchStudies,old=records.get(clean.id);
+    if(type==='research_plan'&&researchReferences.has(clean.forecastReference)&&researchReferences.get(clean.forecastReference)!==clean.id)return false;
+    if(old)return isDeepStrictEqual(old,clean);return persist(type,clean);
+  }
+  return {observe,status,research,recordResearch,export(at=now()){return {...status(at),history:[...rounds.values()].map(r=>({...clone(r),...economics(r,at)})),research:research(at)};},resolvePending,
     close(){closed=true;settlementReader?.close?.();}};
 }
 module.exports={createShadowLedger,roundEconomics:economics};

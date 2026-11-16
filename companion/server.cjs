@@ -18,12 +18,33 @@ const {createPublicBookReader}=require('./public-book.cjs');
 const {createShadowLedger}=require('./shadow-ledger.cjs');
 const {createPublicSettlementReader}=require('./public-settlement.cjs');
 const {createRunningCostEstimator}=require('./running-cost.cjs');
+const Research=require('./research-evaluation.cjs'),Review=require('../extension/research-review.js');
+const {planRecord}=require('./research-store.cjs');
+const fs=require('node:fs');
 const path=require('node:path');
 const BUILD_VERSION=require('../package.json').version;
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book','/research/study'];
+const researchHash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const sourceHash=files=>researchHash(files.map(file=>[file,fs.readFileSync(path.resolve(__dirname,file),'utf8')]));
+// Deliberately conservative public implementation identity, captured once at load.
+// These are repository code/dependency files, never credential backing stores,
+// environment files, runtime state, logs or agent instructions.
+const RESEARCH_RUNTIME=sourceHash([
+  'server.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
+  'forecast.cjs','market-context.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
+  'public-settlement.cjs','public-book.cjs','public-btc.cjs','legend-public.cjs','observer-transport.cjs','safety-supervisor.cjs',
+  'screenshot.cjs','log-store.cjs','incident-store.cjs','repair-dispatcher.cjs','credential-store.cjs','codex-usage.cjs','jev.cjs',
+  '../extension/acquisition.js','../extension/auto-policy.js','../extension/auto-session.js','../extension/background.js',
+  '../extension/capture-background.js','../extension/capture-region.js','../extension/collector-policy.js','../extension/content.js',
+  '../extension/estimate.js','../extension/export-data.js','../extension/live-sync.js','../extension/market.js','../extension/order-controller.js',
+  '../extension/order-sizing.js','../extension/popup.js','../extension/proposals.js','../extension/public-quote-bridge.js',
+  '../extension/public-quote-feed.js','../extension/public-quote-main.js','../extension/public-records.js','../extension/research-review.js',
+  '../extension/settings.js','../extension/ticket.js','../extension/workflow-session.js','../package.json','../package-lock.json',
+]);
+const RESEARCH_CODE=Object.freeze(Object.fromEntries(['rule','input','cost','regime'].map(role=>[role,researchHash([role,RESEARCH_RUNTIME])])));
 
 function recordedExport(logFile, now) {
   const archive=readArchive(logFile,now);
@@ -36,7 +57,7 @@ function remember(set, value) {
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
-function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl, now = Date.now, credentialStore = null, stateStore = null,
+function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl,usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null,
   incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
   shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
@@ -65,6 +86,14 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const shadow=shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader});
   const runningCosts=createRunningCostEstimator({now});
   let shadowError=false;
+  const researchMarks=[];let trimmedMarks=0,researchAt=-Infinity,researchCache=null,researchError=false;
+  function rememberResearchMark(record){
+    if(record.type!=='observation')return;
+    // Restore and HTTP ingestion have already crossed the public-record sanitizer.
+    researchMarks.push(structuredClone({type:'observation',at:record.at,
+      evidenceReceivedAt:record.evidenceReceivedAt||new Date(now()).toISOString(),observation:record.observation}));
+    while(researchMarks.length>4096){researchMarks.shift();trimmedMarks++;}
+  }
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
   try {
@@ -72,6 +101,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     if (archive.metadata.archivePartial) logStatus='restore_partial';
     for (const record of archive.restoreRecords) {
       history.ingest(record, new Date(now()).toISOString());
+      rememberResearchMark(record);
       if ((record.type === 'signal' || record.type === 'forecast') && record.reference) remember(signals, record.reference);
     }
   } catch { logStatus = 'restore_unavailable'; }
@@ -90,7 +120,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
-  const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,requireLive:true,
+  const provider = createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
     onAcceptedForecast:()=>advanceShadow(),
     getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
     getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),recoverSafetyData:value=>safety.recoverData(value),
@@ -99,7 +129,69 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
     history.ingest(clean); remember(signals, clean.reference);
+    try{
+      const view=provider.simulationState(),o=clean.forecast.inputObservation;
+      const plan=Review.buildPublicPlan({observation:o,spot:o.spotContext,forecast:clean.forecast,assumptions:researchAssumptions(view)},Date.parse(clean.at));
+      if(shadow.recordResearch&&!shadow.recordResearch('research_plan',planRecord(clean.reference,plan)))researchError=true;
+    }catch{researchError=true;}
   }});
+  function researchAssumptions(view){
+    const costs=view.decisionCosts||view.settings?.decisionCosts||{},declared=costs.settlementFeeCents;
+    const estimate=view.runningCostEstimate,expense=['assumed','calculated'].includes(estimate?.status)&&Number.isFinite(estimate.value)&&estimate.value>=0?estimate.value:null;
+    return {jevExpenseCents:expense,fees:{openingFeeCentsPerContract:2,closingFeeCentsPerContract:2,
+      settlementFeeCentsPerContract:Number.isFinite(declared)?Math.max(2,declared):null}};
+  }
+  function researchFeeBasis(settings){const costs=settings?.decisionCosts||{},amount=value=>Number.isFinite(value)&&value>=0?value:null;
+    return {openingFeeCentsPerContract:2,closingFeeCentsPerContract:2,settlementFeeCentsPerContract:amount(costs.settlementFeeCents),
+      declaredRunningCostPerRoundCents:amount(costs.runningCostPerRoundCents),developmentCostMethod:'previous-three-completed-rounds-else-two-cent-baseline',
+      nativeFeeSchedule:null,actualFeesVerified:false};}
+  function studyFingerprints(feeBasis){return {rule:RESEARCH_CODE.rule,input:RESEARCH_CODE.input,cost:researchHash([RESEARCH_CODE.cost,feeBasis])};}
+  function researchPanel(force=false){
+    const at=now();if(!force&&researchCache&&at>=researchAt&&at-researchAt<5000)return researchCache;
+    try{
+      const p=provider.status(),state={...shadow.status(at),asOf:new Date(at).toISOString()},stored=shadow.research?.(at)||{plans:[],studies:[]};
+      const evaluation=Research.evaluateResearch({shadow:state,publicRecords:researchMarks});
+      const review=latest&&latestSpot&&p.lastForecast?Review.buildPublicPlan({observation:latest,spot:latestSpot,forecast:p.lastForecast,
+        decisionMath:p.decisionMath,assumptions:researchAssumptions(p)},at):null;
+      const record=stored.studies.at(-1)||null,study={status:'not_frozen',reason:null,record,evaluation:null};
+      if(record){
+        const start=Date.parse(record.manifest.evaluationStart),end=Date.parse(record.manifest.evaluationEnd);
+        const fingerprints=studyFingerprints(researchFeeBasis(p.settings));
+        const sameProtocol=['rule','input','cost'].every(role=>fingerprints[role]===record.manifest[role+'Fingerprint'])
+          &&RESEARCH_CODE.regime===record.manifest.regimeDefinitionFingerprint;
+        if(!sameProtocol){study.status='protocol_changed';study.reason='frozen_protocol_does_not_match_current_runtime';}
+        else{
+          study.status=at<start?'waiting':at<end?'collecting':'completed';
+          try{const exported=shadow.export(at),rounds=(exported.history||exported.rounds).filter(r=>Date.parse(r.start)>=start&&Date.parse(r.end)<=end);
+            study.evaluation=Research.evaluateResearch({shadow:{...exported,rounds,asOf:new Date(at).toISOString()},publicRecords:researchMarks,
+              holdoutManifest:record.manifest,fingerprints});
+            if(study.evaluation.holdout.status==='invalid_or_leaking_manifest')study.status='unavailable';
+          }catch{study.status='unavailable';}
+        }
+      }
+      const archiveBlocked=['blocked','unavailable'].includes(state.status);
+      researchCache={schemaVersion:'research-panel/v1',asOf:new Date(at).toISOString(),status:shadowError||researchError||archiveBlocked?'unavailable':'ready',
+        reason:shadowError?'shadow_processing_failed':researchError||archiveBlocked?'research_archive_unavailable':null,plans:stored.plans,review,evaluation,study,
+        budgets:Review.budgetComparison({history:evaluation.budgetHistory,feeScenario:null},at),
+        markRetention:{count:researchMarks.length,limit:4096,trimmed:trimmedMarks,firstAt:researchMarks[0]?.at||null,lastAt:researchMarks.at(-1)?.at||null,continuous:false}};
+    }catch{researchCache={schemaVersion:'research-panel/v1',asOf:new Date(at).toISOString(),status:'unavailable',reason:'research_data_unavailable',
+      plans:[],review:null,evaluation:null,study:{status:'unavailable',record:null,evaluation:null},budgets:null,
+      markRetention:{count:researchMarks.length,limit:4096,trimmed:trimmedMarks,firstAt:null,lastAt:null,continuous:false}};}
+    researchAt=at;return researchCache;
+  }
+  function freezeResearchStudy(){
+    const at=now(),stored=shadow.research?.(at);if(!stored||!shadow.recordResearch)throw Error('research archive unavailable');
+    const old=stored.studies.at(-1);if(old&&at<Date.parse(old.manifest.evaluationEnd))return {status:'already_frozen',study:old,research:researchPanel(true)};
+    const p=provider.status(),feeBasis=researchFeeBasis(p.settings),fingerprints=studyFingerprints(feeBasis),start=Math.floor(at/900000)*900000+900000;
+    const previous=shadow.export(at).history||shadow.status(at).rounds;
+    const manifest=Research.freezeHoldout({frozenAt:new Date(at).toISOString(),trainingEnd:new Date(at).toISOString(),
+      evaluationStart:new Date(start).toISOString(),evaluationEnd:new Date(start+10*900000).toISOString(),
+      trainingRoundIds:previous.filter(r=>Date.parse(r.end)<=at&&Date.parse(r.at)<=at).map(r=>r.id),
+      ruleFingerprint:fingerprints.rule,inputFingerprint:fingerprints.input,costFingerprint:fingerprints.cost,regimeDefinitionFingerprint:RESEARCH_CODE.regime});
+    const value={schemaVersion:'research-study-record/v1',id:manifest.fingerprint,createdAt:manifest.frozenAt,feeBasis,codeFingerprints:{...RESEARCH_CODE},manifest};
+    if(!shadow.recordResearch('research_study',value))throw Error('research archive unavailable');
+    return {status:'frozen',study:value,research:researchPanel(true)};
+  }
   function advanceShadow(){
     try{
       const view=provider.simulationState(),ready=safetyStatus().ready===true;
@@ -121,10 +213,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
     if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
       &&(!req.headers.origin||req.headers.origin===origin)){
-      try{return reply(200,{...(req.url==='/shadow'?shadow.status(now()):shadow.export(now())),
+      try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,
+        ...(req.url==='/shadow/export'?{researchArchive:value.research||null}:{}),research:researchPanel(),
         ...(shadowError?{status:'unavailable',reason:'shadow_processing_failed'}:{})});}
       catch{return reply(503,{version:1,mode:'shadow',status:'unavailable',reason:'shadow_processing_failed'});}
     }
+    if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,researchPanel());
     if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
       try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
     }
@@ -176,6 +270,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     req.on('end', async () => {
       try {
         const incoming = JSON.parse(body);
+        if(req.url==='/research/study'){
+          if(!incoming||Object.keys(incoming).join(',')!=='action'||incoming.action!=='freeze')throw Error('invalid research study request');
+          try{return reply(200,freezeResearchStudy());}catch{return reply(503,{status:'unavailable',reason:'research_archive_unavailable'});}
+        }
         if(req.url==='/public-book'){
           if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');
           return reply(200,await publicBook.read(incoming.sourceUrl));
@@ -200,7 +298,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if (req.url === '/provider/key') return reply(200, provider.configure(incoming));
         if (req.url === '/provider/forget') return reply(200, provider.forget(incoming));
-        if (req.url === '/provider/control') return reply(200, provider.control(incoming));
+        if (req.url === '/provider/control') {
+          if(provider.canCaptureCostStart?.(incoming))try{await provider.captureCostBoundary('start',String(incoming.commandId));}catch{}
+          return reply(200, provider.control(incoming));
+        }
         if (req.url === '/provider/settings') return reply(200, provider.updateSettings(incoming));
         if (req.url === '/provider/image') return reply(200, provider.acceptImage(incoming));
         if (req.url === '/provider/tick') return reply(200, await provider.tick());
@@ -267,6 +368,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if (!append(record)) {
           return reply(507, {error:'log unavailable'});
         }
+        rememberResearchMark(record);
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
         remember(seen, hash);
         if(record.type==='observation'||record.type==='spot')advanceShadow();
@@ -294,6 +396,7 @@ if (require.main === module) {
     if (args.length && (args.length !== 2 || args[0] !== '--repo-root')) throw Error('invalid option');
     createServer({
       extensionId:process.env.EXTENSION_ID,
+      usageFetchImpl:globalThis.fetch,
       credentialStore:require('./credential-store.cjs').createCredentialStore(),
       stateStore:require('./provider-state-store.cjs').createStateStore(),
       incidentStore:createIncidentStore(),repairControlStore:createRepairControl(),repoRoot:args[1]||path.dirname(__dirname),

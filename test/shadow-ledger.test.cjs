@@ -78,7 +78,8 @@ test('settlement uses exact saved identity and resolves only once; outcome and n
   assert.equal(s.metrics.settlementWins,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.netAfterAllCostsCents,37);
   const expensive=roundEconomics({...s.rounds[0],policy:{...s.rounds[0].policy,runningCostPerRoundCents:50}},f.now);
   assert.equal(expensive.settlementOutcome,'win');assert.equal(expensive.profitable,false);assert.equal(expensive.netAfterAllCostsCents,-11);
-  const blocked=fixture(t);assert.equal(current(blocked.ledger.observe(input(T,{runningCost:50}))).entry,null,'the live shared gate rejects that known excessive running cost');
+  const development=fixture(t);assert.ok(current(development.ledger.observe(input(T,{runningCost:50}))).entry,
+    'Jev development expense is reported separately and does not block a trading-fee-positive reference entry');
   const expensiveSettlement=fixture(t);assert.equal(current(expensiveSettlement.ledger.observe(input(T,{settlementFee:50}))).entry,null,
     'known settlement expense cannot be hidden by a cheaper closing-fee reserve');
   await f.ledger.resolvePending();assert.equal(calls,1);assert.equal(f.reopen().status().rounds.length,1,'resolver never creates an unobserved current quarter');

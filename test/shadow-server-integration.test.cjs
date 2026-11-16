@@ -9,6 +9,21 @@ const {createProviderSession}=require('../companion/provider-session.cjs');
 const {createHistory}=require('../companion/market-context.cjs');
 const Records=require('../extension/public-records.js');
 const Market=require('../extension/market.js');
+const {createShadowLedger}=require('../companion/shadow-ledger.cjs');
+const {appendRecord}=require('../companion/log-store.cjs');
+const {WebSocket}=require('ws');
+const vm=require('node:vm'),{createRequire}=require('node:module');
+function virtualResearchServer(changedFile=null){
+  const filename=require.resolve('../companion/server.cjs'),localRequire=createRequire(filename),reads=new Map();
+  const replacement=changedFile?path.resolve(path.dirname(filename),changedFile):null;
+  const virtualFs={...fs,readFileSync(file,options){const resolved=path.resolve(file);reads.set(resolved,(reads.get(resolved)||0)+1);
+    const original=fs.readFileSync(file,options);return resolved===replacement?original+'\n// synthetic protocol change\n':original;}};
+  const scopedRequire=name=>name==='node:fs'?virtualFs:localRequire(name);scopedRequire.main=localRequire.main;
+  const context={module:{exports:{}},require:scopedRequire,__dirname:path.dirname(filename),__filename:filename,
+    Buffer,structuredClone,setInterval,clearInterval,setTimeout,clearTimeout};
+  vm.runInNewContext(fs.readFileSync(filename,'utf8')+'\nmodule.exports.testFingerprints=RESEARCH_CODE;',context,{filename});
+  return {...context.module.exports,reads};
+}
 
 async function fixture(t,{fail=false}={}){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'shadow-integration-'));
@@ -101,4 +116,114 @@ test('an accepted forecast reaches shadow synchronously even with only 100ms lef
   assert.deepEqual(events,['persisted','accepted']);assert.equal(requests,1);
   assert.equal(Date.parse(acceptedView.forecast.expiresAt)-now,100);assert.equal(acceptedView.forecast.modelAction,'YES');
   assert.doesNotMatch(JSON.stringify(acceptedView),/synthetic-key|Authorization|answers/);session.stop();
+});
+
+async function researchFixture(t,{usageFetchImpl=null,restore=false,modelReply=null}={}){
+  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'research-http-')),logFile=path.join(directory,'public.jsonl'),extensionId='d'.repeat(32),origin='chrome-extension://'+extensionId;
+  let now=Date.parse('2026-11-14T23:34:00Z'),server,base,ledgerReads=0,modelCalls=0,serverFactory=createServer;const sockets=[];
+  if(restore)appendRecord(logFile,{type:'observation',at:new Date(now-1000).toISOString(),evidenceReceivedAt:new Date(now-900).toISOString(),
+    observation:{sourceUrl:'https://robinhood.com/events/research-restore',observedAt:new Date(now-1000).toISOString(),pairs:[]}});
+  async function open(){server=serverFactory({extensionId,logFile,usageFetchImpl,now:()=>now,healthIntervalMs:60000,
+    fetchImpl:async(url,options)=>{modelCalls++;if(modelReply)return modelReply(url,options);throw Error('unexpected model call');},shadowLedgerFactory:options=>{
+      const ledger=createShadowLedger(options),status=ledger.status;return {...ledger,status(at){ledgerReads++;return status(at);}};}});
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));base='http://127.0.0.1:'+server.address().port;}
+  await open();t.after(async()=>{for(const socket of sockets)socket.terminate();await new Promise(resolve=>server.close(resolve));fs.rmSync(directory,{recursive:true,force:true});});
+  return {logFile,origin,get:(route,requestOrigin=origin)=>fetch(base+route,{headers:{Origin:requestOrigin,Connection:'close'}}),
+    post:(route,body,requestOrigin=origin)=>fetch(base+route,{method:'POST',headers:{Origin:requestOrigin,'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)}),
+    advance:ms=>now+=ms,now:()=>now,reads:()=>ledgerReads,modelCalls:()=>modelCalls,
+    connect:()=>new Promise((resolve,reject)=>{const socket=new WebSocket(base.replace('http:','ws:')+'/observer',{origin});sockets.push(socket);
+      socket.once('message',bytes=>resolve({socket,cycle:JSON.parse(bytes)}));socket.once('error',reject);}),
+    restart:async(factory=createServer)=>{await new Promise(resolve=>server.close(resolve));serverFactory=factory;await open();}};
+}
+
+test('research protocol fingerprints cover price, sizing, fill and input/cost adapters once per module load',()=>{
+  const original=virtualResearchServer();
+  for(const file of ['../extension/estimate.js','../extension/order-sizing.js','shadow-ledger.cjs','server.cjs','public-settlement.cjs',
+    'provider-session.cjs','market-context.cjs','running-cost.cjs','../extension/public-records.js','../extension/content.js','../package-lock.json']){
+    const changed=virtualResearchServer(file);
+    for(const role of ['rule','input','cost','regime'])assert.notEqual(changed.testFingerprints[role],original.testFingerprints[role],`${file}:${role}`);
+    assert.equal(changed.reads.get(path.resolve(path.dirname(require.resolve('../companion/server.cjs')),file)),1,file);
+  }
+  assert.ok([...original.reads.values()].every(count=>count===1),'source hashing is performed once, without repeated role reads');
+});
+
+test('a changed public runtime preserves the frozen study and reports protocol_changed without refreezing',async t=>{
+  const f=await researchFixture(t),frozen=await f.post('/research/study',{action:'freeze'}).then(r=>r.json());
+  const bytes=fs.readFileSync(f.logFile+'.shadow.jsonl','utf8'),changed=virtualResearchServer('../extension/estimate.js');
+  const reads=[...changed.reads.entries()];await f.restart(changed.createServer);
+  const panel=await f.get('/research').then(r=>r.json());assert.equal(panel.study.status,'protocol_changed');
+  assert.equal(panel.study.reason,'frozen_protocol_does_not_match_current_runtime');assert.deepEqual(panel.study.record,frozen.study);
+  assert.equal(panel.study.evaluation,null);const repeated=await f.post('/research/study',{action:'freeze'}).then(r=>r.json());
+  assert.equal(repeated.status,'already_frozen');assert.equal(repeated.study.id,frozen.study.id);
+  assert.equal(fs.readFileSync(f.logFile+'.shadow.jsonl','utf8'),bytes);assert.deepEqual([...changed.reads.entries()],reads);
+  assert.equal(f.modelCalls(),0);
+});
+
+test('public research reads share a five-second RAM cache and restored source marks require no new model work',async t=>{
+  const f=await researchFixture(t,{restore:true});const initial=await f.get('/research').then(r=>r.json()),reads=f.reads();
+  assert.equal(initial.schemaVersion,'research-panel/v1');assert.equal(initial.status,'ready');assert.equal(initial.markRetention.count,1);
+  assert.equal(initial.markRetention.limit,4096);assert.equal(initial.markRetention.continuous,false);
+  for(let n=0;n<12;n++)assert.deepEqual(await f.get('/research').then(r=>r.json()),initial);
+  assert.equal(f.reads(),reads);f.advance(5000);const updated=await f.get('/research').then(r=>r.json());assert.notEqual(updated.asOf,initial.asOf);
+  assert.equal(f.reads(),reads+1);assert.equal(f.modelCalls(),0);assert.equal(updated.evaluation.profitabilityVerified,false);
+  assert.equal((await f.get('/research','https://foreign.example')).status,403);
+  assert.doesNotMatch(JSON.stringify(updated),/key-cost-study|Authorization|privateFacts|confirmedTradeCosts/);
+});
+
+test('trusted research freeze is next-quarter, append-only, idempotent and never activates Jev or trading',async t=>{
+  const f=await researchFixture(t);const before=await f.get('/provider/status').then(r=>r.json());
+  assert.equal((await f.post('/research/study',{action:'freeze'},'https://foreign.example')).status,403);
+  assert.equal((await f.post('/research/study',{action:'freeze',privateCanary:'PRIVATE'})).status,400);
+  assert.equal((await f.post('/research/study',{action:'start'})).status,400);
+  const response=await f.post('/research/study',{action:'freeze'});assert.equal(response.status,200);const frozen=await response.json();
+  assert.equal(frozen.status,'frozen');const manifest=frozen.study.manifest,start=Math.floor(f.now()/900000)*900000+900000;
+  assert.equal(manifest.evaluationStart,new Date(start).toISOString());assert.equal(Date.parse(manifest.evaluationEnd)-start,10*900000);
+  assert.equal(manifest.frozenAt,new Date(f.now()).toISOString());assert.match(frozen.study.codeFingerprints.rule,/^[a-f0-9]{64}$/);
+  assert.equal(frozen.research.study.status,'waiting');assert.equal(frozen.research.evaluation.coverage.tenTradingCycleComplete,false);
+  const bytes=fs.readFileSync(f.logFile+'.shadow.jsonl','utf8');const duplicate=await f.post('/research/study',{action:'freeze'}).then(r=>r.json());
+  assert.equal(duplicate.status,'already_frozen');assert.equal(duplicate.study.id,frozen.study.id);assert.equal(fs.readFileSync(f.logFile+'.shadow.jsonl','utf8'),bytes);
+  await f.restart();const restored=await f.get('/research').then(r=>r.json());assert.equal(restored.study.record.id,frozen.study.id);
+  f.advance(1200000);const collecting=await f.post('/research/study',{action:'freeze'}).then(r=>r.json());
+  assert.equal(collecting.study.id,frozen.study.id);assert.equal(collecting.research.study.status,'collecting');
+  const after=await f.get('/provider/status').then(r=>r.json());assert.equal(after.running,false);assert.equal(after.calls,0);assert.equal(f.modelCalls(),0);
+  assert.equal(after.settings.intervalSeconds,before.settings.intervalSeconds);
+  const exported=await f.get('/shadow/export').then(r=>r.json());assert.equal(exported.researchArchive.studies[0].id,frozen.study.id);
+  assert.doesNotMatch(bytes,/PRIVATE|key-cost-study|Authorization|savedKey|privateFacts|actualTradeCosts/);
+});
+
+test('Stop during deferred cost-baseline capture makes the old Start stale and duplicate commands share one read',async t=>{
+  let release,reads=0;const f=await researchFixture(t,{usageFetchImpl:async()=>{reads++;if(reads===1)await new Promise(resolve=>{release=resolve;});
+    return new Response(JSON.stringify({data:{usage:1}}));}});
+  await f.post('/provider/key',{key:'synthetic-http-cost-key',commandId:1});
+  const starting=f.post('/provider/control',{action:'start',newSession:true,commandId:2});while(!release)await new Promise(setImmediate);
+  const duplicate=f.post('/provider/control',{action:'start',newSession:true,commandId:2});
+  await new Promise(setImmediate);assert.equal(reads,1);
+  const stopped=await f.post('/provider/control',{action:'stop',commandId:3}).then(r=>r.json());assert.equal(stopped.running,false);
+  release();assert.equal((await starting.then(r=>r.json())).running,false);assert.equal((await duplicate.then(r=>r.json())).running,false);
+  assert.equal((await f.get('/provider/status').then(r=>r.json())).running,false);assert.equal(f.modelCalls(),0);
+  assert.doesNotMatch(JSON.stringify(await f.get('/research').then(r=>r.json())),/synthetic-http-cost-key|key-cost-study|usageDollars/);
+});
+
+test('an original accepted HTTP forecast persists its public review once without adding research to model inputs',async t=>{
+  const f=await researchFixture(t,{modelReply:async(_url,options)=>{
+    assert.doesNotMatch(options.body,/research-panel|research-public-plan|key-cost-study|PRIVATE_CANARY/);
+    return new Response(JSON.stringify({model:'typesafe/jev-1.14',usage:{cost:0,input_tokens:100},answers:{
+      action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},settlement_yes:{type:'noul',noul:.8},
+      strength:{type:'score',score:8,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===8?1:0]))}}}));}});
+  const {cycle}=await f.connect(),at=new Date(f.now()).toISOString(),title='BTC 15 min · 6:30–6:45 PM EST';
+  const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+  const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
+  const observation=Records.sanitizeObservation({sourceUrl:'https://robinhood.com/events/research-http-original',title,terms,window:terms.window,observedAt:at,sourceHealth:health,
+    acquisition:{generation:cycle.generation,cycleId:cycle.cycleId,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+    spotContext:{price:'$101.00',observedAt:at,...health},pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'100.00',condition:'or above',bid:29,ask:30}]});
+  assert.equal((await f.post('/records',{type:'observation',at,observation})).status,201);
+  await f.post('/entry',{roundKey:observation.roundKey,state:'none',hold:false});
+  await f.post('/provider/key',{key:'synthetic-research-key',commandId:1});
+  const started=await f.post('/provider/control',{action:'start',newSession:true,commandId:2}).then(r=>r.json());assert.equal(started.running,true);
+  assert.equal((await f.post('/provider/tick',{}).then(r=>r.json())).status,'forecast_recorded');
+  const research=await f.get('/research').then(r=>r.json());assert.equal(research.status,'ready');assert.equal(research.plans.length,1);
+  const original=research.plans[0];assert.equal(original.plan.schemaVersion,'research-public-plan/v1');assert.equal(original.plan.sides.YES.quantity,1);
+  const bytes=fs.readFileSync(f.logFile+'.shadow.jsonl','utf8');assert.doesNotMatch(bytes,/synthetic-research-key|privateFacts|actualTradeCosts|key-cost-study/);
+  f.advance(6000);const expired=await f.get('/research').then(r=>r.json());assert.deepEqual(expired.plans[0],original);assert.equal(f.modelCalls(),1);
+  assert.equal(fs.readFileSync(f.logFile+'.shadow.jsonl','utf8'),bytes,'reading an expired plan never rewrites it');
 });
