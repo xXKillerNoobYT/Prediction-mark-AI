@@ -19,6 +19,60 @@ test('stale required input pauses immediately, queues once, and needs explicit f
   assert.equal(s.observe(input(now)).state,'paused');assert.equal(s.status().resumeAvailable,true);
   assert.equal(s.resume('wrong'),false);assert.equal(s.resume(paused.incidentId),true);assert.equal(s.status().state,'healthy');
 });
+
+function boundInput(now){const p=input(now);Object.assign(p.snapshot,{roundKey:'round-1',eventUrl:'https://robinhood.com/events/synthetic',
+  terms:{threshold:'100.00',condition:'at-or-above'},exchangeContractId:'contract-1'});return p;}
+
+test('a 226ms late paired publication waits without relabeling the original five-second quote as fresh',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(boundInput(now));
+  now+=5061;const delayed=boundInput(now);for(const side of ['YES','NO'])delayed.snapshot.quoteStatus[side].observedAt=new Date(now-5061).toISOString();
+  delayed.snapshot.liveUsable=false;delayed.snapshot.liveMissing=['event source freshness unverified'];
+  const waiting=s.observe(delayed);assert.equal(waiting.state,'syncing');assert.equal(waiting.ready,false);
+  assert.equal(waiting.acquisitionGrace,true);assert.equal(waiting.incidentId,null);assert.ok(waiting.reasons.includes('quotes_stale'));
+  now+=226;const recovered=s.observe(boundInput(now));assert.equal(recovered.state,'healthy');assert.equal(recovered.incidentId,null);
+});
+
+test('fresh proof within the fixed acquisition deadline ends waiting without an incident',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(boundInput(now));now+=5061;
+  const delayed=boundInput(now);delayed.snapshot.liveUsable=false;
+  const waiting=s.observe(delayed);assert.equal(waiting.acquisitionGrace,true);now+=226;
+  const recovered=s.observe(boundInput(now));assert.equal(recovered.state,'healthy');assert.equal(recovered.acquisitionGrace,false);assert.equal(recovered.incidentId,null);
+});
+
+test('acquisition deadline does not slide and late fresh data cannot silently resolve its incident',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(boundInput(now));now+=100;
+  const bad=boundInput(now);bad.snapshot.liveUsable=false;const deadline=s.observe(bad).recoveryDeadline;
+  for(const offset of [1000,2000,4999]){now=start+10100+offset;assert.equal(s.observe({...bad,snapshot:{...bad.snapshot,observedAt:new Date(now).toISOString()}}).recoveryDeadline,deadline);}
+  now=start+15100;assert.equal(s.observe(boundInput(now)).state,'paused');assert.equal(s.observe(boundInput(now)).resumeAvailable,true);
+});
+
+test('acquisition waiting rejects identity, transport, execution, archive, store, conflicting quote and changed window',()=>{
+  const faults=[p=>p.snapshot.roundKey='other',p=>p.snapshot.eventUrl+='other',p=>p.snapshot.terms.threshold='101.00',
+    p=>p.snapshot.exchangeContractId='other',p=>p.connection.generation='other',p=>p.snapshot.acquisition.generation='other',
+    p=>p.connection.connected=false,p=>p.executionUncertain=true,p=>p.snapshot.logStatus='unavailable',
+    p=>p.snapshot.quoteStatus.NO.status='conflicting',p=>p.snapshot.window.end=new Date(start+1800000).toISOString()];
+  for(const fault of faults){let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(boundInput(now));now+=100;
+    const bad=boundInput(now);bad.snapshot.liveUsable=false;fault(bad);const paused=s.observe(bad);
+    assert.equal(paused.state,'paused');assert.equal(paused.acquisitionGrace,false);}
+});
+
+test('stopped observations and a restored supervisor do not restore acquisition recovery authority',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(boundInput(now));now+=100;
+  const bad=boundInput(now);bad.snapshot.liveUsable=false;assert.equal(s.observe(bad).acquisitionGrace,true);
+  assert.equal(s.observe({...bad,collectorStopped:true}).state,'stopped');assert.equal(s.observe(bad).acquisitionGrace,false);
+  assert.equal(createSafetySupervisor({now:()=>now}).observe(bad).acquisitionGrace,false);
+});
+
+test('restricted data recovery cannot resolve an older, restored or execution-uncertain incident',()=>{
+  let now=start+10000,saved={version:1,activeId:null,incidents:[]};const store={supported:true,load:()=>structuredClone(saved),save:value=>{saved=structuredClone(value);}};
+  const s=createSafetySupervisor({now:()=>now,store});s.observe(boundInput(now));now+=100;
+  const bad=boundInput(now);bad.snapshot.liveUsable=false;s.observe(bad);now+=5000;s.observe(bad);s.observe(boundInput(now));
+  assert.equal(s.recoverData({startedAt:now,generation:'test'}),false,'an incident from before this Start is not owned');
+  const restored=createSafetySupervisor({now:()=>now,store});restored.observe(boundInput(now));
+  assert.equal(restored.recoverData({startedAt:start,generation:'test'}),false);
+  s.observe({...boundInput(now),executionUncertain:true});s.observe({...boundInput(now),executionUncertain:false});
+  assert.equal(s.recoverData({startedAt:start,generation:'test'}),false);
+});
 test('a retained opposite quote cannot satisfy full market health',()=>{
   const now=start+20000,s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(input(now)).ready,true);
   const p=input(now);p.snapshot.quoteStatus.NO.observedAt=new Date(now-5000).toISOString();

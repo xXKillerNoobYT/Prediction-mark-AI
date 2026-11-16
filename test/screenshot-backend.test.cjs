@@ -198,8 +198,10 @@ test('image endpoint keeps Origin/custom-header gates and cannot bypass producti
   assert.equal(accepted.status,200);assert.equal((await accepted.json()).screenshot.available,true);assert.equal(calls,0);
   await paired('stale');
   const blocked=await (await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
-  assert.equal(blocked.screenshot.available,false);assert.equal(blocked.state,'safety_paused');
-  assert.equal((await (await post('/provider/tick',{})).json()).status,'not_started');assert.equal(calls,0);
+  assert.equal(blocked.screenshot.available,false);assert.equal(blocked.state,'waiting_for_current_data');
+  assert.equal(blocked.running,true);assert.equal(blocked.safety.ready,false);assert.equal(blocked.safety.acquisitionGrace,true);
+  assert.equal((await post('/provider/image',{...f.image(),captureToken:started.screenshot.captureToken})).status,400);
+  assert.equal((await (await post('/provider/tick',{})).json()).status,'waiting_for_current_data');assert.equal(calls,0);
   f.advance(15000);
   // A new issued cycle avoids depending on wall-clock scheduling after advancing the fake clock past the heartbeat timeout.
   socket.terminate();
@@ -207,7 +209,9 @@ test('image endpoint keeps Origin/custom-header gates and cannot bypass producti
   t.after(()=>renewed.terminate());
   cycle=await new Promise((resolve,reject)=>{renewed.once('message',bytes=>resolve(JSON.parse(bytes)));renewed.once('error',reject);});
   await paired('fresh');
-  const resumed=await(await post('/provider/control',{action:'start',commandId:4,acknowledgedIncidentId:blocked.safety.incidentId})).json();
+  const reconnected=await(await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
+  assert.equal(reconnected.running,false,'a changed observer generation cannot resume the previous run');assert.equal(calls,0);
+  const resumed=await(await post('/provider/control',{action:'start',commandId:4,acknowledgedIncidentId:reconnected.safety.incidentId})).json();
   assert.equal(resumed.running,true);
   assert.equal((await post('/provider/image',{...f.image(),captureToken:resumed.screenshot.captureToken})).status,200);
   assert.equal((await(await post('/provider/tick',{})).json()).status,'forecast_recorded');

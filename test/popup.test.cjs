@@ -63,7 +63,10 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
-        if(message.type==='WORKFLOW_STATUS')return {...workflowStatus,automatic:automaticStatus};
+        if(message.type==='WORKFLOW_STATUS'){
+          if(options.failedWorkflowStatus)throw Error('fixture workflow unavailable');
+          return {...workflowStatus,automatic:automaticStatus};
+        }
         if(message.type==='WORKFLOW_START'){
           const value={state:'running',mode:message.mode,cycleLimit:message.cycleLimit,remainingCycles:message.cycleLimit||null,reason:null,limits:message.limits,...options.workflowStartResult};
           workflowStatus=value;
@@ -678,6 +681,86 @@ test('model WAIT disables buy preparation and displays score separately from con
   assert.doesNotMatch(f.elements.get('yesSignalMath').textContent,/Model confidence 8/);
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(m=>m.type==='privateTicket'&&m.event==='PREPARE'),false);
 });
+test('Manual action threshold follows the active frozen limit instead of the legacy strength setting',async()=>{
+  for(const [active,saved,disabled]of [[5,5,false],[7,5,true]]){
+    const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
+    fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:saved}};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:active}}});
+    await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'5');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,disabled);
+    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`5/10.*minimum ${active}/10`));
+    assert.equal(f.elements.get('autoSessionRating').value,active);
+  }
+});
+
+test('preview strength uses saved run settings while Manual locks still require a live verified run',async()=>{
+  for(const workflowStatus of [{state:'stopped'},{state:'unknown',mode:null}]){
+    const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
+    fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:5}};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus});
+    await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    assert.match(f.elements.get('yesFillState').textContent,/Fill blocked/);
+    assert.match(f.elements.get('yesFillState').textContent,/5\/10.*minimum 5\/10/);
+    assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Fill eligible/);
+    await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(value=>value.event==='PREPARE'),false);
+  }
+});
+
+test('meeting the Manual threshold cannot override WAIT or paused inputs and held choices explain their locks',async()=>{
+  const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
+  fixture.state.workflowPreferences={limits:{minRating:5}};fixture.providerStatus.lastForecast.modelAction='WAIT';
+  const snapshot=privateFixture(fixture);snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:5}}});
+  await f.click('checkTicket');assert.equal(f.elements.get('heldBUY_MORESelect').disabled,true);
+  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/model wait.*5\/10.*minimum 5\/10/);
+  f.updateWorkflow({state:'paused',reason:'source_or_safety_paused'});f.render();await f.flush();
+  for(const action of ['BUY_MORE','CLOSE','HOLD']){
+    assert.equal(f.elements.get('held'+action+'Select').disabled,true);
+    assert.match(f.elements.get('held'+action+'Availability').textContent,/source or safety paused/);
+    assert.doesNotMatch(f.elements.get('held'+action+'Availability').textContent,/Fill eligible/);
+  }
+});
+
+test('a stale workflow read cannot unlock an otherwise eligible Manual action',async()=>{
+  const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
+  fixture.state.workflowPreferences={limits:{minRating:5}};
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:5}}};
+  const f=await harness(options);await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  options.failedWorkflowStatus=true;f.setNow(fixture.now+3000);f.render();await f.flush();
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.match(f.elements.get('yesFillState').textContent,/run status unverified/);
+  assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Fill eligible/);
+  await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(value=>value.event==='PREPARE'),false);
+});
+
+test('source recovery blocks all trade choices until companion freshness is confirmed',async()=>{
+  for(const action of ['BUY','BUY_MORE','CLOSE']){
+    const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+    if(action!=='BUY')snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+    if(action==='CLOSE')fixture.providerStatus.lastForecast.probabilityYes=.1;
+    fixture.providerStatus.safety={state:'syncing',ready:false,acquisitionGrace:true,recoveryDeadline:new Date(fixture.now+5000).toISOString()};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
+    const id=action==='BUY'?'yesSelectBUY':'held'+action+'Select',before=f.panelMessages.length;
+    assert.equal(f.elements.get(id).disabled,true);
+    assert.match(f.elements.get(action==='BUY'?'yesFillState':'held'+action+'Availability').textContent,/waiting for fresh data/);
+    await f.click(id);await f.click('submitManualOrder');
+    assert.equal(f.panelMessages.slice(before).some(value=>['PREPARE','COMMIT','PAUSE','UPDATE','ARM'].includes(value.event)),false);
+    f.updateProvider({safety:{state:'healthy',ready:true,acquisitionGrace:false}});f.render();await f.flush();
+    assert.equal(f.elements.get(id).disabled,false);
+  }
+});
+
+test('source recovery arriving during preparation prevents a late Manual commit',async()=>{
+  const fixture=candidateFixture('YES'),prepareGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),prepareGate});
+  const selecting=f.click('yesSelectBUY');await f.flush();
+  assert.equal(f.panelMessages.filter(value=>value.event==='PREPARE').length,1);
+  f.updateProvider({safety:{state:'syncing',ready:false,acquisitionGrace:true}});f.render();await f.flush();
+  prepareGate.resolve();await selecting;
+  assert.equal(f.panelMessages.some(value=>value.event==='COMMIT'),false);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/waiting for fresh data/);
+});
+
 test('compact math shows current gap, movement coverage and ten-window cost assumptions, then clears on stale data',async()=>{
   const fixture=candidateFixture('YES');
   fixture.providerStatus.decisionMath=require('../companion/decision-math.cjs').buildDecisionMath({
@@ -1068,11 +1151,57 @@ test('confirmed external holding replaces entry choices and transient unknown re
   assert.equal(f.elements.get('entryChoices').hidden,false);assert.equal(f.elements.get('positionChoices').hidden,true);
 });
 
+test('held YES and NO positions show independent action meters and clear unavailable ratings',async()=>{
+  for(const side of ['YES','NO']){
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    const pair=fixture.state.observation.pairs.find(value=>value.side===side);pair.bid=40;pair.ask=50;
+    fixture.providerStatus.lastForecast.probabilityYes=side==='YES'?.64:.36;
+    snapshot.binding.side=side;snapshot.position={state:'held',side,quantity:3,availableCloseQuantity:2};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
+    assert.equal(f.elements.get('positionChoices').hidden,false);
+    for(const [action,value]of Object.entries({BUY_MORE:5,CLOSE:1,HOLD:8})){
+      const id='held'+action;
+      assert.equal(f.elements.get(id+'ActionStrength').textContent,String(value));
+      assert.equal(f.elements.get(id+'StrengthGauge').attributes['aria-valuenow'],String(value));
+      assert.match(f.elements.get(id+'StrengthGauge').attributes['aria-valuetext'],/heuristic, not win probability/);
+      assert.equal(f.elements.get(id+'StrengthArc').attributes['stroke-dasharray'],`${(value-1)/9*157} 157`);
+    }
+    f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,strength:7}});f.render();await f.flush();
+    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'7');
+    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'5');
+    assert.equal(f.elements.get('heldCLOSEActionStrength').textContent,'1');
+    f.updatePrivate({...snapshot,position:{state:'unknown'}});await f.click('checkTicket');
+    for(const action of ['BUY_MORE','CLOSE','HOLD']){
+      const id='held'+action;
+      assert.equal(f.elements.get(id+'ActionStrength').textContent,'—');
+      assert.equal(f.elements.get(id+'StrengthGauge').attributes['aria-valuenow'],undefined);
+      assert.equal(f.elements.get(id+'StrengthGauge').attributes['aria-valuetext'],'Unavailable');
+      assert.equal(f.elements.get(id+'StrengthArc').attributes['stroke-dasharray'],'0 157');
+      assert.equal(f.elements.get(id+'Select').disabled,true);
+    }
+  }
+});
+
+test('stale held-position and forecast data cannot retain current action meter ratings',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
+  assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'8');
+  f.setNow(fixture.now+6000);f.render();await f.flush();
+  for(const action of ['BUY_MORE','CLOSE','HOLD']){
+    assert.equal(f.elements.get('held'+action+'ActionStrength').textContent,'—');
+    assert.equal(f.elements.get('held'+action+'StrengthGauge').attributes['aria-valuenow'],undefined);
+    assert.equal(f.elements.get('held'+action+'StrengthArc').attributes['stroke-dasharray'],'0 157');
+  }
+  assert.equal(f.elements.get('heldCLOSESelect').disabled,true);
+});
+
 test('a submitted entry is not a holding, and a stale holding cannot become a new-round position',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   snapshot.orders.pendingEntryQuantity=2;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
   assert.equal(f.elements.get('entryChoices').hidden,false);assert.equal(f.elements.get('positionChoices').hidden,true);
+  assert.equal(f.elements.get('heldBUY_MOREStrengthGauge').attributes['aria-valuenow'],undefined);
   snapshot.position={state:'held',side:'NO',quantity:2,availableCloseQuantity:1};snapshot.orders.pendingEntryQuantity=0;
   await f.click('checkTicket');assert.equal(f.elements.get('entryChoices').hidden,true);
   f.setNow(fixture.now+6000);f.render();await f.flush();
@@ -1146,6 +1275,49 @@ test('header modes persist preferences without starting from status or saved Aut
   assert.equal(start.mode,'auto');assert.equal(start.cycleLimit,5);assert.equal(start.limits.maxSpendCents,300);assert.equal(start.limits.maxContractsPerCycle,1);
   assert.match(f.elements.get('workflowStatus').textContent,/Auto running/);
   assert.equal(f.state.workflowPreferences.mode,'auto');assert.equal('active' in f.state.workflowPreferences,false);
+});
+
+test('a recovering run retains frozen limits and countdown without starting or permitting edits',async()=>{
+  for(const mode of ['manual','auto']){
+    const fixture=candidateFixture('YES'),limits={maxSpendCents:200,maxContracts:20,maxOrders:40,minRating:7,roundLimit:2,runningCostCentsPerOrder:2,maxPriceCents:90,maxContractsPerCycle:2};
+    fixture.state.workflowPreferences={mode,cycleLimit:5,countdownCycles:5,limits:{...limits,minRating:5}};
+    fixture.providerStatus.running=false;fixture.providerStatus.analysisResumePending=true;
+    fixture.providerStatus.safety={state:'paused',ready:false,incidentId:'source-outage',reasons:['event_source_stale'],resumeAvailable:false};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+      workflowStatus:{state:'paused',mode,cycleLimit:2,remainingCycles:1,recoveryPending:true,reason:'source_recovery_wait',limits},
+      automaticStatus:{state:'paused',recoveryPending:mode==='auto',reason:'source_recovery_wait',limits}});
+    await f.click('checkTicket');
+    assert.match(f.elements.get('workflowStatus').textContent,/Paused.*recovering data; resumes automatically/);
+    assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');assert.equal(f.elements.get('workflowCycles').value,2);
+    assert.equal(f.elements.get('autoSessionRating').value,7);assert.equal(f.elements.get('autoSessionBudget').value,'2.00');
+    assert.equal(f.elements.get('workflowStart').textContent,'Recovering…');assert.equal(f.elements.get('workflowStart').disabled,true);
+    assert.equal(f.elements.get('workflowStop').disabled,false);assert.equal(f.elements.get('toggleJev').disabled,true);
+    assert.match(f.elements.get('jevStatus').textContent,/Paused.*recovering/);assert.doesNotMatch(f.elements.get('recommendationTitle').textContent,/Stopped/);
+    for(const id of ['workflowManual','workflowAuto','workflowCycles','workflowUnlimited','workflowCountdown','autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','saveWorkflowLimits'])assert.equal(f.elements.get(id).disabled,true,id);
+    if(mode==='auto')assert.match(f.elements.get('automaticStatus').textContent,/PAUSED.*RECOVERING.*resumes automatically/);
+    const before=f.changes.length;
+    await f.click('workflowStart');await f.click('workflowAuto');await f.click('workflowManual');await f.click('workflowUnlimited');await f.click('saveWorkflowLimits');await f.click('settingsStartJev');
+    for(let n=0;n<3;n++){f.render();await f.flush();}
+    assert.equal(f.changes.length,before);assert.equal(f.panelMessages.some(value=>['WORKFLOW_START','AUTO_ARM'].includes(value.type)),false);
+    assert.equal(f.providerRequests.some(value=>value.url.endsWith('/control')&&value.body.action==='start'),false);
+    f.updateWorkflow({state:'running',recoveryPending:false,reason:null});
+    f.updateProvider({running:true,analysisResumePending:false,forecastRefreshPending:false,safety:{state:'healthy',ready:true}});f.render();await f.flush();
+    assert.match(f.elements.get('workflowStatus').textContent,new RegExp(mode==='auto'?'Auto running':'Manual running'));
+    assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');assert.equal(f.elements.get('workflowCycles').value,2);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,mode==='auto');
+    assert.equal(f.panelMessages.some(value=>['WORKFLOW_START','AUTO_ARM'].includes(value.type)),false);
+  }
+});
+
+test('a hard-paused run remains a deliberate restart and Stop remains available during recovery',async()=>{
+  const hard=await harness({workflowStatus:{state:'paused',recoveryPending:false,reason:'execution_uncertain'}});
+  assert.doesNotMatch(hard.elements.get('workflowStatus').textContent,/resumes automatically/);
+  assert.equal(hard.elements.get('workflowStart').disabled,false);assert.equal(hard.elements.get('workflowStart').textContent,'Start Manual');
+  const recovering=await harness({workflowStatus:{state:'paused',recoveryPending:true,reason:'source_recovery_wait'}});
+  await recovering.click('workflowStop');
+  assert.match(recovering.elements.get('workflowStatus').textContent,/stopped/);
+  assert.equal(recovering.panelMessages.filter(value=>value.type==='WORKFLOW_STOP').length,1);
+  assert.equal(recovering.panelMessages.some(value=>value.type==='WORKFLOW_START'),false);
 });
 
 test('shared countdown shows zero and completed state for Manual and Auto',async()=>{

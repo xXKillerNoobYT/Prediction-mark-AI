@@ -8,6 +8,14 @@ test('workflow header controls and labeled run defaults fit sidebar and settings
       const html=fs.readFileSync(path.join(__dirname,'../extension',file),'utf8').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'');
       await page.setContent(html);await page.addStyleTag({content:fs.readFileSync(path.join(__dirname,'../extension/popup.css'),'utf8')});
       if(file!=='settings.html'){
+        const meters=await page.evaluate(()=>{
+          document.getElementById('positionChoices').hidden=false;document.getElementById('entryChoices').hidden=true;
+          return [...document.querySelectorAll('#positionChoices .strength-gauge')].map(node=>{
+            const r=node.getBoundingClientRect();return {id:node.id,left:r.left,right:r.right,height:r.height,role:node.getAttribute('role'),label:node.getAttribute('aria-label'),min:node.getAttribute('aria-valuemin'),max:node.getAttribute('aria-valuemax'),text:node.textContent};
+          });
+        });
+        assert.equal(meters.length,3);
+        for(const meter of meters){assert.ok(meter.left>=0&&meter.right<=width+1,`${file} ${width} ${meter.id} fits viewport`);assert.ok(meter.height>0&&meter.height<=110);assert.equal(meter.role,'meter');assert.match(meter.label,/action strength, heuristic/);assert.equal(meter.min,'1');assert.equal(meter.max,'10');assert.match(meter.text,/—.*1.*10/);}
         const math=await page.evaluate(()=>{
           for(const details of document.querySelectorAll('.market-math'))details.open=true;
           for(const id of ['mathRound','mathMovement','mathEconomics','mathTenRounds','shadowPolicy','shadowCosts','shadowNet','shadowResults','shadowCoverage'])document.getElementById(id).textContent=

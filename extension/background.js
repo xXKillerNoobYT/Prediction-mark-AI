@@ -77,6 +77,9 @@ async function automaticContext(statusOnly=false){
     if(!reason&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
     const value={ready:!reason,reason,boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
+      acquisitionGrace:provider.running===true&&provider.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId,
+      dataRecoveryPending:provider.analysisResumePending===true&&provider.safety?.dataRecoveryEligible===true,
+      forecastRefreshPending:provider.forecastRefreshPending===true&&provider.safety?.ready===true,
       sessionId:session?.anchorStart,roundKey:o?.roundKey,roundEnd:o?.window?.end,
       sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,runningCostEstimate,settlementFeeCents,
       sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle?[]:Object.values(proposals.sides).flat(),privateReply,waitingForNextCycle,
@@ -133,10 +136,10 @@ async function ensureWorkflowObservations(valid){
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
   ensureObservations:ensureWorkflowObservations,pauseActions:()=>automaticRequest('PAUSE'),
-  automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason)}});
+  automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
-  if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
+    if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
     ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state))
     autoSession?.disarm('settings_or_session_changed');
 });
@@ -649,17 +652,21 @@ function connectObserver(){
     const age=Date.now()-Date.parse(message.at);
     if(!(age>=0&&age<5000)||connectionGeneration&&message.generation!==connectionGeneration||message.cycleId<=lastSocketCycle)return;
     connectionGeneration=message.generation;lastSocketCycle=message.cycleId;
-    const boundaryGrace=message.safety?.state==='syncing'&&message.safety.boundaryGrace===true&&!message.safety.incidentId;
-    if((message.jevRunning!==true||message.safety?.ready!==true&&!boundaryGrace)
-      &&['armed','submitting'].includes(autoSession?.status().state))autoSession.disarm('source_or_safety_paused');
+    const recoveryGrace=message.safety?.state==='syncing'&&(message.safety.boundaryGrace===true||message.safety.acquisitionGrace===true)&&!message.safety.incidentId;
+    const sourceRecovery=message.safety?.acquisitionGrace===true||message.safety?.dataRecoveryEligible===true;
+    if(sourceRecovery&&(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending))autoSession.pauseRecovery();
+    else if((message.jevRunning!==true||message.safety?.ready!==true&&!recoveryGrace)
+      &&(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending))autoSession.disarm('source_or_safety_paused');
     if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning,
       safetyState:['stopped','syncing','healthy','paused'].includes(message.safety?.state)?message.safety.state:'paused'}).catch(()=>{});
-    void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(result=>{
+    void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(async result=>{
       const automatic=autoSession?.status()?.state;
       const automaticState=['disarmed','armed','submitting','paused','completed'].includes(automatic)?automatic:null;
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status,
         diagnostics:{...result.diagnostics,automaticState}}));
-      if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true&&autoSession?.status().state==='armed')void autoSession.tick();
+      if(epoch===connectionEpoch)await workflow?.refresh();
+      if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true
+        &&(autoSession?.status().state==='armed'||autoSession?.status().recoveryPending))void autoSession.tick();
     });
   };
   socket.onclose=()=>{
@@ -701,6 +708,7 @@ function requestPrivate(message){
       if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
       record.tabId=state.eventTabId;
       if(['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event)){
+        await workflow?.refresh();
         const publicState=await chrome.storage.local.get('observation');
         const prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.reason==='previous_document_submission_unresolved')return {order:prior.order,status:{kind:'UNKNOWN',reason:prior.order.reason}};

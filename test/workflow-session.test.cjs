@@ -26,6 +26,20 @@ test('manual and auto share countdown while restart restores no activation',asyn
     await Promise.resolve();assert.equal(f.controls.at(-1).action,'stop');
   }
 });
+
+test('Manual and Auto preserve the countdown during acquisition recovery and refuse all action writes',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture();await f.start(mode,2);
+    f.provider.safety={state:'syncing',ready:false,acquisitionGrace:true,recoveryDeadline:'2026-11-16T01:01:05.000Z'};
+    f.provider.state='waiting_for_current_data';const waiting=await f.flow.refresh();
+    assert.equal(waiting.state,'paused');assert.equal(waiting.recoveryPending,true);assert.equal(waiting.reason,'source_recovery_wait');assert.equal(waiting.remainingCycles,2);
+    assert.equal(f.flow.check({...f.review(),roundKey:'quarter',limits:{recommendedCents:40}}),'workflow_not_running');
+    assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),'workflow_not_running');
+    f.provider.safety={state:'healthy',ready:true};f.provider.state='running';assert.equal((await f.flow.refresh()).state,'running');
+    assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),null);
+    await f.flow.stop();f.provider.running=true;assert.equal((await f.flow.refresh()).state,'stopped');
+  }
+});
 test('unlimited removes the cycle cutoff but retains spend and per-cycle limits',async()=>{
   const f=fixture();const limits={...defaults,maxSpendCents:46,maxContractsPerCycle:1,maxPriceCents:40};
   assert.equal((await f.start('manual',0,limits)).remainingCycles,null);

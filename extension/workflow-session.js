@@ -9,20 +9,24 @@
   function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>{},now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
+    let acquisitionWaiting=false;
+    let recoveryPending=false;
     const cycles=new Map();
     function cycle(key){if(!cycles.has(key)){cycles.set(key,{entry:false,entryContracts:0,close:false,exitReserveCents:0,runningCostCharged:false});if(cycles.size>32)cycles.delete(cycles.keys().next().value);}return cycles.get(key);}
-    function expire(){const at=now();if(active(state)&&lastClock!==null&&at<lastClock)void stop('paused','clock_changed');
-      lastClock=at;if(active(state)&&deadline!==null&&at>=deadline)void stop('completed','countdown_complete');}
-    function status(){expire();return {state,mode,reason,cycleLimit,remainingCycles,limits:clone(limits),spentCents,automatic:automatic.status()};}
+    function expire(){const at=now();if((active(state)||recoveryPending)&&lastClock!==null&&at<lastClock)void stop('paused','clock_changed');
+      lastClock=at;if((active(state)||recoveryPending)&&deadline!==null&&at>=deadline)void stop('completed','countdown_complete');}
+    function status(){expire();return {state,mode,reason,recoveryPending,cycleLimit,remainingCycles,limits:clone(limits),spentCents,automatic:automatic.status()};}
     async function stop(next='stopped',why='user_stopped'){
-      const token=++generation;state=next;reason=why;automatic.disarm(why);if(next==='completed')remainingCycles=0;
+      const token=++generation;state=next;reason=why;recoveryPending=false;automatic.disarm(why);if(next==='completed')remainingCycles=0;
       try{await Promise.all([controlProvider({action:'stop'}),pauseActions()]);}catch{if(token===generation){state='paused';reason='stop_unconfirmed';}}
       return status();
     }
     function accept(provider){
+      acquisitionWaiting=provider?.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId
+        ||provider?.analysisResumePending===true||provider?.forecastRefreshPending===true;
       const session=provider?.analysisSession;
       if(session?.phase==='completed'){void stop('completed','countdown_complete');return false;}
-      if(!provider?.running){void stop('paused',provider?.state==='not_connected'?'jev_not_connected':'jev_paused');return false;}
+      if(!provider?.running&&!provider?.analysisResumePending){void stop('paused',provider?.state==='not_connected'?'jev_not_connected':'jev_paused');return false;}
       if(session?.phase!=='active'||typeof session.anchorStart!=='string')return false;
       const start=Date.parse(session.anchorStart);
       if(!Number.isFinite(start)||start%900000!==0||now()<start){void stop('paused','countdown_unverified');return false;}
@@ -30,10 +34,11 @@
       anchor=session.anchorStart;deadline=cycleLimit===0?null:Date.parse(session.deadline);
       if(cycleLimit>0&&(!Number.isFinite(deadline)||session.limit!==cycleLimit)){void stop('paused','countdown_unverified');return false;}
       remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((now()-start)/900000));
-      expire();return active(state);
+      expire();return active(state)||recoveryPending;
     }
     function start(options){
       if(startTask&&state==='starting')return startTask;
+      if(recoveryPending)return Promise.resolve(status());
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
@@ -74,15 +79,18 @@
       startTask=task;task.finally(()=>{if(startTask===task)startTask=null;});return task;
     }
     function refresh(){
-      expire();if(!active(state)||state==='starting')return Promise.resolve(status());
+      expire();if(!active(state)&&!recoveryPending||state==='starting')return Promise.resolve(status());
       if(refreshTask)return refreshTask;const token=generation;
       const task=(async()=>{try{
         const provider=await readProvider();if(token!==generation)return status();
         if(!accept(provider))return status();
         const auto=automatic.status();
-        if(mode==='auto'&&!['armed','submitting'].includes(auto.state))return stop('paused',auto.reason||'automatic_paused');
-        if(provider.safety?.ready!==true&&!provider.safety?.boundaryGrace)return stop('paused','source_or_safety_paused');
-        reason=provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
+        if(acquisitionWaiting){state='paused';recoveryPending=true;reason='source_recovery_wait';automatic.pauseRecovery?.();return status();}
+        if(mode==='auto'&&!['armed','submitting'].includes(auto.state)&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
+        if(mode==='auto'&&auto.recoveryPending){state='paused';recoveryPending=true;reason='source_recovery_wait';return status();}
+        if(provider.safety?.ready!==true&&!provider.safety?.boundaryGrace&&!acquisitionWaiting)return stop('paused','source_or_safety_paused');
+        if(recoveryPending){state='running';recoveryPending=false;}
+        reason=acquisitionWaiting?'source_recovery_wait':provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
         return status();
       }catch{if(token===generation)return stop('paused','workflow_status_unavailable');return status();}})();
       refreshTask=task;task.finally(()=>{if(refreshTask===task)refreshTask=null;});return task;
@@ -90,6 +98,7 @@
     function check(proposal){
       expire();if(!started)return null;
       if(state!=='running')return state==='completed'?'countdown_complete':'workflow_not_running';
+      if(acquisitionWaiting)return 'source_recovery_wait';
       if(!proposal||!['BUY','BUY_MORE','CLOSE'].includes(proposal.action)||typeof proposal.roundKey!=='string'
         ||!Number.isSafeInteger(proposal.quantity)||proposal.quantity<1)return 'workflow_action_unverified';
       const slot=cycle(proposal.roundKey),close=proposal.action==='CLOSE';

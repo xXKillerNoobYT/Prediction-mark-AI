@@ -13,6 +13,7 @@
   const validLimits=A.validLimits;
   function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now}){
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
+    let recoveryPending=false;
     let progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:0};
     const consumed=new Set();
     const cycles=new Map();
@@ -65,23 +66,38 @@
       progress.elapsedRounds=c.elapsedRounds;
       if(now()>=session.deadline||limits.roundLimit>0&&c.elapsedRounds>limits.roundLimit)return 'session_expired';
       session.lastRoundEnd=Date.parse(c.roundEnd);
+      session.roundKey=c.roundKey;session.roundEnd=c.roundEnd;session.binding=binding(c.privateReply.snapshot.binding);
       return null;
     }
     function status(context){
       if(context)lastContext=context;
-      return {state,reason,canArm:!busy&&!['armed','submitting'].includes(state)&&!problem(lastContext),
+      return {state,reason,recoveryPending,canArm:!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(lastContext),
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null};
     }
     function stop(next,why){
       const active=state==='armed'||state==='submitting',code=reasonCode(why);
-      generation++;state=next;reason=code;
+      generation++;recoveryPending=false;state=next;reason=code;
       if(active)Promise.resolve().then(()=>request('PAUSE',undefined,{reason:code})).catch(()=>{});
       if(active&&next==='completed')Promise.resolve().then(()=>onComplete()).catch(()=>{});
       return status();
     }
     function disarm(why='user_disarmed'){return stop('disarmed',why);}
+    function pauseRecovery(){
+      if(state==='submitting'){uncertain(lastContext?.roundKey);return stop('paused','execution_uncertain');}
+      if(state!=='armed'&&!recoveryPending)return status();
+      if(!recoveryPending){generation++;Promise.resolve().then(()=>request('PAUSE',undefined,{reason:'source_recovery_wait'})).catch(()=>{});}
+      state='paused';recoveryPending=true;reason='source_recovery_wait';return status();
+    }
+    function recovering(c){
+      if(!session||!(c.acquisitionGrace===true||c.dataRecoveryPending===true||c.forecastRefreshPending===true)
+        ||c.sessionId!==session.id||c.sizingFingerprint!==session.sizing||now()<lastClock||now()>=session.deadline
+        ||c.sessionDeadline!==session.providerDeadline||c.roundLimit!==session.providerRoundLimit)return false;
+      if(c.acquisitionGrace===true&&(c.roundKey!==session.roundKey||c.roundEnd!==session.roundEnd
+        ||binding(c.privateReply?.snapshot?.binding)!==session.binding||!(Date.parse(c.recoveryDeadline)>now()&&Date.parse(c.recoveryDeadline)-now()<=5000)))return false;
+      return !privateProblem(c,{pendingReceipt:!!pending,review:c.privateReply?.order?.kind==='REVIEW_READY'});
+    }
     async function arm(value){
-      if(busy||state==='armed'||state==='submitting')return status();
+      if(recoveryPending||busy||state==='armed'||state==='submitting')return status();
       if(!validLimits(value)){reason='limits_required';return status();}
       const requested=clone(value);
       const token=++generation;let c;
@@ -92,6 +108,7 @@
       limits=requested;consumed.clear();lastClock=now();pending=null;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
       session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
+        roundKey:c.roundKey,roundEnd:c.roundEnd,binding:binding(c.privateReply.snapshot.binding),
         deadline:Math.min(localDeadline,c.sessionDeadline===null?Infinity:Date.parse(c.sessionDeadline))};
       progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:c.elapsedRounds};
       state='armed';reason=null;return status();
@@ -139,16 +156,18 @@
       reason=null;return status();
     }
     async function run(){
-      if(state!=='armed')return status();const token=generation;let c,submitted=false;
+      if(state!=='armed'&&!recoveryPending)return status();const token=generation;let c,submitted=false;
       try{
         c=clone(await read());if(token!==generation)return status();lastContext=c;
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
+        if(recovering(c)){lastClock=now();return pauseRecovery();}
         if(!pending&&c.boundaryGrace===true&&c.sessionId===session.id&&c.sizingFingerprint===session.sizing
           &&Number.isFinite(cutoff)&&recoveryDeadline===cutoff+120000&&now()>=cutoff&&now()<recoveryDeadline&&now()<session.deadline){
           reason='rollover_wait';return status();
         }
         if(pending)return reconcilePending(c);
         const failure=armedProblem(c);if(failure)return stop('paused',failure);
+        if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
         if(c.waitingForNextCycle===true){
           if(c.privateReply.snapshot.position.state!=='none'||!c.workflowCycle?.entryAttempted||!c.workflowCycle?.closeAttempted)
             return stop('paused','cycle_wait_unverified');
@@ -162,9 +181,14 @@
           :proposals.some(value=>value.action!=='CLOSE'&&entryLimit(value))?'entry_limit_reached':'no_eligible_opportunity';return status();}
         const frozen=clone(p),original=decision(p),prepared=await request('PREPARE',frozen,{});
         if(token!==generation)return status();
+        if(prepared?.order?.reason==='source_recovery_wait'){
+          const recovery=clone(await read());if(token!==generation)return status();
+          if(recovering(recovery))return pauseRecovery();
+        }
         if(prepared?.order?.kind!=='REVIEW_READY'||reviewProblem(prepared.order.review,frozen,c))return stop('paused','review_unverified');
         const r=clone(prepared.order.review),reviewIdentity=reviewKey(r);
         const fresh=clone(await read());if(token!==generation)return status();lastContext=fresh;
+        if(recovering(fresh)){await request('PAUSE',undefined,{reason:'source_recovery_wait'});if(token===generation)return pauseRecovery();return status();}
         const changed=armedProblem(fresh,{review:true});if(changed)return stop('paused',changed);
         if(fresh.roundKey!==c.roundKey||binding(fresh.privateReply.snapshot.binding)!==binding(c.privateReply.snapshot.binding))return stop('paused','contract_changed');
         const current=Array.isArray(fresh.proposals)?fresh.proposals.find(q=>q.id===frozen.id):null;
@@ -217,7 +241,7 @@
       }
     }
     function tick(){if(busy)return busy;busy=run().finally(()=>{busy=null;});return busy;}
-    return {arm,disarm,tick,status};
+    return {arm,disarm,tick,status,pauseRecovery};
   }
   const api={create,validLimits};if(typeof module!=='undefined')module.exports=api;root.AutoSession=api;
 })(globalThis);

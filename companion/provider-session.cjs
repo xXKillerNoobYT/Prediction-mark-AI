@@ -6,7 +6,7 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true}) {
+function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
   function runningCostEstimate(){
     try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
   }
@@ -20,6 +20,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   };
   let key = '';
   let running = false;
+  let analysisIntent=null;
+  let forecastRefreshPending=false;
   let generation = 0;
   let busy = false;
   let controller = null;
@@ -79,14 +81,26 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
 
   function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
   function enforceSafety() {
+    reconcileSession(null);
     let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
+    if(analysisIntent&&!running&&state==='waiting_for_data_recovery'){
+      if(safety?.dataRecoveryEligible===true&&safety.observerGeneration===analysisIntent.generation){
+        if(safety.resumeAvailable===true){
+          if(recoverSafetyData(analysisIntent)){
+            safety=getSafety();if(safety?.ready){running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
+          }else {analysisIntent=null;state='safety_paused';}
+        }
+      }else {analysisIntent=null;state='safety_paused';}
+    }
     if(!safety||safety.ready){lastSafetyBlock=null;return safety;}
     const block=JSON.stringify([safety.state,safety.incidentId,safety.reasons]);
     if(block!==lastSafetyBlock&&(running||lastForecast||controller)){cancel();lastSafetyBlock=block;}
     lastForecast=null;
     if(running){
-      if(safety.state==='syncing'&&safety.boundaryGrace)state='waiting_for_current_data';
-      else {running=false;state='safety_paused';}
+      if(safety.state==='syncing'&&(safety.boundaryGrace||safety.acquisitionGrace))state='waiting_for_current_data';
+      else {running=false;
+        if(analysisIntent&&safety.dataRecoveryEligible===true&&safety.observerGeneration===analysisIntent.generation)state='waiting_for_data_recovery';
+        else {analysisIntent=null;state='safety_paused';}}
     }
     return safety;
   }
@@ -102,6 +116,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
     if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
       analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
+      analysisIntent=null;
+      forecastRefreshPending=false;
       waitUntil=null;
       state=key ? 'configured_stopped' : 'not_connected'; persist();
     }
@@ -187,7 +203,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
       catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
     }
-    cancel(); key = body.key; running = false; state = 'configured_stopped';
+    cancel();analysisIntent=null;forecastRefreshPending=false; key = body.key; running = false; state = 'configured_stopped';
     return status();
   }
   function forget(body) {
@@ -201,11 +217,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if (!command(body)) return status();
+    if(body.action==='stop'||body.action==='disconnect'){analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){
       const safety=enforceSafety();
       if(safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
+      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null};
     }
     reconcileSession(null);
     if(body.action==='wait_next_cycle'){
@@ -216,6 +234,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     }
     if (body.action === 'start' && running && body.newSession!==true) return status();
     if (body.action === 'start' && key && (body.newSession===true||['idle','completed'].includes(analysisSession.phase))) {
+      forecastRefreshPending=false;
       analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
       lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;
     }
@@ -225,7 +244,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     state = !key ? 'not_connected' : running ? 'running' : 'configured_stopped';
     return status();
   }
-  function stop() { cancel(); waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected'; }
+  function stop() { cancel();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected'; }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
@@ -263,7 +282,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
     ];
-    return {configured:!!key, running, requestInFlight:busy, state, safety, savedKey:{...savedKey}, settings:structuredClone(settings),
+    return {configured:!!key, running, requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
       decisionMath:current?.decisionMath || null,
       calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
@@ -276,8 +295,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null};
   }
   async function tick() {
-    enforceSafety();
+    const safety=enforceSafety();reconcileSession(null);
     if (!running || !key) return {status:'not_started'};
+    if(safety&&safety.ready!==true)return {status:'waiting_for_current_data'};
     if (busy) return {status:'busy'};
     const packet = readContext(settings);
     reconcileSession(packet);
@@ -335,7 +355,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       const record = {type:'forecast', at, reference, forecast};
       await appendForecast(record);
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
-      lastForecast = {...record, result}; state = 'running';
+      lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
       try{onAcceptedForecast(simulationState());}catch{}
       if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
       return {status:'forecast_recorded'};

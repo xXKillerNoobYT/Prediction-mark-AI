@@ -38,6 +38,33 @@ test('an entry cap leaves analysis active for management instead of stopping bef
   await Promise.resolve();assert.equal(f.engine.status().state,'armed');assert.equal(f.completed(),0);
   await f.engine.tick();assert.equal(f.commits().length,1);f.engine.disarm();await Promise.resolve();assert.equal(f.completed(),0);
 });
+
+test('same-session acquisition recovery preserves arming but cannot prepare or commit until fresh proposals return',async()=>{
+  const f=fixture();await f.engine.arm(LIMITS);
+  Object.assign(f.context,{ready:false,reason:'fresh_observed_quotes_required',acquisitionGrace:true,recoveryDeadline:new Date(BASE+5000).toISOString()});
+  await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().recoveryPending,true);assert.equal(f.engine.status().reason,'source_recovery_wait');assert.equal(f.prepares().length,0);
+  f.advance(226);Object.assign(f.context,{ready:true,reason:null,acquisitionGrace:false,proposals:[]});
+  await f.engine.tick();assert.equal(f.prepares().length,0);
+  f.proposal.id='fresh-after-recovery';f.context.proposals=[f.proposal];await f.engine.tick();assert.equal(f.commits().length,1);
+});
+
+test('acquisition recovery cannot revive Stop or a new document and it expires at the session deadline',async()=>{
+  for(const failure of ['stopped','document','expired']){
+    const f=fixture();await f.engine.arm({...LIMITS,roundLimit:1});
+    Object.assign(f.context,{ready:false,acquisitionGrace:true,recoveryDeadline:new Date(BASE+5000).toISOString()});
+    if(failure==='stopped')f.engine.disarm();
+    if(failure==='document')f.context.privateReply.snapshot.binding.documentId='other';
+    if(failure==='expired')f.advance(840000);
+    await f.engine.tick();assert.notEqual(f.engine.status().state,'armed');assert.equal(f.commits().length,0);
+  }
+});
+
+test('source recovery invalidates an in-flight review even when freshness returns before PREPARE resolves',async()=>{
+  const f=fixture();let finish;f.prepare(()=>new Promise(resolve=>{finish=resolve;}));await f.engine.arm(LIMITS);
+  const pending=f.engine.tick();for(let i=0;i<8&&!finish;i++)await Promise.resolve();assert.ok(finish);
+  f.engine.pauseRecovery();assert.equal(f.engine.status().recoveryPending,true);finish();await pending;
+  assert.equal(f.commits().length,0);assert.equal(f.engine.status().recoveryPending,true);
+});
 test('entry budget includes the close reserve and entry caps never obstruct that one close',async()=>{
   const f=fixture();await f.engine.arm({...LIMITS,maxSpendCents:90,maxContracts:2,maxOrders:1,maxPriceCents:40,maxContractsPerCycle:2});
   await f.engine.tick();assert.equal(f.engine.status().progress.spentCents,90);

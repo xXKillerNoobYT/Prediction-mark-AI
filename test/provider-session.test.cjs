@@ -63,6 +63,20 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('acquisition recovery clears the forecast, makes no paid calls, resumes fresh and respects Stop',async()=>{
+  const f=fixture();let calls=0,safety={state:'healthy',ready:true,resumeAvailable:true};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,appendForecast:()=>{},
+    fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  enable(s);await s.tick();assert.equal(calls,1);assert.ok(s.status().lastForecast);
+  safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};
+  s.reconcileContext();assert.equal(s.status().running,true);assert.equal(s.status().lastForecast,null);
+  assert.equal((await s.tick()).status,'waiting_for_current_data');assert.equal(calls,1);
+  f.advance(15000);f.spot('$63,800.00');f.quoteTime();safety={state:'healthy',ready:true};
+  assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);
+  safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};s.reconcileContext();s.stop();
+  safety={state:'healthy',ready:true};assert.equal((await s.tick()).status,'not_started');assert.equal(calls,2);
+});
+
 test('key configuration never starts requests or exposes key; explicit start records an uncalibrated forecast',async()=>{
   const f=fixture(), records=[];let calls=0;
   const s=session(f,async(url,options)=>{calls++;assert.equal(url,'https://openrouter.ai/api/alpha/decisions');
