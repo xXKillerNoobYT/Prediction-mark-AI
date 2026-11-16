@@ -6,9 +6,14 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true}) {
+function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true}) {
+  function runningCostEstimate(){
+    try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
+  }
+  function usage(kind,id,reportedCostDollars){try{onUsage(kind,{id,at:now(),...(kind==='complete'?{reportedCostDollars}:{})});}catch{}}
   const readContext=settings=>{
     const decisionCosts=Object.fromEntries(Object.entries(settings.decisionCosts).map(([name,value])=>[name,{status:value===null?'unknown':'assumed',value}]));
+    const estimate=runningCostEstimate();if(estimate)decisionCosts.runningCostPerRoundCents={status:'assumed',value:estimate.value};
     const packet=getContext({...settings,decisionCosts});
     return requireLive ? {...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
       missing:packet.current?.liveMissing||packet.current?.missing||[]}} : packet;
@@ -38,6 +43,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
+  let waitUntil = null;
   let coverageStartedAt = new Date(now()).toISOString();
   let persistence = {available:!!stateStore?.supported,reason:stateStore?.supported ? 'ready' : 'unsupported'};
   let persistenceBlocked = false;
@@ -96,7 +102,12 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
     if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
       analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
+      waitUntil=null;
       state=key ? 'configured_stopped' : 'not_connected'; persist();
+    }
+    if(waitUntil!==null&&currentTime>=waitUntil){
+      waitUntil=null;
+      if(running&&state==='waiting_for_next_cycle')state='running';
     }
     if (deadlineTimer) { cancelSchedule(deadlineTimer); deadlineTimer=null; }
     if (analysisSession.phase==='active' && deadline!==null) {
@@ -187,7 +198,8 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     return status();
   }
   function control(body) {
-    if (!['start', 'stop', 'disconnect'].includes(body.action)) throw Error('invalid control');
+    if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
+    if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if (!command(body)) return status();
     if(body.action==='start'){
       const safety=enforceSafety();
@@ -196,17 +208,24 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       }
     }
     reconcileSession(null);
-    if (body.action === 'start' && running) return status();
-    if (body.action === 'start' && key && ['idle','completed'].includes(analysisSession.phase)) {
-      analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
+    if(body.action==='wait_next_cycle'){
+      const end=Date.parse(body.roundEnd),current=now();
+      if(!running||analysisSession.phase!=='active'||!Number.isFinite(end)
+        ||end!==Math.floor(current/900000)*900000+900000)throw Error('invalid cycle wait');
+      cancel();lastForecast=null;waitUntil=end;state='waiting_for_next_cycle';return status();
     }
-    cancel();
+    if (body.action === 'start' && running && body.newSession!==true) return status();
+    if (body.action === 'start' && key && (body.newSession===true||['idle','completed'].includes(analysisSession.phase))) {
+      analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
+      lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;
+    }
+    cancel();waitUntil=null;
     if (body.action === 'disconnect') key = '';
     running = body.action === 'start' && !!key;
     state = !key ? 'not_connected' : running ? 'running' : 'configured_stopped';
     return status();
   }
-  function stop() { cancel(); running = false; state = key ? 'configured_stopped' : 'not_connected'; }
+  function stop() { cancel(); waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected'; }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
@@ -246,7 +265,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     ];
     return {configured:!!key, running, requestInFlight:busy, state, safety, savedKey:{...savedKey}, settings:structuredClone(settings),
       decisionMath:current?.decisionMath || null,
-      calls, discarded, reportedCost:cost,
+      calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
@@ -264,6 +283,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     reconcileSession(packet);
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
+    if(waitUntil!==null){state='waiting_for_next_cycle';return {status:state};}
     if(!requestReady(packet)){state='waiting_for_current_data';return {status:state};}
     const capture=packet.current?.observation?.acquisition;
     const captureId=capture?JSON.stringify([capture.generation,capture.cycleId]):null;
@@ -290,8 +310,10 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
+    const usageId=crypto.randomUUID();let costReceived=false;usage('request',usageId);
     try {
       const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage);
+      costReceived=true;usage('complete',usageId,result.cost);
       cost += result.cost;
       enforceSafety();
       const current = readContext(settings);
@@ -314,9 +336,11 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       await appendForecast(record);
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
       lastForecast = {...record, result}; state = 'running';
+      try{onAcceptedForecast(simulationState());}catch{}
       if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
       return {status:'forecast_recorded'};
     } catch {
+      if(!costReceived)usage('unknown',usageId);
       if (token === generation) state = 'provider_unavailable';
       else discarded++;
       return {status:token === generation ? 'provider_unavailable' : 'discarded'};
@@ -325,6 +349,15 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     }
   }
   reconcileSession(null);
-  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext,isRunning:()=>running};
+  function simulationState(){
+    const anchor=Date.parse(analysisSession.anchorStart);
+    const estimate=runningCostEstimate(),decisionCosts=structuredClone(settings.decisionCosts);
+    if(estimate)decisionCosts.runningCostPerRoundCents=estimate.value;
+    return {running,forecast:lastForecast?.forecast?structuredClone(lastForecast.forecast):null,
+      decisionCosts,runningCostEstimate:estimate,sessionId:analysisSession.anchorStart,
+      sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
+        ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
+  }
+  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext,simulationState,isRunning:()=>running};
 }
 module.exports = {createProviderSession};

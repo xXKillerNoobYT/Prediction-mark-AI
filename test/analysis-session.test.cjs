@@ -10,6 +10,55 @@ function setup(db=storage()) {
  return {s,f,db,fire:()=>callback?.(),calls:()=>calls,resolve:()=>resolve(new Response(JSON.stringify(response())))};
 }
 function start(s){s.configure({key:'synthetic-key-only',commandId:1});s.control({action:'start',commandId:2});}
+function nextCycle(f){
+ const Market=require('../extension/market.js'),PublicRecords=require('../extension/public-records.js');
+ const end=Date.parse(f.current().window.end);f.advance(end-f.now());
+ const title='BTC 15 min · 6:45–7:00 PM EST';
+ const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 7:00 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on November 14, 2026, then the market resolves to Yes.";
+ const terms=Market.parseAbout(about,title,null);
+ Object.assign(f.current(),PublicRecords.sanitizeObservation({...f.current(),title,terms,window:terms.window,observedAt:new Date(f.now()).toISOString()}));
+ f.spot('$63,800.00');f.quoteTime();
+}
+
+test('completed trade waits without paid calls, discards in-flight output and resumes in the next current cycle',async()=>{
+ const a=setup();start(a.s);const pending=a.s.tick();assert.equal(a.calls(),1);
+ const end=a.f.current().window.end;
+ assert.equal(a.s.control({action:'wait_next_cycle',roundEnd:end,commandId:3}).state,'waiting_for_next_cycle');
+ assert.equal(a.s.status().running,true);a.resolve();assert.equal((await pending).status,'discarded');
+ a.f.advance(10000);assert.equal((await a.s.tick()).status,'waiting_for_next_cycle');assert.equal(a.calls(),1);
+ nextCycle(a.f);const next=a.s.tick();assert.equal(a.calls(),2);a.resolve();
+ assert.equal((await next).status,'forecast_recorded');assert.equal(a.s.status().state,'running');a.s.stop();
+});
+
+test('countdown expiry takes priority over a next-cycle wait',async()=>{
+ const a=setup();a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:1});start(a.s);
+ a.s.control({action:'wait_next_cycle',roundEnd:a.f.current().window.end,commandId:3});
+ nextCycle(a.f);a.fire();assert.equal(a.s.status().running,false);
+ assert.equal(a.s.status().analysisSession.phase,'completed');assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),0);
+});
+
+test('ordinary resume retains countdown but explicit new session starts a fresh cycle count',()=>{
+ const a=setup();a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5});start(a.s);
+ const old=a.s.status().analysisSession.anchorStart;a.s.control({action:'stop',commandId:3});nextCycle(a.f);
+ a.s.control({action:'start',commandId:4});assert.equal(a.s.status().analysisSession.anchorStart,old);
+ const fresh=a.s.control({action:'start',newSession:true,commandId:5});
+ assert.equal(fresh.analysisSession.anchorStart,'2026-11-14T23:45:00.000Z');assert.equal(fresh.analysisSession.elapsedWindows,1);
+ assert.equal(fresh.analysisSession.deadline,'2026-11-15T01:00:00.000Z');assert.equal(a.calls(),0);a.s.stop();
+});
+
+test('Stop or restart during a cycle wait cannot restore active Jev',async()=>{
+ const a=setup();start(a.s);a.s.control({action:'wait_next_cycle',roundEnd:a.f.current().window.end,commandId:3});
+ const restored=setup(a.db);assert.equal(restored.s.status().running,false);
+ a.s.control({action:'stop',commandId:4});nextCycle(a.f);
+ assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),0);assert.equal(a.s.status().running,false);
+});
+
+test('cycle wait rejects an unrelated cutoff and malformed new-session controls',()=>{
+ const a=setup();start(a.s);
+ assert.throws(()=>a.s.control({action:'wait_next_cycle',roundEnd:'2026-11-15T00:00:00Z',commandId:3}),/invalid cycle wait/);
+ assert.throws(()=>a.s.control({action:'start',newSession:'yes',commandId:4}),/invalid session control/);
+ assert.equal(a.s.status().state,'running');a.s.stop();
+});
 test('first partial window anchors once and deadline stops idle and in-flight work',async()=>{
  const a=setup();a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5});start(a.s);let st=a.s.status();assert.equal(st.analysisSession.firstPartial,true);assert.equal(st.analysisSession.elapsedWindows,1);
  const anchor=st.analysisSession.anchorStart;a.s.control({action:'start',commandId:3});assert.equal(a.s.status().analysisSession.anchorStart,anchor);

@@ -15,6 +15,9 @@ const {createIncidentStore}=require('./incident-store.cjs');
 const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.cjs');
 const {createPublicBtcReader}=require('./public-btc.cjs');
 const {createPublicBookReader}=require('./public-book.cjs');
+const {createShadowLedger}=require('./shadow-ledger.cjs');
+const {createPublicSettlementReader}=require('./public-settlement.cjs');
+const {createRunningCostEstimator}=require('./running-cost.cjs');
 const path=require('node:path');
 const BUILD_VERSION=require('../package.json').version;
 
@@ -34,7 +37,8 @@ function remember(set, value) {
 }
 
 function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl, now = Date.now, credentialStore = null, stateStore = null,
-  incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000}) {
+  incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
+  shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
@@ -57,6 +61,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const shadow=shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader});
+  const runningCosts=createRunningCostEstimator({now});
+  let shadowError=false;
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
   try {
@@ -83,6 +91,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     } catch { logStatus = 'unavailable'; return false; }
   }
   const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,requireLive:true,
+    onAcceptedForecast:()=>advanceShadow(),
+    getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
     getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
     getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
@@ -90,6 +100,15 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     if (!append(clean)) throw Error('archive unavailable');
     history.ingest(clean); remember(signals, clean.reference);
   }});
+  function advanceShadow(){
+    try{
+      const view=provider.simulationState(),ready=safetyStatus().ready===true;
+      shadow.observe({observation:latest,spot:latestSpot,forecast:view.forecast,
+        observerRunning:!collectorStopped,jevRunning:view.running&&ready,
+        decisionCosts:view.decisionCosts,runningCostEstimate:view.runningCostEstimate,sessionId:view.sessionId,sessionDeadline:view.sessionDeadline},now());
+      shadowError=false;
+    }catch{shadowError=true;}
+  }
   const server = http.createServer(async (req, res) => {
     const reply = (code, body) => {
       res.writeHead(code, {
@@ -100,6 +119,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       res.end(JSON.stringify(body));
     };
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
+      &&(!req.headers.origin||req.headers.origin===origin)){
+      try{return reply(200,{...(req.url==='/shadow'?shadow.status(now()):shadow.export(now())),
+        ...(shadowError?{status:'unavailable',reason:'shadow_processing_failed'}:{})});}
+      catch{return reply(503,{version:1,mode:'shadow',status:'unavailable',reason:'shadow_processing_failed'});}
+    }
     if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
       try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
     }
@@ -244,6 +269,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
         remember(seen, hash);
+        if(record.type==='observation'||record.type==='spot')advanceShadow();
         if(record.type==='observation'&&record.observation?.acquisition&&!collectorStopped)void provider.tick().catch(()=>{});
         return reply(201, {status:'recorded'});
       } catch {
@@ -253,8 +279,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   });
   observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
     getSafety:()=>{provider.reconcileContext();return safety.status();}});
-  server.on('listening',()=>{healthTimer=setInterval(()=>{provider.reconcileContext();void repair.drain().catch(()=>{});},healthIntervalMs);healthTimer.unref?.();});
-  server.on('close',()=>{clearInterval(healthTimer);repair.close();});
+  server.on('listening',()=>{healthTimer=setInterval(()=>{
+    runningCosts.heartbeat(now());provider.reconcileContext();advanceShadow();
+    void shadow.resolvePending().catch(()=>{shadowError=true;});
+    void repair.drain().catch(()=>{});
+  },healthIntervalMs);healthTimer.unref?.();});
+  server.on('close',()=>{clearInterval(healthTimer);repair.close();shadow.close();settlementReader.close();});
   return server;
 }
 

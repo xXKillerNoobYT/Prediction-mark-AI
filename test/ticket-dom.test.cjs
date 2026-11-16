@@ -5,7 +5,7 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
   try{
     const page=await browser.newPage();await page.route('**/*',route=>route.abort());
     await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
-    for(const file of ['market.js','public-records.js','order-sizing.js','estimate.js','proposals.js','ticket.js','live-sync.js'])
+    for(const file of ['market.js','public-records.js','order-sizing.js','estimate.js','auto-policy.js','proposals.js','ticket.js','live-sync.js'])
       await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
     const source=fs.readFileSync(path.join(__dirname,'../extension/content.js'),'utf8');
     const result=await page.evaluate(async({mode,source})=>{

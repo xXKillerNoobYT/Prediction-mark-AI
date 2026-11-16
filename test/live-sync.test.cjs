@@ -102,7 +102,7 @@ test('manual close remains available without Jev while actual and hypothetical p
   Object.assign(f.privateContext.ticket,{feesCents:3,quantity:2,limitCents:59});
   const p=Proposals.build(f,T),close=p.sides.YES.find(p=>p.action==='CLOSE');
   assert.equal(close.eligible,true);assert.equal(close.quantity,2);assert.equal(close.probability,null);assert.equal(close.scenarioEdgeCents,null);
-  assert.equal(close.netProfitCents,77);assert.equal(close.hypotheticalNetProfitCents,78);
+  assert.equal(close.netProfitCents,77);assert.equal(close.hypotheticalNetProfitCents,76,'two contracts incur four cents entry plus four cents exit under the assumption');
   assert.equal(p.sides.YES.find(p=>p.action==='BUY_MORE').eligible,false);
   f.privateContext.ticket.quantity=1;assert.equal(Proposals.build(f,T).sides.YES.find(p=>p.action==='CLOSE').netProfitCents,null);
 });

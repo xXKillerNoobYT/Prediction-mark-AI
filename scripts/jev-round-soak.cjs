@@ -3,6 +3,7 @@
 const fs=require('node:fs'),path=require('node:path');
 const Observer=require('./rollover-soak.cjs');
 const RUN_ID='PMAI-006-FIVE-ROUND-20261115',Q=Observer.QUARTER,GRACE=Observer.RECOVERY_MS;
+const TARGET_CYCLES=4; // User's revised acceptance; historical run identity is retained.
 const SAMPLE_MS=1000,MAX_GAP_MS=2500,READ_TIMEOUT_MS=3500,COMPLETION_MS=5000;
 const PROVIDER_URL='http://127.0.0.1:8765/provider/status';
 const iso=value=>new Date(value).toISOString(),time=value=>typeof value==='string'?Date.parse(value):NaN;
@@ -15,13 +16,13 @@ const fresh=(value,now)=>Number.isFinite(time(value))&&now>=time(value)&&now-tim
 
 function plan(startAt,intervalSeconds=5,anchorStart=Math.floor(startAt/Q)*Q){
   if(!Number.isSafeInteger(startAt)||startAt<0||!Number.isInteger(intervalSeconds)||intervalSeconds<1||intervalSeconds>60)throw Error('invalid_plan');
-  const openingQuarterStart=Math.floor(startAt/Q)*Q,first=openingQuarterStart+Q,deadline=first+5*Q;
+  const openingQuarterStart=Math.floor(startAt/Q)*Q,first=openingQuarterStart+Q,deadline=first+TARGET_CYCLES*Q;
   const expectedRoundLimit=(deadline-anchorStart)/Q;
   if(!Number.isSafeInteger(anchorStart)||anchorStart<0||anchorStart%Q!==0||anchorStart>openingQuarterStart
-    ||!Number.isSafeInteger(expectedRoundLimit)||expectedRoundLimit<6||expectedRoundLimit>20)throw Error('invalid_session_anchor');
+    ||!Number.isSafeInteger(expectedRoundLimit)||expectedRoundLimit<TARGET_CYCLES+1||expectedRoundLimit>20)throw Error('invalid_session_anchor');
   return {runId:RUN_ID,startAt,anchorStart,openingQuarterStart,first,deadline,finishAt:deadline+COMPLETION_MS,intervalSeconds,
     expectedRoundLimit,forecastStallMs:Math.max(30000,2*intervalSeconds*1000+10000),
-    rounds:Array.from({length:5},(_,index)=>({start:first+index*Q,end:first+(index+1)*Q}))};
+    rounds:Array.from({length:TARGET_CYCLES},(_,index)=>({start:first+index*Q,end:first+(index+1)*Q}))};
 }
 function providerFrame(value,before,after,error=null){
   const p=value||{},s=p.analysisSession,f=p.lastForecast;
@@ -226,7 +227,7 @@ async function run(intervalSeconds=5){
 }
 if(require.main===module){
   if(process.argv.length===5&&process.argv[2]==='--run'&&process.argv[3]==='--interval-seconds'&&/^\d+$/.test(process.argv[4]))
-    run(Number(process.argv[4])).then(code=>{process.exitCode=code;}).catch(()=>{console.error('Five-round soak refused or stopped; inspect its public checkpoint.');process.exitCode=1;});
-  else{console.log('Usage: node scripts/jev-round-soak.cjs --run --interval-seconds 5 (GET only; five full quarters after the opening partial).');process.exitCode=2;}
+    run(Number(process.argv[4])).then(code=>{process.exitCode=code;}).catch(()=>{console.error('Four-cycle soak refused or stopped; inspect its public checkpoint.');process.exitCode=1;});
+  else{console.log('Usage: node scripts/jev-round-soak.cjs --run --interval-seconds 5 (GET only; four full quarters after the opening partial).');process.exitCode=2;}
 }
 module.exports={RUN_ID,plan,planFromProvider,providerFrame,readProvider,readSample,sessionMatches,forecastCurrent,sameSource,createTracker,summarize};

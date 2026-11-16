@@ -1,0 +1,172 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+const {createShadowLedger,roundEconomics}=require('../companion/shadow-ledger.cjs');
+const P=require('../extension/public-records.js'),M=require('../extension/market.js');
+const T=Date.parse('2026-11-14T23:34:00Z'),Q=900000,iso=n=>new Date(n).toISOString();
+const EVENT='11111111-1111-4111-8111-111111111111',ID='22222222-2222-4222-8222-222222222222';
+function input(at=T,{yesBid=59,yesAsk=60,noBid=29,noAsk=30,p=.8,action='YES',runningCost=2,settlementFee=0}={}){
+  const start=Math.floor(at/Q)*Q,end=start+Q;
+  const fmt=(time,options)=>new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',...options}).format(time);
+  const time=n=>fmt(n,{hour:'numeric',minute:'2-digit',hour12:true}),date=n=>fmt(n,{year:'numeric',month:'long',day:'numeric'});
+  const title=`BTC 15 min · ${time(start)}–${time(end)} EST`;
+  const terms=M.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${time(end)} EST on ${date(end)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${time(start)} EST on ${date(start)}, then the market resolves to Yes.`,title,null);
+  const sourceUrl='https://robinhood.com/events/btc-shadow-test',source=iso(at-100),health={sourceStatus:'fresh',lastReadAt:iso(at),lastSourceUpdateAt:source};
+  const spot={price:'$101.00',observedAt:iso(at),...health},roundKey=M.roundKey(terms.window,terms.threshold,sourceUrl);
+  const evidence={kind:'companion-public-book',eventId:EVENT,instrumentId:ID,symbol:'KXBTC15M-SHADOW-TEST',sourceUrl,roundKey,
+    sourceUpdatedAt:source,receivedAt:iso(at),validatedAt:iso(at),identityVerifiedAt:iso(at),metadataReceivedAt:iso(at)};
+  const observation=P.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(at),sourceHealth:health,
+    acquisition:{generation:'fixture',cycleId:1,capturedAt:iso(at),eventReadAt:iso(at),spotReadAt:iso(at),pairSkewMs:0,status:'paired'},
+    pairs:[{side:'YES',bid:yesBid,ask:yesAsk},{side:'NO',bid:noBid,ask:noAsk}].map(q=>({...q,threshold:'100.00',condition:'or above',
+      observedAt:source,provenance:'companion-public-book',thresholdProvenance:'About',quoteEvidence:evidence}))});
+  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:action,probabilityYes:p,strength:8,
+    inputObservation:{...observation,spotContext:spot},inputAsOf:iso(at),expiresAt:iso(Math.min(end,at+5000)),roundKey,
+    inputFingerprint:P.marketFingerprint(observation,spot),privateCanary:'private-secret'};
+  return {observation,spot,forecast,jevRunning:true,observerRunning:true,decisionCosts:{runningCostPerRoundCents:runningCost,settlementFeeCents:settlementFee},
+    runningCostEstimate:typeof runningCost==='number'?{status:runningCost===2?'assumed':'calculated',value:runningCost,
+      source:runningCost===2?'user-baseline-per-round':'previous-three-completed-rounds',roundStart:iso(start),asOf:iso(at)}:null,
+    sessionDeadline:iso(Math.floor(T/Q)*Q+12*Q),sessionId:'public-session',privateReply:{holdings:'private-secret'}};
+}
+function fixture(t,options={}){
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-shadow-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  let at=T;const filePath=path.join(dir,'public.shadow.jsonl'),ledger=createShadowLedger({filePath,now:()=>at,...options});
+  return {ledger,filePath,setNow:n=>{at=n;},get now(){return at;},reopen:()=>createShadowLedger({filePath,now:()=>at,...options})};
+}
+const current=s=>s.rounds.at(-1);
+function settled(identity,at,winner='YES'){
+  return {status:'settled',reason:null,identityFingerprint:identity.fingerprint,observedAt:iso(at),resolutionTime:identity.window.end,
+    settlementTime:iso(Date.parse(identity.window.end)+1000),value:winner==='YES'?'100.00':'99.00',winner,
+    source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'};
+}
+test('shadow records a public would-prepare, never a real holding, and resting limit needs a forward quote crossing',t=>{
+  const f=fixture(t);let s=f.ledger.observe(input());assert.equal(s.status,'recording');assert.equal(current(s).entry.wouldPrepare,true);
+  assert.equal(current(s).entry.exactLiveSubmission,false);assert.equal(current(s).entry.limitCents,59);assert.equal(current(s).entry.fill,null);
+  const bytes=fs.readFileSync(f.filePath,'utf8');s=f.ledger.observe(input());assert.equal(fs.readFileSync(f.filePath,'utf8'),bytes);
+  s=f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);assert.equal(current(s).phase,'held');assert.equal(current(s).entry.fill.priceCents,59);
+  assert.equal(current(s).entry.fill.at,iso(T+1000));assert.doesNotMatch(JSON.stringify(s)+fs.readFileSync(f.filePath,'utf8'),/private-secret|privateReply|"holdings"|privateCanary/);
+  const restart=f.reopen();assert.deepEqual(restart.status(T+1000),s);restart.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
+  assert.equal(current(restart.status(T+1000)).entry.quantity,1);
+});
+test('no prospective backfill or actions while paused, stale, implied, expired, incomplete or model WAIT',t=>{
+  const f=fixture(t);assert.equal(f.ledger.observe({...input(),jevRunning:false}).rounds.length,0);
+  const changes=[v=>v.forecast.modelAction='WAIT',v=>v.forecast.expiresAt=iso(T),v=>v.spot.lastSourceUpdateAt=iso(T-5000),
+    v=>v.observation.pairs.pop(),v=>v.observation.pairs[0].provenance='implied'];
+  for(const change of changes){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-shadow-invalid-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const ledger=createShadowLedger({filePath:path.join(dir,'p.shadow.jsonl'),now:()=>T}),v=input();change(v);assert.equal(current(ledger.observe(v)).entry,null);}
+  const s=f.ledger.observe(input());assert.equal(s.rounds.length,1);assert.equal(current(s).partialStart,true);
+});
+test('ten consecutive calendar quarters include skipped and unfilled quarters, with running costs charged once',t=>{
+  const f=fixture(t);f.ledger.observe(input());
+  const end=Math.floor(T/Q)*Q+10*Q;
+  const s=f.ledger.observe({...input(end+100),jevRunning:false},end+100);
+  assert.equal(s.metrics.completedRounds,10);assert.equal(s.metrics.runningCostCents,20);assert.equal(s.metrics.grossPnlCents,0);
+  assert.equal(s.metrics.netAfterAllCostsCents,-20);assert.equal(s.rounds[0].phase,'unfilled');assert.equal(s.rounds.filter(r=>r.phase==='gap').length,9);
+  assert.equal(s.tenRoundComplete,false);assert.equal(s.coverageComplete,false);
+  assert.equal(f.ledger.observe({...input(end+100),jevRunning:false},end+100).metrics.runningCostCents,20);
+});
+test('unknown applicable running costs remain unknown, explicit zero is preserved',t=>{
+  for(const costs of [{runningCost:null,settlementFee:0},{runningCost:{status:'unknown',value:3},settlementFee:0}]){
+    const f=fixture(t),v=input(T,{action:'WAIT',...costs});f.ledger.observe(v);const end=Date.parse(v.observation.window.end);
+    const s=f.ledger.observe({...v,jevRunning:false},end);assert.equal(s.metrics.netAfterAllCostsCents,null);assert.equal(s.metrics.unknownRounds,1);
+  }
+  const f=fixture(t),v=input(T,{action:'WAIT',runningCost:0,settlementFee:null});f.ledger.observe(v);
+  assert.equal(f.ledger.observe({...v,jevRunning:false},Date.parse(v.observation.window.end)).metrics.netAfterAllCostsCents,0);
+});
+test('settlement uses exact saved identity and resolves only once; outcome and net profit remain separate',async t=>{
+  let calls=0;const f=fixture(t,{settlementReader:{read:async identity=>{calls++;return settled(identity,f.now);}}});
+  f.ledger.observe(input());f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
+  f.setNow(Date.parse(input().observation.window.end)+2000);let s=await f.ledger.resolvePending();
+  assert.equal(s.metrics.settlementWins,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.netAfterAllCostsCents,37);
+  const expensive=roundEconomics({...s.rounds[0],policy:{...s.rounds[0].policy,runningCostPerRoundCents:50}},f.now);
+  assert.equal(expensive.settlementOutcome,'win');assert.equal(expensive.profitable,false);assert.equal(expensive.netAfterAllCostsCents,-11);
+  const blocked=fixture(t);assert.equal(current(blocked.ledger.observe(input(T,{runningCost:50}))).entry,null,'the live shared gate rejects that known excessive running cost');
+  const expensiveSettlement=fixture(t);assert.equal(current(expensiveSettlement.ledger.observe(input(T,{settlementFee:50}))).entry,null,
+    'known settlement expense cannot be hidden by a cheaper closing-fee reserve');
+  await f.ledger.resolvePending();assert.equal(calls,1);assert.equal(f.reopen().status().rounds.length,1,'resolver never creates an unobserved current quarter');
+});
+test('early close profit stays separate from a later losing settlement',async t=>{
+  const f=fixture(t,{settlementReader:{read:async identity=>settled(identity,f.now,'NO')}});
+  f.ledger.observe(input(T,{settlementFee:null}));f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59,settlementFee:null}),T+1000);
+  let s=f.ledger.observe(input(T+2000,{yesBid:75,yesAsk:76,p:.1,action:'WAIT',settlementFee:null}),T+2000);
+  assert.equal(current(s).phase,'closed');assert.equal(current(s).exit.fill.priceCents,75);
+  f.setNow(Date.parse(input().observation.window.end)+2000);s=await f.ledger.resolvePending();
+  assert.equal(s.metrics.settlementLosses,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.grossPnlCents,16);
+  assert.equal(s.metrics.feesCents,4);assert.equal(s.metrics.netAfterAllCostsCents,10,'unknown settlement fee is inapplicable after early close');
+});
+test('archive duplicates replay once, malformed or partial records block instead of resetting',t=>{
+  const f=fixture(t);f.ledger.observe(input());const original=fs.readFileSync(f.filePath,'utf8');
+  fs.appendFileSync(f.filePath,original);assert.equal(f.reopen().status().rounds.length,1);
+  fs.appendFileSync(f.filePath,'{"privateCanary":"never-export"}');const bad=f.reopen().status();assert.equal(bad.status,'blocked');assert.equal(bad.reason,'archive_unavailable');
+  assert.doesNotMatch(JSON.stringify(bad),/never-export|privateCanary/);
+});
+test('restart refuses historical observations rather than filling with hindsight',t=>{
+  const f=fixture(t);f.ledger.observe(input());f.ledger.observe({...input(T+1000),jevRunning:false},T+1000);
+  const before=fs.readFileSync(f.filePath,'utf8'),restart=f.reopen();
+  const s=restart.observe(input(T+500,{yesBid:58,yesAsk:59}),T+500);
+  assert.equal(s.status,'blocked');assert.equal(s.reason,'clock_regressed');assert.equal(current(s).entry.fill,null);
+  assert.equal(fs.readFileSync(f.filePath,'utf8'),before);
+});
+test('settlement polling is single flight, persisted backoff is bounded, close prevents late writes',async t=>{
+  let release,calls=0;const f=fixture(t,{settlementReader:{read:()=>{calls++;return new Promise(resolve=>{release=resolve;});},close(){}}});
+  f.ledger.observe(input());f.setNow(Date.parse(input().observation.window.end)+2000);
+  const a=f.ledger.resolvePending(),b=f.ledger.resolvePending();assert.equal(calls,1);
+  const before=fs.readFileSync(f.filePath,'utf8');f.ledger.close();release({status:'unknown',reason:'missing'});await Promise.all([a,b]);
+  assert.equal(fs.readFileSync(f.filePath,'utf8'),before);
+  const restart=f.reopen();await restart.resolvePending();assert.equal(calls,1);
+});
+test('unverified settlement is retried at most six times and cannot fabricate a payout from BTC',async t=>{
+  let calls=0;const f=fixture(t,{settlementReader:{read:async()=>{calls++;return {status:'unknown',spotPrice:100000,privateCanary:'private-secret'};}}});
+  f.ledger.observe(input());f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
+  const end=Date.parse(input().observation.window.end);f.setNow(end+2000);
+  for(let n=0;n<8;n++){await f.ledger.resolvePending();f.setNow(f.now+300000);}
+  assert.equal(calls,6);const history=f.ledger.export().history,round=history.find(r=>r.entry?.fill);
+  assert.equal(round.phase,'unresolved');assert.equal(round.netAfterAllCostsCents,null);assert.equal(round.settlement,null);
+  assert.doesNotMatch(JSON.stringify(history),/spotPrice|privateCanary|private-secret/);
+});
+test('deadline excludes later quarters, a new session preserves history, unlimited large gaps stay bounded',t=>{
+  const f=fixture(t),v={...input(),sessionDeadline:iso(Math.floor(T/Q)*Q+Q)};f.ledger.observe(v);
+  const end=Date.parse(v.sessionDeadline);let s=f.ledger.observe({...v,jevRunning:false},end+30*Q);
+  assert.equal(s.status,'completed');assert.equal(s.rounds.length,1);assert.equal(s.metrics.completedRounds,1);
+  s=f.ledger.observe({...input(end+30*Q+100),sessionId:'next-session',sessionDeadline:null},end+30*Q+100);
+  assert.equal(s.status,'recording');assert.equal(s.rounds.length,1);assert.equal(f.ledger.export(end+30*Q+100).history.length,2);
+  s=f.ledger.observe({...input(end+10000*Q+100),sessionId:'next-session',sessionDeadline:null,jevRunning:false},end+10000*Q+100);
+  assert.equal(s.rounds.length,11);assert.equal(s.metrics.completedRounds,10);assert.ok(f.ledger.export(end+10000*Q+100).history.length<=128);
+});
+test('one fresh observation at each quarter opening cannot claim continuous ten-round coverage',t=>{
+  const f=fixture(t),start=Math.floor(T/Q)*Q;
+  for(let n=0;n<10;n++){
+    const at=start+n*Q,v=input(at+100,{action:'WAIT'});
+    const boundary=JSON.parse(JSON.stringify(v).replaceAll(iso(at+100),iso(at)));
+    f.ledger.observe(boundary,at);
+  }
+  const s=f.ledger.observe({...input(start+10*Q+100,{action:'WAIT'}),jevRunning:false},start+10*Q+100);
+  assert.equal(s.metrics.completedRounds,10);assert.equal(s.rounds[0].partialStart,false);
+  assert.equal(s.coverageComplete,false);assert.equal(s.tenRoundComplete,false);
+  assert.equal(s.rounds[0].coverage.coveredUntil,iso(start+5000));
+  assert.equal(f.reopen().status(start+10*Q+100).tenRoundComplete,false);
+});
+test('overlapping original freshness intervals cover a full quarter and survive compact replay',t=>{
+  const f=fixture(t),start=Math.floor(T/Q)*Q;
+  for(let at=start;at<start+Q;at+=4000){
+    const v=input(at+100,{action:'WAIT'}),boundary=JSON.parse(JSON.stringify(v).replaceAll(iso(at+100),iso(at)));
+    f.ledger.observe(boundary,at);
+  }
+  const s=f.ledger.status(start+Q);assert.equal(s.coverageComplete,true);assert.equal(s.tenRoundComplete,false);
+  assert.equal(s.rounds[0].coverage.coveredUntil,iso(start+Q));assert.equal(f.reopen().status(start+Q).coverageComplete,true);
+  assert.ok(fs.statSync(f.filePath).size<150000,'coverage updates do not duplicate full terms and decisions');
+});
+test('new session first accounts for old elapsed gap quarters before replacing its cohort',t=>{
+  const f=fixture(t);f.ledger.observe(input(T,{action:'WAIT'}));
+  const next=Math.floor(T/Q)*Q+3*Q+100;f.setNow(next);
+  const ledger=f.reopen();ledger.observe({...input(next,{action:'WAIT'}),sessionId:'replacement'},next);
+  const history=ledger.export(next).history,old=history.filter(r=>r.completed);
+  assert.equal(old.length,3);assert.equal(old.reduce((sum,r)=>sum+r.runningCostCents,0),6);
+  assert.equal(history.length,4);
+});
+test('running cost freezes per round, changes prospectively, and missing quarters never borrow a later average',t=>{
+  const f=fixture(t);f.ledger.observe(input(T,{action:'WAIT',runningCost:2}));
+  assert.equal(current(f.ledger.observe(input(T+1000,{action:'WAIT',runningCost:9}),T+1000)).policy.runningCostPerRoundCents,2);
+  const next=Math.floor(T/Q)*Q+2*Q+100,s=f.ledger.observe(input(next,{action:'WAIT',runningCost:5}),next);
+  assert.equal(current(s).policy.runningCostPerRoundCents,5);assert.equal(current(s).policy.runningCostEstimate.source,'previous-three-completed-rounds');
+  assert.equal(s.rounds[1].policy.runningCostPerRoundCents,2);assert.equal(s.rounds[1].policy.runningCostEstimate.source,'user-baseline-per-round');
+  assert.equal(s.metrics.runningCostCents,4);assert.deepEqual(f.reopen().status(next),s);
+});

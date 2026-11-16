@@ -7,10 +7,11 @@ const LIMITS={maxSpendCents:1000,maxContracts:10,maxOrders:10,minRating:7,roundL
 function fixture(){
   let now=BASE,prepareHook=null,commitHook=null,readHook=null,completed=0;const events=[],issues=[];
   const binding={tabId:1,documentId:'document',collectorCommandId:1,roundKey:'round-1',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
-  const proposal={...binding,id:'decision-1',action:'BUY',side:'YES',eligible:true,quantity:2,limits:{recommendedCents:40},probability:.8,
+  const proposal={...binding,id:'decision-1',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryPlanningNetCents:70,quantity:2,limits:{recommendedCents:40},probability:.8,
     strength:9,scenarioEdgeCents:38,expiresAt:new Date(BASE+30000).toISOString(),inputFingerprint:'input',inputAsOf:new Date(BASE).toISOString(),sizing:{settingsFingerprint:'size'}};
   const context={ready:true,reason:null,sessionId:'session',roundKey:'round-1',roundEnd:'2026-11-16T01:15:00.000Z',sessionDeadline:'2026-11-16T03:30:00.000Z',
     elapsedRounds:1,roundLimit:10,sizingFingerprint:'size',proposals:[proposal],
+    runningCostEstimate:{status:'assumed',value:2,roundStart:'2026-11-16T01:00:00.000Z',asOf:'2026-11-16T01:00:00.000Z'},
     privateReply:{snapshot:{observedAt:new Date(now).toISOString(),binding,position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,
       pendingEntryQuantity:0,pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}},order:{kind:'IDLE'},status:{kind:'OFF'}}};
   const review=()=>({id:'review-1',verified:true,binding:structuredClone(binding),action:proposal.action,side:proposal.side,quantity:proposal.quantity,
@@ -32,16 +33,53 @@ test('restart is disarmed, explicit limits and fresh known private state are req
   f.context.privateReply.snapshot.position={state:'unknown'};await f.engine.arm(LIMITS);assert.equal(f.engine.status().state,'paused');
   assert.equal(f.events.length,0);
 });
-test('reaching a finite cap stops analysis once without disabling observation or rearming',async()=>{
+test('an entry cap leaves analysis active for management instead of stopping before a close',async()=>{
   const f=fixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();
-  await Promise.resolve();assert.equal(f.engine.status().state,'completed');assert.equal(f.completed(),1);
-  await f.engine.tick();f.engine.disarm();await Promise.resolve();assert.equal(f.completed(),1);
+  await Promise.resolve();assert.equal(f.engine.status().state,'armed');assert.equal(f.completed(),0);
+  await f.engine.tick();assert.equal(f.commits().length,1);f.engine.disarm();await Promise.resolve();assert.equal(f.completed(),0);
+});
+test('entry budget includes the close reserve and entry caps never obstruct that one close',async()=>{
+  const f=fixture();await f.engine.arm({...LIMITS,maxSpendCents:90,maxContracts:2,maxOrders:1,maxPriceCents:40,maxContractsPerCycle:2});
+  await f.engine.tick();assert.equal(f.engine.status().progress.spentCents,90);
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  Object.assign(f.proposal,{id:'close-decision',action:'CLOSE',probability:.1,scenarioEdgeCents:38,limits:{recommendedCents:50}});
+  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().state,'armed');
+  assert.equal(f.engine.status().progress.spentCents,90);assert.equal(f.engine.status().progress.contracts,2);
+  f.proposal.id='another-close';await f.engine.tick();assert.equal(f.commits().length,2);
+  f.context.privateReply.snapshot.position={state:'none'};
+  Object.assign(f.proposal,{id:'another-entry',action:'BUY',probability:.8,limits:{recommendedCents:40}});
+  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().reason,'pending_next_cycle');
+});
+test('only the next matching quarter permits another entry and rearming does not reset the cycle cap',async()=>{
+  const f=fixture();await f.engine.arm(LIMITS);await f.engine.tick();
+  f.engine.disarm();await f.engine.arm(LIMITS);f.proposal.id='second-entry';await f.engine.tick();assert.equal(f.commits().length,1);
+  f.advance(840000);const at=new Date(BASE+840000).toISOString();
+  Object.assign(f.context,{roundKey:'round-2',roundEnd:'2026-11-16T01:30:00.000Z',elapsedRounds:2,
+    runningCostEstimate:{status:'assumed',value:2,roundStart:at,asOf:at}});
+  Object.assign(f.context.privateReply.snapshot,{observedAt:at});f.context.privateReply.snapshot.binding.roundKey='round-2';
+  Object.assign(f.proposal,{roundKey:'round-2',id:'next-quarter-entry',inputAsOf:at,expiresAt:new Date(BASE+850000).toISOString()});
+  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().progress.elapsedRounds,2);
+});
+test('Buy more increases an existing episode only within the per-cycle contract cap',async()=>{
+  const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:2});await f.engine.tick();
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  Object.assign(f.proposal,{id:'add-one',action:'BUY_MORE'});await f.engine.tick();assert.equal(f.commits().length,2);
+  assert.equal(f.engine.status().progress.spentCents,90);f.proposal.id='add-excess';await f.engine.tick();assert.equal(f.commits().length,2);
+});
+test('an unaffordable addition preserves held management and a later close',async()=>{
+  const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:100,maxContractsPerCycle:2});await f.engine.tick();
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  Object.assign(f.proposal,{id:'expensive-addition',action:'BUY_MORE',probability:.95,limits:{recommendedCents:60}});
+  await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'spending_limit_reached');
+  assert.equal(f.commits().length,1);assert.equal(f.prepares().length,1);assert.equal(f.completed(),0);
+  Object.assign(f.proposal,{id:'affordable-close',action:'CLOSE',probability:.1,limits:{recommendedCents:60}});
+  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().progress.spentCents,46);assert.equal(f.completed(),0);
 });
 test('duplicate ticks and a consumed proposal produce exactly one commit with conservative spending',async()=>{
   const f=fixture();await f.engine.arm(LIMITS);await Promise.all([f.engine.tick(),f.engine.tick()]);
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().state,'armed');
-  assert.deepEqual(f.engine.status().progress,{spentCents:83,reservedCents:0,contracts:2,submittedOrders:1,elapsedRounds:1});
-  await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'no_eligible_opportunity');
+  assert.deepEqual(f.engine.status().progress,{spentCents:90,reservedCents:0,contracts:2,submittedOrders:1,elapsedRounds:1});
+  await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'pending_next_cycle');
 });
 test('bounded normal rollover waits without revoking an armed session and resumes only on fresh next-round context',async()=>{
   const f=fixture();f.context.proposals=[];await f.engine.arm(LIMITS);
@@ -61,15 +99,15 @@ test('disarm during preparation cancels authority before any commit and late com
 });
 test('disarm during submission retains its cost and never rearms on a late fill',async()=>{
   const f=fixture();let release;f.commit(()=>new Promise(resolve=>release=resolve));await f.engine.arm(LIMITS);
-  const tick=f.engine.tick();while(!release)await Promise.resolve();assert.equal(f.engine.status().progress.reservedCents,83);
+  const tick=f.engine.tick();while(!release)await Promise.resolve();assert.equal(f.engine.status().progress.reservedCents,90);
   f.engine.disarm('user_disarmed');release({order:{kind:'FILLED'}});await tick;
-  assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status().progress.spentCents,83);assert.equal(f.commits().length,1);
+  assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status().progress.spentCents,90);assert.equal(f.commits().length,1);
 });
 test('unknown or lost commit outcome pauses, reports only round identity, and cannot retry',async()=>{
   for(const outcome of [()=>({order:{kind:'UNKNOWN'}}),()=>{throw Error('PRIVATE_CANARY');}]){
     const f=fixture();f.commit(outcome);await f.engine.arm(LIMITS);await f.engine.tick();await f.engine.tick();
     assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.commits().length,1);
-    assert.deepEqual(f.issues,[{roundKey:'round-1'}]);assert.equal(f.engine.status().progress.spentCents,83);
+    assert.deepEqual(f.issues,[{roundKey:'round-1'}]);assert.equal(f.engine.status().progress.spentCents,90);
     assert.doesNotMatch(JSON.stringify(f.engine.status())+JSON.stringify(f.issues),/PRIVATE_CANARY/);
   }
 });
@@ -81,7 +119,7 @@ test('verified pending receipt waits without another commit and exact filled rec
   f.context.privateReply.snapshot.orders.pendingEntryQuantity=2;await f.engine.tick();assert.equal(f.commits().length,1);
   f.context.privateReply.order={kind:'FILLED',result:{...result,status:'FILLED'}};f.context.privateReply.snapshot.orders.pendingEntryQuantity=0;
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,null);assert.equal(f.commits().length,1);
-  await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,83);
+  await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,90);
 });
 test('unverified, changed or timed-out pending receipts never retry and report uncertainty',async()=>{
   for(const mutate of [f=>f.context.privateReply.order.result.id='other',f=>f.advance(120000),f=>f.context.privateReply.order={kind:'UNKNOWN'}]){
@@ -100,7 +138,7 @@ test('inactive disarm never pauses a manual native ticket',async()=>{
 test('zero unlimited rounds keeps finite spend, order and contract caps',async()=>{
   const f=fixture();f.context.elapsedRounds=50;f.context.roundLimit=0;f.context.sessionDeadline=null;
   await f.engine.arm({...LIMITS,roundLimit:0,maxOrders:1});assert.equal(f.engine.status().state,'armed');
-  await f.engine.tick();assert.equal(f.engine.status().state,'completed');assert.equal(f.commits().length,1);
+  await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
 });
 test('post-review manual edit, identity, proposal and native fee changes block commit',async()=>{
   for(const change of [
@@ -118,15 +156,15 @@ test('reviewed actual fees and running cost must leave strictly positive margina
   assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');assert.equal(f.commits().length,0);
 });
 test('gross spend, contract and order ceilings count every attempted submission without recycling credits',async()=>{
-  for(const [changes,reason]of [[{maxSpendCents:82},'spending_limit_reached'],[{maxContracts:1},'contract_limit_reached']]){
+  for(const [changes,reason]of [[{maxSpendCents:82},'spending_limit_reached'],[{maxContracts:1},'entry_limit_reached']]){
     const f=fixture();await f.engine.arm({...LIMITS,...changes});await f.engine.tick();assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,reason);
   }
-  const f=fixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();assert.equal(f.engine.status().state,'completed');assert.equal(f.commits().length,1);
+  const f=fixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
 });
 test('close uses incremental hold-versus-exit value and charges expenses without credit recycling',async()=>{
   const f=fixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
-  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,3);
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,4);
 });
 test('round count is one based and expiry during preparation prevents submission',async()=>{
   const f=fixture();await f.engine.arm({...LIMITS,roundLimit:1});await f.engine.tick();assert.equal(f.commits().length,1);
@@ -137,4 +175,36 @@ test('round count is one based and expiry during preparation prevents submission
 test('stale private data and unavailable probabilities cannot submit',async()=>{
   const f=fixture();await f.engine.arm(LIMITS);f.advance(5000);await f.engine.tick();assert.equal(f.engine.status().reason,'private_data_stale');assert.equal(f.prepares().length,0);
   const p=fixture();p.proposal.probability=null;await p.engine.arm(LIMITS);await p.engine.tick();assert.equal(p.prepares().length,0);
+});
+test('unknown or mismatched round cost blocks entries before preparation and changed cost is rechecked before commit',async()=>{
+  for(const cost of [null,{status:'unknown',value:2,roundStart:'2026-11-16T01:00:00Z',asOf:'2026-11-16T01:00:00Z'},
+    {status:'assumed',value:2,roundStart:'2026-11-16T00:45:00Z',asOf:'2026-11-16T00:45:00Z'}]){
+    const f=fixture();f.context.runningCostEstimate=cost;await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
+  }
+  for(const change of [c=>c.runningCostEstimate=null,c=>c.runningCostEstimate.value=100]){
+    const f=fixture();let reads=0;f.read(()=>{if(++reads===3)change(f.context);});
+    await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,0);assert.equal(f.engine.status().state,'paused');
+  }
+});
+test('conservative entry reserves roundtrip fees and round estimate even with zero per-order allowance',async()=>{
+  const f=fixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryPlanningNetCents:1});
+  await f.engine.arm({...LIMITS,runningCostCentsPerOrder:0});await f.engine.tick();
+  assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
+});
+test('loss-reducing close uses incremental exit cost without charging sunk round cost again',async()=>{
+  const f=fixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2,averageEntryCents:80};
+  f.context.runningCostEstimate=null;
+  await f.engine.arm({...LIMITS,runningCostCentsPerOrder:1000});await f.engine.tick();
+  assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,4);
+});
+test('inactive public quote state is explicit and never prepares an automatic order',async()=>{
+  const f=fixture();f.proposal.quoteStateVerified=false;await f.engine.arm(LIMITS);await f.engine.tick();
+  assert.equal(f.engine.status().reason,'quote_state_unverified');assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
+});
+test('post-review settlement fee reserve uses the newest declared per-contract amount',async()=>{
+  const f=fixture();let reads=0;
+  f.read(()=>{if(++reads===3)f.context.settlementFeeCents=40;});
+  await f.engine.arm(LIMITS);await f.engine.tick();
+  assert.equal(f.prepares().length,1);assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
 });

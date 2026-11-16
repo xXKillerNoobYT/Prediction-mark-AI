@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright');
-test('automatic session controls have unique labels, no inferred budget, and fit sidebar and settings widths',async()=>{
+test('workflow header controls and labeled run defaults fit sidebar and settings widths',async()=>{
   const browser=await chromium.launch({headless:true});
   try{
     for(const file of ['popup.html','sidepanel.html','settings.html'])for(const width of [350,700]){
@@ -9,8 +9,8 @@ test('automatic session controls have unique labels, no inferred budget, and fit
       await page.setContent(html);await page.addStyleTag({content:fs.readFileSync(path.join(__dirname,'../extension/popup.css'),'utf8')});
       if(file!=='settings.html'){
         const math=await page.evaluate(()=>{
-          document.querySelector('.market-math').open=true;
-          for(const id of ['mathRound','mathMovement','mathEconomics','mathTenRounds'])document.getElementById(id).textContent=
+          for(const details of document.querySelectorAll('.market-math'))details.open=true;
+          for(const id of ['mathRound','mathMovement','mathEconomics','mathTenRounds','shadowPolicy','shadowCosts','shadowNet','shadowResults','shadowCoverage'])document.getElementById(id).textContent=
             'Synthetic scenario: target $100.00; BTC context $101.00; 11m 00s to cutoff. Movement coverage and conditional net are uncalibrated. Costs include all ten windows, even skipped windows; actual outcomes and fill likelihood remain unknown.';
           return {width:innerWidth,nodes:[...document.querySelectorAll('.market-math, .market-math p')].map(node=>{
             const rect=node.getBoundingClientRect();return {left:rect.left,right:rect.right,width:node.clientWidth,scroll:node.scrollWidth};})};
@@ -20,12 +20,13 @@ test('automatic session controls have unique labels, no inferred budget, and fit
       const result=await page.evaluate(()=>{
         const settings=document.querySelector('#settingsPane');if(settings)settings.hidden=false;
         const ids=[...document.querySelectorAll('[id]')].map(node=>node.id);
-        const fields=['autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost','roundRunningCost','settlementFee'];
-        return {unique:ids.length===new Set(ids).size,inputs:fields.map(id=>{const node=document.getElementById(id),rect=node.getBoundingClientRect();return {id,label:document.querySelector(`label[for="${id}"]`)?.textContent,value:node.value,left:rect.left,right:rect.right};}),
-          armDisabled:document.querySelector('#armAutomatic').disabled,disarm:document.querySelector('#quickDisarmAutomatic').textContent,width:innerWidth};
+        const fields=['autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','roundRunningCost','settlementFee'];
+        return {controls:[...document.querySelectorAll('.header-run,.mode-toggle,.cycle-toggle,.workflow-controls')].map(node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right,width:node.clientWidth,scroll:node.scrollWidth};}),unique:ids.length===new Set(ids).size,inputs:fields.map(id=>{const node=document.getElementById(id),rect=node.getBoundingClientRect();return {id,label:document.querySelector(`label[for="${id}"]`)?.textContent,value:node.value,left:rect.left,right:rect.right};}),
+          armDisabled:document.querySelector('#workflowStart').disabled,disarm:document.querySelector('#workflowStop').textContent,header:document.querySelector('#workflowManual').closest('header')!==null,belowHeader:document.querySelector('header').nextElementSibling.classList.contains('workflow-controls'),width:innerWidth};
       });
-      assert.equal(result.unique,true,file);assert.equal(result.armDisabled,true);assert.match(result.disarm,/Disarm/);
-      for(const input of result.inputs){assert.ok(input.label,input.id);assert.ok(input.left>=0&&input.right<=result.width+1,`${file} ${width} ${input.id} fits viewport`);if(input.id!=='autoSessionRating')assert.equal(input.value,'');}
+      assert.equal(result.unique,true,file);assert.equal(result.armDisabled,true);assert.match(result.disarm,/Stop/);assert.equal(result.header,true);assert.equal(result.belowHeader,true);
+      for(const box of result.controls){assert.ok(box.left>=0&&box.right<=result.width+1,`${file} ${width} header controls fit`);assert.ok(box.scroll<=box.width+1,'header text wraps');}
+      for(const input of result.inputs){assert.ok(input.label,input.id);assert.ok(input.left>=0&&input.right<=result.width+1,`${file} ${width} ${input.id} fits viewport`);if(input.id==='autoSessionBudget')assert.equal(input.value,'3.00');if(input.id==='autoSessionContracts')assert.equal(input.value,'1');}
       await page.close();
     }
   }finally{await browser.close();}

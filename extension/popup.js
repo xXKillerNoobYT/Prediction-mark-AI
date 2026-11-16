@@ -5,6 +5,7 @@ if (globalThis.chrome?.storage) {
   let companion = null;
   let companionReachability = 'checking';
   let companionCheckedAt = null;
+  let shadowStatus=null,shadowCheckedAt=-Infinity,shadowBusy=false;
   let refreshing = false;
   let activating = false;
   let exporting = false;
@@ -35,7 +36,8 @@ if (globalThis.chrome?.storage) {
   let manualStatus={kind:'IDLE'},manualBusy=false;
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
-  let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticBusy=false,automaticReadBusy=false,automaticArmPending=false,automaticGeneration=0,automaticCheckedAt=-Infinity;
+  let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
+  let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,workflowReadBusy=false,workflowGeneration=0;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -64,6 +66,39 @@ if (globalThis.chrome?.storage) {
   }
 
   function setText(id, value) { const element = byId(id); if (element) element.textContent = value; }
+  function renderShadow(){
+    if(!byId('shadowStatus'))return;
+    const fresh=shadowStatus?.version===1&&shadowStatus.mode==='shadow'
+      &&['recording','completed','waiting','closed'].includes(shadowStatus.status)
+      &&Date.now()>=shadowCheckedAt&&Date.now()-shadowCheckedAt<15000;
+    const s=fresh?shadowStatus:null,p=s?.policy,m=s?.metrics;
+    const money=value=>Number.isFinite(value)?`${value<0?'-':''}$${(Math.abs(value)/100).toFixed(2)}`:'Unknown';
+    const count=value=>Number.isSafeInteger(value)&&value>=0?String(value):'Unknown';
+    const cents=value=>Number.isFinite(value)&&value>=0?`${value}¢`:'Unknown';
+    setText('shadowStatus',!s?'Shadow status unavailable · no result claim':s.status==='waiting'
+      ?'Shadow waiting for a running analysis session · no recorded result yet':s.status==='completed'
+      ?'Shadow session completed · simulated results only':s.status==='closed'
+      ?'Shadow record closed · historical simulation only':'Shadow research recording · no real orders');
+    setText('shadowPolicy',p?`${typeof p.label==='string'?p.label.slice(0,160):'Reference shadow policy'} · ${count(p.quantity)} contract · minimum rating ${count(p.minRating)}/10. This is a declared simulation policy, not verified live eligibility.`:'Reference policy not verified.');
+    setText('shadowCosts',p?`Assumed entry/exit fees ${cents(p.entryFeeCents)} / ${cents(p.exitFeeCents)}; running cost per 15-minute window ${cents(p.runningCostPerRoundCents)}; settlement fee ${cents(p.settlementFeeCents)}. Skipped windows still incur running cost.`:'Fee and running-cost assumptions unknown.');
+    setText('shadowNet',`Simulated net after all costs: ${money(m?.netAfterAllCostsCents)}. Gross P/L: ${money(m?.grossPnlCents)}; fees: ${money(m?.feesCents)}; running costs: ${money(m?.runningCostCents)}.`);
+    setText('shadowResults',`Settlement wins/losses: ${count(m?.settlementWins)} / ${count(m?.settlementLosses)}. Simulated profitable rounds: ${count(m?.profitableRounds)}. Unknown rounds: ${count(m?.unknownRounds)}.`);
+    const coverage=s?.coverageComplete===true?'Observed coverage complete for these windows':s?.coverageComplete===false?'Coverage incomplete or not yet established':'Coverage unknown';
+    const accounting=s?.tenRoundComplete===true&&s?.coverageComplete===true&&m?.completedRounds===10&&Number.isFinite(m?.netAfterAllCostsCents)
+      ?'Ten-window simulation accounting complete':'Ten-window simulation accounting not complete';
+    setText('shadowCoverage',`Completed windows in the ten-consecutive-window comparison: ${count(m?.completedRounds)} / 10. ${coverage}. ${accounting}. Missing costs, fills or settlement evidence prevent a verified all-expense result.`);
+  }
+  async function refreshShadow(){
+    if(!byId('shadowStatus')||shadowBusy||document.visibilityState!=='visible'||Date.now()>=shadowCheckedAt&&Date.now()-shadowCheckedAt<5000)return;
+    shadowBusy=true;
+    try{
+      const response=await fetch('http://127.0.0.1:8765/shadow',{method:'GET',cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+      if(!response.ok)throw Error('unavailable');
+      const value=await response.json();
+      shadowStatus=value?.version===1&&value.mode==='shadow'?value:null;
+    }catch{shadowStatus=null;}
+    finally{shadowCheckedAt=Date.now();shadowBusy=false;renderShadow();}
+  }
   function hydrate(id, value, checkbox = false) {
     const element = byId(id);
     if (!element || element === document.activeElement || dirtyInputs.has(id)) return;
@@ -78,12 +113,12 @@ if (globalThis.chrome?.storage) {
     hydrate('manualContracts',sizing?.manualContracts??1);
     hydrate('autoBudget',sizing?.autoBudgetCents==null?'':(sizing.autoBudgetCents/100).toFixed(2));
     hydrate('autoMaxContracts',sizing?.autoMaxContracts??'');
-    const autoLimits=automaticStatus.limits;
-    hydrate('autoSessionBudget',autoLimits?.maxSpendCents==null?'':(autoLimits.maxSpendCents/100).toFixed(2));
-    hydrate('autoSessionContracts',autoLimits?.maxContracts??'');
-    hydrate('autoSessionOrders',autoLimits?.maxOrders??'');
-    hydrate('autoSessionRating',autoLimits?.minRating??state.strengthThreshold??7);
-    hydrate('autoRunningCost',autoLimits?.runningCostCentsPerOrder??'');
+    const autoLimits=workflowPreferences().limits;
+    hydrate('autoSessionBudget',(autoLimits.maxSpendCents/100).toFixed(2));
+    hydrate('autoSessionContracts',autoLimits.maxContractsPerCycle);
+    hydrate('autoMaxPrice',autoLimits.maxPriceCents);
+    hydrate('autoSessionRating',autoLimits.minRating);
+    hydrate('autoRunningCost',autoLimits.runningCostCentsPerOrder);
     if (!providerStatus?.settings) return;
     hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds,15));
     hydrate('roundLimit',Number.isInteger(providerStatus.settings.roundLimit)?providerStatus.settings.roundLimit:0);
@@ -152,7 +187,7 @@ if (globalThis.chrome?.storage) {
   }
   function renderActions(){
     const model=actionProposals();
-    setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. Select an action, review the exact order, then submit.`);
+    setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. In Manual, choosing an eligible card fills and submits its verified limit order.`);
     setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
     const position=model?.position;
     setText('positionStatus',position?.state==='held'?`Matching ${position.side} position · ${position.quantity} contracts · available to close ${position.availableCloseQuantity??'unknown'} · actual fees/net profit unknown.`
@@ -176,7 +211,7 @@ if (globalThis.chrome?.storage) {
         :`Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} caps this action rating; a 5/10 score cannot become 7/10 from a cheap quote. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. This is not win probability.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
-        if(button){button.hidden=!proposal;button.disabled=privateBusy||manualBusy||!!pendingJevAction||state.enabled!==true||actionName!=='HOLD'&&!proposal?.eligible;button.textContent=proposal?`${actionName.replace('_',' ')} ${proposal.strength??'—'}/10`:actionName;}
+        if(button){button.hidden=!proposal;button.disabled=privateBusy||manualBusy||!!pendingJevAction||state.enabled!==true||!manualWorkflowReady()||actionName!=='HOLD'&&!proposal?.eligible;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10`:actionName;}
       }
       if(state.liveSyncEnabled===true){
         const chosen=selectedIntent?.side===side&&selectedIntent.action===p?.action&&p?.eligible&&['ARMED','SYNCING'].includes(privateStatus.kind);
@@ -218,7 +253,7 @@ if (globalThis.chrome?.storage) {
         :action==='CLOSE'?`${q} available contracts. Gross proceeds ${money(Number.isFinite(limit)?q*limit:null)}. Estimated net profit/loss if filled: ${money(proposal?.netProfitCents)}. ${Number.isFinite(proposal?.netProfitCents)?'Verified cost basis and fees required.':'Entry basis or actual fees unavailable.'}`
         :`Estimated chance of this side winning: ${p===null?'unknown':(p*100).toFixed(1)+'%'}. Uncalibrated, as of ${providerStatus?.lastForecast?.inputAsOf||'unknown'}. Settlement payout if this side wins: ${money((position?.quantity||0)*100)}.`;
       setText(id+'Values',detail);
-      const button=byId(id+'Select');if(button)button.disabled=manualBusy||privateBusy||!freshHeld||action!=='HOLD'&&!proposal?.eligible;
+      const button=byId(id+'Select');if(button){button.disabled=manualBusy||privateBusy||!freshHeld||!manualWorkflowReady()||action!=='HOLD'&&!proposal?.eligible;button.textContent=action==='HOLD'?'Hold':action==='CLOSE'?'Close & submit':'Buy more & submit';}
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
     if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
@@ -229,7 +264,7 @@ if (globalThis.chrome?.storage) {
     const sizingReview=review?.sizing?`\n${review.sizing.policy.mode==='auto'?'Auto quantity · budget '+money(review.sizing.budgetCents):'Manual quantity'} · ${review.action==='CLOSE'?'Net proceeds':'Total cost'} ${money(reviewTotal)}`:'';
     setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}${sizingReview}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
     setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
-    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||manualBusy||state.enabled!==true||providerStatus?.safety?.state==='paused';submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
+    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||manualBusy||state.enabled!==true||providerStatus?.safety?.state==='paused'||!manualWorkflowReady();submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
     const orders=privateSnapshot?.orders?.items||[],orderList=byId('openOrderList');
     if(orderList?.replaceChildren){
       orderList.replaceChildren();
@@ -248,6 +283,7 @@ if (globalThis.chrome?.storage) {
 
   function render() {
     renderAutomation();
+    renderShadow();
     setText('primarySignalLabel','Jev research signal');
     let observation = null;
     try {
@@ -364,9 +400,11 @@ if (globalThis.chrome?.storage) {
     const savedKey=providerStatus?.savedKey,persistenceAvailable=currentProvider && savedKey?.supported===true;
     if(byId('rememberKey'))byId('rememberKey').disabled=keyBusy||!persistenceAvailable;
     if(byId('forgetSavedKey'))byId('forgetSavedKey').disabled=keyBusy||!persistenceAvailable;
-    if(byId('saveKey'))byId('saveKey').disabled=keyBusy;
+    if(byId('saveKey'))byId('saveKey').disabled=keyBusy||!providerReachable||Date.now()<providerCheckedAt||Date.now()-providerCheckedAt>=3000;
     setText('savedKeyStatus',!currentProvider?'Saved-key status unavailable; refresh connection status.'
       :!persistenceAvailable?'Protected key storage unavailable. Update the companion if this option is needed; RAM-only Save remains available.'
+      :savedKey.reason==='restore_failed'?'Saved-key restore failed. No usable saved key was loaded. Enter a replacement or forget the saved copy.'
+      :savedKey.reason==='save_failed'?'Protected save failed. A previous saved copy may still exist. Refresh before replacing or forgetting it.'
       :savedKey.saved?'A key is saved in protected storage on this computer. Restored sessions start stopped. Forget removes the saved copy; Disconnect clears the current RAM session.'
       :'No usable saved key reported. Forget can remove any saved copy. Remember is optional and off by default.');
     hydrateSettings();
@@ -566,6 +604,99 @@ if (globalThis.chrome?.storage) {
     } catch {panelBridgeWarning='Status refresh unavailable.';}
     finally {panelBusy=false;}
   }
+  function workflowPreferences(){
+    const saved=state.workflowPreferences||{},limits=saved.limits||{};
+    return {mode:saved.mode==='auto'?'auto':'manual',cycleLimit:Number.isInteger(saved.cycleLimit)&&saved.cycleLimit>=0&&saved.cycleLimit<=20?saved.cycleLimit:0,
+      countdownCycles:Number.isInteger(saved.countdownCycles)&&saved.countdownCycles>0&&saved.countdownCycles<=20?saved.countdownCycles:5,
+      limits:{maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:0,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1,...limits}};
+  }
+  function workflowFresh(){return Date.now()>=workflowCheckedAt&&Date.now()-workflowCheckedAt<3000&&workflowStatus.state!=='unknown';}
+  function workflowMode(){return ['manual','auto'].includes(workflowStatus.mode)?workflowStatus.mode:workflowPreferences().mode;}
+  function manualWorkflowReady(){return workflowFresh()&&workflowStatus.state==='running'&&workflowStatus.mode==='manual'&&!workflowBusy;}
+  function acceptWorkflow(value){
+    if(!value||!['stopped','starting','running','paused','completed'].includes(value.state)||!['manual','auto'].includes(value.mode)
+      ||!Number.isInteger(value.cycleLimit)||value.cycleLimit<0||value.cycleLimit>20
+      ||value.cycleLimit===0&&value.remainingCycles!==null||value.cycleLimit>0&&(!Number.isInteger(value.remainingCycles)||value.remainingCycles<0||value.remainingCycles>value.cycleLimit))throw Error('workflow_status_unverified');
+    workflowStatus=value;workflowCheckedAt=Date.now();
+    if(value.automatic)acceptAutomation(value.automatic);
+  }
+  async function workflowRequest(type,extra={}){
+    let timer;
+    try{return await Promise.race([chrome.runtime.sendMessage({type,...extra}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('workflow_response_unconfirmed')),15000);})]);}
+    finally{clearTimeout(timer);}
+  }
+  async function refreshWorkflow(){
+    if(workflowReadBusy||workflowBusy||document.visibilityState!=='visible')return;
+    workflowReadBusy=true;const generation=workflowGeneration;
+    try{const value=await workflowRequest('WORKFLOW_STATUS');if(generation===workflowGeneration)acceptWorkflow(value);}
+    catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'status_unverified'};workflowCheckedAt=-Infinity;}}
+    finally{workflowReadBusy=false;renderWorkflow();}
+  }
+  function renderWorkflow(){
+    const known=workflowFresh(),preferences=workflowPreferences(),active=known&&['starting','running'].includes(workflowStatus.state);
+    const mode=workflowMode(),cycleLimit=active?workflowStatus.cycleLimit:preferences.cycleLimit;
+    for(const [id,value] of [['workflowManual','manual'],['workflowAuto','auto']]){
+      byId(id)?.setAttribute('aria-pressed',String(mode===value));if(byId(id))byId(id).disabled=workflowBusy;
+    }
+    for(const [id,selected] of [['workflowUnlimited',cycleLimit===0],['workflowCountdown',cycleLimit>0]]){
+      byId(id)?.setAttribute('aria-pressed',String(selected));if(byId(id))byId(id).disabled=workflowBusy||active;
+    }
+    hydrate('workflowCycles',active&&cycleLimit>0?cycleLimit:preferences.countdownCycles);
+    if(byId('workflowCycleField'))byId('workflowCycleField').hidden=cycleLimit===0;
+    if(byId('workflowCycles'))byId('workflowCycles').disabled=workflowBusy||active;
+    const wait=workflowStatus.reason==='pending_next_cycle'||workflowStatus.automatic?.reason==='pending_next_cycle';
+    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running`:workflowStatus.state==='completed'?'Countdown complete. Jev and order actions stopped':`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
+    setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
+    setText('workflowHelp',mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
+    setText('workflowStart',active?'Running':`Start ${mode==='auto'?'Auto':'Manual'}`);
+    if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||active||!stateLoaded;
+    if(byId('workflowStop'))byId('workflowStop').disabled=false;
+    for(const id of ['autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','saveWorkflowLimits'])if(byId(id))byId(id).disabled=workflowBusy||active;
+  }
+  async function chooseCountdown(enabled){
+    if(workflowBusy||workflowFresh()&&['running','starting'].includes(workflowStatus.state))return;
+    const preferences=workflowPreferences(),cycles=Number(byId('workflowCycles')?.value||preferences.countdownCycles);
+    if(!Number.isInteger(cycles)||cycles<1||cycles>20){setText('workflowControlResult','Choose 1 to 20 market cycles. Each cycle ends at the next 15-minute boundary.');return;}
+    await chrome.storage.local.set({workflowPreferences:{...preferences,countdownCycles:cycles,cycleLimit:enabled?cycles:0}});renderWorkflow();
+  }
+  async function startWorkflow(mode=workflowMode()){
+    if(workflowBusy||!stateLoaded)return;
+    const preferences=workflowPreferences(),generation=++workflowGeneration;
+    workflowBusy=true;privateUiGeneration++;renderWorkflow();
+    setText('workflowControlResult','Starting observations and Jev. Orders wait for verified current inputs.');
+    try{
+      const limits={...preferences.limits,roundLimit:preferences.cycleLimit};
+      const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits});if(generation!==workflowGeneration)return;
+      acceptWorkflow(value);
+      if(value.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
+      await chrome.storage.local.set({workflowPreferences:{...preferences,mode}});
+      setText('workflowControlResult',value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started with your saved limits.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
+    }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
+    finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
+  }
+  async function stopWorkflow(){
+    const generation=++workflowGeneration;workflowBusy=true;privateUiGeneration++;selectedIntent=null;renderWorkflow();
+    setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
+    try{const value=await workflowRequest('WORKFLOW_STOP');if(generation!==workflowGeneration)return;acceptWorkflow(value);
+      setText('workflowControlResult',['stopped','completed'].includes(value.state)&&value.reason!=='stop_unconfirmed'
+        ?'Run stopped. Already submitted orders still need reconciliation.'
+        :'Stop is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}
+    catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'stop_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Stop is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}}
+    finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
+  }
+  async function saveWorkflowLimits(){
+    if(workflowBusy||workflowFresh()&&['running','starting'].includes(workflowStatus.state))return;
+    const budget=String(byId('autoSessionBudget')?.value||'').trim(),cost=String(byId('autoRunningCost')?.value||'').trim(),preferences=workflowPreferences();
+    const limits={...preferences.limits,maxSpendCents:Math.round(Number(budget)*100),maxContractsPerCycle:Number(byId('autoSessionContracts')?.value),maxPriceCents:Number(byId('autoMaxPrice')?.value),minRating:Number(byId('autoSessionRating')?.value),runningCostCentsPerOrder:Number(cost)};
+    if(!/^\d+(?:\.\d{1,2})?$/.test(budget)||!Number.isSafeInteger(limits.maxSpendCents)||limits.maxSpendCents<1
+      ||!Number.isSafeInteger(limits.maxContractsPerCycle)||limits.maxContractsPerCycle<1||limits.maxContractsPerCycle>100000
+      ||!Number.isInteger(limits.maxPriceCents)||limits.maxPriceCents<1||limits.maxPriceCents>99
+      ||!Number.isInteger(limits.minRating)||limits.minRating<1||limits.minRating>10
+      ||!/^\d+(?:\.\d{1,2})?$/.test(cost)||!Number.isFinite(limits.runningCostCentsPerOrder)||limits.runningCostCentsPerOrder>1000000){setText('automaticControlResult','Enter a positive budget, whole contracts, a 1–99¢ price cap, strength 1–10, and a nonnegative running-cost allowance.');return;}
+    await chrome.storage.local.set({workflowPreferences:{...preferences,limits}});
+    for(const id of ['autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost'])dirtyInputs.delete(id);
+    setText('automaticControlResult','Limits saved. Start Manual or Auto in the header when ready.');render();
+  }
   function acceptAutomation(value){
     if(!value||!['disarmed','armed','paused','submitting','completed'].includes(value.state))throw Error('automation_status_unverified');
     if(['armed','submitting'].includes(value.state)&&(!value.limits||!['maxSpendCents','maxContracts','maxOrders'].every(key=>Number.isSafeInteger(value.limits[key])&&value.limits[key]>0)
@@ -575,70 +706,18 @@ if (globalThis.chrome?.storage) {
       limits:value.limits||null,progress:value.progress||null};
     automaticCheckedAt=Date.now();
   }
-  async function automationRequest(type,limits){
-    let timer;
-    try{return await Promise.race([chrome.runtime.sendMessage({type,...(limits?{limits}:{})}),
-      new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('automation_response_unconfirmed')),5000);})]);}
-    finally{clearTimeout(timer);}
-  }
-  async function refreshAutomation(){
-    if(automaticReadBusy||automaticBusy||document.visibilityState!=='visible')return;
-    automaticReadBusy=true;const generation=automaticGeneration;
-    try{const value=await automationRequest('AUTO_STATUS');if(generation===automaticGeneration)acceptAutomation(value);}
-    catch{if(generation===automaticGeneration){automaticStatus={state:'unknown',reason:'status_unverified',canArm:false};automaticCheckedAt=-Infinity;}}
-    finally{automaticReadBusy=false;renderAutomation();}
-  }
   function renderAutomation(){
     const fresh=Date.now()-automaticCheckedAt>=0&&Date.now()-automaticCheckedAt<3000;
-    const active=['armed','submitting'].includes(automaticStatus.state),known=fresh&&automaticStatus.state!=='unknown';
+    const known=fresh&&automaticStatus.state!=='unknown';
     const status=known?automaticStatus.state.toUpperCase():'UNVERIFIED';
     const reason=automaticStatus.reason?automaticStatus.reason.replaceAll('_',' '):'';
     setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.`);
-    setText('automaticSummary',`Automation ${status.toLowerCase()}${reason?' · '+reason:''}`);
-    setText('executionModeBadge',known&&active?'AUTO ARMED':known?'MANUAL / AUTO OFF':'MODE UNVERIFIED');
     const p=automaticStatus.progress,limits=automaticStatus.limits;
     const money=value=>Number.isFinite(value)?'$'+(value/100).toFixed(2):'unknown';
-    setText('automaticProgress',p?`Session spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Contracts ${p.contracts??'unknown'} / ${limits?.maxContracts??'unknown'}. Submitted orders ${p.submittedOrders??'unknown'} / ${limits?.maxOrders??'unknown'}. Rounds ${p.elapsedRounds??'unknown'}.`:'No verified session progress.');
+    setText('automaticProgress',p?`Run spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Entry contracts ${p.contracts??'unknown'}. Market cycles ${p.elapsedRounds??'unknown'}.`:'No verified run progress.');
     const roundLimit=providerStatus?.settings?.roundLimit;
-    setText('automaticRoundLimit',Number.isInteger(roundLimit)?`Existing analysis-session limit: ${roundLimit===0?'unlimited rounds':roundLimit+' rounds'}. Pausing or ending that session stops automation.`:'Analysis-session round limit unavailable; refresh Jev status before arming.');
-    for(const id of ['autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost'])if(byId(id))byId(id).disabled=automaticBusy||active;
-    if(byId('armAutomatic'))byId('armAutomatic').disabled=automaticBusy||!known||!automaticStatus.canArm||active||!Number.isInteger(roundLimit);
-    for(const id of ['disarmAutomatic','quickDisarmAutomatic'])if(byId(id))byId(id).disabled=automaticBusy&&automaticStatus.state==='disarming';
-  }
-  async function armAutomatic(){
-    if(automaticBusy||automaticArmPending)return;
-    automaticArmPending=true;
-    await refreshAutomation();
-    if(automaticStatus.canArm!==true||Date.now()-automaticCheckedAt>=3000||['armed','submitting'].includes(automaticStatus.state)){
-      automaticArmPending=false;setText('automaticControlResult','Cannot arm: fresh healthy inputs and a verified idle order state are required.');return;
-    }
-    const budgetText=String(byId('autoSessionBudget').value).trim();
-    const costText=String(byId('autoRunningCost').value).trim();
-    const limits={maxSpendCents:Math.round(Number(budgetText)*100),maxContracts:Number(byId('autoSessionContracts').value),
-      maxOrders:Number(byId('autoSessionOrders').value),minRating:Number(byId('autoSessionRating').value),roundLimit:providerStatus?.settings?.roundLimit,runningCostCentsPerOrder:Number(costText)};
-    if(!/^\d+(?:\.\d{1,2})?$/.test(budgetText)||!['maxSpendCents','maxContracts','maxOrders'].every(key=>Number.isSafeInteger(limits[key])&&limits[key]>0)
-      ||!/^\d+(?:\.\d{1,2})?$/.test(costText)||!Number.isFinite(limits.runningCostCentsPerOrder)||limits.runningCostCentsPerOrder<0||limits.runningCostCentsPerOrder>Number.MAX_SAFE_INTEGER
-      ||!Number.isInteger(limits.minRating)||limits.minRating<1||limits.minRating>10||!Number.isInteger(limits.roundLimit)||limits.roundLimit<0){
-      automaticArmPending=false;setText('automaticControlResult','Enter a positive session budget, whole contract and order caps, a rating from 1 to 10, and a running-cost allowance (explicit 0 is allowed). Session round settings must be verified.');return;
-    }
-    const generation=++automaticGeneration;automaticBusy=true;renderAutomation();
-    try{
-      const value=await automationRequest('AUTO_ARM',limits);if(generation!==automaticGeneration)return;
-      if(value?.state==='armed'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('armed_limits_changed');
-      acceptAutomation(value);
-      for(const id of ['autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost'])dirtyInputs.delete(id);
-      setText('automaticControlResult',automaticStatus.state==='armed'?'Automatic submission armed for the displayed session limits. Disarm stops new submissions.':'Arming was refused or paused; check the reported reason.');
-    }catch{if(generation===automaticGeneration){automaticStatus={state:'unknown',reason:'arm_response_unconfirmed',canArm:false};automaticCheckedAt=-Infinity;setText('automaticControlResult','Arm outcome unconfirmed. Use Disarm and refresh status.');}}
-    finally{automaticArmPending=false;if(generation===automaticGeneration){automaticBusy=false;renderAutomation();}}
-  }
-  async function disarmAutomatic(){
-    if(automaticBusy&&automaticStatus.state==='disarming')return;
-    const generation=++automaticGeneration;automaticBusy=true;automaticStatus={...automaticStatus,state:'disarming',canArm:false};renderAutomation();
-    setText('automaticControlResult','Disarm requested; waiting for confirmation.');
-    try{const value=await automationRequest('AUTO_DISARM');if(generation!==automaticGeneration)return;acceptAutomation(value);
-      setText('automaticControlResult',automaticStatus.state==='disarmed'?'Automation disarmed. Already submitted orders still need reconciliation.':'Disarm response received; verify the reported state.');}
-    catch{if(generation===automaticGeneration){automaticStatus={state:'unknown',reason:'disarm_unconfirmed',canArm:false};automaticCheckedAt=-Infinity;setText('automaticControlResult','Disarm is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}}
-    finally{if(generation===automaticGeneration){automaticBusy=false;renderAutomation();}}
+    setText('automaticRoundLimit',Number.isInteger(roundLimit)?`Current analysis limit: ${roundLimit===0?'unlimited cycles':roundLimit+' market cycles'}. Choose the next run length in the header.`:'Choose Unlimited or Countdown in the header.');
+    renderWorkflow();
   }
   async function privateRequest(event,proposal,extra={}){
     let timer;
@@ -692,7 +771,7 @@ if (globalThis.chrome?.storage) {
     }finally{privateBusy=false;render();}
   }
   async function selectProposal(side,action){
-    if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused')return;
+    if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||!manualWorkflowReady())return;
     const generation=++privateUiGeneration;selectedIntent={side,action};privateBusy=true;manualBusy=true;
     try{
       await privateRequest('PAUSE');if(generation!==privateUiGeneration)return;
@@ -702,10 +781,18 @@ if (globalThis.chrome?.storage) {
       if(!proposal?.eligible){manualStatus={kind:'PAUSED',reason:proposal?.reasons?.[0]||'proposal_unavailable'};return;}
       manualStatus={kind:'PREPARING'};render();
       const result=await privateRequest('PREPARE',proposal);if(generation!==privateUiGeneration)return;acceptPrivate(result);
+      if(manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;
+      await refreshWorkflow();if(generation!==privateUiGeneration)return;
+      if(!manualWorkflowReady()){manualStatus={kind:'PAUSED',reason:'workflow_stopped'};await privateRequest('PAUSE');return;}
+      const current=actionProposals()?.sides[side]?.find(value=>value.action===action),review=manualStatus.review;
+      if(!current?.eligible||current.id!==proposal.id||review.action!==action||review.side!==side||review.quantity!==proposal.quantity
+        ||review.limitCents!==proposal.limits.recommendedCents||review.binding?.roundKey!==proposal.roundKey){manualStatus={kind:'PAUSED',reason:'review_or_proposal_changed'};await privateRequest('PAUSE');return;}
+      executionAttempt={roundKey:review.binding.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
+      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(generation!==privateUiGeneration)return;acceptPrivate(receipt);
     }finally{privateBusy=false;manualBusy=false;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
   async function submitManualOrder(){
-    if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused')return;
+    if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused'||!manualWorkflowReady())return;
     const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualBusy=true;manualStatus={...manualStatus,kind:'SUBMITTING'};render();
     try {acceptPrivate(await privateRequest('COMMIT',undefined,{reviewId}));}
     finally {manualBusy=false;render();}
@@ -757,7 +844,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences']).then(value => {
     state = value;
     stateLoaded=true;
     render();
@@ -770,22 +857,28 @@ if (globalThis.chrome?.storage) {
     if (changes.enabled) void reconcileDependency();
     if (changes.logStatus) void refreshCompanion();
   });
-  setInterval(()=>{ render(); void refreshAutomation(); if(!isSettings)void visiblePanelTick(); }, 1000);
+  setInterval(()=>{ render(); void refreshWorkflow(); void refreshShadow(); if(isSettings)void refreshCompanion();else void visiblePanelTick(); }, 1000);
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
-  void refreshAutomation();
+  void refreshWorkflow();
+  void refreshShadow();
 
-  for (const id of ['interval','providerInterval','roundLimit','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold','sizingMode','manualContracts','autoBudget','autoMaxContracts','autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost']) {
+  for (const id of ['interval','providerInterval','roundLimit','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold','sizingMode','manualContracts','autoBudget','autoMaxContracts','autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','workflowCycles']) {
     on(id,'input',()=>dirtyInputs.add(id));
     on(id,'change',()=>dirtyInputs.add(id));
   }
   on('openSettings','click',()=>showTab('settings'));
   on('openOptionsShortcut','click',()=>chrome.runtime.openOptionsPage());
   on('refreshSettings','click',()=>refreshCompanion());
-  on('armAutomatic','click',armAutomatic);
-  on('disarmAutomatic','click',disarmAutomatic);
-  on('quickDisarmAutomatic','click',disarmAutomatic);
-  on('refreshAutomatic','click',()=>refreshAutomation());
+  on('workflowManual','click',()=>startWorkflow('manual'));
+  on('workflowAuto','click',()=>startWorkflow('auto'));
+  on('workflowStart','click',()=>startWorkflow());
+  on('workflowStop','click',stopWorkflow);
+  on('workflowUnlimited','click',()=>chooseCountdown(false));
+  on('workflowCountdown','click',()=>chooseCountdown(true));
+  on('workflowCycles','change',()=>chooseCountdown(true));
+  on('saveWorkflowLimits','click',saveWorkflowLimits);
+  on('refreshAutomatic','click',()=>refreshWorkflow());
   function showTab(selected) {
     for (const [tab,pane,button] of [['predictions','overview','overviewTab'],['observations','observationsPane','observationsTab'],
       ['executions','executionsPane','executionsTab'],['settings','settingsPane','openSettings'],['activity','activity','activityTab']]) {
@@ -825,20 +918,20 @@ if (globalThis.chrome?.storage) {
     privateUiGeneration++;selectedIntent=null;manualStatus={kind:'PAUSED',reason:'sizing_settings_changed'};
     await privateRequest('PAUSE');await chrome.storage.local.set({orderSizing:next});
     for(const id of ['sizingMode','manualContracts','autoBudget','autoMaxContracts'])dirtyInputs.delete(id);
-    setText('orderSizingStatus',`Saved ${mode==='manual'?'Manual '+manualContracts:'Auto up to $'+(next.autoBudgetCents/100).toFixed(2)+' and '+next.autoMaxContracts+' contracts'}. Select a fresh proposal; actual fees and total must pass review. Submission follows your selected mode; automation requires explicit Arm.`);render();
+    setText('orderSizingStatus',`Saved ${mode==='manual'?'Manual '+manualContracts:'Auto up to $'+(next.autoBudgetCents/100).toFixed(2)+' and '+next.autoMaxContracts+' contracts'}. Select a fresh proposal; actual fees and total must pass review. Use Manual or Auto in the header to start with these quantities.`);render();
   });
 
   on('exportJsonl','click', () => saveExport('jsonl'));
   on('exportCsv','click', () => saveExport('csv'));
   on('saveKey','click', async () => {
     if(keyBusy)return;
+    if(!providerReachable||Date.now()<providerCheckedAt||Date.now()-providerCheckedAt>=3000){setText('keyStatus','Companion connection is unverified. Refresh status before saving. Your input has not been sent.');return;}
     cancelCapture();
     const input = document.getElementById('apiKey');
     const key = input.value;
-    input.value = '';
     const remember=byId('rememberKey')?.checked===true;
     if(remember && (!providerReachable || providerStatus?.savedKey?.supported!==true)) {
-      setText('keyStatus','Protected key storage unavailable; update or refresh the companion. No key was sent and the input was cleared.');return;
+      setText('keyStatus','Protected key storage unavailable; update or refresh the companion. No key was sent. Your input remains in this field.');return;
     }
     keyBusy=true;render();
     const generation = ++providerGeneration;
@@ -846,11 +939,14 @@ if (globalThis.chrome?.storage) {
       const value = await providerPost('/provider/key',{key,commandId:commandId(),...(remember?{remember:true}:{})});
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
-      setText('keyStatus',remember && value.savedKey?.saved===true?'Key saved in protected storage on this computer and configured for this session. Requests remain stopped.'
-        :remember?'Protected key save not confirmed. Refresh status.':'Key configured in companion RAM only. Any existing remembered key is unchanged. Requests remain stopped.');
+      const confirmed=value.configured===true&&value.running===false&&(!remember||value.savedKey?.saved===true&&['saved','replaced'].includes(value.savedKey?.reason));
+      if(!confirmed){setText('keyStatus','Key setup is not confirmed. Your input remains only in this field. Refresh status before retrying.');render();return;}
+      if(input.value===key)input.value='';
+      setText('keyStatus',remember?'Key saved in protected storage on this computer and configured for this session. Requests remain stopped.'
+        :'Key configured in companion RAM only. Any existing remembered key is unchanged. Requests remain stopped.');
       if(byId('rememberKey'))byId('rememberKey').checked=false;
       render();
-    } catch { setText('keyStatus','Key setup not confirmed. The input was cleared; refresh status.'); }
+    } catch { setText('keyStatus','Key setup not confirmed. Your input remains only in this field. Refresh connection status before retrying.'); }
     finally {keyBusy=false;render();}
   });
   on('forgetSavedKey','click',async()=>{

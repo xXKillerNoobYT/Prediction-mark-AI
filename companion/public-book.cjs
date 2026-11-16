@@ -2,6 +2,9 @@
 const Feed=require('../extension/public-quote-feed.js');
 const Market=require('../extension/market.js');
 const MAX_BYTES=262144;
+const TRANSIENT=new Set(['request_timeout','network_unavailable','http_unavailable','rate_limited']);
+const REASONS=new Set(['response_invalid','identity_invalid','network_identity_unverified','quote_identity_or_state','quote_stale','book_incomplete',
+  'source_regressed','conflicting_quote','body_too_large','body_unavailable','body_invalid',...TRANSIENT]);
 function requestFor(sourceUrl){
   if(typeof sourceUrl!=='string'||!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]{1,200}$/.test(sourceUrl))return null;
   return Feed.classifyRequest('https://api.robinhood.com/prediction-markets/v1/events/'+new URL(sourceUrl).pathname.slice(8)+'?hydrateContractGroups=true');
@@ -16,10 +19,12 @@ async function body(response,assertLive){
   if(!response.body?.getReader)throw Error('body_unavailable');
   const reader=response.body.getReader(),chunks=[];let size=0;
   try{
-    while(true){assertLive();const part=await reader.read();assertLive();if(part.done)break;size+=part.value.byteLength;
+    while(true){assertLive();let part;
+      try{part=await reader.read();}catch{assertLive();throw Error('network_unavailable');}
+      assertLive();if(part.done)break;size+=part.value.byteLength;
       if(size>MAX_BYTES){await reader.cancel();throw Error('body_too_large');}chunks.push(Buffer.from(part.value));}
   }finally{reader.releaseLock();}
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw Error('body_invalid');}
 }
 function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=2000}={}){
   let entry=null,pending=null;
@@ -27,64 +32,134 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
   function result(current){
     if(!current.records)return unavailable(current.reason||'not_read');
     const checked=Feed.readNetwork(identity(current.sourceUrl,current.records[0],now()),{status:'fresh',records:current.records},now(),Market);
-    return checked.status==='verified'?{status:'fresh',reason:null,records:structuredClone(current.records)}:unavailable(checked.reason);
+    return checked.status==='verified'?{status:'fresh',reason:current.reason||null,records:structuredClone(current.records)}:unavailable(checked.reason);
   }
   async function refresh(current,request){
-    const controller=new AbortController(),startedAt=now(),deadlineAt=startedAt+timeoutMs;let timer,live=true;
-    function assertLive(){
+    const startedAt=now(),deadlineAt=startedAt+timeoutMs,priorRecords=current.records,prior=current.lastQuote;
+    let timer,live=true,activeController=null,hardFailure=null,identityChanged=false,rateLimited=false,retryAfterAt=0;
+    let currentBinding=null,quoteStateChanged=false;const inactiveIds=new Set();
+    const unverifiedState=()=>currentBinding?inactiveIds.has(currentBinding.contract.id)
+      &&!Feed.networkBookStateAllowed(currentBinding.event,currentBinding.contract,'inactive'):inactiveIds.size>0;
+    function assertOverall(){
       const at=now();
-      if(!live||controller.signal.aborted||at<startedAt||at>=deadlineAt)throw Error('request_timeout');
+      if(!live||at<startedAt||at>=deadlineAt)throw Error('request_timeout');
     }
-    async function fetchRecords(target){
-      assertLive();
-      const response=await fetchImpl(target.url,{method:'GET',credentials:'omit',redirect:'error',headers:{Accept:'application/json'},signal:controller.signal});
-      assertLive();
-      if(response.status!==200||response.redirected||response.url&&response.url!==target.url
-        ||!/^application\/json(?:;|$)/i.test(response.headers.get('content-type')||''))throw Error('response_invalid');
-      const raw=await body(response,assertLive);assertLive();
-      const records=Feed.sanitizeResponse(target,raw,new Date(now()).toISOString());
-      if(records.length!==1)throw Error('identity_invalid');return records[0];
+    function binding(record){
+      return Feed.matchNetworkIdentity(identity(current.sourceUrl,record,now()),record,now(),Market);
     }
-    async function capture(){
-      const prior=current.lastQuote,known=prior?.value.instrumentId;
-      const quoteRequest=id=>Feed.classifyRequest('https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+id);
-      // The prior ID only schedules a parallel read. Fresh metadata must bind it
-      // again before any result can be returned to the extension.
-      const bookRead=known?fetchRecords(quoteRequest(known)):null;
-      bookRead?.catch(()=>{});
-      const event=await fetchRecords(request);assertLive();
-      const observation=identity(current.sourceUrl,event,now());
-      const bound=Feed.matchNetworkIdentity(observation,event,now(),Market);
-      if(!bound)throw Error('network_identity_unverified');
-      let quote=known===bound.contract.id?await bookRead:await fetchRecords(quoteRequest(bound.contract.id));
-      assertLive();
-      const checked=Feed.readNetwork(observation,{status:'fresh',records:[event,quote]},now(),Market);
-      if(checked.status!=='verified')throw Error(checked.reason);
-      const stamp=Date.parse(quote.value.updatedAt);
-      if(current.conflictId===quote.value.instrumentId&&stamp<=current.conflictAt)throw Error('conflicting_quote');
-      if(prior?.value.instrumentId===quote.value.instrumentId){
+    const bindingKey=bound=>bound&&JSON.stringify([bound.event.id,bound.event.name,bound.event.longDescription,bound.contract]);
+    const priorBinding=bindingKey(priorRecords?.[0]&&binding(priorRecords[0]));
+    function inspectRecord(record){
+      if(record.type==='event'){
+        const bound=binding(record);if(!bound)throw Error('network_identity_unverified');
+        currentBinding=bound;
+        if(!Feed.networkBookStateAllowed(bound.event,bound.contract,'active')||unverifiedState())throw Error('quote_identity_or_state');
+        if(priorRecords&&bindingKey(bound)!==priorBinding)identityChanged=true;
+        return;
+      }
+      const quote=record.value,stamp=Date.parse(quote.updatedAt),received=Date.parse(record.receivedAt),at=now();
+      if(prior?.value.instrumentId===quote.instrumentId&&prior.value.state!==quote.state)quoteStateChanged=true;
+      if(!['active','inactive'].includes(quote.state)||prior?.value.instrumentId===quote.instrumentId&&prior.value.symbol!==quote.symbol)throw Error('quote_identity_or_state');
+      if(quote.state==='inactive'){
+        inactiveIds.add(quote.instrumentId);
+        if(currentBinding&&unverifiedState())throw Error('quote_identity_or_state');
+      }
+      if(!(stamp<=received&&received<=at&&at-stamp<5000&&at-received<5000))throw Error('quote_stale');
+      if(['YES','NO'].some(side=>quote.book[side].bid===null||quote.book[side].ask===null))throw Error('book_incomplete');
+      if(current.conflictId===quote.instrumentId&&stamp<=current.conflictAt)throw Error('conflicting_quote');
+      if(prior?.value.instrumentId===quote.instrumentId){
         const previous=Date.parse(prior.value.updatedAt);
         if(stamp<previous)throw Error('source_regressed');
-        if(stamp===previous){
-          if(JSON.stringify(quote.value)!==JSON.stringify(prior.value))throw Error('conflicting_quote');
-          quote=prior;
+        if(stamp===previous&&JSON.stringify(quote)!==JSON.stringify(prior.value))throw Error('conflicting_quote');
+      }
+    }
+    async function attempt(budget){
+      const controller=new AbortController(),attemptDeadline=Math.min(deadlineAt,now()+budget);let active=true,attemptTimer;
+      activeController=controller;
+      function assertLive(){
+        assertOverall();
+        if(!active||controller.signal.aborted||now()>=attemptDeadline)throw Error('request_timeout');
+      }
+      async function fetchRecords(target){
+        try{
+          assertLive();let response;
+          try{response=await fetchImpl(target.url,{method:'GET',credentials:'omit',redirect:'error',headers:{Accept:'application/json'},signal:controller.signal});}
+          catch{assertLive();throw Error('network_unavailable');}
+          assertLive();
+          if(response.redirected||response.url&&response.url!==target.url)throw Error('response_invalid');
+          if(response.status===429){
+            rateLimited=true;
+            const value=response.headers.get('retry-after'),seconds=value&&/^\d+$/.test(value.trim())?Number(value):null;
+            const until=seconds!==null?now()+seconds*1000:Date.parse(value);
+            if(Number.isFinite(until)&&until>now())retryAfterAt=Math.max(retryAfterAt,until);
+            throw Error('rate_limited');
+          }
+          if(response.status===408||response.status>=500&&response.status<=599)throw Error('http_unavailable');
+          if(response.status!==200||!/^application\/json(?:;|$)/i.test(response.headers.get('content-type')||''))throw Error('response_invalid');
+          const raw=await body(response,assertLive);assertLive();
+          const records=Feed.sanitizeResponse(target,raw,new Date(now()).toISOString());
+          if(records.length!==1)throw Error('identity_invalid');
+          inspectRecord(records[0]);return records[0];
+        }catch(error){
+          // A finished attempt cannot change retention decisions for its retry.
+          if(active&&live&&!TRANSIENT.has(error?.message))hardFailure=error?.message||'request_failed';
+          throw error;
         }
       }
-      return [event,quote];
+      async function capture(){
+        const known=prior?.value.instrumentId;
+        const quoteRequest=id=>Feed.classifyRequest('https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+id);
+        // Validate each parallel response as it arrives, including contradictions
+        // received while its peer hangs. Fresh metadata still binds the chosen ID.
+        const bookRead=known?fetchRecords(quoteRequest(known)):null;bookRead?.catch(()=>{});
+        const event=await fetchRecords(request);assertLive();
+        const observation=identity(current.sourceUrl,event,now()),bound=binding(event);
+        if(!bound)throw Error('network_identity_unverified');
+        let quote=known===bound.contract.id?await bookRead:await fetchRecords(quoteRequest(bound.contract.id));
+        assertLive();
+        const checked=Feed.readNetwork(observation,{status:'fresh',records:[event,quote]},now(),Market);
+        if(checked.status!=='verified')throw Error(checked.reason);
+        if(prior?.value.instrumentId===quote.value.instrumentId&&quote.value.updatedAt===prior.value.updatedAt)quote=prior;
+        return [event,quote];
+      }
+      try{return await Promise.race([capture(),new Promise((_,reject)=>{
+        attemptTimer=setTimeout(()=>{active=false;controller.abort();reject(Error('request_timeout'));},Math.max(0,attemptDeadline-now()));
+      })]);}
+      finally{active=false;clearTimeout(attemptTimer);controller.abort();}
+    }
+    async function captureWithRetry(){
+      for(let index=0;index<2;index++){
+        assertOverall();
+        // Cold discovery can require sequential metadata and book requests. Only
+        // a warm recovery reserves half its budget for a timed-out first attempt.
+        const remaining=deadlineAt-now(),budget=index===0&&priorRecords?Math.max(1,Math.floor(timeoutMs/2)):remaining;
+        try{return await attempt(budget);}
+        catch(error){
+          if(unverifiedState())throw Error('quote_identity_or_state');
+          if(hardFailure||identityChanged||rateLimited||!TRANSIENT.has(error?.message)||index===1
+            ||error.message==='request_timeout'&&budget>=remaining)throw error;
+        }
+      }
     }
     try{
-      const records=await Promise.race([capture(),new Promise((_,reject)=>{timer=setTimeout(()=>{live=false;controller.abort();reject(Error('request_timeout'));},timeoutMs);})]);
-      assertLive();
+      const records=await Promise.race([captureWithRetry(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>{live=false;activeController?.abort();reject(Error('request_timeout'));},timeoutMs);
+      })]);
+      assertOverall();
       current.records=records;current.lastQuote=records[1];current.failures=0;current.reason=null;current.nextAt=now()+1000;
       current.conflictId=null;current.conflictAt=null;
     }catch(error){
-      if(error?.message==='conflicting_quote'&&current.lastQuote){
+      const reason=hardFailure||(unverifiedState()?'quote_identity_or_state':rateLimited?'rate_limited':error?.message);
+      if(reason==='conflicting_quote'&&current.lastQuote){
         current.conflictId=current.lastQuote.value.instrumentId;current.conflictAt=Date.parse(current.lastQuote.value.updatedAt);
       }
-      current.records=null;current.failures=Math.min(5,current.failures+1);current.nextAt=now()+Math.min(30000,1000*2**current.failures);
-      current.reason=['response_invalid','identity_invalid','network_identity_unverified','quote_identity_or_state','quote_stale','book_incomplete',
-        'source_regressed','conflicting_quote','body_too_large','body_unavailable','request_timeout'].includes(error?.message)?error.message:'request_failed';
-    }finally{live=false;clearTimeout(timer);controller.abort();}
+      current.reason=REASONS.has(reason)?reason:'request_failed';
+      current.records=TRANSIENT.has(reason)&&!identityChanged&&!quoteStateChanged?priorRecords:null;
+      if(current.records&&result(current).status!=='fresh')current.records=null;
+      current.failures=Math.min(5,current.failures+1);
+      const delay=current.records&&reason!=='rate_limited'?1000:Math.min(30000,1000*2**current.failures);
+      current.nextAt=Math.max(now()+delay,retryAfterAt);
+    }finally{live=false;clearTimeout(timer);activeController?.abort();}
   }
   return {async read(sourceUrl){
     const request=requestFor(sourceUrl);if(!request)return unavailable('source_url_invalid');

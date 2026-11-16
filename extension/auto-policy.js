@@ -1,0 +1,130 @@
+(function(root){
+  'use strict';
+  const E=typeof module!=='undefined'?require('./estimate.js'):root.Estimates;
+  const P=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
+  const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
+  const POLICY='price-aware-action-v1';
+  const rating=(edge,confidence)=>Number.isFinite(edge)&&Number.isInteger(confidence)
+    ?Math.min(confidence,Math.max(1,Math.min(10,1+Math.floor(Math.max(0,edge-3)/2)))):null;
+  function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents},now=Date.now()) {
+    threshold=Number.isInteger(threshold)&&threshold>=1&&threshold<=10?threshold:7;
+    const estimate=E.buildEstimate(forecast),s=P.snapshot(observation,spot,!running,'unknown',now);
+    const identity=o=>P.contractFingerprint?P.contractFingerprint(o):JSON.stringify([o?.roundKey,o?.terms]);
+    const contractFingerprint=identity(observation);
+    const current=!!estimate&&running&&jevRunning&&s.liveUsable&&forecast.roundKey===observation?.roundKey
+      &&(forecast.contractFingerprint||identity(forecast.inputObservation))===contractFingerprint
+      &&Date.parse(forecast.inputAsOf)>=Date.parse(observation.window.start)&&Date.parse(forecast.inputAsOf)<=now&&now<Date.parse(forecast.expiresAt);
+    // Scenario position is supplied explicitly; it is never evidence of a live holding.
+    const held=position?.state==='held'&&['YES','NO'].includes(position.side)&&Number.isSafeInteger(position.quantity)&&position.quantity>0;
+    const scenarios=observation?E.quoteScenarios(observation,now):{};
+    const liveQuotes=P.quoteStatuses(observation,now,5000);
+    const publicInputsReady=current&&['YES','NO'].every(side=>liveQuotes[side]?.status==='fresh'&&scenarios[side]&&!scenarios[side].implied);
+    const quoteStateVerified=!observation?.pairs?.some(pair=>pair.quoteEvidence?.quoteState==='inactive');
+    const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
+    const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
+    const sides={YES:[],NO:[]};
+    for(const side of ['YES','NO']) {
+      const q=scenarios[side],p=estimate?(side==='YES'?estimate.probabilityYes:1-estimate.probabilityYes):null;
+      const maximum=estimate?E.sideMaximumCents(estimate.probabilityYes,side):null;
+      const low=q&&maximum!==null?Math.max(1,Math.min(Math.floor(q.bid),maximum-2)):null;
+      const preferred=low;
+      const actual=liveQuotes[side]?.status==='fresh'&&q&&!q.implied;
+      const buyEdge=q?.fresh&&p!==null?p*100-q.ask-2:null;
+      const closeEdge=q?.fresh&&p!==null?q.bid-2-p*100:null;
+      const holdEdge=q?.fresh&&p!==null?p*100-(q.bid-2):null;
+      const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,
+        inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,contractFingerprint,expiresAt:forecast?.expiresAt||null,
+        quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
+        threshold,sessionDeadline,policy:POLICY,eligibilityScope:'public-scenario',publicInputsReady,quoteStateVerified,
+        automaticReasons:quoteStateVerified?[]:['quote_state_unverified'],bidCents:actual?q.bid:null,askCents:actual?q.ask:null,ratingLabel:'Price-aware heuristic capped by recommendation strength; not win probability',recommendationStrength:current?estimate?.strength:null,actionConfidence:current&&Number.isFinite(forecast?.actionConfidence)&&forecast.actionConfidence>=0&&forecast.actionConfidence<=1?forecast.actionConfidence:null,probability:current?p:null,forecastAgeMs:forecast?now-Date.parse(forecast.inputAsOf):null,
+        feeCents:null,hypotheticalFeeCents:2,netProfitCents:null};
+      const actions=held&&position.side===side?['BUY_MORE','HOLD','CLOSE']:['BUY'];
+      for(const action of actions) {
+        const edge=action==='CLOSE'?closeEdge:action==='HOLD'?holdEdge:buyEdge;
+        const strength=current&&actual?rating(edge,estimate?.strength):null;
+        const reasons=[];
+        if(!s.liveUsable)reasons.push('live_inputs_unavailable');
+        if((action==='BUY'||action==='BUY_MORE')&&forecast?.modelAction!==side)reasons.push(forecast?.modelAction==='WAIT'?'model_wait':!['YES','NO'].includes(forecast?.modelAction)?'model_action_unverified':'model_recommends_other_side');
+        if(action!=='CLOSE'&&!current)reasons.push('forecast_unavailable_or_changed');
+        if(action==='CLOSE'&&(!running||!s.usable))reasons.push('observation_unavailable');
+        if(!actual)reasons.push('fresh_observed_quote_required');
+        if(action!=='CLOSE'&&(strength===null||strength<threshold))reasons.push('strength_below_entry_threshold');
+        let available=0,quantity=1,limits=null;
+        if(action==='CLOSE') {
+          if(!held||position.side!==side)reasons.push('matching_position_required');
+          available=held&&Number.isSafeInteger(position.availableCloseQuantity)?Math.min(position.availableCloseQuantity,position.quantity):0;
+          quantity=available;
+          if(!Number.isInteger(available)||available<1)reasons.push('close_quantity_unavailable');
+          if(q?.fresh)limits={minimumCents:Math.max(1,Math.floor(q.bid)),recommendedCents:Math.max(1,Math.floor(q.bid)),maximumCents:Math.min(99,Math.max(1,Math.ceil(q.ask)))};
+        }else if(action==='HOLD') {
+          quantity=0;reasons.push('hold_has_no_form_action');
+        }else {
+          limits=current&&actual&&maximum!==null?{minimumCents:low,recommendedCents:preferred,maximumCents:maximum}:null;
+          if(held&&position.side!==side)reasons.push('opposite_position_held');
+          if(!limits||limits.maximumCents===null||!q||q.ask>limits.maximumCents)reasons.push('ask_above_maximum');
+        }
+        const sizing=action==='BUY'||action==='BUY_MORE'?S.resolve(orderSizing,actual?q:null,limits?.recommendedCents):null;
+        if(sizing){quantity=sizing.quantity||0;if(sizing.reason)reasons.push(sizing.reason);}
+        if(limits&&!Object.values(limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99))reasons.push('limit_unavailable');
+        const entryCost=held&&Number.isFinite(position.averageEntryCents)?quantity*position.averageEntryCents:null;
+        const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
+        const entryPlanningNetCents=['BUY','BUY_MORE'].includes(action)&&current&&actual&&roundCost!==null&&exitFeeReserveCents!==null
+          ?quantity*(p*100-q.ask-2-exitFeeReserveCents)-roundCost:null;
+        const proposal={...common,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
+          quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
+          estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,exitFeeReserveCents,
+          exitFeeReserveStatus:exitFeeReserveCents===null?'unverified':Number.isFinite(settlementFeeCents)&&settlementFeeCents>=2?'declared':'assumed',
+          hypotheticalNetProfitCents:proceeds!==null&&entryCost!==null?proceeds-entryCost-4*quantity:null,
+          incrementalCostCents:action==='BUY'||action==='BUY_MORE'?actual&&quantity?q.ask*quantity:null:null,
+          resultingQuantity:action==='BUY'||action==='BUY_MORE'?(held?position.quantity:0)+quantity:held?position.quantity:null,
+          settlementValueCents:held&&p!==null?p*100*position.quantity:null};
+        if(action==='CLOSE'&&!current&&actual){proposal.inputAsOf=q.observedAt;proposal.expiresAt=new Date(Math.min(Date.parse(q.observedAt)+5000,Date.parse(observation.window.end))).toISOString();}
+        proposal.id=JSON.stringify([proposal.roundKey,side,action,proposal.inputAsOf,proposal.inputFingerprint,limits]);
+        sides[side].push(Object.freeze(proposal));
+      }
+    }
+    return {policy:POLICY,current,sides};
+  }
+  const positive=value=>Number.isSafeInteger(value)&&value>0;
+  function planningExitFeeCents(value){
+    return value==null?2:Number.isFinite(value)&&value>=0&&value<=1000000?Math.max(2,value):null;
+  }
+  function roundRunningCost(value,roundStart,now=Date.now()){
+    const start=Date.parse(roundStart),at=Date.parse(value?.asOf);
+    return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000
+      &&Number.isFinite(start)&&start%900000===0&&Date.parse(value.roundStart)===start&&start<=now&&now<start+900000
+      &&at>=start&&at<=now?value.value:null;
+  }
+  function validLimits(v){
+    return v&&Object.keys(v).every(key=>['maxContracts','maxOrders','maxSpendCents','minRating','roundLimit','runningCostCentsPerOrder','maxPriceCents','maxContractsPerCycle'].includes(key))
+      &&['maxSpendCents','maxContracts','maxOrders'].every(key=>positive(v[key]))
+      &&Number.isSafeInteger(v.roundLimit)&&v.roundLimit>=0
+      &&Number.isInteger(v.minRating)&&v.minRating>=1&&v.minRating<=10
+      &&Number.isFinite(v.runningCostCentsPerOrder)&&v.runningCostCentsPerOrder>=0
+      &&(v.maxPriceCents===undefined||Number.isInteger(v.maxPriceCents)&&v.maxPriceCents>=1&&v.maxPriceCents<=99)
+      &&(v.maxContractsPerCycle===undefined||positive(v.maxContractsPerCycle));
+  }
+  function publicEligible(p,limits,now=Date.now()){
+    return p?.eligible===true&&p.publicInputsReady===true&&p.quoteStateVerified!==false&&['BUY','BUY_MORE','CLOSE'].includes(p.action)&&['YES','NO'].includes(p.side)
+      &&typeof p.id==='string'&&p.id.length>0&&positive(p.quantity)
+      &&Number.isInteger(p.limits?.recommendedCents)&&p.limits.recommendedCents>=1&&p.limits.recommendedCents<=99
+      &&Number.isInteger(limits?.minRating)&&limits.minRating>=1&&limits.minRating<=10
+      &&Number.isInteger(p.strength)&&p.strength>=limits.minRating&&p.strength<=10
+      &&Number.isFinite(p.scenarioEdgeCents)&&p.scenarioEdgeCents>0&&Number.isFinite(p.probability)&&p.probability>=0&&p.probability<=1
+      &&(p.action==='CLOSE'||Number.isFinite(p.entryPlanningNetCents)&&p.entryPlanningNetCents>0)
+      &&Number.isFinite(Date.parse(p.expiresAt))&&now<Date.parse(p.expiresAt);
+  }
+  function select(proposals,limits,now=Date.now()){
+    return (Array.isArray(proposals)?proposals:[]).filter(p=>publicEligible(p,limits,now))
+      .sort((a,b)=>b.scenarioEdgeCents*b.quantity-a.scenarioEdgeCents*a.quantity)[0]||null;
+  }
+  function marginalValue({action,quantity,priceCents,probability,feesCents,runningCostCents}){
+    if(!['BUY','BUY_MORE','CLOSE'].includes(action)||!positive(quantity)||![priceCents,probability,feesCents,runningCostCents].every(Number.isFinite)
+      ||priceCents<0||priceCents>100||probability<0||probability>1||feesCents<0||runningCostCents<0)return null;
+    const gross=quantity*priceCents,expense=feesCents+runningCostCents;
+    return action==='CLOSE'?gross-quantity*probability*100-expense:quantity*probability*100-gross-expense;
+  }
+  const api={buildScenarios,rating,POLICY,validLimits,publicEligible,select,marginalValue,roundRunningCost,planningExitFeeCents};
+  if(typeof module!=='undefined')module.exports=api;
+  root.AutoPolicy=api;
+})(globalThis);

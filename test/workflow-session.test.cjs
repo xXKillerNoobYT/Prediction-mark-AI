@@ -1,0 +1,100 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {create,defaults}=require('../extension/workflow-session.js');
+const BASE=Date.parse('2026-11-16T01:01:00Z'),iso=value=>new Date(value).toISOString();
+function fixture(){
+  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null;const controls=[],events=[];
+  const provider={running:true,state:'running',safety:{ready:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
+    analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
+  const flow=create({now:()=>now,delay:async ms=>{now+=ms;},ensureObservations:async()=>events.push('observations'),
+    readProvider:async()=>{if(readHook)await readHook();return structuredClone(provider);},
+    configureProvider:async settings=>{provider.settings=settings;provider.analysisSession.limit=settings.roundLimit;
+      provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
+    controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();provider.running=body.action!=='stop';return structuredClone(provider);},
+    automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto={state:'armed'};return auto;},disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
+  const start=(mode='manual',cycleLimit=5,limits={...defaults})=>flow.start({mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit}});
+  const review=(action='BUY',quantity=1,price=40)=>({verified:true,binding:{roundKey:'quarter'},action,quantity,limitCents:price,feesCents:2*quantity});
+  return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,waitHook:fn=>waitHook=fn};
+}
+test('manual and auto share countdown while restart restores no activation',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture();assert.equal(f.flow.status().state,'stopped');assert.equal(f.events.length,0);
+    const value=await f.start(mode,1);assert.equal(value.state,'running');assert.equal(value.remainingCycles,1);
+    assert.equal(value.mode,mode);assert.equal(f.events.includes('arm'),mode==='auto');assert.equal(f.controls[0].newSession,true);
+    f.advance(840000);assert.equal(f.flow.status().state,'completed');assert.equal(f.flow.status().remainingCycles,0);
+    assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:30:00Z'),'countdown_complete');
+    await Promise.resolve();assert.equal(f.controls.at(-1).action,'stop');
+  }
+});
+test('unlimited removes the cycle cutoff but retains spend and per-cycle limits',async()=>{
+  const f=fixture();const limits={...defaults,maxSpendCents:46,maxContractsPerCycle:1,maxPriceCents:40};
+  assert.equal((await f.start('manual',0,limits)).remainingCycles,null);
+  assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),null);
+  assert.equal(f.flow.status().spentCents,46);
+  assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),'cycle_action_limit_reached');
+  assert.equal(f.flow.reserve(f.review('CLOSE',1,60),'2026-11-16T01:15:00Z'),null);
+  assert.equal(f.flow.status().spentCents,46,'exit fees already reserved; proceeds do not replenish spending');
+  assert.equal(f.flow.reserve(f.review('CLOSE',1,60),'2026-11-16T01:15:00Z'),'cycle_action_limit_reached');
+});
+test('mode switching preserves cycle quota and countdown anchor',async()=>{
+  const f=fixture();await f.start();assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),null);
+  await f.start('auto');assert.equal(f.controls.at(-1).newSession,false);
+  assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),'cycle_action_limit_reached');
+  assert.equal(f.flow.status().spentCents,46);
+});
+test('stop during a pending start never late arms or reports running',async()=>{
+  const f=fixture();let release;const gate=new Promise(resolve=>release=resolve);f.startHook(()=>gate);
+  const starting=f.start('auto');while(!f.controls.some(body=>body.action==='start'))await new Promise(setImmediate);
+  await f.flow.stop();release();const result=await starting;assert.equal(result.state,'stopped');
+  assert.equal(f.events.includes('arm'),false);assert.equal(f.controls.at(-1).action,'stop');
+});
+test('duplicate starts coalesce and invalid readiness pauses instead of silently arming',async()=>{
+  const f=fixture();await Promise.all([f.start('auto'),f.start('auto')]);assert.equal(f.events.filter(event=>event==='arm').length,1);
+  const g=fixture();g.provider.safety.ready=false;const state=await g.start('auto');assert.equal(state.state,'paused');
+  assert.equal(g.events.includes('arm'),false);assert.equal(g.controls.at(-1).action,'stop');
+});
+test('failed status or changed session revokes automation rather than trusting a cached countdown',async()=>{
+  const f=fixture();await f.start('auto');f.provider.analysisSession.anchorStart=iso(BASE);
+  assert.equal((await f.flow.refresh()).state,'paused');assert.equal(f.flow.status().automatic.state,'disarmed');
+  const g=fixture();await g.start();g.readHook(()=>{throw Error('private details must not escape');});
+  assert.equal((await g.flow.refresh()).reason,'workflow_status_unavailable');
+});
+test('a confirmed flat close waits for the next cycle exactly once',async()=>{
+  const f=fixture();await f.start();f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');f.flow.reserve(f.review('CLOSE'),'2026-11-16T01:15:00Z');
+  const snapshot={observedAt:iso(BASE),binding:{roundKey:'quarter',tabId:1,documentId:'doc',contractFingerprint:'terms',collectorCommandId:1,sourceUrl:'https://robinhood.com/events/synthetic'},position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0}};
+  const order={kind:'FILLED',result:{status:'FILLED',action:'CLOSE',id:'close-receipt'}};
+  const observation={roundKey:'quarter',sourceUrl:snapshot.binding.sourceUrl,window:{end:'2026-11-16T01:15:00Z'}};
+  await f.flow.observePrivate(snapshot,observation.window.end,order,observation);await f.flow.observePrivate(snapshot,observation.window.end,order,observation);
+  assert.equal(f.controls.filter(body=>body.action==='wait_next_cycle').length,1);assert.equal(f.flow.status().reason,'pending_next_cycle');
+});
+test('Buy more stays within the same held entry episode and shares its cost and contract caps',async()=>{
+  const f=fixture();await f.start('manual',5,{...defaults,maxContractsPerCycle:2,maxSpendCents:90});
+  assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),null);
+  assert.equal(f.flow.reserve(f.review('BUY_MORE'),'2026-11-16T01:15:00Z'),null);
+  assert.equal(f.flow.status().spentCents,90,'one running-cost reservation for the cycle');
+  assert.equal(f.flow.reserve(f.review('BUY_MORE'),'2026-11-16T01:15:00Z'),'entry_limit_reached');
+  assert.equal(f.flow.reserve(f.review('CLOSE',2,55),'2026-11-16T01:15:00Z'),null);
+  assert.equal(f.flow.status().spentCents,90);assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),'cycle_action_limit_reached');
+});
+test('an independently confirmed holding consumes the cycle contract allowance before buy more',async()=>{
+  const f=fixture();await f.start();
+  await f.flow.observePrivate({binding:{roundKey:'quarter'},position:{state:'held',quantity:1},orders:{state:'known'}},'2026-11-16T01:15:00Z');
+  assert.equal(f.flow.reserve(f.review('BUY_MORE'),'2026-11-16T01:15:00Z'),'entry_limit_reached');
+  assert.equal(f.flow.reserve(f.review('CLOSE',1,55),'2026-11-16T01:15:00Z'),null);
+  assert.equal(f.flow.status().spentCents,2,'external holding has no fee reserve in this run');
+});
+test('clock reversal blocks both modes rather than extending the authorization window',async()=>{
+  for(const mode of ['manual','auto']){const f=fixture();await f.start(mode);f.advance(-1000);
+    assert.equal(f.flow.status().state,'paused');assert.equal(f.flow.status().reason,'clock_changed');}
+});
+test('a late failed wait request cannot stop a newer explicit run',async()=>{
+  const f=fixture();await f.start();f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');f.flow.reserve(f.review('CLOSE'),'2026-11-16T01:15:00Z');
+  let reject;f.waitHook(()=>new Promise((resolve,no)=>{reject=no;}));
+  const snapshot={observedAt:iso(BASE),binding:{roundKey:'quarter',tabId:1,documentId:'doc',contractFingerprint:'terms',collectorCommandId:1,sourceUrl:'https://robinhood.com/events/synthetic'},position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0}};
+  const order={kind:'FILLED',result:{status:'FILLED',action:'CLOSE',id:'close-receipt'}};
+  const observation={roundKey:'quarter',sourceUrl:snapshot.binding.sourceUrl,window:{end:'2026-11-16T01:15:00Z'}};
+  const waiting=f.flow.observePrivate(snapshot,observation.window.end,order,observation);
+  await f.flow.stop();await f.start();assert.equal(f.flow.status().state,'running');
+  reject(Error('late transport failure'));await waiting;assert.equal(f.flow.status().state,'running');
+  assert.notEqual(f.flow.status().reason,'cycle_wait_unconfirmed');
+});

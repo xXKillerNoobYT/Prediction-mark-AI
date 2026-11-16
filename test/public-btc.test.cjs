@@ -7,16 +7,27 @@ const body=(changes={})=>({results:[{id:PAIR_ID,symbol:'BTCUSD',mark_price:'6000
 const response=value=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
 
 test('public BTC validates a fixed public source and preserves the upstream clock even when price stays unchanged',async()=>{
-  let now=T,calls=0;
+  let now=T,calls=0,upstreamAt=T-500;
   const reader=createPublicBtcReader({now:()=>now,fetchImpl:async(url,options)=>{
     calls++;assert.equal(url,QUOTE_URL);assert.equal(options.credentials,'omit');assert.equal(options.redirect,'error');
-    assert.deepEqual(options.headers,{Accept:'application/json'});return response(body());
+    assert.deepEqual(options.headers,{Accept:'application/json'});return response(body({updated_at:new Date(upstreamAt).toISOString()}));
   }});
   const first=await reader.read();assert.equal(first.status,'fresh');assert.equal(first.spot.price,'$60,001.26');
   assert.equal(first.spot.lastSourceUpdateAt,new Date(T-500).toISOString());
   now+=800;const cached=await reader.read();assert.equal(calls,1);
   assert.equal(cached.spot.observedAt,new Date(now).toISOString());assert.equal(cached.spot.lastSourceUpdateAt,first.spot.lastSourceUpdateAt);
-  now=T+4600;const stale=await reader.read();assert.equal(stale.status,'unavailable');assert.equal(stale.spot,null);
+  for(const offset of [1000,2000]){
+    now=T+offset;const unchanged=await reader.read();assert.equal(unchanged.status,'fresh');
+    assert.equal(unchanged.spot.price,first.spot.price);assert.equal(unchanged.spot.lastSourceUpdateAt,first.spot.lastSourceUpdateAt);
+    assert.equal(unchanged.spot.sourceEvidence.sourceUpdatedAt,first.spot.sourceEvidence.sourceUpdatedAt);
+    assert.equal(unchanged.spot.sourceEvidence.receivedAt,new Date(now).toISOString());
+  }
+  assert.equal(calls,3,'one real response at zero, one and two seconds');
+  now=T+4499;assert.equal((await reader.read()).status,'fresh');
+  now=T+4500;const stale=await reader.read();assert.equal(stale.status,'unavailable');assert.equal(stale.spot,null);
+  now=T+6000;upstreamAt=now-500;const heartbeat=await reader.read();assert.equal(heartbeat.status,'fresh');
+  assert.equal(heartbeat.spot.price,first.spot.price);assert.equal(heartbeat.spot.lastSourceUpdateAt,new Date(upstreamAt).toISOString());
+  assert.equal(first.spot.lastSourceUpdateAt,new Date(T-500).toISOString(),'a later response never rewrites historical source time');
 });
 
 test('concurrent BTC reads share one request and never return arbitrary response fields',async()=>{

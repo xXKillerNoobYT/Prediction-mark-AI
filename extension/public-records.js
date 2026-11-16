@@ -85,6 +85,16 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
       if(value.domCorroboratedAt)proof.domCorroboratedAt=proofAt;
     }
     const optional={};
+    if(value.quoteState!==undefined){
+      if(!['active','inactive'].includes(value.quoteState)
+        ||value.eventState!==undefined&&value.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
+        ||value.contractTradability!==undefined&&value.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'
+        ||value.quoteState==='inactive'&&(!network||value.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
+          ||value.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'))return null;
+      optional.quoteState=value.quoteState;
+      if(value.eventState!==undefined)optional.eventState=value.eventState;
+      if(value.contractTradability!==undefined)optional.contractTradability=value.contractTradability;
+    }else if(value.eventState!==undefined||value.contractTradability!==undefined)return null;
     for(const key of ['bidVenueTimestamp','askVenueTimestamp'])if(value[key]!=null)optional[key]=timestamp(value[key]);
     return {kind:value.kind,eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,
       sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,...proof,...optional};

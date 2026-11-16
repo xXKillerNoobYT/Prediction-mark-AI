@@ -51,14 +51,16 @@
       const strike=target(c?.floorStrikeValue),name=short(c?.displayShortName,100),openDate=time(c?.openDate);
       if(!plain(c)||!UUID.test(c.id)||c.eventId!==eventId||!SYMBOL.test(c.symbol)||!strike||!name||!openDate
         ||parsed.some(old=>old.id===c.id))return null;
-      parsed.push({id:c.id,eventId,symbol:c.symbol,displayShortName:name,floorStrikeValue:strike,openDate});
+      parsed.push({id:c.id,eventId,symbol:c.symbol,displayShortName:name,floorStrikeValue:strike,openDate,
+        ...(c.tradability===undefined?{}:{tradability:['EVENT_CONTRACT_TRADABILITY_TRADABLE','EVENT_CONTRACT_TRADABILITY_UNTRADABLE'].includes(c.tradability)?c.tradability:'unknown'})});
     }
     const slugs=Array.isArray(raw.urlSlugs)?raw.urlSlugs:[];
     if(slugs.length>16||slugs.some(s=>typeof s!=='string'||s.length>200||!/^[A-Za-z0-9-]+$/.test(s)))return null;
     // Slug dates are aliases, not settlement dates. Bind the exact requested alias
     // to the response UUID; DOM/About/openDate checks establish the current round.
     if(eventSlug!==null&&!slugs.includes(eventSlug))return null;
-    return {id:eventId,name:title(raw.name),longDescription:raw.longDescription,urlSlugs:[...new Set(slugs)],eventContracts:parsed};
+    return {id:eventId,name:title(raw.name),longDescription:raw.longDescription,urlSlugs:[...new Set(slugs)],eventContracts:parsed,
+      ...(raw.state===undefined?{}:{state:['ARSENAL_EVENT_STATE_ACTIVE','ARSENAL_EVENT_STATE_INACTIVE'].includes(raw.state)?raw.state:'unknown'})};
   }
   function quote(raw,ids){
     if(!plain(raw)||!UUID.test(raw.instrument_id)||!ids.includes(raw.instrument_id)||!SYMBOL.test(raw.symbol)
@@ -128,6 +130,13 @@
     });
     return contracts.length===1?{event,contract:contracts[0],condition:'or above',identityVerifiedAt:time(observation.observedAt),metadataReceivedAt:record.receivedAt}:null;
   }
+  function networkBookStateAllowed(event,contract,state){
+    const active='ARSENAL_EVENT_STATE_ACTIVE',tradable='EVENT_CONTRACT_TRADABILITY_TRADABLE';
+    if(event.state!==undefined&&event.state!==active||contract.tradability!==undefined&&contract.tradability!==tradable)return false;
+    // The quote API's inactive flag is not documented as contract tradability.
+    // Preserve it as an observation only when fresh, exact metadata proves both.
+    return state==='active'||state==='inactive'&&event.state===active&&contract.tradability===tradable;
+  }
   function readNetwork(observation,payload,at=Date.now(),M=root.Market){
     const unavailable=reason=>({status:'unavailable',reason});
     if(payload?.status!=='fresh'||!Array.isArray(payload.records)||payload.records.length!==2)return unavailable('network_payload_invalid');
@@ -136,13 +145,15 @@
     if(!binding||!record)return unavailable('network_identity_unverified');
     const {contract}=binding,book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
     const start=Date.parse(observation.window.start),end=Date.parse(observation.window.end);
-    if(book.instrumentId!==contract.id||book.symbol!==contract.symbol||book.state!=='active')return unavailable('quote_identity_or_state');
+    if(book.instrumentId!==contract.id||book.symbol!==contract.symbol||!networkBookStateAllowed(binding.event,contract,book.state))return unavailable('quote_identity_or_state');
     if(!(updated>=start&&updated<end&&updated<=received&&received<=at&&at-updated<5000&&at-received<5000))return unavailable('quote_stale');
     if(['YES','NO'].some(side=>book.book[side].bid===null||book.book[side].ask===null))return unavailable('book_incomplete');
     const readAt=new Date(at).toISOString(),evidence={kind:'companion-public-book',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,
       eventId:binding.event.id,instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,
       identityVerifiedAt:binding.identityVerifiedAt,metadataReceivedAt:binding.metadataReceivedAt,validatedAt:readAt,
-      bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp};
+      bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp,quoteState:book.state,
+      ...(binding.event.state===undefined?{}:{eventState:binding.event.state}),
+      ...(contract.tradability===undefined?{}:{contractTradability:contract.tradability})};
     return {status:'verified',pairs:['YES','NO'].map(side=>({side,threshold:observation.terms.threshold,condition:binding.condition,
       bid:book.book[side].bid,ask:book.book[side].ask,observedAt:book.updatedAt,provenance:'companion-public-book',thresholdProvenance:'About'})),
       sourceHealth:{lastReadAt:readAt,lastSourceUpdateAt:book.updatedAt,sourceStatus:'fresh'},evidence,exchangeContractId:contract.id,
@@ -199,7 +210,7 @@
       const {event,contract,condition}=candidates[0],record=books.get(contract.id);
       if(!record||record.conflict)return unavailable(record?.conflict?'conflicting_quote':'quote_missing');
       const book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
-      if(book.symbol!==contract.symbol||book.state!=='active')return unavailable('quote_identity_or_state');
+      if(book.symbol!==contract.symbol||book.state!=='active'||!networkBookStateAllowed(event,contract,book.state))return unavailable('quote_identity_or_state');
       if(!(updated>=start&&updated<end&&at-updated>=0&&at-updated<5000&&at-received>=0&&at-received<5000))return unavailable('quote_stale');
       const direct=(observation.pairs||[]).filter(pair=>pair.provenance==='visible-dom');
       const price=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100;
@@ -219,7 +230,9 @@
       const evidence={kind:'public-marketdata',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,eventId:event.id,
         instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,
         domCorroboratedSide:corroboration.side,domCorroboratedAt:new Date(corroboration.at).toISOString(),
-        bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp};
+        bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp,quoteState:book.state,
+        ...(event.state===undefined?{}:{eventState:event.state}),
+        ...(contract.tradability===undefined?{}:{contractTradability:contract.tradability})};
       const pairs=['YES','NO'].filter(side=>book.book[side].bid!==null&&book.book[side].ask!==null).map(side=>({side,
         threshold:observation.terms.threshold,condition,bid:book.book[side].bid,ask:book.book[side].ask,
         observedAt:book.updatedAt,provenance:'page-public-feed',thresholdProvenance:'About'}));
@@ -238,7 +251,7 @@
     win.postMessage({channel:CHANNEL,type:'ready'},'https://robinhood.com');
     return {read:cache.read,clear:cache.clear,stop(){win.removeEventListener('message',receive);cache.clear();}};
   }
-  const api={CHANNEL,classifyRequest,sanitizeResponse,sanitizeRecord,matchNetworkIdentity,readNetwork,createCache,createReceiver};
+  const api={CHANNEL,classifyRequest,sanitizeResponse,sanitizeRecord,matchNetworkIdentity,networkBookStateAllowed,readNetwork,createCache,createReceiver};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else{
     root.PublicQuoteFeed=Object.freeze(api);

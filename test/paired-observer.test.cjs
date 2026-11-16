@@ -784,16 +784,21 @@ test('missing receivers recover both owned tabs with persisted cooldowns and at 
 });
 
 test('timed-out receivers recover and a later valid capture clears the failure streak',async()=>{
-  let missing=true,offset=0;
-  const f=worker({deadlineTimer:(callback,ms)=>setTimeout(callback,Math.min(ms,1)),reply:(id,message)=>{
+  let missing=true,offset=0;const deadlines=[];
+  const f=worker({deadlineTimer:callback=>{deadlines.push(callback);return null;},reply:(id,message)=>{
     if(missing)return new Promise(()=>{});
     return id===1?{...capture('event'),readAt:iso(offset),generation:message.generation,cycleId:message.cycleId,
       observation:{...f.observation,observedAt:iso(offset),sourceHealth:{lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset),sourceStatus:'fresh'}}}
       :freshSpot(message,{readAt:iso(offset)});
   }});
-  f.tick();await new Promise(resolve=>setTimeout(resolve,20));
+  f.tick();await f.flush();
+  for(const deadline of deadlines.splice(0))deadline();await f.flush();
+  assert.equal(f.socket.sent.at(-1)?.cycleId,1,'first timed-out acquisition must finish before inspecting diagnostics');
   assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');assert.equal(f.reloads.length,0);
-  offset=60000;f.setNow(now+offset);f.tick(2);await new Promise(resolve=>setTimeout(resolve,20));
+  offset=60000;f.setNow(now+offset);f.tick(2);await f.flush();
+  for(const deadline of deadlines.splice(0))deadline();await f.flush();
+  assert.equal(f.socket.sent.at(-1)?.cycleId,2,'second timed-out acquisition must finish before inspecting recovery');
+  assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');
   assert.deepEqual(f.reloads,[1,2]);
   missing=false;offset=61000;f.setNow(now+offset);f.tick(3);await f.flush();
   assert.equal(f.state.observation.acquisition.cycleId,3);assert.equal(f.socket.sent.at(-1).status,'received');

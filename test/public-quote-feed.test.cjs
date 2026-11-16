@@ -157,6 +157,46 @@ test('network books reject stale or conflicting identity, missing prices and cha
   const f=make();assert.equal(Feed.readNetwork(f.o,f.payload,Date.parse(f.o.window.end),Market).status,'unavailable');
 });
 
+test('inactive quote flags remain visible observations only with current active and tradable metadata',()=>{
+  const meta=metadata(),book=quotes(),o=observation();o.pairs=[];
+  meta.event.state='ARSENAL_EVENT_STATE_ACTIVE';meta.event.eventContracts[0].tradability='EVENT_CONTRACT_TRADABILITY_TRADABLE';
+  book.data[0].data.state='inactive';
+  const payload={status:'fresh',records:[...records(EVENT_URL,meta),...records(QUOTE_URL,book)]};
+  const feed=Feed.readNetwork(o,payload,T,Market);assert.equal(feed.status,'verified');
+  assert.equal(feed.evidence.quoteState,'inactive');assert.equal(feed.evidence.eventState,'ARSENAL_EVENT_STATE_ACTIVE');
+  assert.equal(feed.evidence.contractTradability,'EVENT_CONTRACT_TRADABILITY_TRADABLE');
+  const spot={price:'$101.00',observedAt:iso(T),sourceStatus:'fresh',lastReadAt:iso(T),lastSourceUpdateAt:iso(T-100)};
+  const candidate=Public.sanitizeObservation({...o,sourceHealth:feed.sourceHealth,
+    acquisition:{generation:'state-fixture',cycleId:1,capturedAt:iso(T),eventReadAt:iso(T),spotReadAt:iso(T),status:'paired'},
+    pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:feed.evidence}))});
+  assert.equal(Public.snapshot(candidate,spot,false,'ok',T).liveUsable,true);
+  assert.deepEqual(candidate.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',42,43],['NO',55,60]]);
+  assert.ok(candidate.pairs.every(p=>p.observedAt===iso(T-100)&&p.quoteEvidence.quoteState==='inactive'));
+  assert.equal(cached(meta,book).cache.read(observation(),T).reason,'quote_identity_or_state','passive path does not gain an inactive exception');
+  for(const mutate of [m=>delete m.event.state,m=>m.event.state='ARSENAL_EVENT_STATE_INACTIVE',m=>m.event.state='unexpected',
+    m=>delete m.event.eventContracts[0].tradability,m=>m.event.eventContracts[0].tradability='EVENT_CONTRACT_TRADABILITY_UNTRADABLE']){
+    const altered=clone(meta);mutate(altered);
+    assert.equal(Feed.readNetwork(o,{status:'fresh',records:[...records(EVENT_URL,altered),...records(QUOTE_URL,book)]},T,Market).status,'unavailable');
+  }
+  for(const mutate of [p=>p.records[0].receivedAt=iso(T-5000),p=>p.records[1].value.updatedAt=iso(T-5000),
+    p=>p.records[1].value.updatedAt=iso(T+1),p=>p.records[1].value.instrumentId=EVENT,p=>p.records[1].value.book.NO.ask=null]){
+    const altered=clone(payload);mutate(altered);assert.equal(Feed.readNetwork(o,altered,T,Market).status,'unavailable');
+  }
+  for(const mutate of [e=>delete e.eventState,e=>delete e.contractTradability,e=>e.eventState='ARSENAL_EVENT_STATE_INACTIVE',
+    e=>e.contractTradability='EVENT_CONTRACT_TRADABILITY_UNTRADABLE',e=>e.quoteState='settled',e=>e.kind='public-marketdata']){
+    const evidence=clone(feed.evidence);mutate(evidence);
+    assert.equal(Public.sanitizeObservation({...o,pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:evidence}))}).pairs.length,0);
+  }
+});
+
+test('explicit inactive event or untradable contract metadata rejects an active quote',()=>{
+  for(const mutate of [m=>m.event.state='ARSENAL_EVENT_STATE_INACTIVE',m=>m.event.eventContracts[0].tradability='EVENT_CONTRACT_TRADABILITY_UNTRADABLE']){
+    const meta=metadata();mutate(meta);
+    assert.equal(Feed.readNetwork(observation(),{status:'fresh',records:[...records(EVENT_URL,meta),...records(QUOTE_URL,quotes())]},T,Market).reason,'quote_identity_or_state');
+    assert.equal(cached(meta).cache.read(observation(),T).reason,'quote_identity_or_state');
+  }
+});
+
 test('network proof survives sanitization only with its own fresh identity and metadata timestamps',()=>{
   const o=observation(),payload={status:'fresh',records:[...records(EVENT_URL,metadata()),...records(QUOTE_URL,quotes())]};
   const feed=Feed.readNetwork(o,payload,T,Market);

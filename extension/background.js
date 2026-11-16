@@ -1,5 +1,5 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','proposals.js','auto-session.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js');
 chrome.runtime.onInstalled?.addListener(()=>{
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
@@ -66,17 +66,21 @@ async function automaticContext(statusOnly=false){
     else if(session?.phase!=='active'||!session.anchorStart)reason='analysis_session_inactive';
     else if(!snapshot.liveUsable||!['YES','NO'].every(side=>quotes[side]?.status==='fresh'))reason='fresh_observed_quotes_required';
     const privateContext=privateReply?.snapshot;
+    const cost=provider.runningCostEstimate,runningCostEstimate=cost?{status:cost.status,value:cost.value,roundStart:cost.roundStart,asOf:cost.asOf}:null;
+    const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
     const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
       jevRunning:provider.running,entry:entry.roundKey===o?.roundKey?entry:null,privateContext,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
-      orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline},at);
-    if(!reason&&!proposals.current)reason='forecast_unavailable_or_changed';
+      orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline,runningCostEstimate,settlementFeeCents},at);
+    const waitingForNextCycle=!reason&&workflow?.waitingForNextCycle(provider,o,privateContext)===true;
+    if(!reason&&!proposals.current&&!waitingForNextCycle)reason='forecast_unavailable_or_changed';
     if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
     if(!reason&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
     const value={ready:!reason,reason,boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
       sessionId:session?.anchorStart,roundKey:o?.roundKey,roundEnd:o?.window?.end,
-      sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,
-      sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:Object.values(proposals.sides).flat(),privateReply};
+      sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,runningCostEstimate,settlementFeeCents,
+      sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle?[]:Object.values(proposals.sides).flat(),privateReply,waitingForNextCycle,
+      workflowCycle:workflow?.cycleStatus(o?.roundKey)};
     automaticRead=value;automaticReadAt=at;return value;
   }catch{automaticRead={ready:false,reason:'automatic_context_unavailable'};automaticReadAt=Date.now();return automaticRead;}
 }
@@ -96,6 +100,40 @@ function automaticStatus(){
   const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
   return {...status,canArm:status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
+let workflowCommandId=0;
+async function workflowPost(path,value){
+  const response=await fetch('http://127.0.0.1:8765'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+    credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2500),body:JSON.stringify(value)});
+  if(!response.ok)throw Error('workflow_unavailable');return response.json();
+}
+async function workflowProvider(){
+  const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+  if(!response.ok)throw Error('provider_unavailable');return response.json();
+}
+async function ensureWorkflowObservations(valid){
+  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+  if(!valid())return;
+  if(current.enabled===true&&Number.isInteger(current.eventTabId)&&Number.isInteger(current.spotTabId))return;
+  const matches=(tab,kind)=>kind==='event'?/^https:\/\/robinhood\.com\/(?:events\/[A-Za-z0-9-]+(?:\?|$)|prediction-markets)/.test(tab?.url||'')
+    :/^https:\/\/robinhood\.com\/(?:crypto\/BTC|legend\/)/.test(tab?.url||'');
+  async function ensure(id,kind,url){
+    if(Number.isInteger(id)){try{const tab=await chrome.tabs.get(id);if(matches(tab,kind))return id;}catch{}}
+    const tabs=await chrome.tabs.query({url:'https://robinhood.com/*'});if(!valid())return null;
+    const found=tabs.find(tab=>matches(tab,kind));if(found)return found.id;
+    return (await chrome.tabs.create({url,active:false})).id;
+  }
+  const eventTabId=await ensure(current.eventTabId,'event','https://robinhood.com/prediction-markets');if(!valid())return;
+  const spotTabId=await ensure(current.spotTabId,'spot','https://robinhood.com/crypto/BTC');if(!valid())return;
+  const id=Math.max(Date.now(),current.collectorCommandId||0)+1;
+  await chrome.storage.local.set({eventTabId,spotTabId,collectorCommandId:id,collectorReadyCommandId:null,observationBinding:null});if(!valid())return;
+  const result=await workflowPost('/collector',{active:true,commandId:id});if(!valid())return;
+  if(result.status==='superseded')throw Error('collector_changed');
+  await chrome.storage.local.set({enabled:true,collectorStatus:'waiting'});connectObserver();
+}
+const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
+  controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
+  ensureObservations:ensureWorkflowObservations,pauseActions:()=>automaticRequest('PAUSE'),
+  automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason)}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
   if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
@@ -632,7 +670,7 @@ function connectObserver(){
   };
   socket.onerror=()=>socket.close();
 }
-chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect')connectObserver();});
+chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect'){connectObserver();void workflow?.refresh();}});
 if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
 connectObserver();
 
@@ -666,6 +704,9 @@ function requestPrivate(message){
         const publicState=await chrome.storage.local.get('observation');
         const prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.reason==='previous_document_submission_unresolved')return {order:prior.order,status:{kind:'UNKNOWN',reason:prior.order.reason}};
+        if(message.event==='PREPARE'){
+          const failure=workflow?.check(message.proposal);if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
+        }
       }
       const tab=await chrome.tabs.get(state.eventTabId);
       if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||''))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
@@ -673,6 +714,10 @@ function requestPrivate(message){
       if(message.event==='COMMIT'){
         const publicState=await chrome.storage.local.get('observation'),prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.kind!=='REVIEW_READY'||prior.order.review?.id!==message.reviewId)return {order:unresolvedOrder(prior?.order)?prior.order:{kind:'PAUSED',reason:'review_not_current'}};
+        if(prior.order.review?.action!=='CANCEL'){
+          const failure=workflow?.reserve(prior.order.review,publicState.observation?.window?.end);
+          if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
+        }
         record.roundKey=publicState.observation.roundKey;record.submissionReserved=true;
         prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
       }
@@ -680,12 +725,23 @@ function requestPrivate(message){
         commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),preparing?8500:manual?2500:1500);
     }).catch(cancel).then(async value=>{
       if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
-      reply(retainPrivateReply(value,record.commandId));
+      const retained=retainPrivateReply(value,record.commandId);
+      if(retained?.snapshot){
+        void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
+        void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation)).catch(()=>{});
+      }
+      reply(retained);
     }).finally(()=>privateRequests.delete(record));
   });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
+    const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?workflow.start(message)
+      :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
+    task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
+  }
   if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab
     &&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(sender.url||sender.tab.url||'')){
     chrome.storage.local.get('eventTabId').then(state=>{

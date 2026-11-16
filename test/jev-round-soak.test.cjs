@@ -38,32 +38,32 @@ const final=(rows=ROWS,options={})=>summarize(rows,TARGET,TARGET.finishAt,{stopR
 const atIndex=offset=>ROWS.findIndex(value=>Date.parse(value.receivedAtAfter)>=TARGET.first+offset);
 function changeAt(offset,edit){const rows=ROWS.slice(),index=atIndex(offset),at=Date.parse(rows[index].receivedAtAfter);rows[index]=row(at,edit);return rows;}
 
-test('target excludes opening partial and requires exactly five full consecutive quarters plus completion readback',()=>{
-  assert.equal(TARGET.first,BASE+Q);assert.equal(TARGET.deadline,BASE+6*Q);assert.equal(TARGET.finishAt,TARGET.deadline+5000);
-  assert.deepEqual(TARGET.rounds.map(r=>r.start),[1,2,3,4,5].map(i=>BASE+i*Q));
+test('target excludes opening partial and requires exactly four full consecutive quarters plus completion readback',()=>{
+  assert.equal(TARGET.first,BASE+Q);assert.equal(TARGET.deadline,BASE+5*Q);assert.equal(TARGET.finishAt,TARGET.deadline+5000);
+  assert.deepEqual(TARGET.rounds.map(r=>r.start),[1,2,3,4].map(i=>BASE+i*Q));
   assert.equal(plan(BASE,5).first,BASE+Q,'opening quarter is always excluded');
   assert.equal(plan(BASE,20).forecastStallMs,50000);
-  const result=final();assert.equal(result.pass,true);assert.equal(result.completedFullRounds,5);assert.equal(result.verifiedFullRounds,5);
+  const result=final();assert.equal(result.pass,true);assert.equal(result.completedFullRounds,4);assert.equal(result.verifiedFullRounds,4);
   assert.equal(result.complete,true);assert.equal(result.openingPartialExcluded,true);
   assert.ok(result.rounds.every(r=>r.withinTwoMinutes&&r.distinctForecastInputs>100));
   assert.deepEqual(result.failureCounts,{});
 });
-test('retained active anchor derives finite seven and eight quarter limits without resetting history or counters',()=>{
-  for(const [startAt,limit]of [[BASE+2*Q-1000,7],[BASE+2*Q,8]]){
+test('retained active anchor derives finite six and seven quarter limits without resetting history or counters',()=>{
+  for(const [startAt,limit]of [[BASE+2*Q-1000,6],[BASE+2*Q,7]]){
     const target=plan(startAt,5,BASE),input=publicInput(startAt+100,target).provider;
     input.calls=501;input.discarded=4;input.reportedCost=.25;
     const p=providerFrame(input,startAt,startAt+100),before=JSON.stringify(p);
     const derived=planFromProvider(startAt,5,p);
     assert.equal(derived.expectedRoundLimit,limit);assert.equal(derived.anchorStart,BASE);
     assert.equal(derived.first,Math.floor(startAt/Q)*Q+Q);assert.equal(derived.deadline,BASE+limit*Q);
-    assert.equal(derived.deadline-derived.first,5*Q);assert.equal(derived.rounds.length,5);
+    assert.equal(derived.deadline-derived.first,4*Q);assert.equal(derived.rounds.length,4);
     assert.equal(sessionMatches(p,derived),true);assert.equal(JSON.stringify(p),before);
   }
   const target=plan(BASE+2*Q-1000,5,BASE),rows=Array.from({length:Math.ceil((target.finishAt-target.startAt-100)/1000)},(_,i)=>{
     return row(target.startAt+100+i*1000,value=>{value.provider.calls+=500;value.provider.discarded=4;value.provider.reportedCost=.25;},target);
   });
   const result=summarize(rows,target,target.finishAt,{stopReason:'finished'});
-  assert.equal(result.pass,true);assert.equal(result.verifiedFullRounds,5);
+  assert.equal(result.pass,true);assert.equal(result.verifiedFullRounds,4);
   assert.equal(rows[0].provider.calls,501);assert.equal(rows[0].provider.discarded,4);assert.equal(rows[0].provider.reportedCost,.25);
 });
 test('retained-anchor setup refuses malformed, completed, changed, mismatched and over-cap sessions',()=>{
@@ -74,11 +74,11 @@ test('retained-anchor setup refuses malformed, completed, changed, mismatched an
     value=>{value.analysisSession.anchorStart=null;},value=>{value.analysisSession.anchorStart='invalid';},
     value=>{value.analysisSession.anchorStart=iso(BASE+2*Q);},value=>{value.analysisSession.anchorStart=iso(BASE+1);},
     value=>{value.analysisSession.anchorStart=iso(BASE-20*Q);},value=>{value.analysisSession.deadline=iso(target.deadline-Q);},
-    value=>{value.analysisSession.limit=6;},value=>{value.roundLimit=6;},value=>{value.intervalSeconds=15;},
+    value=>{value.analysisSession.limit=5;},value=>{value.roundLimit=5;},value=>{value.intervalSeconds=15;},
     value=>{value.error='request_failed';},
   ]){const changed=structuredClone(p);edit(changed);assert.throws(()=>planFromProvider(startAt,5,changed));}
-  assert.equal(plan(BASE+14*Q,5,BASE).expectedRoundLimit,20);
-  assert.throws(()=>plan(BASE+15*Q,5,BASE));
+  assert.equal(plan(BASE+15*Q,5,BASE).expectedRoundLimit,20);
+  assert.throws(()=>plan(BASE+16*Q,5,BASE));
   assert.throws(()=>planFromProvider(BASE+2*Q,5,p),'crossing a setup quarter requires a newly verified limit and deadline');
   for(const edit of [value=>{value.analysisSession.anchorStart=iso(BASE-Q);},
     value=>{value.analysisSession.deadline=iso(target.deadline+Q);},value=>{value.roundLimit=8;}]){
@@ -107,7 +107,7 @@ test('old session targets, changed cadence and reset counters fail without chang
   for(const [code,edit]of [
     ['session_target_mismatch',v=>{v.provider.analysisSession.deadline=iso(TARGET.deadline-Q);}],
     ['session_target_mismatch',v=>{v.provider.analysisSession.anchorStart=iso(TARGET.anchorStart-Q);}],
-    ['session_target_mismatch',v=>{v.provider.settings.roundLimit=5;}],
+    ['session_target_mismatch',v=>{v.provider.settings.roundLimit=4;}],
     ['cadence_changed',v=>{v.provider.settings.intervalSeconds=15;}],
     ['provider_counter_reset',v=>{v.provider.calls=0;}],
   ]){const result=final(changeAt(180000,edit));assert.equal(result.pass,false);assert.ok(result.failureCounts[code],code);}
@@ -186,7 +186,7 @@ test('dirty, moved or changed source binding cannot pass and failure history nev
   for(const change of [{dirty:true},{head:'c'.repeat(40)},{sourceSha256:'d'.repeat(64)}])assert.equal(sameSource(source,{...source,...change}),false);
   assert.ok(final(ROWS,{sourceUnchanged:false}).failureCounts.source_changed);
   const result=final(changeAt(180000,v=>{v.snapshot.quoteStatus.NO.ask=null;}));
-  assert.equal(result.pass,false);assert.equal(result.rounds[0].pass,false);assert.equal(result.rounds[4].pass,true);
+  assert.equal(result.pass,false);assert.equal(result.rounds[0].pass,false);assert.equal(result.rounds[3].pass,true);
 });
 test('public sampling whitelists provider data and uses only the two fixed GET endpoints',async()=>{
   const marker='PRIVATE_SENTINEL',now=TARGET.startAt+100,input=publicInput(now),requests=[];

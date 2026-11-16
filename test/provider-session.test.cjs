@@ -31,6 +31,32 @@ function response() {
     strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))},
   }};
 }
+
+test('running cost estimate reaches decision math and shadow without changing saved settings',async()=>{
+  const f=fixture(),events=[];
+  const estimate={status:'assumed',value:2,source:'user-baseline-per-round'};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},getRunningCost:()=>estimate,
+    onUsage:(kind,event)=>events.push({kind,...event}),fetchImpl:async()=>new Response(JSON.stringify(response()))});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.equal(s.simulationState().decisionCosts.runningCostPerRoundCents,2);
+  assert.equal(s.status().decisionMath.costs.runningCostPerRoundCents.value,2);
+  assert.equal(s.status().settings.decisionCosts.runningCostPerRoundCents,null);
+  assert.deepEqual(events.map(x=>x.kind),['request','complete']);
+  assert.equal(events[0].id,events[1].id);assert.equal(events[1].reportedCostDollars,.001);
+  assert.doesNotMatch(JSON.stringify(events),/fake-test-key-only|Authorization|answers|holdings/);s.stop();
+});
+
+test('discarded replies retain reported costs and request failures record unknown billing',async()=>{
+  for(const fail of [false,true]){
+    const f=fixture(),events=[];let finish;
+    const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},onUsage:(kind,event)=>events.push({kind,...event}),
+      fetchImpl:()=>new Promise((resolve,reject)=>{finish=()=>fail?reject(Error('request failed')):resolve(new Response(JSON.stringify(response())));})});
+    enable(s);const pending=s.tick();s.stop();finish();assert.equal((await pending).status,'discarded');
+    assert.deepEqual(events.map(x=>x.kind),['request',fail?'unknown':'complete']);
+    assert.equal(events[0].id,events[1].id);
+    if(!fail)assert.equal(events[1].reportedCostDollars,.001);
+  }
+});
 function session(f, fetchImpl, records=[]) {
   return createProviderSession({getContext:f.getContext,now:f.now,fetchImpl,
     getEligibility:()=>({state:'none',hold:false}),appendForecast(record){records.push(PublicRecords.sanitize(record));}});

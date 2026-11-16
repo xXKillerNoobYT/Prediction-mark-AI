@@ -43,10 +43,11 @@ async function harness(options = {}) {
   }
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
-  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[];
+  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[];
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
   let automaticStatus={state:'disarmed',reason:null,canArm:false,limits:null,progress:null,...options.automaticStatus};
+  let workflowStatus={state:options.privateSnapshot?'running':'stopped',mode:'manual',cycleLimit:0,remainingCycles:null,reason:null,...options.workflowStatus};
   let privatePhase='OFF';
   let privateOrder=options.privateOrder||{kind:'IDLE'};
   const changes = [];
@@ -62,6 +63,17 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
+        if(message.type==='WORKFLOW_STATUS')return {...workflowStatus,automatic:automaticStatus};
+        if(message.type==='WORKFLOW_START'){
+          const value={state:'running',mode:message.mode,cycleLimit:message.cycleLimit,remainingCycles:message.cycleLimit||null,reason:null,limits:message.limits,...options.workflowStartResult};
+          workflowStatus=value;
+          if(options.workflowStartGate)await options.workflowStartGate.promise;
+          return {...value,automatic:automaticStatus};
+        }
+        if(message.type==='WORKFLOW_STOP'){
+          if(options.failedWorkflowStop)throw Error('fixture stop unavailable');
+          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',...options.workflowStopResult};return {...workflowStatus,automatic:automaticStatus};
+        }
         if(message.type==='AUTO_STATUS')return automaticStatus;
         if(message.type==='AUTO_ARM'){
           if(options.automaticArmGate)await options.automaticArmGate.promise;
@@ -78,6 +90,7 @@ async function harness(options = {}) {
             privateOrder={kind:'REVIEW_READY',review:{id:'fixture-review',action:message.proposal.action,side:message.proposal.side,
               quantity:message.proposal.quantity,limitCents:message.proposal.limits.recommendedCents,feesCents:2,
               timeInForce:'Good till date',expiration:'2026-11-14T23:44:00Z',binding:options.privateSnapshot.binding}};
+            if(options.prepareGate)await options.prepareGate.promise;
           }
           if(message.event==='COMMIT') {
             if(options.commitGate)await options.commitGate.promise;
@@ -110,6 +123,11 @@ async function harness(options = {}) {
     },
   };
   const fetch = async (url, config = {}) => {
+    if(url.endsWith('/shadow')){
+      shadowReads.push(config);
+      if(options.offlineShadow)throw Error('offline shadow');
+      return new Response(JSON.stringify(options.shadowStatus||{}));
+    }
     if (url.endsWith('/snapshot')) {
       snapshotReads.push(now);
       if (options.offlineSnapshot) throw Error('offline');
@@ -126,7 +144,7 @@ async function harness(options = {}) {
       if (command.active && options.startGate) await options.startGate.promise;
       return new Response(JSON.stringify({status:'received'}));
     }
-    if (url.endsWith('/provider/status')) return new Response(JSON.stringify(mockProvider));
+    if (url.endsWith('/provider/status')) {if(options.offlineProvider)throw Error('fixture offline');return new Response(JSON.stringify(mockProvider));}
     if (url.endsWith('/entry')) return new Response(JSON.stringify(options.entryStatus || {state:'none',hold:false}));
     if(url.endsWith('/safety/issue')){providerRequests.push({url,body:JSON.parse(config.body)});return new Response('{}');}
     if (url.includes('/provider/')) {
@@ -135,7 +153,7 @@ async function harness(options = {}) {
       if(url.endsWith('/key')) {
         if(body.remember&&options.failedRemember)throw Error('fixture protected save failed');
         mockProvider={...mockProvider,configured:true,running:false,state:'configured_stopped',
-          ...(body.remember?{savedKey:{supported:true,saved:true,reason:'saved'}}:{})};
+          ...(body.remember?{savedKey:{supported:true,saved:true,reason:'saved'}}:{}),...options.keySaveResult};
       }
       if(url.endsWith('/forget'))mockProvider={...mockProvider,savedKey:{supported:true,saved:false,reason:'forgotten'}};
       if(url.endsWith('/control')) {
@@ -180,9 +198,10 @@ async function harness(options = {}) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
     updateAutomatic(value){automaticStatus={...automaticStatus,...value};},
+    updateWorkflow(value){workflowStatus={...workflowStatus,...value};},
     updateProvider(value){mockProvider={...mockProvider,...value};},
     updatePrivate(value){options.privateSnapshot=value;},
     updateProviderSettings(value){mockProvider={...mockProvider,settings:{...mockProvider.settings,...value}};},
@@ -308,7 +327,7 @@ test('settings key save clears password without storage or model request; settin
   assert.doesNotMatch(JSON.stringify(f.state)+JSON.stringify(f.changes),/fake-panel-test-key/);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
   await f.click('startJev');f.render();await f.flush();
-  assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.modelTicks(),0);assert.equal(f.intervals.length,1);assert.ok(f.panelMessages.some(v=>v.type==='AUTO_STATUS'));
+  assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.modelTicks(),0);assert.equal(f.intervals.length,1);assert.ok(f.panelMessages.some(v=>v.type==='WORKFLOW_STATUS'));
   const panel=await harness({panel:true,now:estimateFixture().now,state:estimateFixture().state,providerStatus:{configured:true,running:true,state:'running'}});
   panel.render();await panel.flush();
   assert.equal(panel.panelMessages.some(m=>m.type==='panelTick'),false);assert.equal(panel.modelTicks(),0);
@@ -383,7 +402,7 @@ test('missing provider prioritizes observations and options shows actual disconn
 
 test('a delayed Settings command shows its successful session readback without starting any heartbeat',async()=>{
   const t=Date.parse('2026-11-14T23:34:00Z');
-  const f=await harness({settings:true,now:t});f.setNow(t+30000);
+  const f=await harness({settings:true,now:t});f.setNow(t+30000);await f.click('refreshSettings');
   f.elements.get('apiKey').value='offline-fixture-key';await f.click('saveKey');
   assert.match(f.elements.get('sessionState').textContent,/Key configured/);
   assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
@@ -394,7 +413,7 @@ test('a delayed Settings command shows its successful session readback without s
   f.setNow(t+90000);await f.click('stopJev');
   assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
   assert.match(f.elements.get('providerChecked').textContent,/23:35:30/);
-  assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.intervals.length,1);assert.ok(f.panelMessages.some(v=>v.type==='AUTO_STATUS'));
+  assert.equal(f.panelMessages.some(v=>v.type==='panelTick'),false);assert.equal(f.intervals.length,1);assert.ok(f.panelMessages.some(v=>v.type==='WORKFLOW_STATUS'));
 });
 
 test('changing Jev cadence refreshes panel configuration without panel-driven provider requests',async()=>{
@@ -724,7 +743,7 @@ test('optional protected key save is explicit, clears the field and makes no mod
 
 test('old companion cannot silently accept Remember as a RAM-only save and Forget leaves a live RAM session running',async()=>{
   const old=await harness({settings:true});old.elements.get('apiKey').value='fake-not-sent';old.edit('rememberKey',true,true);
-  await old.click('saveKey');assert.equal(old.providerRequests.length,0);assert.equal(old.elements.get('apiKey').value,'');
+  await old.click('saveKey');assert.equal(old.providerRequests.length,0);assert.equal(old.elements.get('apiKey').value,'fake-not-sent');
   assert.match(old.elements.get('keyStatus').textContent,/No key was sent/);assert.equal(old.elements.get('forgetSavedKey').disabled,true);
   const f=await harness({settings:true,state:{enabled:true},providerStatus:{configured:true,running:true,savedKey:{supported:true,saved:true,reason:'saved'}}});
   await f.click('forgetSavedKey');assert.match(f.providerRequests.at(-1).url,/provider\/forget$/);
@@ -736,7 +755,7 @@ test('old companion cannot silently accept Remember as a RAM-only save and Forge
 test('protected save failure reports an unconfirmed result without echoing the key or claiming a successful save',async()=>{
   const f=await harness({settings:true,failedRemember:true,providerStatus:{configured:true,savedKey:{supported:true,saved:true,reason:'saved'}}});
   f.elements.get('apiKey').value='fake-replacement-key';f.edit('rememberKey',true,true);await f.click('saveKey');
-  assert.equal(f.elements.get('apiKey').value,'');assert.match(f.elements.get('keyStatus').textContent,/not confirmed/);
+  assert.equal(f.elements.get('apiKey').value,'fake-replacement-key');assert.match(f.elements.get('keyStatus').textContent,/not confirmed/);
   assert.doesNotMatch(f.elements.get('keyStatus').textContent,/fake-replacement-key|Key saved/);
   assert.equal(f.elements.get('forgetSavedKey').disabled,false);assert.equal(f.modelTicks(),0);
 });
@@ -857,35 +876,24 @@ test('both companion book quotes display their verified source and retain observ
   assert.match(f.elements.get('comparisonStatus').textContent,/estimated original scenario value/);
 });
 
-test('manual entry requires selection then a separate exact-review submission, with no submit from render or refresh',async()=>{
+test('manual card choice prepares and submits exactly once, never from render or refresh',async()=>{
   const fixture=candidateFixture('YES'),commitGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate});
   const events=()=>f.panelMessages.filter(m=>m.type==='privateTicket');
-  f.render();await f.flush();
-  assert.equal(events().some(m=>['PREPARE','COMMIT','ARM'].includes(m.event)),false);
-  assert.equal(f.elements.get('submitManualOrder').disabled,true);
-  await f.click('yesSelectBUY');
-  assert.deepEqual(events().slice(-3).map(m=>m.event),['PAUSE','READ','PREPARE']);
-  assert.equal(events().at(-1).proposal.side,'YES');assert.equal(events().at(-1).proposal.quantity,1);
-  assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: REVIEW READY');
+  f.render();await f.flush();assert.equal(events().some(m=>['PREPARE','COMMIT','ARM'].includes(m.event)),false);
+  const chosen=f.click('yesSelectBUY');await f.flush();
+  assert.deepEqual(events().filter(m=>m.event!=='READ').map(m=>m.event),['PAUSE','PREPARE','COMMIT']);
+  const prepared=events().find(m=>m.event==='PREPARE');assert.equal(prepared.proposal.side,'YES');assert.equal(prepared.proposal.quantity,1);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTING/);
   assert.match(f.elements.get('manualReviewTerms').textContent,/BUY YES · 1 contracts/);
-  assert.match(f.elements.get('manualReviewTerms').textContent,/BTC 15 min · 6:30–6:45 PM EST · Target \$63,713\.28/);
   assert.match(f.elements.get('manualReviewTerms').textContent,/Fees \$0\.02/);
   assert.match(f.elements.get('manualReviewTerms').textContent,/Good till date/);
-  assert.equal(f.elements.get('submitManualOrder').disabled,false);
+  await f.click('yesSelectBUY');await f.click('submitManualOrder');
   for(let i=0;i<3;i++){f.render();await f.flush();}
-  await f.setStorage({logStatus:'Recording'});await f.flush();
-  assert.equal(events().filter(m=>m.event==='PREPARE').length,1);
-  assert.equal(events().filter(m=>m.event==='COMMIT').length,0);
-  const submitting=f.click('submitManualOrder');await f.flush();
-  await f.click('submitManualOrder');f.render();await f.flush();
-  assert.equal(events().filter(m=>m.event==='COMMIT').length,1);
-  assert.equal(events().at(-1).reviewId,'fixture-review');
-  assert.equal(events().at(-1).proposal,undefined,'commit references only the exact prepared review');
-  assert.equal(f.elements.get('submitManualOrder').disabled,true);
-  commitGate.resolve();await submitting;
+  assert.equal(events().filter(m=>m.event==='PREPARE').length,1);assert.equal(events().filter(m=>m.event==='COMMIT').length,1);
+  assert.equal(events().find(m=>m.event==='COMMIT').reviewId,'fixture-review');
+  commitGate.resolve();await chosen;
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
-  assert.equal(f.elements.get('submitManualOrder').disabled,true);
   assert.match(f.elements.get('positionStatus').textContent,/No matching position/,'submission does not invent a fill');
 });
 
@@ -920,8 +928,8 @@ test('pausing Jev preserves observation updates and permits a fresh manual close
   const prepared=f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE');
   assert.equal(prepared.length,1);assert.equal(prepared[0].proposal.mode,'CLOSE');
   assert.equal(prepared[0].proposal.quantity,2);
-  assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: REVIEW READY');
-  assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED/);
+  assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
   assert.equal(f.modelTicks(),0);
 });
 
@@ -1115,68 +1123,187 @@ test('only actual uncertain submission reports an execution incident; unreadable
 });
 
 
-test('a newly latched safety incident revokes an existing order review without submitting',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
-  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});
-  await f.click('yesSelectBUY');assert.equal(f.elements.get('submitManualOrder').disabled,false);
+test('a newly latched safety incident revokes a pending card preparation without submitting',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),prepareGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,prepareGate});
+  const preparing=f.click('yesSelectBUY');await f.flush();
   f.updateProvider({running:false,safety:{state:'paused',incidentId:'synthetic-incident',resumeAvailable:false,reasons:['event_source_stale']}});
   f.render();await f.flush();assert.equal(f.elements.get('submitManualOrder').disabled,true);
-  await f.click('submitManualOrder');assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,0);
+  prepareGate.resolve();await preparing;await f.click('submitManualOrder');assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,0);
   assert.equal(f.elements.get('yesRecommended').textContent,'—');
 });
 
 
-function configureAutomatic(f){
-  f.edit('autoSessionBudget','5.00');f.edit('autoSessionContracts','4');f.edit('autoSessionOrders','3');f.edit('autoSessionRating','8');f.edit('autoRunningCost','0.25');
-}
-test('automatic mode starts disarmed, requires explicit limits, and never arms from status polling',async()=>{
-  const f=await harness({settings:true,automaticStatus:{canArm:true},providerStatus:{settings:{roundLimit:2}}});
-  assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);assert.equal(f.elements.get('autoSessionBudget').value,'');
-  assert.equal(f.elements.get('autoRunningCost').value,'');f.render();await f.flush();
-  assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_ARM').length,0);
-  await f.click('armAutomatic');assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_ARM').length,0);
-  configureAutomatic(f);f.edit('autoRunningCost','');await f.click('armAutomatic');assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_ARM').length,0);
-  f.edit('autoRunningCost','0');await f.click('armAutomatic');
-  const request=f.panelMessages.find(m=>m.type==='AUTO_ARM');
-  assert.deepEqual(JSON.parse(JSON.stringify(request.limits)),{maxSpendCents:500,maxContracts:4,maxOrders:3,minRating:8,roundLimit:2,runningCostCentsPerOrder:0});
-  assert.match(f.elements.get('automaticStatus').textContent,/ARMED/);assert.equal(f.elements.get('executionModeBadge').textContent,'AUTO ARMED');
-  assert.equal(f.elements.get('autoSessionBudget').disabled,true);
+test('header modes persist preferences without starting from status or saved Auto',async()=>{
+  const f=await harness({settings:true,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}}});
+  assert.equal(f.elements.get('autoSessionBudget').value,'3.00');
+  assert.equal(f.elements.get('autoSessionContracts').value,1);
+  assert.equal(f.elements.has('autoSessionOrders'),false);
+  for(let i=0;i<3;i++){f.render();await f.flush();}
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+  await f.click('workflowAuto');
+  const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
+  assert.equal(start.mode,'auto');assert.equal(start.cycleLimit,5);assert.equal(start.limits.maxSpendCents,300);assert.equal(start.limits.maxContractsPerCycle,1);
+  assert.match(f.elements.get('workflowStatus').textContent,/Auto running/);
+  assert.equal(f.state.workflowPreferences.mode,'auto');assert.equal('active' in f.state.workflowPreferences,false);
 });
 
-test('automation status shows paused reason and consumed capacity without rearming',async()=>{
-  const f=await harness({panel:true,automaticStatus:{state:'paused',reason:'source_stale',canArm:false,
-    limits:{maxSpendCents:500,maxContracts:4,maxOrders:3,minRating:8,roundLimit:2,runningCostCentsPerOrder:1},
-    progress:{spentCents:120,reservedCents:50,contracts:2,submittedOrders:1,elapsedRounds:1}},providerStatus:{settings:{roundLimit:2}}});
-  assert.match(f.elements.get('automaticStatus').textContent,/PAUSED.*source stale/);
-  assert.match(f.elements.get('automaticProgress').textContent,/spend \$1.20; reserved \$0.50 \/ \$5.00/);
-  assert.equal(f.elements.get('armAutomatic').disabled,true);f.render();await f.flush();
-  assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_ARM').length,0);
-  f.updateAutomatic({state:'disarmed',reason:'worker_restart',canArm:true});f.render();await f.flush();
-  assert.match(f.elements.get('automaticStatus').textContent,/DISARMED.*worker restart/);
-  assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_ARM').length,0);
+test('shared countdown shows zero and completed state for Manual and Auto',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=await harness({workflowStatus:{state:'running',mode,cycleLimit:5,remainingCycles:3}});
+    assert.equal(f.elements.get('workflowRemaining').textContent,'3 cycles left');
+    f.updateWorkflow({state:'completed',remainingCycles:0});f.render();await f.flush();
+    assert.equal(f.elements.get('workflowRemaining').textContent,'0 cycles left');
+    assert.match(f.elements.get('workflowStatus').textContent,/Countdown complete/);
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+  }
 });
 
-test('a later explicit Disarm supersedes a delayed Arm response and double Arm coalesces',async()=>{
-  const automaticArmGate=deferred();
-  const f=await harness({settings:true,automaticArmGate,automaticStatus:{canArm:true},providerStatus:{settings:{roundLimit:0}}});configureAutomatic(f);
-  const arming=f.click('armAutomatic');await f.flush();await f.click('armAutomatic');
-  assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_ARM').length,1);
-  await f.click('quickDisarmAutomatic');assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);
-  automaticArmGate.resolve();await arming;
-  assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);assert.equal(f.panelMessages.filter(m=>m.type==='AUTO_DISARM').length,1);
+test('countdown and saved limits are explicit, while live status updates preserve edited fields',async()=>{
+  const f=await harness({settings:true});f.edit('workflowCycles','8');await f.click('workflowCountdown');
+  assert.equal(f.state.workflowPreferences.cycleLimit,8);
+  f.edit('autoSessionBudget','2.25');f.edit('autoSessionContracts','2');f.edit('autoMaxPrice','12');
+  await f.click('saveWorkflowLimits');assert.equal(f.state.workflowPreferences.limits.maxSpendCents,225);
+  assert.equal(f.state.workflowPreferences.limits.maxContractsPerCycle,2);assert.equal(f.state.workflowPreferences.limits.maxPriceCents,12);
+  await f.click('workflowUnlimited');assert.equal(f.state.workflowPreferences.cycleLimit,0);assert.equal(f.state.workflowPreferences.countdownCycles,8);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
 });
 
-test('unconfirmed Disarm is shown as unknown rather than a successful stop',async()=>{
-  const f=await harness({settings:true,failedAutomaticDisarm:true,automaticStatus:{state:'armed'},providerStatus:{settings:{roundLimit:0}}});
-  await f.click('disarmAutomatic');assert.match(f.elements.get('automaticStatus').textContent,/UNVERIFIED.*disarm unconfirmed/);
-  assert.equal(f.elements.get('executionModeBadge').textContent,'MODE UNVERIFIED');assert.equal(f.elements.get('armAutomatic').disabled,true);
-  assert.match(f.elements.get('automaticControlResult').textContent,/do not assume an in-flight order was canceled/);
+test('Stop supersedes delayed Start and repeated Start coalesces',async()=>{
+  const workflowStartGate=deferred(),f=await harness({settings:true,workflowStartGate});
+  const starting=f.click('workflowAuto');await f.flush();await f.click('workflowAuto');
+  assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+  await f.click('workflowStop');assert.match(f.elements.get('workflowStatus').textContent,/stopped/);
+  workflowStartGate.resolve();await starting;
+  assert.match(f.elements.get('workflowStatus').textContent,/stopped/);assert.equal(f.state.workflowPreferences,undefined);
+});
+
+test('unconfirmed stop and mismatched start remain unknown',async()=>{
+  const f=await harness({settings:true,failedWorkflowStop:true,workflowStatus:{state:'running',mode:'auto'}});
+  await f.click('workflowStop');assert.match(f.elements.get('workflowStatus').textContent,/unverified/);
+  assert.match(f.elements.get('workflowControlResult').textContent,/do not assume an in-flight order was canceled/);
+  const mismatch=await harness({settings:true,workflowStartResult:{mode:'manual'}});
+  await mismatch.click('workflowAuto');assert.match(mismatch.elements.get('workflowStatus').textContent,/unverified/);
+  assert.match(mismatch.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+});
+
+test('pending next cycle is visible without ending or restarting the run',async()=>{
+  const f=await harness({workflowStatus:{state:'running',mode:'auto',reason:'pending_next_cycle'}});
+  assert.equal(f.elements.get('workflowStatus').textContent,'Pending next cycle');
+  f.render();await f.flush();assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='WORKFLOW_STOP'),false);
+});
+
+test('shadow research is read-only, labels assumptions and preserves unknown net without arming',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  const shadowStatus={version:1,mode:'shadow',status:'recording',policy:{label:'Reference policy',quantity:1,minRating:7,entryFeeCents:2,exitFeeCents:2,runningCostPerRoundCents:null,settlementFeeCents:0},
+    metrics:{netAfterAllCostsCents:null,grossPnlCents:50,feesCents:4,runningCostCents:null,settlementWins:1,settlementLosses:0,profitableRounds:0,unknownRounds:1,completedRounds:2}};
+  const f=await harness({now,shadowStatus});
+  assert.match(f.elements.get('shadowPolicy').textContent,/declared simulation policy/);
+  assert.match(f.elements.get('shadowNet').textContent,/after all costs: Unknown/);
+  assert.match(f.elements.get('shadowCosts').textContent,/settlement fee 0/);
+  assert.match(f.elements.get('shadowResults').textContent,/wins\/losses: 1 \/ 0.*profitable rounds: 0/);
+  assert.equal(f.shadowReads.length,1);assert.equal(f.shadowReads[0].method,'GET');assert.equal(f.shadowReads[0].credentials,'omit');
+  f.render();await f.flush();assert.equal(f.shadowReads.length,1,'read throttled independently of panel timer');
+  assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||m.type==='privateTicket'),false);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.modelTicks(),0);
+});
+test('missing or failed shadow response clears the visible result claim',async()=>{
+  const f=await harness({offlineShadow:true});assert.match(f.elements.get('shadowStatus').textContent,/unavailable/);
+  assert.match(f.elements.get('shadowNet').textContent,/Unknown/);assert.equal(f.providerRequests.length,0);
+});
+
+test('blocked or unavailable shadow status with historical metrics cannot retain a current profit claim',async()=>{
+  for(const status of ['blocked','unavailable','unexpected']){
+    const f=await harness({shadowStatus:{version:1,mode:'shadow',status,metrics:{netAfterAllCostsCents:900,grossPnlCents:950,profitableRounds:10,completedRounds:10}}});
+    assert.match(f.elements.get('shadowStatus').textContent,/unavailable.*no result claim/);
+    assert.match(f.elements.get('shadowNet').textContent,/after all costs: Unknown/);
+    assert.doesNotMatch(f.elements.get('shadowNet').textContent,/9\.00|9\.50/);
+    assert.match(f.elements.get('shadowResults').textContent,/profitable rounds: Unknown/);
+  }
+  const waiting=await harness({shadowStatus:{version:1,mode:'shadow',status:'waiting',metrics:{netAfterAllCostsCents:null,completedRounds:0}}});
+  assert.match(waiting.elements.get('shadowStatus').textContent,/waiting.*no recorded result yet/);
+  assert.match(waiting.elements.get('shadowNet').textContent,/after all costs: Unknown/);
+  assert.match(waiting.elements.get('shadowCoverage').textContent,/0 \/ 10/);
+});
+test('ten ended shadow windows do not imply complete coverage or complete net accounting',async()=>{
+  for(const coverageComplete of [false,true]){
+    const f=await harness({shadowStatus:{version:1,mode:'shadow',status:'completed',coverageComplete,tenRoundComplete:false,
+      metrics:{completedRounds:10,netAfterAllCostsCents:null}}});
+    const text=f.elements.get('shadowCoverage').textContent;
+    assert.match(text,/10 \/ 10/);assert.match(text,/accounting not complete/);
+    assert.match(text,coverageComplete?/Observed coverage complete/:/Coverage incomplete/);
+  }
+  const complete=await harness({shadowStatus:{version:1,mode:'shadow',status:'completed',coverageComplete:true,tenRoundComplete:true,
+    metrics:{completedRounds:10,netAfterAllCostsCents:25}}});
+  assert.match(complete.elements.get('shadowCoverage').textContent,/Ten-window simulation accounting complete/);
 });
 
 
-test('an Arm reply with altered session limits is unverified and never presented as approved',async()=>{
-  const f=await harness({settings:true,automaticStatus:{canArm:true},automaticArmLimits:{maxSpendCents:9999,maxContracts:4,maxOrders:3,minRating:8,roundLimit:2,runningCostCentsPerOrder:.25},providerStatus:{settings:{roundLimit:2}}});
-  configureAutomatic(f);await f.click('armAutomatic');
-  assert.match(f.elements.get('automaticStatus').textContent,/UNVERIFIED/);assert.equal(f.elements.get('executionModeBadge').textContent,'MODE UNVERIFIED');
-  assert.match(f.elements.get('automaticControlResult').textContent,/Arm outcome unconfirmed/);
+test('key save is disabled for unavailable or stale companion without erasing the password field',async()=>{
+  const offline=await harness({settings:true,offlineProvider:true});
+  offline.elements.get('apiKey').value='synthetic-unsent-key';assert.equal(offline.elements.get('saveKey').disabled,true);
+  await offline.click('saveKey');assert.equal(offline.elements.get('apiKey').value,'synthetic-unsent-key');assert.equal(offline.providerRequests.length,0);
+  const now=Date.parse('2026-11-14T23:34:00Z'),stale=await harness({settings:true,now});
+  stale.elements.get('apiKey').value='synthetic-stale-key';stale.setNow(now+3000);
+  await stale.click('saveKey');assert.equal(stale.providerRequests.length,0);assert.equal(stale.elements.get('apiKey').value,'synthetic-stale-key');
+  assert.match(stale.elements.get('keyStatus').textContent,/connection is unverified/);
+  assert.doesNotMatch(JSON.stringify(stale.state)+JSON.stringify(stale.changes),/synthetic-stale-key/);
+});
+
+test('Remember requires a successful protected-save receipt even when an older saved copy exists',async()=>{
+  const f=await harness({settings:true,providerStatus:{savedKey:{supported:true,saved:true,reason:'saved'}},
+    keySaveResult:{configured:true,running:false,savedKey:{supported:true,saved:true,reason:'save_failed'}}});
+  f.elements.get('apiKey').value='synthetic-unconfirmed-replacement';f.edit('rememberKey',true,true);await f.click('saveKey');
+  assert.equal(f.elements.get('apiKey').value,'synthetic-unconfirmed-replacement');assert.match(f.elements.get('keyStatus').textContent,/not confirmed/);
+  assert.match(f.elements.get('savedKeyStatus').textContent,/Protected save failed/);assert.equal(f.elements.get('rememberKey').checked,true);
+  assert.doesNotMatch(JSON.stringify(f.state)+JSON.stringify(f.changes)+f.elements.get('keyStatus').textContent,/synthetic-unconfirmed-replacement/);
+});
+
+test('Auto start with altered limits is unverified and never shows running approval',async()=>{
+  const f=await harness({settings:true,workflowStartResult:{limits:{maxSpendCents:100000}}});
+  await f.click('workflowAuto');assert.match(f.elements.get('workflowStatus').textContent,/unverified/);
+  assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+});
+
+test('completed countdown and Auto mode both block manual card submission',async()=>{
+  for(const workflowStatus of [{state:'completed',mode:'manual',cycleLimit:1,remainingCycles:0},{state:'running',mode:'auto'}]){
+    const fixture=candidateFixture('YES');
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus});
+    await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  }
+});
+
+
+test('Start submits the same Manual or Auto mode displayed despite conflicting saved preferences',async()=>{
+  for(const [savedMode,runtimeMode,label] of [['auto','manual','Start Manual'],['manual','auto','Start Auto']]){
+    const f=await harness({settings:true,state:{workflowPreferences:{mode:savedMode,cycleLimit:0}},workflowStatus:{state:'stopped',mode:runtimeMode}});
+    assert.equal(f.elements.get('workflowStart').textContent,label);
+    await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,runtimeMode);
+  }
+});
+
+test('a stale status cannot change the mode between the Start label and its click',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  const f=await harness({settings:true,now,state:{workflowPreferences:{mode:'auto',cycleLimit:0}},workflowStatus:{state:'stopped',mode:'manual'}});
+  assert.equal(f.elements.get('workflowStart').textContent,'Start Manual');f.setNow(now+3000);
+  await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,'manual');
+});
+
+test('explicit mode toggles override the displayed mode',async()=>{
+  for(const [runtimeMode,chosenMode] of [['manual','auto'],['auto','manual']]){
+    const f=await harness({settings:true,workflowStatus:{state:'stopped',mode:runtimeMode}});
+    await f.click(chosenMode==='auto'?'workflowAuto':'workflowManual');
+    assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,chosenMode);
+  }
+});
+
+test('a resolved but unconfirmed Stop response never claims the run stopped',async()=>{
+  for(const state of ['paused','running','starting']){
+    const f=await harness({settings:true,workflowStatus:{state:'running',mode:'auto'},workflowStopResult:{state,reason:'stop_unconfirmed'}});
+    await f.click('workflowStop');
+    assert.match(f.elements.get('workflowControlResult').textContent,/Stop is unconfirmed/);
+    assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/Run stopped/);
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+  }
 });
