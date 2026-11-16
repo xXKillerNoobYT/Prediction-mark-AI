@@ -2,13 +2,20 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-function validSettings(s, version=2) {
-  const keys=version===1 ? 'intervalSeconds,missingScanThreshold,screenshotEnabled' : 'intervalSeconds,missingScanThreshold,roundLimit,screenshotEnabled';
+const UNKNOWN_DECISION_COSTS=Object.freeze({runningCostPerRoundCents:null,settlementFeeCents:null});
+function validDecisionCosts(value){
+  return value&&typeof value==='object'&&!Array.isArray(value)
+    &&Object.keys(value).sort().join(',')==='runningCostPerRoundCents,settlementFeeCents'
+    &&Object.values(value).every(cost=>cost===null||typeof cost==='number'&&Number.isFinite(cost)&&cost>=0&&cost<=1000000);
+}
+function validSettings(s, version=4) {
+  const keys=version===1 ? 'intervalSeconds,missingScanThreshold,screenshotEnabled' : version<4 ? 'intervalSeconds,missingScanThreshold,roundLimit,screenshotEnabled' : 'decisionCosts,intervalSeconds,missingScanThreshold,roundLimit,screenshotEnabled';
   return !!s && typeof s === 'object' && !Array.isArray(s)
     && Object.keys(s).sort().join(',') === keys
     && Number.isInteger(s.intervalSeconds) && s.intervalSeconds >= 1 && s.intervalSeconds <= 60
     && typeof s.screenshotEnabled === 'boolean' && Number.isInteger(s.missingScanThreshold)
     && s.missingScanThreshold >= 1 && s.missingScanThreshold <= 10
+    && (version<4 || validDecisionCosts(s.decisionCosts))
     && (version===1 || (Number.isInteger(s.roundLimit) && s.roundLimit >= 0 && s.roundLimit <= 1000));
 }
 function validSession(s) {
@@ -19,7 +26,7 @@ function validSession(s) {
     && new Date(s.anchorStart).toISOString()===s.anchorStart && typeof s.firstPartial==='boolean';
 }
 function validState(v) {
-  if (!v || typeof v !== 'object' || Array.isArray(v) || ![1,2,3].includes(v.version)) return false;
+  if (!v || typeof v !== 'object' || Array.isArray(v) || ![1,2,3,4].includes(v.version)) return false;
   const keys=v.version===1 ? 'calls,coverageStartedAt,discarded,reportedCost,settings,version' : 'analysisSession,calls,coverageStartedAt,discarded,reportedCost,settings,version';
   return Object.keys(v).sort().join(',') === keys && validSettings(v.settings,v.version)
     && (v.version===1 || validSession(v.analysisSession))
@@ -52,4 +59,4 @@ function createStateStore({platform=process.platform, directory=process.env.LOCA
       finally { if(temporary) try { fs.unlinkSync(temporary); } catch {} }
     }};
 }
-module.exports={createStateStore,validState,validSettings};
+module.exports={createStateStore,validState,validSettings,validDecisionCosts,UNKNOWN_DECISION_COSTS};

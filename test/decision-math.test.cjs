@@ -113,3 +113,13 @@ test('compact math reaches the provider packet without future records or unsuppo
   assert.deepEqual(h.packet(o,spot(),NOW,{decisionCosts:costs}).decisionMath,packet.decisionMath);
   assert.equal(JSON.stringify(packet),text);
 });
+test('raw persisted cost settings and provider descriptors produce identical context math',()=>{
+  const raw={runningCostPerRoundCents:1.25,settlementFeeCents:0};
+  const wrapped=Object.fromEntries(Object.entries(raw).map(([name,value])=>[name,{status:'assumed',value}]));
+  assert.deepEqual(build({costs:raw}),build({costs:wrapped}));
+  assert.equal(build({costs:raw}).skippedWindowProjection.netAfterAllCostsCents,-12.5);
+  assert.deepEqual(build({costs:raw}).costs.settlementFeeCents,{status:'assumed',value:0});
+  assert.equal(build({costs:{runningCostPerRoundCents:null,settlementFeeCents:null}}).skippedWindowProjection.netAfterAllCostsCents,null);
+  for(const value of [-1,Infinity,1000001,'0'])
+    assert.deepEqual(build({costs:{runningCostPerRoundCents:value}}).costs.runningCostPerRoundCents,{status:'unknown',value:null});
+});

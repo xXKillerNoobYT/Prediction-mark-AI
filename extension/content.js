@@ -67,7 +67,7 @@ function btcCategoryDestination(link) {
   } catch { return null; }
 }
 
-async function inspect(recovery=null,emitDiagnostics=true) {
+async function inspect(recovery=null,emitDiagnostics=true,network=null) {
   const diagnostics={sourceUrl:location.origin+location.pathname,windowStart:null,windowEnd:null,
     titleRecognized:false,windowVerified:false,termsVerified:false,observedSideCount:null,
     pairedQuoteCount:null,currentControlCount:null,selectedSide:null,discoveryCandidateCount:null,
@@ -95,13 +95,9 @@ async function inspect(recovery=null,emitDiagnostics=true) {
 
   if (location.pathname === '/crypto/BTC') {
     if (text(document.querySelector('h1')) !== 'Bitcoin') return {spot:null};
-    const route=location.href,navigation=navigationStartedAt;
-    let publicQuote=null;
-    try{publicQuote=await chrome.runtime.sendMessage({type:'publicBtc',sourceUrl:location.origin+location.pathname,documentId:observerDocumentId});}catch{}
-    if(!contextAlive||location.href!==route||navigationStartedAt!==navigation||text(document.querySelector('h1'))!=='Bitcoin')return {spot:null};
     const readAt=new Date().toISOString();
-    if(publicQuote?.status==='fresh'&&publicQuote.documentId===observerDocumentId&&publicQuote.sourceUrl===location.origin+location.pathname){
-      const spot=PublicRecords.sanitizeSpot({...publicQuote.spot,observedAt:readAt,lastReadAt:readAt});
+    if(network?.publicSpot){
+      const spot=PublicRecords.sanitizeSpot({...network.publicSpot,observedAt:readAt,lastReadAt:readAt});
       if(spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now()))return {spot};
     }
     const values = [...document.querySelectorAll('[data-testid="PortfolioValue"] [aria-label]')]
@@ -214,11 +210,14 @@ async function inspect(recovery=null,emitDiagnostics=true) {
   if(current&&terms){
     diagnostics.publicFeedStatus='unavailable';diagnostics.publicFeedReason='reader_unavailable';
   }
-  if(current&&terms&&globalThis.PublicQuoteBridge&&globalThis.PublicRecords){
+  if(current&&terms&&(globalThis.PublicQuoteBridge||globalThis.PublicQuoteFeed?.readNetwork)&&globalThis.PublicRecords){
     const reasons=['dom_binding_missing','round_not_current','event_url_invalid','ambiguous_contract','metadata_not_matched',
       'conflicting_quote','quote_missing','quote_identity_or_state','quote_stale','dom_quote_not_corroborated'];
     try{
-      const feed=PublicQuoteBridge.read(observation,healthAt);
+      let feed=network?.publicBook&&globalThis.PublicQuoteFeed?.readNetwork
+        ?PublicQuoteFeed.readNetwork(observation,network.publicBook,healthAt,Market):null;
+      if(feed?.status!=='verified'&&globalThis.PublicQuoteBridge)feed=PublicQuoteBridge.read(observation,healthAt);
+      feed||={status:'unavailable',reason:'reader_unavailable'};
       diagnostics.publicFeedReason=feed.status==='unavailable'&&reasons.includes(feed.reason)?feed.reason:'invalid_feed';
       if(feed.status==='verified'&&feed.sourceHealth?.sourceStatus==='fresh'&&feed.sourceHealth.lastReadAt===new Date(healthAt).toISOString()
         &&feed.sourceHealth.lastSourceUpdateAt===feed.evidence?.sourceUpdatedAt){
@@ -227,7 +226,7 @@ async function inspect(recovery=null,emitDiagnostics=true) {
         const candidate=PublicRecords.sanitizeObservation({...observation,observedAt:feed.sourceHealth.lastReadAt,
           sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
           pairs:feed.pairs.map(pair=>({...pair,quoteEvidence}))});
-        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>pair.provenance==='page-public-feed')){
+        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['page-public-feed','companion-public-book'].includes(pair.provenance))){
           Object.assign(observation,candidate);diagnostics.publicFeedStatus='verified';diagnostics.publicFeedReason=null;
         }
       }
@@ -266,33 +265,50 @@ async function identifyObserverRole(request){
 }
 
 let busy = false;
+let activeCapture=null;
 async function tick(request=null) {
   if (busy) return {status:'coalesced'};
+  const captureStarted=Date.now(),operation={deadline:Math.min(captureStarted+4500,
+    Number.isFinite(request?.expiresAt)?request.expiresAt:Infinity),cancelled:false};
+  activeCapture=operation;
+  const current=()=>{
+    if(activeCapture!==operation||operation.cancelled||!contextAlive||Date.now()<captureStarted||Date.now()>=operation.deadline)
+      throw Error('capture_expired');
+  };
+  // Only read-only awaits may be raced: an abandoned continuation cannot later
+  // write storage, navigate, or publish. Issued writes are awaited to completion.
+  const read=async promise=>{let timeout;current();try{
+    const value=await Promise.race([promise,new Promise((_,reject)=>{
+      timeout=setTimeout(()=>reject(Error('capture_expired')),Math.max(0,operation.deadline-Date.now()));
+    })]);current();return value;
+  }finally{clearTimeout(timeout);}};
   busy = true;
   try {
-    const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId']);
+    current();
+    const state = await read(chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId']));
     if (state.enabled !== true) return {status:'inactive'};
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
-    const allowed = await chrome.runtime.sendMessage({type:'checkTab'});
+    const allowed = await read(chrome.runtime.sendMessage({type:'checkTab'}));
     if (!allowed) return;
     const inspectedRoute=collectorRoute();
     if(inspectedRoute!==lastCollectorRoute){
       lastCollectorRoute=inspectedRoute;hubTabClicked=false;discoveryAttempted=false;beginCollectorNavigation();
     }
-    const info = await inspect(state.collectorRecovery);
-    const capture=(kind,value)=>({status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
+    const info = await read(inspect(state.collectorRecovery,false,request));
+    const capture=(kind,value)=>{current();return {status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
       documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
-      ...(kind==='event'?{observation:value}:{spot:value})});
+      ...(kind==='event'?{observation:value}:{spot:value})};};
     if(collectorRoute()!==inspectedRoute)return capture(location.pathname==='/crypto/BTC'?'spot':'event',null);
     if (location.pathname === '/crypto/BTC'){
-      if(!await chrome.runtime.sendMessage({type:'checkTab'}))return {status:'inactive'};
-      const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
-      if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId||collectorRoute()!==inspectedRoute)return {status:'inactive'};
+      if(!await read(chrome.runtime.sendMessage({type:'checkTab'})))return {status:'inactive'};
+      const latest=await read(chrome.storage.local.get(['enabled','collectorCommandId']));
+      if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||collectorRoute()!==inspectedRoute
+        ||text(document.querySelector('h1'))!=='Bitcoin')return {status:'inactive'};
       if(!request&&info?.spot)void chrome.runtime.sendMessage({type:'spot',...info.spot}).catch(()=>{});
       return capture('spot',info?.spot||null);
     }
-    if(!info){await chrome.storage.local.set({collectorReadyCommandId:null});return;}
-    if(!info.observation)await chrome.storage.local.set({collectorReadyCommandId:null});
+    if(!info){current();await chrome.storage.local.set({collectorReadyCommandId:null});current();return;}
+    if(!info.observation){current();await chrome.storage.local.set({collectorReadyCommandId:null});current();}
     const decision = CollectorPolicy.nextStep(state.collectorRecovery, {
       now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
@@ -302,15 +318,17 @@ async function tick(request=null) {
     const categoryDiscovery=info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
     const discovery=!!(info.discoveryControl||info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery));
     const plannedAction=discovery&&decision.status!=='verifying'?'FIND_CURRENT':decision.action;
-    reportDiagnostics(info.diagnostics,plannedAction);
+    current();reportDiagnostics(info.diagnostics,plannedAction);
     policyDelayMs = decision.delayMs;
     lastVerifiedWindow = info.window || lastVerifiedWindow;
     lastPolicyStatus = decision.status;
     if(categoryDiscovery)decision.state.hubCategoryAttempted=true;
+    current();
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
-    if (!await chrome.runtime.sendMessage({type:'checkTab'})) return;
-    const current = await chrome.storage.local.get(['enabled','collectorCommandId']);
-    if (current.enabled !== true || current.collectorCommandId !== state.collectorCommandId) return;
+    current();
+    if (!await read(chrome.runtime.sendMessage({type:'checkTab'}))) return;
+    const latest = await read(chrome.storage.local.get(['enabled','collectorCommandId']));
+    if (latest.enabled !== true || latest.collectorCommandId !== state.collectorCommandId) return;
     if(collectorRoute()!==inspectedRoute)return capture('event',null);
     if(decision.action==='OBSERVE')navigationPending=false;
     if (info.observation&&!request) void chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId}).catch(()=>{});
@@ -329,7 +347,11 @@ async function tick(request=null) {
     if (attemptedAction!=='NONE') reportDiagnostics(info.diagnostics,plannedAction,attemptedAction);
     void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});
     return capture('event',info.observation||null);
+  } catch(error) {
+    if(error?.message==='capture_expired')return {status:'expired'};
+    throw error;
   } finally {
+    if(activeCapture===operation)activeCapture=null;
     busy = false;
   }
 }
@@ -420,6 +442,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (changes.enabled) {
     enabled = changes.enabled.newValue === true;
+    if(!enabled&&activeCapture)activeCapture.cancelled=true;
     if (!running) {
       if(enabled){lastCycleAt=-Infinity;void cycle(true);}else schedule();
     }

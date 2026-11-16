@@ -62,23 +62,32 @@ function publicStrings(values, pattern) {
 
 function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
   const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-  if(!value||value.kind!=='public-marketdata'||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
-    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol||'')||!['YES','NO'].includes(value.domCorroboratedSide)
+  const network=value?.kind==='companion-public-book';
+  if(!value||!['public-marketdata','companion-public-book'].includes(value.kind)||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
+    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol||'')||!network&&!['YES','NO'].includes(value.domCorroboratedSide)
     ||!terms||value.sourceUrl!==observation.sourceUrl||value.roundKey!==Market.roundKey(window,terms.threshold,observation.sourceUrl)
     ||observation.exchangeContractId&&observation.exchangeContractId!==value.instrumentId)return null;
   try{
     const sourceUpdatedAt=timestamp(value.sourceUpdatedAt),receivedAt=timestamp(value.receivedAt),validatedAt=timestamp(value.validatedAt);
-    const domCorroboratedAt=timestamp(value.domCorroboratedAt??value.validatedAt),corroborated=Date.parse(domCorroboratedAt);
+    const proofAt=timestamp(network?value.identityVerifiedAt:value.domCorroboratedAt??value.validatedAt),corroborated=Date.parse(proofAt);
     const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),validated=Date.parse(validatedAt);
     if(sourceUpdatedAt!==pairTime||source<Date.parse(window?.start)||source>=Date.parse(window?.end)
       ||validated>Date.parse(observation.observedAt)||source>validated||validated-source>=5000
       ||received>validated||validated-received>=5000||corroborated>validated||validated-corroborated>=5000
       ||corroborated<Date.parse(window?.start)||corroborated>=Date.parse(window?.end))return null;
+    const proof={};
+    if(network){
+      const metadataReceivedAt=timestamp(value.metadataReceivedAt),metadata=Date.parse(metadataReceivedAt);
+      if(source>received||metadata<Date.parse(window.start)||metadata>validated||validated-metadata>=5000)return null;
+      proof.identityVerifiedAt=proofAt;proof.metadataReceivedAt=metadataReceivedAt;
+    }else{
+      proof.domCorroboratedSide=value.domCorroboratedSide;
+      if(value.domCorroboratedAt)proof.domCorroboratedAt=proofAt;
+    }
     const optional={};
     for(const key of ['bidVenueTimestamp','askVenueTimestamp'])if(value[key]!=null)optional[key]=timestamp(value[key]);
-    return {kind:'public-marketdata',eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,
-      sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,domCorroboratedSide:value.domCorroboratedSide,
-      ...(value.domCorroboratedAt?{domCorroboratedAt}:{}),...optional};
+    return {kind:value.kind,eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,
+      sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,...proof,...optional};
   }catch{return null;}
 }
 
@@ -112,10 +121,11 @@ function sanitizeObservation(observation) {
     if (!parsed) continue;
     let pairTime;
     try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
-    const quoteEvidence=pair.provenance==='page-public-feed'?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime):null;
+    const publicFeed=['page-public-feed','companion-public-book'].includes(pair.provenance);
+    const quoteEvidence=publicFeed?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime):null;
     if (Date.parse(pairTime) > Date.parse(observedAt)
-      ||pair.provenance==='page-public-feed'&&!quoteEvidence
-      || (pair.provenance !== undefined && !['visible-dom','legacy-observation','page-public-feed'].includes(pair.provenance))) {
+      ||publicFeed&&(!quoteEvidence||(pair.provenance==='companion-public-book')!==(quoteEvidence.kind==='companion-public-book'))
+      || (pair.provenance !== undefined && !['visible-dom','legacy-observation','page-public-feed','companion-public-book'].includes(pair.provenance))) {
       conflicts.push('Quote timestamp or provenance not verified');
       continue;
     }
@@ -291,6 +301,7 @@ function sanitize(record) {
     out.reference = record.reference;
     out.forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:f.probabilityYes,
       actionConfidence:f.actionConfidence, strength:f.strength, model:f.model,
+      ...(['YES','NO','WAIT'].includes(f.modelAction)?{modelAction:f.modelAction}:{}),
       inputTokens:Number.isSafeInteger(f.inputTokens) && f.inputTokens >= 0 ? f.inputTokens : null,
       reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
       inputFingerprint:marketFingerprint(input,input.spotContext),

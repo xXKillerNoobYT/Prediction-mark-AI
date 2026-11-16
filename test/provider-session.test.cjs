@@ -125,3 +125,33 @@ test('safety failure aborts an in-flight request, discards late output and requi
   assert.equal(s.control({action:'start',commandId:4,acknowledgedIncidentId:'test-incident'}).running,true);
 });
 module.exports={fixture,response};
+test('cost assumptions reach actual provider packet and status; explicit zero differs from unknown',async()=>{
+  const f=fixture();let request;
+  const s=session(f,async(_url,options)=>{request=JSON.parse(options.body);return new Response(JSON.stringify(response()));});
+  assert.deepEqual(s.status().settings.decisionCosts,{runningCostPerRoundCents:null,settlementFeeCents:null});
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:1.25,settlementFeeCents:0}});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.deepEqual(request.state.decisionMath.costs.runningCostPerRoundCents,{status:'assumed',value:1.25});
+  assert.deepEqual(request.state.decisionMath.costs.settlementFeeCents,{status:'assumed',value:0});
+  assert.equal(request.state.decisionMath.skippedWindowProjection.netAfterAllCostsCents,-12.5);
+  assert.equal(s.status().lastForecast.modelAction,'YES');assert.equal(s.status().lastForecast.actionConfidence,.9);
+  assert.equal(s.status().decisionMath.roundKey,f.current().roundKey);
+  const snapshot=s.status();snapshot.settings.decisionCosts.runningCostPerRoundCents=999;
+  assert.equal(s.status().settings.decisionCosts.runningCostPerRoundCents,1.25);
+  for(const invalid of [-1,Infinity,1000001,'0'])assert.throws(()=>s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:invalid,settlementFeeCents:null}}));
+});
+test('changing costs invalidates prior forecasts and a pending response without starting a request',async()=>{
+  const f=fixture();let resolve,calls=0;
+  const s=session(f,async()=>{calls++;return calls===1?new Response(JSON.stringify(response())):new Promise(done=>{resolve=done;});});
+  enable(s);await s.tick();assert.ok(s.status().lastForecast);
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:0,settlementFeeCents:null}});
+  assert.equal(s.status().lastForecast,null);assert.equal(calls,1);assert.equal(s.status().running,true);
+  const pending=s.tick();assert.equal(calls,2);
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}});
+  resolve(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');
+  assert.equal(s.status().lastForecast,null);assert.equal(calls,2);
+});

@@ -140,6 +140,16 @@ test('fresh input pair expiry uses original side timestamps and never extends vi
   assert.equal(Public.inputExpiryMs(stale,stale.spotContext,BASE),BASE+30000);
 });
 
+test('public forecasts preserve only allowlisted original model actions independently of policy WAIT',()=>{
+  const o=observation(),forecast={model:'typesafe/jev-1.14',probabilityYes:.64,actionConfidence:.9,strength:8,
+    reportedCost:0,inputAsOf:iso(BASE),inputHash:'a'.repeat(64),inputObservation:o,roundKey:o.roundKey,recommendation:{action:'WAIT'}};
+  for(const action of ['YES','NO','WAIT',undefined,null,'BUY YES','private text',{choice:'YES'}]){
+    const clean=Public.sanitize({type:'forecast',at:iso(BASE),reference:'b'.repeat(64),forecast:{...forecast,modelAction:action}}).forecast;
+    assert.equal(clean.recommendation.action,'WAIT');
+    assert.equal(clean.modelAction,['YES','NO','WAIT'].includes(action)?action:undefined);
+  }
+});
+
 test('central fingerprint ignores timestamp-only updates, sorts both sides, and preserves legacy single-pair encoding',()=>{
   const o=observation();
   const legacy={...o,pairs:o.pairs.map(({observedAt,provenance,...rest})=>rest)};

@@ -51,6 +51,20 @@ test('issued record registry retains at most sixty-four cycles',()=>{
   f.advance(1);f.issueNext(socket);assert.equal(f.transport.acceptsRecord(first),false);
   assert.equal(f.transport.acceptsRecord(f.capture(socket.messages[1])),true);
 });
+
+test('capture diagnostics are public enums bound to the acknowledged cycle and reset on reconnect',()=>{
+  const f=offlineTransport(),socket=f.connect(),first=socket.messages[0];
+  const send=(cycle,diagnostics)=>socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'incomplete',diagnostics})));
+  const diagnostic={eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete',private:'PRIVATE_FIXTURE'};
+  send({...first,cycleId:first.cycleId+1},diagnostic);
+  assert.equal(f.transport.status().lastReceipt,null);
+  send(first,diagnostic);
+  const receipt=JSON.parse(JSON.stringify(f.transport.status().lastReceipt));
+  assert.deepEqual(receipt.diagnostics,{eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete'});
+  assert.equal(receipt.cycleId,first.cycleId);
+  assert.equal(JSON.stringify(receipt).includes('PRIVATE'),false);
+  f.connect();assert.equal(f.transport.status().lastReceipt,null);
+});
 test('loopback coordinator drives capture cycles without model ticks and rejects stale acknowledgments',async t=>{
   const server=http.createServer();let ticks=0;
   const origin='chrome-extension://'+'a'.repeat(32);

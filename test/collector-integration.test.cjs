@@ -98,7 +98,7 @@ async function fixture(options = {}) {
   const location = {origin:initialUrl.origin, pathname:initialUrl.pathname,search:initialUrl.search,
     href:initialUrl.href, assign(url){navigations.push(url);},reload() { throw Error('unexpected reload'); }};
   const context = {
-    Market, CollectorPolicy, PublicRecords, PublicQuoteBridge:options.feed,Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
+    Market, CollectorPolicy, PublicRecords, PublicQuoteBridge:options.feed,PublicQuoteFeed:options.networkFeed,Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     ...(options.manual ? {
       Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false})},
       LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
@@ -129,7 +129,7 @@ async function fixture(options = {}) {
     round(title,text){h1.value=title;paragraph.value=text;},
     route(pathname){const url=new URL(pathname,location.origin);location.pathname=url.pathname;location.search=url.search;location.href=url.href;},
     collectNow(){return new Promise(resolve=>contentListener({type:'collectNow'},{id:'fixture-extension'},resolve));},
-    capturePair(cycleId=1){return new Promise(resolve=>contentListener({type:'capturePair',generation:'fixture',cycleId},{id:'fixture-extension'},resolve));},
+    capturePair(cycleId=1,extra={}){return new Promise(resolve=>contentListener({type:'capturePair',generation:'fixture',cycleId,expiresAt:now+4500,...extra},{id:'fixture-extension'},resolve));},
     identifyRole(){return new Promise(resolve=>{if(!contentListener({type:'identifyObserverRole',generation:'fixture',cycleId:7},{id:'fixture-extension'},resolve))resolve({status:'unsupported'});});},
     setNow(value) { now = value; },
     async fireTimer(advanceClock = true) {
@@ -218,6 +218,31 @@ test('actual public response sanitizer and cache feed the content capture and pu
   assert.equal(stale.observation.pairs.length,1);assert.equal(stale.observation.pairs[0].provenance,'visible-dom');
 });
 
+test('background supplied public book binds fresh About identity without requiring ticket prices and never renews source age',async()=>{
+  const Feed=require('../extension/public-quote-feed.js'),now=Date.parse('2026-11-14T23:34:00Z');
+  const eventId='11111111-1111-1111-1111-111111111111',id='22222222-2222-2222-2222-222222222222',symbol='KXBTC15M-SYNTHETIC';
+  const metadata={event:{id:eventId,name:'BTC 15 min · 6:30–6:45 PM EST',urlSlugs:['fixture'],longDescription:about,
+    eventContracts:{'0':{id,eventId,symbol,displayShortName:'$63,713.28 or above',floorStrikeValue:'63713.28',openDate:'2026-11-14T23:30:00Z'}}}};
+  const book={status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:'active',
+    yes_bid_price:'0.32',yes_ask_price:'0.33',no_bid_price:'0.74',no_ask_price:'0.75',updated_at:'2026-11-14T23:33:59Z'}}]};
+  const records=[];
+  for(const [url,body]of [['https://api.robinhood.com/prediction-markets/v1/events/'+eventId,metadata],
+    ['https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+id,book]]){
+    records.push(...Feed.sanitizeResponse(Feed.classifyRequest(url),body,new Date(now-500).toISOString()));
+  }
+  const publicBook={status:'fresh',reason:null,records},f=await fixture({networkFeed:Feed});
+  f.quote.value='Unavailable';f.quote.children=[];
+  const value=await f.capturePair(1,{publicBook}),o=value.observation;
+  assert.equal(o.pairs.length,2);assert.equal(o.selectedSide,null);assert.equal(o.exchangeContractId,id);
+  assert.ok(o.pairs.every(pair=>pair.provenance==='companion-public-book'));
+  assert.equal(o.pairs[0].observedAt,'2026-11-14T23:33:59.000Z');
+  assert.equal(o.pairs[0].quoteEvidence.identityVerifiedAt,new Date(now).toISOString());
+  assert.equal(o.pairs[0].quoteEvidence.metadataReceivedAt,new Date(now-500).toISOString());
+  f.setNow(now+1000);const repeated=await f.capturePair(2,{publicBook});
+  assert.equal(repeated.observation.pairs[0].observedAt,o.pairs[0].observedAt);
+  f.setNow(now+4000);const expired=await f.capturePair(3,{publicBook});assert.equal(expired.observation.pairs.length,0);
+});
+
 test('stale, mismatched, partial or malformed feed evidence leaves direct DOM quotes intact',async()=>{
   for(const alter of [
     value=>({...value,status:'unavailable',reason:'stale'}),
@@ -261,8 +286,8 @@ test('read-only identity verifies only the dedicated Bitcoin page with its visib
   assert.equal(identity.sourceUrl,'https://robinhood.com/crypto/BTC');assert.equal(identity.spot.price,'$64,123.45');
   assert.equal(identity.spot.sourceStatus,'unknown');assert.equal(identity.spot.lastSourceUpdateAt,null);
   assert.equal(identity.readAt,identity.spot.lastReadAt);assert.equal(identity.readAt,identity.spot.observedAt);
-  assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),['get','sendMessage','get']);
-  assert.deepEqual(f.messages.map(value=>value.type),['publicBtc']);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
+  assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),['get','get']);
+  assert.deepEqual(f.messages.map(value=>value.type),[]);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
 });
 
 test('identity rejects unrelated, incomplete, foreign and hub pages without actions',async()=>{
@@ -275,9 +300,8 @@ test('identity rejects unrelated, incomplete, foreign and hub pages without acti
   ]){
     const f=await fixture({owned:false,...options}),calls=f.apiCalls.length,before=JSON.stringify(f.state);
     assert.equal((await f.identifyRole()).status,'unavailable');
-    const btc=options.url==='https://robinhood.com/crypto/BTC'&&options.title==='Bitcoin';
-    assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),btc?['get','sendMessage','get']:options.url?.startsWith('https://other.example')?['get']:['get','get']);
-    assert.deepEqual(f.messages.map(value=>value.type),btc?['publicBtc']:[]);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
+    assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),options.url?.startsWith('https://other.example')?['get']:['get','get']);
+    assert.deepEqual(f.messages.map(value=>value.type),[]);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
   }
 });
 
@@ -709,38 +733,44 @@ test('unchanged BTC DOM can use a timestamped public quote without refreshing it
   const now=Date.parse('2026-11-14T23:34:00Z'),options={url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',spotPrice:'$64,123.45',
     publicBtc:message=>publicBtcReply(message,now)};
   const f=await fixture(options);f.setNow(now+1000);
-  const value=await f.capturePair(8);
+  const publicSpot=publicBtcReply({},now).spot;
+  const value=await f.capturePair(8,{publicSpot});
   assert.equal(value.status,'captured');assert.equal(value.spot.price,'$64,124.56');
   assert.equal(value.spot.observedAt,new Date(now+1000).toISOString());assert.equal(value.readAt,value.spot.observedAt);
   assert.equal(value.spot.lastSourceUpdateAt,new Date(now-1000).toISOString());
   assert.equal(value.spot.sourceEvidence.receivedAt,new Date(now-500).toISOString());
-  f.setNow(now+4000);const stale=await f.capturePair(9);
+  assert.equal(f.messages.some(message=>message.type==='publicBtc'),false);
+  f.setNow(now+4000);const stale=await f.capturePair(9,{publicSpot});
   assert.equal(stale.spot.price,'$64,123.45');assert.equal(stale.spot.sourceStatus,'unknown');
   assert.equal(stale.spot.lastSourceUpdateAt,null);assert.equal(stale.spot.sourceEvidence,undefined);
 });
 
-test('BTC public replies are rejected across navigation, title, session, document or source changes',async()=>{
+test('supplied BTC quotes are rejected across navigation, title, session and source changes',async()=>{
   const now=Date.parse('2026-11-14T23:34:00Z');
-  for(const change of ['route','title','session','pause','document','source','pair','future']){
-    let delayed=false,release;
-    const options={url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',spotPrice:'$64,123.45',publicBtc:message=>{
-      const response=publicBtcReply(message,now);
-      if(!delayed)return response;
-      return new Promise(resolve=>{release=()=>{
-        if(change==='document')response.documentId='other-document';
-        if(change==='source')response.sourceUrl='https://robinhood.com/crypto/ETH';
-        if(change==='pair')response.spot.sourceEvidence.pairId='other-pair';
-        if(change==='future')response.spot.sourceEvidence.receivedAt=new Date(now+1000).toISOString();
-        resolve(response);
-      };});
+  for(const change of ['route','title','session','pause','source','pair','future']){
+    let armed=false,checks=0,f;
+    const options={url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',spotPrice:'$64,123.45',beforeCheckTab:()=>{
+      if(!armed||++checks!==2)return;
+      if(change==='route')f.route('/crypto/ETH');if(change==='title')f.round('Ethereum','');
+      if(change==='session')f.state.collectorCommandId++;if(change==='pause')f.state.enabled=false;
     }};
-    const f=await fixture(options);delayed=true;const pending=f.capturePair(7);await f.flush();
-    if(change==='route')f.route('/crypto/ETH');
-    if(change==='title')f.round('Ethereum','');
-    if(change==='session')f.state.collectorCommandId++;
-    if(change==='pause')f.state.enabled=false;
-    release();const value=await pending;
+    f=await fixture(options);armed=true;const publicSpot=publicBtcReply({},now).spot;
+    if(change==='source')publicSpot.sourceEvidence.kind='other-source';
+    if(change==='pair')publicSpot.sourceEvidence.pairId='other-pair';
+    if(change==='future')publicSpot.sourceEvidence.receivedAt=new Date(now+1000).toISOString();
+    const value=await f.capturePair(7,{publicSpot});
     assert.notEqual(value.spot?.price,'$64,124.56',change);
     assert.equal(value.spot?.sourceEvidence,undefined,change);
   }
+});
+
+test('a capture deadline releases a never-resolving read and a late continuation cannot publish or block the next cycle',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),f=await fixture({now,url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',spotPrice:'$100.00'});
+  const get=f.chrome.storage.local.get;let release;
+  f.chrome.storage.local.get=()=>new Promise(resolve=>{release=()=>resolve({enabled:true,collectorCommandId:7});});
+  const expired=f.capturePair(1,{expiresAt:now+100});await f.flush();
+  await f.fireTimer();assert.equal((await expired).status,'expired');
+  f.chrome.storage.local.get=get;const before=f.messages.length;release();await f.flush();assert.equal(f.messages.length,before);
+  const next=await f.capturePair(2,{publicSpot:publicBtcReply({},now).spot});assert.equal(next.status,'captured');assert.equal(next.cycleId,2);
+  assert.equal(f.messages.some(message=>message.type==='publicBtc'),false);
 });

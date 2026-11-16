@@ -39,10 +39,10 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,onWrite,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
-  const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[];
+  const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
   const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
@@ -70,12 +70,13 @@ function worker({reply,identify,publicBtc,onWrite,blockedLogs=false,deadlineTime
     PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
       if(url==='http://127.0.0.1:8765/public-btc'){publicRequests.push({url,options});return publicBtc?publicBtc(url,options):new Response('{}');}
+      if(url==='http://127.0.0.1:8765/public-book'){bookRequests.push({url,options});return publicBook?publicBook(url,options):new Response('{}');}
       const record=JSON.parse(options.body);writes.push(record);onWrite?.(record);
       return blockedLogs?new Promise(()=>{}):new Response('{}');},
   });
   const socket=sockets[0];socket.readyState=1;socket.onopen();
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,
+  return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,bookRequests,
     publicBtc(message={},sender={id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0}){
       return new Promise(resolve=>{if(!listener({type:'publicBtc',sourceUrl:'https://robinhood.com/crypto/BTC',documentId:'btc-doc',...message},sender,resolve))resolve({status:'unavailable'});});},
     tick(cycleId=1,generation='session-a'){socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId,at:new Date(time).toISOString()})});},
@@ -360,6 +361,42 @@ function freshEvent(observation,message,offset=0){
     observation:{...observation,observedAt:iso(offset),sourceHealth:{lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset),sourceStatus:'fresh'}}};
 }
 
+test('background fetches public inputs once before short document captures and preserves original source timestamps',async()=>{
+  const publicBook={status:'fresh',reason:null,records:[{type:'event',receivedAt:iso(-500),value:{id:'synthetic-public-event'}}]};
+  const f=worker({publicBtc:()=>new Response(JSON.stringify(publicBtcBody())),publicBook:()=>new Response(JSON.stringify(publicBook))});
+  f.tick();await f.flush();await f.flush();
+  const event=f.requests.find(value=>value.id===1).message,spot=f.requests.find(value=>value.id===2).message;
+  assert.deepEqual(event.publicBook,publicBook);assert.equal(spot.publicSpot.lastSourceUpdateAt,iso(-1000));
+  assert.equal(spot.publicSpot.sourceEvidence.receivedAt,iso(-500));assert.equal(spot.expiresAt,now+4500);
+  assert.equal(f.publicRequests.length,1);assert.equal(f.bookRequests.length,1);
+  assert.equal(f.publicRequests[0].options.credentials,'omit');assert.equal(f.bookRequests[0].options.credentials,'omit');
+  assert.deepEqual(JSON.parse(f.bookRequests[0].options.body),{sourceUrl:'https://robinhood.com/events/example'});
+  assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired'});
+});
+
+test('slow network prefetch never occupies a content task and late replies cannot survive Stop',async()=>{
+  let release;const f=worker({publicBtc:()=>new Promise(resolve=>{release=()=>resolve(new Response(JSON.stringify(publicBtcBody())));})});
+  f.tick();await f.flush();assert.equal(f.requests.length,0);assert.equal(typeof release,'function');
+  f.state.enabled=false;release();await f.flush();await f.flush();
+  assert.equal(f.requests.length,0);assert.equal(f.writes.length,0);assert.equal(f.socket.sent[0].status,'superseded');
+});
+
+test('a skewed fresh pair gets one bounded same-document reread rather than relaxing the skew limit',async()=>{
+  for(const changedDocument of [false,true]){
+    let eventReads=0;const f=worker({reply:(id,message)=>{
+      if(id===2){f.setNow(now+2200);return freshSpot(message,{readAt:iso(2100)});}
+      eventReads++;const result=freshEvent(f.observation,message,eventReads===1?0:2250);
+      if(eventReads>1){f.setNow(now+2300);if(changedDocument)result.documentId='other-document';}
+      return result;
+    }});
+    f.tick();await f.flush();await f.flush();assert.equal(eventReads,2);
+    if(changedDocument){assert.equal(f.state.observation,undefined);assert.equal(f.socket.sent[0].status,'incomplete');}
+    else {assert.equal(f.socket.sent[0].status,'received');assert.equal(f.state.observation.acquisition.pairSkewMs,150);
+      assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(2250));}
+    assert.equal(f.requests.filter(value=>value.id===2).length,1);
+  }
+});
+
 test('valid paired replies delayed 2.2 to 3.5 seconds survive the capture deadline without renewing source time',async()=>{
   for(const delay of [2200,3500]){
     const f=worker({reply:(id,message)=>new Promise(resolve=>setTimeout(()=>{
@@ -432,7 +469,7 @@ test('the longer capture deadline still rejects stale reads, excess pair skew an
     const pending=[],deadlines=[];
     const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve})),
       deadlineTimer:(callback,delay)=>{deadlines.push({callback,delay});return null;}});
-    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[4000,4000]);
+    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[2200,2200,4000,4000]);
     if(invalid==='timeout'){
       f.setNow(now+4000);for(const value of deadlines)value.callback();await f.flush();
       assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');f.setNow(now+4100);
@@ -441,6 +478,8 @@ test('the longer capture deadline still rejects stale reads, excess pair skew an
       const offset=invalid==='stale'?-1500:invalid==='skew'&&value.id===2?2501:0;
       value.resolve(value.id===1?freshEvent(f.observation,value.message,offset):freshSpot(value.message,{readAt:iso(offset)}));
     }
+    await f.flush();
+    for(const value of pending.slice(2))value.resolve(freshEvent(f.observation,value.message,0));
     await f.flush();assert.equal(f.state.observation,undefined);assert.equal(f.writes.some(value=>value.type==='observation'),false);
     if(invalid!=='skew')assert.equal(f.state.spot,undefined);
   }
@@ -672,9 +711,11 @@ test('a superseded healthy pair cannot publish after a newer cycle coalesces',as
 });
 
 test('paired publication checks the current cycle again after its awaited storage read',async()=>{
-  const f=worker(),originalGet=f.chrome.storage.local.get;let release,reads=0;
+  const f=worker(),originalGet=f.chrome.storage.local.get;let release,publication=false;
   f.chrome.storage.local.get=async keys=>{
-    if(Array.isArray(keys)&&keys.length===4&&keys.includes('enabled')&&keys.includes('collectorCommandId')&&keys.includes('eventTabId')&&++reads===2){
+    if(Array.isArray(keys)&&keys.includes('history')&&keys.includes('observation'))publication=true;
+    if(publication&&Array.isArray(keys)&&keys.length===4&&keys.includes('enabled')&&keys.includes('collectorCommandId')&&keys.includes('eventTabId')){
+      publication=false;
       return new Promise(resolve=>{release=()=>resolve(originalGet(keys));});
     }
     return originalGet(keys);
@@ -686,9 +727,11 @@ test('paired publication checks the current cycle again after its awaited storag
 });
 
 test('BTC navigation during the final publication storage read rejects the already captured pair',async()=>{
-  const f=worker(),get=f.chrome.storage.local.get;let reads=0,release;
+  const f=worker(),get=f.chrome.storage.local.get;let publication=false,release;
   f.chrome.storage.local.get=keys=>{
-    if(Array.isArray(keys)&&keys.length===4&&keys.includes('enabled')&&keys.includes('collectorCommandId')&&keys.includes('eventTabId')&&++reads===2){
+    if(Array.isArray(keys)&&keys.includes('history')&&keys.includes('observation'))publication=true;
+    if(publication&&Array.isArray(keys)&&keys.length===4&&keys.includes('enabled')&&keys.includes('collectorCommandId')&&keys.includes('eventTabId')){
+      publication=false;
       return new Promise(resolve=>{release=()=>resolve(get(keys));});
     }
     return get(keys);

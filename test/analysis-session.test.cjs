@@ -28,7 +28,7 @@ test('legacy migration defaults to until paused and preserves coverage',()=>{
  const a=setup(db);assert.equal(a.s.status().settings.intervalSeconds,22);assert.equal(a.s.status().settings.roundLimit,0);
  a.s.updateSettings({intervalSeconds:22,screenshotEnabled:false,missingScanThreshold:2,roundLimit:0});start(a.s);
  a.f.advance(100*60000);assert.equal(a.s.status().analysisSession.phase,'active');assert.equal(a.s.status().analysisSession.deadline,null);
- assert.equal(db.value().version,3);db.value().coverageStartedAt=null;assert.equal(setup(db).s.status().persistence.coverageStartedAt,null);
+ assert.equal(db.value().version,4);db.value().coverageStartedAt=null;assert.equal(setup(db).s.status().persistence.coverageStartedAt,null);
 });
 
 test('future and prematurely completed anchors are rejected and never overwritten',()=>{

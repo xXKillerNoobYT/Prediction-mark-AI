@@ -9,7 +9,7 @@ function fixture(){
   const acquisition={generation:'fixture-generation',cycleId:1,capturedAt:iso(T),eventReadAt:iso(T),spotReadAt:iso(T),pairSkewMs:0,status:'paired'};
   const spot={price:'$101.00',observedAt:iso(T),...sourceHealth},o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:iso(T),sourceHealth,acquisition,pairs:[
     {side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'100.00',condition:'or above',bid:29,ask:30}]});
-  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',probabilityYes:.8,strength:8,
+  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.8,strength:8,
     inputObservation:{...o,spotContext:spot},inputAsOf:iso(T),expiresAt:iso(T+30000),roundKey:o.roundKey,inputFingerprint:P.marketFingerprint(o,spot)};
   const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
   const privateContext={observedAt:iso(T),binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl,collectorCommandId:2,contractFingerprint:P.contractFingerprint(o),side:'YES',mode:'BUY'},position:{state:'none'},orders,ticket:{verified:true}};
@@ -33,6 +33,27 @@ test('per-side price-aware strengths are independent, use asks, and do not rise 
   assert.equal(p.sides.YES[0].eligible,true);assert.equal(p.sides.NO[0].eligible,false);
   assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
   assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'price-aware-action-v1');
+});
+test('model WAIT or unknown action blocks buys and buying more while preserving a fresh close',()=>{
+  for(const action of ['WAIT',undefined,'NO']){
+    const f=fixture();f.forecast.modelAction=action;
+    const entry=Proposals.build(f,T).sides.YES[0];assert.equal(entry.eligible,false);
+    assert.ok(entry.reasons.includes(action==='WAIT'?'model_wait':action===undefined?'model_action_unverified':'model_recommends_other_side'));
+    f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+    f.privateContext.orders.filledEntryQuantity=2;f.entry={state:'filled',hold:false};
+    const held=Proposals.build(f,T).sides.YES;
+    assert.equal(held.find(p=>p.action==='BUY_MORE').eligible,false);
+    assert.equal(held.find(p=>p.action==='CLOSE').eligible,true);
+  }
+  const f=fixture();f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  f.entry={state:'filled',hold:false};f.forecast.recommendation={action:'WAIT',reasonCodes:['entry_already']};
+  assert.equal(Proposals.build(f,T).sides.YES.find(p=>p.action==='BUY_MORE').eligible,true,'raw model side supports new exposure despite policy entry-already status');
+});
+test('recommendation score caps the heuristic without being relabeled action confidence',()=>{
+  const f=fixture();f.forecast.strength=5;f.forecast.actionConfidence=.82;
+  const p=Proposals.build(f,T).sides.YES[0];
+  assert.equal(p.strength,5);assert.equal(p.recommendationStrength,5);assert.equal(p.actionConfidence,.82);
+  assert.equal(p.scenarioEdgeCents,18);assert.equal(p.eligible,false);assert.equal(p.confidence,undefined);
 });
 test('pending entry is not ownership and pending or unknown orders block another entry',()=>{
   for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{submissionPendingQuantity:1},{pendingCloseQuantity:1}]){

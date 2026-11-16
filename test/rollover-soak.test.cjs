@@ -96,6 +96,36 @@ test('full pair identity binds side, terms, round, URL, and feed instrument',()=
     q.provenance='visible-dom';q.thresholdProvenance='quote';delete q.quoteEvidence;}});
   assert.equal(evaluate(visible).ready,true,'actual visible pairs need no fabricated exchange metadata');
 });
+test('network book requires a fresh current identity proof, not a DOM price-match lease',()=>{
+  const now=BASE+50000;
+  const network=edit=>row(now,s=>{
+    for(const q of Object.values(s.quoteStatus)){
+      q.provenance='companion-public-book';
+      const e=q.quoteEvidence;e.kind='companion-public-book';
+      e.identityVerifiedAt=e.validatedAt;e.metadataReceivedAt=iso(now-100);
+      delete e.domCorroboratedSide;delete e.domCorroboratedAt;
+    }
+    edit?.(s);
+  });
+  assert.equal(evaluate(network()).ready,true);
+  const mutations=[
+    s=>{delete s.quoteStatus.NO.quoteEvidence.identityVerifiedAt;},
+    s=>{delete s.quoteStatus.NO.quoteEvidence.metadataReceivedAt;},
+    s=>{s.quoteStatus.NO.quoteEvidence.identityVerifiedAt=iso(now-5000);},
+    s=>{s.quoteStatus.NO.quoteEvidence.metadataReceivedAt=iso(now-5000);},
+    s=>{s.quoteStatus.NO.quoteEvidence.identityVerifiedAt=iso(now+1);},
+    s=>{s.quoteStatus.NO.quoteEvidence.metadataReceivedAt=iso(now-25);},
+    s=>{s.quoteStatus.NO.quoteEvidence.receivedAt=iso(now-100);},
+    s=>{s.quoteStatus.NO.quoteEvidence.sourceUpdatedAt=iso(now-5000);s.quoteStatus.NO.observedAt=iso(now-5000);},
+    s=>{s.quoteStatus.NO.quoteEvidence.sourceUrl='https://robinhood.com/events/other';},
+    s=>{s.quoteStatus.NO.quoteEvidence.instrumentId='22222222-2222-2222-2222-222222222222';},
+    s=>{s.quoteStatus.NO.provenance='page-public-feed';},
+    s=>{s.quoteStatus.NO.quoteEvidence.kind='public-marketdata';},
+  ];
+  for(const [index,edit] of mutations.entries())assert.equal(evaluate(network(edit)).ready,false,'network identity mutation '+index);
+  const passiveWithoutLease=row(now,s=>{delete s.quoteStatus.NO.quoteEvidence.domCorroboratedSide;});
+  assert.equal(evaluate(passiveWithoutLease).ready,false,'network evidence does not weaken the passive feed');
+});
 test('production feed and visible DOM sanitizer snapshots preserve the same actual contract condition',()=>{
   const now=Date.parse('2026-11-14T23:34:00Z'), event='11111111-1111-4111-8111-111111111111';
   const instrument='22222222-2222-4222-8222-222222222222', symbol='KXBTC15M-26NOV141845-45', slug='btc-fixture-'+event;
@@ -129,6 +159,11 @@ test('production feed and visible DOM sanitizer snapshots preserve the same actu
   assert.equal(actual.quoteStatus.NO.condition,'or above');assert.equal(evaluate(frame(actual,now,now+10)).ready,true);
   assert.equal(actual.quoteStatus.NO.quoteEvidence.bidVenueTimestamp,iso(now-60000),'unchanged level time is preserved');
   assert.equal(frame(actual,now,now+10).quotes.NO.quoteEvidence.bidVenueTimestamp,iso(now-60000));
+  const network=Feed.readNetwork(Public.sanitizeObservation({...base,pairs:[]}),{status:'fresh',records:cache.records()},now,Market);
+  assert.equal(network.status,'verified');
+  const networkSnapshot=makeSnapshot(network.pairs.map(q=>({...q,quoteEvidence:network.evidence})));
+  assert.equal(networkSnapshot.quoteStatus.NO.provenance,'companion-public-book');
+  assert.equal(evaluate(frame(networkSnapshot,now,now+10)).ready,true,'production identity proof passes without a ticket quote');
   actual.quoteStatus.NO.observedAt=iso(now-5000);
   actual.quoteStatus.NO.quoteEvidence.sourceUpdatedAt=iso(now-5000);
   assert.equal(evaluate(frame(actual,now,now+10)).ready,false,'fresh capture cannot rescue an old actual book');
@@ -176,12 +211,16 @@ test('frame preserves original source/capture times and HTTP receipt offset with
   s.holdings=privateMarker;s.balance=privateMarker;s.forecast={privateMarker};s.logDestination=privateMarker;
   s.sourceHealth.extra=privateMarker;s.quoteStatus.YES.extra=privateMarker;s.quoteStatus.YES.quoteEvidence.extra=privateMarker;
   s.spotContext.sourceEvidence.extra=privateMarker;s.safety.reasons=[privateMarker];
+  s.observerConnection.lastReceipt={at:iso(now),cycleId:2,status:'incomplete',extra:privateMarker,diagnostics:{
+    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:privateMarker,pairStatus:'incomplete',extra:privateMarker}};
   const value=frame(s,now-10,now,new Date(now-1000).toUTCString());
   assert.equal(value.eventAt,s.observedAt);assert.equal(value.eventSource.lastSourceUpdateAt,s.sourceHealth.lastSourceUpdateAt);
   assert.equal(value.spot.lastSourceUpdateAt,s.spotContext.lastSourceUpdateAt);
   assert.equal(value.quotes.YES.observedAt,s.quoteStatus.YES.observedAt);
   assert.equal(value.httpClockOffsetMs,-995);assert.equal(value.httpClockUncertaintyMs,1005);
   assert.equal(JSON.stringify(value).includes(privateMarker),false);
+  assert.deepEqual(value.lastReceipt,{at:iso(now),cycleId:2,status:'incomplete',diagnostics:{
+    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete'}});
   s.observedAt='1 Jan 2026 ('+privateMarker+')';
   assert.equal(frame(s,now-10,now).eventAt,null,'date comments cannot carry private text into logs');
 });

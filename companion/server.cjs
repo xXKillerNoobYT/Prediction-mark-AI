@@ -14,12 +14,13 @@ const {createSafetySupervisor}=require('./safety-supervisor.cjs');
 const {createIncidentStore}=require('./incident-store.cjs');
 const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.cjs');
 const {createPublicBtcReader}=require('./public-btc.cjs');
+const {createPublicBookReader}=require('./public-book.cjs');
 const path=require('node:path');
 const BUILD_VERSION=require('../package.json').version;
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book'];
 
 function recordedExport(logFile, now) {
   const archive=readArchive(logFile,now);
@@ -55,6 +56,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
   try {
@@ -149,6 +151,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     req.on('end', async () => {
       try {
         const incoming = JSON.parse(body);
+        if(req.url==='/public-book'){
+          if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');
+          return reply(200,await publicBook.read(incoming.sourceUrl));
+        }
         if(req.url==='/safety/ack'){
           if(Object.keys(incoming).sort().join(',')!=='incidentId'||typeof incoming.incidentId!=='string')throw Error('invalid acknowledgement');
           return reply(safety.acknowledge(incoming.incidentId)?200:409,safetyStatus());

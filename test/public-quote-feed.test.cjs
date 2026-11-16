@@ -126,6 +126,50 @@ test('slug fetch responses retain exact request URL binding before body access',
   assert.equal(reads,0);assert.equal(b.messages.filter(message=>message.type==='record').length,1);guard.stop();
 });
 
+test('companion books bind to fresh About identity when ticket quotes are absent without changing passive evidence',()=>{
+  const o=observation();o.pairs=[];o.sourceHealth={sourceStatus:'missing',lastReadAt:iso(T),lastSourceUpdateAt:null};
+  const payload={status:'fresh',records:[...records(EVENT_URL,metadata()),...records(QUOTE_URL,quotes())]};
+  assert.equal(cached().cache.read(o,T).reason,'dom_quote_not_corroborated');
+  const feed=Feed.readNetwork(o,payload,T,Market);assert.equal(feed.status,'verified');assert.equal(feed.pairs.length,2);
+  assert.equal(feed.evidence.identityVerifiedAt,iso(T));assert.equal(feed.evidence.sourceUpdatedAt,iso(T-100));
+  assert.equal(feed.evidence.domCorroboratedAt,undefined);
+  const candidate=Public.sanitizeObservation({...o,sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
+    pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:feed.evidence}))});
+  assert.deepEqual(candidate.conflicts,[]);assert.equal(candidate.pairs.length,2);
+  assert.deepEqual(candidate.pairs.map(pair=>[pair.side,pair.bid,pair.ask]),[['YES',42,43],['NO',55,60]]);
+  assert.ok(candidate.pairs.every(pair=>pair.provenance==='companion-public-book'&&pair.observedAt===iso(T-100)));
+});
+
+test('network books reject stale or conflicting identity, missing prices and changed contract provenance',()=>{
+  const make=()=>({o:observation(),payload:{status:'fresh',records:[...records(EVENT_URL,metadata()),...records(QUOTE_URL,quotes())]}});
+  for(const mutate of [
+    f=>f.o.observedAt=iso(T-5000),f=>f.o.observedAt=iso(T+1),f=>f.o.terms.source='other',f=>f.o.conflicts=['Quote threshold conflicts with About'],
+    f=>f.o.sourceUrl='https://robinhood.com/events/btc-unrelated',f=>f.payload.records[0].receivedAt=iso(T-5000),
+    f=>f.payload.records[0].receivedAt=iso(T+1),f=>f.payload.records[0].value.eventContracts[0].openDate=iso(T-900000),
+    f=>f.payload.records[0].value.eventContracts[0].displayShortName='$100.00 or below',
+    f=>f.payload.records[0].value.eventContracts[0].floorStrikeValue='101.00',
+    f=>f.payload.records[1].value.instrumentId=EVENT,f=>f.payload.records[1].value.symbol='KXBTC15M-OTHER',
+    f=>f.payload.records[1].value.state='expired',f=>f.payload.records[1].value.book.NO.ask=null,
+    f=>f.payload.records[1].value.updatedAt=iso(T-5000),f=>f.payload.records[1].receivedAt=iso(T-5000),
+    f=>f.payload.records[1].value.updatedAt=iso(T+1),f=>f.payload.records[1].receivedAt=iso(T+1)]){
+    const f=make();mutate(f);assert.equal(Feed.readNetwork(f.o,f.payload,T,Market).status,'unavailable');
+  }
+  const f=make();assert.equal(Feed.readNetwork(f.o,f.payload,Date.parse(f.o.window.end),Market).status,'unavailable');
+});
+
+test('network proof survives sanitization only with its own fresh identity and metadata timestamps',()=>{
+  const o=observation(),payload={status:'fresh',records:[...records(EVENT_URL,metadata()),...records(QUOTE_URL,quotes())]};
+  const feed=Feed.readNetwork(o,payload,T,Market);
+  for(const mutate of [e=>delete e.identityVerifiedAt,e=>delete e.metadataReceivedAt,e=>e.identityVerifiedAt=iso(T-5000),
+    e=>e.metadataReceivedAt=iso(T-5000),e=>e.identityVerifiedAt=iso(T+1),e=>e.metadataReceivedAt=iso(T+1),
+    e=>e.kind='public-marketdata',e=>e.instrumentId=EVENT,e=>e.receivedAt=iso(T-101)]){
+    const evidence=clone(feed.evidence);mutate(evidence);
+    const invalid=Public.sanitizeObservation({...o,exchangeContractId:feed.exchangeContractId,
+      pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:evidence}))});
+    assert.equal(invalid.pairs.length,0);assert.ok(invalid.conflicts.includes('Quote timestamp or provenance not verified'));
+  }
+});
+
 test('hydrated metadata capture preserves exact response URL binding and ignores unknown queries before body access',async()=>{
   const b=browser(),guard=install(b.win,Feed,{now:()=>T});
   b.win.nextResponse=Promise.resolve(response(HYDRATED_EVENT_URL,metadata()));

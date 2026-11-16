@@ -38,7 +38,7 @@
       const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,tabId,collectorCommandId,
         inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,contractFingerprint,expiresAt:forecast?.expiresAt||null,
         quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
-        threshold,sessionDeadline,policy:POLICY,ratingLabel:'Price-aware heuristic capped by model confidence; not win probability',confidence:current?estimate?.strength:null,probability:current?p:null,forecastAgeMs:forecast?now-Date.parse(forecast.inputAsOf):null,
+        threshold,sessionDeadline,policy:POLICY,ratingLabel:'Price-aware heuristic capped by recommendation strength; not win probability',recommendationStrength:current?estimate?.strength:null,actionConfidence:current&&Number.isFinite(forecast?.actionConfidence)&&forecast.actionConfidence>=0&&forecast.actionConfidence<=1?forecast.actionConfidence:null,probability:current?p:null,forecastAgeMs:forecast?now-Date.parse(forecast.inputAsOf):null,
         feeCents:null,hypotheticalFeeCents:2,netProfitCents:null};
       const actions=held&&position.side===side?['BUY_MORE','HOLD','CLOSE']:['BUY'];
       for(const action of actions) {
@@ -46,6 +46,7 @@
         const strength=current&&actual?rating(edge,estimate?.strength):null;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
+        if((action==='BUY'||action==='BUY_MORE')&&forecast?.modelAction!==side)reasons.push(forecast?.modelAction==='WAIT'?'model_wait':!['YES','NO'].includes(forecast?.modelAction)?'model_action_unverified':'model_recommends_other_side');
         if(action!=='CLOSE'&&!current)reasons.push('forecast_unavailable_or_changed');
         if(action==='CLOSE'&&(!running||!s.usable))reasons.push('observation_unavailable');
         if(!actual)reasons.push('fresh_observed_quote_required');

@@ -14,7 +14,7 @@ function validControl(v){
     &&/^[a-zA-Z0-9_-]{1,100}$/.test(v.grant.id)&&v.grant.scope==='PMAI-006-READINESS-20261115'
     &&typeof v.grant.accountId==='string'&&v.grant.accountId.length>0&&v.grant.accountId.length<=100
     &&v.grant.limitId==='codex'&&Number.isSafeInteger(v.grant.resetAt)&&validTime(v.grant.expiresAt)
-    &&Number.isFinite(v.grant.maxUsedPercent)&&v.grant.maxUsedPercent>0&&v.grant.maxUsedPercent<=40
+    &&Number.isFinite(v.grant.maxUsedPercent)&&v.grant.maxUsedPercent>1&&v.grant.maxUsedPercent<=90
     &&Number.isInteger(v.grant.maxJobs)&&v.grant.maxJobs>=1&&v.grant.maxJobs<=3
     &&Number.isInteger(v.grant.maxRuntimeMs)&&v.grant.maxRuntimeMs>=1000&&v.grant.maxRuntimeMs<=900000
     &&Array.isArray(v.grant.requiredWindows)&&v.grant.requiredWindows.includes('primary')

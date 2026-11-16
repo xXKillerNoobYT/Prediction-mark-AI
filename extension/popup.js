@@ -87,6 +87,8 @@ if (globalThis.chrome?.storage) {
     if (!providerStatus?.settings) return;
     hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds,15));
     hydrate('roundLimit',Number.isInteger(providerStatus.settings.roundLimit)?providerStatus.settings.roundLimit:0);
+    hydrate('roundRunningCost',providerStatus.settings.decisionCosts?.runningCostPerRoundCents??'');
+    hydrate('settlementFee',providerStatus.settings.decisionCosts?.settlementFeeCents??'');
     hydrate('screenshotEnabled', providerStatus.settings.screenshotEnabled === true, true);
     hydrate('missingScanThreshold', providerStatus.settings.missingScanThreshold ?? 2);
   }
@@ -129,6 +131,25 @@ if (globalThis.chrome?.storage) {
       orderSizing:state.orderSizing,
       sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null},Date.now());
   }
+  function renderDecisionMath(){
+    const math=providerStatus?.decisionMath,age=Date.now()-Date.parse(math?.asOf);
+    let roundKey=null;try{roundKey=PublicRecords.sanitizeObservation(state.observation).roundKey;}catch{}
+    const current=providerReachable&&Date.now()-providerCheckedAt<3000&&!!roundKey&&math?.roundKey===roundKey
+      &&Number.isFinite(age)&&age>=0&&age<5000&&currentMarketReady();
+    if(!current){setText('mathRound','Current market math unavailable; waiting for fresh paired data.');
+      for(const id of ['mathMovement','mathEconomics','mathTenRounds'])setText(id,'');return;}
+    const usd=value=>Number.isFinite(value)?'$'+value.toFixed(2):'unknown',cash=value=>Number.isFinite(value)?value.toFixed(2)+'¢':'unknown';
+    const r=math.round||{},m=math.movement||{},seconds=Number.isFinite(r.secondsToCutoff)?Math.ceil(r.secondsToCutoff):null;
+    setText('mathRound',`Target ${usd(r.targetUsd)}; BTC context ${usd(r.contextPriceUsd)}. Gap ${usd(r.gapUsd)} (${r.relation||'unknown'}); ${seconds===null?'unknown time':Math.floor(seconds/60)+'m '+seconds%60+'s'} to cutoff. As of ${math.asOf}.`);
+    const speed=m.speed||{},band=m.currentBand?.central95;
+    setText('mathMovement',`Observed movement: median ${Number.isFinite(speed.typicalMedian)?speed.typicalMedian.toFixed(4):'unknown'}, 90th percentile ${Number.isFinite(speed.p90)?speed.p90.toFixed(4):'unknown'} USD/s. Average speed needed to reach target ${Number.isFinite(r.minimumAverageSpeedToReachTargetUsdPerSecond)?r.minimumAverageSpeedToReachTargetUsdPerSecond.toFixed(4):'unknown'} USD/s. ${Number.isFinite(m.coverage?.coveredSeconds)?m.coverage.coveredSeconds:'unknown'}s sampled coverage. ${band?'Conditional 95% context-price band '+usd(band.lowUsd)+'–'+usd(band.highUsd):'Remaining-time band unavailable: '+String(m.status||'insufficient coverage').replaceAll('_',' ')}.`);
+    const summaries=['YES','NO'].map(side=>{const entry=math.sides?.[side]?.entry;
+      return `${side}: ${cash(entry?.netAfterAllCostsCents)} net per contract after all supplied assumptions${entry?.netAfterAllCostsCents==null?' (provided-cost scenario '+cash(entry?.netAfterProvidedCostsCents)+')':''}`;});
+    setText('mathEconomics',summaries.join(' · ')+'. Uses observed asks and an uncalibrated context probability, not a verified settlement edge.');
+    const totals=['YES','NO'].map(side=>`${side} ${cash(math.sides?.[side]?.tenRoundProjection?.netAfterAllCostsCents)}`);
+    const running=math.costs?.runningCostPerRoundCents,settlement=math.costs?.settlementFeeCents;
+    setText('mathTenRounds',`Ten-window conditional net: ${totals.join(' · ')}. One contract per entered window at identical price/probability; not realized results. Running cost ${cash(running?.value)} per window (${running?.status||'unknown'}), charged in all ten windows including skips; settlement fee ${cash(settlement?.value)} per contract (${settlement?.status||'unknown'}). Ten skipped windows: ${cash(math.skippedWindowProjection?.netAfterAllCostsCents)}.`);
+  }
   function renderActions(){
     const model=actionProposals();
     setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. Select an action, review the exact order, then submit.`);
@@ -151,8 +172,8 @@ if (globalThis.chrome?.storage) {
       setText(prefix+'FillState',p?.action==='HOLD'?'Hold is not a form action.':p?.eligible?'Fill eligible for your selected threshold.':`Fill blocked · ${(p?.reasons?.[0]||'proposal unavailable').replaceAll('_',' ')}.`);
       setText(prefix+'ActionReason',p?.eligible?`Eligible at your ${p.threshold}/10 threshold. ${p.quoteKind} quotes; hypothetical 2¢ fee and 3¢ margin. Actual fees unknown.`
         :p?`${p.reasons.join(', ').replaceAll('_',' ')}. Ratings are not fill probabilities.`:'No fresh proposal.');
-      setText(prefix+'SignalMath',p?.strength==null?'Current model confidence and price edge unavailable.'
-        :`Model confidence ${Number.isInteger(p.confidence)?p.confidence+'/10':'unavailable'} · uncalibrated. Price edge at observed ask ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} · hypothetical fee scenario. Action strength is separate from win probability.`);
+      setText(prefix+'SignalMath',p?.strength==null?'Current recommendation strength and price edge unavailable.'
+        :`Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} caps this action rating; a 5/10 score cannot become 7/10 from a cheap quote. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. This is not win probability.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
         if(button){button.hidden=!proposal;button.disabled=privateBusy||manualBusy||!!pendingJevAction||state.enabled!==true||actionName!=='HOLD'&&!proposal?.eligible;button.textContent=proposal?`${actionName.replace('_',' ')} ${proposal.strength??'—'}/10`:actionName;}
@@ -170,6 +191,7 @@ if (globalThis.chrome?.storage) {
         setText('strengthNumber',p.strength==null?'—':`${p.strength}/10`);
       }
     }
+    renderDecisionMath();
     renderManualOrder(model);
   }
 
@@ -753,7 +775,7 @@ if (globalThis.chrome?.storage) {
   void refreshCompanion();
   void refreshAutomation();
 
-  for (const id of ['interval','providerInterval','roundLimit','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold','sizingMode','manualContracts','autoBudget','autoMaxContracts','autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost']) {
+  for (const id of ['interval','providerInterval','roundLimit','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold','sizingMode','manualContracts','autoBudget','autoMaxContracts','autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost']) {
     on(id,'input',()=>dirtyInputs.add(id));
     on(id,'change',()=>dirtyInputs.add(id));
   }
@@ -853,7 +875,10 @@ if (globalThis.chrome?.storage) {
     if (!byId('screenshotEnabled').checked) cancelCapture();
     const generation=providerGeneration;
     try {
+      const assumption=id=>{const text=String(byId(id)?.value??'').trim();if(text==='')return null;
+        if(!/^\d+(?:\.\d{1,2})?$/.test(text)||!Number.isFinite(Number(text))||Number(text)>1000000)throw Error('invalid cost');return Number(text);};
       const value = await providerPost('/provider/settings',{
+        decisionCosts:{runningCostPerRoundCents:assumption('roundRunningCost'),settlementFeeCents:assumption('settlementFee')},
         intervalSeconds:Number(document.getElementById('providerInterval').value),
           ...(providerStatus?.analysisSession?{roundLimit:Number(byId('roundLimit').value)}:{}),
         screenshotEnabled:document.getElementById('screenshotEnabled').checked,
@@ -861,9 +886,9 @@ if (globalThis.chrome?.storage) {
       });
       if (generation!==providerGeneration) return;
       acceptProviderStatus(value);
-        for (const id of ['providerInterval','roundLimit','screenshotEnabled','missingScanThreshold']) dirtyInputs.delete(id);
-      setText('keyStatus','Settings saved. About capture requires an eligible visible public region.'); render();
-    } catch { setText('keyStatus','Use integer cadence 1–60 and missing-scan threshold 1–10.'); }
+        for (const id of ['providerInterval','roundLimit','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold']) dirtyInputs.delete(id);
+      setText('keyStatus','Settings saved. Changed cost assumptions require a new forecast. Blank costs remain unknown.'); render();
+    } catch { setText('keyStatus','Use cadence 1-60, scan threshold 1-10, and blank or nonnegative cost assumptions up to 1,000,000 cents (at most two decimals).'); }
   });
   for (const [id,value] of [['allowResearchEntry',{state:'none',hold:false}],['reportEntry',{state:'filled',hold:true}],['holdResearchEntry',{state:'unknown',hold:true}]]) {
     on(id,'click',async()=>{

@@ -1,6 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
-const {validState,validSettings} = require('./provider-state-store.cjs');
+const {validState,validSettings,UNKNOWN_DECISION_COSTS} = require('./provider-state-store.cjs');
 const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
@@ -8,7 +8,8 @@ const {inputExpiryMs,contractFingerprint} = require('../extension/public-records
 
 function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true}) {
   const readContext=settings=>{
-    const packet=getContext(settings);
+    const decisionCosts=Object.fromEntries(Object.entries(settings.decisionCosts).map(([name,value])=>[name,{status:value===null?'unknown':'assumed',value}]));
+    const packet=getContext({...settings,decisionCosts});
     return requireLive ? {...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
       missing:packet.current?.liveMissing||packet.current?.missing||[]}} : packet;
   };
@@ -34,7 +35,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   let lastForecast = null;
   let lastSafetyBlock=null;
   let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null;
-  let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0};
+  let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
   let coverageStartedAt = new Date(now()).toISOString();
@@ -49,7 +50,8 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
           const anchor = Date.parse(saved.analysisSession.anchorStart);
           if (anchor > now() || (saved.analysisSession.phase === 'completed' && anchor + 900000 > now())) throw Error('invalid state');
         }
-        settings = {...saved.settings,roundLimit:saved.version<3?0:saved.settings.roundLimit};
+        settings = {...saved.settings,roundLimit:saved.version<3?0:saved.settings.roundLimit,
+          decisionCosts:saved.version<4?{...UNKNOWN_DECISION_COSTS}:{...saved.settings.decisionCosts}};
         if (saved.version>=2) analysisSession = {...saved.analysisSession};
         if (saved.version<3 && analysisSession.phase==='completed') analysisSession={phase:'idle',anchorStart:null,firstPartial:false};
         calls = saved.calls; discarded = saved.discarded;
@@ -60,7 +62,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   function persist() {
     if (!stateStore?.supported || persistenceBlocked) return;
     try {
-      stateStore.save({version:3,settings:{...settings},calls,discarded,reportedCost:cost,coverageStartedAt,analysisSession:{...analysisSession}});
+      stateStore.save({version:4,settings:structuredClone(settings),calls,discarded,reportedCost:cost,coverageStartedAt,analysisSession:{...analysisSession}});
       persistence = {available:true,reason:'saved'};
     } catch { persistence = {available:false,reason:'save_failed'}; }
   }
@@ -206,9 +208,12 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   function stop() { cancel(); running = false; state = key ? 'configured_stopped' : 'not_connected'; }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
-      missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit};
+      missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
+      decisionCosts:body.decisionCosts===undefined?{...settings.decisionCosts}:body.decisionCosts};
     if (!validSettings(next)) throw Error('invalid settings');
-    settings = next;
+    const costsChanged=Object.keys(UNKNOWN_DECISION_COSTS).some(name=>next.decisionCosts[name]!==settings.decisionCosts[name]);
+    settings = structuredClone(next);
+    if(costsChanged){cancel();lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
     persist();
     if (!settings.screenshotEnabled && (image || captureGrant)) cancel();
     imageReason = settings.screenshotEnabled ? 'Put the public About section in view to permit a verified crop' : 'Screenshot fallback is off';
@@ -238,7 +243,8 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
     ];
-    return {configured:!!key, running, requestInFlight:busy, state, safety, savedKey:{...savedKey}, settings:{...settings},
+    return {configured:!!key, running, requestInFlight:busy, state, safety, savedKey:{...savedKey}, settings:structuredClone(settings),
+      decisionMath:current?.decisionMath || null,
       calls, discarded, reportedCost:cost,
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
@@ -297,7 +303,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       }
       const at = new Date(now()).toISOString();
       const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
-        actionConfidence:result.confidence, strength:result.strength, model:result.model,
+        modelAction:result.choice,actionConfidence:result.confidence, strength:result.strength, model:result.model,
         inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
         inputHash, inputFingerprint:signature,contractFingerprint:contractSignature,inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
         expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey)),

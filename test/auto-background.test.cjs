@@ -51,6 +51,15 @@ test('page messages cannot arm and disarmed inspection never sends native pause'
   assert.equal(r.status().state,'disarmed');await r.invoke({type:'AUTO_DISARM'});await new Promise(setImmediate);
   assert.equal(r.events.length,0);
 });
+test('paused status polling avoids duplicate private reads while explicit arm still validates fresh context',async()=>{
+  const r=rig();r.state.jevRunning=false;
+  assert.equal((await r.invoke({type:'AUTO_STATUS'})).canArm,false);assert.equal(r.events.length,0);
+  assert.deepEqual(r.reads(),{providerReads:0,entryReads:0});
+  await r.invoke({type:'AUTO_ARM',limits:r.limits});assert.equal(r.status().state,'paused');
+  assert.equal(r.events.filter(event=>event.event==='READ').length,1);assert.equal(r.reads().providerReads,1);
+  const p=rig();p.provider.safety.ready=false;
+  assert.equal((await p.invoke({type:'AUTO_STATUS'})).canArm,false);assert.equal(p.events.length,0);
+});
 test('manual preparation supersedes active automatic pause in one monotonically ordered relay',async()=>{
   const r=rig();await r.invoke({type:'AUTO_ARM',limits:r.limits});
   const response=await r.invoke({type:'privateTicket',event:'PREPARE',proposal:{},commandId:1,expiresAt:T+8000});

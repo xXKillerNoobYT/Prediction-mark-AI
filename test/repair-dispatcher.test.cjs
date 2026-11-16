@@ -57,6 +57,18 @@ test('maintenance and changed source block every launch without consuming a gran
   assert.equal(f.dispatcher.status().reason,'source_has_pending_changes');
   assert.equal(fs.readdirSync(f.folder).length,0);
 });
+
+test('an explicit higher grant preserves its checkpoint and the included-usage gate',t=>{
+  const f=fixture(t);f.control.grant.maxUsedPercent=50;f.bucket.primary.usedPercent=44;
+  assert.equal(validControl(f.control),true);assert.equal(admission(f.usage,f.control,BASE),null);
+  f.bucket.primary.usedPercent=49;assert.equal(admission(f.usage,f.control,BASE),'usage_checkpoint_required');
+  f.bucket.primary.usedPercent=44;f.usage.ordinaryUsageAllowed=false;
+  assert.equal(admission(f.usage,f.control,BASE),'included_usage_unavailable');
+  for(const ceiling of [0,1,90.1,100,Infinity,NaN]){
+    f.control.grant.maxUsedPercent=ceiling;assert.equal(validControl(f.control),false);
+  }
+  f.control.grant.maxUsedPercent=90;assert.equal(validControl(f.control),true);
+});
 test('fresh isolated launch is singular, bounded, sanitized and finishes awaiting independent review',async t=>{
   const f=fixture(t);await Promise.all([f.dispatcher.drain(),f.dispatcher.drain()]);assert.equal(f.calls(),1);
   const child=f.children[0];assert.equal(child.options.shell,false);assert.equal(child.options.windowsHide,true);

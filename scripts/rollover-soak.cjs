@@ -27,17 +27,29 @@ function health(value) {
   return {sourceStatus:choice(value?.sourceStatus, ['fresh','stale','missing','unknown']),
     lastReadAt:date(value?.lastReadAt),lastSourceUpdateAt:date(value?.lastSourceUpdateAt)};
 }
+function receipt(value) {
+  if (!value || !date(value.at) || !Number.isSafeInteger(value.cycleId) || value.cycleId<1) return null;
+  const results=['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete',
+    'coalesced','inactive','context_invalidated','unavailable','timeout'];
+  const d=value.diagnostics;
+  return {at:date(value.at),cycleId:value.cycleId,
+    status:choice(value.status,['received','completed','coalesced','inactive','superseded','reattached','unavailable','incomplete','stale','skewed','finding_current_market']),
+    diagnostics:d?{eventResult:choice(d.eventResult,results),spotResult:choice(d.spotResult,results),
+      eventSource:choice(d.eventSource,['fresh','stale','missing','unknown']),spotSource:choice(d.spotSource,['fresh','stale','missing','unknown']),
+      pairStatus:choice(d.pairStatus,['paired','incomplete','stale','skewed','unavailable'])}:null};
+}
 function quote(value) {
   const e = value?.quoteEvidence;
   return {side:choice(value?.side,['YES','NO']),bid:number(value?.bid),ask:number(value?.ask),
     threshold:threshold(value?.threshold),condition:choice(value?.condition,['or above','or below']),
     thresholdProvenance:choice(value?.thresholdProvenance,['About','quote']),
     observedAt:date(value?.observedAt),status:choice(value?.status,['fresh','stale','unavailable']),
-    provenance:choice(value?.provenance,['visible-dom','page-public-feed','legacy-observation','implied']),
-    quoteEvidence:e ? {kind:choice(e.kind,['public-marketdata']),eventId:token(e.eventId,uuid),
+    provenance:choice(value?.provenance,['visible-dom','page-public-feed','companion-public-book','legacy-observation','implied']),
+    quoteEvidence:e ? {kind:choice(e.kind,['public-marketdata','companion-public-book']),eventId:token(e.eventId,uuid),
       instrumentId:token(e.instrumentId,uuid),symbol:token(e.symbol,/^KXBTC15M-[A-Z0-9-]{1,64}$/),
       sourceUrl:eventUrl(e.sourceUrl),roundKey:roundKey(e.roundKey),sourceUpdatedAt:date(e.sourceUpdatedAt),
       receivedAt:date(e.receivedAt),validatedAt:date(e.validatedAt),
+      identityVerifiedAt:date(e.identityVerifiedAt),metadataReceivedAt:date(e.metadataReceivedAt),
       domCorroboratedSide:choice(e.domCorroboratedSide,['YES','NO']),domCorroboratedAt:date(e.domCorroboratedAt),
       bidVenueTimestamp:date(e.bidVenueTimestamp),askVenueTimestamp:date(e.askVenueTimestamp)} : null};
 }
@@ -66,6 +78,7 @@ function frame(snapshot, before, after, httpDate = null) {
       pairSkewMs:number(a.pairSkewMs),status:choice(a.status,['paired','incomplete'])} : null,
     liveUsable:s.liveUsable === true,status:choice(s.status,['fresh','stale','incomplete','unavailable']),
     connected:s.observerConnection?.connected === true,generation:token(s.observerConnection?.generation,/^[a-zA-Z0-9-]{1,80}$/),
+    lastReceipt:receipt(s.observerConnection?.lastReceipt),
     providerState,providerRunning:typeof s.providerRunning === 'boolean' ? s.providerRunning : null,
     safetyState:choice(s.safety?.state,['stopped','syncing','healthy','paused']),error:null};
 }
@@ -99,14 +112,20 @@ function actualQuote(row, side, now) {
     || !fresh(q.observedAt,now) || time(q.observedAt) < begin || time(q.observedAt) >= end
     || time(q.observedAt) > time(row.eventAt)) return false;
   if (q.provenance === 'visible-dom') return true;
-  return q.provenance === 'page-public-feed' && q.thresholdProvenance === 'About' && e?.kind === 'public-marketdata' && !!e.eventId && !!e.symbol
+  const passive=q.provenance === 'page-public-feed' && e?.kind === 'public-marketdata';
+  const network=q.provenance === 'companion-public-book' && e?.kind === 'companion-public-book';
+  const identityProof=network
+    ? ['identityVerifiedAt','metadataReceivedAt'].every(key=>fresh(e[key],now) && time(e[key])>=begin && time(e[key])<=time(e.validatedAt))
+      && time(e.metadataReceivedAt)<=time(e.identityVerifiedAt)
+      && time(e.sourceUpdatedAt)<=time(e.receivedAt)
+    : passive && ['YES','NO'].includes(e.domCorroboratedSide) && fresh(e.domCorroboratedAt || e.validatedAt,now)
+      && time(e.domCorroboratedAt || e.validatedAt)<=time(e.validatedAt)
+      && time(e.domCorroboratedAt || e.validatedAt)>=begin;
+  return (passive || network) && identityProof && q.thresholdProvenance === 'About' && !!e.eventId && !!e.symbol
     && !!e.instrumentId && e.instrumentId === row.instrumentId && e.sourceUrl === row.eventUrl && e.roundKey === row.roundKey
     && e.sourceUpdatedAt === q.observedAt && ['receivedAt','validatedAt'].every(key=>fresh(e[key],now))
-    && ['YES','NO'].includes(e.domCorroboratedSide) && fresh(e.domCorroboratedAt || e.validatedAt,now)
     && time(e.sourceUpdatedAt) <= time(e.validatedAt) && time(e.receivedAt) <= time(e.validatedAt)
-    && time(e.validatedAt) <= time(row.eventAt)
-    && time(e.domCorroboratedAt || e.validatedAt) <= time(e.validatedAt)
-    && time(e.domCorroboratedAt || e.validatedAt) >= begin;
+    && time(e.validatedAt) <= time(row.eventAt);
 }
 function evaluate(row) {
   const now = time(row.receivedAtAfter), begin = time(row.window?.start), end = time(row.window?.end), a = row.acquisition;

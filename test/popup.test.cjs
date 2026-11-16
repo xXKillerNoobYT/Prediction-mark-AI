@@ -278,7 +278,7 @@ test('render retains a contract-matched forecast across spot changes and hides i
   const spot=spotObservation(o.observedAt);
   const clean=PublicRecords.sanitizeObservation(o);
   const providerStatus={configured:true,running:true,state:'running',recommendation:{action:'BUY NO',strength:8,limitCents:85},
-    lastForecast:{kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',strength:8,
+    lastForecast:{kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'NO',strength:8,
       inputObservation:{...clean,spotContext:spot},roundKey:clean.roundKey,contractFingerprint:PublicRecords.contractFingerprint(clean),inputFingerprint:PublicRecords.marketFingerprint(clean,spot),
       expiresAt:'2026-11-14T23:34:30Z',inputAsOf:o.observedAt,probabilityYes:.1}};
   const options={now:at,state:{observation:o,spot,enabled:true},providerStatus};
@@ -347,7 +347,7 @@ test('settings hydrates actual config, preserves focused and unsaved input, and 
   f.edit('screenshotEnabled',false,true);f.edit('missingScanThreshold','3');
   await f.click('saveProviderSettings');await f.click('refreshSettings');
   assert.deepEqual(f.providerRequests.find(v=>v.url.endsWith('/settings')).body,
-    {intervalSeconds:8,screenshotEnabled:false,missingScanThreshold:3});
+    {intervalSeconds:8,screenshotEnabled:false,missingScanThreshold:3,decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}});
   const reopened=await harness({settings:true,state:f.state,providerStatus:{settings:{intervalSeconds:8,screenshotEnabled:false,missingScanThreshold:3}}});
   assert.equal(reopened.elements.get('providerInterval').value,8);
   assert.equal(reopened.elements.get('interval').value,5);
@@ -356,6 +356,18 @@ test('settings hydrates actual config, preserves focused and unsaved input, and 
   assert.match(f.elements.get('intervalStatus').textContent,/1 to 60/);
   await f.click('disconnectJev');assert.equal(f.elements.get('apiKey').value,'');
   assert.match(f.elements.get('sessionState').textContent,/No key configured/);
+});
+test('cost settings preserve unknown defaults, explicit zero and user edits without arming',async()=>{
+  const f=await harness({settings:true,providerStatus:{settings:{intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}}}});
+  assert.equal(f.elements.get('roundRunningCost').value,'');assert.equal(f.elements.get('settlementFee').value,'');
+  f.edit('roundRunningCost','0');f.edit('settlementFee','1.25');await f.click('refreshSettings');
+  assert.equal(f.elements.get('roundRunningCost').value,'0');await f.click('saveProviderSettings');
+  const body=f.providerRequests.find(r=>r.url.endsWith('/settings')).body;
+  assert.deepEqual(body.decisionCosts,{runningCostPerRoundCents:0,settlementFeeCents:1.25});
+  const count=f.providerRequests.length;f.edit('roundRunningCost','-1');await f.click('saveProviderSettings');
+  assert.equal(f.providerRequests.length,count);assert.match(f.elements.get('keyStatus').textContent,/nonnegative/);
+  assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'),false);
 });
 
 test('missing provider prioritizes observations and options shows actual disconnected state',async()=>{
@@ -419,7 +431,7 @@ function estimateFixture() {
   const about="Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
   o.terms=Market.parseAbout(about,o.title,null);o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid:89,ask:90}];
   const spot=spotObservation(o.observedAt),clean=PublicRecords.sanitizeObservation(o);
-  const lastForecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',strength:6,probabilityYes:.64,
+  const lastForecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',strength:6,probabilityYes:.64,
     roundKey:clean.roundKey,contractFingerprint:PublicRecords.contractFingerprint(clean),inputFingerprint:PublicRecords.marketFingerprint(clean,spot),inputAsOf:o.observedAt,
     inputObservation:{...clean,spotContext:spot},expiresAt:'2026-11-14T23:34:30Z',recommendation:{action:'WAIT',side:null}};
   return {now,state:{enabled:true,observation:clean,spot},providerStatus:{configured:true,running:true,state:'running',lastForecast,
@@ -631,10 +643,35 @@ function candidateFixture(side) {
   o.selectedSide=null;o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid:40,ask:45},
     {side:'NO',threshold:'63,713.28',condition:'or above',bid:55,ask:60}];
   const clean=PublicRecords.sanitizeObservation(o),rec={action:'BUY '+side,side,strength:8};
-  Object.assign(f.providerStatus.lastForecast,{strength:8,probabilityYes:side==='YES'?.64:.1,
+  Object.assign(f.providerStatus.lastForecast,{modelAction:side,strength:8,probabilityYes:side==='YES'?.64:.1,
     inputObservation:{...clean,spotContext:f.state.spot},inputFingerprint:PublicRecords.marketFingerprint(clean,f.state.spot),recommendation:rec});
   f.providerStatus.recommendation=rec;return f;
 }
+test('model WAIT disables buy preparation and displays score separately from confidence',async()=>{
+  const fixture=candidateFixture('YES');fixture.providerStatus.lastForecast.modelAction='WAIT';
+  fixture.providerStatus.lastForecast.actionConfidence=.73;
+  fixture.providerStatus.recommendation={action:'WAIT',strength:8,reasonCodes:['model_wait']};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.match(f.elements.get('yesFillState').textContent,/model wait/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/recommendation strength 8\/10 caps/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/action confidence 73\.0%/);
+  assert.doesNotMatch(f.elements.get('yesSignalMath').textContent,/Model confidence 8/);
+  await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(m=>m.type==='privateTicket'&&m.event==='PREPARE'),false);
+});
+test('compact math shows current gap, movement coverage and ten-window cost assumptions, then clears on stale data',async()=>{
+  const fixture=candidateFixture('YES');
+  fixture.providerStatus.decisionMath=require('../companion/decision-math.cjs').buildDecisionMath({
+    observation:fixture.state.observation,spot:fixture.state.spot,now:fixture.now,costs:{
+      runningCostPerRoundCents:{status:'assumed',value:1},settlementFeeCents:{status:'assumed',value:0}}});
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  assert.match(f.elements.get('mathRound').textContent,/Target.*BTC context.*Gap.*to cutoff/);
+  assert.match(f.elements.get('mathMovement').textContent,/USD\/s.*sampled coverage/);
+  assert.match(f.elements.get('mathTenRounds').textContent,/Running cost 1\.00¢.*all ten windows including skips/);
+  assert.match(f.elements.get('mathTenRounds').textContent,/Ten skipped windows: -10\.00¢/);
+  f.setNow(fixture.now+5000);f.render();await f.flush();
+  assert.match(f.elements.get('mathRound').textContent,/unavailable/);assert.equal(f.elements.get('mathTenRounds').textContent,'');
+});
 test('YES and NO outlined boxes highlight only the eligible explicit BUY side and stay off the observations page',async()=>{
   for(const side of ['YES','NO']) {
     const fixture=candidateFixture(side),f=await harness({panel:true,...fixture});

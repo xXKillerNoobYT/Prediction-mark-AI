@@ -11,6 +11,8 @@ function costInputs(input={}){
   return Object.fromEntries(Object.entries(defaults).map(([key,value])=>{
     const item=input?.[key];
     if(item===undefined)return [key,{status:value===null?'unknown':'assumed',value}];
+    if(['runningCostPerRoundCents','settlementFeeCents'].includes(key)&&finite(item)&&item>=0&&item<=1000000)
+      return [key,{status:'assumed',value:item}];
     return [key,['known','assumed'].includes(item?.status)&&finite(item.value)&&item.value>=0&&item.value<=1e9
       ?{status:item.status,value:item.value}:{status:'unknown',value:null}];
   }));
@@ -135,7 +137,7 @@ function buildDecisionMath({observation,spot,samples=[],now,costs:input}={}){
     &&sides.YES.entry[key]!==null&&sides.NO.entry[key]!==null&&sides.YES.entry[key]!==sides.NO.entry[key]
     ?sides.YES.entry[key]>sides.NO.entry[key]?'YES':'NO':null;
   const {sigma,...summary}=m;
-  return {schemaVersion:'decision-math/v1',asOf:new Date(now).toISOString(),units:{price:'USD per BTC',cash:'US cents per contract'},
+  return {schemaVersion:'decision-math/v1',roundKey:o?.roundKey||null,asOf:new Date(now).toISOString(),units:{price:'USD per BTC',cash:'US cents per contract'},
     round:{secondsToCutoff:round(remaining),targetUsd:target,contextPriceUsd:price,gapUsd:round(gap,2),
       relation:gap===null?'unknown':gap>0?'above':gap<0?'below':'equal',
       minimumAverageSpeedToReachTargetUsdPerSecond:gap===null||!remaining?null:round(Math.abs(gap)/remaining),

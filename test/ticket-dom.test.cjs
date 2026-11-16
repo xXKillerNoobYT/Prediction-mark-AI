@@ -46,7 +46,7 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
       new Function('location',source)({origin:'https://robinhood.com',pathname:'/events/synthetic-ticket',href:o.sourceUrl});
       const call=(event,commandId,proposal)=>new Promise(resolve=>listener({type:'privateTicket',event,commandId,tabId:1,expiresAt:time+1000,proposal},{id:'synthetic'},resolve));
       const before=await call('READ',1);
-      const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',probabilityYes:mode==='BUY'?.8:.9,strength:8,
+      const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:mode==='BUY'?.8:.9,strength:8,
         inputObservation:{...o,spotContext:spot},roundKey:o.roundKey,inputAsOf:spot.observedAt,expiresAt:new Date(time+30000).toISOString(),inputFingerprint:PublicRecords.marketFingerprint(o,spot)};
       const model=Proposals.build({forecast,observation:o,spot,running:true,entry:{state:mode==='BUY'?'none':'filled',hold:mode!=='BUY'},privateContext:before.snapshot,tabId:1,collectorCommandId:1,threshold:7},time);
       const proposal=model.sides[mode==='BUY'?'YES':'NO'].find(p=>p.mode===(mode==='BUY'?'BUY':'CLOSE'))||model.sides.NO[0];

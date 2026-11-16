@@ -100,6 +100,50 @@
       no_bid_price:price(value.book.NO.bid),no_ask_price:price(value.book.NO.ask)},[value.instrumentId]);
     return clean?{type:'quote',receivedAt:time(record.receivedAt),value:clean}:null;
   }
+  function matchNetworkIdentity(observation,input,at,M){
+    const record=sanitizeRecord(input),event=record?.value,start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end);
+    const identity=Date.parse(observation?.observedAt),received=Date.parse(record?.receivedAt);
+    if(!M||record?.type!=='event'||!observation?.terms||!Number.isFinite(at)||observation.conflicts?.length
+      ||!(start<=at&&at<end&&end-start===900000&&start%900000===0)
+      ||!(identity>=start&&identity<=at&&at-identity<5000&&received>=start&&received<=at&&at-received<5000)
+      ||observation.roundKey!==M.roundKey(observation.window,observation.terms.threshold,observation.sourceUrl))return null;
+    let slug;
+    try{
+      const url=new URL(observation.sourceUrl);
+      if(url.origin!=='https://robinhood.com'||url.username||url.password||url.search||url.hash||!/^\/events\/[A-Za-z0-9-]+$/.test(url.pathname))return null;
+      slug=url.pathname.slice(8);
+    }catch{return null;}
+    if(event.name!==title(observation.title)||!(event.urlSlugs.includes(slug)||slug===event.id))return null;
+    const terms=M.parseAbout(event.longDescription,event.name,observation.window);
+    if(!terms||terms.threshold!==observation.terms.threshold
+      ||!['source','condition','averaging','cutoff'].every(key=>terms[key]===observation.terms[key]))return null;
+    const contracts=event.eventContracts.filter(contract=>{
+      const label=/^\$([\d,]+(?:\.\d{1,2})?) or above$/.exec(contract.displayShortName);
+      return label&&M.normalizeThreshold(label[1])===terms.threshold&&M.normalizeThreshold(contract.floorStrikeValue)===terms.threshold
+        &&Date.parse(contract.openDate)===start&&(!observation.exchangeContractId||observation.exchangeContractId===contract.id);
+    });
+    return contracts.length===1?{event,contract:contracts[0],condition:'or above',identityVerifiedAt:time(observation.observedAt),metadataReceivedAt:record.receivedAt}:null;
+  }
+  function readNetwork(observation,payload,at=Date.now(),M=root.Market){
+    const unavailable=reason=>({status:'unavailable',reason});
+    if(payload?.status!=='fresh'||!Array.isArray(payload.records)||payload.records.length!==2)return unavailable('network_payload_invalid');
+    const records=payload.records.map(sanitizeRecord),event=records.find(record=>record?.type==='event'),record=records.find(record=>record?.type==='quote');
+    const binding=matchNetworkIdentity(observation,event,at,M);
+    if(!binding||!record)return unavailable('network_identity_unverified');
+    const {contract}=binding,book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
+    const start=Date.parse(observation.window.start),end=Date.parse(observation.window.end);
+    if(book.instrumentId!==contract.id||book.symbol!==contract.symbol||book.state!=='active')return unavailable('quote_identity_or_state');
+    if(!(updated>=start&&updated<end&&updated<=received&&received<=at&&at-updated<5000&&at-received<5000))return unavailable('quote_stale');
+    if(['YES','NO'].some(side=>book.book[side].bid===null||book.book[side].ask===null))return unavailable('book_incomplete');
+    const readAt=new Date(at).toISOString(),evidence={kind:'companion-public-book',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,
+      eventId:binding.event.id,instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,
+      identityVerifiedAt:binding.identityVerifiedAt,metadataReceivedAt:binding.metadataReceivedAt,validatedAt:readAt,
+      bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp};
+    return {status:'verified',pairs:['YES','NO'].map(side=>({side,threshold:observation.terms.threshold,condition:binding.condition,
+      bid:book.book[side].bid,ask:book.book[side].ask,observedAt:book.updatedAt,provenance:'companion-public-book',thresholdProvenance:'About'})),
+      sourceHealth:{lastReadAt:readAt,lastSourceUpdateAt:book.updatedAt,sourceStatus:'fresh'},evidence,exchangeContractId:contract.id,
+      book:JSON.parse(JSON.stringify(book.book))};
+  }
   function createCache({now=Date.now,market=()=>root.Market}={}){
     const events=new Map(),books=new Map();
     let corroboration=null,lastReadAt=null;
@@ -190,7 +234,7 @@
     win.postMessage({channel:CHANNEL,type:'ready'},'https://robinhood.com');
     return {read:cache.read,clear:cache.clear,stop(){win.removeEventListener('message',receive);cache.clear();}};
   }
-  const api={CHANNEL,classifyRequest,sanitizeResponse,sanitizeRecord,createCache,createReceiver};
+  const api={CHANNEL,classifyRequest,sanitizeResponse,sanitizeRecord,matchNetworkIdentity,readNetwork,createCache,createReceiver};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   else{
     root.PublicQuoteFeed=Object.freeze(api);

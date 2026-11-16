@@ -15,9 +15,18 @@ test('restart preserves settings, activity, coverage and stays stopped',async()=
  assert.equal((await a.tick()).status,'forecast_recorded');a.control({action:'stop',commandId:3});
  const b=make(db,f), status=b.status();assert.equal(status.running,false);assert.equal(status.requestInFlight,false);
  assert.equal(status.calls,4);assert.equal(status.discarded,1);assert.equal(status.reportedCost,.251);
- assert.deepEqual(status.settings,{...initial.settings,roundLimit:0});assert.equal(status.persistence.coverageStartedAt,initial.coverageStartedAt);
+ assert.deepEqual(status.settings,{...initial.settings,roundLimit:0,decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}});assert.equal(status.persistence.coverageStartedAt,initial.coverageStartedAt);
  assert.equal(status.persistence.priorCoverage,'unknown');assert.equal((await b.tick()).status,'not_started');
  assert.doesNotMatch(JSON.stringify(db.value()),/synthetic-key|forecast|position|captureToken/);
+});
+test('version-three settings migrate to unknown costs and version-four assumptions persist without resuming',()=>{
+ const prior={...initial,version:3,settings:{...initial.settings,roundLimit:0},analysisSession:{phase:'idle',anchorStart:null,firstPartial:false}};
+ const db=fake(prior),s=make(db);
+ assert.deepEqual(s.status().settings.decisionCosts,{runningCostPerRoundCents:null,settlementFeeCents:null});
+ s.updateSettings({...s.status().settings,decisionCosts:{runningCostPerRoundCents:2.5,settlementFeeCents:0}});
+ assert.equal(db.value().version,4);
+ const restored=make(db);assert.deepEqual(restored.status().settings.decisionCosts,{runningCostPerRoundCents:2.5,settlementFeeCents:0});
+ assert.equal(restored.status().running,false);assert.equal(restored.status().lastForecast,null);
 });
 test('failed and discarded calls and returned cost survive restart',async()=>{
  const db=fake(initial),f=fixture();let resolve;const s=make(db,f,()=>new Promise(done=>resolve=done));start(s);

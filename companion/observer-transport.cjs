@@ -2,6 +2,15 @@
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
 
+function captureDiagnostics(value) {
+  if (!value || typeof value!=='object' || Array.isArray(value)) return null;
+  const results=['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete',
+    'coalesced','inactive','context_invalidated','unavailable','timeout'];
+  const sources=['fresh','stale','missing','unknown'],pairs=['paired','incomplete','stale','skewed','unavailable'];
+  return Object.fromEntries(Object.entries({eventResult:results,spotResult:results,eventSource:sources,spotSource:sources,pairStatus:pairs})
+    .map(([key,allowed])=>[key,allowed.includes(value[key])?value[key]:key.endsWith('Source')?'unknown':'unavailable']));
+}
+
 function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
   const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
   let client=null, generation=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
@@ -28,7 +37,7 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
   });
   sockets.on('connection', connection => {
     client?.terminate();
-    client=connection; generation=randomUUID(); cycleId=0; pending=null;issued.clear();
+    client=connection; generation=randomUUID(); cycleId=0; pending=null;lastReceipt=null;issued.clear();
     if (timer) clearInterval(timer);
     timer=setInterval(sendCycle,intervalMs); timer.unref?.();
     connection.on('message', bytes => {
@@ -37,7 +46,8 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
         const value=JSON.parse(bytes.toString());
         if (value.type!=='cycle'||value.generation!==generation||value.cycleId!==pending?.id
           ||typeof value.status!=='string'||! /^[a-z_]{1,40}$/.test(value.status)) return;
-        lastReceipt={at:new Date(now()).toISOString(),cycleId:value.cycleId,status:value.status}; pending=null;
+        const diagnostics=captureDiagnostics(value.diagnostics);
+        lastReceipt={at:new Date(now()).toISOString(),cycleId:value.cycleId,status:value.status,...(diagnostics?{diagnostics}:{})}; pending=null;
       } catch {connection.close(1008,'Invalid observer message');}
     });
     connection.on('error',()=>{});
