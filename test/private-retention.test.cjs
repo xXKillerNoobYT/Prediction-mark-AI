@@ -143,6 +143,32 @@ test('a held previous-round position remains summarized after its entry order is
   assert.doesNotMatch(JSON.stringify(f.forwarded),/fixture-private-position/);
 });
 
+test('eleven unresolved private records cannot silently evict an old unknown order at the retention bound',async t=>{
+  const f=harness(t);
+  for(let index=0;index<12;index++){
+    const key='unresolved-'+index;f.setRound(key);f.setReply(replyFixture({roundKey:key,order:{kind:'UNKNOWN',result:{id:'private-'+index}}}));
+    const read=await f.invoke('READ');
+    if(index>0)assert.ok(read.snapshot.previousRounds.some(item=>item.roundKey==='unresolved-0'));
+    if(index===11)assert.ok(read.snapshot.previousRounds.some(item=>item.status==='capacity_blocked'));
+  }
+  f.setRound('new-flat');f.setReply(replyFixture({roundKey:'new-flat'}));const read=await f.invoke('READ');
+  assert.ok(read.snapshot.previousRounds.some(item=>item.roundKey==='unresolved-0'));
+  assert.ok(read.snapshot.previousRounds.some(item=>item.roundKey==='unresolved-11'),'the first overflow evidence is retained in RAM');
+  const before=manualMessages(f).length;
+  for(const event of ['PREPARE','COMMIT','PREPARE_CANCEL'])assert.equal((await f.invoke(event)).order.reason,'private_history_capacity');
+  assert.equal(manualMessages(f).length,before);assert.doesNotMatch(JSON.stringify(read.snapshot.previousRounds),/private-\d/);
+});
+
+test('the retention bound prunes only known-flat terminal records and keeps unknown positions and pending quantities',async t=>{
+  const f=harness(t);
+  f.setReply(replyFixture({position:{state:'unknown'}}));await f.invoke('READ');
+  for(let index=0;index<20;index++){
+    const key='flat-'+index;f.setRound(key);f.setReply(replyFixture({roundKey:key}));const read=await f.invoke('READ');
+    assert.ok(read.snapshot.previousRounds.some(item=>item.roundKey===ROUND));
+    assert.ok(!read.snapshot.previousRounds.some(item=>item.status==='capacity_blocked'),'known-flat slots can make room without discarding the unknown position');
+  }
+});
+
 test('a lost COMMIT response retains its reserved review across page replacement until one matching new order is known terminal',async t=>{
   const f=harness(t),review={id:'synthetic-review',action:'BUY',side:'YES',quantity:1,limitCents:42};
   const matching={side:'YES',action:'BUY',quantity:1,limitCents:42,status:'FILLED'};

@@ -1,8 +1,10 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 const AutoSession=require('../extension/auto-session.js');
 const WorkflowSession=require('../extension/workflow-session.js');
+const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
+const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false}={}){
+function rig({workflowWrites=false,settlement=false}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true;const writes=[];
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const state={enabled:true,jevRunning:true,safetyState:'healthy',eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observationBinding:{...binding,eventTabId:1},
@@ -13,6 +15,22 @@ function rig({workflowWrites=false}={}){
     strength:8,scenarioEdgeCents:38,inputFingerprint:'input',inputAsOf:iso(T),expiresAt:iso(T+15000)};
   const provider={configured:true,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
     deadline:iso(T+3540000),limit:4,elapsedWindows:1}};
+  let proofReply=()=>({status:'unknown',reason:'settlement_pending'});const proofRequests=[];
+  if(settlement){
+    binding.sourceUrl='https://robinhood.com/events/btc-synthetic';
+    const sourceUrl=binding.sourceUrl,title='BTC 15 min · 8:00–8:15 PM EST';
+    const condition="If the simple average of the sixty seconds of CF Benchmarks' BRTI before 8:15 PM EST on Nov 15, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 8:00 PM EST on November 15, 2026, then the market resolves to Yes.";
+    const terms=Market.parseAbout('Will the price of Bitcoin be at or above the $100.00 target price? '+condition,title,null);
+    const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl);
+    const evidence={kind:'companion-public-book',sourceUrl,roundKey,eventId:'11111111-1111-4111-8111-111111111111',instrumentId:'22222222-2222-4222-8222-222222222222',symbol:'KXBTC15M-26NOV152015-15',
+      sourceUpdatedAt:iso(T-100),receivedAt:iso(T-50),validatedAt:iso(T),identityVerifiedAt:iso(T),metadataReceivedAt:iso(T-10),quoteState:'active'};
+    state.observation=Public.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(T),
+      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(T),lastSourceUpdateAt:iso(T-100)},pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:40,ask:42,
+        observedAt:iso(T-100),thresholdProvenance:'About',provenance:'companion-public-book',quoteEvidence:evidence}))});
+    Object.assign(binding,{roundKey,contractFingerprint:Public.contractFingerprint(state.observation)});
+    state.observationBinding={...binding,eventTabId:1};Object.assign(p,binding);
+    assert.ok(Proof.captureIdentity(state.observation,binding,T),'the fixture must supply real public original identity');
+  }
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
   const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
     tabs:{async get(){return {url:binding.sourceUrl};},async sendMessage(id,m){events.push(m);
@@ -25,10 +43,12 @@ function rig({workflowWrites=false}={}){
       if(m.event==='PAUSE')order={kind:'PAUSED',reason:'user_pause'};
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
-  const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,AbortSignal,setTimeout,clearTimeout,console,
+  const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
+    verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,setTimeout,clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>({YES:{status:'fresh'},NO:{status:'fresh'}})},
     Proposals:{build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
     fetch:async(url,options)=>{
+      if(url.endsWith('/public-settlement')){const body=JSON.parse(options.body);proofRequests.push(body);return new Response(JSON.stringify(await proofReply(body)));}
       if(options.method){
         assert.equal(workflowWrites,true,'automatic inspection never writes to companion');
         const body=JSON.parse(options.body);writes.push({url,body});
@@ -49,7 +69,14 @@ function rig({workflowWrites=false}={}){
   const invoke=(message,sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'})=>new Promise(resolve=>{
     if(!listener(message,sender,resolve))resolve(null);
   });
-  return {invoke,limits,events,writes,provider,account,state,proposal:p,changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,
+  return {invoke,limits,events,writes,provider,account,state,proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
+    terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
+      observedAt:iso(now),resolutionTime:identity.window.end,settlementTime:identity.window.end,value:'100.00',winner:'YES',source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'}};},
+    nextCycle:()=>{now=T+840000;Object.assign(binding,{roundKey:'next-round'});account.observedAt=iso(now);account.position={state:'none'};
+      Object.assign(state.observation,{roundKey:'next-round',window:{start:iso(now),end:iso(now+900000)}});state.observationBinding.roundKey='next-round';
+      provider.analysisSession.elapsedWindows=2;provider.runningCostEstimate={status:'assumed',value:2,roundStart:iso(now),asOf:iso(now)};
+      Object.assign(p,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(now),expiresAt:iso(now+15000)});},
+    retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,
     tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context)};
 }
 test('trusted explicit arm reads separate current entry gate and background ticks use one verified commit',async()=>{
@@ -59,6 +86,89 @@ test('trusted explicit arm reads separate current entry gate and background tick
   await Promise.all([r.tick(),r.tick()]);assert.equal(r.events.filter(x=>x.event==='COMMIT').length,1);
   assert.ok(r.reads().entryReads>=3);assert.equal(r.status().progress.spentCents,46);
   assert.ok(r.events.every((e,i,a)=>i===0||e.commandId>a[i-1].commandId));
+});
+
+test('holding through official settlement waits without stopping and enters the next cycle only after fresh proof and forecast',async()=>{
+  const r=rig({workflowWrites:true,settlement:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+  await r.tick();assert.equal(r.account.position.state,'held');assert.equal(r.status().progress.spentCents,46);
+  const originalKey=r.account.binding.roundKey;
+  r.nextCycle();r.provider.lastForecast=null;
+  await r.tick();await new Promise(setImmediate);
+  assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'settlement_pending');
+  assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'running');
+  assert.equal(r.proofRequests.length,1);assert.deepEqual(Object.keys(r.proofRequests[0]),['identity']);
+  assert.doesNotMatch(JSON.stringify(r.proofRequests),/quantity|position|balance|documentId|collectorCommandId|contractFingerprint/);
+  r.proofReply(body=>r.terminalReply(body));r.advance(5000);r.account.observedAt=iso(T+845000);
+  await r.tick();await new Promise(setImmediate);
+  await r.tick();assert.equal(r.status().reason,'settlement_forecast_wait');assert.equal(r.status().progress.spentCents,46);
+  const old=r.retained().find(item=>item.roundKey===originalKey);
+  assert.equal(old.position.state,'held');assert.equal(old.order.kind,'FILLED');assert.equal(old.terminalContractProof.status,'settled');
+  r.provider.lastForecast={};await r.tick();
+  assert.equal(r.events.filter(event=>event.event==='COMMIT').length,2);assert.equal(r.status().progress.spentCents,92);
+  assert.equal(r.writes.filter(write=>write.body.action==='start').length,1);assert.equal(r.writes.some(write=>write.body.action==='stop'),false);
+});
+
+async function heldRollover(){
+  const r=rig({workflowWrites:true,settlement:true});
+  await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});await r.tick();r.nextCycle();return r;
+}
+test('settlement lookup coalesces repeated reads and preserves current context freshness during a slow public request',async()=>{
+  const r=await heldRollover();let release;
+  r.proofReply(body=>new Promise(resolve=>{release=()=>resolve(r.terminalReply(body));}));
+  await r.tick();for(let i=0;i<5;i++)await r.tick();
+  assert.equal(r.proofRequests.length,1);assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'settlement_pending');
+  assert.equal(r.status().progress.spentCents,46);assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
+  release();await new Promise(setImmediate);r.account.orders.state='unknown';await r.tick();
+  assert.equal(r.status().state,'paused');assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
+});
+test('late settlement replies after Stop, same-quarter reactivation, deadline, source generation or old-slot changes cannot clear held audit',async()=>{
+  for(const change of ['stop','reactivate','deadline','source','slot','clock']){
+    const r=await heldRollover();let release;
+    const old=r.retained().find(item=>item.position.state==='held');
+    r.proofReply(body=>new Promise(resolve=>{const response=r.terminalReply(body);release=()=>resolve(response);}));
+    await r.tick();assert.equal(r.proofRequests.length,1);
+    if(change==='stop'||change==='reactivate')await r.invoke({type:'WORKFLOW_STOP'});
+    if(change==='reactivate'){
+      r.provider.running=true;r.provider.lastForecast={};
+      await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});
+    }
+    if(change==='deadline')r.advance(4000000);
+    if(change==='source'){r.state.collectorCommandId++;r.state.collectorReadyCommandId=r.state.collectorCommandId;}
+    if(change==='slot'){old.version++;old.order={kind:'UNKNOWN'};}
+    if(change==='clock')r.advance(-1);
+    release();await new Promise(setImmediate);
+    assert.equal(old.terminalContractProof,undefined,change);assert.equal(old.position.state,'held',change);
+    assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1,change);
+  }
+});
+test('official proof never absorbs uncertain old orders or unverified original public identities',async()=>{
+  for(const fault of ['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED','pendingQuantity','missingIdentity']){
+    const r=await heldRollover(),old=r.retained().find(item=>item.position.state==='held');
+    if(fault==='pendingQuantity')old.orders.pendingEntryQuantity=1;
+    else if(fault==='missingIdentity')delete old.publicIdentity;
+    else old.order={kind:fault};
+    r.proofReply(body=>r.terminalReply(body));await r.tick();await new Promise(setImmediate);
+    assert.equal(r.proofRequests.length,0,fault);assert.equal(r.status().state,'paused',fault);
+    assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1,fault);
+    assert.equal(old.position.state,'held');assert.equal(old.terminalContractProof,undefined);
+  }
+});
+test('bad, stale or unavailable public proof stays a recoverable wait while a known-idle external holding can be terminal',async()=>{
+  const r=await heldRollover(),old=r.retained().find(item=>item.position.state==='held');old.order={kind:'IDLE'};
+  for(const fault of ['identity','winner','stale','busy']){
+    r.proofReply(body=>{const response=r.terminalReply(body);
+      if(fault==='identity')response.identity.instrumentId='33333333-3333-4333-8333-333333333333';
+      if(fault==='winner')response.proof.winner='NO';
+      if(fault==='stale')response.proof.observedAt=iso(T+835000);
+      return fault==='busy'?{status:'unknown',reason:'reader_busy'}:response;
+    });
+    old.proofNextAt=0;await r.tick();await new Promise(setImmediate);
+    assert.equal(r.status().state,'armed',fault);assert.equal(r.status().reason,'settlement_pending',fault);assert.equal(old.terminalContractProof,undefined,fault);
+  }
+  r.proofReply(body=>r.terminalReply(body));old.proofNextAt=0;await r.tick();await new Promise(setImmediate);
+  assert.equal(old.terminalContractProof.status,'settled');assert.equal(old.order.kind,'IDLE');assert.equal(old.position.state,'held');
+  await r.tick();assert.equal(r.events.filter(event=>event.event==='COMMIT').length,2);
 });
 test('only trusted explicit workflow start starts Jev and manual mode never arms automation',async()=>{
   const r=rig({workflowWrites:true});

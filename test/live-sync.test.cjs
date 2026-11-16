@@ -219,6 +219,31 @@ test('private owned-tab bridge returns RAM snapshots without storage writes or l
   assert.equal(writes.length,0);assert.equal(requests.length,0);assert.doesNotMatch(JSON.stringify(messages),/synthetic-private-canary/);
 });
 
+test('native FILLED and UNKNOWN receipts never wait on or fail with optional post-reply public metadata',async()=>{
+  for(const kind of ['FILLED','UNKNOWN'])for(const failure of ['reject','never_resolve']){
+    let listener,nativeReplied=false;const writes=[],requests=[];
+    const receipt={order:{kind,result:{id:'synthetic-native-receipt',status:kind}},status:{kind:'OFF'},snapshot:{observedAt:new Date().toISOString(),
+      binding:{roundKey:'synthetic-round',documentId:'synthetic-native',sourceUrl:'https://robinhood.com/events/btc-native'},
+      orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0,items:[]},position:{state:'held',side:'YES',quantity:1}}};
+    const chrome={storage:{local:{async get(keys){
+      if(nativeReplied)return failure==='reject'?Promise.reject(Error('synthetic metadata unavailable')):new Promise(()=>{});
+      assert.ok(Array.isArray(keys),'initial binding/metadata are one bounded existing array read');
+      return {eventTabId:1,enabled:true,observation:undefined};
+    },async set(value){writes.push(value);}}},tabs:{async get(){return {url:receipt.snapshot.binding.sourceUrl};},async sendMessage(){nativeReplied=true;return structuredClone(receipt);}},
+      runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
+    const context=vm.createContext({chrome,Date,setTimeout,clearTimeout,PublicSettlementProof:require('../extension/public-settlement-proof.js'),
+      fetch:async(...args)=>{requests.push(args);throw Error('unexpected HTTP');}});
+    vm.runInContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),context);
+    let timer;
+    const value=await Promise.race([new Promise(resolve=>listener({type:'privateTicket',event:'READ'},
+      {id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve)),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('native reply blocked on optional metadata')),100);})]).finally(()=>clearTimeout(timer));
+    assert.equal(value.order.kind,kind);assert.equal(value.snapshot.position.state,'held');
+    const retained=vm.runInContext('privateRounds.get("synthetic-round")',context);
+    assert.equal(retained.order.kind,kind);assert.equal(retained.publicIdentity,undefined,'missing original public metadata cannot create settlement authority');
+    assert.deepEqual(writes,[]);assert.deepEqual(requests,[]);
+  }
+});
+
 
 test('changed quantity-policy revision pauses Live Sync even when a refreshed proposal keeps the same quantity',()=>{
   const S=require('../extension/order-sizing.js'),r=rig();

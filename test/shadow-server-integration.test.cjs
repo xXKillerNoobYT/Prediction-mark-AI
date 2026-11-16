@@ -25,14 +25,14 @@ function virtualResearchServer(changedFile=null){
   return {...context.module.exports,reads};
 }
 
-async function fixture(t,{fail=false}={}){
+async function fixture(t,{fail=false,readSettlement=null,now=Date.now}={}){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'shadow-integration-'));
   const extensionId='c'.repeat(32),origin='chrome-extension://'+extensionId;
   const observed=[],calls={provider:0,settlement:0,ledgerClosed:0,readerClosed:0};
   const summary={version:1,mode:'shadow',status:'waiting',policy:{label:'Reference policy'},metrics:{netAfterAllCostsCents:null},rounds:[]};
-  const server=createServer({extensionId,logFile:path.join(directory,'public.jsonl'),healthIntervalMs:20,
+  const server=createServer({extensionId,logFile:path.join(directory,'public.jsonl'),healthIntervalMs:20,now,
     fetchImpl:async()=>{calls.provider++;throw Error('unexpected provider request');},
-    settlementReaderFactory:()=>({read:async()=>{calls.settlement++;throw Error('unexpected settlement request');},close(){calls.readerClosed++;}}),
+    settlementReaderFactory:()=>({read:async identity=>{calls.settlement++;if(readSettlement)return readSettlement(identity);throw Error('unexpected settlement request');},close(){calls.readerClosed++;}}),
     shadowLedgerFactory:({filePath})=>{
       assert.equal(filePath,path.join(directory,'public.jsonl.shadow.jsonl'));
       return {observe(input){if(fail)throw Error('private-error-canary');observed.push(input);},
@@ -47,9 +47,29 @@ async function fixture(t,{fail=false}={}){
     fs.rmSync(directory,{recursive:true,force:true});
   });
   const get=(route,otherOrigin=origin)=>fetch(base+route,{headers:{Origin:otherOrigin,Connection:'close'}});
-  const post=(route,body)=>fetch(base+route,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)});
+  const post=(route,body,otherOrigin=origin)=>fetch(base+route,{method:'POST',headers:{Origin:otherOrigin,'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)});
   return {get,post,observed,calls};
 }
+
+test('terminal proof bridge accepts only the original public identity and returns no account or trading mutations',async t=>{
+  const now=Date.parse('2026-11-14T23:45:10Z'),start='2026-11-14T23:30:00.000Z',end='2026-11-14T23:45:00.000Z';
+  const condition="If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const identity={sourceUrl:'https://robinhood.com/events/btc-original-contract',eventId:'11111111-1111-4111-8111-111111111111',instrumentId:'22222222-2222-4222-8222-222222222222',
+    symbol:'KXBTC15M-26NOV141845-45',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start,end},threshold:'100.00',condition};
+  const fingerprint=require('../companion/public-settlement.cjs').sanitizeIdentity(identity).fingerprint;
+  let reply={status:'unknown',reason:'reader_busy'};const inputs=[];
+  const f=await fixture(t,{now:()=>now,readSettlement:input=>{inputs.push(input);return reply;}});
+  for(const invalid of [{identity,quantity:1},{identity:{...identity,position:{state:'held'}}},{identity:{...identity,threshold:'100'}},{identity:{...identity,window:{start,end,private:'canary'}}}])
+    assert.equal((await f.post('/public-settlement',invalid)).status,400);
+  assert.equal((await f.post('/public-settlement',{identity},'https://foreign.example')).status,403);assert.equal(f.calls.settlement,0);
+  assert.deepEqual(await f.post('/public-settlement',{identity}).then(r=>r.json()),{status:'unknown',reason:'reader_busy',identityFingerprint:fingerprint});
+  reply={status:'settled',reason:null,identityFingerprint:fingerprint,observedAt:new Date(now).toISOString(),resolutionTime:end,settlementTime:end,value:'100.00',winner:'YES',
+    source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'};
+  const value=await f.post('/public-settlement',{identity}).then(r=>r.json());assert.equal(value.status,'settled');assert.equal(value.proof.reason,undefined);
+  assert.deepEqual(inputs,[identity,identity]);assert.doesNotMatch(JSON.stringify(value),/quantity|position|balance|cash|filled|orderId/);
+  reply={...reply,value:'99.99'};assert.equal((await f.post('/public-settlement',{identity}).then(r=>r.json())).status,'unknown','a wrong winner is not official terminal proof');
+  const provider=await f.get('/provider/status').then(r=>r.json());assert.equal(provider.running,false);assert.equal(provider.calls,0);assert.equal(f.calls.provider,0);
+});
 
 test('shadow status/export are read-only, reject foreign origins and cannot activate recommendations',async t=>{
   const f=await fixture(t);

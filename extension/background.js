@@ -1,5 +1,5 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js');
 chrome.runtime.onInstalled?.addListener(()=>{
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
@@ -36,6 +36,9 @@ let lastPanelCollection = -Infinity;
 const privateRequests=new Set();
 let privateRelaySequence=0;
 const privateRounds=new Map();
+const terminalPrivateAudit=[];
+let privateOverflow=null,privateCapacityBlocked=false,settlementAuthority=0,settlementFlight=null;
+function revokeSettlementAuthority(){settlementAuthority++;settlementFlight?.controller.abort();}
 let automaticSequence=0,automaticRead=null,automaticReadAt=0;
 const automaticRequest=(event,proposal,extra={})=>requestPrivate({type:'privateTicket',event,proposal,...extra,
   commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)});
@@ -72,6 +75,12 @@ async function automaticContext(statusOnly=false){
       jevRunning:provider.running,entry:entry.roundKey===o?.roundKey?entry:null,privateContext,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
       orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline,runningCostEstimate,settlementFeeCents},at);
     const waitingForNextCycle=!reason&&workflow?.waitingForNextCycle(provider,o,privateContext)===true;
+    const settlementContextReady=!reason&&privateContext?.position?.state==='none'&&knownOrdersClear(privateContext?.orders)
+      &&!unresolvedOrder(privateReply?.order)&&privateContext?.binding?.roundKey===o?.roundKey
+      &&Number.isFinite(Date.parse(privateContext?.observedAt))&&at>=Date.parse(privateContext.observedAt)&&at-Date.parse(privateContext.observedAt)<5000;
+    const priors=privateContext?.previousRounds||[];
+    const settlementWait=settlementContextReady&&priors.length>0&&priors.every(item=>item.status==='settlement_pending'&&item.identityVerified===true);
+    if(settlementWait)reason='settlement_pending';
     if(!reason&&!proposals.current&&!waitingForNextCycle)reason='forecast_unavailable_or_changed';
     if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
     if(!reason&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
@@ -83,7 +92,8 @@ async function automaticContext(statusOnly=false){
       sessionId:session?.anchorStart,roundKey:o?.roundKey,roundEnd:o?.window?.end,
       sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,runningCostEstimate,settlementFeeCents,
       sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle?[]:Object.values(proposals.sides).flat(),privateReply,waitingForNextCycle,
-      workflowCycle:workflow?.cycleStatus(o?.roundKey)};
+      workflowCycle:workflow?.cycleStatus(o?.roundKey),settlementContextReady,settlementWait};
+    if(settlementWait)queueSettlementProof(value,latest);
     automaticRead=value;automaticReadAt=at;return value;
   }catch{automaticRead={ready:false,reason:'automatic_context_unavailable'};automaticReadAt=Date.now();return automaticRead;}
 }
@@ -144,14 +154,33 @@ const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:wor
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
     if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
-    ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state))
-    autoSession?.disarm('settings_or_session_changed');
+    ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state)){
+    revokeSettlementAuthority();autoSession?.disarm('settings_or_session_changed');
+  }
 });
 const unresolvedOrder=order=>['SUBMITTING','UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(order?.kind);
-function retainPrivateReply(value,commandId){
+const knownOrderKinds=new Set(['IDLE','PAUSED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']);
+function knownOrdersClear(orders){return orders?.state==='known'
+  &&['submissionPendingQuantity','pendingEntryQuantity','pendingCloseQuantity'].every(key=>orders[key]===0)
+  &&(orders.items||[]).every(item=>['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.status));}
+function heldCanSettle(item){return item?.position?.state==='held'&&Number.isSafeInteger(item.position.quantity)&&item.position.quantity>0
+  &&knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)&&!!item.publicIdentity&&!item.publicIdentityConflict;}
+function privateBlockers(key){
+  const prior=[...privateRounds.values(),...(privateOverflow?[privateOverflow]:[])].filter(item=>item.roundKey!==key
+    &&(unresolvedOrder(item.order)||!knownOrdersClear(item.orders)||!['none','held'].includes(item.position?.state)
+      ||item.position?.state==='held'&&!item.terminalContractProof));
+  const result=prior.map(item=>heldCanSettle(item)&&!item.terminalContractProof
+    ?{roundKey:item.roundKey,status:'settlement_pending',orderKind:item.order.kind,identityVerified:true}
+    :{roundKey:item.roundKey,status:'unresolved',orderKind:item.order?.kind||'UNKNOWN'});
+  if(privateCapacityBlocked)result.push({roundKey:key,status:'capacity_blocked',orderKind:'UNKNOWN'});
+  return result;
+}
+function safeToArchive(item){return knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)
+  &&(item.position?.state==='none'||heldCanSettle(item)&&!!item.terminalContractProof);}
+function retainPrivateReply(value,commandId,observation){
   const snapshot=value?.snapshot,key=snapshot?.binding?.roundKey;
   if(!key)return value;
-  const previous=privateRounds.get(key);
+  const previous=privateRounds.get(key)||(privateOverflow?.roundKey===key?privateOverflow:null);
   if(previous&&commandId<previous.commandId)return {order:previous.order,status:value.status};
   if(previous&&unresolvedOrder(previous.order)&&(previous.documentId!==snapshot.binding.documentId||previous.order.reason==='previous_document_submission_unresolved')){
     const knownId=previous.order.result?.id,review=previous.order.review;
@@ -164,12 +193,59 @@ function retainPrivateReply(value,commandId){
       :{...previous.order,kind:receipt&&['PENDING','PARTIALLY_FILLED'].includes(receipt.status)?receipt.status:'UNKNOWN',
         ...(receipt?{result:receipt}:{}),reason:'previous_document_submission_unresolved'}};
   }
-  privateRounds.set(key,{documentId:snapshot.binding.documentId,order:value.order||previous?.order,
-    position:snapshot.position,roundKey:key,commandId,orderIds:unresolvedOrder(previous?.order)?previous.orderIds:(snapshot.orders?.items||[]).map(item=>item.id).filter(Boolean)});
-  if(privateRounds.size>11)privateRounds.delete(privateRounds.keys().next().value);
-  const prior=[...privateRounds.values()].filter(item=>item.roundKey!==key&&(unresolvedOrder(item.order)||item.position?.state==='held'))
-    .map(item=>({roundKey:item.roundKey,status:'unresolved',orderKind:item.order?.kind||'UNKNOWN'}));
-  return {...value,snapshot:{...snapshot,previousRounds:prior}};
+  const identity=globalThis.PublicSettlementProof?.captureIdentity(observation,snapshot.binding,Date.now());
+  const signature=JSON.stringify([snapshot.binding,value.order||previous?.order,snapshot.position,snapshot.orders]);
+  const item=previous||{roundKey:key,version:0,proofNextAt:0};
+  if(item.signature!==signature){item.version++;item.signature=signature;}
+  Object.assign(item,{documentId:snapshot.binding.documentId,order:value.order||previous?.order,orders:snapshot.orders,
+    position:snapshot.position,commandId,observedAt:snapshot.observedAt,orderIds:unresolvedOrder(previous?.order)?previous.orderIds:(snapshot.orders?.items||[]).map(order=>order.id).filter(Boolean)});
+  if(identity){
+    if(item.publicIdentity&&JSON.stringify(item.publicIdentity)!==JSON.stringify(identity))item.publicIdentityConflict=true;
+    else if(!item.publicIdentity)item.publicIdentity=identity;
+  }
+  if(!privateRounds.has(key)&&privateRounds.size>=11){
+    const safe=[...privateRounds.values()].find(old=>old.roundKey!==key&&safeToArchive(old));
+    if(safe){privateRounds.delete(safe.roundKey);if(safe.position?.state==='held'){terminalPrivateAudit.push(safe);if(terminalPrivateAudit.length>11)terminalPrivateAudit.shift();}}
+  }
+  if(privateRounds.has(key)||privateRounds.size<11){privateRounds.set(key,item);if(privateOverflow===item)privateOverflow=null;}
+  else if(!privateOverflow||privateOverflow===item)privateOverflow=item;
+  privateCapacityBlocked=!!privateOverflow;
+  return {...value,snapshot:{...snapshot,previousRounds:privateBlockers(key)}};
+}
+function queueSettlementProof(context,state){
+  if(settlementFlight||!globalThis.PublicSettlementProof||!['armed','submitting'].includes(autoSession?.status().state))return;
+  const at=Date.now(),item=[...privateRounds.values()].find(old=>old.roundKey!==context.roundKey&&heldCanSettle(old)
+    &&!old.terminalContractProof&&at>=old.proofNextAt&&at>=Date.parse(old.publicIdentity.window.end));
+  if(!item)return;
+  const identity=item.publicIdentity,version=item.version,authority=settlementAuthority,epoch=connectionEpoch,sourceGeneration=connectionGeneration;
+  const controller=new AbortController(),flight={controller};settlementFlight=flight;item.proofNextAt=at+5000;
+  const timer=setTimeout(()=>controller.abort(),2000);
+  void (async()=>{
+    try{
+      const response=await fetch('http://127.0.0.1:8765/public-settlement',{method:'POST',credentials:'omit',redirect:'error',
+        headers:{'Content-Type':'application/json','X-Market-Observer':'1'},body:JSON.stringify({identity}),signal:controller.signal});
+      if(!response.ok)return;
+      const body=await response.text();if(body.length>8192)return;
+      const proof=await PublicSettlementProof.verifyTerminalProof(identity,JSON.parse(body),Date.now());if(!proof)return;
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','jevRunning','safetyState']);
+      const now=Date.now(),status=autoSession?.status(),end=Date.parse(context.sessionDeadline);
+      if(now<at||now-Date.parse(proof.observedAt)>=5000||now<Date.parse(proof.observedAt)||controller.signal.aborted
+        ||authority!==settlementAuthority||epoch!==connectionEpoch||sourceGeneration!==connectionGeneration
+        ||privateRounds.get(item.roundKey)!==item||item.version!==version
+        ||item.publicIdentity!==identity||!heldCanSettle(item)||!['armed','submitting'].includes(status?.state)
+        ||automaticRead?.settlementContextReady!==true||automaticRead.sessionId!==context.sessionId
+        ||automaticRead.sessionDeadline!==context.sessionDeadline||automaticRead.roundLimit!==context.roundLimit
+        ||now<automaticReadAt||now-automaticReadAt>=3000
+        ||workflow?.status().state!=='running'&&workflow?.status().state!=='stopped'
+        ||latest.enabled!==true||latest.jevRunning!==true||latest.safetyState!=='healthy'
+        ||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId
+        ||Number.isFinite(end)&&now>=end||context.roundLimit>0&&context.elapsedRounds>context.roundLimit)return;
+      item.terminalContractProof=proof;
+    }catch{}finally{
+      clearTimeout(timer);if(settlementFlight===flight)settlementFlight=null;
+      if(!item.terminalContractProof){item.proofFailures=Math.min(4,(item.proofFailures||0)+1);item.proofNextAt=Date.now()+Math.min(60000,5000*2**(item.proofFailures-1));}
+    }
+  })();
 }
 const observerInstanceId=globalThis.crypto?.randomUUID?.()||null;
 let observerSocket=null,connectionEpoch=0,pairedCollecting=false,pairOwner=null,connectionGeneration=null,lastSocketCycle=-1,observerRunCanRecover=false;
@@ -750,7 +826,7 @@ function requestPrivate(message){
     async function cancel(){
       if(record.submissionReserved){
         const previous=privateRounds.get(record.roundKey);
-        if(previous){previous.order={...previous.order,kind:'UNKNOWN',reason:'previous_document_submission_unresolved'};}
+        if(previous){previous.version++;previous.order={...previous.order,kind:'UNKNOWN',reason:'previous_document_submission_unresolved'};}
         return {order:previous?.order||{kind:'UNKNOWN',reason:'submission_response_lost'},status:{kind:'UNKNOWN',reason:'submission_response_lost'}};
       }
       if(record.tabId===null)return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};
@@ -760,11 +836,12 @@ function requestPrivate(message){
       }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
     }
     Promise.resolve().then(async()=>{
-      const state=await chrome.storage.local.get(['eventTabId','enabled']);
+      const state=await chrome.storage.local.get(['eventTabId','enabled','observation']);
       if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
-      record.tabId=state.eventTabId;
+      record.tabId=state.eventTabId;record.originalObservation=state.observation;
       if(['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event)){
         await workflow?.refresh();
+        if(privateCapacityBlocked)return {order:{kind:'PAUSED',reason:'private_history_capacity'},status:{kind:'PAUSED',reason:'private_history_capacity'}};
         const publicState=await chrome.storage.local.get('observation');
         const prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.reason==='previous_document_submission_unresolved')return {order:prior.order,status:{kind:'UNKNOWN',reason:prior.order.reason}};
@@ -783,13 +860,13 @@ function requestPrivate(message){
           if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
         }
         record.roundKey=publicState.observation.roundKey;record.submissionReserved=true;
-        prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
+        prior.version++;prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
       }
       return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
         commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),preparing?8500:manual?2500:1500);
     }).catch(cancel).then(async value=>{
       if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
-      const retained=retainPrivateReply(value,record.commandId);
+      const retained=retainPrivateReply(value,record.commandId,record.originalObservation);
       if(retained?.snapshot){
         void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
         void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});
@@ -802,6 +879,7 @@ function requestPrivate(message){
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
+    if(message.type==='WORKFLOW_STOP'||message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
     const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?workflow.start(message)
       :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
     task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
@@ -809,15 +887,15 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab
     &&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(sender.url||sender.tab.url||'')){
     chrome.storage.local.get('eventTabId').then(state=>{
-      if(state.eventTabId===sender.tab.id)autoSession?.disarm('manual_intervention');reply({status:'received'});
+      if(state.eventTabId===sender.tab.id){revokeSettlementAuthority();autoSession?.disarm('manual_intervention');}reply({status:'received'});
     });return true;
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['AUTO_STATUS','AUTO_ARM','AUTO_DISARM'].includes(message.type)){
-    if(message.type==='AUTO_DISARM'){autoSession?.disarm('user_disarmed');reply(automaticStatus());return false;}
+    if(message.type==='AUTO_DISARM'){revokeSettlementAuthority();autoSession?.disarm('user_disarmed');reply(automaticStatus());return false;}
     (async()=>{
       if(!autoSession)return automaticStatus();
-      if(message.type==='AUTO_ARM')await autoSession.arm(message.limits);
+      if(message.type==='AUTO_ARM'){revokeSettlementAuthority();await autoSession.arm(message.limits);}
       else if(!['armed','submitting'].includes(autoSession.status().state)
         &&(Date.now()-automaticReadAt>=1000||Date.now()<automaticReadAt))await automaticContext(true);
       return automaticStatus();
@@ -834,7 +912,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       const age=Date.now()-automaticReadAt;
       reply(age>=0&&age<5000&&automaticRead?.privateReply?automaticRead.privateReply:{status:{kind:'PAUSED',reason:'automatic_read_pending'}});return false;
     }
-    if(message.event!=='READ') autoSession?.disarm('manual_action');
+    if(message.event!=='READ'){revokeSettlementAuthority();autoSession?.disarm('manual_action');}
     Promise.resolve().then(()=>requestPrivate(message)).then(reply);return true;
   }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']

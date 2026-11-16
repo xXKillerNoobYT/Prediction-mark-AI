@@ -110,7 +110,8 @@
         if(mode==='auto'&&auto.recoveryPending){state='paused';recoveryPending=true;reason='source_recovery_wait';return status();}
         if(provider.safety?.ready!==true&&!provider.safety?.boundaryGrace&&!acquisitionWaiting)return stop('paused','source_or_safety_paused');
         if(recoveryPending){state='running';recoveryPending=false;}
-        reason=acquisitionWaiting?'source_recovery_wait':provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
+        reason=mode==='auto'&&auto.settlementWaiting===true?auto.reason:acquisitionWaiting?'source_recovery_wait'
+          :provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
         return status();
       }catch{if(token===generation)return stop('paused','workflow_status_unavailable');return status();}})();
       refreshTask=task;task.finally(()=>{if(refreshTask===task)refreshTask=null;});return task;

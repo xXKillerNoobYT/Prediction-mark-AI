@@ -16,7 +16,8 @@ const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.
 const {createPublicBtcReader}=require('./public-btc.cjs');
 const {createPublicBookReader}=require('./public-book.cjs');
 const {createShadowLedger}=require('./shadow-ledger.cjs');
-const {createPublicSettlementReader}=require('./public-settlement.cjs');
+const {createPublicSettlementReader,sanitizeIdentity}=require('./public-settlement.cjs');
+const SettlementProof=require('../extension/public-settlement-proof.js');
 const {createRunningCostEstimator}=require('./running-cost.cjs');
 const Research=require('./research-evaluation.cjs'),Review=require('../extension/research-review.js');
 const {planRecord}=require('./research-store.cjs');
@@ -26,7 +27,7 @@ const BUILD_VERSION=require('../package.json').version;
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book','/research/study'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book','/public-settlement','/research/study'];
 const researchHash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const sourceHash=files=>researchHash(files.map(file=>[file,fs.readFileSync(path.resolve(__dirname,file),'utf8')]));
 // Deliberately conservative public implementation identity, captured once at load.
@@ -42,6 +43,7 @@ const RESEARCH_RUNTIME=sourceHash([
   '../extension/estimate.js','../extension/export-data.js','../extension/live-sync.js','../extension/market.js','../extension/order-controller.js',
   '../extension/order-sizing.js','../extension/popup.js','../extension/proposals.js','../extension/public-quote-bridge.js',
   '../extension/public-quote-feed.js','../extension/public-quote-main.js','../extension/public-records.js','../extension/research-review.js',
+  '../extension/public-settlement-proof.js',
   '../extension/settings.js','../extension/ticket.js','../extension/workflow-session.js','../package.json','../package-lock.json',
 ]);
 const RESEARCH_CODE=Object.freeze(Object.fromEntries(['rule','input','cost','regime'].map(role=>[role,researchHash([role,RESEARCH_RUNTIME])])));
@@ -270,6 +272,21 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     req.on('end', async () => {
       try {
         const incoming = JSON.parse(body);
+        if(req.url==='/public-settlement'){
+          const fields=['sourceUrl','eventId','instrumentId','symbol','title','window','threshold','condition'];
+          if(!incoming||Object.keys(incoming).join(',')!=='identity'||!incoming.identity
+            ||Object.keys(incoming.identity).sort().join(',')!==[...fields].sort().join(',')
+            ||Object.keys(incoming.identity.window||{}).sort().join(',')!=='end,start')throw Error('invalid settlement identity');
+          const identity=sanitizeIdentity(incoming.identity);if(!identity)throw Error('invalid settlement identity');
+          const {fingerprint,...canonical}=identity;
+          if(fields.some(key=>key==='window'?JSON.stringify(canonical.window)!==JSON.stringify({start:incoming.identity.window.start,end:incoming.identity.window.end})
+            :canonical[key]!==incoming.identity[key]))throw Error('noncanonical settlement identity');
+          let result;try{result=await settlementReader.read(canonical);}catch{}
+          const receipt=await SettlementProof.verifyTerminalProof(canonical,{status:'settled',identity,proof:result},now());
+          if(receipt){const {reason,...proof}=receipt;return reply(200,{status:'settled',identity,proof});}
+          const allowed=new Set(['closed','identity_or_cutoff_unverified','reader_busy','settlement_unverified','response_invalid','response_too_large','request_timeout','request_failed']);
+          return reply(200,{status:'unknown',reason:allowed.has(result?.reason)?result.reason:'settlement_unverified',identityFingerprint:fingerprint});
+        }
         if(req.url==='/research/study'){
           if(!incoming||Object.keys(incoming).join(',')!=='action'||incoming.action!=='freeze')throw Error('invalid research study request');
           try{return reply(200,freezeResearchStudy());}catch{return reply(503,{status:'unavailable',reason:'research_archive_unavailable'});}

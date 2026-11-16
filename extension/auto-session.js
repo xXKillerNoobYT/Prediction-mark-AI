@@ -13,7 +13,7 @@
   const validLimits=A.validLimits;
   function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now}){
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
-    let recoveryPending=false;
+    let recoveryPending=false,settlementWaiting=false;
     let progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:0};
     const consumed=new Set();
     const cycles=new Map();
@@ -79,14 +79,22 @@
       session.roundKey=c.roundKey;session.roundEnd=c.roundEnd;session.binding=binding(c.privateReply.snapshot.binding);
       return null;
     }
+    function settlementWaitAllowed(c,allowCleared=false){
+      const s=c?.privateReply?.snapshot,prior=s?.previousRounds||[];
+      const awaiting=c?.settlementWait===true&&prior.length>0&&prior.every(value=>value.status==='settlement_pending'
+        &&value.identityVerified===true&&kinds.has(value.orderKind));
+      const cleared=allowCleared&&prior.length===0&&c?.reason==='forecast_unavailable_or_changed';
+      return c?.settlementContextReady===true&&s?.position?.state==='none'&&(awaiting||cleared);
+    }
     function status(context){
       if(context)lastContext=context;
-      return {state,reason,recoveryPending,canArm:!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(lastContext),
+      const armContext=settlementWaitAllowed(lastContext)?{...lastContext,ready:true}:lastContext;
+      return {state,reason,recoveryPending,settlementWaiting,canArm:!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(armContext),
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null};
     }
     function stop(next,why){
       const active=state==='armed'||state==='submitting',code=reasonCode(why);
-      generation++;recoveryPending=false;state=next;reason=code;
+      generation++;recoveryPending=false;settlementWaiting=false;state=next;reason=code;
       if(active)Promise.resolve().then(()=>request('PAUSE',undefined,{reason:code})).catch(()=>{});
       const completedGeneration=generation;
       if(active&&next==='completed')Promise.resolve().then(()=>{
@@ -116,7 +124,7 @@
       const token=++generation;let c;
       try{c=clone(await read());}catch{if(token===generation){state='paused';reason='context_unavailable';}return status();}
       if(token!==generation)return status();lastContext=c;
-      const failure=problem(c);if(failure){state='paused';reason=failure;return status();}
+      const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
       limits=requested;consumed.clear();lastClock=now();pending=null;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
@@ -124,7 +132,7 @@
         roundKey:c.roundKey,roundEnd:c.roundEnd,binding:binding(c.privateReply.snapshot.binding),
         deadline:Math.min(localDeadline,c.sessionDeadline===null?Infinity:Date.parse(c.sessionDeadline))};
       progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:c.elapsedRounds};
-      state='armed';reason=null;return status();
+      state='armed';settlementWaiting=wait;reason=wait?'settlement_pending':null;return status();
     }
     function eligible(p,c){
       const s=c.privateReply.snapshot;
@@ -178,8 +186,14 @@
           reason='rollover_wait';return status();
         }
         if(pending)return reconcilePending(c);
+        if(settlementWaitAllowed(c,settlementWaiting)){
+          const failure=armedProblem({...c,ready:true});if(failure)return stop('paused',failure);
+          if(recoveryPending){state='armed';recoveryPending=false;}
+          settlementWaiting=true;reason=c.settlementWait?'settlement_pending':'settlement_forecast_wait';return status();
+        }
         const failure=armedProblem(c);if(failure)return stop('paused',failure);
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
+        settlementWaiting=false;
         if(budgetComplete(c))return stop('completed','spending_limit_reached');
         if(c.waitingForNextCycle===true){
           if(c.privateReply.snapshot.position.state!=='none'||!c.workflowCycle?.entryAttempted||!c.workflowCycle?.closeAttempted)

@@ -97,6 +97,35 @@ test('same-session acquisition recovery preserves arming but cannot prepare or c
   f.proposal.id='fresh-after-recovery';f.context.proposals=[f.proposal];await f.engine.tick();assert.equal(f.commits().length,1);
 });
 
+test('confirmed old holdings wait for terminal proof and a new forecast without resetting Auto intent or expenses',async()=>{
+  const f=fixture();f.proposal.quantity=1;await f.engine.arm(LIMITS);await f.engine.tick();const before=f.engine.status();
+  f.advance(840000);const at=new Date(BASE+840000).toISOString();
+  Object.assign(f.context,{roundKey:'round-2',roundEnd:'2026-11-16T01:30:00.000Z',elapsedRounds:2,ready:false,reason:'settlement_pending',
+    settlementWait:true,settlementContextReady:true,proposals:[],runningCostEstimate:{status:'assumed',value:2,roundStart:at,asOf:at}});
+  Object.assign(f.context.privateReply.snapshot,{observedAt:at,position:{state:'none'},previousRounds:[{roundKey:'round-1',status:'settlement_pending',orderKind:'FILLED',identityVerified:true}]});
+  f.context.privateReply.snapshot.binding.roundKey='round-2';f.context.privateReply.order={kind:'IDLE'};
+  await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'settlement_pending');
+  assert.equal(f.engine.status().settlementWaiting,true);assert.equal(f.engine.status().progress.spentCents,before.progress.spentCents);assert.equal(f.commits().length,1);
+  f.context.privateReply.snapshot.previousRounds=[];Object.assign(f.context,{settlementWait:false,reason:'forecast_unavailable_or_changed'});
+  await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'settlement_forecast_wait');assert.equal(f.commits().length,1);
+  Object.assign(f.proposal,{id:'next-round-fresh',roundKey:'round-2',inputAsOf:at,expiresAt:new Date(BASE+850000).toISOString()});
+  Object.assign(f.context,{ready:true,reason:null,proposals:[f.proposal]});await f.engine.tick();
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().settlementWaiting,false);assert.equal(f.commits().length,2);
+  assert.equal(f.engine.status().progress.spentCents,92);assert.equal(f.engine.status().limits.roundLimit,before.limits.roundLimit);
+});
+
+test('settlement waiting never absorbs uncertain orders, changed sessions, Stop or an expired deadline',async()=>{
+  for(const fault of ['unknown','pending','partial','submitting','native_unknown','session','stop','deadline']){
+    const f=fixture();await f.engine.arm(LIMITS);Object.assign(f.context,{ready:false,reason:'settlement_pending',settlementWait:true,settlementContextReady:true});
+    f.context.privateReply.snapshot.previousRounds=[{roundKey:'previous',status:'settlement_pending',orderKind:'FILLED',identityVerified:true}];
+    if(['unknown','pending','partial','submitting'].includes(fault))f.context.privateReply.snapshot.previousRounds[0].orderKind={unknown:'UNKNOWN',pending:'PENDING',partial:'PARTIALLY_FILLED',submitting:'SUBMITTING'}[fault];
+    if(fault==='native_unknown')f.context.privateReply.snapshot.orders.state='unknown';
+    if(fault==='session')f.context.sessionId='new-session';if(fault==='stop')f.engine.disarm();
+    if(fault==='deadline')f.advance(3*60*60000);
+    await f.engine.tick();assert.notEqual(f.engine.status().state,'armed',fault);assert.equal(f.prepares().length,0,fault);
+  }
+});
+
 test('acquisition recovery cannot revive Stop or a new document and it expires at the session deadline',async()=>{
   for(const failure of ['stopped','document','expired']){
     const f=fixture();await f.engine.arm({...LIMITS,roundLimit:1});
