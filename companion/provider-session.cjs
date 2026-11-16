@@ -6,7 +6,7 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 
-function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true}) {
+function createProviderSession({getContext, appendForecast, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true}) {
   const readContext=settings=>{
     const packet=getContext(settings);
     return requireLive ? {...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
@@ -32,6 +32,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
   }
   let lastForecast = null;
+  let lastSafetyBlock=null;
   let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null;
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
@@ -69,6 +70,18 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   let captureGrant = null;
 
   function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  function enforceSafety() {
+    let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
+    if(!safety||safety.ready){lastSafetyBlock=null;return safety;}
+    const block=JSON.stringify([safety.state,safety.incidentId,safety.reasons]);
+    if(block!==lastSafetyBlock&&(running||lastForecast||controller)){cancel();lastSafetyBlock=block;}
+    lastForecast=null;
+    if(running){
+      if(safety.state==='syncing'&&safety.boundaryGrace)state='waiting_for_current_data';
+      else {running=false;state='safety_paused';}
+    }
+    return safety;
+  }
   function reconcileSession(packet) {
     const currentTime=now();
     if (analysisSession.phase==='waiting' && running && (packet?.current?.usable || freshResearchContext(packet,currentTime))) {
@@ -140,6 +153,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     return status();
   }
   function reconcileContext() {
+    enforceSafety();
     try { currentImage(readContext(settings)); }
     catch { if (image || captureGrant) { cancel(); imageReason = 'Current context unavailable; capture discarded'; } }
   }
@@ -172,6 +186,12 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   function control(body) {
     if (!['start', 'stop', 'disconnect'].includes(body.action)) throw Error('invalid control');
     if (!command(body)) return status();
+    if(body.action==='start'){
+      const safety=enforceSafety();
+      if(safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
+        cancel();running=false;lastForecast=null;state='safety_paused';return status();
+      }
+    }
     reconcileSession(null);
     if (body.action === 'start' && running) return status();
     if (body.action === 'start' && key && ['idle','completed'].includes(analysisSession.phase)) {
@@ -195,6 +215,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     return status();
   }
   function status() {
+    const safety=enforceSafety();
     let current = null;
     try { current = readContext(settings); } catch {}
     const sessionStatus = reconcileSession(current);
@@ -217,7 +238,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
     ];
-    return {configured:!!key, running, requestInFlight:busy, state, savedKey:{...savedKey}, settings:{...settings},
+    return {configured:!!key, running, requestInFlight:busy, state, safety, savedKey:{...savedKey}, settings:{...settings},
       calls, discarded, reportedCost:cost,
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
@@ -229,6 +250,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
       contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null};
   }
   async function tick() {
+    enforceSafety();
     if (!running || !key) return {status:'not_started'};
     if (busy) return {status:'busy'};
     const packet = readContext(settings);
@@ -264,6 +286,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     try {
       const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage);
       cost += result.cost;
+      enforceSafety();
       const current = readContext(settings);
       currentImage(current);
       if (token !== generation || !running || now() >= expiry || (!current.current.usable && !researchOnly)
@@ -295,6 +318,6 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
     }
   }
   reconcileSession(null);
-  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext};
+  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext,isRunning:()=>running};
 }
 module.exports = {createProviderSession};

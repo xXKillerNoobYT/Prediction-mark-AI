@@ -1,8 +1,9 @@
 (function(root){
   'use strict';
+  const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
   const key=b=>JSON.stringify([b?.tabId,b?.documentId,b?.collectorCommandId,b?.roundKey,b?.sourceUrl,b?.side,b?.mode,b?.mappingId,b?.threshold]);
   function create({read,write,now=Date.now}) {
-    let enabled=false,generation=0,state={kind:'OFF',reason:'disabled'},binding=null,lastAsOf=-Infinity,lastWrite=null,lastProposal=null,riskLimit=null,deadlineTimer=null;
+    let enabled=false,generation=0,state={kind:'OFF',reason:'disabled'},binding=null,lastAsOf=-Infinity,lastWrite=null,lastProposal=null,riskLimit=null,deadlineTimer=null,sizingFingerprint=null;
     function pause(reason){generation++;if(deadlineTimer!==null)clearTimeout(deadlineTimer);deadlineTimer=null;state={kind:enabled?'PAUSED':'OFF',reason};return status();}
     function status(){return {...state,generation};}
     function setEnabled(value){enabled=value===true;if(!enabled){binding=null;lastWrite=null;lastProposal=null;pause('disabled');}return status();}
@@ -13,7 +14,8 @@
         ||now()-Date.parse(currentQuoteAt)<0||now()-Date.parse(currentQuoteAt)>=5000))return 'current_quote_stale';
       if(!p||p.eligible!==true||!['BUY','CLOSE'].includes(p.mode)||!Number.isInteger(p.threshold)||p.threshold<1||p.threshold>10
         ||p.threshold!==s?.threshold||p.mode==='BUY'&&(!Number.isInteger(p.strength)||p.strength<p.threshold||p.strength>10)||p.quoteKind!=='observed')return 'proposal_unavailable';
-      if(!Number.isSafeInteger(p.quantity)||p.quantity<1||p.mode==='BUY'&&p.quantity!==1||!p.limits||!Object.values(p.limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99)
+      if(S.validateProposal(p,s?.orderSizing))return 'sizing_settings_changed';
+      if(!Number.isSafeInteger(p.quantity)||p.quantity<1||!p.limits||!Object.values(p.limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99)
         ||p.limits.minimumCents>p.limits.recommendedCents||p.limits.recommendedCents>p.limits.maximumCents)return 'quantity_or_limit_unavailable';
       if(![p.inputAsOf,p.expiresAt,p.quoteObservedAt].every(value=>Number.isFinite(Date.parse(value)))
         ||Date.parse(p.inputAsOf)>now()||now()>=Date.parse(p.expiresAt)||Date.parse(p.expiresAt)>Date.parse(p.quoteObservedAt)+30000
@@ -26,7 +28,7 @@
       if(s.orders?.state!=='known'||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity']
         .every(field=>Number.isSafeInteger(s.orders[field])&&s.orders[field]>=0))return 'order_state_unknown';
       if(s.orders.submissionPendingQuantity>0)return 'order_submission_pending';
-      if(!Number.isFinite(Date.parse(s.observedAt))||now()-Date.parse(s.observedAt)<0||now()-Date.parse(s.observedAt)>=30000)return 'private_snapshot_stale';
+      if(!Number.isFinite(Date.parse(s.observedAt))||now()-Date.parse(s.observedAt)<0||now()-Date.parse(s.observedAt)>=5000)return 'private_snapshot_stale';
       const q=s.ticket.quantity;
       if(q!==p.quantity&&!(initial&&(q===null||q===0)))return 'user_quantity_exceeds_or_changes_cap';
       if(p.mode==='BUY') {
@@ -44,6 +46,7 @@
       if(!enabled)return status();
       if(!explicit&&!['ARMED','SYNCING'].includes(state.kind))return status();
       const s=read();
+      if(!explicit&&sizingFingerprint!==S.fingerprint(s?.orderSizing))return pause('sizing_settings_changed');
       if(!explicit&&(!s?.ticket?.verified||s.ticket.stage!=='ENTRY'||key(binding)!==key(s.binding)))return pause('form_or_binding_changed');
       if(!explicit&&lastWrite!==null&&lastWrite!==JSON.stringify([s.ticket.quantity,s.ticket.limitCents]))return pause('form_edited');
       if(!explicit&&proposal&&(binding.side!==proposal.side||binding.mode!==proposal.mode||binding.roundKey!==proposal.roundKey
@@ -56,6 +59,7 @@
         return pause(reason);
       }
       if(explicit){
+        sizingFingerprint=S.fingerprint(s.orderSizing);
         generation++;binding={...s.binding};lastAsOf=-Infinity;lastWrite=null;riskLimit=proposal.mode==='BUY'?proposal.limits.maximumCents:proposal.limits.minimumCents;state={kind:'ARMED',reason:null};
         if(deadlineTimer!==null)clearTimeout(deadlineTimer);
         const deadline=Date.parse(proposal.sessionDeadline);

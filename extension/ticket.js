@@ -2,6 +2,7 @@
   'use strict';
   const P=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
   const M=typeof module!=='undefined'?require('./market.js'):root.Market;
+  const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
   const normalized=value=>String(value||'').trim().replace(/\s+/g,' ');
   const text=node=>normalized(typeof node?.innerText==='string'?node.innerText:node?.textContent);
   const visible=node=>!!node?.getClientRects?.().length;
@@ -10,7 +11,7 @@
   const contractTitle=value=>normalized(value).replace(/^BTC 15 min(?: ·)? /,'BTC 15 min · ');
   function cents(value){const m=/^(\$)?(\d+(?:\.\d+)?)(¢)?$/.exec(normalized(value));return m&&(m[1]||m[3])?Number(m[2])*(m[1]?100:1):null;}
   function create({document,location,documentId,readPublic,now=Date.now}) {
-    let nodeId=0,writing=false,fields=null;const nodes=new WeakMap(),accountHistory=new Map();
+    let nodeId=0,writing=false,fields=null,reviewOwnership=null;const nodes=new WeakMap(),accountHistory=new Map();
     const id=node=>{if(!nodes.has(node))nodes.set(node,++nodeId);return nodes.get(node);};
     function fieldName(value){
       const name=normalized(value);
@@ -50,8 +51,20 @@
         &&selected(scope,'Buy in')==='Contracts'&&!!uniqueButton(scope,/^Review order$/);
     }
     function section(name){
-      const found=all(document,'h2, h3').filter(node=>text(node)===name).map(node=>node.closest('section, [role="region"]')).filter(Boolean);
-      return found.length===1?found[0]:null;
+      const candidates=all(document,'h2, h3, [role="heading"], div, p, span').filter(node=>node.matches('h2, h3, [role="heading"]')
+        ||/^(Your positions|Your orders|Select a contract|History|About|Timeline|Trading prohibitions)$/.test(text(node)));
+      const headings=candidates.filter(node=>!candidates.some(other=>other!==node&&node.contains(other)&&text(other)===text(node)));
+      const found=headings.filter(node=>text(node)===name);
+      if(found.length!==1)return null;
+      const heading=found[0],semantic=heading.closest('section, [role="region"]');
+      if(semantic&&all(semantic,'h2, h3, [role="heading"]').length===1)return semantic;
+      const end=headings.find(node=>node!==heading&&(heading.compareDocumentPosition(node)&4));
+      const contains=node=>!!node&&node!==heading&&!node.contains(heading)&&(!end||!node.contains(end))
+        &&!!(heading.compareDocumentPosition(node)&4)&&(!end||!!(node.compareDocumentPosition(end)&4));
+      const elements=Array.from(document.querySelectorAll('*')).filter(contains);
+      const roots=elements.filter(node=>!contains(node.parentElement));
+      return {boundedRange:true,contains,querySelectorAll:selector=>Array.from(document.querySelectorAll(selector)).filter(contains),
+        innerText:[name,...roots.map(text)].join(' ')};
     }
     function value(row,names){
       const values=all(row,'dt').filter(node=>names.includes(text(node))).map(node=>text(node.nextElementSibling));
@@ -80,16 +93,28 @@
         }
         if(container===scope)break;
       }
+      if(scope.boundedRange){
+        const targets=new Set(all(scope,'*').map(node=>/^\$([\d,.]+) (or above|or below)$/.exec(text(node))).filter(Boolean)
+          .map(match=>JSON.stringify([M.normalizeThreshold(match[1]),match[2]])));
+        const conditions=[...new Set((o.pairs||[]).map(pair=>pair.condition))];
+        return targets.size===1&&conditions.length===1&&targets.has(JSON.stringify([o.terms.threshold,conditions[0]]));
+      }
       return false;
+    }
+    const compactPosition=node=>/^(\d+) (Yes|No) · (BTC 15 min(?: ·)? .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(node));
+    function positionRows(scope,url){
+      const candidates=[...new Set([...rows(scope,url),...all(scope,'a, div, p, span').filter(compactPosition)])]
+        .filter(row=>compactPosition(row)||value(row,['Market','Contract']));
+      return candidates.filter(row=>!candidates.some(other=>other!==row&&row.contains(other)));
     }
     function privateState(o,ticket) {
       let position={state:'unknown'},orders={state:'unknown'};
       const positions=section('Your positions');
       if(positions){
-        const matches=rows(positions,o.sourceUrl);
+        const matches=positionRows(positions,o.sourceUrl);
         if(matches.length===0&&/^Your positions No positions(?: in this market)?\.?$/i.test(text(positions)))position={state:'none'};
         if(matches.length===1){
-          const row=matches[0],compact=/^(\d+) (Yes|No) · (BTC 15 min(?: ·)? .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(row));
+          const row=matches[0],compact=compactPosition(row);
           const thresholdMatches=targetMatches(row,positions,o);
           const validCompact=compact&&contractTitle(compact[3])===o.title&&thresholdMatches;
           const structuredTitle=value(row,['Market','Contract']);
@@ -141,7 +166,7 @@
         &&Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end);
       const history=()=>Array.from(accountHistory.values()).filter(item=>item.roundKey!==o?.roundKey)
         .map(item=>({...item,verification:'unobserved',state:'UNKNOWN'}));
-      const base={observedAt:new Date(time).toISOString(),position:{state:'unknown'},orders:{state:'unknown'},
+      const base={observedAt:new Date(time).toISOString(),position:{state:'unknown'},orders:{state:'unknown'},orderSizing:S.normalize(env.orderSizing),
         ticket:{verified:false,reason:valid?'ticket_not_open':'current_market_not_verified'},previousRounds:history()};
       if(!valid)return base;
       const contractFingerprint=P.contractFingerprint?P.contractFingerprint(o):JSON.stringify([o.roundKey,o.terms]);
@@ -165,6 +190,7 @@
       return result;
     }
     function read(tabId) {
+      if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
       fields=null;const env=readPublic(),o=env.observation,time=now();
       const empty=readAccount(tabId);
       const url=location.origin+location.pathname;
@@ -256,6 +282,7 @@
       return !!await waitFor(()=>selected(scope,name)===option,check);
     }
     function readReview(tabId,action){
+      reviewOwnership=null;
       const account=readAccount(tabId),o=readPublic().observation;
       if(!account.binding)return {verified:false,reason:'current_market_not_verified'};
       const matching=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/.test(text(node)):/^(Review order|Confirm order)$/.test(text(node))));
@@ -265,6 +292,7 @@
         const orderId=value(scope,['Order ID','Order number']),item=account.orders.items?.find(item=>item.id===orderId);
         const final=uniqueButton(scope,/^(Cancel order|Confirm cancellation)$/);
         if(!item||!final||!['PENDING','PARTIALLY_FILLED'].includes(item.status))return {verified:false,reason:'cancel_review_unavailable'};
+        reviewOwnership={scope,tabId,action};
         return {verified:true,binding:account.binding,action:'CANCEL',orderId,side:item.side,quantity:item.remainingQuantity,
           limitCents:item.limitCents,feesCents:0,timeInForce:null,expiration:null};
       }
@@ -281,6 +309,7 @@
         &&o.pairs?.some(pair=>pair.side===side&&pair.condition===headings[0][3])&&(!title||contractTitle(title)===o.title)
         &&actualAction=== (action==='CLOSE'?'CLOSE':'BUY')&&Number.isSafeInteger(quantity)&&quantity>0
         &&Number.isInteger(limit)&&limit>=1&&limit<=99&&Number.isFinite(fees)&&fees>=0&&tif==='Good till date'&&!!expiration&&!!final;
+      if(verified)reviewOwnership={scope,tabId,action};
       return {verified:!!verified,reason:verified?null:'review_fields_unverified',binding:account.binding,action,side,quantity,
         limitCents:limit,feesCents:fees,timeInForce:tif,expiration};
     }
@@ -333,7 +362,12 @@
       if(!button)return {clicked:false,reason:'submit_control_unavailable'};
       return {clicked:click(button,()=>true)};
     }
-    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,isWriting:()=>writing,owns:node=>!!fields?.scope?.contains(node)};
+    function owns(node){
+      if(fields?.scope?.isConnected&&fields.scope.contains(node))return true;
+      if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
+      return !!(reviewOwnership?.scope?.isConnected&&reviewOwnership.scope.contains(node));
+    }
+    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,isWriting:()=>writing,owns};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.Ticket=api;
 })(globalThis);

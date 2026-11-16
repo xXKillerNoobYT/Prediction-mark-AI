@@ -1,9 +1,10 @@
 (function(root){
   'use strict';
+  const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
   const active=new Set(['SUBMITTING','PENDING','PARTIALLY_FILLED','UNKNOWN']);
   const terminal=new Set(['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']);
   const identity=value=>JSON.stringify([value?.tabId,value?.documentId,value?.collectorCommandId,value?.roundKey,value?.sourceUrl,value?.contractFingerprint]);
-  const capacity=s=>JSON.stringify([s?.position,s?.orders],
+  const capacity=s=>JSON.stringify([s?.position,s?.orders,S.fingerprint(s?.orderSizing)],
     (key,value)=>key==='observedAt'?undefined:value);
   function reviewFingerprint(r){
     return JSON.stringify([identity(r?.binding),r?.action,r?.side,r?.quantity,r?.limitCents,r?.feesCents,r?.timeInForce,r?.expiration,r?.orderId]);
@@ -44,7 +45,7 @@
         const available=Number.isInteger(s.position.availableCloseQuantity)?Math.min(s.position.availableCloseQuantity,s.position.quantity-s.orders.pendingCloseQuantity):null;
         if(s.position.state!=='held'||s.position.side!==p.side||!Number.isSafeInteger(available)||available<1||p.quantity!==available)return 'close_quantity_changed';
       }else{
-        if(p.quantity!==1)return 'entry_quantity_must_be_one';
+        const sizingError=S.validateProposal(p,s.orderSizing);if(sizingError)return sizingError;
         if(s.position.state==='held'&&s.position.side!==p.side)return 'opposite_position_held';
         if(s.orders.pendingEntryQuantity>0||s.orders.pendingCloseQuantity>0)return 'order_pending';
       }
@@ -66,13 +67,13 @@
         const review=p.action==='CANCEL'?await adapter.prepareCancel(p.orderId,tabId,canContinue):await adapter.prepare(p,tabId,canContinue);
         if(token!==generation)return status();
         const after=adapter.readAccount(tabId);
-        const mismatch=validate(p,after)||!review?.verified||identity(review.binding)!==identity(before.binding)
+        const mismatch=validate(p,after)||S.reviewError(p,after.orderSizing,review)||!review?.verified||identity(review.binding)!==identity(before.binding)
           ||review.action!==p.action||p.action!=='CANCEL'&&(review.side!==p.side||review.quantity!==p.quantity||review.limitCents!==p.limits.recommendedCents
             ||!Number.isFinite(review.feesCents)||review.feesCents<0||review.timeInForce!=='Good till date')
           ||p.action==='CANCEL'&&review.orderId!==p.orderId;
         if(mismatch){abandonReview(typeof mismatch==='string'?mismatch:review?.reason||'review_not_verified');return status();}
         reviewCapacity=capacity(after);
-        const frozen=JSON.parse(JSON.stringify({...review,id:`${now()}-${++serial}`,fingerprint:reviewFingerprint(review),preparedAt:new Date(now()).toISOString()}));
+        const frozen=JSON.parse(JSON.stringify({...review,sizing:intent.sizing||null,id:`${now()}-${++serial}`,fingerprint:reviewFingerprint(review),preparedAt:new Date(now()).toISOString()}));
         state={kind:'REVIEW_READY',reason:null,review:frozen};
       }catch{if(token===generation)abandonReview('preparation_failed');}
       return status();
@@ -84,7 +85,7 @@
     async function submit(reviewId,tabId){
       if(state.kind!=='REVIEW_READY'||state.review.id!==reviewId||submitted.has(reviewId))return status();
       const review=state.review,s=adapter.readAccount(tabId),current=adapter.readReview(tabId,intent.action);
-      const error=validate(intent,s);
+      const error=validate(intent,s)||S.reviewError(intent,s.orderSizing,current);
       if(error||identity(s.binding)!==identity(review.binding)||!current?.verified||reviewFingerprint(current)!==review.fingerprint||capacity(s)!==reviewCapacity){
         abandonReview(error||'review_changed');return status();
       }

@@ -94,13 +94,14 @@ test('real HTTP records require an issued current WebSocket generation and expos
 test('configured production provider blocks missing and stalled source evidence even when historical snapshot is usable',async t=>{
   const h=await harness(t);
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
-  assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
+  const missingStart=(await h.post('/provider/control',{action:'start',commandId:2})).body;
+  assert.equal(missingStart.running,false);assert.equal(missingStart.state,'safety_paused');
   const legacy=record({generation:'unused',cycleId:1});
   delete legacy.observation.acquisition;delete legacy.observation.sourceHealth;
   for(const field of ['sourceStatus','lastReadAt','lastSourceUpdateAt'])delete legacy.observation.spotContext[field];
   assert.equal((await h.post('/records',legacy)).status,201);
   const historical=await h.get('/snapshot');assert.equal(historical.usable,true);assert.equal(historical.liveUsable,false);
-  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
+  assert.equal((await h.post('/provider/tick',{})).body.status,'not_started');assert.equal(h.calls(),0);
   await h.post('/provider/control',{action:'stop',commandId:3});
   const client=h.connect(),cycle=await client.next();
   h.advance(1);
@@ -109,17 +110,19 @@ test('configured production provider blocks missing and stalled source evidence 
   h.advance(5000);
   assert.equal((await h.post('/records',record(cycle,h.now(),h.now()-5000))).status,201);
   const stalled=await h.get('/snapshot');assert.equal(stalled.usable,true);assert.equal(stalled.liveUsable,false);
-  await h.post('/provider/control',{action:'start',commandId:4});
-  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
+  const staleStart=(await h.post('/provider/control',{action:'start',commandId:4})).body;
+  assert.equal(staleStart.running,false);assert.equal(staleStart.state,'safety_paused');
+  assert.equal((await h.post('/provider/tick',{})).body.status,'not_started');assert.equal(h.calls(),0);
 });
 
 test('Jev pause stops model requests while background paired cycles and observation continue',async t=>{
   const h=await harness(t,{allowForecast:true});
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
-  await h.post('/provider/control',{action:'start',commandId:2});
-  const client=h.connect(),first=await client.next();assert.equal(first.jevRunning,true);
+  const client=h.connect(),first=await client.next();assert.equal(first.jevRunning,false);
   assert.equal(h.calls(),0);
   assert.equal((await h.post('/records',record(first))).status,201);
+  assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
+  assert.equal((await h.post('/provider/tick',{})).body.status,'forecast_recorded');
   await h.until(status=>!!status.lastForecast&&!status.requestInFlight);assert.equal(h.calls(),1);
   assert.equal((await h.post('/provider/control',{action:'stop',commandId:3})).body.running,false);
   const nextPromise=client.next();client.ack(first);const next=await nextPromise;
@@ -141,10 +144,11 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   const h=await harness(t,{allowForecast:true});
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
   await h.post('/provider/settings',{intervalSeconds:1,screenshotEnabled:false,missingScanThreshold:2,roundLimit:0});
-  await h.post('/provider/control',{action:'start',commandId:2});
   const client=h.connect(),first=await client.next();assert.equal(h.calls(),0);
   const initial=record(first);
   assert.equal((await h.post('/records',initial)).status,201);
+  assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
+  assert.equal((await h.post('/provider/tick',{})).body.status,'forecast_recorded');
   await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===first.cycleId&&!status.requestInFlight);
   assert.equal(h.calls(),1);
   h.advance(1000);
@@ -176,19 +180,20 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');
   assert.equal(h.calls(),2,'manual checks need a new capture even when the model interval is due');
   const closed=new Promise(resolve=>client.socket.once('close',resolve));client.socket.close();await closed;
-  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');
+  assert.equal((await h.post('/provider/tick',{})).body.status,'not_started');
+  assert.equal((await h.get('/provider/status')).state,'safety_paused');
   assert.equal(h.calls(),2,'a disconnected generation cannot authorize another request');
 });
 
 test('a delayed queued observation is archived after the next cycle without renewing time or authorizing Jev',async t=>{
   const h=await harness(t);
   await h.post('/provider/key',{key:'fake-delayed-record-key',commandId:1});
-  await h.post('/provider/control',{action:'start',commandId:2});
   const client=h.connect(),first=await client.next(),queued=record(first);
   assert.equal((await h.post('/records',{type:'spot',at:queued.at,spot:queued.observation.spotContext})).status,201);
   h.advance(1000);const nextPromise=client.next();client.ack(first);const second=await nextPromise;
   assert.equal((await h.post('/records',queued)).status,201,'the spot-first queue cannot lose its event when a new cycle is issued');
   assert.equal((await h.get('/snapshot')).observedAt,queued.observation.observedAt);
+  assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
   assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
   await h.post('/provider/control',{action:'stop',commandId:3});
   const latest=record(second,h.now());latest.observation.spotContext.price='$63,811.00';
@@ -203,7 +208,7 @@ test('a delayed queued observation is archived after the next cycle without rene
   assert.equal(archived.observation.sourceHealth.lastReadAt,iso(BASE+100));
   assert.equal(archived.observation.sourceHealth.lastSourceUpdateAt,iso(BASE+100));assert.equal(archived.evidenceReceivedAt,iso(h.now()));
   await h.post('/provider/control',{action:'start',commandId:4});
-  assert.equal((await h.post('/provider/tick',{})).body.status,'waiting_for_current_data');assert.equal(h.calls(),0);
+  assert.equal((await h.post('/provider/tick',{})).body.status,'not_started');assert.equal(h.calls(),0);
   h.advance(24000);assert.equal((await h.post('/records',queued)).status,409,'archive acceptance expires thirty seconds after issue');
 });
 
@@ -232,14 +237,15 @@ test('a busy Jev request creates no capture backlog and the next request uses th
   const h=await harness(t,{allowForecast:true,onForecast:call=>call===1?new Promise(resolve=>{release=resolve;}):undefined});
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
   await h.post('/provider/settings',{intervalSeconds:1,screenshotEnabled:false,missingScanThreshold:2,roundLimit:0});
-  await h.post('/provider/control',{action:'start',commandId:2});
   const client=h.connect(),first=await client.next();
   assert.equal((await h.post('/records',record(first))).status,201);
+  assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
+  const pending=h.post('/provider/tick',{});
   await h.until(status=>status.requestInFlight);assert.equal(h.calls(),1);
   h.advance(1000);const secondPromise=client.next();client.ack(first);const second=await secondPromise;
   const skipped=record(second,h.now());skipped.observation.spotContext.price='$63,822.00';
   assert.equal((await h.post('/records',skipped)).status,201);assert.equal(h.calls(),1);
-  release();await h.until(status=>!status.requestInFlight);assert.equal(h.calls(),1,'busy capture is not queued for later replay');
+  release();await pending;await h.until(status=>!status.requestInFlight);assert.equal(h.calls(),1,'busy capture is not queued for later replay');
   h.advance(1000);const thirdPromise=client.next();client.ack(second);const third=await thirdPromise;
   assert.equal(h.calls(),1);
   const current=record(third,h.now());current.observation.spotContext.price='$63,833.00';

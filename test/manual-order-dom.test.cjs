@@ -1,12 +1,12 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright');
-for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_TICKET','PARTIAL_ORDER','OLD_ROUND','CANCEL','CONTENT_PREPARE','CONTENT_EDIT','LABEL_QUOTES','LABEL_QUOTES_NO_UNIT','LABEL_QUOTES_AMBIGUOUS','LABEL_QUOTES_NO_IDENTITY','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_NO_MODE','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET','LABEL_QUOTES_CONFLICT_UNIT','LABEL_QUOTES_BUY_PRESENTATION','LABEL_QUOTES_BUY_WITH_CLOSE','LABEL_QUOTES_BUY_MISSING_REVIEW','LABEL_QUOTES_BUY_DUP_CONTROL']){
+for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_TICKET','PARTIAL_ORDER','OLD_ROUND','CANCEL','CONTENT_PREPARE','CONTENT_EDIT','CONTENT_NATIVE_SUBMIT','CONTENT_NATIVE_EDIT','CONTENT_NATIVE_ROLE_EDIT','OWNERSHIP_WRONG_TARGET','OWNERSHIP_REMOVED','LABEL_QUOTES','LABEL_QUOTES_NO_UNIT','LABEL_QUOTES_AMBIGUOUS','LABEL_QUOTES_NO_IDENTITY','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_NO_MODE','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET','LABEL_QUOTES_CONFLICT_UNIT','LABEL_QUOTES_BUY_PRESENTATION','LABEL_QUOTES_BUY_WITH_CLOSE','LABEL_QUOTES_BUY_MISSING_REVIEW','LABEL_QUOTES_BUY_DUP_CONTROL']){
   test(`offline manual order DOM ${scenario}`,async()=>{
     const browser=await chromium.launch({headless:true});
     try{
       const page=await browser.newPage();await page.route('**/*',route=>route.abort());
       await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
-      for(const file of ['market.js','public-records.js','ticket.js','order-controller.js','live-sync.js'])await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
+      for(const file of ['market.js','public-records.js','order-sizing.js','ticket.js','order-controller.js','live-sync.js'])await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
       const contentSource=fs.readFileSync(path.join(__dirname,'../extension/content.js'),'utf8');
       const result=await page.evaluate(async({scenario,contentSource})=>{
         const time=Date.parse('2026-11-14T23:34:00Z'),at=new Date(time).toISOString(),url='https://robinhood.com/events/synthetic-ticket';
@@ -21,6 +21,7 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
         const env={enabled:true,jevRunning:true,liveSyncEnabled:true,observation,spot,collectorCommandId:4,strengthThreshold:7};
         const location={origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'};
         const adapter=Ticket.create({document,location,documentId:'fixture-document',readPublic:()=>env,now:()=>time});
+        const interventions=[];
         let controller=OrderController.create({adapter,now:()=>time});
         if(scenario.startsWith('LABEL_QUOTES')){
           const quantity=document.querySelector('#quantity'),limit=document.querySelector('#limit');
@@ -56,7 +57,7 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
         if(scenario.startsWith('CONTENT_')){
           let listener,commandId=0;
           window.chrome={storage:{local:{async get(keys){return keys.length===2?{enabled:false,intervalSeconds:1}:Object.fromEntries(keys.map(key=>[key,env[key]]));},async set(){}},onChanged:{addListener(){}}},
-            runtime:{id:'synthetic',onMessage:{addListener(fn){listener=fn;}},async sendMessage(){return false;}}};
+            runtime:{id:'synthetic',onMessage:{addListener(fn){listener=fn;}},async sendMessage(message){if(message.type==='autoIntervention')interventions.push(message);return false;}}};
           new Function('location',contentSource)(location);
           const call=message=>new Promise(resolve=>listener({type:'privateTicket',commandId:++commandId,tabId:1,expiresAt:time+6000,...message},{id:'synthetic'},resolve));
           await call({event:'READ'});
@@ -74,9 +75,10 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
             document.querySelector('#cancel-confirm').addEventListener('click',()=>{finalClicks++;document.querySelector('#orders').innerHTML='<h2>Your orders</h2>'+order('cancel-me','Canceled','Buy',1);});
           });
           const prepared=await controller.prepareCancel('cancel-me',1),clicksBefore=finalClicks;
+          adapter.read(1);const ownsCancellation=adapter.owns(document.querySelector('#cancel-confirm'));
           const submitted=prepared.review?await controller.submit(prepared.review.id,1):null;
           if(prepared.review)await controller.submit(prepared.review.id,1);
-          return {prepared,submitted,clicksBefore,finalClicks};
+          return {prepared,submitted,clicksBefore,finalClicks,ownsCancellation};
         }
         if(['CLOSE','NO_TICKET','PARTIAL_ORDER','OLD_ROUND'].includes(scenario)){
           document.querySelector('#positions').innerHTML=`<h2>Your positions</h2><article><a href="${url}">Position</a><div>$100.00 or above</div><dl><dt>Contract</dt><dd>${title}</dd><dt>Side</dt><dd>Yes</dd><dt>Contracts</dt><dd>3</dd><dt>Available contracts</dt><dd>3</dd><dt>Average price</dt><dd>30¢</dd><dt>Entry fees</dt><dd>6¢</dd></dl></article>`;
@@ -119,11 +121,24 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
           });
         });
         const prepared=await controller.prepare(proposal,1),clicksBefore=finalClicks;
+        const interventionsBefore=interventions.length;
+        if(scenario.startsWith('OWNERSHIP_')){
+          adapter.read(1);const control=document.querySelector('#submit'),before=adapter.owns(control);
+          if(scenario==='OWNERSHIP_WRONG_TARGET')document.querySelector('form h3').textContent='Yes · $99.00 or above';
+          else document.querySelector('form').remove();
+          adapter.read(1);return {before,after:adapter.owns(control)};
+        }
+        if(scenario==='CONTENT_NATIVE_SUBMIT')document.querySelector('#submit').click();
+        if(scenario==='CONTENT_NATIVE_EDIT'||scenario==='CONTENT_NATIVE_ROLE_EDIT'){
+          const button=document.createElement(scenario==='CONTENT_NATIVE_ROLE_EDIT'?'div':'button');button.setAttribute('role','button');button.textContent='Edit order';
+          document.querySelector('form').append(button);button.click();
+        }
         if(scenario==='FEES_CHANGED')document.querySelector('#fees').textContent='3¢';
         const submitted=prepared.review?await controller.submit(prepared.review.id,1):null;
         if(prepared.review)await controller.submit(prepared.review.id,1);
-        return {prepared,submitted,clicksBefore,finalClicks,reviewClicks};
+        return {prepared,submitted,clicksBefore,finalClicks,reviewClicks,interventionsBefore,interventions:interventions.length};
       },{scenario,contentSource});
+      if(scenario.startsWith('OWNERSHIP_')){assert.equal(result.before,true);assert.equal(result.after,false);return;}
       if(scenario.startsWith('LABEL_QUOTES')){
         assert.equal(result.account.position.state,'unknown');assert.equal(result.account.orders.state,'unknown');assert.equal(result.review.verified,false);
         if(['LABEL_QUOTES','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_BUY_PRESENTATION'].includes(scenario)){assert.equal(result.account.ticket.verified,true);assert.equal(result.account.ticket.limitCents,scenario==='LABEL_QUOTES'?32:null);assert.equal(result.account.binding.mode,'BUY');}
@@ -147,9 +162,15 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
       }
       if(scenario==='CANCEL'){
         assert.equal(result.prepared.kind,'REVIEW_READY');assert.equal(result.clicksBefore,0);
-        assert.equal(result.submitted.kind,'CANCELED');assert.equal(result.finalClicks,1);return;
+        assert.equal(result.submitted.kind,'CANCELED');assert.equal(result.finalClicks,1);assert.equal(result.ownsCancellation,true);return;
       }
       assert.equal(result.clicksBefore,0);assert.equal(result.reviewClicks,1);
+      if(scenario.startsWith('CONTENT_NATIVE_')){
+        assert.equal(result.prepared.kind,'REVIEW_READY');assert.equal(result.interventionsBefore,0);
+        assert.equal(result.interventions,1);assert.equal(result.submitted.kind,'PAUSED');
+        assert.equal(result.finalClicks,scenario==='CONTENT_NATIVE_SUBMIT'?1:0,'only the deliberate native click may submit');return;
+      }
+      if(scenario==='CONTENT_PREPARE')assert.equal(result.interventions,0,'programmatic writes must not report manual intervention');
       if(scenario==='CONTENT_EDIT'){assert.equal(result.prepared.kind,'PAUSED');assert.equal(result.prepared.reason,'manual_edit');assert.equal(result.finalClicks,0);return;}
       if(scenario==='UNKNOWN_FEES'){assert.equal(result.prepared.kind,'PAUSED');assert.equal(result.finalClicks,0);return;}
       assert.equal(result.prepared.kind,'REVIEW_READY');

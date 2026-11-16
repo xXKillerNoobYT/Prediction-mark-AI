@@ -171,18 +171,18 @@ test('image endpoint keeps Origin/custom-header gates and cannot bypass producti
     headers:{Origin:origin,'Content-Type':'application/json','X-Market-Observer':custom,Connection:'close'},body:JSON.stringify(body)});
   assert.equal((await post('/provider/image',f.image(),'https://evil.example')).status,403);
   assert.equal((await post('/provider/image',f.image(),'chrome-extension://'+id,'0')).status,404);
-  await post('/provider/key',{key:'fake-image-test-key',commandId:1});await post('/provider/control',{action:'start',commandId:2});
+  await post('/provider/key',{key:'fake-image-test-key',commandId:1});
+  assert.equal((await(await post('/provider/control',{action:'start',commandId:2})).json()).running,false);
   await post('/provider/settings',{intervalSeconds:1,screenshotEnabled:true,missingScanThreshold:2});
   await post('/records',{type:'spot',at:new Date(BASE).toISOString(),spot:f.spot()});
   for(const at of [BASE-1000,BASE]) await post('/records',{type:'observation',at:new Date(at).toISOString(),observation:{...f.current(),observedAt:new Date(at).toISOString()}});
   const imageStatus=await (await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
   const large={...f.image(png(280,280,{noise:true})),captureToken:imageStatus.screenshot.captureToken};assert.ok(JSON.stringify(large).length>8192);
-  const accepted=await post('/provider/image',large);assert.equal(accepted.status,200);
-  assert.equal((await accepted.json()).screenshot.available,true);assert.equal(calls,0);
-  assert.equal((await (await post('/provider/tick',{})).json()).status,'waiting_for_current_data');assert.equal(calls,0);
+  assert.equal((await post('/provider/image',large)).status,400,'an image cannot bypass missing paired live data');
+  assert.equal((await (await post('/provider/tick',{})).json()).status,'not_started');assert.equal(calls,0);
   const socket=new WebSocket(base.replace('http:','ws:')+'/observer',{origin:'chrome-extension://'+id});
   t.after(()=>socket.terminate());
-  const cycle=await new Promise((resolve,reject)=>{socket.once('message',bytes=>resolve(JSON.parse(bytes)));socket.once('error',reject);});
+  let cycle=await new Promise((resolve,reject)=>{socket.once('message',bytes=>resolve(JSON.parse(bytes)));socket.once('error',reject);});
   async function paired(sourceStatus){
     f.advance(1);const at=new Date(f.now()).toISOString();
     const health={sourceStatus,lastReadAt:at,lastSourceUpdateAt:new Date(f.now()-(sourceStatus==='fresh'?0:5000)).toISOString()};
@@ -191,11 +191,26 @@ test('image endpoint keeps Origin/custom-header gates and cannot bypass producti
       pairs:[{side:'YES',threshold:'63,713.28',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'63,713.28',condition:'or above',bid:39,ask:40}]};
     assert.equal((await post('/records',{type:'observation',at,observation})).status,201);
   }
+  await paired('fresh');
+  const started=await(await post('/provider/control',{action:'start',commandId:3})).json();
+  assert.equal(started.running,true);assert.equal(started.safety.ready,true);
+  const accepted=await post('/provider/image',{...f.image(png(280,280,{noise:true})),captureToken:started.screenshot.captureToken});
+  assert.equal(accepted.status,200);assert.equal((await accepted.json()).screenshot.available,true);assert.equal(calls,0);
   await paired('stale');
   const blocked=await (await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
-  assert.equal(blocked.screenshot.available,true);
-  assert.equal((await (await post('/provider/tick',{})).json()).status,'waiting_for_current_data');assert.equal(calls,0);
+  assert.equal(blocked.screenshot.available,false);assert.equal(blocked.state,'safety_paused');
+  assert.equal((await (await post('/provider/tick',{})).json()).status,'not_started');assert.equal(calls,0);
+  f.advance(15000);
+  // A new issued cycle avoids depending on wall-clock scheduling after advancing the fake clock past the heartbeat timeout.
+  socket.terminate();
+  const renewed=new WebSocket(base.replace('http:','ws:')+'/observer',{origin:'chrome-extension://'+id});
+  t.after(()=>renewed.terminate());
+  cycle=await new Promise((resolve,reject)=>{renewed.once('message',bytes=>resolve(JSON.parse(bytes)));renewed.once('error',reject);});
   await paired('fresh');
+  const resumed=await(await post('/provider/control',{action:'start',commandId:4,acknowledgedIncidentId:blocked.safety.incidentId})).json();
+  assert.equal(resumed.running,true);
+  assert.equal((await post('/provider/image',{...f.image(),captureToken:resumed.screenshot.captureToken})).status,200);
+  assert.equal((await(await post('/provider/tick',{})).json()).status,'forecast_recorded');
   for(let i=0;i<20;i++){
     const status=await(await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
     if(status.lastForecast&&!status.requestInFlight)break;

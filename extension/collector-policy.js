@@ -29,16 +29,17 @@
     const next = {...(transitioned?initial:state||initial)};
     next.lastNow=now;
     if(verified&&!Number.isFinite(next.windowEnd))next.windowEnd=end;
-    if (expired && !next.cutoff) {
-      next.cutoff = end;
-      next.startedAt = end;
-      next.lastProgressAt = Math.max(end, next.lastProgressAt);
+    const boundary=expired?end:!verified&&Number.isFinite(next.windowEnd)&&now>=next.windowEnd?next.windowEnd:null;
+    if (boundary!==null && !next.cutoff) {
+      next.cutoff = boundary;
+      next.startedAt = boundary;
+      next.lastProgressAt = Math.max(boundary, next.lastProgressAt);
     }
     const burst = (current && end - now <= 60000)
       || (next.cutoff && now <= next.cutoff + 60000)
       || (!verified && now - next.startedAt < 60000);
     const delayMs = burst ? 1000 : normalMs;
-    if(expired&&now<end+5000)return {action:'WAIT',status:'boundary_wait',delayMs:Math.min(1000,end+5000-now),state:next};
+    if(boundary!==null&&now<boundary+5000)return {action:'WAIT',status:'boundary_wait',delayMs:Math.min(1000,boundary+5000-now),state:next};
     const navigationAge=now-input.navigationStartedAt;
     if(navigationAge>=0&&navigationAge<5000&&(!verified||input.navigationPending)){
       return {action:'WAIT',status:'verifying',delayMs:Math.min(1000,5000-navigationAge),state:next};
@@ -52,7 +53,7 @@
     const expectedCurrent=!verified&&Number.isFinite(next.windowEnd)&&now<next.windowEnd;
     const cutoff=expired?end:Number.isFinite(next.cutoff)?next.cutoff
       :Number.isFinite(next.windowEnd)&&now>=next.windowEnd?next.windowEnd:null;
-    const late=!current&&!expectedCurrent&&(cutoff!==null?now-cutoff>=120000
+    const late=!current&&!expectedCurrent&&(cutoff!==null?now-cutoff>=30000
       :!verified&&now-Math.max(next.startedAt,next.lastProgressAt)>=120000);
     if(late&&!next.hubAttempted&&!input.atHub){
       next.hubAttempted=true;next.lastProgressAt=now;

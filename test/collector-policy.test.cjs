@@ -7,6 +7,37 @@ const start = Date.parse('2026-11-14T23:30:00Z');
 const window = {start:new Date(start).toISOString(), end:new Date(start + 900000).toISOString()};
 const input = {enabled:true, intervalSeconds:60, window, usableQuote:true};
 
+test('ineffective current-event navigation falls back once with time left before the recovery deadline',()=>{
+  const cutoff=start+900000;
+  const at=offset=>({...input,usableQuote:false,currentControlObserved:true,now:cutoff+offset});
+  let result=nextStep(null,at(0));assert.equal(result.status,'boundary_wait');
+  result=nextStep(result.state,at(5000));assert.equal(result.action,'CLICK_CURRENT');
+  result=nextStep(result.state,at(29999));assert.equal(result.action,'WAIT');
+  result=nextStep(result.state,at(30000));assert.equal(result.action,'FIND_CURRENT');
+  assert.equal(result.state.hubAttempted,true);
+  result=nextStep(result.state,at(31000));assert.equal(result.action,'WAIT');
+  const current={start:new Date(cutoff).toISOString(),end:new Date(cutoff+900000).toISOString()};
+  result=nextStep(result.state,{...input,window:current,now:cutoff+40000});
+  assert.equal(result.action,'OBSERVE');assert.equal(result.state.hubAttempted,false);
+  assert.equal(result.state.reloads,0);
+  result=nextStep(result.state,{...input,window:current,now:cutoff+100000});
+  assert.equal(result.action,'OBSERVE');
+});
+
+test('missing current-event control and missing title recover from the known cutoff without repeated hub navigation',()=>{
+  const healthy=nextStep(null,{...input,now:start+840000});
+  for(const missingWindow of [window,null]){
+    let result=nextStep(healthy.state,{...input,window:missingWindow,usableQuote:false,now:start+929999});
+    assert.equal(result.action,'WAIT');
+    result=nextStep(result.state,{...input,window:missingWindow,usableQuote:false,now:start+930000});
+    assert.equal(result.action,'FIND_CURRENT');
+    for(const offset of [31000,45000,60000]){
+      result=nextStep(result.state,{...input,window:missingWindow,usableQuote:false,now:start+900000+offset});
+      assert.equal(result.action,'WAIT');assert.equal(result.state.hubAttempted,true);
+    }
+  }
+});
+
 test('interval storage boundary accepts only integer seconds from one through sixty', () => {
   for (const [value, expected] of [[0,1], [1,1], [5,5], [60,60], [61,1], ['1',1], ['abc',1], [1.5,1]]) {
     assert.equal(intervalSeconds(value), expected);
@@ -66,8 +97,9 @@ test('an observed current-event control remains eligible once after reloads exha
   const state={startedAt:start,lastProgressAt:start,lastReloadAt:start+45000,reloads:3,cutoff:null,controlAttempted:false};
   const result=nextStep(state,{...input,usableQuote:false,currentControlObserved:true,now:start+1000000});
   assert.equal(result.action,'CLICK_CURRENT');assert.equal(result.state.reloads,3);
-  const failed=nextStep(result.state,{...input,usableQuote:false,currentControlObserved:true,now:start+1001000});
-  assert.equal(failed.action,'WAIT');assert.equal(failed.status,'recovery_failed');
+  const failed=nextStep(result.state,{...input,usableQuote:false,currentControlObserved:true,now:start+1001000,
+    navigationStartedAt:start+1000000,navigationPending:true});
+  assert.equal(failed.action,'WAIT');assert.equal(failed.status,'verifying');
   const next={start:new Date(start+900000).toISOString(),end:new Date(start+1800000).toISOString()};
   const verified=nextStep(result.state,{...input,window:next,now:start+1001000});
   assert.equal(verified.action,'OBSERVE');assert.equal(verified.state.reloads,0);
@@ -75,22 +107,22 @@ test('an observed current-event control remains eligible once after reloads exha
 
 test('explicit resume preserves attempted navigation and exhausted reloads',()=>{
   const state={startedAt:start,lastProgressAt:start,lastReloadAt:start+420000,reloads:3,cutoff:start+900000,
-    controlAttempted:true,controlCommandId:6,windowEnd:start+900000};
+    controlAttempted:true,controlCommandId:6,hubAttempted:true,windowEnd:start+900000};
   const resume={...input,usableQuote:false,currentControlObserved:true,now:start+1000000,collectorCommandId:7};
   const first=nextStep(state,resume);assert.equal(first.action,'WAIT');assert.equal(first.state.reloads,3);
   const repeated=nextStep(first.state,{...resume,now:resume.now+1000});
   assert.equal(repeated.action,'WAIT');assert.equal(repeated.status,'recovery_failed');assert.equal(repeated.state.reloads,3);
 });
 
-test('boundary grace and catch-up use exact five-second and two-minute thresholds',()=>{
+test('boundary grace and early fallback leave room for discovery before the two-minute deadline',()=>{
   const at=offset=>({...input,usableQuote:false,currentControlObserved:true,now:start+900000+offset});
   for(const offset of [0,1,4999]){
     const r=nextStep(null,at(offset));assert.equal(r.action,'WAIT');assert.equal(r.status,'boundary_wait');
   }
   const clicked=nextStep(null,at(5000));assert.equal(clicked.action,'CLICK_CURRENT');
-  const prior={...clicked.state,lastProgressAt:start+1019999};
-  assert.notEqual(nextStep(prior,at(119999)).action,'FIND_CURRENT');
-  const catchup=nextStep(prior,at(120000));assert.equal(catchup.action,'FIND_CURRENT');assert.equal(catchup.status,'catching_up');
+  const prior={...clicked.state,lastProgressAt:start+929999};
+  assert.equal(nextStep(prior,at(29999)).action,'WAIT');
+  const catchup=nextStep(prior,at(30000));assert.equal(catchup.action,'FIND_CURRENT');assert.equal(catchup.status,'catching_up');
   assert.equal(catchup.state.hubAttempted,true);
   assert.notEqual(nextStep(catchup.state,at(121000)).action,'FIND_CURRENT');
 });
@@ -141,9 +173,9 @@ test('navigation and new-document hydration receive five seconds without renewin
   assert.equal(nextStep(state,{...input,window:next,now:at,navigationStartedAt:at,navigationPending:true}).action,'OBSERVE');
 });
 
-test('missing title after a known cutoff still permits catch-up exactly two minutes after the cutoff',()=>{
+test('missing title after a known cutoff permits early catch-up even when another progress field advanced',()=>{
   const healthy=nextStep(null,{...input,now:start+840000});
-  const state={...healthy.state,lastProgressAt:start+1019999};
-  assert.notEqual(nextStep(state,{...input,window:null,usableQuote:false,now:start+1019999}).action,'FIND_CURRENT');
-  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+1020000}).action,'FIND_CURRENT');
+  const state={...healthy.state,lastProgressAt:start+929999};
+  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+929999}).action,'WAIT');
+  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+930000}).action,'FIND_CURRENT');
 });

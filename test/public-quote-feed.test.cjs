@@ -130,7 +130,7 @@ test('verified feed quotes bind to DOM terms, target, window, slug, symbol and s
   assert.equal(value.evidence.sourceUrl,o.sourceUrl);assert.equal(value.evidence.roundKey,o.roundKey);
   f.setNow(T+1000);assert.equal(f.cache.read(o,T+1000).pairs[0].observedAt,iso(T-100));
   for(const mutate of [o=>o.sourceUrl='https://robinhood.com/events/other',o=>o.title='BTC 15 min · 6:45–7:00 PM EST',
-    o=>o.terms.threshold='101.00',o=>o.pairs[0].ask=44,o=>o.pairs=[],o=>o.pairs[0].provenance='page-public-feed']){
+    o=>o.terms.threshold='101.00',o=>o.pairs=[],o=>o.pairs[0].provenance='page-public-feed']){
     const bad=observation();mutate(bad);assert.equal(f.cache.read(bad,T).status,'unavailable');
   }
   for(const mutate of [m=>m.event.eventContracts[0].openDate=iso(T),m=>m.event.eventContracts[0].symbol='KXBTC15M-OTHER',
@@ -143,6 +143,72 @@ test('missing half-books stay nullable and never create a complete opposite pair
   const q=quotes();q.data[0].data.no_bid_price=null;
   const value=cached(metadata(),q).cache.read(observation(),T);
   assert.equal(value.status,'verified');assert.equal(value.pairs.length,1);assert.equal(value.book.NO.bid,null);assert.equal(value.book.NO.ask,60);
+});
+
+test('independent DOM and public-book arrivals use a short exact corroboration lease with original times',()=>{
+  const f=cached(),o=observation(),first=f.cache.read(o,T);
+  assert.equal(first.status,'verified');assert.equal(first.evidence.domCorroboratedAt,iso(T));
+  const newer=quotes();newer.data[0].data.updated_at=iso(T+1000);
+  newer.data[0].data.yes_bid_price='0.44';newer.data[0].data.yes_ask_price='0.45';
+  f.setNow(T+1100);f.cache.ingest(records(QUOTE_URL,newer,T+1100)[0]);
+  const lagging=observation();lagging.pairs[0].observedAt=iso(T+1100);
+  const latest=f.cache.read(lagging,T+1100);
+  assert.equal(latest.status,'verified');assert.equal(latest.pairs[0].bid,44);
+  assert.equal(latest.pairs[0].observedAt,iso(T+1000));assert.equal(latest.evidence.receivedAt,iso(T+1100));
+  assert.equal(latest.evidence.domCorroboratedAt,iso(T));
+  const leading=observation();leading.pairs[0].bid=46;leading.pairs[0].ask=47;leading.pairs[0].observedAt=iso(T+1200);
+  assert.equal(f.cache.read(leading,T+1200).evidence.domCorroboratedAt,iso(T));
+  const caughtUp=observation();caughtUp.pairs[0].bid=44;caughtUp.pairs[0].ask=45;caughtUp.pairs[0].observedAt=iso(T+1300);
+  assert.equal(f.cache.read(caughtUp,T+1300).evidence.domCorroboratedAt,iso(T+1300));
+});
+
+test('corroboration expires without renewal from a replay or repeated reads of the same matched book',()=>{
+  const f=cached(),o=observation();assert.equal(f.cache.read(o,T).status,'verified');
+  f.setNow(T+4000);const repeated=observation();repeated.pairs[0].observedAt=iso(T+4000);
+  assert.equal(f.cache.ingest(records(QUOTE_URL,quotes(),T+4000)[0]),false);
+  assert.equal(f.cache.read(repeated,T+4000).evidence.domCorroboratedAt,iso(T));
+  const newer=quotes();newer.data[0].data.updated_at=iso(T+4500);newer.data[0].data.yes_ask_price='0.44';
+  f.setNow(T+4500);f.cache.ingest(records(QUOTE_URL,newer,T+4500)[0]);
+  repeated.pairs[0].observedAt=iso(T+4999);assert.equal(f.cache.read(repeated,T+4999).status,'verified');
+  repeated.pairs[0].observedAt=iso(T+5000);assert.equal(f.cache.read(repeated,T+5000).reason,'dom_quote_not_corroborated');
+  repeated.pairs[0].observedAt=iso(T+5001);assert.equal(f.cache.read(repeated,T+5001).status,'unavailable');
+});
+
+test('side, identity, invalid DOM, stale source and clock changes cannot borrow a corroboration lease',()=>{
+  for(const mutate of [o=>o.pairs[0].side='NO',o=>o.pairs=[],o=>o.pairs[0].bid=null,
+    o=>o.pairs[0].bid=99,o=>o.pairs[0].observedAt=iso(T-5000),o=>o.pairs[0].observedAt=iso(T+2000),
+    o=>o.pairs[0].condition='or below',o=>o.pairs[0].threshold='101.00',
+    o=>o.sourceUrl='https://robinhood.com/events/other',o=>o.roundKey+='other',
+    o=>o.window={...o.window,start:iso(T+900000),end:iso(T+1800000)}]){
+    const f=cached();assert.equal(f.cache.read(observation(),T).status,'verified');
+    const newer=quotes();newer.data[0].data.updated_at=iso(T+1000);newer.data[0].data.yes_ask_price='0.44';
+    f.setNow(T+1000);f.cache.ingest(records(QUOTE_URL,newer,T+1000)[0]);
+    const bad=observation();bad.pairs[0].observedAt=iso(T+1000);mutate(bad);
+    assert.equal(f.cache.read(bad,T+1000).status,'unavailable');
+    const original=observation();original.pairs[0].observedAt=iso(T+1001);
+    assert.equal(f.cache.read(original,T+1001).status,'unavailable','failed binding clears previous lease');
+  }
+  for(const change of ['clock','stale','inactive','conflict']){
+    const f=cached();f.cache.read(observation(),T);
+    const next=quotes();next.data[0].data.updated_at=iso(T+1000);next.data[0].data.yes_ask_price='0.44';
+    if(change==='inactive')next.data[0].data.state='inactive';
+    f.setNow(T+1000);const record=records(QUOTE_URL,next,T+1000)[0];f.cache.ingest(record);
+    if(change==='conflict'){const conflicting=clone(record);conflicting.value.book.NO.ask=61;f.cache.ingest(conflicting);}
+    const at=change==='clock'?T-1:change==='stale'?T+6000:T+1000;
+    const o=observation();o.pairs[0].observedAt=iso(at);
+    assert.equal(f.cache.read(o,at).status,'unavailable',change);
+  }
+});
+
+test('a newly mapped instrument requires its own exact DOM corroboration',()=>{
+  const f=cached();f.cache.read(observation(),T);
+  const other='33333333-3333-4333-8333-333333333333',m=metadata();m.event.eventContracts[0].id=other;
+  const q=quotes();q.data[0].data.instrument_id=other;q.data[0].data.updated_at=iso(T+1000);q.data[0].data.yes_ask_price='0.44';
+  f.setNow(T+1000);
+  for(const record of [...records(EVENT_URL,m,T+1000),...records(QUOTE_URL.replace(CONTRACT,other),q,T+1000)])f.cache.ingest(record);
+  const o=observation();o.pairs[0].observedAt=iso(T+1000);
+  assert.equal(f.cache.read(o,T+1000).reason,'dom_quote_not_corroborated');
+  o.pairs[0].ask=44;assert.equal(f.cache.read(o,T+1000).exchangeContractId,other);
 });
 
 test('old, future, duplicate, conflicting and expired book responses cannot renew evidence',()=>{

@@ -108,4 +108,20 @@ test('invalid Score probabilities, confidence and negative token counts are reje
     const data=response();mutate(data);assert.throws(()=>parseForecast(data));
   }
 });
+test('safety failure aborts an in-flight request, discards late output and requires explicit acknowledgement to resume',async()=>{
+  const f=fixture(),records=[];let finish,signal;
+  let safety={state:'healthy',ready:true,resumeAvailable:true,reasons:[]};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,
+    resumeSafety:id=>{if(id!=='test-incident')return false;safety={state:'healthy',ready:true,resumeAvailable:true,reasons:[]};return true;},
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),
+    fetchImpl:(_url,options)=>{signal=options.signal;return new Promise(resolve=>finish=resolve);}});
+  // The initial healthy start has no latch to acknowledge.
+  safety=null;s.configure({key:'fake-safety-test',commandId:1});s.control({action:'start',commandId:2});
+  const pending=s.tick();assert.equal(signal.aborted,false);
+  safety={state:'paused',ready:false,resumeAvailable:false,reasons:['quotes_stale'],incidentId:'test-incident'};
+  s.reconcileContext();assert.equal(signal.aborted,true);assert.equal(s.status().running,false);assert.equal(s.status().lastForecast,null);
+  finish(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');assert.equal(records.length,0);
+  safety.resumeAvailable=true;assert.equal(s.control({action:'start',commandId:3}).running,false);
+  assert.equal(s.control({action:'start',commandId:4,acknowledgedIncidentId:'test-incident'}).running,true);
+});
 module.exports={fixture,response};

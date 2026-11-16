@@ -1,5 +1,5 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js','settings.js','acquisition.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','proposals.js','auto-session.js');
 chrome.runtime.onInstalled?.addListener(()=>{
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
@@ -34,7 +34,68 @@ let observing = false;
 let panelCollecting = false;
 let lastPanelCollection = -Infinity;
 const privateRequests=new Set();
+let privateRelaySequence=0;
 const privateRounds=new Map();
+let automaticSequence=0,automaticRead=null,automaticReadAt=0;
+const automaticRequest=(event,proposal,extra={})=>requestPrivate({type:'privateTicket',event,proposal,...extra,
+  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)});
+async function automaticContext(){
+  const started=Date.now(),keys=['enabled','eventTabId','observation','observationBinding','spot','collectorCommandId','collectorReadyCommandId','orderSizing','jevRunning','safetyState'];
+  try{
+    const state=await chrome.storage.local.get(keys);
+    const responses=await Promise.all(['/provider/status','/entry'].map(path=>fetch('http://127.0.0.1:8765'+path,
+      {cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)})));
+    if(responses.some(response=>!response.ok))throw Error('provider_unavailable');
+    const [provider,entry]=await Promise.all(responses.map(response=>response.json()));
+    const privateReply=await automaticRequest('READ');
+    const latest=await chrome.storage.local.get(keys),at=Date.now(),o=latest.observation;
+    const snapshot=PublicRecords.snapshot(o,latest.spot,!latest.enabled,'unknown',at);
+    const quotes=PublicRecords.quoteStatuses(o,at,5000),binding=latest.observationBinding,session=provider.analysisSession;
+    let reason=null;
+    if(at<started||at-started>=3000)reason='context_read_stale';
+    else if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId)reason='observation_session_changed';
+    else if(binding?.collectorCommandId!==latest.collectorCommandId||binding?.eventTabId!==latest.eventTabId
+      ||binding?.roundKey!==o?.roundKey||binding?.sourceUrl!==o?.sourceUrl||latest.collectorReadyCommandId!==latest.collectorCommandId)reason='current_market_unverified';
+    else if(provider.running!==true||provider.safety?.ready!==true||latest.jevRunning!==true||latest.safetyState!=='healthy')reason='jev_or_safety_paused';
+    else if(session?.phase!=='active'||!session.anchorStart)reason='analysis_session_inactive';
+    else if(!snapshot.liveUsable||!['YES','NO'].every(side=>quotes[side]?.status==='fresh'))reason='fresh_observed_quotes_required';
+    const privateContext=privateReply?.snapshot;
+    const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
+      jevRunning:provider.running,entry:entry.roundKey===o?.roundKey?entry:null,privateContext,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
+      orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline},at);
+    if(!reason&&!proposals.current)reason='forecast_unavailable_or_changed';
+    if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
+    if(!reason&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
+    const value={ready:!reason,reason,boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
+        &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
+      sessionId:session?.anchorStart,roundKey:o?.roundKey,roundEnd:o?.window?.end,
+      sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,
+      sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:Object.values(proposals.sides).flat(),privateReply};
+    automaticRead=value;automaticReadAt=at;return value;
+  }catch{automaticRead={ready:false,reason:'automatic_context_unavailable'};automaticReadAt=Date.now();return automaticRead;}
+}
+const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,
+  onComplete:async()=>{
+    await fetch('http://127.0.0.1:8765/provider/control',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+      credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000),body:JSON.stringify({action:'stop',commandId:Date.now()+1})});
+  },
+  reportIssue:async value=>{
+    const roundKey=typeof value==='string'?value:value?.roundKey;
+    if(!roundKey)return;
+    await fetch('http://127.0.0.1:8765/safety/issue',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+      credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000),
+      body:JSON.stringify({reason:'execution_uncertain',active:true,roundKey})}).catch(()=>{});
+  }});
+function automaticStatus(){
+  const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
+  return {...status,canArm:status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
+}
+chrome.storage.onChanged?.addListener((changes,area)=>{
+  if(area!=='local')return;
+  if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
+    ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state))
+    autoSession?.disarm('settings_or_session_changed');
+});
 const unresolvedOrder=order=>['SUBMITTING','UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(order?.kind);
 function retainPrivateReply(value,commandId){
   const snapshot=value?.snapshot,key=snapshot?.binding?.roundKey;
@@ -169,6 +230,25 @@ async function saveObservation(message, sender) {
 }
 
 async function handleMessage(message, sender) {
+  if(message.type==='publicBtc'){
+    const sourceUrl='https://robinhood.com/crypto/BTC',id=sender.tab.id;
+    if(sender.frameId!==0||!Number.isInteger(id)||sender.tab.url.split('?')[0]!==sourceUrl||message.sourceUrl!==sourceUrl
+      ||typeof message.documentId!=='string'||!message.documentId||message.documentId.length>100)return {status:'unavailable'};
+    const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+    if(state.enabled!==true)return {status:'inactive'};
+    const navigation=tabNavigationVersions.get(id)||0,tab=await chrome.tabs.get(id);
+    if(tab?.url!==sender.tab.url||tab.frozen||tab.discarded)return {status:'unavailable'};
+    const response=await fetch('http://127.0.0.1:8765/public-btc',{method:'GET',credentials:'omit',redirect:'error',cache:'no-store',
+      headers:{'X-Market-Observer':'1'},signal:AbortSignal.timeout(3000)});
+    if(!response.ok)return {status:'unavailable'};
+    const body=await response.json(),currentTab=await chrome.tabs.get(id);
+    const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
+    if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId||currentTab?.url!==tab.url
+      ||currentTab.frozen||currentTab.discarded||navigation!==(tabNavigationVersions.get(id)||0))return {status:'unavailable'};
+    const spot=body?.status==='fresh'?PublicRecords.sanitizeSpot(body.spot):null;
+    return spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now())
+      ?{status:'fresh',spot,documentId:message.documentId,sourceUrl}:{status:'unavailable'};
+  }
   if (message.type==='collectorDiagnostics') {
     const state=await chrome.storage.local.get(['enabled','eventTabId']);
     if (state.enabled!==true || sender.tab.id!==state.eventTabId) return {status:'inactive'};
@@ -241,6 +321,7 @@ function verifiedRole(result,kind,tab,request){
   }catch{return false;}
 }
 function invalidatePrivateRole(){
+  autoSession?.disarm('observer_tab_changed');
   for(const pending of privateRequests){
     pending.roleInvalidated=true;pending.expiresAt=0;
     if(pending.tabId!==null)void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
@@ -423,15 +504,21 @@ function connectObserver(){
     const age=Date.now()-Date.parse(message.at);
     if(!(age>=0&&age<5000)||connectionGeneration&&message.generation!==connectionGeneration||message.cycleId<=lastSocketCycle)return;
     connectionGeneration=message.generation;lastSocketCycle=message.cycleId;
-    if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning}).catch(()=>{});
+    const boundaryGrace=message.safety?.state==='syncing'&&message.safety.boundaryGrace===true&&!message.safety.incidentId;
+    if((message.jevRunning!==true||message.safety?.ready!==true&&!boundaryGrace)
+      &&['armed','submitting'].includes(autoSession?.status().state))autoSession.disarm('source_or_safety_paused');
+    if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning,
+      safetyState:['stopped','syncing','healthy','paused'].includes(message.safety?.state)?message.safety.state:'paused'}).catch(()=>{});
     void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(result=>{
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status}));
+      if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true&&autoSession?.status().state==='armed')void autoSession.tick();
     });
   };
   socket.onclose=()=>{
     if(epoch!==connectionEpoch)return;
     connectionEpoch++;observerSocket=null;
-    void chrome.storage.local.set({collectorReadyCommandId:null,observerConnection:{status:'disconnected',at:new Date().toISOString()}}).catch(()=>{});
+    if(['armed','submitting'].includes(autoSession?.status().state))autoSession.disarm('observer_disconnected');
+    void chrome.storage.local.set({collectorReadyCommandId:null,jevRunning:false,observerConnection:{status:'disconnected',at:new Date().toISOString()}}).catch(()=>{});
   };
   socket.onerror=()=>socket.close();
 }
@@ -439,14 +526,9 @@ chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect'
 if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
 connectObserver();
 
-chrome.runtime.onMessage.addListener((message, sender, reply) => {
-  if(sender.id===chrome.runtime.id&&sender.url===chrome.runtime.getURL('sidepanel.html')&&message.type==='catchUp'){
-    chrome.storage.local.get(['enabled','eventTabId']).then(async state=>{
-      if(!state.enabled||!Number.isInteger(state.eventTabId))return {status:'inactive'};
-      return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'catchUp'}),1800);
-    }).then(reply,()=>reply({status:'unavailable'}));return true;
-  }
-  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html'].some(page=>sender.url===chrome.runtime.getURL(page))&&message.type==='privateTicket'){
+function requestPrivate(message){
+  message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
+  return new Promise(reply=>{
     const preparing=['PREPARE','PREPARE_CANCEL'].includes(message.event),manual=['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event);
     const record={commandId:message.commandId,tabId:null,expiresAt:Math.min(Date.now()+(preparing?8000:manual?2000:1000),Number.isFinite(message.expiresAt)?message.expiresAt:Infinity)};
     if(['PAUSE','OFF','ARM','PREPARE','PREPARE_CANCEL'].includes(message.event))for(const pending of privateRequests){
@@ -490,7 +572,40 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
       reply(retainPrivateReply(value,record.commandId));
     }).finally(()=>privateRequests.delete(record));
-    return true;
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab
+    &&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(sender.url||sender.tab.url||'')){
+    chrome.storage.local.get('eventTabId').then(state=>{
+      if(state.eventTabId===sender.tab.id)autoSession?.disarm('manual_intervention');reply({status:'received'});
+    });return true;
+  }
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&['AUTO_STATUS','AUTO_ARM','AUTO_DISARM'].includes(message.type)){
+    if(message.type==='AUTO_DISARM'){autoSession?.disarm('user_disarmed');reply(automaticStatus());return false;}
+    (async()=>{
+      if(!autoSession)return automaticStatus();
+      if(message.type==='AUTO_ARM')await autoSession.arm(message.limits);
+      else if(!['armed','submitting'].includes(autoSession.status().state)
+        &&(Date.now()-automaticReadAt>=1000||Date.now()<automaticReadAt))await automaticContext();
+      return automaticStatus();
+    })().then(reply,()=>reply({state:'paused',reason:'automatic_control_unavailable',canArm:false}));return true;
+  }
+  if(sender.id===chrome.runtime.id&&sender.url===chrome.runtime.getURL('sidepanel.html')&&message.type==='catchUp'){
+    chrome.storage.local.get(['enabled','eventTabId']).then(async state=>{
+      if(!state.enabled||!Number.isInteger(state.eventTabId))return {status:'inactive'};
+      return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'catchUp'}),1800);
+    }).then(reply,()=>reply({status:'unavailable'}));return true;
+  }
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html'].some(page=>sender.url===chrome.runtime.getURL(page))&&message.type==='privateTicket'){
+    if(message.event==='READ'&&['armed','submitting'].includes(autoSession?.status().state)){
+      const age=Date.now()-automaticReadAt;
+      reply(age>=0&&age<5000&&automaticRead?.privateReply?automaticRead.privateReply:{status:{kind:'PAUSED',reason:'automatic_read_pending'}});return false;
+    }
+    if(message.event!=='READ') autoSession?.disarm('manual_action');
+    Promise.resolve().then(()=>requestPrivate(message)).then(reply);return true;
   }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']
     .some(page=>sender.url===chrome.runtime.getURL(page)) && message.type==='cancelCapture') {

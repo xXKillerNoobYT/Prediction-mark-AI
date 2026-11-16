@@ -47,7 +47,7 @@ test('real CLI entry point starts without circular-dependency warnings on an iso
   assert.doesNotMatch(result.stderr,/circular|Warning|parseDecision/);
 });
 
-test('collector Stop always stops Jev even when an older client requests preserved running intent',async t=>{
+test('unsafe startup stays paused and collector Stop cannot preserve running intent',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'coupled-stop-')),id='h'.repeat(32);let calls=0;
   const server=createServer({extensionId:id,logFile:path.join(dir,'log'),fetchImpl:async()=>{calls++;throw Error('no model call');}});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -56,9 +56,33 @@ test('collector Stop always stops Jev even when an older client requests preserv
   const post=async(route,body)=>(await fetch(base+route,{method:'POST',headers:{Origin:'chrome-extension://'+id,
     'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)})).json();
   await post('/provider/key',{key:'fake-stop-test-key',commandId:1});
-  assert.equal((await post('/provider/control',{action:'start',commandId:2})).running,true);
+  const started=await post('/provider/control',{action:'start',commandId:2});
+  assert.equal(started.running,false);assert.equal(started.state,'safety_paused');
+  assert.equal(started.safety.ready,false);
   await post('/collector',{active:false,commandId:3,stopProvider:false});
   const status=await(await fetch(base+'/provider/status',{headers:{Connection:'close'}})).json();
   assert.equal(status.running,false);assert.equal(status.configured,true);
   assert.equal((await post('/provider/tick',{})).status,'not_started');assert.equal(calls,0);
+});
+
+test('health timer operates without a panel and safety writes reject untrusted origins and private fields',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'safety-http-')),id='i'.repeat(32);
+  let now=Date.parse('2026-11-16T01:00:00Z'),drains=0,closed=false;
+  const server=createServer({extensionId:id,logFile:path.join(dir,'log'),now:()=>now,healthIntervalMs:5,
+    repairDispatcherFactory:()=>({drain:async()=>{drains++;},status:()=>({state:'maintenance'}),close:()=>{closed=true;}})});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const base='http://127.0.0.1:'+server.address().port;
+  const post=(route,body,origin='chrome-extension://'+id)=>fetch(base+route,{method:'POST',headers:{Origin:origin,
+    'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},body:JSON.stringify(body)});
+  const initial=await(await fetch(base+'/safety',{headers:{Connection:'close'}})).json();assert.equal(initial.state,'syncing');
+  now+=120001;await new Promise(resolve=>setTimeout(resolve,30));
+  const fault=await(await fetch(base+'/safety',{headers:{Connection:'close'}})).json();assert.equal(fault.state,'paused');assert.ok(drains>0);
+  assert.equal((await post('/safety/ack',{incidentId:fault.incidentId},'https://foreign.example')).status,403);
+  assert.equal((await post('/safety/ack',{incidentId:fault.incidentId,holdings:'PRIVATE_CANARY'})).status,400);
+  assert.equal((await post('/safety/issue',{reason:'execution_uncertain',active:true,roundKey:'unverified'})).status,400);
+  assert.equal((await post('/safety/ack',{incidentId:fault.incidentId})).status,200);
+  const state=await(await post('/provider/control',{action:'start',commandId:1,acknowledgedIncidentId:fault.incidentId})).json();
+  assert.equal(state.running,false);assert.equal(state.safety.resumeAvailable,false);assert.doesNotMatch(JSON.stringify(state),/PRIVATE_CANARY/);
+  await new Promise(resolve=>server.close(resolve));assert.equal(closed,true);
 });

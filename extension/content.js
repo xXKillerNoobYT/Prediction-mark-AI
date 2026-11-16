@@ -24,10 +24,16 @@ function privateReply(){
 }
 if(liveSync){
   for(const event of ['input','change'])document.addEventListener(event,e=>{
-    if(!ticketAdapter.isWriting()&&ticketAdapter.owns(e.target)){liveSync.pause('manual_edit');orderController?.pause('manual_edit');}
+    if(!ticketAdapter.isWriting()&&ticketAdapter.owns(e.target)){
+      liveSync.pause('manual_edit');orderController?.pause('manual_edit');
+      void chrome.runtime.sendMessage({type:'autoIntervention'}).catch(()=>{});
+    }
   },true);
   document.addEventListener('click',e=>{
-    const button=e.target.closest?.('button');
+    const button=e.target.closest?.('button, [role="button"], [role="combobox"]');
+    if(button&&!ticketAdapter.isWriting()&&ticketAdapter.owns(button)){
+      orderController?.pause('manual_action');void chrome.runtime.sendMessage({type:'autoIntervention'}).catch(()=>{});
+    }
     if(button&&ticketAdapter.owns(button)&&/^(Review order|Close all|Closeall|Submit|Place order|Confirm|Buy Yes|Buy No|Buy more|Close)$/i.test(text(button)))liveSync.pause('review_or_action_transition');
   },true);
   if(typeof MutationObserver==='function')new MutationObserver(()=>liveSync.inspect()).observe(document.documentElement,{subtree:true,childList:true,attributes:true});
@@ -62,27 +68,42 @@ function btcCategoryDestination(link) {
 }
 
 async function inspect(recovery=null,emitDiagnostics=true) {
+  const diagnostics={sourceUrl:location.origin+location.pathname,windowStart:null,windowEnd:null,
+    titleRecognized:false,windowVerified:false,termsVerified:false,observedSideCount:null,
+    pairedQuoteCount:null,currentControlCount:null,selectedSide:null,discoveryCandidateCount:null,
+    publicFeedStatus:'not_checked',publicFeedReason:null};
   if (location.pathname === '/prediction-markets') {
+    diagnostics.phase='hub';
     const tabs = exact('[role="tab"]', '15 min');
     if (tabs.length === 1 && tabs[0].getAttribute('aria-selected') !== 'true' && !hubTabClicked) {
-      return {progress:true,discoveryControl:tabs[0]};
+      return {progress:true,discoveryControl:tabs[0],diagnostics};
     }
     const links = [...document.querySelectorAll('a[href]')]
       .filter(element => visible(element) && Market.discoveryCandidate(element.href, text(element)));
     const destinations = [...new Map(links.map(link => [new URL(link.href).pathname, link])).values()];
+    diagnostics.discoveryCandidateCount=Math.min(1000,destinations.length);
     if (destinations.length === 1&&!discoveryAttempted) {
-      return {progress:true,discoveryUrl:destinations[0].href};
+      return {progress:true,discoveryUrl:destinations[0].href,diagnostics};
     }
     if(tabs.length===0&&destinations.length===0&&!recovery?.hubCategoryAttempted){
       const btcLinks=exact('a[href]','BTC');
       const destination=btcLinks.length===1?btcCategoryDestination(btcLinks[0]):null;
-      if(destination)return {progress:true,discoveryUrl:destination,discoveryCategory:true};
+      if(destination)return {progress:true,discoveryUrl:destination,discoveryCategory:true,diagnostics};
     }
-    return {progress:false};
+    return {progress:false,diagnostics};
   }
 
   if (location.pathname === '/crypto/BTC') {
     if (text(document.querySelector('h1')) !== 'Bitcoin') return {spot:null};
+    const route=location.href,navigation=navigationStartedAt;
+    let publicQuote=null;
+    try{publicQuote=await chrome.runtime.sendMessage({type:'publicBtc',sourceUrl:location.origin+location.pathname,documentId:observerDocumentId});}catch{}
+    if(!contextAlive||location.href!==route||navigationStartedAt!==navigation||text(document.querySelector('h1'))!=='Bitcoin')return {spot:null};
+    const readAt=new Date().toISOString();
+    if(publicQuote?.status==='fresh'&&publicQuote.documentId===observerDocumentId&&publicQuote.sourceUrl===location.origin+location.pathname){
+      const spot=PublicRecords.sanitizeSpot({...publicQuote.spot,observedAt:readAt,lastReadAt:readAt});
+      if(spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now()))return {spot};
+    }
     const values = [...document.querySelectorAll('[data-testid="PortfolioValue"] [aria-label]')]
       .filter(visible);
     const price = values[0]?.getAttribute('aria-label');
@@ -96,9 +117,9 @@ async function inspect(recovery=null,emitDiagnostics=true) {
   if (!eventPath(location.href)) return null;
   const title = text(document.querySelector('h1'));
   if (!/^BTC 15 min · /.test(title)) {
-    if(emitDiagnostics)reportDiagnostics({phase:'title_guard',titleRecognized:false,windowVerified:false,termsVerified:false,
-      observedSideCount:null,pairedQuoteCount:null,currentControlCount:null,selectedSide:null});
-    return {progress:false};
+    diagnostics.phase='title_guard';
+    if(emitDiagnostics)reportDiagnostics(diagnostics);
+    return {progress:false,diagnostics};
   }
   const nodes = [...document.querySelectorAll('body *')].filter(visible);
   const leaves = nodes.filter(element => element.children.length === 0).map(text).filter(Boolean);
@@ -116,6 +137,8 @@ async function inspect(recovery=null,emitDiagnostics=true) {
     : dates.length > 1 || (dates.length === 1 && !dateWindow);
   const window = dateConflict ? null : aboutTerms?.window || dateWindow || null;
   const terms = dateConflict ? null : aboutTerms;
+  Object.assign(diagnostics,{windowStart:window?.start||null,windowEnd:window?.end||null,
+    titleRecognized:true,windowVerified:!!window,termsVerified:!!terms});
   const identityAt=new Date().toISOString();
   const identityObservation=window&&terms?{sourceUrl:location.origin+location.pathname,title,window,terms,observedAt:identityAt,
     roundKey:Market.roundKey(window,terms.threshold,location.origin+location.pathname),pairs:[],selectedSide:null,
@@ -123,7 +146,7 @@ async function inspect(recovery=null,emitDiagnostics=true) {
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || eventPath(element.href));
   if (window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
-    return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{phase:'closed_window',
+    return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{...diagnostics,phase:'closed_window',
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
       pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};
   }
@@ -188,20 +211,32 @@ async function inspect(recovery=null,emitDiagnostics=true) {
     ],
   };
   const current = window && Date.now() >= Date.parse(window.start) && Date.now() < Date.parse(window.end);
+  if(current&&terms){
+    diagnostics.publicFeedStatus='unavailable';diagnostics.publicFeedReason='reader_unavailable';
+  }
   if(current&&terms&&globalThis.PublicQuoteBridge&&globalThis.PublicRecords){
+    const reasons=['dom_binding_missing','round_not_current','event_url_invalid','ambiguous_contract','metadata_not_matched',
+      'conflicting_quote','quote_missing','quote_identity_or_state','quote_stale','dom_quote_not_corroborated'];
     try{
       const feed=PublicQuoteBridge.read(observation,healthAt);
+      diagnostics.publicFeedReason=feed.status==='unavailable'&&reasons.includes(feed.reason)?feed.reason:'invalid_feed';
       if(feed.status==='verified'&&feed.sourceHealth?.sourceStatus==='fresh'&&feed.sourceHealth.lastReadAt===new Date(healthAt).toISOString()
         &&feed.sourceHealth.lastSourceUpdateAt===feed.evidence?.sourceUpdatedAt){
         const quoteEvidence={...feed.evidence,validatedAt:feed.sourceHealth.lastReadAt};
+        diagnostics.publicFeedReason='validation_failed';
         const candidate=PublicRecords.sanitizeObservation({...observation,observedAt:feed.sourceHealth.lastReadAt,
           sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
           pairs:feed.pairs.map(pair=>({...pair,quoteEvidence}))});
-        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>pair.provenance==='page-public-feed'))Object.assign(observation,candidate);
+        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>pair.provenance==='page-public-feed')){
+          Object.assign(observation,candidate);diagnostics.publicFeedStatus='verified';diagnostics.publicFeedReason=null;
+        }
       }
-    }catch{}
+    }catch{
+      diagnostics.publicFeedStatus='error';
+      if(diagnostics.publicFeedReason!=='validation_failed')diagnostics.publicFeedReason='read_failed';
+    }
   }
-  return {window,identityObservation,observation:current && terms ? observation : null, usableQuote:current && observation.pairs.length >= 1 && !!terms,diagnostics:{phase:'event',
+  return {window,identityObservation,observation:current && terms ? observation : null, usableQuote:current && observation.pairs.length >= 1 && !!terms,diagnostics:{...diagnostics,phase:'event',
     titleRecognized:true,windowVerified:!!window,termsVerified:!!terms,
     observedSideCount:Math.min(2,new Set(labels.map(value=>value.startsWith('Yes')?'YES':'NO')).size),
     pairedQuoteCount:Math.min(2,observation.pairs.length),currentControlCount:Math.min(10,buttons.length),
@@ -248,7 +283,11 @@ async function tick(request=null) {
     const capture=(kind,value)=>({status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
       documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
       ...(kind==='event'?{observation:value}:{spot:value})});
+    if(collectorRoute()!==inspectedRoute)return capture(location.pathname==='/crypto/BTC'?'spot':'event',null);
     if (location.pathname === '/crypto/BTC'){
+      if(!await chrome.runtime.sendMessage({type:'checkTab'}))return {status:'inactive'};
+      const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
+      if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId||collectorRoute()!==inspectedRoute)return {status:'inactive'};
       if(!request&&info?.spot)void chrome.runtime.sendMessage({type:'spot',...info.spot}).catch(()=>{});
       return capture('spot',info?.spot||null);
     }
@@ -260,11 +299,13 @@ async function tick(request=null) {
       currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
       navigationStartedAt,navigationPending,
     });
-    reportDiagnostics(info.diagnostics,decision.action);
+    const categoryDiscovery=info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
+    const discovery=!!(info.discoveryControl||info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery));
+    const plannedAction=discovery&&decision.status!=='verifying'?'FIND_CURRENT':decision.action;
+    reportDiagnostics(info.diagnostics,plannedAction);
     policyDelayMs = decision.delayMs;
     lastVerifiedWindow = info.window || lastVerifiedWindow;
     lastPolicyStatus = decision.status;
-    const categoryDiscovery=info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
     if(categoryDiscovery)decision.state.hubCategoryAttempted=true;
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
     if (!await chrome.runtime.sendMessage({type:'checkTab'})) return;
@@ -273,18 +314,19 @@ async function tick(request=null) {
     if(collectorRoute()!==inspectedRoute)return capture('event',null);
     if(decision.action==='OBSERVE')navigationPending=false;
     if (info.observation&&!request) void chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId}).catch(()=>{});
+    let attemptedAction='NONE';
     if(decision.status!=='verifying'){
-      if (info.discoveryControl) {hubTabClicked=true;beginCollectorNavigation();info.discoveryControl.click();}
+      if (info.discoveryControl) {hubTabClicked=true;beginCollectorNavigation();info.discoveryControl.click();attemptedAction='FIND_CURRENT';}
       if (info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery)) {
         if(!info.discoveryCategory)discoveryAttempted=true;
-        beginCollectorNavigation();location.assign(info.discoveryUrl);
+        beginCollectorNavigation();location.assign(info.discoveryUrl);attemptedAction='FIND_CURRENT';
       }
-      if (decision.action === 'CLICK_CURRENT') {beginCollectorNavigation();info.currentControl.click();}
-      if (decision.action === 'FIND_CURRENT') {beginCollectorNavigation();location.assign('https://robinhood.com/prediction-markets');}
-      if (decision.action === 'RELOAD') {beginCollectorNavigation();location.reload();}
+      if (decision.action === 'CLICK_CURRENT') {beginCollectorNavigation();info.currentControl.click();attemptedAction='CLICK_CURRENT';}
+      if (decision.action === 'FIND_CURRENT') {beginCollectorNavigation();location.assign('https://robinhood.com/prediction-markets');attemptedAction='FIND_CURRENT';}
+      if (decision.action === 'RELOAD') {beginCollectorNavigation();location.reload();attemptedAction='RELOAD';}
     }
     recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));
-    if (['CLICK_CURRENT','RELOAD'].includes(decision.action)) reportDiagnostics(info.diagnostics,decision.action,decision.action);
+    if (attemptedAction!=='NONE') reportDiagnostics(info.diagnostics,plannedAction,attemptedAction);
     void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});
     return capture('event',info.observation||null);
   } finally {
@@ -351,11 +393,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
   for(const [key,value]of Object.entries(changes))liveEnvironment[key]=value.newValue;
   if(liveSync){
     if(changes.liveSyncEnabled)liveSync.setEnabled(changes.liveSyncEnabled.newValue===true);
-    if(changes.jevRunning?.newValue===false)liveSync.pause('jev_paused');
+    if(changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused')liveSync.pause('jev_or_safety_paused');
     if(changes.enabled?.newValue===false||changes.collectorCommandId||changes.strengthThreshold)liveSync.pause('observation_or_settings_changed');
     liveSync.inspect();
   }
-  if(orderController && (changes.enabled?.newValue===false||changes.collectorCommandId||changes.jevRunning?.newValue===false
+  if(orderController && (changes.enabled?.newValue===false||changes.collectorCommandId||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
     ||changes.observation?.oldValue?.roundKey&&changes.observation.oldValue.roundKey!==changes.observation.newValue?.roundKey)){
     orderController.pause('observation_or_session_changed');
   }
@@ -419,11 +461,12 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
       orderController?.pause('user_pause');
       reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;
     }
-    Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold','jevRunning'])).then(async env=>{
+    Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold','jevRunning','orderSizing','safetyState'])).then(async env=>{
       if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&event!=='READ')return {status:liveSync.status()};
       if(!Number.isFinite(message.expiresAt)||Date.now()>=message.expiresAt)return {status:liveSync.pause('request_expired')};
       liveEnvironment=env;liveTabId=message.tabId;liveSync.setEnabled(env.liveSyncEnabled===true);
       if(['PREPARE','COMMIT','PREPARE_CANCEL'].includes(event)){
+        if(env.safetyState==='paused'){orderController?.pause('safety_paused');return {status:liveSync.pause('safety_paused'),order:orderController?.status()};}
         if(!orderController||env.enabled!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'observer_or_controller_unavailable'}};
         if(event==='PREPARE'&&message.proposal?.action!=='CLOSE'&&env.jevRunning!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'jev_paused'}};
         liveSync.pause('manual_order_review');

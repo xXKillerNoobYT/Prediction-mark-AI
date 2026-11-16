@@ -2,6 +2,7 @@
 
 const {sanitizeObservation, sanitizeSpot, snapshot,quoteStatuses} = require('../extension/public-records.js');
 const {quoteScenarios}=require('../extension/estimate.js');
+const {buildDecisionMath}=require('./decision-math.cjs');
 
 function coverage(values, field = 'observedAt') {
   const times = values.map(value => value[field]).filter(Boolean).sort();
@@ -139,6 +140,7 @@ function createHistory() {
         legend:{status:'unavailable; safe public DOM provenance unverified',current:null,
           todayRange:null,range52Week:null,rolling24hRange:null,quote:null,volume24h:null},
         units:{quote:'US cents per contract', spot:'USD per BTC'}},
+      decisionMath:buildDecisionMath({observation:safe,spot,samples,now,costs:options.decisionCosts}),
       priceHistory:{feed:'Robinhood crypto/BTC context; not settlement proof',
         resolution:'observed scrapes, not exchange ticks', coverage:coverage(samples),
         lastMinuteSamples:lastMinute,

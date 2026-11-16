@@ -1,0 +1,111 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+const {validState}=require('../companion/incident-store.cjs');
+const start=Date.parse('2026-11-15T21:00:00.000Z');
+function input(now,windowStart=start){const at=new Date(now).toISOString();return {connection:{connected:true,generation:'test'},collectorStopped:false,
+  snapshot:{observedAt:at,spotContext:{observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'},sourceHealth:{sourceStatus:'fresh'},
+    window:{start:new Date(windowStart).toISOString(),end:new Date(windowStart+900000).toISOString()},
+    quoteStatus:{YES:{status:'fresh',bid:40,ask:42,observedAt:at},NO:{status:'fresh',bid:57,ask:59,observedAt:at}},
+    acquisition:{generation:'test'},liveUsable:true,liveMissing:[],logStatus:'recording'}};}
+test('stale required input pauses immediately, queues once, and needs explicit fresh acknowledgement',()=>{
+  let now=start+10000,saved=null,queued=0;const store={supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save:v=>{assert.ok(validState(v));saved=structuredClone(v);}};
+  const s=createSafetySupervisor({now:()=>now,store,onIncident:()=>queued++});const fresh=input(now);
+  assert.equal(s.observe(fresh).ready,true);now+=5000;const paused=s.observe(fresh);
+  assert.equal(paused.state,'paused');assert.equal(paused.ready,false);assert.ok(paused.reasons.includes('event_stale'));assert.equal(queued,0);
+  now+=15000;s.observe(fresh);s.observe(fresh);assert.equal(queued,1);assert.equal(saved.incidents.length,1);
+  assert.equal(s.resume(paused.incidentId),false);
+  assert.equal(s.observe(input(now)).state,'paused');assert.equal(s.status().resumeAvailable,true);
+  assert.equal(s.resume('wrong'),false);assert.equal(s.resume(paused.incidentId),true);assert.equal(s.status().state,'healthy');
+});
+test('a retained opposite quote cannot satisfy full market health',()=>{
+  const now=start+20000,s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(input(now)).ready,true);
+  const p=input(now);p.snapshot.quoteStatus.NO.observedAt=new Date(now-5000).toISOString();
+  assert.equal(s.observe(p).state,'paused');assert.ok(s.status().reasons.includes('quotes_stale'));
+});
+test('a new capture timestamp cannot make a conflicting opposite quote healthy',()=>{
+  const now=start+20000,s=createSafetySupervisor({now:()=>now});s.observe(input(now));
+  for(const status of ['conflicting','unavailable','stale',undefined]){
+    const p=input(now);p.snapshot.quoteStatus.NO.status=status;
+    assert.equal(s.observe(p).ready,false);assert.ok(s.status().reasons.includes('quotes_stale'));
+  }
+});
+test('verified rollover recovery lasts less than two minutes and complete fresh next data ends it',()=>{
+  let now=start+899000,queued=0;const s=createSafetySupervisor({now:()=>now,onIncident:()=>queued++});s.observe(input(now));
+  for(const offset of [0,4999,5000,30000,119999]){
+    now=start+900000+offset;assert.equal(s.observe(input(now)).state,'syncing');assert.equal(s.status().boundaryGrace,true);
+    assert.equal(s.status().recoveryDeadline,new Date(start+1020000).toISOString());assert.equal(s.status().incidentId,null);
+  }
+  assert.equal(queued,0);assert.equal(s.observe(input(now,start+900000)).state,'healthy');
+  assert.equal(s.status().boundaryGrace,false);assert.equal(s.status().recoveryDeadline,null);
+});
+test('old, navigating and partial next windows expire at the same old cutoff deadline exactly once',()=>{
+  for(const mode of ['old','missing','partial']){
+    let now=start+899000,queued=0;const s=createSafetySupervisor({now:()=>now,onIncident:()=>queued++});s.observe(input(now));
+    const pending=()=>{const p=input(now,mode==='partial'?start+900000:start);
+      if(mode==='missing')p.snapshot.window=null;if(mode==='partial')p.snapshot.quoteStatus.NO=null;
+      p.snapshot.liveUsable=false;return p;};
+    now=start+1019999;assert.equal(s.observe(pending()).state,'syncing');assert.equal(queued,0);
+    now++;assert.equal(s.observe(pending()).state,'paused');assert.equal(s.status().boundaryGrace,false);assert.equal(queued,1);
+    s.observe(pending());assert.equal(queued,1);
+    assert.equal(s.observe(input(now,start+900000)).state,'paused');assert.equal(s.status().resumeAvailable,true);
+  }
+});
+test('startup stale and a healthy reading before the final five seconds never authorize recovery',()=>{
+  for(const healthyOffset of [null,-5001]){
+    let now=start+900000+(healthyOffset||0);const s=createSafetySupervisor({now:()=>now});
+    if(healthyOffset!==null)s.observe(input(now));now=start+900001;
+    assert.equal(s.observe(input(now)).boundaryGrace,false);assert.equal(s.status().recoveryDeadline,null);
+  }
+  let now=start+895000;const s=createSafetySupervisor({now:()=>now});s.observe(input(now));now=start+900000;
+  assert.equal(s.observe(input(now)).boundaryGrace,true);
+});
+test('rollover never masks unrelated source, transport, execution, archive, identity or incident faults',()=>{
+  const faults=[
+    p=>p.connection.connected=false,p=>p.connection.generation='other',p=>p.snapshot.acquisition.generation='other',
+    p=>p.executionUncertain=true,p=>p.snapshot.logStatus='unavailable',p=>p.snapshot.logStatus='restore_unavailable',
+    p=>p.snapshot.spotContext.sourceStatus='stale',p=>p.snapshot.spotContext.lastSourceUpdateAt=new Date(start+895001).toISOString(),
+    p=>p.snapshot.spotContext.lastReadAt=null,p=>p.snapshot.spotContext.observedAt=new Date(start+900002).toISOString(),
+    p=>p.snapshot.quoteStatus.NO.status='conflicting',p=>p.snapshot.window={start:'bad',end:'bad'},
+    p=>p.snapshot.window=input(start+900001,start-900000).snapshot.window,
+    p=>p.snapshot.window=input(start+900001,start+1800000).snapshot.window,
+  ];
+  for(const fault of faults){
+    let now=start+899000;const s=createSafetySupervisor({now:()=>now});s.observe(input(now));
+    now=start+900001;const p=input(now);fault(p);assert.equal(s.observe(p).state,'paused');assert.equal(s.status().boundaryGrace,false);
+    assert.equal(s.observe(input(now)).state,'paused');assert.equal(s.status().boundaryGrace,false);
+  }
+  let now=start+899000;const broken=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>{throw Error('unavailable');}}});
+  broken.observe(input(now));now=start+900001;assert.equal(broken.observe(input(now)).boundaryGrace,false);
+});
+test('a restored pause survives fresh public data and unresolved execution needs explicit reconciliation',()=>{
+  let now=start+10000,saved={version:1,activeId:null,incidents:[]};const store={supported:true,load:()=>structuredClone(saved),save:v=>{saved=structuredClone(v);}};
+  const first=createSafetySupervisor({now:()=>now,store});first.observe(input(now));const fault=input(now);fault.executionUncertain=true;
+  first.observe(fault);const id=first.status().incidentId;
+  const second=createSafetySupervisor({now:()=>now,store});assert.equal(second.observe(input(now)).state,'paused');
+  assert.equal(second.resume(id),false);assert.ok(second.status().reasons.includes('execution_uncertain'));
+  const reconciled=input(now);reconciled.executionUncertain=false;second.observe(reconciled);assert.equal(second.resume(id),true);
+});
+test('incident payload excludes raw input and a corrupted store blocks resume',()=>{
+  let now=start+10000,saved;const store={supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save:v=>{saved=structuredClone(v);}};
+  const s=createSafetySupervisor({now:()=>now,store});s.observe(input(now));const fault=input(now);
+  fault.snapshot.holdings='PRIVATE_CANARY';fault.snapshot.error='PRIVATE_CANARY';fault.executionUncertain=true;s.observe(fault);
+  assert.doesNotMatch(JSON.stringify(saved),/PRIVATE_CANARY|holdings|error/);assert.ok(validState(saved));
+  const broken=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>{throw Error('corrupt');},save:()=>{throw Error('unwritable');}}});
+  assert.equal(broken.observe(input(now)).state,'paused');assert.equal(broken.resume(),false);assert.equal(broken.status().persistence,'unavailable');
+});
+test('a startup without data becomes one incident after two minutes, while explicitly stopped observation does not',()=>{
+  let now=start;const s=createSafetySupervisor({now:()=>now});assert.equal(s.observe({}).state,'syncing');now+=120000;
+  assert.equal(s.observe({}).state,'paused');assert.equal(s.queued().length,1);
+  const stopped=createSafetySupervisor({now:()=>now});stopped.observe({collectorStopped:true});now+=130000;
+  assert.equal(stopped.observe({collectorStopped:true}).state,'stopped');assert.equal(stopped.queued().length,0);
+});
+test('restart marks an interrupted repair blocked without automatically retrying a running job',()=>{
+  let now=start+10000,saved={version:1,activeId:null,incidents:[]};const store={supported:true,load:()=>structuredClone(saved),save:v=>{saved=structuredClone(v);}};
+  const s=createSafetySupervisor({now:()=>now,store});s.observe(input(now));s.observe({...input(now),executionUncertain:true});
+  s.updateDelivery(s.status().incidentId,{state:'running',attempts:1});
+  const restored=createSafetySupervisor({now:()=>now,store});restored.observe(input(now));
+  assert.equal(restored.status().incidentDelivery.state,'blocked');assert.equal(restored.status().incidentDelivery.reason,'repair_interrupted');
+  assert.equal(restored.queued().length,0);
+});

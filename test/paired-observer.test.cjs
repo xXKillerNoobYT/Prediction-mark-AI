@@ -39,10 +39,10 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
-  const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[];
+  const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[];
   const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
@@ -68,11 +68,15 @@ function worker({reply,identify,blockedLogs=false,deadlineTimer=setTimeout}={}){
     chrome,Date:ClockDate,WebSocket:Socket,Acquisition,AbortSignal,setTimeout:deadlineTimer,clearTimeout,TextEncoder,
     crypto:require('node:crypto').webcrypto,
     PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
-    fetch:async(url,options)=>{writes.push(JSON.parse(options.body));return blockedLogs?new Promise(()=>{}):new Response('{}');},
+    fetch:async(url,options)=>{
+      if(url==='http://127.0.0.1:8765/public-btc'){publicRequests.push({url,options});return publicBtc?publicBtc(url,options):new Response('{}');}
+      writes.push(JSON.parse(options.body));return blockedLogs?new Promise(()=>{}):new Response('{}');},
   });
   const socket=sockets[0];socket.readyState=1;socket.onopen();
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,
+  return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,
+    publicBtc(message={},sender={id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0}){
+      return new Promise(resolve=>{if(!listener({type:'publicBtc',sourceUrl:'https://robinhood.com/crypto/BTC',documentId:'btc-doc',...message},sender,resolve))resolve({status:'unavailable'});});},
     tick(cycleId=1,generation='session-a'){socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId,at:new Date(time).toISOString()})});},
     private(message){return new Promise(resolve=>listener({type:'privateTicket',...message},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     setNow(value){time=value;},panel(){return new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));}};
@@ -90,6 +94,39 @@ function roleIdentity(url,message,time=now){
     sourceHealth:{lastReadAt:readAt,lastSourceUpdateAt:null,sourceStatus:'unknown'}});
   return {...common,kind:'event',observation};
 }
+
+function publicBtcBody(){return {status:'fresh',spot:{price:'$64,124.56',observedAt:iso(0),lastReadAt:iso(0),
+  lastSourceUpdateAt:iso(-1000),sourceStatus:'fresh',sourceEvidence:{kind:'robinhood-public-btc',
+    pairId:'3d961844-d360-45fc-989b-f6fca761d511',symbol:'BTCUSD',sourceUpdatedAt:iso(-1000),receivedAt:iso(-500)}}};}
+
+test('public BTC forwarding uses only loopback GET for a current top-frame BTC document',async()=>{
+  const f=worker({publicBtc:()=>new Response(JSON.stringify(publicBtcBody()))});
+  const result=await f.publicBtc();assert.equal(result.status,'fresh');assert.equal(result.documentId,'btc-doc');
+  assert.equal(result.spot.lastSourceUpdateAt,iso(-1000));assert.equal(f.publicRequests.length,1);
+  assert.equal(f.publicRequests[0].options.method,'GET');assert.equal(f.publicRequests[0].options.credentials,'omit');
+  assert.equal(f.publicRequests[0].options.body,undefined);assert.equal(f.writes.length,0);
+  for(const sender of [{id:'foreign',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0},
+    {id:'owned',tab:{id:1,url:'https://robinhood.com/events/example'},frameId:0},
+    {id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:1}]){
+    assert.equal((await f.publicBtc({},sender)).status,'unavailable');
+  }
+  assert.equal(f.publicRequests.length,1);
+});
+
+test('late public BTC forwarding cannot survive pause, session, same-URL navigation, stale source or wrong identity',async()=>{
+  for(const change of ['pause','session','navigation','stale','identity']){
+    let release;const f=worker({publicBtc:()=>new Promise(resolve=>{release=()=>{
+      const body=publicBtcBody();if(change==='identity')body.spot.sourceEvidence.symbol='ETHUSD';
+      resolve(new Response(JSON.stringify(body)));
+    };})});
+    const pending=f.publicBtc();await f.flush();
+    if(change==='pause')f.state.enabled=false;
+    if(change==='session')f.state.collectorCommandId++;
+    if(change==='navigation')f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+    if(change==='stale')f.setNow(now+5000);
+    release();assert.equal((await pending).status,'unavailable',change);assert.equal(f.writes.length,0);
+  }
+});
 
 test('missing role IDs reattach to unique verified existing tabs across windows before collecting',async()=>{
   const f=worker();f.tabMap.delete(1);f.tabMap.delete(2);
@@ -262,6 +299,14 @@ test('duplicate and changed-generation ticks are ignored within a connection',as
   assert.equal(f.requests.length,2);
   f.socket.close();assert.equal(f.state.observerConnection.status,'disconnected');
   f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});assert.equal(f.sockets.length,2);
+});
+
+test('observer disconnect invalidates the running mirror and current capture without issuing a private action',async()=>{
+  const f=worker();f.state.jevRunning=true;f.state.collectorReadyCommandId=5;
+  f.socket.close();await f.flush();
+  assert.equal(f.state.jevRunning,false);assert.equal(f.state.collectorReadyCommandId,null);
+  assert.equal(f.state.observerConnection.status,'disconnected');
+  assert.equal(f.requests.length,0);assert.equal(f.writes.length,0);
 });
 
 test('failed lifecycle status writes do not escape as unhandled rejections or prevent reconnect collection',async()=>{

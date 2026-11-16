@@ -46,6 +46,9 @@ function forecastRequest(packet, image = null) {
           'Entry candidate', 'Strong candidate', 'Very strong candidate', 'Strongest speculative candidate; no guarantee']},
     },
   };
+  request.questions.settlement_yes.instructions+=' decisionMath gives sampled BTC context movement, target gap and time to cutoff. Its crossing proxy and movement bands are uncalibrated zero-drift scenarios, not the final-sixty-second CF BRTI settlement probability. Respect coverage gaps and basis uncertainty; do not convert them into certainty.';
+  request.questions.action.instructions+=' Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window projections charge running costs in skipped windows too. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
+  request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Never raise a score to meet an opportunity quota.';
   if (Buffer.byteLength(JSON.stringify(request)) > MAX_IMAGE_BODY + 49152) throw Error('request budget exceeded');
   return request;
 }

@@ -10,10 +10,16 @@ const {createProviderSession} = require('./provider-session.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
 const {attachObserver} = require('./observer-transport.cjs');
+const {createSafetySupervisor}=require('./safety-supervisor.cjs');
+const {createIncidentStore}=require('./incident-store.cjs');
+const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.cjs');
+const {createPublicBtcReader}=require('./public-btc.cjs');
+const path=require('node:path');
+const BUILD_VERSION=require('../package.json').version;
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue'];
 
 function recordedExport(logFile, now) {
   const archive=readArchive(logFile,now);
@@ -26,7 +32,8 @@ function remember(set, value) {
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
-function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now = Date.now, credentialStore = null, stateStore = null}) {
+function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl, now = Date.now, credentialStore = null, stateStore = null,
+  incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
@@ -43,6 +50,13 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
   const history = createHistory();
   let archiveMetadata=null;
   let collectorDiagnostics=null;
+  let executionUncertain=null,observerTransport=null,healthTimer=null;
+  const safety=createSafetySupervisor({now,store:incidentStore,buildVersion:BUILD_VERSION});
+  const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
+    controlStore:repairControlStore||{load:()=>null,folder:null},now});
+  const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
+    connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
   try {
     const archive=readArchive(logFile,now());archiveMetadata=archive.metadata;
     if (archive.metadata.archivePartial) logStatus='restore_partial';
@@ -67,13 +81,14 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
     } catch { logStatus = 'unavailable'; return false; }
   }
   const provider = createProviderSession({getContext:context, fetchImpl, now, credentialStore, stateStore,requireLive:true,
+    getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
     getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
     history.ingest(clean); remember(signals, clean.reference);
   }});
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const reply = (code, body) => {
       res.writeHead(code, {
         'Content-Type':'application/json', 'Cache-Control':'no-store',
@@ -83,18 +98,23 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       res.end(JSON.stringify(body));
     };
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
+      try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
+    }
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
         capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
-        observerConnection:observerTransport.status(),buildVersion:'0.0.5-background-manual-v2',providerState:provider.status().state});
+        observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:provider.status().state,providerRunning:provider.isRunning(),
+        safety:safetyStatus(),repair:repair.status()});
     }
-    if (req.method === 'GET' && ['/provider/status','/context','/entry'].includes(req.url)
+    if (req.method === 'GET' && ['/provider/status','/context','/entry','/safety'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
       if (req.url === '/entry') return reply(200,{roundKey:latest?.roundKey || null,
         ...(entryEligibility.get(latest?.roundKey) || {state:'unknown',hold:true})});
+      if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status()});
       return reply(200, req.url === '/context' ? context(provider.status().settings) : provider.status());
     }
     if (req.method === 'GET' && req.url === '/export'
@@ -129,6 +149,15 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
     req.on('end', async () => {
       try {
         const incoming = JSON.parse(body);
+        if(req.url==='/safety/ack'){
+          if(Object.keys(incoming).sort().join(',')!=='incidentId'||typeof incoming.incidentId!=='string')throw Error('invalid acknowledgement');
+          return reply(safety.acknowledge(incoming.incidentId)?200:409,safetyStatus());
+        }
+        if(req.url==='/safety/issue'){
+          if(Object.keys(incoming).sort().join(',')!=='active,reason,roundKey'||incoming.reason!=='execution_uncertain'
+            ||typeof incoming.active!=='boolean'||!latest?.roundKey||incoming.roundKey!==latest.roundKey)throw Error('invalid safety issue');
+          executionUncertain=incoming.active;provider.reconcileContext();return reply(200,safetyStatus());
+        }
         if (req.url === '/entry') {
           if (!latest?.roundKey || incoming.roundKey !== latest.roundKey
             || !['none','filled','unknown'].includes(incoming.state) || typeof incoming.hold !== 'boolean') throw Error('invalid entry acknowledgement');
@@ -216,7 +245,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl, now =
       }
     });
   });
-  const observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.status().running});
+  observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
+    getSafety:()=>{provider.reconcileContext();return safety.status();}});
+  server.on('listening',()=>{healthTimer=setInterval(()=>{provider.reconcileContext();void repair.drain().catch(()=>{});},healthIntervalMs);healthTimer.unref?.();});
+  server.on('close',()=>{clearInterval(healthTimer);repair.close();});
   return server;
 }
 
@@ -228,6 +260,7 @@ if (require.main === module) {
       extensionId:process.env.EXTENSION_ID,
       credentialStore:require('./credential-store.cjs').createCredentialStore(),
       stateStore:require('./provider-state-store.cjs').createStateStore(),
+      incidentStore:createIncidentStore(),repairControlStore:createRepairControl(),repoRoot:args[1]||path.dirname(__dirname),
       logFile:resolveLogFile(args[1]),
     }).listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
   } catch {

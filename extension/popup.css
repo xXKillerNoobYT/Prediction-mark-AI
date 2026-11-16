@@ -34,9 +34,12 @@ body .strength-gauge{width:100%;max-height:110px;margin:8px 0}body .strength-gau
 body .header-prices{padding:12px 18px;border-bottom:1px solid var(--j-line)}body #headerPriceComparison{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline;margin:5px 0}body #headerSpotPrice{font-size:22px}body #headerRelation{font-size:12px;color:var(--j-dim)}body [data-relation=above] #headerRelation{color:var(--j-accent)}body [data-relation=below] #headerRelation{color:var(--j-error)}body #headerPriceAge{overflow-wrap:anywhere}
 body .side-target p[id$="ActionName"],body .side-target .candidate-badge{min-height:2.9em}
  .position-choices { display:grid; gap:12px; }
+ body .position-choices[hidden],body .side-targets[hidden]{display:none}
  .position-action { border:1px solid var(--j-line); border-radius:10px; padding:12px; }
  .position-action h3 { margin:0 0 6px; }
  .position-action p { font-size:13px; line-height:1.5; }
  .manual-order-panel { position:sticky; bottom:0; z-index:5; background:var(--j-card); border-top:1px solid var(--j-line); padding:12px 18px; }
  .manual-order-panel:has(#manualReviewCard[hidden]) { position:static; }
  .review-terms { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.5; }
+
+body .automation-banner{padding:8px 18px;border-bottom:1px solid var(--j-line);display:flex;align-items:center;gap:10px}body .automation-banner p{flex:1;margin:0;overflow-wrap:anywhere}body .automation-banner button{font-size:11px}body .automatic-controls .actions{flex-wrap:wrap}body .automatic-controls input{max-width:100%;box-sizing:border-box}

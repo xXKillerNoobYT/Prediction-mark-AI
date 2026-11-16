@@ -33,6 +33,9 @@ if (globalThis.chrome?.storage) {
   let keyBusy = false;
   let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateBusy=false,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'},manualBusy=false;
+  let retainedPosition=null;
+  let executionAttempt=null,executionSafetyReported=null;
+  let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticBusy=false,automaticReadBusy=false,automaticArmPending=false,automaticGeneration=0,automaticCheckedAt=-Infinity;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -40,6 +43,11 @@ if (globalThis.chrome?.storage) {
   const on = (id, event, handler) => byId(id)?.addEventListener(event, handler);
   const cancelCapture = () => {void chrome.runtime.sendMessage({type:'cancelCapture'}).catch(()=>{});};
   function acceptProviderStatus(value) {
+    if(value?.safety?.state==='paused'&&value.safety.incidentId&&value.safety.incidentId!==providerStatus?.safety?.incidentId){
+      privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'safety_incident'};
+      if(!['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(manualStatus.kind))manualStatus={kind:'PAUSED',reason:'safety_incident'};
+      if(globalThis.Proposals)void privateRequest('PAUSE');
+    }
     if(value?.analysisSession?.phase==='completed'&&providerStatus?.analysisSession?.phase!=='completed'&&globalThis.Proposals){
       privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'analysis_session_complete'};void privateRequest('PAUSE');
     }
@@ -65,6 +73,17 @@ if (globalThis.chrome?.storage) {
     hydrate('interval', Market.intervalSeconds(state.intervalSeconds));
     hydrate('liveSyncEnabled',state.liveSyncEnabled===true,true);
     hydrate('strengthThreshold',Number.isInteger(state.strengthThreshold)?state.strengthThreshold:7);
+    const sizing=globalThis.OrderSizing?.normalize(state.orderSizing);
+    hydrate('sizingMode',sizing?.mode||'manual');
+    hydrate('manualContracts',sizing?.manualContracts??1);
+    hydrate('autoBudget',sizing?.autoBudgetCents==null?'':(sizing.autoBudgetCents/100).toFixed(2));
+    hydrate('autoMaxContracts',sizing?.autoMaxContracts??'');
+    const autoLimits=automaticStatus.limits;
+    hydrate('autoSessionBudget',autoLimits?.maxSpendCents==null?'':(autoLimits.maxSpendCents/100).toFixed(2));
+    hydrate('autoSessionContracts',autoLimits?.maxContracts??'');
+    hydrate('autoSessionOrders',autoLimits?.maxOrders??'');
+    hydrate('autoSessionRating',autoLimits?.minRating??state.strengthThreshold??7);
+    hydrate('autoRunningCost',autoLimits?.runningCostCentsPerOrder??'');
     if (!providerStatus?.settings) return;
     hydrate('providerInterval', Market.intervalSeconds(providerStatus.settings.intervalSeconds,15));
     hydrate('roundLimit',Number.isInteger(providerStatus.settings.roundLimit)?providerStatus.settings.roundLimit:0);
@@ -104,9 +123,10 @@ if (globalThis.chrome?.storage) {
     if(!globalThis.Proposals)return null;
     let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
     return Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
-      running:currentMarketReady(),jevRunning:providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
-        &&!stopRequested&&!pendingJevAction&&providerStatus?.analysisSession?.phase!=='completed',entry:entryStatus,privateContext:privateSnapshot,
+      running:currentMarketReady()&&currentObservationBound(o)&&providerStatus?.safety?.state!=='paused',jevRunning:providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
+        &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryStatus,privateContext:privateSnapshot,
       tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:state.strengthThreshold||7,
+      orderSizing:state.orderSizing,
       sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null},Date.now());
   }
   function renderActions(){
@@ -121,16 +141,18 @@ if (globalThis.chrome?.storage) {
       const action=selectedIntent?.side===side?selectedIntent.action:options.some(p=>p.action==='HOLD')?'HOLD':'BUY';
       const p=options.find(value=>value.action===action)||options[0];
       setText(prefix+'ActionStrength',p?.strength==null?'—':String(p.strength));
-      setText(prefix+'ActionName',p?`${p.action.replace('_',' ')} · price-aware heuristic`:'No action estimate');
+      setText(prefix+'ActionName',p?.strength==null?'Current action estimate unavailable':`${p.action.replace('_',' ')} · price-aware heuristic`);
       const gauge=byId(prefix+'StrengthGauge');
       if(p?.strength==null){gauge?.removeAttribute?.('aria-valuenow');gauge?.setAttribute('aria-valuetext','Unavailable');}
       else{gauge?.setAttribute('aria-valuenow',String(p.strength));gauge?.setAttribute('aria-valuetext',`${p.strength} out of10; price-aware heuristic`);}
       byId(prefix+'StrengthArc')?.setAttribute('stroke-dasharray',`${p?.strength==null?0:(p.strength-1)/9*157} 157`);
-      if(p?.limits)for(const [field,value]of Object.entries({Minimum:p.limits.minimumCents,Recommended:p.limits.recommendedCents,Maximum:p.limits.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
+      if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
       setText(prefix+'FillState',p?.action==='HOLD'?'Hold is not a form action.':p?.eligible?'Fill eligible for your selected threshold.':`Fill blocked · ${(p?.reasons?.[0]||'proposal unavailable').replaceAll('_',' ')}.`);
       setText(prefix+'ActionReason',p?.eligible?`Eligible at your ${p.threshold}/10 threshold. ${p.quoteKind} quotes; hypothetical 2¢ fee and 3¢ margin. Actual fees unknown.`
         :p?`${p.reasons.join(', ').replaceAll('_',' ')}. Ratings are not fill probabilities.`:'No fresh proposal.');
+      setText(prefix+'SignalMath',p?.strength==null?'Current model confidence and price edge unavailable.'
+        :`Model confidence ${Number.isInteger(p.confidence)?p.confidence+'/10':'unavailable'} · uncalibrated. Price edge at observed ask ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} · hypothetical fee scenario. Action strength is separate from win probability.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
         if(button){button.hidden=!proposal;button.disabled=privateBusy||manualBusy||!!pendingJevAction||state.enabled!==true||actionName!=='HOLD'&&!proposal?.eligible;button.textContent=proposal?`${actionName.replace('_',' ')} ${proposal.strength??'—'}/10`:actionName;}
@@ -152,32 +174,40 @@ if (globalThis.chrome?.storage) {
   }
 
   function renderManualOrder(model){
-    const position=model?.position,held=position?.state==='held';
+    const identity=positionIdentity(),freshHeld=model?.position?.state==='held';
+    if(retainedPosition?.identity!==identity)retainedPosition=null;
+    const position=freshHeld?model.position:retainedPosition?.position,held=position?.state==='held';
     if(byId('positionChoices'))byId('positionChoices').hidden=!held;
+    if(byId('entryChoices'))byId('entryChoices').hidden=held;
+    setText('positionModeStatus',freshHeld?`Managing ${position.side} · ${position.quantity} confirmed contracts`:'Position needs verification. Last confirmed holding shown; order actions are paused.');
+    if(held&&(!freshHeld||!selectedIntent||selectedIntent.side!==position.side)){
+      setText('primarySignalLabel','Position management');
+      setText('recommendationTitle',freshHeld?`Manage ${position.side} position`:'Position needs verification');
+      setText('signal',freshHeld?'Compare Buy more, Close out and Hold below.':'Waiting for a fresh matching position and order read.');
+    }
     const money=value=>Number.isFinite(value)?`$${(value/100).toFixed(2)}`:'unknown';
-    const options=held?model.sides[position.side]||[]:[];
+    const options=freshHeld?model.sides[position.side]||[]:[];
     for(const action of ['BUY_MORE','CLOSE','HOLD']){
       const proposal=options.find(p=>p.action===action),id='held'+action;
-      const latestForecast=providerStatus?.lastForecast;
-      const probability=latestForecast?.roundKey===state.observation?.roundKey&&Date.now()<Date.parse(latestForecast?.expiresAt)
-        &&(latestForecast.contractFingerprint||PublicRecords.contractFingerprint(latestForecast.inputObservation))===PublicRecords.contractFingerprint(state.observation)
-        ?latestForecast.probabilityYes:null;
-      const p=Number.isFinite(probability)?position?.side==='YES'?probability:1-probability:null;
+      const p=Number.isFinite(proposal?.probability)?proposal.probability:null;
       setText(id+'Rating',proposal?.strength==null?'Rating unavailable':`${proposal.strength}/10 action strength`);
       const q=proposal?.quantity||0,limit=proposal?.limits?.recommendedCents;
-      const detail=action==='BUY_MORE'?`Add one contract at ${money(limit)}. Resulting exposure ${(position?.quantity||0)+1} contracts. Fees confirmed in review.`
+      const detail=action==='BUY_MORE'?`Add ${q||'unverified'} contracts at ${money(limit)} each. Resulting exposure ${proposal?.resultingQuantity??'unknown'} contracts. Actual fees and total verified in review.`
         :action==='CLOSE'?`${q} available contracts. Gross proceeds ${money(Number.isFinite(limit)?q*limit:null)}. Estimated net profit/loss if filled: ${money(proposal?.netProfitCents)}. ${Number.isFinite(proposal?.netProfitCents)?'Verified cost basis and fees required.':'Entry basis or actual fees unavailable.'}`
         :`Estimated chance of this side winning: ${p===null?'unknown':(p*100).toFixed(1)+'%'}. Uncalibrated, as of ${providerStatus?.lastForecast?.inputAsOf||'unknown'}. Settlement payout if this side wins: ${money((position?.quantity||0)*100)}.`;
       setText(id+'Values',detail);
-      const button=byId(id+'Select');if(button)button.disabled=manualBusy||privateBusy||action!=='HOLD'&&!proposal?.eligible;
+      const button=byId(id+'Select');if(button)button.disabled=manualBusy||privateBusy||!freshHeld||action!=='HOLD'&&!proposal?.eligible;
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
     if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
     setText('manualOrderStatus',`Manual actions: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
     const reviewedMarket=review&&state.observation&&review.binding?.roundKey===state.observation.roundKey?`${state.observation.title} · Target $${state.observation.threshold}`:'Previously reviewed market';
-    setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
+    const reviewTotal=review&&Number.isFinite(review.quantity)&&Number.isFinite(review.limitCents)&&Number.isFinite(review.feesCents)
+      ?review.quantity*review.limitCents+(review.action==='CLOSE'?-review.feesCents:review.feesCents):null;
+    const sizingReview=review?.sizing?`\n${review.sizing.policy.mode==='auto'?'Auto quantity · budget '+money(review.sizing.budgetCents):'Manual quantity'} · ${review.action==='CLOSE'?'Net proceeds':'Total cost'} ${money(reviewTotal)}`:'';
+    setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}${sizingReview}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
     setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
-    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||manualBusy||state.enabled!==true;submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
+    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||manualBusy||state.enabled!==true||providerStatus?.safety?.state==='paused';submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
     const orders=privateSnapshot?.orders?.items||[],orderList=byId('openOrderList');
     if(orderList?.replaceChildren){
       orderList.replaceChildren();
@@ -195,6 +225,7 @@ if (globalThis.chrome?.storage) {
   }
 
   function render() {
+    renderAutomation();
     setText('primarySignalLabel','Jev research signal');
     let observation = null;
     try {
@@ -210,9 +241,9 @@ if (globalThis.chrome?.storage) {
       && (issued.contractFingerprint||PublicRecords.contractFingerprint(issued.inputObservation)) === PublicRecords.contractFingerprint(observation);
     const marketReady=currentMarketReady(),quoteDisplayBound=currentObservationBound(observation);
     const findingMarket=state.enabled===true&&!quoteDisplayBound;
-    const valid = !pendingJevAction && !stopRequested && marketReady && providerStatus?.running && providerStatus?.configured
+    const valid = !pendingJevAction && !stopRequested && marketReady && quoteDisplayBound && providerStatus?.running && providerStatus?.configured
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.liveUsable
-      && localMatch && Date.now() < Date.parse(issued.expiresAt);
+      && providerStatus?.safety?.state!=='paused' && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
     const entryCandidate=rec?.action?.startsWith('BUY ') && rec.strength>=7 && entryStatus?.state==='none' && entryStatus?.hold===false
@@ -258,13 +289,22 @@ if (globalThis.chrome?.storage) {
       :pendingJevAction==='start'?'Starting Jev…':null;
     setText('recommendationTitle', pendingLabel ? pendingLabel
       : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : 'No prediction');
-    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : 'Start Jev recommendations');
-    if(byId('toggleJev'))byId('toggleJev').disabled=keyBusy||pendingJevAction==='stop'||pendingJevAction==='disconnect';
+    const safety=providerStatus?.safety,latched=!!safety?.incidentId&&safety.state==='paused';
+    const startLabel=latched?'Resume Jev after repair':'Start Jev recommendations';
+    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
+    for(const id of ['toggleJev','startJev','settingsStartJev']){
+      if(id!=='toggleJev')setText(id,latched?'Resume Jev after repair':'Start Jev');
+      if(byId(id))byId(id).disabled=keyBusy||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable;
+    }
+    setText('safetyStatus',latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
+      :safety?.state==='syncing'?'Waiting for verified current market inputs.':'');
+    if(byId('safetyStatus'))byId('safetyStatus').hidden=!latched&&safety?.state!=='syncing';
     setText('toggleObservations',observationAction==='start'?'Starting observations…':observationAction==='stop'?'Pausing observations…':state.enabled===true?'Pause observations':'Start observations');
     if(byId('toggleObservations'))byId('toggleObservations').disabled=!!observationAction;
     for(const viewSide of ['YES','NO']){
       const prices=estimate?.targets?.[viewSide],prefix=viewSide.toLowerCase();
-      setText(prefix+'Minimum',cents(prices?.lowOfferCents));setText(prefix+'Recommended',cents(prices?.preferredCents));setText(prefix+'Maximum',cents(prices?.maximumCents));
+      setText(prefix+'Minimum',valid?cents(prices?.lowOfferCents):'—');setText(prefix+'Recommended',valid?cents(prices?.preferredCents):'—');setText(prefix+'Maximum',valid?cents(prices?.maximumCents):'—');
+      setText(prefix+'HistoricalLimits',`Original ${viewSide} targets: low ${cents(prices?.lowOfferCents)}, preferred ${cents(prices?.preferredCents)}, maximum ${cents(prices?.maximumCents)}.`);
       setText(prefix+'EstimateAge',prices?.observedAt?`${prices.quoteKind==='implied'?`Implied from ${prices.sourceSide}; not executable`:'Observed original quote'} · ${prices.sourceProvenance || 'legacy observation'} · ${prices.observedAt}${prices.freshAtInput?'':' · stale/conflicting at input'}`:'Original quote unknown');
       const chosen=entryCandidate===viewSide;
       byId(prefix+'EstimateBox')?.setAttribute('data-recommended',String(chosen));
@@ -274,7 +314,7 @@ if (globalThis.chrome?.storage) {
     const best=comparable.length===2 ? estimate.targets.YES.scenarioNetEdgeCents===estimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : estimate.targets.YES.scenarioNetEdgeCents>estimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
     setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(estimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(estimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
     setText('proposalLimit',entryCandidate?cents(estimate?.targets?.[entryCandidate]?.preferredCents):'—');
-    setText('strengthNumber', estimate ? `${estimate.strength}/10` : '—');
+    setText('strengthNumber', valid&&estimate ? `${estimate.strength}/10` : '—');
     setText('estimateState', estimate ? `Last estimate · ${states.length?states.join(' · '):'current inputs match'} · ${estimate.inputAsOf}` : 'No original estimate available');
     setText('estimateQuote', estimate ? `${side} ${target?.quoteKind || 'unknown'} original quote ${target?.observedAt || 'time unknown'}: bid ${cents(target?.quoteBidCents)}, ask ${cents(target?.quoteAskCents)}; ${target?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
@@ -286,7 +326,7 @@ if (globalThis.chrome?.storage) {
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
-      : `${providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
+      : `${latched?'Auto-paused':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', issued ? `Last forecast ${issued.inputAsOf} · ${ageLabel(issued.inputAsOf)}` : 'No successful forecast yet');
     setText('providerChecked', Number.isFinite(providerCheckedAt)
       ? `Session last checked ${new Date(providerCheckedAt).toISOString()}` : 'Session has not been verified');
@@ -336,13 +376,13 @@ if (globalThis.chrome?.storage) {
     setText('provider', providerStatus?.configured
       ? `Jev ~typesafe/jev-latest ${providerStatus.state} · key configured in companion RAM` : 'Provider not connected · no model prediction');
     const meter = document.getElementById('strengthMeter');
-    if (meter) { meter.hidden = !estimate; if (estimate) meter.value = estimate.strength; }
-    setText('strengthLabel',estimate ? `Last estimate strength ${estimate.strength}/10 · heuristic, not win probability` : 'Strength unavailable');
+    if (meter) { meter.hidden = !valid||!estimate; if (valid&&estimate) meter.value = estimate.strength; }
+    setText('strengthLabel',valid&&estimate ? `Current estimate strength ${estimate.strength}/10 · heuristic, not win probability` : 'Current strength unavailable; previous forecast details below.');
     setText('entryGate', `Research entry: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Existing experiment restrictions remain active.`);
     setText('forecastDetails', providerStatus?.lastForecast
       ? `Last issued uncalibrated pYES ${providerStatus.lastForecast.probabilityYes}; action confidence is separate. `
         + `Input asOf ${providerStatus.lastForecast.inputAsOf}; expires ${providerStatus.lastForecast.expiresAt}. `
-        + `Scenario only: 2¢ fee + 3¢ margin. No execution.` : 'No experimental outcome forecast issued.');
+        + `Forecast scenario: 2¢ fee + 3¢ margin. Actual order fees and your running-cost allowance are checked separately.` : 'No experimental outcome forecast issued.');
     setText('cadenceMode',companion?.observerConnection?.connected
       ?'Background observer connected. Closing this panel does not pause observations or Jev.'
       :'Background connection unavailable. Live actions wait for paired source evidence.');
@@ -456,6 +496,8 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action) {
+    const incident=providerStatus?.safety?.state==='paused'?providerStatus.safety.incidentId:null;
+    if(action==='start'&&incident&&!providerStatus.safety.resumeAvailable){jevControlError='Waiting for healthy inputs before Resume.';render();return;}
     if(action!=='start'&&globalThis.Proposals){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'jev_paused'};void privateRequest('PAUSE');}
     const generation = ++providerGeneration;
     pendingJevAction=action;
@@ -474,7 +516,7 @@ if (globalThis.chrome?.storage) {
         if (ready.enabled!==true) throw Error('observations did not start');
         state.enabled=true;
       }
-      const value = await providerPost('/provider/control',{action,commandId:commandId()});
+      const value = await providerPost('/provider/control',{action,commandId:commandId(),...(action==='start'&&incident?{acknowledgedIncidentId:incident}:{})});
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
       render();
@@ -502,6 +544,80 @@ if (globalThis.chrome?.storage) {
     } catch {panelBridgeWarning='Status refresh unavailable.';}
     finally {panelBusy=false;}
   }
+  function acceptAutomation(value){
+    if(!value||!['disarmed','armed','paused','submitting','completed'].includes(value.state))throw Error('automation_status_unverified');
+    if(['armed','submitting'].includes(value.state)&&(!value.limits||!['maxSpendCents','maxContracts','maxOrders'].every(key=>Number.isSafeInteger(value.limits[key])&&value.limits[key]>0)
+      ||!Number.isInteger(value.limits.minRating)||value.limits.minRating<1||value.limits.minRating>10
+      ||!Number.isInteger(value.limits.roundLimit)||value.limits.roundLimit<0||!Number.isFinite(value.limits.runningCostCentsPerOrder)||value.limits.runningCostCentsPerOrder<0))throw Error('armed_limits_unverified');
+    automaticStatus={state:value.state,reason:typeof value.reason==='string'?value.reason:null,canArm:value.canArm===true,
+      limits:value.limits||null,progress:value.progress||null};
+    automaticCheckedAt=Date.now();
+  }
+  async function automationRequest(type,limits){
+    let timer;
+    try{return await Promise.race([chrome.runtime.sendMessage({type,...(limits?{limits}:{})}),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('automation_response_unconfirmed')),5000);})]);}
+    finally{clearTimeout(timer);}
+  }
+  async function refreshAutomation(){
+    if(automaticReadBusy||automaticBusy||document.visibilityState!=='visible')return;
+    automaticReadBusy=true;const generation=automaticGeneration;
+    try{const value=await automationRequest('AUTO_STATUS');if(generation===automaticGeneration)acceptAutomation(value);}
+    catch{if(generation===automaticGeneration){automaticStatus={state:'unknown',reason:'status_unverified',canArm:false};automaticCheckedAt=-Infinity;}}
+    finally{automaticReadBusy=false;renderAutomation();}
+  }
+  function renderAutomation(){
+    const fresh=Date.now()-automaticCheckedAt>=0&&Date.now()-automaticCheckedAt<3000;
+    const active=['armed','submitting'].includes(automaticStatus.state),known=fresh&&automaticStatus.state!=='unknown';
+    const status=known?automaticStatus.state.toUpperCase():'UNVERIFIED';
+    const reason=automaticStatus.reason?automaticStatus.reason.replaceAll('_',' '):'';
+    setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.`);
+    setText('automaticSummary',`Automation ${status.toLowerCase()}${reason?' · '+reason:''}`);
+    setText('executionModeBadge',known&&active?'AUTO ARMED':known?'MANUAL / AUTO OFF':'MODE UNVERIFIED');
+    const p=automaticStatus.progress,limits=automaticStatus.limits;
+    const money=value=>Number.isFinite(value)?'$'+(value/100).toFixed(2):'unknown';
+    setText('automaticProgress',p?`Session spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Contracts ${p.contracts??'unknown'} / ${limits?.maxContracts??'unknown'}. Submitted orders ${p.submittedOrders??'unknown'} / ${limits?.maxOrders??'unknown'}. Rounds ${p.elapsedRounds??'unknown'}.`:'No verified session progress.');
+    const roundLimit=providerStatus?.settings?.roundLimit;
+    setText('automaticRoundLimit',Number.isInteger(roundLimit)?`Existing analysis-session limit: ${roundLimit===0?'unlimited rounds':roundLimit+' rounds'}. Pausing or ending that session stops automation.`:'Analysis-session round limit unavailable; refresh Jev status before arming.');
+    for(const id of ['autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost'])if(byId(id))byId(id).disabled=automaticBusy||active;
+    if(byId('armAutomatic'))byId('armAutomatic').disabled=automaticBusy||!known||!automaticStatus.canArm||active||!Number.isInteger(roundLimit);
+    for(const id of ['disarmAutomatic','quickDisarmAutomatic'])if(byId(id))byId(id).disabled=automaticBusy&&automaticStatus.state==='disarming';
+  }
+  async function armAutomatic(){
+    if(automaticBusy||automaticArmPending)return;
+    automaticArmPending=true;
+    await refreshAutomation();
+    if(automaticStatus.canArm!==true||Date.now()-automaticCheckedAt>=3000||['armed','submitting'].includes(automaticStatus.state)){
+      automaticArmPending=false;setText('automaticControlResult','Cannot arm: fresh healthy inputs and a verified idle order state are required.');return;
+    }
+    const budgetText=String(byId('autoSessionBudget').value).trim();
+    const costText=String(byId('autoRunningCost').value).trim();
+    const limits={maxSpendCents:Math.round(Number(budgetText)*100),maxContracts:Number(byId('autoSessionContracts').value),
+      maxOrders:Number(byId('autoSessionOrders').value),minRating:Number(byId('autoSessionRating').value),roundLimit:providerStatus?.settings?.roundLimit,runningCostCentsPerOrder:Number(costText)};
+    if(!/^\d+(?:\.\d{1,2})?$/.test(budgetText)||!['maxSpendCents','maxContracts','maxOrders'].every(key=>Number.isSafeInteger(limits[key])&&limits[key]>0)
+      ||!/^\d+(?:\.\d{1,2})?$/.test(costText)||!Number.isFinite(limits.runningCostCentsPerOrder)||limits.runningCostCentsPerOrder<0||limits.runningCostCentsPerOrder>Number.MAX_SAFE_INTEGER
+      ||!Number.isInteger(limits.minRating)||limits.minRating<1||limits.minRating>10||!Number.isInteger(limits.roundLimit)||limits.roundLimit<0){
+      automaticArmPending=false;setText('automaticControlResult','Enter a positive session budget, whole contract and order caps, a rating from 1 to 10, and a running-cost allowance (explicit 0 is allowed). Session round settings must be verified.');return;
+    }
+    const generation=++automaticGeneration;automaticBusy=true;renderAutomation();
+    try{
+      const value=await automationRequest('AUTO_ARM',limits);if(generation!==automaticGeneration)return;
+      if(value?.state==='armed'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('armed_limits_changed');
+      acceptAutomation(value);
+      for(const id of ['autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost'])dirtyInputs.delete(id);
+      setText('automaticControlResult',automaticStatus.state==='armed'?'Automatic submission armed for the displayed session limits. Disarm stops new submissions.':'Arming was refused or paused; check the reported reason.');
+    }catch{if(generation===automaticGeneration){automaticStatus={state:'unknown',reason:'arm_response_unconfirmed',canArm:false};automaticCheckedAt=-Infinity;setText('automaticControlResult','Arm outcome unconfirmed. Use Disarm and refresh status.');}}
+    finally{automaticArmPending=false;if(generation===automaticGeneration){automaticBusy=false;renderAutomation();}}
+  }
+  async function disarmAutomatic(){
+    if(automaticBusy&&automaticStatus.state==='disarming')return;
+    const generation=++automaticGeneration;automaticBusy=true;automaticStatus={...automaticStatus,state:'disarming',canArm:false};renderAutomation();
+    setText('automaticControlResult','Disarm requested; waiting for confirmation.');
+    try{const value=await automationRequest('AUTO_DISARM');if(generation!==automaticGeneration)return;acceptAutomation(value);
+      setText('automaticControlResult',automaticStatus.state==='disarmed'?'Automation disarmed. Already submitted orders still need reconciliation.':'Disarm response received; verify the reported state.');}
+    catch{if(generation===automaticGeneration){automaticStatus={state:'unknown',reason:'disarm_unconfirmed',canArm:false};automaticCheckedAt=-Infinity;setText('automaticControlResult','Disarm is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}}
+    finally{if(generation===automaticGeneration){automaticBusy=false;renderAutomation();}}
+  }
   async function privateRequest(event,proposal,extra={}){
     let timer;
     try {
@@ -513,10 +629,34 @@ if (globalThis.chrome?.storage) {
     }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};}
     finally{clearTimeout(timer);}
   }
+  function positionIdentity(){
+    const o=state.observation;
+    return o?.roundKey&&o?.sourceUrl?JSON.stringify([o.roundKey,o.sourceUrl,PublicRecords.contractFingerprint(o)]):null;
+  }
   function acceptPrivate(value){
     if(value?.snapshot)privateSnapshot=value.snapshot;
+    const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
+    const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
+    const matched=b?.roundKey===o?.roundKey&&b?.sourceUrl===o?.sourceUrl&&b?.collectorCommandId===state.collectorCommandId
+      &&b.contractFingerprint===PublicRecords.contractFingerprint(o)&&age>=0&&age<5000;
+    if(matched&&p?.state==='held'&&['YES','NO'].includes(p.side)&&Number.isSafeInteger(p.quantity)&&p.quantity>0){
+      retainedPosition={identity:positionIdentity(),position:{...p}};
+      if(selectedIntent?.action==='BUY'||selectedIntent?.side!==p.side)selectedIntent=null;
+    }else if(matched&&p?.state==='none')retainedPosition=null;
     if(value?.status&&typeof value.status==='object')privateStatus=value.status;
     if(value?.order&&typeof value.order==='object')manualStatus=value.order;
+    if(executionAttempt){
+      const uncertain=['UNKNOWN','SUBMITTING'].includes(manualStatus.kind);
+      const reconciled=['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(manualStatus.kind)
+        &&privateSnapshot?.orders?.state==='known'&&privateSnapshot?.binding?.roundKey===executionAttempt.roundKey;
+      if(uncertain||reconciled)void reportExecutionSafety(uncertain,executionAttempt.roundKey);
+    }
+  }
+  async function reportExecutionSafety(active,roundKey){
+    const key=JSON.stringify([active,roundKey]);if(executionSafetyReported===key)return;
+    executionSafetyReported=key;
+    try{await providerPost('/safety/issue',{reason:'execution_uncertain',active,roundKey});}
+    catch{if(executionSafetyReported===key)executionSafetyReported=null;}
   }
   async function refreshPrivateTicket(){
     if(!globalThis.Proposals||privateBusy||manualBusy||isSettings)return;
@@ -530,7 +670,7 @@ if (globalThis.chrome?.storage) {
     }finally{privateBusy=false;render();}
   }
   async function selectProposal(side,action){
-    if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true)return;
+    if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused')return;
     const generation=++privateUiGeneration;selectedIntent={side,action};privateBusy=true;manualBusy=true;
     try{
       await privateRequest('PAUSE');if(generation!==privateUiGeneration)return;
@@ -543,8 +683,8 @@ if (globalThis.chrome?.storage) {
     }finally{privateBusy=false;manualBusy=false;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
   async function submitManualOrder(){
-    if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;
-    const reviewId=manualStatus.review.id;manualBusy=true;manualStatus={...manualStatus,kind:'SUBMITTING'};render();
+    if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused')return;
+    const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualBusy=true;manualStatus={...manualStatus,kind:'SUBMITTING'};render();
     try {acceptPrivate(await privateRequest('COMMIT',undefined,{reviewId}));}
     finally {manualBusy=false;render();}
   }
@@ -595,7 +735,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing']).then(value => {
     state = value;
     stateLoaded=true;
     render();
@@ -608,17 +748,22 @@ if (globalThis.chrome?.storage) {
     if (changes.enabled) void reconcileDependency();
     if (changes.logStatus) void refreshCompanion();
   });
-  if (!isSettings) setInterval(()=>{ render(); void visiblePanelTick(); }, 1000);
+  setInterval(()=>{ render(); void refreshAutomation(); if(!isSettings)void visiblePanelTick(); }, 1000);
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
+  void refreshAutomation();
 
-  for (const id of ['interval','providerInterval','roundLimit','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold']) {
+  for (const id of ['interval','providerInterval','roundLimit','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold','sizingMode','manualContracts','autoBudget','autoMaxContracts','autoSessionBudget','autoSessionContracts','autoSessionOrders','autoSessionRating','autoRunningCost']) {
     on(id,'input',()=>dirtyInputs.add(id));
     on(id,'change',()=>dirtyInputs.add(id));
   }
   on('openSettings','click',()=>showTab('settings'));
   on('openOptionsShortcut','click',()=>chrome.runtime.openOptionsPage());
   on('refreshSettings','click',()=>refreshCompanion());
+  on('armAutomatic','click',armAutomatic);
+  on('disarmAutomatic','click',disarmAutomatic);
+  on('quickDisarmAutomatic','click',disarmAutomatic);
+  on('refreshAutomatic','click',()=>refreshAutomation());
   function showTab(selected) {
     for (const [tab,pane,button] of [['predictions','overview','overviewTab'],['observations','observationsPane','observationsTab'],
       ['executions','executionsPane','executionsTab'],['settings','settingsPane','openSettings'],['activity','activity','activityTab']]) {
@@ -644,6 +789,21 @@ if (globalThis.chrome?.storage) {
     privateUiGeneration++;await chrome.storage.local.set({liveSyncEnabled:byId('liveSyncEnabled').checked===true,strengthThreshold:threshold});
     dirtyInputs.delete('liveSyncEnabled');dirtyInputs.delete('strengthThreshold');
     setText('liveSyncSettingsStatus','Saved. Select a matching action to arm; prior selections are never restored.');render();
+  });
+  on('saveOrderSizing','click',async()=>{
+    const mode=byId('sizingMode').value,manualContracts=Number(byId('manualContracts').value);
+    const budgetText=byId('autoBudget').value.trim(),capText=byId('autoMaxContracts').value.trim();
+    const budgetValid=!budgetText||/^\d+(?:\.\d{1,2})?$/.test(budgetText);
+    const current=OrderSizing.normalize(state.orderSizing);
+    const next=OrderSizing.normalize({mode,manualContracts,autoBudgetCents:budgetText?Math.round(Number(budgetText)*100):null,
+      autoMaxContracts:capText?Number(capText):null,revision:(current?.revision||0)+1});
+    if(!budgetValid||!next||mode==='auto'&&(!next.autoBudgetCents||!next.autoMaxContracts)){
+      setText('orderSizingStatus','Use a positive whole contract count. Auto also requires a positive budget in dollars (up to two decimals) and a whole-number contract cap.');return;
+    }
+    privateUiGeneration++;selectedIntent=null;manualStatus={kind:'PAUSED',reason:'sizing_settings_changed'};
+    await privateRequest('PAUSE');await chrome.storage.local.set({orderSizing:next});
+    for(const id of ['sizingMode','manualContracts','autoBudget','autoMaxContracts'])dirtyInputs.delete(id);
+    setText('orderSizingStatus',`Saved ${mode==='manual'?'Manual '+manualContracts:'Auto up to $'+(next.autoBudgetCents/100).toFixed(2)+' and '+next.autoMaxContracts+' contracts'}. Select a fresh proposal; actual fees and total must pass review. Submission follows your selected mode; automation requires explicit Arm.`);render();
   });
 
   on('exportJsonl','click', () => saveExport('jsonl'));

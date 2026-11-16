@@ -5,7 +5,7 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
   try{
     const page=await browser.newPage();await page.route('**/*',route=>route.abort());
     await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
-    for(const file of ['market.js','public-records.js','estimate.js','proposals.js','ticket.js','live-sync.js'])
+    for(const file of ['market.js','public-records.js','order-sizing.js','estimate.js','proposals.js','ticket.js','live-sync.js'])
       await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
     const source=fs.readFileSync(path.join(__dirname,'../extension/content.js'),'utf8');
     const result=await page.evaluate(async({mode,source})=>{
@@ -73,5 +73,28 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
     if(mode!=='BUY'){assert.equal(result.before.position.side,'NO');assert.equal(result.before.position.quantity,mode==='ORDER_PENDING_CLOSE'?2:1);assert.equal(result.proposal.availableCloseQuantity,1);}
     if(mode==='ORDER_VALID'){assert.equal(result.before.orders.state,'known');assert.equal(result.before.orders.filledEntryQuantity,1);}
     if(mode==='ORDER_PENDING_CLOSE'){assert.equal(result.before.orders.filledEntryQuantity,2);assert.equal(result.before.orders.pendingCloseQuantity,1);}
+  }finally{await browser.close();}
+});
+
+
+for(const shape of ['div-heading','generic-row','wrong-target','multiple-rows','hidden-row','history-only','other-round'])test(`bounded private position parser ${shape}`,{skip:!chromium},async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const page=await browser.newPage();await page.route('**/*',route=>route.abort());
+    await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
+    for(const file of ['market.js','public-records.js','order-sizing.js','ticket.js'])await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
+    const result=await page.evaluate(shape=>{
+      const time=Date.parse('2026-11-14T23:34:00Z'),title=document.querySelector('h1').textContent;
+      const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+      const observation=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:new Date(time).toISOString(),pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:32,ask:33}]});
+      const heading=shape==='div-heading'?'<div><span>Your positions</span></div>':'<h2>Your positions</h2>';
+      const row=`<div class="private-row" ${shape==='hidden-row'?'hidden':''}><div>$${shape==='wrong-target'?'99.00':'100.00'} or above</div><div><span>3 Yes · BTC 15 min ${shape==='other-round'?'6:15–6:30':'6:30–6:45'} PM EST @ 20¢</span></div></div>`;
+      document.querySelector('#positions').outerHTML=`<div>${heading}${shape==='history-only'?'':row}${shape==='multiple-rows'?row:''}</div><h2>History</h2>${row}`;
+      const env={enabled:true,observation,collectorCommandId:1};
+      const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'synthetic',readPublic:()=>env,now:()=>time});
+      return adapter.readAccount(1).position;
+    },shape);
+    if(['div-heading','generic-row'].includes(shape)){assert.equal(result.state,'held');assert.equal(result.side,'YES');assert.equal(result.quantity,3);assert.equal(result.availableCloseQuantity,null);}
+    else assert.equal(result.state,'unknown');
   }finally{await browser.close();}
 });

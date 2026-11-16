@@ -12,7 +12,7 @@ function fixture(){
   const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',probabilityYes:.8,strength:8,
     inputObservation:{...o,spotContext:spot},inputAsOf:iso(T),expiresAt:iso(T+30000),roundKey:o.roundKey,inputFingerprint:P.marketFingerprint(o,spot)};
   const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
-  const privateContext={observedAt:iso(T),binding:{roundKey:o.roundKey,side:'YES',mode:'BUY'},position:{state:'none'},orders,ticket:{verified:true}};
+  const privateContext={observedAt:iso(T),binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl,collectorCommandId:2,contractFingerprint:P.contractFingerprint(o),side:'YES',mode:'BUY'},position:{state:'none'},orders,ticket:{verified:true}};
   return {forecast,observation:o,spot,running:true,entry:{state:'none',hold:false},privateContext,tabId:1,collectorCommandId:2,threshold:7};
 }
 function rig(mode='BUY'){
@@ -53,6 +53,17 @@ test('held-side actions independently rate Buy more Hold Close; reservations lim
   assert.deepEqual(actions[2].limits,{minimumCents:59,recommendedCents:59,maximumCents:60});
   assert.equal(p.position.quantity,2);assert.equal(actions[2].netProfitCents,null);
   f.privateContext.position.availableCloseQuantity=null;assert.equal(Proposals.build(f,T).sides.YES[2].eligible,false);
+});
+
+test('fractional-cent close quotes calculate proceeds and net at the submitted whole-cent limit',()=>{
+  const f=fixture();f.observation.pairs.find(pair=>pair.side==='YES').bid=59.9;
+  f.privateContext.binding.mode='CLOSE';
+  f.privateContext.position={state:'held',side:'YES',quantity:10,availableCloseQuantity:10,averageEntryCents:50,entryFeesCents:0};
+  f.privateContext.ticket={verified:true,quantity:10,limitCents:59,feesCents:2};
+  const close=Proposals.build(f,T).sides.YES.find(proposal=>proposal.action==='CLOSE');
+  assert.equal(close.limits.recommendedCents,59);assert.equal(close.quantity,10);
+  assert.equal(close.estimatedProceedsCents,590);assert.equal(close.netProfitCents,88);
+  assert.equal(close.estimatedProceedsCents,close.quantity*close.limits.recommendedCents);
 });
 
 test('live prices reprice actions without changing the original forecast probability or lifetime',()=>{
@@ -96,7 +107,7 @@ test('stale then fresh identical proposal waits without writes and resumes the s
 test('current actual quote freshness blocks fills at five seconds without expiring the original forecast',()=>{
   const f=fixture(),at=T+5000;
   assert.equal(Proposals.build(f,at-1).sides.YES[0].eligible,true);
-  const stale=Proposals.build(f,at);assert.equal(stale.current,true);assert.equal(stale.sides.YES[0].eligible,false);
+  const stale=Proposals.build(f,at);assert.equal(stale.current,false);assert.equal(stale.sides.YES[0].eligible,false);assert.equal(stale.sides.YES[0].strength,null);assert.equal(stale.sides.YES[0].limits,null);
   assert.ok(stale.sides.YES[0].reasons.includes('fresh_observed_quote_required'));
   const sourceHealth={sourceStatus:'fresh',lastReadAt:iso(T+15000),lastSourceUpdateAt:iso(T+15000)};
   f.spot={...f.spot,observedAt:iso(T+15000),...sourceHealth};
@@ -185,4 +196,20 @@ test('private owned-tab bridge returns RAM snapshots without storage writes or l
   assert.equal((await invoke({id:'owned',url:'chrome-extension://owned/sidepanel.html'})).snapshot.position.synthetic,secret);
   assert.equal((await invoke({id:'other',url:'chrome-extension://owned/sidepanel.html'})).rejected,true);
   assert.equal(writes.length,0);assert.equal(requests.length,0);assert.doesNotMatch(JSON.stringify(messages),/synthetic-private-canary/);
+});
+
+
+test('changed quantity-policy revision pauses Live Sync even when a refreshed proposal keeps the same quantity',()=>{
+  const S=require('../extension/order-sizing.js'),r=rig();
+  r.context.orderSizing={mode:'manual',manualContracts:1,autoBudgetCents:null,autoMaxContracts:null,revision:1};
+  r.proposal.sizing=S.resolve(r.context.orderSizing,{ask:40},40);
+  r.machine.setEnabled(true);assert.equal(r.machine.arm(r.proposal).kind,'SYNCING');
+  r.context.orderSizing={...r.context.orderSizing,revision:2};
+  const newer={...r.proposal,sizing:S.resolve(r.context.orderSizing,{ask:40},40)};
+  assert.equal(r.machine.update(newer).kind,'PAUSED');assert.equal(r.machine.status().reason,'sizing_settings_changed');assert.equal(r.writes(),1);
+});
+
+test('Live Sync rejects a five-second-old private reservation snapshot',()=>{
+  const r=rig();r.setNow(T+5000);r.context.observedAt=iso(T);r.machine.setEnabled(true);
+  assert.equal(r.machine.arm(r.proposal).kind,'PAUSED');assert.equal(r.machine.status().reason,'private_snapshot_stale');assert.equal(r.writes(),0);
 });

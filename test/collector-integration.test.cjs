@@ -86,6 +86,7 @@ async function fixture(options = {}) {
         return options.owned!==false;
       }
       messages.push(message);
+      if(message.type==='publicBtc'&&options.publicBtc)return options.publicBtc(message,state,location);
       return {status:'received'};
     }},
   };
@@ -147,10 +148,39 @@ function feedResult(observation,now){
   return {status:'verified',exchangeContractId:instrumentId,
     sourceHealth:{lastReadAt:readAt,lastSourceUpdateAt:updatedAt,sourceStatus:'fresh'},
     evidence:{kind:'public-marketdata',eventId:'11111111-1111-1111-1111-111111111111',instrumentId,symbol:'KXBTC15M-SYNTHETIC',
-      sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,sourceUpdatedAt:updatedAt,receivedAt,domCorroboratedSide:'YES'},
+      sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,sourceUpdatedAt:updatedAt,receivedAt,domCorroboratedSide:'YES',domCorroboratedAt:readAt},
     pairs:[['YES',32,33],['NO',74,75]].map(([side,bid,ask])=>({side,bid,ask,threshold:observation.terms.threshold,condition:'or above',
       observedAt:updatedAt,provenance:'page-public-feed',thresholdProvenance:'About'}))};
 }
+
+test('failed current-event click reaches hub once and reports its public navigation attempt',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z');
+  const f=await fixture({now:cutoff,currentControl:true});
+  f.setNow(cutoff+5000);await f.capturePair();assert.equal(f.clicks(),1);
+  f.setNow(cutoff+30000);await f.capturePair(2);
+  assert.deepEqual(f.navigations,['https://robinhood.com/prediction-markets']);
+  const diagnostic=f.messages.filter(value=>value.type==='collectorDiagnostics').at(-1);
+  assert.equal(diagnostic.attemptedAction,'FIND_CURRENT');
+  assert.equal(diagnostic.sourceUrl,'https://robinhood.com/events/fixture');
+  assert.equal(diagnostic.windowStart,'2026-11-14T23:30:00.000Z');
+  assert.equal(diagnostic.windowEnd,'2026-11-14T23:45:00.000Z');
+  f.setNow(cutoff+35000);await f.capturePair(3);
+  assert.equal(f.navigations.length,1);assert.equal(f.clicks(),1);
+});
+
+test('public feed rejection and hub discovery diagnostics expose bounded reasons without replacing DOM quotes',async()=>{
+  const f=await fixture({feed:{read:()=>({status:'unavailable',reason:'metadata_not_matched'})}});
+  const capture=await f.capturePair();assert.equal(capture.observation.pairs[0].provenance,'visible-dom');
+  const diagnostic=f.messages.filter(value=>value.type==='collectorDiagnostics').at(-1);
+  assert.equal(diagnostic.publicFeedStatus,'unavailable');assert.equal(diagnostic.publicFeedReason,'metadata_not_matched');
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  const hub=await fixture({now,url:'https://robinhood.com/prediction-markets',hubLinks:[hubLink('https://robinhood.com/events/fixture','BTC 15 min · 6:30–6:45 PM EST')]});
+  hub.setNow(now+5000);await hub.capturePair();
+  const found=hub.messages.filter(value=>value.type==='collectorDiagnostics').at(-1);
+  assert.equal(found.phase,'hub');assert.equal(found.discoveryCandidateCount,1);
+  assert.equal(found.attemptedAction,'FIND_CURRENT');assert.equal(found.publicFeedStatus,'not_checked');
+  assert.equal(found.windowStart,null);assert.equal(found.windowEnd,null);
+});
 
 test('validated public feed supplies four independent actual quotes while preserving native selected side and original source time',async()=>{
   const f=await fixture({feed:{read:feedResult}}),captured=await f.capturePair();
@@ -231,7 +261,8 @@ test('read-only identity verifies only the dedicated Bitcoin page with its visib
   assert.equal(identity.sourceUrl,'https://robinhood.com/crypto/BTC');assert.equal(identity.spot.price,'$64,123.45');
   assert.equal(identity.spot.sourceStatus,'unknown');assert.equal(identity.spot.lastSourceUpdateAt,null);
   assert.equal(identity.readAt,identity.spot.lastReadAt);assert.equal(identity.readAt,identity.spot.observedAt);
-  assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),['get','get']);assert.equal(f.messages.length,0);
+  assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),['get','sendMessage','get']);
+  assert.deepEqual(f.messages.map(value=>value.type),['publicBtc']);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
 });
 
 test('identity rejects unrelated, incomplete, foreign and hub pages without actions',async()=>{
@@ -244,8 +275,9 @@ test('identity rejects unrelated, incomplete, foreign and hub pages without acti
   ]){
     const f=await fixture({owned:false,...options}),calls=f.apiCalls.length,before=JSON.stringify(f.state);
     assert.equal((await f.identifyRole()).status,'unavailable');
-    assert.equal(JSON.stringify(f.state),before);assert.ok(f.apiCalls.slice(calls).every(value=>value==='get'));
-    assert.equal(f.messages.length,0);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
+    const btc=options.url==='https://robinhood.com/crypto/BTC'&&options.title==='Bitcoin';
+    assert.equal(JSON.stringify(f.state),before);assert.deepEqual(f.apiCalls.slice(calls),btc?['get','sendMessage','get']:options.url?.startsWith('https://other.example')?['get']:['get','get']);
+    assert.deepEqual(f.messages.map(value=>value.type),btc?['publicBtc']:[]);assert.equal(f.clicks(),0);assert.deepEqual(f.navigations,[]);
   }
 });
 
@@ -664,4 +696,51 @@ test('paired BTC capture keeps the canonical source path when the tab has a quer
   assert.equal(capture.status,'captured');assert.equal(capture.kind,'spot');
   assert.equal(capture.sourceUrl,'https://robinhood.com/crypto/BTC');assert.equal(capture.spot.price,'$64,123.45');
   assert.equal(capture.generation,'fixture');assert.equal(capture.cycleId,7);
+});
+
+function publicBtcReply(message,at){
+  const time=new Date(at).toISOString(),source=new Date(at-1000).toISOString(),received=new Date(at-500).toISOString();
+  return {status:'fresh',documentId:message.documentId,sourceUrl:message.sourceUrl,
+    spot:{price:'$64,124.56',observedAt:time,lastReadAt:time,lastSourceUpdateAt:source,sourceStatus:'fresh',
+      sourceEvidence:{kind:'robinhood-public-btc',pairId:'3d961844-d360-45fc-989b-f6fca761d511',symbol:'BTCUSD',sourceUpdatedAt:source,receivedAt:received}}};
+}
+
+test('unchanged BTC DOM can use a timestamped public quote without refreshing its original source time',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),options={url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',spotPrice:'$64,123.45',
+    publicBtc:message=>publicBtcReply(message,now)};
+  const f=await fixture(options);f.setNow(now+1000);
+  const value=await f.capturePair(8);
+  assert.equal(value.status,'captured');assert.equal(value.spot.price,'$64,124.56');
+  assert.equal(value.spot.observedAt,new Date(now+1000).toISOString());assert.equal(value.readAt,value.spot.observedAt);
+  assert.equal(value.spot.lastSourceUpdateAt,new Date(now-1000).toISOString());
+  assert.equal(value.spot.sourceEvidence.receivedAt,new Date(now-500).toISOString());
+  f.setNow(now+4000);const stale=await f.capturePair(9);
+  assert.equal(stale.spot.price,'$64,123.45');assert.equal(stale.spot.sourceStatus,'unknown');
+  assert.equal(stale.spot.lastSourceUpdateAt,null);assert.equal(stale.spot.sourceEvidence,undefined);
+});
+
+test('BTC public replies are rejected across navigation, title, session, document or source changes',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  for(const change of ['route','title','session','pause','document','source','pair','future']){
+    let delayed=false,release;
+    const options={url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',spotPrice:'$64,123.45',publicBtc:message=>{
+      const response=publicBtcReply(message,now);
+      if(!delayed)return response;
+      return new Promise(resolve=>{release=()=>{
+        if(change==='document')response.documentId='other-document';
+        if(change==='source')response.sourceUrl='https://robinhood.com/crypto/ETH';
+        if(change==='pair')response.spot.sourceEvidence.pairId='other-pair';
+        if(change==='future')response.spot.sourceEvidence.receivedAt=new Date(now+1000).toISOString();
+        resolve(response);
+      };});
+    }};
+    const f=await fixture(options);delayed=true;const pending=f.capturePair(7);await f.flush();
+    if(change==='route')f.route('/crypto/ETH');
+    if(change==='title')f.round('Ethereum','');
+    if(change==='session')f.state.collectorCommandId++;
+    if(change==='pause')f.state.enabled=false;
+    release();const value=await pending;
+    assert.notEqual(value.spot?.price,'$64,124.56',change);
+    assert.equal(value.spot?.sourceEvidence,undefined,change);
+  }
 });

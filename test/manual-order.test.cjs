@@ -118,3 +118,18 @@ test('pausing cancellation review retains the pending order and unknown submissi
   assert.equal(r.controller.pause().kind,'PENDING');
   item.status='FILLED';assert.equal(r.controller.reconcile(1).kind,'FILLED');assert.equal(r.clicks(),1);
 });
+
+
+test('Manual quantity and frozen Auto sizing accept explicit presets but reject fee overflow and changed revision',async()=>{
+  const S=require('../extension/order-sizing.js');
+  for(const mode of ['manual','auto']){
+    const r=rig();r.account.orderSizing={mode,manualContracts:3,autoBudgetCents:150,autoMaxContracts:3,revision:1};
+    r.proposal.sizing=S.resolve(r.account.orderSizing,{ask:40},40);r.proposal.quantity=r.proposal.sizing.quantity;r.review.quantity=r.proposal.quantity;
+    const ready=await r.controller.prepare(r.proposal,1);assert.equal(ready.kind,'REVIEW_READY');assert.equal(ready.review.quantity,3);assert.deepEqual(ready.review.sizing.policy,r.account.orderSizing);
+    r.account.orderSizing={...r.account.orderSizing,revision:2};
+    assert.equal((await r.controller.submit(ready.review.id,1)).kind,'PAUSED');assert.equal(r.clicks(),0);
+  }
+  const r=rig();r.account.orderSizing={mode:'auto',manualContracts:1,autoBudgetCents:120,autoMaxContracts:3,revision:1};
+  r.proposal.sizing=S.resolve(r.account.orderSizing,{ask:40},40);r.proposal.quantity=3;r.review.quantity=3;
+  const result=await r.controller.prepare(r.proposal,1);assert.equal(result.kind,'PAUSED');assert.equal(result.reason,'review_total_exceeds_budget');assert.equal(r.clicks(),0);
+});

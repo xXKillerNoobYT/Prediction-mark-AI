@@ -101,6 +101,7 @@
   }
   function createCache({now=Date.now,market=()=>root.Market}={}){
     const events=new Map(),books=new Map();
+    let corroboration=null,lastReadAt=null;
     function bounded(map,key,value,max){map.delete(key);map.set(key,value);if(map.size>max)map.delete(map.keys().next().value);}
     function ingest(input){
       const record=sanitizeRecord(input),at=now();
@@ -116,16 +117,20 @@
       if(old&&stamp<=Date.parse(old.value.updatedAt)){
         if(stamp===Date.parse(old.value.updatedAt)&&JSON.stringify(record.value)!==JSON.stringify(old.value)){
           books.set(record.value.instrumentId,{...old,conflict:true});
+          if(corroboration?.instrumentId===record.value.instrumentId)corroboration=null;
         }
         return false;
       }
       bounded(books,record.value.instrumentId,record,32);return true;
     }
     function read(observation,at=now()){
-      const unavailable=reason=>({status:'unavailable',reason}),M=typeof market==='function'?market():market;
+      const unavailable=reason=>{corroboration=null;return {status:'unavailable',reason};},M=typeof market==='function'?market():market;
       if(!M||!observation?.terms||!observation?.roundKey||!Number.isFinite(at))return unavailable('dom_binding_missing');
+      const clockReversed=lastReadAt!==null&&at<lastReadAt;lastReadAt=at;
+      if(clockReversed)return unavailable('dom_binding_missing');
       const start=Date.parse(observation.window?.start),end=Date.parse(observation.window?.end);
       if(!(start<=at&&at<end))return unavailable('round_not_current');
+      if(observation.roundKey!==M.roundKey(observation.window,observation.terms.threshold,observation.sourceUrl))return unavailable('dom_binding_missing');
       let slug;try{const url=new URL(observation.sourceUrl);if(url.origin!=='https://robinhood.com'||!/^\/events\/[^/]+$/.test(url.pathname))return unavailable('event_url_invalid');slug=url.pathname.slice(8);}catch{return unavailable('event_url_invalid');}
       const candidates=[];
       for(const record of events.values()){
@@ -147,14 +152,24 @@
       const book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
       if(book.symbol!==contract.symbol||book.state!=='active')return unavailable('quote_identity_or_state');
       if(!(updated>=start&&updated<end&&at-updated>=0&&at-updated<5000&&at-received>=0&&at-received<5000))return unavailable('quote_stale');
-      const corroborating=(observation.pairs||[]).filter(pair=>pair.provenance==='visible-dom'&&['YES','NO'].includes(pair.side)
-        &&pair.threshold===observation.terms.threshold&&pair.condition===condition
-        &&at-Date.parse(pair.observedAt)>=0&&at-Date.parse(pair.observedAt)<5000
-        &&book.book[pair.side].bid===pair.bid&&book.book[pair.side].ask===pair.ask);
       const direct=(observation.pairs||[]).filter(pair=>pair.provenance==='visible-dom');
-      if(!corroborating.length||corroborating.length!==direct.length)return unavailable('dom_quote_not_corroborated');
+      const price=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100;
+      if(!direct.length||direct.length>2||new Set(direct.map(pair=>pair.side)).size!==direct.length
+        ||direct.some(pair=>!['YES','NO'].includes(pair.side)||pair.threshold!==observation.terms.threshold||pair.condition!==condition
+          ||!price(pair.bid)||!price(pair.ask)||pair.bid>pair.ask
+          ||!(at-Date.parse(pair.observedAt)>=0&&at-Date.parse(pair.observedAt)<5000)))return unavailable('dom_quote_not_corroborated');
+      const binding=JSON.stringify([observation.sourceUrl,observation.roundKey,start,end,observation.terms.threshold,
+        observation.terms.condition,event.id,contract.id,contract.symbol,condition,direct.map(pair=>pair.side).sort()]);
+      if(corroboration?.binding!==binding)corroboration=null;
+      const exact=direct.every(pair=>book.book[pair.side].bid===pair.bid&&book.book[pair.side].ask===pair.ask);
+      if(exact&&(!corroboration||updated>corroboration.bookUpdatedAt)){
+        corroboration={binding,instrumentId:contract.id,bookUpdatedAt:updated,
+          at:Math.min(...direct.map(pair=>Date.parse(pair.observedAt))),side:direct[0].side};
+      }
+      if(!corroboration||!(at-corroboration.at>=0&&at-corroboration.at<5000))return unavailable('dom_quote_not_corroborated');
       const evidence={kind:'public-marketdata',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,eventId:event.id,
-        instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,domCorroboratedSide:corroborating[0].side,
+        instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,
+        domCorroboratedSide:corroboration.side,domCorroboratedAt:new Date(corroboration.at).toISOString(),
         bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp};
       const pairs=['YES','NO'].filter(side=>book.book[side].bid!==null&&book.book[side].ask!==null).map(side=>({side,
         threshold:observation.terms.threshold,condition,bid:book.book[side].bid,ask:book.book[side].ask,
@@ -162,7 +177,7 @@
       return {status:'verified',pairs,sourceHealth:{lastReadAt:new Date(at).toISOString(),lastSourceUpdateAt:book.updatedAt,sourceStatus:'fresh'},
         evidence,exchangeContractId:contract.id,book:JSON.parse(JSON.stringify(book.book))};
     }
-    return {ingest,read,clear(){events.clear();books.clear();},records:()=>[...events.values(),...books.values()].filter(value=>!value.conflict).map(value=>JSON.parse(JSON.stringify(value)))};
+    return {ingest,read,clear(){events.clear();books.clear();corroboration=null;lastReadAt=null;},records:()=>[...events.values(),...books.values()].filter(value=>!value.conflict).map(value=>JSON.parse(JSON.stringify(value)))};
   }
   function createReceiver(win,{now=Date.now,market=()=>root.Market}={}){
     const cache=createCache({now,market});

@@ -17,7 +17,18 @@ function validWindow(window) {
 function sanitizeSpot(spot) {
   if (!spot || !/^\$[\d,]+(?:\.\d{2})?$/.test(spot.price || '')) return null;
   try {
-    return {price:spot.price, observedAt:timestamp(spot.observedAt), ...(spot.sourceStatus ? sanitizeSourceHealth(spot) : {})};
+    const observedAt=timestamp(spot.observedAt),health=spot.sourceStatus?sanitizeSourceHealth(spot):{};
+    let sourceEvidence;
+    if(spot.sourceEvidence){
+      const e=spot.sourceEvidence;
+      if(e.kind!=='robinhood-public-btc'||e.pairId!=='3d961844-d360-45fc-989b-f6fca761d511'||e.symbol!=='BTCUSD')return null;
+      const sourceUpdatedAt=timestamp(e.sourceUpdatedAt),receivedAt=timestamp(e.receivedAt);
+      const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),read=Date.parse(health.lastReadAt);
+      if(sourceUpdatedAt!==health.lastSourceUpdateAt||!Number.isFinite(read)||source>received||received>read
+        ||read-source>=5000||read-received>=5000||read>Date.parse(observedAt))return null;
+      sourceEvidence={kind:e.kind,pairId:e.pairId,symbol:e.symbol,sourceUpdatedAt,receivedAt};
+    }
+    return {price:spot.price,observedAt,...health,...(sourceEvidence?{sourceEvidence}:{})};
   } catch {
     return null;
   }
@@ -57,14 +68,17 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
     ||observation.exchangeContractId&&observation.exchangeContractId!==value.instrumentId)return null;
   try{
     const sourceUpdatedAt=timestamp(value.sourceUpdatedAt),receivedAt=timestamp(value.receivedAt),validatedAt=timestamp(value.validatedAt);
+    const domCorroboratedAt=timestamp(value.domCorroboratedAt??value.validatedAt),corroborated=Date.parse(domCorroboratedAt);
     const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),validated=Date.parse(validatedAt);
     if(sourceUpdatedAt!==pairTime||source<Date.parse(window?.start)||source>=Date.parse(window?.end)
       ||validated>Date.parse(observation.observedAt)||source>validated||validated-source>=5000
-      ||received>validated||validated-received>=5000)return null;
+      ||received>validated||validated-received>=5000||corroborated>validated||validated-corroborated>=5000
+      ||corroborated<Date.parse(window?.start)||corroborated>=Date.parse(window?.end))return null;
     const optional={};
     for(const key of ['bidVenueTimestamp','askVenueTimestamp'])if(value[key]!=null)optional[key]=timestamp(value[key]);
     return {kind:'public-marketdata',eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,
-      sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,domCorroboratedSide:value.domCorroboratedSide,...optional};
+      sourceUrl:value.sourceUrl,roundKey:value.roundKey,sourceUpdatedAt,receivedAt,validatedAt,domCorroboratedSide:value.domCorroboratedSide,
+      ...(value.domCorroboratedAt?{domCorroboratedAt}:{}),...optional};
   }catch{return null;}
 }
 
@@ -196,15 +210,29 @@ function inputExpiryMs(observation, spot, asOf, image = null) {
 
 function sanitizeCollectorDiagnostics(value) {
   const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD','FIND_CURRENT'];
-  if (!['title_guard','closed_window','event'].includes(value?.phase)
+  const feedReasons=['dom_binding_missing','round_not_current','event_url_invalid','ambiguous_contract',
+    'metadata_not_matched','conflicting_quote','quote_missing','quote_identity_or_state','quote_stale',
+    'dom_quote_not_corroborated','reader_unavailable','invalid_feed','validation_failed','read_failed'];
+  if (!['title_guard','closed_window','event','hub'].includes(value?.phase)
     || !actions.includes(value.plannedAction) || !actions.includes(value.attemptedAction)) throw Error('invalid collector diagnostic');
   const count=(name,max)=>Number.isInteger(value[name])&&value[name]>=0&&value[name]<=max?value[name]:null;
   const flag=name=>typeof value[name]==='boolean'?value[name]:null;
+  let sourceUrl=null;
+  try {
+    const url=new URL(value.sourceUrl);
+    if(url.origin==='https://robinhood.com'&&!url.username&&!url.password
+      &&/^\/(?:events\/[A-Za-z0-9-]{1,200}|prediction-markets\/?|crypto\/BTC)$/.test(url.pathname))sourceUrl=url.origin+url.pathname;
+  }catch{}
+  const time=name=>{try{return value[name]?timestamp(value[name]):null;}catch{return null;}};
   return {at:timestamp(value.at),phase:value.phase,titleRecognized:flag('titleRecognized'),
     windowVerified:flag('windowVerified'),termsVerified:flag('termsVerified'),observedSideCount:count('observedSideCount',2),
     pairedQuoteCount:count('pairedQuoteCount',2),currentControlCount:count('currentControlCount',1000),
     selectedSide:['YES','NO'].includes(value.selectedSide)?value.selectedSide:null,
-    plannedAction:value.plannedAction,attemptedAction:value.attemptedAction,recoveryAttemptCount:count('recoveryAttemptCount',3)};
+    plannedAction:value.plannedAction,attemptedAction:value.attemptedAction,recoveryAttemptCount:count('recoveryAttemptCount',3),
+    sourceUrl,windowStart:time('windowStart'),windowEnd:time('windowEnd'),
+    publicFeedStatus:['not_checked','verified','unavailable','error'].includes(value.publicFeedStatus)?value.publicFeedStatus:null,
+    publicFeedReason:feedReasons.includes(value.publicFeedReason)?value.publicFeedReason:null,
+    discoveryCandidateCount:count('discoveryCandidateCount',1000)};
 }
 
 function sanitize(record) {
@@ -331,7 +359,12 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
     observedAt:latest.observedAt, ageMs, expiresAt:new Date(expiry).toISOString(),
     eventUrl:latest.sourceUrl, window:latest.window,
     threshold:latest.threshold, thresholdProvenance:latest.thresholdProvenance,
-    selectedQuote:selected,selectedSide:latest.selectedSide ?? null,quoteStatus, terms:latest.terms,
+    selectedQuote:selected,selectedSide:latest.selectedSide ?? null,
+    quoteStatus:Object.fromEntries(['YES','NO'].map(side=>{
+      const pair=latest.pairs.find(value=>value.side===side);
+      return [side,{...quoteStatus[side],side,threshold:pair?.threshold??null,condition:pair?.condition??null,
+        thresholdProvenance:pair?.thresholdProvenance??latest.thresholdProvenance??null,quoteEvidence:pair?.quoteEvidence??null}];
+    })),terms:latest.terms,
     roundKey:latest.roundKey, exchangeContractId:latest.exchangeContractId||null,
     spotContext:spot, spotAgeMs,
     spotStatus:spotFresh ? 'fresh' : spot ? 'stale' : 'unavailable',

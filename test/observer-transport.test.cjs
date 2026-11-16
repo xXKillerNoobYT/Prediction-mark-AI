@@ -54,17 +54,21 @@ test('issued record registry retains at most sixty-four cycles',()=>{
 test('loopback coordinator drives capture cycles without model ticks and rejects stale acknowledgments',async t=>{
   const server=http.createServer();let ticks=0;
   const origin='chrome-extension://'+'a'.repeat(32);
-  const transport=attachObserver(server,{origin,tickProvider:()=>{ticks++;},providerRunning:()=>false,intervalMs:20});
+  let safety={state:'healthy',ready:true,reasons:[]};
+  const transport=attachObserver(server,{origin,tickProvider:()=>{ticks++;},providerRunning:()=>false,getSafety:()=>safety,intervalMs:20});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const socket=new WebSocket(`ws://127.0.0.1:${server.address().port}/observer`,{origin});
   t.after(()=>{socket.terminate();server.close();});
   const first=await next(socket);assert.equal(first.type,'collect');assert.equal(first.jevRunning,false);assert.equal(ticks,0);
+  assert.deepEqual(first.safety,safety);
   assert.equal(transport.accepts(first),true);assert.equal(transport.accepts({...first,generation:'wrong'}),false);
   socket.send(JSON.stringify({type:'cycle',generation:'wrong',cycleId:first.cycleId,status:'completed'}));
   assert.equal(transport.status().pendingCycle,first.cycleId);
   const secondPromise=next(socket);
+  safety={state:'paused',ready:false,reasons:['quotes_stale']};
   socket.send(JSON.stringify({...first,type:'cycle',status:'completed'}));
   const second=await secondPromise;assert.equal(second.cycleId,first.cycleId+1);assert.equal(ticks,0);
+  assert.deepEqual(second.safety,safety);
   assert.equal(transport.accepts(first),false);assert.equal(transport.accepts(second),true);
 });
 test('foreign origins cannot connect to observer transport',async t=>{

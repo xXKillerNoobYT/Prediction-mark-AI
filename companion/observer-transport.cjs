@@ -2,7 +2,7 @@
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
 
-function attachObserver(server, {origin, providerRunning, now=Date.now, intervalMs=1000}) {
+function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
   const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
   let client=null, generation=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
   const issued=new Map();
@@ -15,7 +15,8 @@ function attachObserver(server, {origin, providerRunning, now=Date.now, interval
     pending={id:++cycleId,at:now()};
     issued.set(cycleId,pending.at);
     for(const [id,at]of issued)if(issued.size>64||pending.at-at>=30000)issued.delete(id);
-    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning()}));
+    const safety=getSafety();
+    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning(),safety}));
   }
   server.on('upgrade', (request, socket, head) => {
     if (request.url!=='/observer' || request.headers.origin!==origin
