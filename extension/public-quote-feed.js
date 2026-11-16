@@ -1,6 +1,7 @@
 (function(root){
   'use strict';
   const CHANNEL='pmai-public-quotes-v1',UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+  const EVENT_SLUG=/^btc-[a-z0-9-]{1,196}$/i;
   const SYMBOL=/^KXBTC15M-[A-Z0-9-]{1,64}$/;
   const plain=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
   const short=(value,max)=>typeof value==='string'&&value.length>0&&value.length<=max?value:null;
@@ -27,16 +28,16 @@
         return {kind:'quotes',url:url.href,ids};
       }
       const event=/^\/prediction-markets\/v1\/events\/([^/]+)$/.exec(url.pathname);
-      if(!event||!UUID.test(event[1]))return null;
+      if(!event||!UUID.test(event[1])&&!EVENT_SLUG.test(event[1]))return null;
       const hydration=url.searchParams.getAll('hydrateContractGroups'),experiments=url.searchParams.getAll('experiments');
       if([...url.searchParams.keys()].some(key=>key!=='hydrateContractGroups'&&key!=='experiments')
         ||hydration.length>1||(hydration.length===1&&!/^(?:true|false)$/.test(hydration[0]))
         ||experiments.length>8||new Set(experiments).size!==experiments.length
         ||experiments.some(value=>!/^EXPERIMENT_[A-Z0-9_]{1,80}$/.test(value)))return null;
-      return {kind:'event',url:url.href,eventId:event[1]};
+      return {kind:'event',url:url.href,...(UUID.test(event[1])?{eventId:event[1]}:{eventSlug:event[1]})};
     }catch{return null;}
   }
-  function metadata(raw,eventId){
+  function metadata(raw,eventId,eventSlug=null){
     if(!plain(raw)||raw.id!==eventId||!UUID.test(raw.id)||!/^BTC 15 min · /.test(title(raw.name)||'')
       ||!short(raw.longDescription,5000)||!plain(raw.eventContracts))return null;
     const contracts=Object.values(raw.eventContracts);
@@ -50,6 +51,9 @@
     }
     const slugs=Array.isArray(raw.urlSlugs)?raw.urlSlugs:[];
     if(slugs.length>16||slugs.some(s=>typeof s!=='string'||s.length>200||!/^[A-Za-z0-9-]+$/.test(s)))return null;
+    // Slug dates are aliases, not settlement dates. Bind the exact requested alias
+    // to the response UUID; DOM/About/openDate checks establish the current round.
+    if(eventSlug!==null&&!slugs.includes(eventSlug))return null;
     return {id:eventId,name:title(raw.name),longDescription:raw.longDescription,urlSlugs:[...new Set(slugs)],eventContracts:parsed};
   }
   function quote(raw,ids){
@@ -66,7 +70,8 @@
   function sanitizeResponse(request,raw,receivedAt){
     const at=time(receivedAt);if(!request||!at||!plain(raw))return [];
     if(request.kind==='event'){
-      const value=metadata(raw.event,request.eventId);
+      const value=request.eventId?metadata(raw.event,request.eventId)
+        :EVENT_SLUG.test(request.eventSlug||'')?metadata(raw.event,raw.event?.id,request.eventSlug):null;
       return value?[{type:'event',receivedAt:at,value}]:[];
     }
     if(raw.status!=='SUCCESS'||!Array.isArray(raw.data)||!raw.data.length||raw.data.length>8)return [];

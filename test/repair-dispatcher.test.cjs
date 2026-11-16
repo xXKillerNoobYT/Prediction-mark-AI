@@ -10,7 +10,7 @@ const {createRepairDispatcher,admission,validControl,repairPrompt}=require('../c
 const BASE=Date.parse('2026-11-16T01:00:00.000Z');
 function fixture(t){
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-repair-'));t.after(()=>fs.rmSync(folder,{recursive:true,force:true}));
-  let now=BASE,calls=0,usageCalls=0,stops=0,dirty=false,usageHook=null,gitHook=null,deliveryHook=null,stopHook=null;const children=[],timers=[];
+  let now=BASE,calls=0,usageCalls=0,stops=0,dirty=false,usageHook=null,gitHook=null,deliveryHook=null,stopHook=null;const children=[],timers=[],gitCalls=[];
   const control={version:1,enabled:true,maintenance:false,repoRoot:path.resolve(__dirname,'..'),release:'0.0.6',command:path.join(folder,'codex.exe'),
     grant:{id:'test-grant',scope:'PMAI-006-READINESS-20261115',accountId:'test-account',limitId:'codex',resetAt:Math.floor(BASE/1000)+259200,
       expiresAt:new Date(BASE+3600000).toISOString(),maxUsedPercent:40,maxJobs:3,maxRuntimeMs:900000,requiredWindows:['primary']}};
@@ -22,14 +22,20 @@ function fixture(t){
     incidents:()=>incidents,status:()=>({persistence:'durable'}),updateDelivery:(id,data)=>{const i=incidents.find(i=>i.id===id);if(!i)return false;Object.assign(i.delivery,data);deliveryHook?.(data);return true;}};
   const dispatcher=createRepairDispatcher({supervisor,repoRoot:control.repoRoot,release:control.release,controlStore:{folder,load:()=>control},
     now:()=>now,readUsage:async()=>{usageCalls++;if(usageHook)await usageHook();usage.observedAt=new Date(now).toISOString();return structuredClone(usage);},
-    execFileSync:(_cmd,args)=>{gitHook?.();return args[0]==='status'?(dirty?' M source.js':''):'a'.repeat(40);},
+    execFileSync:(command,args,options)=>{
+      gitCalls.push({command,args,options});gitHook?.(args,options);
+      if(args[0]==='status')return dirty?' M source.js':'';
+      if(args[0]==='rev-parse')return 'a'.repeat(40);
+      if(args[0]==='worktree')return '';
+      throw Error('Unexpected Git command');
+    },
     schedule:(fn,ms)=>{const timer={fn,ms};timers.push(timer);return timer;},cancelSchedule:timer=>{if(timer)timer.cancelled=true;},
     stopProcess:child=>{stops++;if(stopHook)return stopHook(child);child.emit('exit',1);},spawn:(command,args,options)=>{
       calls++;const child=new EventEmitter();child.pid=100;child.exitCode=null;child.stdin=new PassThrough();child.stdout=new PassThrough();child.stderr=new PassThrough();
       child.command=command;child.args=args;child.options=options;child.prompt='';child.stdin.on('data',v=>child.prompt+=v);children.push(child);return child;
     }});
   t.after(()=>dispatcher.close());
-  return {folder,control,usage,bucket,incident,dispatcher,children,timers,calls:()=>calls,usageCalls:()=>usageCalls,stops:()=>stops,
+  return {folder,control,usage,bucket,incident,dispatcher,children,timers,gitCalls,calls:()=>calls,usageCalls:()=>usageCalls,stops:()=>stops,
     onUsage:fn=>usageHook=fn,onGit:fn=>gitHook=fn,onDelivery:fn=>deliveryHook=fn,onStop:fn=>stopHook=fn,
     advance:ms=>now+=ms,setDirty:()=>dirty=true,replaceIncident:()=>{incidents=[{...incident,id:'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',delivery:{state:'queued',attempts:0,nextAttemptAt:null}}];}};
 }
@@ -54,13 +60,23 @@ test('maintenance and changed source block every launch without consuming a gran
 test('fresh isolated launch is singular, bounded, sanitized and finishes awaiting independent review',async t=>{
   const f=fixture(t);await Promise.all([f.dispatcher.drain(),f.dispatcher.drain()]);assert.equal(f.calls(),1);
   const child=f.children[0];assert.equal(child.options.shell,false);assert.equal(child.options.windowsHide,true);
-  assert.ok(child.args.includes('--worktree'));assert.ok(child.args.includes('--ignore-user-config'));assert.ok(child.args.includes('model_reasoning_effort="high"'));
+  const staged=f.gitCalls.filter(call=>call.args[0]==='worktree');assert.equal(staged.length,1);
+  const worktree=staged[0].args[3];
+  assert.deepEqual(staged[0],{command:'git',args:['worktree','add','--detach',worktree,'a'.repeat(40)],options:{cwd:f.control.repoRoot,encoding:'utf8',windowsHide:true}});
+  assert.equal(path.dirname(worktree),path.join(fs.realpathSync(f.folder),'repair-worktrees'));
+  assert.equal(path.basename(worktree),f.incident.delivery.jobId);assert.ok(path.isAbsolute(worktree));assert.ok(fs.statSync(worktree).isDirectory());
+  assert.equal(child.options.cwd,worktree);assert.notEqual(child.options.cwd,f.control.repoRoot);
+  const output=path.join(f.folder,'repair-result-'+f.incident.delivery.jobId+'.json');
+  assert.deepEqual(child.args,['-c','forced_login_method="chatgpt"','-c','model_provider="openai"','-c','model_reasoning_effort="high"',
+    'exec','--ignore-user-config','--sandbox','workspace-write','--json','--color','never',
+    '--output-schema',path.resolve(__dirname,'../companion/repair-result.schema.json'),'--output-last-message',output,'-C',worktree,'-']);
   assert.doesNotMatch(JSON.stringify(child.options.env),/OPENAI_API_KEY|CODEX_API_KEY/);assert.ok(child.prompt.split('\n').length<40);
   assert.equal(f.incident.delivery.attempts,1);assert.ok(fs.existsSync(path.join(f.folder,'repair-dispatch.lock')));
   child.stdout.write(JSON.stringify({type:'thread.started',thread_id:'cccccccc-cccc-cccc-cccc-cccccccccccc'})+'\n');
   assert.equal(f.dispatcher.status().state,'running');
-  const output=child.args[child.args.indexOf('--output-last-message')+1];fs.writeFileSync(output,JSON.stringify({result:'checks_passed',checksPassed:true,sourceHead:'a'.repeat(40)}));
+  fs.writeFileSync(output,JSON.stringify({result:'checks_passed',checksPassed:true,sourceHead:'a'.repeat(40)}));
   child.emit('exit',0);assert.equal(f.dispatcher.status().state,'awaiting_review');assert.equal(fs.existsSync(path.join(f.folder,'repair-dispatch.lock')),false);
+  assert.ok(fs.statSync(worktree).isDirectory(),'completed candidate remains available for review');
   assert.ok(f.timers.every(timer=>timer.cancelled));await f.dispatcher.drain();assert.equal(f.calls(),1);
 });
 test('durable grant consumption survives resolved incident retention and dispatcher recreation',async t=>{
@@ -99,6 +115,37 @@ test('authorization is checked again after source preflight and immediately befo
   const beforeSpawn=fixture(t);beforeSpawn.onDelivery(data=>{if(data.state==='launching')beforeSpawn.control.enabled=false;});await beforeSpawn.dispatcher.drain();
   assert.equal(beforeSpawn.calls(),0);assert.equal(beforeSpawn.dispatcher.status().reason,'maintenance');
   assert.equal(fs.existsSync(path.join(beforeSpawn.folder,'repair-dispatch.lock')),false);
+  assert.equal(beforeSpawn.gitCalls.some(call=>call.args[0]==='worktree'),false);
+});
+
+test('worktree staging failure releases the launch lease without launching or deleting its candidate',async t=>{
+  const f=fixture(t);let candidate;
+  f.onGit(args=>{if(args[0]==='worktree'){candidate=args[3];throw Error('Git worktree failed');}});
+  await f.dispatcher.drain();assert.equal(f.calls(),0);assert.equal(f.dispatcher.status().reason,'repair_worktree_failed');
+  assert.equal(f.incident.delivery.attempts,1);assert.equal(fs.existsSync(path.join(f.folder,'repair-dispatch.lock')),false);
+  assert.ok(fs.statSync(candidate).isDirectory());
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.folder,'repair-grant-test-grant.json'))).usedJobs,1);
+});
+
+test('worktree parent resolving outside its owned path is rejected before Git staging',async t=>{
+  const f=fixture(t),elsewhere=path.join(f.folder,'unmanaged'),parent=path.join(fs.realpathSync(f.folder),'repair-worktrees');fs.mkdirSync(elsewhere);
+  const realpath=fs.realpathSync;
+  // Model a redirected directory without requiring junction privileges in CI.
+  t.mock.method(fs,'realpathSync',value=>value===parent?elsewhere:realpath(value));
+  await f.dispatcher.drain();assert.equal(f.calls(),0);assert.equal(f.dispatcher.status().reason,'repair_worktree_failed');
+  assert.equal(f.gitCalls.some(call=>call.args[0]==='worktree'),false);assert.deepEqual(fs.readdirSync(elsewhere),[]);
+  assert.equal(fs.existsSync(path.join(f.folder,'repair-dispatch.lock')),false);
+});
+
+test('maintenance, changed grant and stale usage after worktree creation prevent model launch',async t=>{
+  for(const [revoke,reason]of [
+    [f=>f.control.maintenance=true,'maintenance'],
+    [f=>f.control.grant.id='revoked-after-staging','repair_authorization_changed'],
+    [f=>f.advance(60000),'usage_observation_stale']]){
+    const f=fixture(t);let candidate;f.onGit(args=>{if(args[0]==='worktree'){candidate=args[3];revoke(f);}});
+    await f.dispatcher.drain();assert.equal(f.calls(),0);assert.equal(f.dispatcher.status().reason,reason);
+    assert.ok(fs.statSync(candidate).isDirectory());assert.equal(fs.existsSync(path.join(f.folder,'repair-dispatch.lock')),false);
+  }
 });
 test('closing while usage preflight is pending prevents a delayed launch',async t=>{
   const f=fixture(t);let release;f.onUsage(()=>new Promise(resolve=>release=resolve));const draining=f.dispatcher.drain();

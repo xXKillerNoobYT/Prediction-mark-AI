@@ -77,6 +77,55 @@ test('event metadata accepts only bounded hydration and unique experiment query 
   assert.equal(Feed.classifyRequest(HYDRATED_EVENT_URL,'POST'),null);
 });
 
+test('BTC event slug routes require exact response membership and consistent UUID contract identity',()=>{
+  const slugs=['btc-up-or-down-15-minutes-nov-13-2026-11111111','btc-15-min-10000-target-nov-14-2026'];
+  for(const slug of slugs){
+    const url=HYDRATED_EVENT_URL.replace(EVENT,slug),meta=metadata();meta.event.urlSlugs=slugs;
+    assert.deepEqual(Feed.classifyRequest(url),{kind:'event',url,eventSlug:slug});
+    assert.equal(records(url,meta)[0]?.value.id,EVENT);
+    for(const mutate of [m=>m.event.urlSlugs=[],m=>m.event.urlSlugs=['btc-other-round'],
+      m=>m.event.urlSlugs=[slug.toUpperCase()],m=>m.event.id='not-a-uuid',m=>m.event.id=CONTRACT,
+      m=>m.event.eventContracts[0].eventId=CONTRACT,m=>m.event.name='ETH 15 min · 6:30–6:45 PM EST']){
+      const invalid=clone(meta);mutate(invalid);assert.deepEqual(records(url,invalid),[]);
+    }
+    assert.equal(Feed.classifyRequest(url,'POST'),null);
+    assert.equal(Feed.classifyRequest(url+'&account=synthetic'),null);
+  }
+  for(const route of ['contracts','not-a-uuid','eth-synthetic','btc-','btc-'+ 'x'.repeat(197),
+    'btc-synthetic/private','btc-synthetic%2Fprivate','%62tc-synthetic','btc-synthetic.json']){
+    assert.equal(Feed.classifyRequest(EVENT_URL.replace(EVENT,route)),null,route);
+  }
+});
+
+test('slug metadata still requires exact DOM dates, target, window and instrument before quotes become usable',()=>{
+  const slug='btc-up-or-down-15-minutes-nov-13-2026-11111111',url=EVENT_URL.replace(EVENT,slug);
+  const meta=metadata();meta.event.urlSlugs=[slug];
+  const o=observation();o.sourceUrl='https://robinhood.com/events/'+slug;o.roundKey=Market.roundKey(o.window,o.terms.threshold,o.sourceUrl);
+  const read=m=>{const cache=Feed.createCache({now:()=>T,market:Market});
+    for(const record of [...records(url,m),...records(QUOTE_URL,quotes())])cache.ingest(record);
+    return cache.read(o,T);};
+  const value=read(meta);assert.equal(value.status,'verified');assert.equal(value.pairs.length,2);
+  assert.equal(value.evidence.eventId,EVENT);assert.equal(value.evidence.instrumentId,CONTRACT);
+  assert.equal(value.evidence.sourceUpdatedAt,iso(T-100));assert.equal(value.evidence.domCorroboratedAt,iso(T));
+  for(const mutate of [m=>m.event.longDescription=ABOUT.replaceAll('14, 2026','13, 2026'),
+    m=>m.event.eventContracts[0].openDate=iso(T-900000),m=>m.event.eventContracts[0].floorStrikeValue='101.00',
+    m=>m.event.eventContracts[0].id='33333333-3333-4333-8333-333333333333',
+    m=>m.event.eventContracts[0].symbol='KXBTC15M-OTHER']){
+    const invalid=clone(meta);mutate(invalid);assert.equal(read(invalid).status,'unavailable');
+  }
+});
+
+test('slug fetch responses retain exact request URL binding before body access',async()=>{
+  const slug='btc-15-min-10000-target-nov-14-2026',url=HYDRATED_EVENT_URL.replace(EVENT,slug),meta=metadata();meta.event.urlSlugs=[slug];
+  const b=browser(),guard=install(b.win,Feed,{now:()=>T});
+  b.win.nextResponse=Promise.resolve(response(url,meta));b.win.fetch(url);await flush();
+  assert.equal(b.messages.filter(message=>message.type==='record').length,1);
+  let reads=0;const mismatched={status:200,url:HYDRATED_EVENT_URL};
+  Object.defineProperty(mismatched,'clone',{get(){reads++;throw Error('wrong response body read');}});
+  b.win.nextResponse=Promise.resolve(mismatched);b.win.fetch(url);await flush();
+  assert.equal(reads,0);assert.equal(b.messages.filter(message=>message.type==='record').length,1);guard.stop();
+});
+
 test('hydrated metadata capture preserves exact response URL binding and ignores unknown queries before body access',async()=>{
   const b=browser(),guard=install(b.win,Feed,{now:()=>T});
   b.win.nextResponse=Promise.resolve(response(HYDRATED_EVENT_URL,metadata()));

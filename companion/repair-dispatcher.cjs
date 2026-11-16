@@ -121,7 +121,7 @@ function createRepairDispatcher({supervisor,repoRoot,release='0.0.6',controlStor
       if(totalAttempts>=control.grant.maxJobs)return blocked('authorized_job_limit');
       const usage=await readUsage({command:control.command});const reason=authorizationProblem()||admission(usage,control,now());if(reason)return blocked(reason);
       if(supervisor.queued().find(i=>i.id===incident.id)?.resolvedAt!==null)return blocked('incident_changed');
-      if(!controlStore.folder)return blocked('repair_storage_unavailable');
+      if(!controlStore.folder||!path.isAbsolute(controlStore.folder))return blocked('repair_storage_unavailable');
       const dirty=execFileSync('git',['status','--porcelain'],{cwd:repoRoot,encoding:'utf8',windowsHide:true});
       if(dirty.trim())return blocked('source_has_pending_changes');
       const head=execFileSync('git',['rev-parse','HEAD'],{cwd:repoRoot,encoding:'utf8',windowsHide:true}).trim();
@@ -133,9 +133,6 @@ function createRepairDispatcher({supervisor,repoRoot,release='0.0.6',controlStor
       try{if(!consumeGrant(folder,control.grant)){fs.unlinkSync(lock);return blocked('authorized_job_limit');}}
       catch{fs.unlinkSync(lock);return blocked('authorization_ledger_unavailable');}
       const output=path.join(folder,'repair-result-'+jobId+'.json');
-      const args=['-c','forced_login_method="chatgpt"','-c','model_provider="openai"','-c','model_reasoning_effort="high"',
-        'exec','--ignore-user-config','--worktree','--sandbox','workspace-write','--json','--color','never',
-        '--output-schema',path.join(__dirname,'repair-result.schema.json'),'--output-last-message',output,'-C',repoRoot,'-'];
       const attempt=incident.delivery.attempts+1;
       if(!supervisor.updateDelivery(incident.id,{state:'launching',attempts:attempt,lastAttemptAt:new Date(now()).toISOString(),nextAttemptAt:null,jobId,reason:null})){
         fs.unlinkSync(lock);return blocked('incident_store_unavailable');}
@@ -160,7 +157,25 @@ function createRepairDispatcher({supervisor,repoRoot,release='0.0.6',controlStor
       };
       const launchRevoked=authorizationProblem()||admission(usage,control,now());
       if(launchRevoked){finish('blocked',launchRevoked);return lastStatus;}
-      try{child=spawn(control.command,args,{cwd:repoRoot,stdio:['pipe','pipe','pipe'],windowsHide:true,shell:false,env:codexEnvironment()});}
+      let worktree;
+      try{
+        const ownedFolder=fs.realpathSync(folder),parent=path.join(ownedFolder,'repair-worktrees');
+        try{fs.mkdirSync(parent);}catch(error){if(error.code!=='EEXIST')throw error;}
+        if(!fs.lstatSync(parent).isDirectory()||fs.realpathSync(parent)!==parent)throw Error('Invalid worktree parent');
+        worktree=path.join(parent,jobId);
+        // Reserve a new directory atomically. Git accepts our empty directory;
+        // an existing candidate is never reused or removed, even after failure.
+        fs.mkdirSync(worktree);
+        execFileSync('git',['worktree','add','--detach',worktree,head],{cwd:repoRoot,encoding:'utf8',windowsHide:true});
+        if(fs.realpathSync(worktree)!==worktree)throw Error('Invalid worktree path');
+      }catch{finish('blocked','repair_worktree_failed');return lastStatus;}
+      // Worktree creation may take time or trigger a maintenance revocation.
+      const stagedRevoked=authorizationProblem()||admission(usage,control,now());
+      if(stagedRevoked){finish('blocked',stagedRevoked);return lastStatus;}
+      const args=['-c','forced_login_method="chatgpt"','-c','model_provider="openai"','-c','model_reasoning_effort="high"',
+        'exec','--ignore-user-config','--sandbox','workspace-write','--json','--color','never',
+        '--output-schema',path.join(__dirname,'repair-result.schema.json'),'--output-last-message',output,'-C',worktree,'-'];
+      try{child=spawn(control.command,args,{cwd:worktree,stdio:['pipe','pipe','pipe'],windowsHide:true,shell:false,env:codexEnvironment()});}
       catch{finish('failed','repair_launch_failed');return lastStatus;}
       running={child,jobId,incidentId:incident.id,requestStop};setStatus('launching',null,jobId);
       child.on('error',()=>{
