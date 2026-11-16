@@ -19,6 +19,19 @@ const known=value=>({status:'known',value});
 const costs={openingFeeCents:known(2),closingFeeCents:known(2),settlementFeeCents:known(0),runningCostPerRoundCents:known(1),marginCents:known(3)};
 const build=extra=>buildDecisionMath({observation:observation(),spot:spot(),samples:samples(),now:NOW,...extra});
 
+test('trading net and trading price ceiling do not charge development expense or disguise all-in losses',()=>{
+  const low=build({costs}),high=build({costs:{...costs,runningCostPerRoundCents:known(1000)}});
+  for(const side of ['YES','NO']){
+    assert.equal(high.sides[side].entry.netAfterTradingCostsCents,low.sides[side].entry.netAfterTradingCostsCents);
+    assert.equal(high.sides[side].entry.maximumPriceAfterTradingCostsAndMarginCents,low.sides[side].entry.maximumPriceAfterTradingCostsAndMarginCents);
+    assert.equal(high.sides[side].entry.jevExpenseCents,1000);
+    assert.ok(Math.abs(high.sides[side].entry.netAfterAllCostsCents-(high.sides[side].entry.netAfterTradingCostsCents-1000))<.001);
+  }
+  const projection=tenRoundScenario({entries:8,priceCents:40,probability:.6,costs:{...costs,runningCostPerRoundCents:known(1000)}});
+  assert.equal(projection.netAfterTradingCostsCents,144);assert.equal(projection.jevExpenseCents,10000);assert.equal(projection.netAfterAllCostsCents,-9856);
+  assert.equal(tenRoundScenario({entries:0,costs}).netAfterTradingCostsCents,0);
+});
+
 test('current gap, remaining time and sampled movement are distinct from settlement certainty',()=>{
   const value=build();assert.equal(value.round.secondsToCutoff,660);assert.equal(value.round.relation,'above');
   assert.equal(value.round.gapUsd,.01);assert.equal(value.movement.status,'estimated_uncalibrated');
@@ -30,7 +43,7 @@ test('current gap, remaining time and sampled movement are distinct from settlem
   assert.equal(value.probability.calibrated,false);assert.equal(value.probability.confidence,null);
   assert.equal(value.movement.speed.maximumPossible,null);assert.equal(value.sides.YES.quote.affordability,'unknown');
   assert.equal(value.comparison.likelyContextSide,'YES');assert.equal(value.comparison.cheapestObservedSide,'NO');
-  assert.equal(value.comparison.higherConditionalValueSide,'NO');assert.equal(value.comparison.verifiedProfitableSide,null);
+  assert.equal(value.comparison.higherConditionalValueSide,null,'unknown trading expenses do not establish a net ranking');assert.equal(value.comparison.verifiedProfitableSide,null);
   const equal=build({spot:{...spot(),price:'$63,799.99'}});
   assert.equal(equal.round.relation,'equal');assert.equal(equal.probability.contextCrossingProbabilityYes,.5);
   assert.equal(equal.comparison.likelyContextSide,null);

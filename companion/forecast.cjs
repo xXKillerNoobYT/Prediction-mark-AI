@@ -34,7 +34,7 @@ function forecastRequest(packet, image = null) {
         instructions:'Estimate whether this exact current contract will settle YES at its cutoff, using only this as-of packet. This is an uncalibrated experimental outcome forecast, not certainty.',
         criteria:{true:'The designated contract settlement condition will hold at cutoff.',
           false:'The designated contract settlement condition will not hold at cutoff.'}},
-      action:{type:'choice', instructions:'Seek positive expected net profit after trading fees and attributable running costs, rather than maximizing win rate. The operating goal is positive realized net profit across ten consecutive completed quarter-hour windows, including wins, losses, and analysis costs in skipped or unfilled windows. Seek a realistically fillable positive-value entry in every round, including a better price within the window. Avoid unnecessary skipped rounds. Eight good and two promising opportunities per ten rounds is an unverified opportunity hypothesis, not a win probability. A better entry must improve expected net value; do not invent an edge to meet an entry quota. Choose a research recommendation using only actual observed executable asks whose per-side quoteStatus is fresh at this packet asOf, and whose liveQuoteStatus is fresh when that field is supplied. Compare both sides. Lower passive limit prices have conditional value only if filled; their fill probability and adverse selection are unknown. Do not assume a fill or zero expenses. Unknown fees or running costs prevent a verified all-expense profitability claim. Each side has its own immutable observation time; cached stale quotes are historical context only. Labeled derivedQuoteEstimates are reciprocal bid/ask comparison estimates, not observed or executable quotes; they never satisfy entry eligibility or establish liquidity. Do not subtract an ask to invent an opposite ask. WAIT if evidence is stale, incomplete, or insufficient after the labeled fee and margin scenario.',
+      action:{type:'choice', instructions:'Seek positive expected trading profit after trading fees, rather than maximizing win rate. Jev development and operating expense is accounted separately and must not veto an otherwise positive trading-fee edge. Also report all-in net after Jev expense. The operating comparison spans ten consecutive completed quarter-hour windows, including wins, losses and unfilled windows. Seek a realistically fillable positive-value entry in every round, including a better price within the window. Avoid unnecessary skipped rounds. Eight good and two promising opportunities per ten rounds is an unverified opportunity hypothesis, not a win probability. A better entry must improve expected net value; do not invent an edge to meet an entry quota. Choose a research recommendation using only actual observed executable asks whose per-side quoteStatus is fresh at this packet asOf, and whose liveQuoteStatus is fresh when that field is supplied. Compare both sides. Lower passive limit prices have conditional value only if filled; their fill probability and adverse selection are unknown. Do not assume a fill or zero expenses. Unknown trading fees prevent a verified trading-profit claim. Unknown Jev expense prevents an all-in result claim, while leaving the trading-only calculation separate. Each side has its own immutable observation time; cached stale quotes are historical context only. Labeled derivedQuoteEstimates are reciprocal bid/ask comparison estimates, not observed or executable quotes; they never satisfy entry eligibility or establish liquidity. Do not subtract an ask to invent an opposite ask. WAIT if evidence is stale, incomplete, or insufficient after the labeled fee and margin scenario.',
         criteria:{WAIT:'No supported current entry candidate.', YES:'The actual YES ask supports an experimental entry.',
           NO:'The actual NO ask supports an experimental entry.'}},
       strength:{type:'score', instructions:'Rate research recommendation strength. This rating is not the probability of settlement. Unknown data lowers strength.',
@@ -43,8 +43,8 @@ function forecastRequest(packet, image = null) {
     },
   };
   request.questions.settlement_yes.instructions+=' decisionMath gives sampled BTC context movement, target gap and time to cutoff. Its crossing proxy and movement bands are uncalibrated zero-drift scenarios, not the final-sixty-second CF BRTI settlement probability. Respect coverage gaps and basis uncertainty; do not convert them into certainty.';
-  request.questions.action.instructions+=' YES or NO supports new exposure on that side, including buying more of an existing position; WAIT blocks both new buys and buying more. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window projections charge running costs in skipped windows too. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
-  request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Never raise a score to meet an opportunity quota.';
+  request.questions.action.instructions+=' YES or NO supports new exposure on that side, including buying more of an existing position; WAIT blocks both new buys and buying more. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
+  request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Jev development and operating expense does not lower trading strength; trading-fee and settlement uncertainty still matter. Never raise a score to meet an opportunity quota.';
   if (Buffer.byteLength(JSON.stringify(request)) > MAX_IMAGE_BODY + 49152) throw Error('request budget exceeded');
   return request;
 }
@@ -77,7 +77,12 @@ function recommendation(result, packet, eligibility) {
   const freshPairs = (packet.current.observation?.pairs || []).filter(value=>perSide[value.side]?.status==='fresh'
     &&(!packet.current.liveQuoteStatus||packet.current.liveQuoteStatus[value.side]?.status==='fresh'));
   const pair = freshPairs.find(value => value.side === side);
-  const max = sideMaximumCents(result.probabilityYes,side);
+  const costs=packet.decisionMath?.costs;
+  const declaredExit=costs?.settlementFeeCents?.value;
+  const exit=declaredExit==null?2:Number.isFinite(declaredExit)&&declaredExit>=0?Math.max(2,declaredExit):null;
+  const opening=costs?.openingFeeCents?.value===undefined?2:costs.openingFeeCents.value;
+  const tradeFees=Number.isFinite(opening)&&opening>=0&&exit!==null?opening+exit:null;
+  const max = sideMaximumCents(result.probabilityYes,side,tradeFees);
   const base = {action:'WAIT', strength:result.strength, side:null, limitCents:null,
     method:'jev-noul-v1', uncalibrated:true, executionEnabled:false,
     reasons:['2¢ opening fee and 3¢ margin are hypothetical', 'Luna hold and execution restrictions unchanged'],reasonCodes:[]};
@@ -86,7 +91,7 @@ function recommendation(result, packet, eligibility) {
       reasonCodes:[eligibility.state === 'filled' ? 'entry_already' : eligibility.state !== 'none' ? 'entry_unknown' : 'entry_hold']};
   }
   const ranked = freshPairs.filter(value=>Number.isFinite(value.ask))
-    .map(value=>({side:value.side, edge:(value.side==='YES'?result.probabilityYes:1-result.probabilityYes)*100-2-value.ask}))
+    .map(value=>({side:value.side, edge:(value.side==='YES'?result.probabilityYes:1-result.probabilityYes)*100-(tradeFees??Infinity)-value.ask}))
     .sort((a,b)=>b.edge-a.edge);
   base.comparison = ranked.length > 1 ? 'both fresh observed asks' : 'partial; opposite ask unknown or stale';
   if (ranked.length > 1 && ranked[0].side !== side) {

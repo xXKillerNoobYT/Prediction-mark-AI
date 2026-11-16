@@ -25,7 +25,7 @@
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
       const q=scenarios[side],p=estimate?(side==='YES'?estimate.probabilityYes:1-estimate.probabilityYes):null;
-      const maximum=estimate?E.sideMaximumCents(estimate.probabilityYes,side):null;
+      const maximum=estimate&&exitFeeReserveCents!==null?E.sideMaximumCents(estimate.probabilityYes,side,2+exitFeeReserveCents):null;
       const low=q&&maximum!==null?Math.max(1,Math.min(Math.floor(q.bid),maximum-2)):null;
       const preferred=low;
       const actual=liveQuotes[side]?.status==='fresh'&&q&&!q.implied;
@@ -68,11 +68,14 @@
         if(limits&&!Object.values(limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99))reasons.push('limit_unavailable');
         const entryCost=held&&Number.isFinite(position.averageEntryCents)?quantity*position.averageEntryCents:null;
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
-        const entryPlanningNetCents=['BUY','BUY_MORE'].includes(action)&&current&&actual&&roundCost!==null&&exitFeeReserveCents!==null
-          ?quantity*(p*100-q.ask-2-exitFeeReserveCents)-roundCost:null;
+        const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&actual&&exitFeeReserveCents!==null
+          ?quantity*(p*100-q.ask-2-exitFeeReserveCents):null;
+        const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
         const proposal={...common,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
-          estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,exitFeeReserveCents,
+          estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,entryTradingNetCents,exitFeeReserveCents,
+          netAfterTradingCostsCents:entryTradingNetCents,netAfterAllCostsCents:entryPlanningNetCents,jevExpenseCents:roundCost,
+          profitabilityBasis:'trading_fees_only',jevExpenseAllocation:'same-cycle operating expense; separate from action profitability',
           exitFeeReserveStatus:exitFeeReserveCents===null?'unverified':Number.isFinite(settlementFeeCents)&&settlementFeeCents>=2?'declared':'assumed',
           hypotheticalNetProfitCents:proceeds!==null&&entryCost!==null?proceeds-entryCost-4*quantity:null,
           incrementalCostCents:action==='BUY'||action==='BUY_MORE'?actual&&quantity?q.ask*quantity:null:null,
@@ -111,20 +114,24 @@
       &&Number.isInteger(limits?.minRating)&&limits.minRating>=1&&limits.minRating<=10
       &&Number.isInteger(p.strength)&&p.strength>=limits.minRating&&p.strength<=10
       &&Number.isFinite(p.scenarioEdgeCents)&&p.scenarioEdgeCents>0&&Number.isFinite(p.probability)&&p.probability>=0&&p.probability<=1
-      &&(p.action==='CLOSE'||Number.isFinite(p.entryPlanningNetCents)&&p.entryPlanningNetCents>0)
+      &&(p.action==='CLOSE'||Number.isFinite(p.entryTradingNetCents)&&p.entryTradingNetCents>0)
+      &&(p.reviewedTradingNetCents==null||Number.isFinite(p.reviewedTradingNetCents)&&p.reviewedTradingNetCents>0)
       &&Number.isFinite(Date.parse(p.expiresAt))&&now<Date.parse(p.expiresAt);
   }
   function select(proposals,limits,now=Date.now()){
     return (Array.isArray(proposals)?proposals:[]).filter(p=>publicEligible(p,limits,now))
       .sort((a,b)=>b.scenarioEdgeCents*b.quantity-a.scenarioEdgeCents*a.quantity)[0]||null;
   }
-  function marginalValue({action,quantity,priceCents,probability,feesCents,runningCostCents}){
-    if(!['BUY','BUY_MORE','CLOSE'].includes(action)||!positive(quantity)||![priceCents,probability,feesCents,runningCostCents].every(Number.isFinite)
-      ||priceCents<0||priceCents>100||probability<0||probability>1||feesCents<0||runningCostCents<0)return null;
-    const gross=quantity*priceCents,expense=feesCents+runningCostCents;
+  function marginalValue({action,quantity,priceCents,probability,feesCents}){
+    if(!['BUY','BUY_MORE','CLOSE'].includes(action)||!positive(quantity)||![priceCents,probability,feesCents].every(Number.isFinite)
+      ||priceCents<0||priceCents>100||probability<0||probability>1||feesCents<0)return null;
+    const gross=quantity*priceCents,expense=feesCents;
     return action==='CLOSE'?gross-quantity*probability*100-expense:quantity*probability*100-gross-expense;
   }
-  const api={buildScenarios,rating,POLICY,validLimits,publicEligible,select,marginalValue,roundRunningCost,planningExitFeeCents};
+  function allInValue(input){const trading=marginalValue(input),running=input?.runningCostCents;
+    return trading!==null&&Number.isFinite(running)&&running>=0?trading-running:null;
+  }
+  const api={buildScenarios,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
   if(typeof module!=='undefined')module.exports=api;
   root.AutoPolicy=api;
 })(globalThis);

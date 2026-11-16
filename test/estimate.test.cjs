@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const {buildEstimate,sideMaximumCents,quoteScenarios} = require('../extension/estimate.js');
 const {createProviderSession} = require('../companion/provider-session.cjs');
-const {recommendation,parseForecast} = require('../companion/forecast.cjs');
+const {recommendation,parseForecast,forecastRequest} = require('../companion/forecast.cjs');
 const {createHistory} = require('../companion/market-context.cjs');
 const PublicRecords = require('../extension/public-records.js');
 const Market = require('../extension/market.js');
@@ -36,9 +36,23 @@ function packet(forecast) {
   return history.packet(o,o.spotContext,BASE,{});
 }
 
+test('current recommendations and model trading objective separate Jev expense from native trade fees',()=>{
+  const input=packet(original(.8,40,45)),result=parseForecast(response(.8)),eligibility={state:'none',hold:false};
+  const baseline=recommendation(result,input,eligibility);assert.equal(baseline.action,'BUY YES');
+  input.decisionMath.costs.runningCostPerRoundCents={status:'known',value:1000};
+  assert.deepEqual(recommendation(result,input,eligibility),baseline);
+  input.decisionMath.costs.runningCostPerRoundCents={status:'unknown',value:null};
+  assert.deepEqual(recommendation(result,input,eligibility),baseline);
+  const request=forecastRequest(input);assert.equal(Object.keys(request.questions).length,3);
+  assert.match(request.questions.action.instructions,/positive expected trading profit after trading fees/);
+  assert.match(request.questions.action.instructions,/must not veto/);assert.match(request.questions.strength.instructions,/does not lower trading strength/);
+  input.decisionMath.costs.openingFeeCents={status:'unknown',value:null};
+  assert.equal(recommendation(result,input,eligibility).action,'WAIT');
+});
+
 test('approved passive whole-cent examples keep low <= preferred <= maximum without changing WAIT gates',()=>{
   for(const [p,bid,ask,expected,action] of [[.64,40,45,[40,42,59],'BUY YES'],
-    [.64,89,90,[57,58,59],'WAIT'],[.64,58,59,[57,58,59],'BUY YES'],[.06,1,2,[1,1,1],'WAIT']]) {
+    [.64,89,90,[57,58,59],'WAIT'],[.64,58,59,[57,58,59],'WAIT'],[.06,1,2,[1,1,1],'WAIT']]) {
     const forecast=original(p,bid,ask),estimate=buildEstimate(forecast),target=estimate.targets.YES;
     assert.deepEqual([target.lowOfferCents,target.preferredCents,target.maximumCents],expected);
     assert.equal(estimate.policy,'passive-whole-cent-v1');assert.equal(estimate.tickCents,1);
@@ -284,9 +298,12 @@ test('YES and NO recommendation ceilings share canonical original-probability de
     const input=packet(f);
     const result={...parseForecast(response(p)),choice:side};
     const eligible={state:'none',hold:false};
+    const activeCeiling=sideMaximumCents(p,side,4);
+    if(activeCeiling===null){assert.equal(recommendation(result,input,eligible).action,'WAIT');continue;}
+    input.current.observation.pairs[0].bid=activeCeiling-1;input.current.observation.pairs[0].ask=activeCeiling;
     const atMaximum=recommendation(result,input,eligible);
-    assert.equal(atMaximum.action,'BUY '+side);assert.equal(atMaximum.limitCents,ceiling);
-    input.current.observation.pairs[0].ask=ceiling+1;
+    assert.equal(atMaximum.action,'BUY '+side);assert.equal(atMaximum.limitCents,activeCeiling);
+    input.current.observation.pairs[0].ask=activeCeiling+1;
     const above=recommendation(result,input,eligible);
     assert.equal(above.action,'WAIT');assert.ok(above.reasonCodes.includes('ask_above_maximum'));
   }
@@ -297,4 +314,7 @@ test('YES and NO recommendation ceilings share canonical original-probability de
     assert.equal(recommendation({...parseForecast(response(p)),choice:side},packet(f),{state:'none',hold:false}).action,'WAIT');
   }
   assert.equal(sideMaximumCents(NaN,'YES'),null);assert.equal(sideMaximumCents(.64,'invalid'),null);
+  for(const fee of [null,NaN,-1])assert.equal(sideMaximumCents(.64,'YES',fee),null);
+  assert.equal(sideMaximumCents(.64,'YES',4),57);
+  assert.equal(sideMaximumCents(.649,'YES',4.5),57,'fractional probability and fees are subtracted before the whole-cent floor');
 });

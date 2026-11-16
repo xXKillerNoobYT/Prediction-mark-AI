@@ -9,7 +9,7 @@ function rig({workflowWrites=false}={}){
     observation:{roundKey:'round',sourceUrl:binding.sourceUrl,window:{start:iso(T-60000),end:iso(T+840000)}},spot:{},orderSizing:{}};
   const account={binding,observedAt:iso(T),position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,
     pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}};
-  const p={...binding,id:'decision',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryPlanningNetCents:34,quantity:1,limits:{recommendedCents:40},probability:.8,
+  const p={...binding,id:'decision',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryTradingNetCents:36,entryPlanningNetCents:34,quantity:1,limits:{recommendedCents:40},probability:.8,
     strength:8,scenarioEdgeCents:38,inputFingerprint:'input',inputAsOf:iso(T),expiresAt:iso(T+15000)};
   const provider={configured:true,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
     deadline:iso(T+3540000),limit:4,elapsedWindows:1}};

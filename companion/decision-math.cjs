@@ -30,12 +30,17 @@ function tenRoundScenario({entries=10,priceCents,probability,costs:input}={}){
   const allCosts=perEntry.complete&&running.complete;
   const outlay=entries*((priceCents??0)+perEntry.provided)+10*running.provided;
   const expectedWins=entries*(probability??0),expected=100*expectedWins-outlay;
+  const tradingOutlay=entries*((priceCents??0)+perEntry.provided);
   return {kind:'conditional_projection_not_realized_results',windows:10,entries,skippedWindows:10-entries,
     assumption:'Identical entry price and uncalibrated probability in every entered window; one contract per entry',
     expectedWins:round(expectedWins),expectedLosses:round(entries-expectedWins),
     netAfterProvidedCostsCents:round(expected),netAfterAllCostsCents:allCosts?round(expected):null,
+    netAfterTradingCostsCents:perEntry.complete?round(100*expectedWins-tradingOutlay):null,
+    jevExpenseCents:running.complete?round(10*running.provided):null,profitabilityBasis:'trading_fees_only',
     missingCosts:[...perEntry.missing,...running.missing],allCostsKnown:perEntry.allKnown&&running.allKnown,
     runningCostsChargedForWindows:10,minimumWinsForPositiveNet:allCosts?Math.floor(outlay/100)+1:null,
+    minimumWinsForPositiveTradingNet:perEntry.complete?Math.floor(tradingOutlay/100)+1:null,
+    maximumPossibleTradingNetCents:perEntry.complete?round(100*entries-tradingOutlay):null,
     maximumPossibleNetCents:allCosts?round(100*entries-outlay):null,profitabilityVerified:false};
 }
 function quantile(sorted,p){return sorted.length?sorted[Math.floor((sorted.length-1)*p)]:null;}
@@ -114,12 +119,16 @@ function buildDecisionMath({observation,spot,samples=[],now,costs:input}={}){
     const fresh=q?.status==='fresh'&&finite(q.bid)&&finite(q.ask),p=probability===null?null:side==='YES'?probability:1-probability;
     const gross=fresh&&p!==null?100*p-q.ask:null;
     const knownMax=p===null?null:100*p-allEntry.provided-(costs.marginCents.value??0);
+    const tradingMax=p===null?null:100*p-additionalEntry.provided-(costs.marginCents.value??0);
     const holdValue=p===null?null:100*p-hold.provided,closeValue=fresh?q.bid-close.provided:null;
     const switchValue=fresh&&other?.status==='fresh'&&p!==null?q.bid-other.ask+100*(1-p)-switchCost.provided:null;
     sides[side]={probabilityProxy:round(p,6),quote:{status:fresh?'fresh_observed':'unavailable',bidCents:fresh?q.bid:null,askCents:fresh?q.ask:null,
       observedAt:fresh?q.observedAt:null,fillProbability:'unknown',depth:'unknown',affordability:'unknown'},
       entry:{grossExpectedValueCents:round(gross),netAfterProvidedCostsCents:gross===null?null:round(gross-allEntry.provided),
         netAfterAllCostsCents:gross!==null&&allEntry.complete?round(gross-allEntry.provided):null,
+        netAfterTradingCostsCents:gross!==null&&additionalEntry.complete?round(gross-additionalEntry.provided):null,
+        jevExpenseCents:costs.runningCostPerRoundCents.value,profitabilityBasis:'trading_fees_only',
+        maximumPriceAfterTradingCostsAndMarginCents:tradingMax!==null&&tradingMax>=0&&additionalEntry.complete&&costs.marginCents.value!==null?round(Math.min(100,tradingMax)):null,
         maximumPriceAfterProvidedCostsAndMarginCents:knownMax!==null&&knownMax>=0?round(Math.min(100,knownMax)):null,
         maximumPriceAfterAllCostsAndMarginCents:knownMax!==null&&knownMax>=0&&allEntry.complete&&costs.marginCents.value!==null?round(Math.min(100,knownMax)):null,
         missingCosts:allEntry.missing,limitFillProbability:'unknown',bestEntryTime:'unknown; needs as-of execution-aware backtesting'},
@@ -151,7 +160,7 @@ function buildDecisionMath({observation,spot,samples=[],now,costs:input}={}){
       status:probability===null?'unavailable':'conditional_proxy_not_settlement_probability'},
     costs,sides,comparison:{likelyContextSide:probability===null||probability===.5?null:probability>.5?'YES':'NO',
       cheapestObservedSide:freshSides.length===2&&quotes.YES.ask!==quotes.NO.ask?quotes.YES.ask<quotes.NO.ask?'YES':'NO':null,
-      higherConditionalValueSide:rank('netAfterProvidedCostsCents'),verifiedProfitableSide:null},
+      higherConditionalValueSide:rank('netAfterTradingCostsCents'),verifiedProfitableSide:null},
     skippedWindowProjection:tenRoundScenario({entries:0,costs}),
     limitations:['Sampled context prices, not settlement ticks; model is uncalibrated and tails/regime changes are unmeasured',
       'Lower price is not evidence of a likely winner; a likely winner can still have negative net value',

@@ -5,9 +5,9 @@ const {create}=require('../extension/auto-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00.000Z');
 const LIMITS={maxSpendCents:1000,maxContracts:10,maxOrders:10,minRating:7,roundLimit:10,runningCostCentsPerOrder:1};
 function fixture(){
-  let now=BASE,prepareHook=null,commitHook=null,readHook=null,completed=0;const events=[],issues=[];
+  let now=BASE,prepareHook=null,commitHook=null,readHook=null,completed=0,reviewFees=2;const events=[],issues=[];
   const binding={tabId:1,documentId:'document',collectorCommandId:1,roundKey:'round-1',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
-  const proposal={...binding,id:'decision-1',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryPlanningNetCents:70,quantity:2,limits:{recommendedCents:40},probability:.8,
+  const proposal={...binding,id:'decision-1',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryTradingNetCents:72,entryPlanningNetCents:70,quantity:2,limits:{recommendedCents:40},probability:.8,
     strength:9,scenarioEdgeCents:38,expiresAt:new Date(BASE+30000).toISOString(),inputFingerprint:'input',inputAsOf:new Date(BASE).toISOString(),sizing:{settingsFingerprint:'size'}};
   const context={ready:true,reason:null,sessionId:'session',roundKey:'round-1',roundEnd:'2026-11-16T01:15:00.000Z',sessionDeadline:'2026-11-16T03:30:00.000Z',
     elapsedRounds:1,roundLimit:10,sizingFingerprint:'size',proposals:[proposal],
@@ -15,7 +15,7 @@ function fixture(){
     privateReply:{snapshot:{observedAt:new Date(now).toISOString(),binding,position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,
       pendingEntryQuantity:0,pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}},order:{kind:'IDLE'},status:{kind:'OFF'}}};
   const review=()=>({id:'review-1',verified:true,binding:structuredClone(binding),action:proposal.action,side:proposal.side,quantity:proposal.quantity,
-    limitCents:proposal.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',expiration:'End of event',preparedAt:new Date(now).toISOString()});
+    limitCents:proposal.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'End of event',preparedAt:new Date(now).toISOString()});
   const engine=create({now:()=>now,onComplete:()=>completed++,read:async()=>{if(readHook)await readHook();return structuredClone(context);},reportIssue:value=>issues.push(value),
     request:async(event,p,extra)=>{events.push({event,p,extra});
       if(event==='PREPARE'){if(prepareHook)await prepareHook();context.privateReply.order={kind:'REVIEW_READY',review:review()};return structuredClone(context.privateReply);}
@@ -23,7 +23,7 @@ function fixture(){
       return {order:{kind:'PAUSED'}};
     }});
   return {engine,events,issues,context,proposal,completed:()=>completed,advance:ms=>now+=ms,
-    prepare:fn=>prepareHook=fn,commit:fn=>commitHook=fn,read:fn=>readHook=fn,
+    prepare:fn=>prepareHook=fn,commit:fn=>commitHook=fn,read:fn=>readHook=fn,fees:value=>reviewFees=value,
     commits:()=>events.filter(e=>e.event==='COMMIT'),prepares:()=>events.filter(e=>e.event==='PREPARE')};
 }
 test('restart is disarmed, explicit limits and fresh known private state are required',async()=>{
@@ -77,14 +77,14 @@ test('residual budgets stop only below the minimum future entry and still allow 
   }
 });
 
-test('unknown running or exit costs cannot prove a positive residual budget exhausted',async()=>{
+test('unknown exit costs stay unresolved while missing Jev billing cannot keep an exhausted declared budget running',async()=>{
   for(const fault of ['running','exit']){
     const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:47,runningCostCentsPerOrder:2});await f.engine.tick();
     f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
     Object.assign(f.proposal,{id:'close',action:'CLOSE',probability:.1,limits:{recommendedCents:60}});await f.engine.tick();
     f.context.privateReply.snapshot.position={state:'none'};
     if(fault==='running')f.context.runningCostEstimate=null;else f.context.settlementFeeCents='unknown';
-    await f.engine.tick();assert.equal(f.engine.status().state,'armed',fault);assert.equal(f.completed(),0,fault);
+    await f.engine.tick();await Promise.resolve();assert.equal(f.engine.status().state,fault==='running'?'completed':'armed',fault);assert.equal(f.completed(),fault==='running'?1:0,fault);
   }
 });
 
@@ -227,9 +227,9 @@ test('post-review manual edit, identity, proposal and native fee changes block c
     assert.equal(f.commits().length,0);assert.equal(f.engine.status().state,'paused');
   }
 });
-test('reviewed actual fees and running cost must leave strictly positive marginal value',async()=>{
+test('a large declared Jev allowance is reserved without becoming a trading profitability veto',async()=>{
   const f=fixture();await f.engine.arm({...LIMITS,runningCostCentsPerOrder:80});await f.engine.tick();
-  assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');assert.equal(f.commits().length,0);
+  assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,168);
 });
 test('gross spend, contract and order ceilings count every attempted submission without recycling credits',async()=>{
   for(const [changes,reason]of [[{maxSpendCents:82},'spending_limit_reached'],[{maxContracts:1},'entry_limit_reached']]){
@@ -252,20 +252,28 @@ test('stale private data and unavailable probabilities cannot submit',async()=>{
   const f=fixture();await f.engine.arm(LIMITS);f.advance(5000);await f.engine.tick();assert.equal(f.engine.status().reason,'private_data_stale');assert.equal(f.prepares().length,0);
   const p=fixture();p.proposal.probability=null;await p.engine.arm(LIMITS);await p.engine.tick();assert.equal(p.prepares().length,0);
 });
-test('unknown or mismatched round cost blocks entries before preparation and changed cost is rechecked before commit',async()=>{
+test('unknown, mismatched or changed Jev expense does not veto a profitable trading edge inside the reserved budget',async()=>{
   for(const cost of [null,{status:'unknown',value:2,roundStart:'2026-11-16T01:00:00Z',asOf:'2026-11-16T01:00:00Z'},
     {status:'assumed',value:2,roundStart:'2026-11-16T00:45:00Z',asOf:'2026-11-16T00:45:00Z'}]){
-    const f=fixture();f.context.runningCostEstimate=cost;await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
+    const f=fixture();f.context.runningCostEstimate=cost;await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
   }
   for(const change of [c=>c.runningCostEstimate=null,c=>c.runningCostEstimate.value=100]){
     const f=fixture();let reads=0;f.read(()=>{if(++reads===3)change(f.context);});
-    await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,0);assert.equal(f.engine.status().state,'paused');
+    await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
   }
 });
-test('conservative entry reserves roundtrip fees and round estimate even with zero per-order allowance',async()=>{
-  const f=fixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryPlanningNetCents:1});
+test('a positive after-trading-fees edge may enter when Jev makes its all-in projection negative',async()=>{
+  const f=fixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryTradingNetCents:1,entryPlanningNetCents:-1});
   await f.engine.arm({...LIMITS,runningCostCentsPerOrder:0});await f.engine.tick();
-  assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
+  assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,81);
+});
+
+test('native fee changes veto negative trading net and verified zero fees remain zero for profitability',async()=>{
+  for(const fees of [0,2,3,4]){
+    const f=fixture();Object.assign(f.proposal,{quantity:1,probability:.9,limits:{recommendedCents:85},entryTradingNetCents:1});f.fees(fees);
+    await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,fees>=3?0:1);
+    if(fees>=3)assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
+  }
 });
 test('loss-reducing close uses incremental exit cost without charging sunk round cost again',async()=>{
   const f=fixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});

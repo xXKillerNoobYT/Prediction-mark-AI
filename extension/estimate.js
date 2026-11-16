@@ -16,12 +16,14 @@
     else denominator = 10n ** BigInt(-exponent);
     return {numerator,denominator};
   }
-  function sideMaximumCents(probabilityYes, side) {
+  function sideMaximumCents(probabilityYes, side, tradingFeesCents=FEE_CENTS) {
     if (!Number.isFinite(probabilityYes) || probabilityYes < 0 || probabilityYes > 1
-      || !['YES','NO'].includes(side)) return null;
+      || !['YES','NO'].includes(side)||!Number.isFinite(tradingFeesCents)||tradingFeesCents<0) return null;
     const ratio = probabilityRatio(probabilityYes);
     const numerator = side === 'YES' ? ratio.numerator : ratio.denominator - ratio.numerator;
-    const value = Math.min(99, Number((100n * numerator) / ratio.denominator) - FEE_CENTS - MARGIN_CENTS);
+    const fee=probabilityRatio(tradingFeesCents);
+    const net=100n*numerator*fee.denominator-(fee.numerator+BigInt(MARGIN_CENTS)*fee.denominator)*ratio.denominator;
+    const value = Math.min(99, Number(net/(ratio.denominator*fee.denominator)));
     return value >= 1 ? value : null;
   }
   function originalPair(observation, side) {

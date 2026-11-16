@@ -28,11 +28,13 @@
       }
       const fee=privateContext?.ticket?.verified&&privateContext.binding?.side===side&&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY')
         &&privateContext.ticket.quantity===quantity&&privateContext.ticket.limitCents===limits?.recommendedCents
-        &&Number.isFinite(privateContext.ticket.feesCents)?privateContext.ticket.feesCents:null;
+        &&Number.isFinite(privateContext.ticket.feesCents)&&privateContext.ticket.feesCents>=0?privateContext.ticket.feesCents:null;
       const entryFees=held&&Number.isFinite(position.entryFeesCents)?position.entryFeesCents*quantity/position.quantity:null;
+      const reviewedTradingNetCents=fee!==null&&limits&&(action==='CLOSE'||Number.isFinite(value.exitFeeReserveCents))?A.marginalValue({action,quantity,priceCents:limits.recommendedCents,
+        probability:value.probability,feesCents:fee+(action==='CLOSE'?0:value.exitFeeReserveCents*quantity)}):null;
       sides[side].push(Object.freeze({...value,tabId,collectorCommandId,eligibilityScope:'verified-private-context',reasons,eligible:reasons.length===0,
         syncEligible:reasons.length===0&&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
-          &&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY'),feeCents:fee,
+          &&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY'),feeCents:fee,reviewedTradingNetCents,
         netProfitCents:value.estimatedProceedsCents!==null&&value.entryCostCents!==null&&entryFees!==null&&fee!==null
           ?value.estimatedProceedsCents-value.entryCostCents-entryFees-fee:null}));
     }

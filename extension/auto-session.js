@@ -28,15 +28,15 @@
     function entryExceedsBudget(p,c){
       if(!p||p.action==='CLOSE')return false;
       const exitFee=A.planningExitFeeCents(c.settlementFeeCents),cost=A.roundRunningCost(c.runningCostEstimate,new Date(Date.parse(c.roundEnd)-900000).toISOString(),now());
-      if(exitFee===null||cost===null)return false;
-      const running=cycle(c.roundKey).runningCostCharged?0:Math.max(limits.runningCostCentsPerOrder,cost);
+      if(exitFee===null)return false;
+      const running=cycle(c.roundKey).runningCostCharged?0:Math.max(limits.runningCostCentsPerOrder,cost??0);
       return progress.spentCents+p.quantity*(p.limits?.recommendedCents+2+exitFee)+running>limits.maxSpendCents;
     }
     function budgetComplete(c){
       const s=c.privateReply.snapshot,slot=cycle(c.roundKey);
-      const exit=A.planningExitFeeCents(c.settlementFeeCents),cost=A.roundRunningCost(c.runningCostEstimate,new Date(Date.parse(c.roundEnd)-900000).toISOString(),now());
+      const exit=A.planningExitFeeCents(c.settlementFeeCents);
       // Later quarters may be cheaper; only the configured running-cost floor is irreducible.
-      const exhausted=progress.spentCents>=limits.maxSpendCents||exit!==null&&cost!==null
+      const exhausted=progress.spentCents>=limits.maxSpendCents||exit!==null
         &&limits.maxSpendCents-progress.spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
       return exhausted&&progress.reservedCents===0&&!pending
         &&s.position.state==='none'&&!s.previousRounds?.length
@@ -138,7 +138,6 @@
       if(['tabId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].some(key=>p[key]!==s.binding[key]))return false;
       if(p.action==='CLOSE')return s.position.state==='held'&&s.position.side===p.side&&positive(s.position.availableCloseQuantity)
         &&p.quantity<=s.position.availableCloseQuantity&&p.quantity<=s.position.quantity;
-      if(A.roundRunningCost(c.runningCostEstimate,new Date(Date.parse(c.roundEnd)-900000).toISOString(),now())===null)return false;
       return s.position.state==='none'&&p.action==='BUY'||s.position.state==='held'&&s.position.side===p.side&&p.action==='BUY_MORE';
     }
     function reviewProblem(r,p,before){
@@ -212,14 +211,14 @@
         const gross=frozen.quantity*r.limitCents,isClose=frozen.action==='CLOSE';
         if(!Number.isSafeInteger(gross))return stop('paused','review_total_unverified');
         const roundCost=isClose?0:A.roundRunningCost(fresh.runningCostEstimate,new Date(Date.parse(fresh.roundEnd)-900000).toISOString(),now());
-        if(roundCost===null)return stop('paused','running_cost_unverified');
         const exitReserve=isClose?0:A.planningExitFeeCents(fresh.settlementFeeCents);
         if(exitReserve===null)return stop('paused','settlement_fee_unverified');
-        const runningCost=isClose||cycle(c.roundKey).runningCostCharged?0:Math.max(limits.runningCostCentsPerOrder,roundCost);
+        const runningCost=isClose||cycle(c.roundKey).runningCostCharged?0:Math.max(limits.runningCostCentsPerOrder,roundCost??0);
         const planningFees=Math.max(r.feesCents,2*frozen.quantity)+exitReserve*frozen.quantity;
+        const reviewedTradingFees=r.feesCents+exitReserve*frozen.quantity;
         const expense=planningFees+runningCost;
         const marginal=A.marginalValue({action:frozen.action,quantity:frozen.quantity,priceCents:r.limitCents,probability:frozen.probability,
-          feesCents:planningFees,runningCostCents:runningCost});
+          feesCents:reviewedTradingFees});
         const currentCycle=cycle(c.roundKey),exitCredit=isClose?Math.min(currentCycle.exitReserveCents,planningFees):0;
         const reserved=Math.ceil((isClose?0:gross)+expense-exitCredit);
         if(!Number.isFinite(marginal)||marginal<=0)return stop('paused','reviewed_edge_not_positive');

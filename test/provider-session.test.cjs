@@ -170,7 +170,7 @@ test('key configuration never starts requests or exposes key; explicit start rec
   s.control({action:'start',commandId:2});
   assert.equal((await s.tick()).status,'forecast_recorded');
   assert.equal(records[0].forecast.probabilityYes,.806);
-  assert.equal(s.status().recommendation.limitCents,75);
+  assert.equal(s.status().recommendation.limitCents,73);
   assert.doesNotMatch(JSON.stringify(records)+JSON.stringify(s.status()),/fake-test-key-only|Authorization/);
   s.control({action:'disconnect',commandId:3});assert.equal(s.status().configured,false);
 });
@@ -194,7 +194,7 @@ test('original input expiry is immutable while live prices can change',async()=>
   assert.equal(s.status().recommendation.action,'WAIT');assert.equal(s.status().estimateValidity.forecastCurrent,true);
   assert.equal(s.status().estimateValidity.expired,false);
   assert.equal(s.status().lastForecast.expiresAt,expiry);f.quoteTime();
-  assert.equal(s.status().recommendation.limitCents,75);assert.equal(s.status().lastForecast.expiresAt,expiry);
+  assert.equal(s.status().recommendation.limitCents,73);assert.equal(s.status().lastForecast.expiresAt,expiry);
   f.spot('$63,700.00');assert.equal(s.status().estimateValidity.forecastCurrent,true);
   assert.equal(s.status().estimateValidity.inputsMatch,false);
   assert.equal(s.status().lastForecast.expiresAt,expiry);

@@ -36,6 +36,35 @@ test('entry defaults to a bid limit across a wide spread without assuming a fill
   assert.equal('filled' in p,false);
 });
 
+test('positive trading edge survives high or unknown Jev expense while all-in reporting stays separate',()=>{
+  const f=fixture();f.runningCostEstimate.value=1000;
+  const p=A.buildScenarios(f,T).sides.YES[0];
+  assert.equal(p.entryTradingNetCents,16);assert.equal(p.entryPlanningNetCents,-984);assert.equal(p.netAfterAllCostsCents,-984);
+  assert.equal(p.jevExpenseCents,1000);assert.equal(A.publicEligible(p,{minRating:7},T),true);
+  f.runningCostEstimate=null;const unknown=A.buildScenarios(f,T).sides.YES[0];
+  assert.equal(unknown.entryTradingNetCents,16);assert.equal(unknown.netAfterAllCostsCents,null);assert.equal(unknown.jevExpenseCents,null);
+  assert.equal(A.publicEligible(unknown,{minRating:7},T),true);
+  assert.equal(A.marginalValue({action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:4,runningCostCents:1000}),16);
+  assert.equal(A.allInValue({action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:4,runningCostCents:1000}),-984);
+  assert.equal(A.publicEligible({...p,entryTradingNetCents:0},{minRating:7},T),false);
+  assert.equal(A.marginalValue({action:'BUY',quantity:1,priceCents:76,probability:.8,feesCents:4}),0);
+  assert.equal(A.marginalValue({action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:21}),-1);
+  assert.equal(A.allInValue({action:'BUY_MORE',quantity:2,priceCents:60,probability:.8,feesCents:8,runningCostCents:10}),22,'one cycle expense is not multiplied by quantity');
+  f.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1,averageEntryCents:30};
+  const more=A.buildScenarios(f,T).sides.YES.find(value=>value.action==='BUY_MORE');
+  assert.equal(more.entryTradingNetCents,16);assert.equal(A.publicEligible(more,{minRating:7},T),true);
+});
+
+test('actual reviewed trade fees can veto positive hypothetical entry and unknown fees never become zero',()=>{
+  const f=fixture(),base=A.buildScenarios(f,T).sides.YES[0];
+  const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
+  const privateContext={observedAt:iso(T),binding:{side:'YES',mode:'BUY'},position:{state:'none'},orders,
+    ticket:{verified:true,quantity:1,limitCents:base.limits.recommendedCents,feesCents:100}};
+  const p=Live.build({...f,privateContext,entry:{state:'none',hold:false}},T).sides.YES[0];
+  assert.ok(p.reviewedTradingNetCents<0);assert.equal(A.publicEligible(p,{minRating:7},T),false);
+  for(const fee of [null,undefined,NaN,-1])assert.equal(A.marginalValue({action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:fee}),null);
+});
+
 test('WAIT blocks buy and buy-more while close remains a separately valued scenario',()=>{
   const f=fixture();f.forecast.modelAction='WAIT';
   assert.equal(A.select(A.buildScenarios(f,T).sides.YES,{minRating:1},T),null);
@@ -56,11 +85,11 @@ test('both actual sides, fresh BTC, matching forecast and strict expiry are requ
   const chosen=A.select(Object.values(A.buildScenarios(f,T).sides).flat(),{minRating:7},T);
   assert.equal(chosen.side,'NO');assert.equal(chosen.probability,.9);
 });
-test('shared marginal value requires explicit costs including explicit zero and counts close against holding',()=>{
+test('shared trading marginal requires explicit trade fees while all-in value separately requires Jev expense',()=>{
   const v={action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:2,runningCostCents:1};
-  assert.equal(A.marginalValue(v),17);assert.equal(A.marginalValue({...v,feesCents:0,runningCostCents:0}),20);
-  for(const missing of [null,undefined,NaN,-1])assert.equal(A.marginalValue({...v,runningCostCents:missing}),null);
-  assert.equal(A.marginalValue({...v,action:'CLOSE'}),-23);
+  assert.equal(A.marginalValue(v),18);assert.equal(A.allInValue(v),17);assert.equal(A.marginalValue({...v,feesCents:0,runningCostCents:0}),20);
+  for(const missing of [null,undefined,NaN,-1]){assert.equal(A.allInValue({...v,runningCostCents:missing}),null);assert.equal(A.marginalValue({...v,runningCostCents:missing}),18);}
+  assert.equal(A.marginalValue({...v,action:'CLOSE'}),-22);assert.equal(A.allInValue({...v,action:'CLOSE'}),-23);
 });
 test('hypothetical close profit charges two cents per contract on each side of a multi-contract round trip',()=>{
   const f=fixture();f.position={state:'held',side:'YES',quantity:3,availableCloseQuantity:3,averageEntryCents:20};
