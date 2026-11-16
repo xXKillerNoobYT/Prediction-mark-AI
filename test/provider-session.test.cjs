@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createProviderSession} = require('../companion/provider-session.cjs');
-const {parseForecast, recommendation} = require('../companion/forecast.cjs');
+const {parseForecast, recommendation,forecastRequest} = require('../companion/forecast.cjs');
 const {createHistory} = require('../companion/market-context.cjs');
 const PublicRecords = require('../extension/public-records.js');
 const Market = require('../extension/market.js');
@@ -62,6 +62,73 @@ function session(f, fetchImpl, records=[]) {
     getEligibility:()=>({state:'none',hold:false}),appendForecast(record){records.push(PublicRecords.sanitize(record));}});
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
+
+test('fractional strength evidence survives public recording without changing the rounded action gate',async()=>{
+  const f=fixture(),records=[],data=response();
+  data.answers.strength={type:'score',score:4.25,confidence:.35,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[String(i),i===4?.75:i===5?.25:0]))};
+  const s=session(f,async()=>new Response(JSON.stringify(data)),records);enable(s);
+  assert.equal((await s.tick()).status,'forecast_recorded');
+  const expected={score:4.25,confidence:.35,probabilities:data.answers.strength.probabilities};
+  assert.equal(s.status().lastForecast.strength,5);
+  assert.equal(s.status().lastForecast.actionConfidence,.9,'action confidence is distinct from score confidence');
+  assert.deepEqual(s.status().lastForecast.strengthEvidence,expected);
+  assert.deepEqual(records[0].forecast.strengthEvidence,expected);
+  const replay=PublicRecords.sanitize(JSON.parse(JSON.stringify(records[0])));
+  assert.deepEqual(replay.forecast.strengthEvidence,expected);
+  f.history.ingest(replay);
+  assert.equal(JSON.stringify(f.getContext({}).roundHistory).includes('strengthEvidence'),false,'past score bins are not repeated in the decision packet');
+  const legacy=structuredClone(replay);delete legacy.forecast.strengthEvidence;
+  assert.equal('strengthEvidence' in PublicRecords.sanitize(legacy).forecast,false);
+  const extra=structuredClone(replay);extra.forecast.strengthEvidence.privateKey='PRIVATE_CANARY';
+  assert.doesNotMatch(JSON.stringify(PublicRecords.sanitize(extra)),/PRIVATE_CANARY|privateKey/);
+  for(const mutate of [x=>x.score=10,x=>x.confidence=2,x=>x.probabilities[4]=.5,x=>x.score=7]){
+    const bad=structuredClone(replay);mutate(bad.forecast.strengthEvidence);assert.throws(()=>PublicRecords.sanitize(bad));
+  }
+  assert.equal(s.status().recommendation.action,'WAIT');s.stop();
+});
+
+test('model planning expenses retain declared zero and unknown while flooring finite exit assumptions',async()=>{
+  for(const declared of [0,.02,2,5,null]){
+    const f=fixture();let request,calls=0;
+    const s=session(f,async(_url,options)=>{calls++;request=JSON.parse(options.body);return new Response(JSON.stringify(response()));});
+    s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,decisionCosts:{runningCostPerRoundCents:2,settlementFeeCents:declared}});
+    enable(s);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,1);
+    const expected=declared===null?null:Math.max(2,declared),math=request.state.decisionMath;
+    assert.equal(s.status().settings.decisionCosts.settlementFeeCents,declared);
+    assert.equal(math.costs.settlementFeeCents.value,expected);
+    assert.equal(math.costs.settlementFeeCents.status,declared===null?'unknown':'assumed');
+    assert.equal(request.state.planningCostBasis.declaredSettlementFeeCents,declared);
+    assert.equal(request.state.planningCostBasis.effectiveSettlementFeeCents,expected);
+    assert.equal(request.state.planningCostBasis.actualFeeStatus,'unknown');
+    assert.equal(s.simulationState().decisionCosts.settlementFeeCents,expected);
+    assert.equal(s.simulationState().planningCostBasis.declaredSettlementFeeCents,declared);
+    if(declared===null)assert.equal(math.sides.YES.entry.netAfterAllCostsCents,null);
+    assert.ok(Buffer.byteLength(JSON.stringify(request.state))<=49152);s.stop();
+  }
+});
+
+test('candidate facts use only their as-of math and the final state budget counts added evidence',async()=>{
+  const f=fixture();let request,base;
+  const freeze=value=>{if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;};
+  const s=createProviderSession({getContext:settings=>{base=freeze(f.getContext(settings));return base;},now:f.now,
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:()=>{},
+    fetchImpl:async(_url,options)=>{request=JSON.parse(options.body);return new Response(JSON.stringify(response()));}});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
+  const packet=request.state,facts=packet.candidateFacts,math=packet.decisionMath;
+  assert.equal(packet.packetBudget.serializedBytes,Buffer.byteLength(JSON.stringify(packet)));
+  assert.equal(facts.asOf,packet.asOf);assert.equal(facts.secondsToCutoff,math.round.secondsToCutoff);
+  assert.equal(facts.contextRelation,math.round.relation);assert.equal(facts.coveredSeconds,math.movement.coverage.coveredSeconds);
+  assert.equal(facts.movementStatus,math.movement.status);
+  for(const side of ['YES','NO'])assert.deepEqual(facts.conditionalContextProxy[side],{
+    quoteStatus:math.sides[side].quote.status,askCents:math.sides[side].quote.askCents,
+    probabilityProxy:math.sides[side].probabilityProxy,netAfterAllCostsCents:math.sides[side].entry.netAfterAllCostsCents});
+  assert.equal(facts.settlementProbability,'unverified');assert.equal(facts.fillProbability,'unknown');assert.equal(facts.profitabilityVerified,false);
+  assert.doesNotMatch(JSON.stringify(facts),/strength|recommendation|probabilityYes|forecast|PRIVATE/);
+  assert.equal(base.candidateFacts,undefined,'the history packet remains unchanged');
+  const exact=structuredClone(packet);exact.padding='';exact.padding='x'.repeat(49152-Buffer.byteLength(JSON.stringify(exact)));
+  assert.equal(Buffer.byteLength(JSON.stringify(exact)),49152);assert.doesNotThrow(()=>forecastRequest(exact));
+  exact.padding+='x';assert.throws(()=>forecastRequest(exact),/invalid context/);s.stop();
+});
 
 test('acquisition recovery clears the forecast, makes no paid calls, resumes fresh and respects Stop',async()=>{
   const f=fixture();let calls=0,safety={state:'healthy',ready:true,resumeAvailable:true};
@@ -148,6 +215,17 @@ test('invalid Score probabilities, confidence and negative token counts are reje
     const data=response();mutate(data);assert.throws(()=>parseForecast(data));
   }
 });
+
+test('fractional zero-based Score boundaries preserve the existing one-based display conversion',()=>{
+  for(const [score,expected]of [[0,1],[4.49,5],[4.5,6],[9,10]]){
+    const data=response(),low=Math.floor(score),high=Math.ceil(score);
+    data.answers.strength.score=score;
+    data.answers.strength.probabilities=Object.fromEntries(Array.from({length:10},(_,i)=>[String(i),
+      low===high?(i===low?1:0):i===low?high-score:i===high?score-low:0]));
+    const value=parseForecast(data);assert.equal(value.strength,expected);assert.equal(value.strengthEvidence.score,score);
+    assert.deepEqual(value.strengthEvidence.probabilities,data.answers.strength.probabilities);
+  }
+});
 test('safety failure aborts an in-flight request, discards late output and requires explicit acknowledgement to resume',async()=>{
   const f=fixture(),records=[];let finish,signal;
   let safety={state:'healthy',ready:true,resumeAvailable:true,reasons:[]};
@@ -210,7 +288,9 @@ test('cost assumptions reach actual provider packet and status; explicit zero di
     decisionCosts:{runningCostPerRoundCents:1.25,settlementFeeCents:0}});
   enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
   assert.deepEqual(request.state.decisionMath.costs.runningCostPerRoundCents,{status:'assumed',value:1.25});
-  assert.deepEqual(request.state.decisionMath.costs.settlementFeeCents,{status:'assumed',value:0});
+  assert.deepEqual(request.state.decisionMath.costs.settlementFeeCents,{status:'assumed',value:2});
+  assert.equal(request.state.planningCostBasis.declaredSettlementFeeCents,0);
+  assert.equal(s.status().settings.decisionCosts.settlementFeeCents,0);
   assert.equal(request.state.decisionMath.skippedWindowProjection.netAfterAllCostsCents,-12.5);
   assert.equal(s.status().lastForecast.modelAction,'YES');assert.equal(s.status().lastForecast.actionConfidence,.9);
   assert.equal(s.status().decisionMath.roundKey,f.current().roundKey);

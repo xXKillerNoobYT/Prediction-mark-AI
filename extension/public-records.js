@@ -255,6 +255,20 @@ function sanitizeCollectorDiagnostics(value) {
     discoveryCandidateCount:count('discoveryCandidateCount',1000)};
 }
 
+function sanitizeStrengthEvidence(value, displayStrength) {
+  const bins=Array.from({length:10},(_,i)=>String(i));
+  if (!value || !Number.isFinite(value.score) || value.score<0 || value.score>9
+    || !Number.isFinite(value.confidence) || value.confidence<0 || value.confidence>1
+    || !value.probabilities || Array.isArray(value.probabilities) || Object.keys(value.probabilities).length!==10
+    || !bins.every(key=>Number.isFinite(value.probabilities[key]) && value.probabilities[key]>=0 && value.probabilities[key]<=1)
+    || Math.abs(bins.reduce((sum,key)=>sum+value.probabilities[key],0)-1)>0.001
+    || (displayStrength!==undefined && displayStrength!==Math.min(10,Math.max(1,Math.round(value.score)+1)))) {
+    throw Error('invalid strength evidence');
+  }
+  return {score:value.score,confidence:value.confidence,
+    probabilities:Object.fromEntries(bins.map(key=>[key,value.probabilities[key]]))};
+}
+
 function sanitize(record) {
   if (!record || !RECORD_TYPES.has(record.type)) throw Error('invalid record');
   const out = {type:record.type, at:timestamp(record.at)};
@@ -311,6 +325,7 @@ function sanitize(record) {
     out.reference = record.reference;
     out.forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:f.probabilityYes,
       actionConfidence:f.actionConfidence, strength:f.strength, model:f.model,
+      ...(f.strengthEvidence===undefined?{}:{strengthEvidence:sanitizeStrengthEvidence(f.strengthEvidence,f.strength)}),
       ...(['YES','NO','WAIT'].includes(f.modelAction)?{modelAction:f.modelAction}:{}),
       inputTokens:Number.isSafeInteger(f.inputTokens) && f.inputTokens >= 0 ? f.inputTokens : null,
       reportedCost:f.reportedCost, inputAsOf, inputHash:f.inputHash, inputObservation:input,
@@ -408,7 +423,7 @@ function contractFingerprint(observation) {
 function canonicalTerms(value){if(!value)return value;const {displayThreshold,...terms}=value;return terms;}
 
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

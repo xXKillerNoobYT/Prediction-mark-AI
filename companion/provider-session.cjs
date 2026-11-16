@@ -6,17 +6,46 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 
+function planningCosts(settings, estimate) {
+  const decisionCosts={...settings.decisionCosts};
+  const declared=decisionCosts.settlementFeeCents;
+  // Prospective reserve only: the raw user assumption remains in saved settings.
+  if(Number.isFinite(declared))decisionCosts.settlementFeeCents=Math.max(2,declared);
+  if(estimate)decisionCosts.runningCostPerRoundCents=estimate.value;
+  return {decisionCosts,planningCostBasis:{declaredSettlementFeeCents:declared,
+    effectiveSettlementFeeCents:decisionCosts.settlementFeeCents,minimumExitReserveCents:2,
+    basis:'prospective_conservative_assumption',actualFeeStatus:'unknown'}};
+}
+
+function candidateFacts(packet) {
+  const math=packet.decisionMath;
+  if(math?.schemaVersion!=='decision-math/v1'||math.asOf!==packet.asOf)return null;
+  return {asOf:packet.asOf,secondsToCutoff:math.round.secondsToCutoff,contextRelation:math.round.relation,
+    movementStatus:math.movement.status,coveredSeconds:math.movement.coverage.coveredSeconds,
+    conditionalContextProxy:Object.fromEntries(['YES','NO'].map(side=>{
+      const value=math.sides[side];
+      return [side,{quoteStatus:value.quote.status,askCents:value.quote.askCents,
+        probabilityProxy:value.probabilityProxy,netAfterAllCostsCents:value.entry.netAfterAllCostsCents}];
+    })),settlementProbability:'unverified',fillProbability:'unknown',profitabilityVerified:false};
+}
+
 function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
   function runningCostEstimate(){
     try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
   }
   function usage(kind,id,reportedCostDollars){try{onUsage(kind,{id,at:now(),...(kind==='complete'?{reportedCostDollars}:{})});}catch{}}
   const readContext=settings=>{
-    const decisionCosts=Object.fromEntries(Object.entries(settings.decisionCosts).map(([name,value])=>[name,{status:value===null?'unknown':'assumed',value}]));
-    const estimate=runningCostEstimate();if(estimate)decisionCosts.runningCostPerRoundCents={status:'assumed',value:estimate.value};
-    const packet=getContext({...settings,decisionCosts});
-    return requireLive ? {...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
-      missing:packet.current?.liveMissing||packet.current?.missing||[]}} : packet;
+    const planning=planningCosts(settings,runningCostEstimate());
+    const decisionCosts=Object.fromEntries(Object.entries(planning.decisionCosts).map(([name,value])=>[name,{status:value===null?'unknown':'assumed',value}]));
+    let packet={...getContext({...settings,decisionCosts}),planningCostBasis:planning.planningCostBasis};
+    const facts=candidateFacts(packet);if(facts)packet.candidateFacts=facts;
+    if(requireLive)packet={...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
+      missing:packet.current?.liveMissing||packet.current?.missing||[]}};
+    if(packet.packetBudget){
+      packet.packetBudget={...packet.packetBudget};
+      for(let i=0;i<3;i++)packet.packetBudget.serializedBytes=Buffer.byteLength(JSON.stringify(packet));
+    }
+    return packet;
   };
   let key = '';
   let running = false;
@@ -347,6 +376,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       const at = new Date(now()).toISOString();
       const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
         modelAction:result.choice,actionConfidence:result.confidence, strength:result.strength, model:result.model,
+        strengthEvidence:result.strengthEvidence,
         inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
         inputHash, inputFingerprint:signature,contractFingerprint:contractSignature,inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
         expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey)),
@@ -371,10 +401,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   reconcileSession(null);
   function simulationState(){
     const anchor=Date.parse(analysisSession.anchorStart);
-    const estimate=runningCostEstimate(),decisionCosts=structuredClone(settings.decisionCosts);
-    if(estimate)decisionCosts.runningCostPerRoundCents=estimate.value;
+    const estimate=runningCostEstimate(),planning=planningCosts(settings,estimate);
     return {running,forecast:lastForecast?.forecast?structuredClone(lastForecast.forecast):null,
-      decisionCosts,runningCostEstimate:estimate,sessionId:analysisSession.anchorStart,
+      decisionCosts:planning.decisionCosts,planningCostBasis:planning.planningCostBasis,
+      runningCostEstimate:estimate,sessionId:analysisSession.anchorStart,
       sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
         ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
   }

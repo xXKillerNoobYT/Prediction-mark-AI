@@ -1,6 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
-const {marketFingerprint,quoteStatuses} = require('../extension/public-records.js');
+const {marketFingerprint,quoteStatuses,sanitizeStrengthEvidence} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
 
@@ -10,18 +10,14 @@ function parseForecast(data) {
   const strength = data.answers?.strength;
   if (outcome?.type !== 'noul' || !Number.isFinite(outcome.noul)
     || outcome.noul < 0 || outcome.noul > 1 || strength?.type !== 'score'
-    || !Number.isFinite(strength.score) || strength.score < 0 || strength.score > 9
-    || !Number.isFinite(strength.confidence) || strength.confidence < 0 || strength.confidence > 1
-    || !strength.probabilities || Object.keys(strength.probabilities).length !== 10
-    || !Array.from({length:10},(_,i)=>String(i)).every(k=>Number.isFinite(strength.probabilities[k])
-      && strength.probabilities[k]>=0 && strength.probabilities[k]<=1)
-    || Math.abs(Object.values(strength.probabilities).reduce((sum,p)=>sum+p,0)-1)>0.001
     || (data.usage?.input_tokens !== undefined && (!Number.isSafeInteger(data.usage.input_tokens) || data.usage.input_tokens<0))) {
     throw Error('invalid forecast');
   }
   if (!/^(?:~)?typesafe\/jev[-\w.]+$/.test(decision.model)) throw Error('unexpected model');
+  const strengthEvidence=sanitizeStrengthEvidence(strength);
   return {...decision, probabilityYes:outcome.noul,
     strength:Math.min(10, Math.max(1, Math.round(strength.score) + 1)),
+    strengthEvidence,
     inputTokens:Number.isSafeInteger(data.usage?.input_tokens) ? data.usage.input_tokens : null};
 }
 

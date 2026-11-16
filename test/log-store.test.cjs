@@ -32,6 +32,24 @@ function forecast(time,reference,probabilityYes=.6) {
     inputObservation:o,inputAsOf:iso(time),roundKey:o.roundKey,expiresAt:iso(time+30000),recommendation:{action:'WAIT'}}};
 }
 
+test('raw fractional score evidence survives append restore and export without entering model history',async t=>{
+  const {root}=directory(t),file=resolveLogFile(root,'host-a'),record=forecast(T,'e'.repeat(64));
+  const strengthEvidence={score:5.25,confidence:.4,
+    probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[String(i),i===5?.75:i===6?.25:0]))};
+  record.forecast.strengthEvidence={...strengthEvidence,privateValue:'PRIVATE_CANARY'};
+  appendRecord(file,record);
+  const archive=readArchive(file,T+1000);
+  assert.deepEqual(archive.records[0].forecast.strengthEvidence,strengthEvidence);
+  const exported=recordedExport(file,T+1000);
+  const loaded=await ExportData.loadExport(async()=>new Response(JSON.stringify(exported)),{get(){throw Error('no fallback');}},()=>T+1000);
+  assert.deepEqual(loaded.records[0].forecast.strengthEvidence,strengthEvidence);
+  assert.doesNotMatch(ExportData.jsonl(loaded),/PRIVATE_CANARY|privateValue/);
+  const history=createHistory();for(const value of archive.restoreRecords)history.ingest(value);
+  const request=forecastRequest(history.packet(null,null,T+1000));
+  assert.equal(request.state.roundHistory.forecastsAtIssuance.length,1);
+  assert.doesNotMatch(JSON.stringify(request.state),/strengthEvidence|"probabilities"/);
+});
+
 test('host labels reject path aliases, reserved names and truncation collisions; case aliases fail closed',t=>{
   assert.equal(safeComputerName('HOST-A'),'host-a');assert.notEqual(safeComputerName('host-a'),safeComputerName('host-b'));
   for(const name of ['', '.', '..','../host','host/name','host\\name','host:name','host name','host.','-host','host-',
