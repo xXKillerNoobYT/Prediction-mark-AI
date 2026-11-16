@@ -3,6 +3,7 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
 const {validState}=require('../companion/incident-store.cjs');
+const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
 const start=Date.parse('2026-11-15T21:00:00.000Z');
 function input(now,windowStart=start){const at=new Date(now).toISOString();return {connection:{connected:true,generation:'test'},collectorStopped:false,
   snapshot:{observedAt:at,spotContext:{observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'},sourceHealth:{sourceStatus:'fresh'},
@@ -26,6 +27,64 @@ function boundInput(now){const p=input(now);Object.assign(p.snapshot,{roundKey:'
 const worker='11111111-1111-4111-8111-111111111111';
 function workerInput(now,generation='first',instanceId=worker){const p=boundInput(now);
   p.connection={connected:true,generation,instanceId};p.snapshot.acquisition.generation=generation;return p;}
+
+function verifiedWorkerInput(now,quarter=0,generation='first'){
+  const begin=start+quarter*900000,at=new Date(now).toISOString();
+  const parts=time=>Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'}).formatToParts(time).map(p=>[p.type,p.value]));
+  const from=parts(begin),to=parts(begin+900000),clock=p=>`${p.hour}:${p.minute} ${p.dayPeriod} ${p.timeZoneName}`,date=p=>`${p.month} ${Number(p.day)}, ${p.year}`;
+  const title=`BTC 15 min · ${clock(from).replace(/ (EST|EDT)$/,'')}–${clock(to)}`;
+  const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $${100+quarter}.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${clock(to)} on ${date(to)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${clock(from)} on ${date(from)}, then the market resolves to Yes.`,title,null);
+  const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
+  const observation=Public.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-quarter-'+quarter,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
+    acquisition:{generation,cycleId:quarter+1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+    pairs:['YES','NO'].map(side=>({side,threshold:terms.threshold,condition:'or above',bid:40,ask:42}))});
+  return {connection:{connected:true,generation,instanceId:worker,disconnectSequence:0,hardDisconnectSequence:0},collectorStopped:false,
+    snapshot:Public.snapshot(observation,spot,false,'recording',now)};
+}
+
+test('a later clock-current quarter can recover only the same RAM worker and parser-verified BTC settlement family',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(verifiedWorkerInput(now)).ready,true);
+  now+=1000;const gap=verifiedWorkerInput(now);gap.connection.connected=false;gap.connection.generation=null;gap.connection.lastDisconnectReason='socket_closed';
+  assert.equal(s.observe(gap).dataRecoveryEligible,true);now=start+3*900000+1000;
+  const fresh=verifiedWorkerInput(now,3,'second');assert.equal(s.observe(fresh).resumeAvailable,true);
+  assert.equal(s.recoverData({startedAt:start,generation:'first',instanceId:worker}),true);assert.equal(s.status().ready,true);
+});
+
+test('multi-quarter catchup rejects unverified semantics, identity, source freshness, pairing and transport proof',()=>{
+  const faults={
+    source:p=>p.snapshot.terms.source='another index',average:p=>p.snapshot.terms.averaging='spot price',
+    equality:p=>p.snapshot.terms.condition=p.snapshot.terms.condition.replace('is at least','is greater than'),
+    asset:p=>p.snapshot.terms.condition=p.snapshot.terms.condition.replace('BRTI','ETH'),
+    cutoff:p=>p.snapshot.terms.cutoff='different cutoff',provenance:p=>p.snapshot.terms.provenance='inferred',
+    termsWindow:p=>p.snapshot.terms.window.start=new Date(start).toISOString(),
+    target:p=>p.snapshot.threshold='999.00',roundKey:p=>p.snapshot.roundKey='unrelated',
+    url:p=>p.snapshot.eventUrl='https://robinhood.com/events/unrelated',
+    eventStale:p=>p.snapshot.sourceHealth.lastSourceUpdateAt=new Date(now-5000).toISOString(),
+    spotStale:p=>p.snapshot.spotContext.lastSourceUpdateAt=new Date(now-5000).toISOString(),
+    futureRead:p=>p.snapshot.sourceHealth.lastReadAt=new Date(now+1).toISOString(),
+    unpaired:p=>p.snapshot.acquisition.status='unpaired',skew:p=>p.snapshot.acquisition.pairSkewMs=2001,
+    oldCapture:p=>p.snapshot.acquisition.capturedAt=new Date(now-5000).toISOString(),
+    futureWindow:p=>p.snapshot.window=verifiedWorkerInput(now,4).snapshot.window,
+    oldWindow:p=>p.snapshot.window=verifiedWorkerInput(now,2).snapshot.window,
+    worker:p=>p.connection.instanceId='22222222-2222-4222-8222-222222222222',
+    unknownSequence:p=>delete p.connection.hardDisconnectSequence,hardFault:p=>p.connection.hardDisconnectSequence=1,
+    execution:p=>p.executionUncertain=true,stop:p=>p.collectorStopped=true,
+  };
+  let now;
+  for(const [fault,change] of Object.entries(faults)){
+    now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
+    now+=1000;const gap=verifiedWorkerInput(now);gap.connection.connected=false;gap.connection.generation=null;gap.connection.lastDisconnectReason='socket_closed';s.observe(gap);
+    now=start+3*900000+1000;const fresh=verifiedWorkerInput(now,3,'second');change(fresh);s.observe(fresh);
+    assert.equal(s.recoverData({startedAt:start,generation:'first',instanceId:worker}),false,fault);
+  }
+  for(const missing of ['semantics','hardSequence']){
+    now=start+10000;const s=createSafetySupervisor({now:()=>now}),initial=verifiedWorkerInput(now);
+    if(missing==='semantics')initial.snapshot.terms.source='unverified';else delete initial.connection.hardDisconnectSequence;
+    s.observe(initial);now+=1000;const gap=structuredClone(initial);gap.connection.connected=false;gap.connection.generation=null;s.observe(gap);
+    now=start+3*900000+1000;s.observe(verifiedWorkerInput(now,3,'second'));
+    assert.equal(s.recoverData({startedAt:start,generation:'first',instanceId:worker}),false,'original '+missing);
+  }
+});
 
 test('same RAM worker recovers a transport pause using only a fresh new-generation pair',()=>{
   let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(workerInput(now));

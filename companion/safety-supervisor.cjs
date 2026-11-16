@@ -1,6 +1,7 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
 const {emptyState,validState,DELIVERY}=require('./incident-store.cjs');
+const Market=require('../extension/market.js');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
 const fresh=(value,now)=>{const n=age(value,now);return n!==null&&n>=0&&n<5000;};
@@ -17,6 +18,31 @@ function ownsTransport(origin,connection={}){
 }
 const identity=s=>typeof s.roundKey==='string'&&typeof s.eventUrl==='string'&&s.terms&&typeof s.terms==='object'
   ?JSON.stringify([s.roundKey,s.eventUrl,s.terms,s.exchangeContractId||null]):null;
+function btcSettlementSemantics(s){
+  const terms=s?.terms;if(typeof terms?.threshold!=='string'||typeof terms.condition!=='string'||terms.condition.length>1500)return null;
+  const times=[...terms.condition.matchAll(/before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on /g)].map(match=>match[1]);
+  if(times.length!==2)return null;
+  const title='BTC 15 min · '+times[1].replace(/ (EST|EDT)$/,'')+'–'+times[0];
+  const parsed=Market.parseAbout(`Will the price of Bitcoin be at or above the $${terms.threshold} target price? `+terms.condition,title,s.window);
+  if(!parsed||s.thresholdProvenance!=='About'||s.threshold!==parsed.threshold
+    ||['threshold','source','condition','averaging','cutoff','provenance'].some(key=>terms[key]!==parsed[key])
+    ||terms.window?.start!==parsed.window.start||terms.window?.end!==parsed.window.end
+    ||s.roundKey!==Market.roundKey(parsed.window,parsed.threshold,s.eventUrl))return null;
+  // Only dates, cutoff times and the target vary across this parser-verified BTC contract family.
+  return JSON.stringify(['BTC',900000,parsed.source,parsed.averaging,parsed.provenance,'terminal_average_at_least_opening_average']);
+}
+function verifiedLaterQuarter(origin,s,connection,now){
+  const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end),pair=s.acquisition;
+  const sourceFresh=source=>source?.sourceStatus==='fresh'&&['lastReadAt','lastSourceUpdateAt'].every(key=>fresh(source[key],now));
+  return !!origin.instanceId&&origin.hardDisconnectProofKnown===true
+    &&Number.isSafeInteger(connection?.hardDisconnectSequence)&&connection.hardDisconnectSequence>=0
+    &&start>origin.end&&start%900000===0&&end===start+900000&&start===Math.floor(now/900000)*900000
+    &&origin.settlementSemantics!==null&&origin.settlementSemantics===btcSettlementSemantics(s)
+    &&sourceFresh(s.sourceHealth)&&sourceFresh(s.spotContext)
+    &&pair?.status==='paired'&&Number.isFinite(pair.pairSkewMs)&&pair.pairSkewMs>=0&&pair.pairSkewMs<=2000
+    &&['eventReadAt','spotReadAt','capturedAt'].every(key=>fresh(pair[key],now))
+    &&pair.eventReadAt===s.sourceHealth.lastReadAt&&pair.spotReadAt===s.spotContext.lastReadAt;
+}
 function assess({snapshot={},connection={},collectorStopped=false,executionUncertain=false},now){
   const s=snapshot,reasons=[];
   if(!s.observedAt)reasons.push('event_missing');else if(!fresh(s.observedAt,now))reasons.push('event_stale');
@@ -59,7 +85,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       state.incidents.push(i);state.activeId=i.id;
       const s=lastInput?.snapshot||{},prior=lastHealthyWindow;
       recoveryOrigins.set(i.id,{generation:prior?.generation,instanceId:prior?.instanceId,disconnectSequence:prior?.disconnectSequence,hardDisconnectSequence:prior?.hardDisconnectSequence,
-        start:prior?.start,end:prior?.end,identity:prior?.identity,
+        start:prior?.start,end:prior?.end,identity:prior?.identity,settlementSemantics:prior?.settlementSemantics,
+        hardDisconnectProofKnown:prior?.hardDisconnectProofKnown===true,
         allowed:!a.recoveryBlocked&&!!prior?.identity&&identity(s)===prior.identity&&ownsTransport(prior,lastInput?.connection)
           &&a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))});
       if(recoveryOrigins.size>20)recoveryOrigins.delete(recoveryOrigins.keys().next().value);persist();
@@ -135,7 +162,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   function rememberHealthy(){const a=lastAssessment,s=lastInput?.snapshot||{};
     lastHealthyWindow={start:Date.parse(a.window.start),end:Date.parse(a.window.end),at:now(),generation:lastInput?.connection?.generation,
       instanceId:lastInput?.connection?.instanceId||null,disconnectSequence:lastInput?.connection?.disconnectSequence||0,
-      hardDisconnectSequence:lastInput?.connection?.hardDisconnectSequence||0,identity:identity(s)};
+      hardDisconnectSequence:lastInput?.connection?.hardDisconnectSequence||0,identity:identity(s),settlementSemantics:btcSettlementSemantics(s),
+      hardDisconnectProofKnown:Number.isSafeInteger(lastInput?.connection?.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0};
   }
   function status(){const a=lastAssessment||{ready:false,reasons:['event_missing','btc_missing'],stopped:false,boundaryGrace:false},i=active();
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,
@@ -161,7 +189,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       ||(origin.instanceId?instanceId!==origin.instanceId:generation!==origin.generation)
       ||!ownsTransport(origin,lastInput?.connection)||lastInput.connection.connected!==true
       ||storeFailed||!a?.ready||!identity(s)||!i.reasonCodes.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))
-      ||!(start===origin.start&&end===origin.end&&identity(s)===origin.identity||start===origin.end&&end===origin.end+900000))return false;
+      ||!(start===origin.start&&end===origin.end&&identity(s)===origin.identity||start===origin.end&&end===origin.end+900000
+        ||verifiedLaterQuarter(origin,s,lastInput?.connection,now())))return false;
     i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';
     state.activeId=null;persist();if(!storeFailed)rememberHealthy();return !storeFailed;
   }

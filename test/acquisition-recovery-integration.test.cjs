@@ -12,23 +12,26 @@ function fixture({getConnection=null}={}){
   let instanceId='11111111-1111-4111-8111-111111111111',transportGeneration='owned-generation',disconnectSequence=0,lastDisconnectReason=null;
   let observation,spot,privateReply,paidCalls=0,commits=0,arms=0,commandId=0;
   const history=createHistory(),supervisor=createSafetySupervisor({now:()=>now});
-  function publish(next=false){
-    const title=next?'BTC 15 min · 6:45–7:00 PM EST':'BTC 15 min · 6:30–6:45 PM EST';
-    const from=next?'6:45':'6:30',to=next?'7:00':'6:45';
-    const terms=M.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${to} PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${from} PM EST on November 14, 2026, then the market resolves to Yes.`,title,null);
+  function publish(quarter=0){
+    quarter=Number(quarter);const windowStart=START+quarter*900000;
+    const parts=at=>Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'}).formatToParts(at).map(p=>[p.type,p.value]));
+    const from=parts(windowStart),to=parts(windowStart+900000),clock=p=>`${p.hour}:${p.minute} ${p.dayPeriod} ${p.timeZoneName}`,date=p=>`${p.month} ${Number(p.day)}, ${p.year}`;
+    const title=`BTC 15 min · ${clock(from).replace(/ (EST|EDT)$/,'')}–${clock(to)}`;
+    const terms=M.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${clock(to)} on ${date(to)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${clock(from)} on ${date(from)}, then the market resolves to Yes.`,title,null);
     const at=iso(now),health={sourceStatus:sourceBad?'missing':'fresh',lastReadAt:at,lastSourceUpdateAt:sourceBad?null:at};
     spot={price:'$101.00',observedAt:at,sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
-    observation=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic'+(next?'-next':''),title,terms,window:terms.window,
+    const suffix=quarter===0?'':quarter===1?'-next':'-quarter-'+quarter;
+    observation=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic'+suffix,title,terms,window:terms.window,
       observedAt:at,sourceHealth:health,acquisition:{generation:getConnection?.()?.generation||transportGeneration,cycleId:++cycleId,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
       pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:40,ask:42},{side:'NO',threshold:'100.00',condition:'or above',bid:57,ask:59}]});
     history.ingest({type:'observation',at,evidenceReceivedAt:at,observation});
-    privateReply={snapshot:{observedAt:at,binding:{tabId:1,documentId:'document'+(next?'-next':''),collectorCommandId:1,roundKey:observation.roundKey,
+    privateReply={snapshot:{observedAt:at,binding:{tabId:1,documentId:'document'+suffix,collectorCommandId:1,roundKey:observation.roundKey,
       sourceUrl:observation.sourceUrl,contractFingerprint:P.contractFingerprint(observation)},position:{state:'none'},
       orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}},order:{kind:'IDLE'},status:{kind:'OFF'}};
   }
   publish();
   const safety=()=>supervisor.observe({snapshot:P.snapshot(observation,spot,false,'recording',now),
-    connection:getConnection?getConnection():{connected,generation:connected?transportGeneration:null,instanceId,disconnectSequence,lastDisconnectReason},executionUncertain});
+    connection:getConnection?getConnection():{connected,generation:connected?transportGeneration:null,instanceId,disconnectSequence,hardDisconnectSequence:0,lastDisconnectReason},executionUncertain});
   const provider=createProviderSession({now:()=>now,getContext:settings=>history.packet(observation,spot,now,settings),getSafety:safety,
     resumeSafety:id=>supervisor.resume(id),recoverSafetyData:proof=>supervisor.recoverData(proof),getEligibility:()=>({state:'none',hold:false}),
     appendForecast:()=>{},schedule:()=>({unref(){}}),cancelSchedule:()=>{},fetchImpl:async()=>{
@@ -59,7 +62,7 @@ function fixture({getConnection=null}={}){
     controlProvider:async body=>{provider.control({...body,commandId:++commandId});if(body.action==='start')await provider.tick();return provider.status();},
     automatic:{status:()=>auto.status(),arm:async limits=>{arms++;return auto.arm(limits);},disarm:r=>auto.disarm(r),pauseRecovery:()=>auto.pauseRecovery()}});
   return {provider,flow,auto,supervisor,publish,context,now:()=>now,advance:ms=>{now+=ms;},bad:()=>{sourceBad=true;publish();},
-    freshNext:()=>{sourceBad=false;publish(true);},hard:()=>{executionUncertain=true;},
+    freshNext:()=>{sourceBad=false;publish(1);},freshQuarter:quarter=>{sourceBad=false;publish(quarter);},hard:()=>{executionUncertain=true;},
     disconnect:()=>{connected=false;disconnectSequence++;lastDisconnectReason='capture_ack_timeout';},
     reconnect:(replacement=false)=>{connected=true;transportGeneration+='-new';if(replacement)instanceId='22222222-2222-4222-8222-222222222222';},
     counts:()=>({paidCalls,commits,arms}),start:async(mode='auto',cycleLimit=2)=>flow.start({mode,cycleLimit,limits:{...Workflow.defaults,roundLimit:cycleLimit}})};
@@ -133,6 +136,38 @@ test('126-second source outage crossing a quarter resumes the same Auto intent a
   assert.equal(f.flow.status().cycleLimit,original.cycleLimit);assert.equal(f.counts().arms,1);assert.equal(f.counts().commits,2);
   assert.equal(f.provider.status().analysisSession.deadline,'2026-11-15T00:00:00.000Z');assert.ok(f.flow.status().spentCents>original.spentCents);
   assert.ok(f.auto.status().progress.spentCents>autoBefore.progress.spentCents);
+});
+
+test('two missed quarters recover the original eight-cycle Manual and Auto runs only after a fresh verified current pair',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture();assert.equal((await f.start(mode,8)).state,'running');if(mode==='auto')await f.auto.tick();
+    const original=f.flow.status(),session=f.provider.status().analysisSession,initialAuto=f.auto.status();
+    f.advance(60000);f.bad();f.provider.reconcileContext();f.advance(6000);f.provider.reconcileContext();await f.flow.refresh();await f.auto.tick();
+    assert.equal(f.provider.status().analysisResumePending,true,mode);const pausedCounts=f.counts();
+    f.advance(31*60000);await f.provider.tick();await f.flow.refresh();await f.auto.tick();
+    assert.deepEqual(f.counts(),pausedCounts,'stale data causes no calls, orders or arms');
+    assert.equal(f.provider.status().running,false);assert.equal(f.flow.status().remainingCycles,5);
+    f.freshQuarter(3);assert.equal(f.provider.status().running,true,mode);assert.equal(f.provider.status().lastForecast,null);
+    const recovered=f.provider.status().analysisSession;
+    assert.equal(recovered.anchorStart,session.anchorStart);assert.equal(recovered.deadline,session.deadline);assert.equal(recovered.limit,8);assert.equal(recovered.elapsedWindows,4);
+    assert.equal(f.flow.status().spentCents,original.spentCents);assert.equal(f.auto.status().progress.spentCents,initialAuto.progress.spentCents);
+    await f.auto.tick();assert.deepEqual(f.counts(),pausedCounts,'new paired data still needs a new forecast before any order');
+    await f.provider.tick();if(mode==='auto')await f.auto.tick();await f.flow.refresh();
+    assert.equal(f.flow.status().state,'running');assert.equal(f.flow.status().mode,mode);assert.equal(f.flow.status().cycleLimit,8);assert.equal(f.flow.status().remainingCycles,5);
+    assert.equal(f.counts().arms,mode==='auto'?1:0);assert.equal(f.counts().paidCalls,pausedCounts.paidCalls+1);
+    assert.equal(f.counts().commits,pausedCounts.commits+(mode==='auto'?1:0));
+  }
+});
+
+test('the original eight-cycle deadline cannot be extended or revived after missed quarters',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture();await f.start(mode,8);const original=f.provider.status().analysisSession;
+    f.advance(60000);f.bad();f.provider.reconcileContext();f.advance(6000);f.provider.reconcileContext();await f.flow.refresh();
+    const counts=f.counts();f.advance(Date.parse(original.deadline)-f.now());f.freshQuarter(8);
+    await f.provider.tick();await f.flow.refresh();await f.auto.tick();
+    assert.equal(f.provider.status().running,false);assert.equal(f.provider.status().analysisSession.deadline,original.deadline);
+    assert.equal(f.provider.status().analysisSession.phase,'completed');assert.equal(f.flow.status().remainingCycles,0);assert.deepEqual(f.counts(),counts);
+  }
 });
 
 test('Stop, zero and unknown execution cancel recovery rather than revive Auto',async()=>{
