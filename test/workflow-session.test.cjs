@@ -3,10 +3,10 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {create,defaults}=require('../extension/workflow-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00Z'),iso=value=>new Date(value).toISOString();
 function fixture(){
-  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null;const controls=[],events=[];
-  const provider={running:true,state:'running',safety:{ready:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
+  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null;const controls=[],events=[];
+  const provider={configured:true,running:true,state:'running',safety:{ready:true,resumeAvailable:true},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
-  const flow=create({now:()=>now,delay:async ms=>{now+=ms;},ensureObservations:async()=>events.push('observations'),
+  const flow=create({now:()=>now,delay:async ms=>{if(delayHook)await delayHook(ms);now+=ms;},ensureObservations:async()=>events.push('observations'),
     readProvider:async()=>{if(readHook)await readHook();return structuredClone(provider);},
     configureProvider:async settings=>{provider.settings=settings;provider.analysisSession.limit=settings.roundLimit;
       provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
@@ -14,8 +14,76 @@ function fixture(){
     automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto={state:'armed'};return auto;},disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
   const start=(mode='manual',cycleLimit=5,limits={...defaults})=>flow.start({mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit}});
   const review=(action='BUY',quantity=1,price=40)=>({verified:true,binding:{roundKey:'quarter'},action,quantity,limitCents:price,feesCents:2*quantity});
-  return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,waitHook:fn=>waitHook=fn};
+  return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn};
 }
+
+test('one Start waits for paired data, coalesces clicks and preserves a custom 30-second cadence',async()=>{
+  const f=fixture();f.provider.running=false;f.provider.state='configured_stopped';f.provider.settings.intervalSeconds=30;
+  f.provider.safety={state:'syncing',ready:false,resumeAvailable:false};let reads=0;
+  f.readHook(()=>{if(++reads===4)f.provider.safety={state:'paused',ready:false,resumeAvailable:true,incidentId:'synthetic-source-incident'};});
+  f.startHook(()=>{assert.equal(f.provider.safety.resumeAvailable,true,'never Start while the pair is incomplete');f.provider.safety={state:'healthy',ready:true,resumeAvailable:true};});
+  const [first,duplicate]=await Promise.all([f.start('manual',2),f.start('manual',2)]);
+  assert.equal(first.state,'running');assert.equal(duplicate.state,'running');assert.ok(reads>=4);
+  assert.equal(f.controls.filter(item=>item.action==='start').length,1);assert.equal(f.controls[0].newSession,true);
+  assert.equal(f.controls[0].acknowledgedIncidentId,'synthetic-source-incident');assert.equal(f.provider.settings.intervalSeconds,30);
+});
+
+test('Stop while startup waits for sources cancels the pending Start and arm',async()=>{
+  const f=fixture();f.provider.running=false;f.provider.safety={ready:false,resumeAvailable:false};let release;
+  f.delayHook(()=>new Promise(resolve=>{release=resolve;}));const starting=f.start('auto',2);
+  while(!release)await new Promise(setImmediate);assert.equal(f.flow.status().state,'starting');
+  await f.flow.stop();f.provider.safety={ready:true,resumeAvailable:true};release();
+  assert.equal((await starting).state,'stopped');assert.equal(f.controls.filter(item=>item.action==='start').length,0);
+  assert.equal(f.events.includes('arm'),false);
+});
+
+test('Auto waits for its first current forecast before its single arm attempt',async()=>{
+  const f=fixture();f.provider.running=false;f.provider.estimateValidity.forecastCurrent=false;let forecastReads=0;
+  f.readHook(()=>{if(f.provider.running&&++forecastReads===3)f.provider.estimateValidity.forecastCurrent=true;});
+  assert.equal((await f.start('auto',2)).state,'running');assert.equal(forecastReads,3);
+  assert.equal(f.controls.filter(item=>item.action==='start').length,1);assert.equal(f.events.filter(item=>item==='arm').length,1);
+});
+
+test('startup never starts unconfigured, uncertain or unready sources and fails within its wait budget',async()=>{
+  for(const fault of ['unconfigured','unknown_configuration','execution','sources']){
+    const f=fixture();f.provider.running=false;
+    if(fault==='unconfigured')f.provider.configured=false;
+    if(fault==='unknown_configuration')delete f.provider.configured;
+    if(fault==='execution')f.provider.safety={ready:false,resumeAvailable:true,reasons:['execution_uncertain']};
+    if(fault==='sources')f.provider.safety={ready:false,resumeAvailable:false};
+    const status=await f.start('auto',2);
+    assert.equal(status.state,'paused',fault);assert.equal(status.reason,fault==='unconfigured'?'jev_not_connected':'startup_data_unavailable',fault);
+    assert.equal(f.controls.filter(item=>item.action==='start').length,0,fault);assert.equal(f.events.includes('arm'),false,fault);
+    assert.equal(f.controls.filter(item=>item.action==='stop').length,1,fault);
+  }
+});
+
+test('a missing first forecast times out without restarting or repeatedly arming Auto',async()=>{
+  const f=fixture();f.provider.running=false;f.provider.estimateValidity.forecastCurrent=false;
+  const status=await f.start('auto',2);
+  assert.equal(status.state,'paused');assert.equal(status.reason,'startup_forecast_unavailable');
+  assert.equal(f.controls.filter(item=>item.action==='start').length,1);assert.equal(f.controls.filter(item=>item.action==='stop').length,1);
+  assert.equal(f.events.includes('arm'),false);
+});
+
+test('Stop during the first-forecast wait prevents a late arm',async()=>{
+  const f=fixture();f.provider.running=false;f.provider.estimateValidity.forecastCurrent=false;let release;
+  f.delayHook(()=>new Promise(resolve=>{release=resolve;}));const starting=f.start('auto',2);
+  while(!release)await new Promise(setImmediate);await f.flow.stop();f.provider.estimateValidity.forecastCurrent=true;release();
+  assert.equal((await starting).state,'stopped');assert.equal(f.controls.filter(item=>item.action==='start').length,1);
+  assert.equal(f.events.includes('arm'),false);
+});
+
+test('mode-change startup waiting preserves spent budget and the original countdown',async()=>{
+  const f=fixture();await f.start('manual',5);f.flow.reserve(f.review(),'2026-11-16T01:15:00.000Z');
+  f.advance(900000);await f.flow.refresh();const before=f.flow.status(),deadline=f.provider.analysisSession.deadline;let release;
+  f.provider.safety={ready:false,resumeAvailable:false};f.delayHook(()=>new Promise(resolve=>{release=resolve;}));
+  const changing=f.start('auto',5);while(!release)await new Promise(setImmediate);
+  assert.equal(f.flow.status().remainingCycles,before.remainingCycles);assert.equal(f.flow.status().spentCents,before.spentCents);
+  f.provider.safety={ready:true,resumeAvailable:true};release();assert.equal((await changing).state,'running');
+  assert.equal(f.provider.analysisSession.deadline,deadline);assert.equal(f.controls.at(-1).newSession,false);
+  assert.equal(f.flow.status().remainingCycles,before.remainingCycles);assert.equal(f.flow.status().spentCents,46);
+});
 test('manual and auto share countdown while restart restores no activation',async()=>{
   for(const mode of ['manual','auto']){
     const f=fixture();assert.equal(f.flow.status().state,'stopped');assert.equal(f.events.length,0);

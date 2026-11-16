@@ -51,7 +51,7 @@
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
-      state='starting';reason=null;remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
+      state='starting';reason=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
       if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;}
       automatic.disarm('mode_changed');
       const valid=()=>token===generation;
@@ -61,26 +61,37 @@
           await ensureObservations(valid);if(!valid())return status();
           const before=await readProvider();if(!valid())return status();
           await configureProvider({...before.settings,roundLimit:cycleLimit});if(!valid())return status();
-          let provider=await controlProvider({action:'start',newSession:!keepSession,
-            ...(before.safety?.incidentId?{acknowledgedIncidentId:before.safety.incidentId}:{})});
-          if(!valid())return status();
-          const until=now()+10000;
+          let provider=before,startSent=false;const until=now()+10000;
           for(let attempt=0;attempt<40&&valid();attempt++){
-            if(provider.running!==true){accept(provider);return status();}
-            if(accept(provider)&&provider.safety?.ready===true){
-              if(mode==='auto'){
-                const armed=await automatic.arm(limits);if(!valid()){automatic.disarm('start_superseded');return status();}
-                if(armed.state!=='armed'){
-                  if(!['jev_or_safety_paused','current_market_unverified','analysis_session_inactive','fresh_observed_quotes_required','automatic_context_unavailable'].includes(armed.reason))throw Error('automatic_not_ready');
-                  if(now()>=until)break;await delay(250);if(!valid())return status();provider=await readProvider();continue;
+            expire();if(!valid())return status();
+            if(!startSent){
+              if(provider.configured===false||provider.state==='not_connected')return stop('paused','jev_not_connected');
+              const safety=provider.safety;
+              if(provider.configured===true&&(safety?.ready===true||safety?.resumeAvailable===true)
+                &&!safety.reasons?.includes('execution_uncertain')){
+                startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
+                  ...(safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{})});
+                if(!valid())return status();
+              }else reason='startup_waiting_for_sources';
+            }
+            if(startSent){
+              if(provider.running!==true){accept(provider);return status();}
+              const accepted=accept(provider);if(!valid())return status();
+              if(accepted&&provider.safety?.ready===true){
+                if(mode!=='auto'||provider.estimateValidity?.forecastCurrent===true){
+                  if(mode==='auto'){
+                    const armed=await automatic.arm(limits);if(!valid()){automatic.disarm('start_superseded');return status();}
+                    if(armed.state!=='armed')return stop('paused','automatic_not_ready');
+                  }
+                  if(!valid())return status();state='running';reason=null;return status();
                 }
-              }
-              if(!valid())return status();state='running';reason=null;return status();
+                reason='startup_waiting_for_forecast';
+              }else reason='startup_waiting_for_sources';
             }
             if(!valid()||now()>=until)break;
             await delay(250);if(!valid())return status();provider=await readProvider();
           }
-          if(valid())return stop('paused','startup_data_unavailable');
+          if(valid())return stop('paused',reason==='startup_waiting_for_forecast'?'startup_forecast_unavailable':'startup_data_unavailable');
         }catch{if(valid())return stop('paused','workflow_start_failed');}
         return status();
       })();
