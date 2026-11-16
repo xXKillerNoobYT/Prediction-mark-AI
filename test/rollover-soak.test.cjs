@@ -212,7 +212,7 @@ test('frame preserves original source/capture times and HTTP receipt offset with
   s.sourceHealth.extra=privateMarker;s.quoteStatus.YES.extra=privateMarker;s.quoteStatus.YES.quoteEvidence.extra=privateMarker;
   s.spotContext.sourceEvidence.extra=privateMarker;s.safety.reasons=[privateMarker];
   s.observerConnection.lastReceipt={at:iso(now),cycleId:2,status:'incomplete',extra:privateMarker,diagnostics:{
-    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:privateMarker,pairStatus:'incomplete',extra:privateMarker}};
+    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:privateMarker,pairStatus:'incomplete',automaticState:privateMarker,extra:privateMarker}};
   const value=frame(s,now-10,now,new Date(now-1000).toUTCString());
   assert.equal(value.eventAt,s.observedAt);assert.equal(value.eventSource.lastSourceUpdateAt,s.sourceHealth.lastSourceUpdateAt);
   assert.equal(value.spot.lastSourceUpdateAt,s.spotContext.lastSourceUpdateAt);
@@ -220,10 +220,34 @@ test('frame preserves original source/capture times and HTTP receipt offset with
   assert.equal(value.httpClockOffsetMs,-995);assert.equal(value.httpClockUncertaintyMs,1005);
   assert.equal(JSON.stringify(value).includes(privateMarker),false);
   assert.deepEqual(value.lastReceipt,{at:iso(now),cycleId:2,status:'incomplete',diagnostics:{
-    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete'}});
+    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete',automaticState:null}});
+  s.observerConnection.lastReceipt.diagnostics.automaticState='disarmed';
+  assert.equal(frame(s,now-10,now).lastReceipt.diagnostics.automaticState,'disarmed');
   s.observedAt='1 Jan 2026 ('+privateMarker+')';
   assert.equal(frame(s,now-10,now).eventAt,null,'date comments cannot carry private text into logs');
 });
+test('navigation trace retains bounded recovery facts without arbitrary diagnostics or private extras',()=>{
+  const now=BASE+50000,s=snapshot(now),privateMarker='PRIVATE_DIAGNOSTIC_CANARY';
+  s.collectorDiagnostics={at:iso(now),phase:'hub',plannedAction:'FIND_CURRENT',attemptedAction:'RELOAD',
+    recoveryAttemptCount:2,currentControlCount:0,discoveryCandidateCount:3,titleRecognized:false,
+    windowVerified:false,termsVerified:false,windowStart:iso(BASE),windowEnd:iso(BASE+QUARTER),
+    publicFeedStatus:'unavailable',sourceUrl:privateMarker,selectedSide:privateMarker,extra:privateMarker};
+  const trace=frame(s,now-10,now).navigation;
+  assert.deepEqual(trace,{at:iso(now),phase:'hub',plannedAction:'FIND_CURRENT',attemptedAction:'RELOAD',
+    recoveryAttemptCount:2,currentControlCount:0,discoveryCandidateCount:3,titleRecognized:false,
+    windowVerified:false,termsVerified:false,windowStart:iso(BASE),windowEnd:iso(BASE+QUARTER),publicFeedStatus:'unavailable'});
+  assert.equal(JSON.stringify(trace).includes(privateMarker),false);
+  for(const key of Object.keys(s.collectorDiagnostics))s.collectorDiagnostics[key]=privateMarker;
+  assert.ok(Object.values(frame(s,now-10,now).navigation).every(value=>value===null));
+  s.collectorDiagnostics=null;assert.equal(frame(s,now-10,now).navigation,null);
+  s.collectorPhase='clock_uncertain';s.collectorPhaseAt=iso(now);
+  assert.equal(frame(s,now-10,now).collectorPhase,'clock_uncertain');
+  assert.equal(frame(s,now-10,now).collectorPhaseAt,iso(now));
+  s.collectorPhase=privateMarker;s.collectorPhaseAt=privateMarker;
+  assert.equal(frame(s,now-10,now).collectorPhase,null);
+  assert.equal(frame(s,now-10,now).collectorPhaseAt,null);
+});
+
 test('reader only makes one fixed local GET; errors never log response bodies or exception text',async()=>{
   const now=BASE+50000;let calls=0;
   const success=await readSnapshot(async(url,options)=>{calls++;assert.equal(url,'http://127.0.0.1:8765/snapshot');

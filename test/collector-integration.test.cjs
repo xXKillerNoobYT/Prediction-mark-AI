@@ -232,6 +232,7 @@ test('background supplied public book binds fresh About identity without requiri
   }
   const publicBook={status:'fresh',reason:null,records},f=await fixture({networkFeed:Feed});
   f.quote.value='Unavailable';f.quote.children=[];
+  Object.defineProperty(f.label,'innerText',{configurable:true,get(){throw Error('ticket quote traversal must be skipped for verified network identity');}});
   const value=await f.capturePair(1,{publicBook}),o=value.observation;
   assert.equal(o.pairs.length,2);assert.equal(o.selectedSide,null);assert.equal(o.exchangeContractId,id);
   assert.ok(o.pairs.every(pair=>pair.provenance==='companion-public-book'));
@@ -240,7 +241,10 @@ test('background supplied public book binds fresh About identity without requiri
   assert.equal(o.pairs[0].quoteEvidence.metadataReceivedAt,new Date(now-500).toISOString());
   f.setNow(now+1000);const repeated=await f.capturePair(2,{publicBook});
   assert.equal(repeated.observation.pairs[0].observedAt,o.pairs[0].observedAt);
+  delete f.label.innerText;
   f.setNow(now+4000);const expired=await f.capturePair(3,{publicBook});assert.equal(expired.observation.pairs.length,0);
+  const conflict=await fixture({networkFeed:Feed,dates:['November 15, 2026']});
+  assert.notEqual((await conflict.capturePair(4,{publicBook})).observation?.pairs?.[0]?.provenance,'companion-public-book');
 });
 
 test('stale, mismatched, partial or malformed feed evidence leaves direct DOM quotes intact',async()=>{
@@ -654,6 +658,33 @@ test('hub category attempts survive redirects and reloads without resetting the 
   assert.equal(reloaded.navigations.length,0);assert.equal(reloaded.state.collectorRecovery.reloads,2);
 });
 
+test('a changed sole hub candidate can recover an ineffective navigation without repeating an unchanged destination',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),hub='https://robinhood.com/prediction-markets';
+  const link=hubLink('https://robinhood.com/events/fixture-old','BTC 15 min · 6:15–6:30 PM EST');
+  const f=await fixture({now,url:hub,hubLinks:[link]});
+  f.setNow(now+5000);await f.capturePair(1);assert.deepEqual(f.navigations,[link.href]);
+  f.setNow(now+10000);await f.capturePair(2);assert.equal(f.navigations.length,1);
+  link.href='https://robinhood.com/events/fixture-new';link.value='BTC 15 min · 6:30–6:45 PM EST';
+  f.setNow(now+11000);await f.capturePair(3);assert.equal(f.navigations[1],link.href);
+  f.setNow(now+16000);await f.capturePair(4);assert.equal(f.navigations.length,2);
+  assert.equal(f.messages.filter(message=>message.type==='observation').length,0);
+});
+
+test('clock and exhausted-recovery holds prohibit event-link and tab discovery actions',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  for(const hold of ['clock_uncertain','recovery_failed'])for(const withTab of [false,true]){
+    let clicks=0;const tab=new Element('div','15 min');tab.click=()=>clicks++;
+    const f=await fixture({now,url:'https://robinhood.com/prediction-markets',hubTabs:withTab?[tab]:[],
+      hubLinks:[hubLink('https://robinhood.com/events/fixture','BTC 15 min · 6:30–6:45 PM EST')],
+      state:{collectorRecovery:{startedAt:now,lastProgressAt:now,lastNow:now+10000,
+        reloads:hold==='recovery_failed'?3:0,lastReloadAt:now}}});
+    if(hold==='recovery_failed'){f.setNow(now+11000);await f.capturePair(1);}
+    assert.equal(f.state.collectorStatus,hold);assert.equal(f.navigations.length,0);assert.equal(clicks,0);
+    const diagnostic=f.messages.filter(message=>message.type==='collectorDiagnostics').at(-1);
+    assert.equal(diagnostic.plannedAction,'WAIT');assert.equal(diagnostic.attemptedAction,'NONE');
+  }
+});
+
 test('hub category fallback rejects ambiguous, hidden, self, off-origin and non-category anchors',async t=>{
   const base='https://robinhood.com/prediction-markets',url=base+'?category=synthetic-current';
   const candidates={ambiguous:[hubLink(base+'?category=a'),hubLink(base+'?category=b')],
@@ -773,4 +804,14 @@ test('a capture deadline releases a never-resolving read and a late continuation
   f.chrome.storage.local.get=get;const before=f.messages.length;release();await f.flush();assert.equal(f.messages.length,before);
   const next=await f.capturePair(2,{publicSpot:publicBtcReply({},now).spot});assert.equal(next.status,'captured');assert.equal(next.cycleId,2);
   assert.equal(f.messages.some(message=>message.type==='publicBtc'),false);
+});
+
+test('an expired event attempt cannot publish after a fresh retry in the same cycle',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),f=await fixture({now}),get=f.chrome.storage.local.get;let release;
+  f.chrome.storage.local.get=()=>new Promise(resolve=>{release=()=>resolve({enabled:true,collectorCommandId:7});});
+  const first=f.capturePair(1,{expiresAt:now+100});await f.flush();await f.fireTimer();
+  assert.equal((await first).status,'expired');f.chrome.storage.local.get=get;
+  const retry=await f.capturePair(1,{expiresAt:now+1500});assert.equal(retry.status,'captured');assert.equal(retry.cycleId,1);
+  const messages=f.messages.length,calls=f.apiCalls.length;release();await f.flush();
+  assert.equal(f.messages.length,messages);assert.equal(f.apiCalls.length,calls);assert.equal(f.navigations.length,0);
 });

@@ -151,6 +151,40 @@ test('missing, conflicting or invalid side quotes remain unknown and never imply
   }
 });
 
+test('verified companion books remain actual estimates on both sides without renewing source time',()=>{
+  const f=original(),o=f.inputObservation,at=o.observedAt,quoteAt=new Date(BASE-100).toISOString();
+  const evidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',
+    instrumentId:'22222222-2222-4222-8222-222222222222',symbol:'KXBTC15M-SYNTHETIC',
+    sourceUrl:o.sourceUrl,roundKey:o.roundKey,sourceUpdatedAt:quoteAt,receivedAt:at,validatedAt:at,
+    metadataReceivedAt:at,identityVerifiedAt:at};
+  o.pairs=['YES','NO'].map((side,index)=>({...o.pairs[0],side,bid:index?54:42,ask:index?55:43,
+    observedAt:quoteAt,provenance:'companion-public-book',quoteEvidence:{...evidence}}));
+  const before=JSON.stringify(o),clean=PublicRecords.sanitizeObservation(o),estimate=buildEstimate(f);
+  assert.equal(clean.conflicts.length,0);assert.equal(clean.pairs.length,2);
+  for(const side of ['YES','NO']){
+    assert.equal(PublicRecords.quoteStatuses(clean,BASE,5000)[side].status,'fresh');
+    assert.equal(estimate.targets[side].freshAtInput,true);
+    assert.equal(estimate.targets[side].quoteKind,'observed');
+    assert.equal(estimate.targets[side].sourceProvenance,'companion-public-book');
+    assert.ok(Number.isFinite(estimate.targets[side].scenarioNetEdgeCents));
+    const latest=quoteScenarios(o,BASE+4899,{maxAgeMs:5000})[side];
+    assert.equal(latest.fresh,true);assert.equal(latest.implied,false);assert.equal(latest.observedAt,quoteAt);
+    assert.equal(quoteScenarios(o,BASE+4900,{maxAgeMs:5000})[side].fresh,false);
+  }
+  assert.equal(JSON.stringify(o),before);
+  for(const mutate of [
+    q=>{delete q.quoteEvidence;},q=>{q.quoteEvidence.kind='public-marketdata';},
+    q=>{q.quoteEvidence.roundKey='previous-round';},q=>{q.quoteEvidence.sourceUrl='https://robinhood.com/events/other';},
+    q=>{q.quoteEvidence.sourceUpdatedAt=at;},q=>{q.quoteEvidence.receivedAt=new Date(BASE+1).toISOString();},
+    q=>{delete q.quoteEvidence.metadataReceivedAt;},
+  ]){
+    const invalid=structuredClone(o);mutate(invalid.pairs[1]);
+    const no=quoteScenarios(invalid,BASE,{maxAgeMs:5000,preferImpliedWhenStale:true}).NO;
+    assert.equal(no.fresh,false);assert.equal(no.implied,false);
+    assert.equal(buildEstimate({...f,inputObservation:invalid}).targets.NO.scenarioNetEdgeCents,null);
+  }
+});
+
 test('estimate is detached and deeply frozen; whole-cent decimal boundaries are deterministic',()=>{
   const f=original(),estimate=buildEstimate(f),before=JSON.stringify(estimate);
   f.probabilityYes=.9;f.inputObservation.pairs[0].bid=90;f.inputObservation.pairs[0].ask=91;

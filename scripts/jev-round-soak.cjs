@@ -1,0 +1,209 @@
+'use strict';
+// Public, read-only verification. Importing this module never starts a run.
+const fs=require('node:fs'),path=require('node:path');
+const Observer=require('./rollover-soak.cjs');
+const RUN_ID='PMAI-006-FIVE-ROUND-20261115',Q=Observer.QUARTER,GRACE=Observer.RECOVERY_MS;
+const SAMPLE_MS=1000,MAX_GAP_MS=2500,READ_TIMEOUT_MS=3500,COMPLETION_MS=5000;
+const PROVIDER_URL='http://127.0.0.1:8765/provider/status';
+const iso=value=>new Date(value).toISOString(),time=value=>typeof value==='string'?Date.parse(value):NaN;
+const date=value=>typeof value==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(value)&&Number.isFinite(time(value))?value:null;
+const integer=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+const choice=(value,values)=>values.includes(value)?value:null;
+const bool=value=>typeof value==='boolean'?value:null;
+const roundKey=value=>typeof value==='string'&&value.length<400&&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+\|[\d:T.Z-]+\|[\d:T.Z-]+\|[\d,.]+$/.test(value)?value:null;
+const fresh=(value,now)=>Number.isFinite(time(value))&&now>=time(value)&&now-time(value)<Observer.FRESH_MS;
+
+function plan(startAt,intervalSeconds=5){
+  if(!Number.isSafeInteger(startAt)||startAt<0||!Number.isInteger(intervalSeconds)||intervalSeconds<1||intervalSeconds>60)throw Error('invalid_plan');
+  const anchorStart=Math.floor(startAt/Q)*Q,first=anchorStart+Q,deadline=first+5*Q;
+  return {runId:RUN_ID,startAt,anchorStart,first,deadline,finishAt:deadline+COMPLETION_MS,intervalSeconds,
+    expectedRoundLimit:6,forecastStallMs:Math.max(30000,2*intervalSeconds*1000+10000),
+    rounds:Array.from({length:5},(_,index)=>({start:first+index*Q,end:first+(index+1)*Q}))};
+}
+function providerFrame(value,before,after,error=null){
+  const p=value||{},s=p.analysisSession,f=p.lastForecast;
+  return {receivedAtBefore:iso(before),receivedAtAfter:iso(after),error:choice(error,
+    ['http_error','request_failed','invalid_json','response_too_large','clock_reversed','sample_timeout']),
+    configured:bool(p.configured),running:bool(p.running),requestInFlight:bool(p.requestInFlight),
+    state:choice(p.state,['running','requesting','waiting_for_current_data','configured_stopped','not_connected','safety_paused','provider_unavailable']),
+    intervalSeconds:integer(p.settings?.intervalSeconds),roundLimit:integer(p.settings?.roundLimit),
+    safety:{state:choice(p.safety?.state,['healthy','syncing','paused','stopped']),ready:bool(p.safety?.ready),boundaryGrace:bool(p.safety?.boundaryGrace)},
+    analysisSession:s?{phase:choice(s.phase,['idle','waiting','active','completed']),anchorStart:date(s.anchorStart),
+      deadline:date(s.deadline),limit:integer(s.limit),elapsedWindows:integer(s.elapsedWindows),firstPartial:bool(s.firstPartial),
+      coverage:choice(s.coverage,['elapsed_windows_not_observed_count'])}:null,
+    calls:integer(p.calls),discarded:integer(p.discarded),reportedCost:Number.isFinite(p.reportedCost)&&p.reportedCost>=0?p.reportedCost:null,
+    lastForecast:f?{inputAsOf:date(f.inputAsOf),roundKey:roundKey(f.roundKey),expiresAt:date(f.expiresAt)}:null};
+}
+async function readProvider(fetchImpl=fetch,now=Date.now){
+  const before=now();let error='request_failed';
+  try{
+    const response=await fetchImpl(PROVIDER_URL,{method:'GET',credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(3000)});
+    if(!response.ok)return providerFrame(null,before,now(),'http_error');
+    const body=await response.text();if(body.length>2*1024*1024)return providerFrame(null,before,now(),'response_too_large');
+    error='invalid_json';const value=JSON.parse(body),after=now();
+    return after<before?providerFrame(null,before,after,'clock_reversed'):providerFrame(value,before,after);
+  }catch{return providerFrame(null,before,now(),error);}
+}
+async function readSample(fetchImpl=fetch,now=Date.now){
+  const before=now();let timer;
+  try{
+    const values=await Promise.race([Promise.all([Observer.readSnapshot(fetchImpl,now),readProvider(fetchImpl,now)]),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve(null),READ_TIMEOUT_MS);})]);
+    const after=now();
+    return {receivedAtBefore:iso(before),receivedAtAfter:iso(after),
+      error:after<before?'clock_reversed':values?null:'sample_timeout',
+      snapshot:values?.[0]||Observer.errorFrame(before,after,'request_failed'),
+      provider:values?.[1]||providerFrame(null,before,after,'sample_timeout')};
+  }finally{clearTimeout(timer);}
+}
+function sessionMatches(p,target){
+  const s=p?.analysisSession;
+  return p?.intervalSeconds===target.intervalSeconds&&p?.roundLimit===6&&s?.limit===6
+    &&time(s.anchorStart)===target.anchorStart&&time(s.deadline)===target.deadline
+    &&['active','completed'].includes(s.phase);
+}
+function forecastCurrent(row,now){
+  const f=row.provider?.lastForecast,s=row.snapshot,start=time(s?.window?.start),end=time(s?.window?.end);
+  return !!f?.roundKey&&f.roundKey===s?.roundKey&&start<=now&&now<end
+    &&time(f.inputAsOf)>=start&&time(f.inputAsOf)<=now&&time(f.expiresAt)>time(f.inputAsOf)&&now<time(f.expiresAt)&&time(f.expiresAt)<=end;
+}
+function sameSource(initial,final){
+  return initial?.dirty===false&&final?.dirty===false&&!!initial?.head&&initial.head===final.head
+    &&!!initial.sourceSha256&&initial.sourceSha256===final.sourceSha256;
+}
+function createTracker(target){
+  const rounds=target.rounds.map(r=>({...r,dataReadyAt:null,forecastAt:null,forecastInputs:new Set(),failures:new Set()}));
+  const failures={},firstFailures=[],gaps={btc:0,dataOutsideRecovery:0,forecastStall:0,sampling:0},gapActive={};
+  let priorAt=target.startAt,priorCalls=null,deadlineCalls=null,completionAt=null,validSamples=0,samples=0,last=null;
+  const fail=(code,at,index)=>{
+    failures[code]=(failures[code]||0)+1;
+    if(firstFailures.length<40&&!firstFailures.some(v=>v.code===code))firstFailures.push({code,at:iso(at)});
+    if(index>=0)rounds[index].failures.add(code);
+  };
+  const gap=(key,bad)=>{if(bad&&!gapActive[key])gaps[key]++;gapActive[key]=bad;};
+  function add(row){
+    samples++;last=row;
+    const at=time(row.receivedAtAfter),before=time(row.receivedAtBefore),p=row.provider,s=row.snapshot;
+    const index=rounds.findIndex(r=>at>=r.start&&at<r.end),r=rounds[index];
+    const samplingBad=!Number.isFinite(at)||at<priorAt||at-priorAt>MAX_GAP_MS;
+    if(!Number.isFinite(at)){fail('invalid_sample_time',target.startAt,index);return;}
+    gap('sampling',samplingBad);if(samplingBad)fail('sampling_gap',at,index);priorAt=at;
+    if(!Number.isFinite(before)||before>at||at-before>READ_TIMEOUT_MS)fail('sample_timeout',at,index);
+    const error=row.error||s?.error||p?.error;
+    if(error)fail('sample_error',at,index);else validSamples++;
+    if(!sessionMatches(p,target))fail(p?.intervalSeconds!==target.intervalSeconds?'cadence_changed':'session_target_mismatch',at,index);
+    if(!Number.isSafeInteger(p?.calls)||!Number.isSafeInteger(p?.discarded)||!Number.isFinite(p?.reportedCost))fail('provider_counters_unverified',at,index);
+    if(!fresh(p?.receivedAtAfter,at)||time(p.receivedAtBefore)>time(p.receivedAtAfter)||p?.configured!==true
+      ||typeof p.requestInFlight!=='boolean')fail('provider_readback_unverified',at,index);
+    if(priorCalls!==null&&p?.calls<priorCalls)fail('provider_counter_reset',at,index);
+    if(at<target.deadline)deadlineCalls=p?.calls;
+    else if(deadlineCalls===null||p?.calls!==deadlineCalls)fail('calls_changed_at_or_after_deadline',at,index);
+    priorCalls=p?.calls;
+    const receipt=s?.lastReceipt,automatic=receipt?.diagnostics?.automaticState;
+    if(!fresh(receipt?.at,at)||!['disarmed','paused','completed'].includes(automatic))fail('automatic_not_verified_off',at,index);
+    const check=Observer.evaluate({...s,receivedAtAfter:iso(at)});
+    if(!check.btcFresh)fail('btc_not_fresh',at,index);gap('btc',!check.btcFresh);
+    if(!s?.connected)fail('observer_disconnected',at,index);
+    if(r&&check.ready&&time(s.window.start)===r.start&&!r.dataReadyAt)r.dataReadyAt=at;
+    const forecast=forecastCurrent(row,at),inputAt=time(p?.lastForecast?.inputAsOf);
+    if(r&&forecast){if(!r.forecastAt)r.forecastAt=at;r.forecastInputs.add(p.lastForecast.inputAsOf);}
+    const dataGrace=!!r&&!r.dataReadyAt&&at<=r.start+GRACE;
+    const forecastGrace=!!r&&!r.forecastAt&&at<=r.start+GRACE;
+    const active=at<target.deadline;
+    const badData=active&&!dataGrace&&!check.ready;
+    if(badData)fail('paired_data_gap',at,index);gap('dataOutsideRecovery',badData);
+    const badForecast=active&&!forecastGrace&&(forecast?at-inputAt>target.forecastStallMs:at>=target.startAt+target.forecastStallMs);
+    if(badForecast)fail('forecast_stall',at,index);gap('forecastStall',badForecast);
+    if(active){
+      if(p?.running!==true||!['running','requesting','waiting_for_current_data'].includes(p.state)||p.analysisSession?.phase!=='active')fail('unexpected_provider_stop',at,index);
+      if(s?.providerRunning!==true)fail('snapshot_provider_not_running',at,index);
+      const recovering=dataGrace&&p?.safety?.state==='syncing'&&p.safety.boundaryGrace===true;
+      if(!recovering&&(p?.safety?.state!=='healthy'||p.safety.ready!==true)||s?.safetyState==='paused')fail('unexpected_safety_pause',at,index);
+    }else{
+      if(p?.running!==false||p?.analysisSession?.phase!=='completed'||p?.state!=='configured_stopped')fail('completion_not_confirmed',at,index);
+      else if(!p.requestInFlight&&s?.providerRunning===false)completionAt=at;
+      if(p?.safety?.state==='paused'||s?.safetyState==='paused')fail('unexpected_safety_pause',at,index);
+    }
+  }
+  function summary(endedAt,{stopReason='in_progress',sourceUnchanged=true}={}){
+  const reportRounds=rounds.map(r=>({...r,failures:new Set(r.failures)})),counts={...failures},first=[...firstFailures],gapCounts={...gaps};
+  const finalFail=(code,at,index)=>{
+    counts[code]=(counts[code]||0)+1;
+    if(first.length<40&&!first.some(v=>v.code===code))first.push({code,at:iso(at)});
+    if(index>=0)reportRounds[index].failures.add(code);
+  };
+  if(endedAt-priorAt>MAX_GAP_MS||endedAt<priorAt){gapCounts.sampling++;finalFail('sampling_gap',endedAt,-1);}
+  for(const [index,r]of reportRounds.entries()){
+    if(endedAt>=r.start+GRACE){
+      if(r.dataReadyAt===null||r.dataReadyAt>r.start+GRACE)finalFail('round_data_deadline',r.start+GRACE,index);
+      if(r.forecastAt===null||r.forecastAt>r.start+GRACE)finalFail('round_forecast_deadline',r.start+GRACE,index);
+    }
+  }
+  if(!sourceUnchanged)finalFail('source_changed',endedAt,-1);
+  const publicRounds=reportRounds.map(r=>({start:iso(r.start),end:iso(r.end),completed:endedAt>=r.end,
+    dataReadyAt:r.dataReadyAt===null?null:iso(r.dataReadyAt),forecastAt:r.forecastAt===null?null:iso(r.forecastAt),
+    withinTwoMinutes:r.dataReadyAt!==null&&r.dataReadyAt<=r.start+GRACE&&r.forecastAt!==null&&r.forecastAt<=r.start+GRACE,
+    distinctForecastInputs:r.forecastInputs.size,failures:[...r.failures],pass:endedAt>=r.end&&r.failures.size===0
+      &&r.dataReadyAt!==null&&r.dataReadyAt<=r.start+GRACE&&r.forecastAt!==null&&r.forecastAt<=r.start+GRACE}));
+  const complete=stopReason==='finished'&&endedAt>=target.finishAt&&completionAt!==null&&completionAt>=target.deadline
+    &&last?.provider?.requestInFlight===false&&time(last.receivedAtAfter)>=target.deadline;
+  return {runId:RUN_ID,startAt:iso(target.startAt),firstFullRoundAt:iso(target.first),deadline:iso(target.deadline),finishAt:iso(target.finishAt),
+    endedAt:iso(endedAt),stopReason,samples,validSamples,openingPartialExcluded:true,
+    completedFullRounds:publicRounds.filter(r=>r.completed).length,verifiedFullRounds:publicRounds.filter(r=>r.pass).length,
+    rounds:publicRounds,gapCounts,failureCounts:counts,firstFailures:first,sourceUnchanged,
+    completionAt:completionAt===null?null:iso(completionAt),complete,
+    pass:complete&&sourceUnchanged&&samples>0&&publicRounds.every(r=>r.pass)&&Object.keys(counts).length===0};
+  }
+  return {add,summary};
+}
+function summarize(rows,target,endedAt,options={}){
+  const tracker=createTracker(target);for(const row of rows)tracker.add(row);
+  return tracker.summary(endedAt,options);
+}
+async function run(intervalSeconds=5){
+  const root=path.resolve(__dirname,'..'),startAt=Date.now(),target=plan(startAt,intervalSeconds),initialSource=Observer.sourceBinding(root);
+  const artifactRoot=path.join(root,'.test-artifacts');fs.mkdirSync(artifactRoot,{recursive:true});
+  const dir=fs.mkdtempSync(path.join(artifactRoot,RUN_ID+'-'+startAt+'-')),stopFile=path.join(dir,'stop-requested.json');
+  const tracker=createTracker(target);let samples=0,stopReason='in_progress',lastNotice=startAt-60000,finalSource=initialSource,sourceUnchanged=!initialSource.dirty,interrupted=false;
+  const write=(name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(value,null,2));
+  const stop=()=>{interrupted=true;};process.once('SIGINT',stop);process.once('SIGTERM',stop);
+  write('config.json',{...target,source:initialSource,intervalMs:SAMPLE_MS,sourceFreshnessMs:Observer.FRESH_MS,maxPairSkewMs:2000,
+    recoveryDeadlineMs:GRACE,maxSamplingGapMs:MAX_GAP_MS,wholeSampleTimeoutMs:READ_TIMEOUT_MS,
+    endpoints:['http://127.0.0.1:8765/snapshot',PROVIDER_URL],stopFile:'stop-requested.json',
+    authority:'GET only; this harness never starts, stops, acknowledges, arms, resumes, or submits',
+    deadlineCounterPolicy:'Any call-count increase across or after the deadline fails; a crossing request is not assumed safe.'});
+  console.log(JSON.stringify({runId:RUN_ID,directory:dir,source:initialSource,firstFullRoundAt:iso(target.first),finishAt:iso(target.finishAt)}));
+  try{
+    if(initialSource.dirty)stopReason='dirty_source_refused';
+    while(stopReason==='in_progress'&&Date.now()<target.finishAt){
+      if(interrupted||fs.existsSync(stopFile)){stopReason='stop_requested';break;}
+      const before=Date.now(),row=await readSample();tracker.add(row);samples++;fs.appendFileSync(path.join(dir,'samples.jsonl'),JSON.stringify(row)+'\n');
+      const summary=tracker.summary(Date.now(),{sourceUnchanged});
+      if(Object.keys(summary.failureCounts).length){stopReason='verification_failed';write('summary.json',summary);break;}
+      if(Date.now()-lastNotice>=60000){
+        lastNotice=Date.now();finalSource=Observer.sourceBinding(root);sourceUnchanged=sameSource(initialSource,finalSource);
+        if(!sourceUnchanged){stopReason='source_changed';break;}
+        write('summary.json',summary);write('checkpoint.json',{runId:RUN_ID,source:initialSource,at:iso(lastNotice),samples,stopReason});
+        console.log(JSON.stringify({at:iso(lastNotice),samples,completedFullRounds:summary.completedFullRounds,
+          verifiedFullRounds:summary.verifiedFullRounds,failures:Object.keys(summary.failureCounts),providerState:row.provider.state,calls:row.provider.calls}));
+      }
+      await new Promise(resolve=>setTimeout(resolve,Math.max(0,Math.min(SAMPLE_MS-(Date.now()-before),target.finishAt-Date.now()))));
+    }
+    if(stopReason==='in_progress')stopReason='finished';
+  }catch{stopReason='runner_error';}
+  finally{process.removeListener('SIGINT',stop);process.removeListener('SIGTERM',stop);}
+  try{finalSource=Observer.sourceBinding(root);}catch{finalSource=null;}
+  sourceUnchanged=sameSource(initialSource,finalSource);
+  const summary=tracker.summary(Date.now(),{stopReason,sourceUnchanged});
+  write('summary.json',summary);write('checkpoint.json',{runId:RUN_ID,initialSource,finalSource,stopReason,endedAt:summary.endedAt,
+    pass:summary.pass,samples:summary.samples,completedFullRounds:summary.completedFullRounds,failures:Object.keys(summary.failureCounts)});
+  console.log(JSON.stringify({finished:stopReason,pass:summary.pass,completedFullRounds:summary.completedFullRounds,
+    verifiedFullRounds:summary.verifiedFullRounds,failures:Object.keys(summary.failureCounts),directory:dir}));
+  return summary.pass?0:1;
+}
+if(require.main===module){
+  if(process.argv.length===5&&process.argv[2]==='--run'&&process.argv[3]==='--interval-seconds'&&/^\d+$/.test(process.argv[4]))
+    run(Number(process.argv[4])).then(code=>{process.exitCode=code;}).catch(()=>{console.error('Five-round soak refused or stopped; inspect its public checkpoint.');process.exitCode=1;});
+  else{console.log('Usage: node scripts/jev-round-soak.cjs --run --interval-seconds 5 (GET only; five full quarters after the opening partial).');process.exitCode=2;}
+}
+module.exports={RUN_ID,plan,providerFrame,readProvider,readSample,sessionMatches,forecastCurrent,sameSource,createTracker,summarize};

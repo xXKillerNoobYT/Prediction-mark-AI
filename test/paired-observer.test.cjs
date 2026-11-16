@@ -39,7 +39,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
@@ -66,6 +66,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,blockedLogs=false,d
     alarms:{create(name,settings){alarms.push({name,settings});},onAlarm:{addListener(fn){this.fire=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
     chrome,Date:ClockDate,WebSocket:Socket,Acquisition,AbortSignal,setTimeout:deadlineTimer,clearTimeout,TextEncoder,
+    ...(automatic?{AutoSession:{create:()=>automatic}}:{}),
     crypto:require('node:crypto').webcrypto,
     PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
@@ -361,17 +362,28 @@ function freshEvent(observation,message,offset=0){
     observation:{...observation,observedAt:iso(offset),sourceHealth:{lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset),sourceStatus:'fresh'}}};
 }
 
+test('cycle receipts expose only the bounded automatic state without private status details',async()=>{
+  const allowed=['disarmed','armed','submitting','paused','completed'];
+  for(const state of [...allowed,'unknown',undefined]){
+    const automatic={status:()=>({state,limits:{privateCanary:'never-copy'},reason:'never-copy'}),disarm(){},tick(){}};
+    const f=worker({automatic});f.tick();await f.flush();
+    assert.equal(f.socket.sent[0].diagnostics.automaticState,allowed.includes(state)?state:null);
+    assert.doesNotMatch(JSON.stringify(f.socket.sent),/privateCanary|never-copy|limits/);
+  }
+  const f=worker();f.tick();await f.flush();assert.equal(f.socket.sent[0].diagnostics.automaticState,null);
+});
+
 test('background fetches public inputs once before short document captures and preserves original source timestamps',async()=>{
   const publicBook={status:'fresh',reason:null,records:[{type:'event',receivedAt:iso(-500),value:{id:'synthetic-public-event'}}]};
   const f=worker({publicBtc:()=>new Response(JSON.stringify(publicBtcBody())),publicBook:()=>new Response(JSON.stringify(publicBook))});
   f.tick();await f.flush();await f.flush();
   const event=f.requests.find(value=>value.id===1).message,spot=f.requests.find(value=>value.id===2).message;
   assert.deepEqual(event.publicBook,publicBook);assert.equal(spot.publicSpot.lastSourceUpdateAt,iso(-1000));
-  assert.equal(spot.publicSpot.sourceEvidence.receivedAt,iso(-500));assert.equal(spot.expiresAt,now+4500);
+  assert.equal(spot.publicSpot.sourceEvidence.receivedAt,iso(-500));assert.equal(spot.expiresAt,now+1500);
   assert.equal(f.publicRequests.length,1);assert.equal(f.bookRequests.length,1);
   assert.equal(f.publicRequests[0].options.credentials,'omit');assert.equal(f.bookRequests[0].options.credentials,'omit');
   assert.deepEqual(JSON.parse(f.bookRequests[0].options.body),{sourceUrl:'https://robinhood.com/events/example'});
-  assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired'});
+  assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',automaticState:null});
 });
 
 test('slow network prefetch never occupies a content task and late replies cannot survive Stop',async()=>{
@@ -381,31 +393,50 @@ test('slow network prefetch never occupies a content task and late replies canno
   assert.equal(f.requests.length,0);assert.equal(f.writes.length,0);assert.equal(f.socket.sent[0].status,'superseded');
 });
 
-test('a skewed fresh pair gets one bounded same-document reread rather than relaxing the skew limit',async()=>{
+test('an event retry refreshes an older BTC read once and still requires the same document and two-second skew',async()=>{
   for(const changedDocument of [false,true]){
-    let eventReads=0;const f=worker({reply:(id,message)=>{
-      if(id===2){f.setNow(now+2200);return freshSpot(message,{readAt:iso(2100)});}
-      eventReads++;const result=freshEvent(f.observation,message,eventReads===1?0:2250);
-      if(eventReads>1){f.setNow(now+2300);if(changedDocument)result.documentId='other-document';}
-      return result;
+    let eventReads=0,spotReads=0,release;const deadlines=[];
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>{
+      if(id===1){eventReads++;return eventReads===1?new Promise(()=>{}):new Promise(resolve=>{release=()=>resolve(freshEvent(f.observation,message,2700));});}
+      spotReads++;return freshSpot(message,spotReads===1?{}:{readAt:iso(2700),...(changedDocument?{documentId:'other-document'}:{}),
+        spot:{lastSourceUpdateAt:iso(0)}});
     }});
-    f.tick();await f.flush();await f.flush();assert.equal(eventReads,2);
+    f.tick();await f.flush();f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
+    assert.equal(eventReads,2);f.setNow(now+2700);release();await f.flush();await f.flush();
     if(changedDocument){assert.equal(f.state.observation,undefined);assert.equal(f.socket.sent[0].status,'incomplete');}
-    else {assert.equal(f.socket.sent[0].status,'received');assert.equal(f.state.observation.acquisition.pairSkewMs,150);
-      assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(2250));}
-    assert.equal(f.requests.filter(value=>value.id===2).length,1);
+    else {assert.equal(f.socket.sent[0].status,'received');assert.equal(f.state.observation.acquisition.pairSkewMs,0);
+      assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(0));}
+    assert.equal(spotReads,2);
   }
 });
 
-test('valid paired replies delayed 2.2 to 3.5 seconds survive the capture deadline without renewing source time',async()=>{
-  for(const delay of [2200,3500]){
-    const f=worker({reply:(id,message)=>new Promise(resolve=>setTimeout(()=>{
-      f.setNow(now+delay);resolve(id===1?freshEvent(f.observation,message):freshSpot(message));
-    },delay))});
-    f.tick();await new Promise(resolve=>setTimeout(resolve,delay+100));await f.flush();
-    assert.equal(f.socket.sent.at(-1).status,'received');assert.equal(f.state.observation.observedAt,iso(0));
-    assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(0));
-    assert.equal(f.state.observation.acquisition.capturedAt,iso(delay));assert.equal(f.state.observation.acquisition.pairSkewMs,0);
+test('a failed event retry releases fresh BTC by three seconds and late first replies cannot publish',async()=>{
+  const deadlines=[],pending=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message)
+    :new Promise(resolve=>pending.push({message,resolve}))});
+  f.tick();await f.flush();assert.equal(f.writes.length,0);
+  assert.equal(pending[0].message.expiresAt,now+1500);
+  f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
+  assert.equal(pending.length,2);assert.equal(pending[1].message.expiresAt,now+3000);assert.equal(f.writes.length,0);
+  f.setNow(now+3000);deadlines.at(-1).fn();await f.flush();
+  assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.writes[0].spot.lastSourceUpdateAt,iso(0));
+  assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');
+  f.setNow(now+3100);for(const p of pending)p.resolve(freshEvent(f.observation,p.message));await f.flush();
+  assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.state.observation,undefined);
+});
+
+test('Stop, changed sessions and navigation during an event retry cancel both pending publications',async()=>{
+  for(const change of ['stop','session','eventNavigation','spotNavigation']){
+    const deadlines=[],pending=[];
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message)
+      :new Promise(resolve=>pending.push({message,resolve}))});
+    f.tick();await f.flush();f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
+    if(change==='stop')f.state.enabled=false;if(change==='session')f.state.collectorCommandId++;
+    if(change.endsWith('Navigation'))f.chrome.tabs.onUpdated.fire(change==='eventNavigation'?1:2,{status:'loading'});
+    f.setNow(now+2000);pending[1].resolve(freshEvent(f.observation,pending[1].message,2000));await f.flush();
+    pending[0].resolve(freshEvent(f.observation,pending[0].message));await f.flush();
+    assert.equal(f.writes.length,0,change);assert.equal(f.state.observation,undefined,change);
+    assert.equal(f.socket.sent.at(-1).status,'superseded',change);
   }
 });
 
@@ -464,24 +495,24 @@ test('unverified captured replies cannot reset an event recovery incident or pub
   }
 });
 
-test('the longer capture deadline still rejects stale reads, excess pair skew and replies after timeout',async()=>{
-  for(const invalid of ['stale','skew','timeout']){
+test('short document deadlines reject stale reads and replies beyond their per-attempt expiry',async()=>{
+  for(const invalid of ['stale','timeout']){
     const pending=[],deadlines=[];
     const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve})),
       deadlineTimer:(callback,delay)=>{deadlines.push({callback,delay});return null;}});
-    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[2200,2200,4000,4000]);
+    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[2200,2200,1500,1500]);
     if(invalid==='timeout'){
       f.setNow(now+4000);for(const value of deadlines)value.callback();await f.flush();
       assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');f.setNow(now+4100);
-    }else f.setNow(now+3500);
+    }else f.setNow(now+1000);
     for(const value of pending){
-      const offset=invalid==='stale'?-1500:invalid==='skew'&&value.id===2?2501:0;
+      const offset=invalid==='stale'?-1500:0;
       value.resolve(value.id===1?freshEvent(f.observation,value.message,offset):freshSpot(value.message,{readAt:iso(offset)}));
     }
     await f.flush();
     for(const value of pending.slice(2))value.resolve(freshEvent(f.observation,value.message,0));
     await f.flush();assert.equal(f.state.observation,undefined);assert.equal(f.writes.some(value=>value.type==='observation'),false);
-    if(invalid!=='skew')assert.equal(f.state.spot,undefined);
+    assert.equal(f.state.spot,undefined);
   }
 });
 

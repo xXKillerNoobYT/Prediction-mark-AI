@@ -17,6 +17,19 @@ const time = value => typeof value === 'string' ? Date.parse(value) : NaN;
 const number = value => Number.isFinite(value) ? value : null;
 const token = (value, pattern) => typeof value === 'string' && pattern.test(value) ? value : null;
 const choice = (value, values) => values.includes(value) ? value : null;
+function navigation(value) {
+  if (!value || typeof value !== 'object') return null;
+  const count=(key,max)=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=max?value[key]:null;
+  const flag=key=>typeof value[key]==='boolean'?value[key]:null;
+  const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD','FIND_CURRENT'];
+  return {at:date(value.at),phase:choice(value.phase,['title_guard','closed_window','event','hub']),
+    plannedAction:choice(value.plannedAction,actions),attemptedAction:choice(value.attemptedAction,actions),
+    recoveryAttemptCount:count('recoveryAttemptCount',3),currentControlCount:count('currentControlCount',1000),
+    discoveryCandidateCount:count('discoveryCandidateCount',1000),titleRecognized:flag('titleRecognized'),
+    windowVerified:flag('windowVerified'),termsVerified:flag('termsVerified'),
+    windowStart:date(value.windowStart),windowEnd:date(value.windowEnd),
+    publicFeedStatus:choice(value.publicFeedStatus,['not_checked','verified','unavailable','error'])};
+}
 const fresh = (value, now) => Number.isFinite(time(value)) && now >= time(value) && now - time(value) < FRESH_MS;
 const eventUrl = value => token(value, /^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]{1,160}$/);
 const threshold = value => {try {return Market.normalizeThreshold(value) || null;} catch {return null;}};
@@ -36,7 +49,8 @@ function receipt(value) {
     status:choice(value.status,['received','completed','coalesced','inactive','superseded','reattached','unavailable','incomplete','stale','skewed','finding_current_market']),
     diagnostics:d?{eventResult:choice(d.eventResult,results),spotResult:choice(d.spotResult,results),
       eventSource:choice(d.eventSource,['fresh','stale','missing','unknown']),spotSource:choice(d.spotSource,['fresh','stale','missing','unknown']),
-      pairStatus:choice(d.pairStatus,['paired','incomplete','stale','skewed','unavailable'])}:null};
+      pairStatus:choice(d.pairStatus,['paired','incomplete','stale','skewed','unavailable']),
+      automaticState:choice(d.automaticState,['disarmed','armed','submitting','paused','completed'])}:null};
 }
 function quote(value) {
   const e = value?.quoteEvidence;
@@ -79,6 +93,9 @@ function frame(snapshot, before, after, httpDate = null) {
     liveUsable:s.liveUsable === true,status:choice(s.status,['fresh','stale','incomplete','unavailable']),
     connected:s.observerConnection?.connected === true,generation:token(s.observerConnection?.generation,/^[a-zA-Z0-9-]{1,80}$/),
     lastReceipt:receipt(s.observerConnection?.lastReceipt),
+    navigation:navigation(s.collectorDiagnostics),
+    collectorPhase:choice(s.collectorPhase,['stopped','burst','observing','waiting','recovering','recovery_failed','boundary_wait','catching_up','verifying','clock_uncertain']),
+    collectorPhaseAt:date(s.collectorPhaseAt),
     providerState,providerRunning:typeof s.providerRunning === 'boolean' ? s.providerRunning : null,
     safetyState:choice(s.safety?.state,['stopped','syncing','healthy','paused']),error:null};
 }

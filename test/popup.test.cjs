@@ -810,6 +810,53 @@ test('navigation invalidates current quote columns until the new round verifies 
   assert.equal(f.elements.get('yesRecommended').textContent,'—');assert.match(f.elements.get('yesHistoricalLimits').textContent,/preferred 58¢/);
 });
 
+test('five verified quarters reset the market clock independently of stale collector status and a completed analysis session',async()=>{
+  const fixture=estimateFixture(),f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,
+    settings:{intervalSeconds:5,roundLimit:5},analysisSession:{phase:'completed',limit:5,elapsedWindows:5,deadline:fixture.now-60000}}});
+  const starts=['6:30','6:45','7:00','7:15','7:30'],ends=['6:45','7:00','7:15','7:30','7:45'];
+  for(let index=0;index<5;index++){
+    const title=`BTC 15 min · ${starts[index]}–${ends[index]} PM EST`;
+    const about=`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${ends[index]} PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${starts[index]} PM EST on November 14, 2026, then the market resolves to Yes.`;
+    const terms=Market.parseAbout(about,title,null),now=Date.parse(terms.window.start)+1000,at=new Date(now).toISOString();
+    f.setNow(now);
+    const current=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/round-'+index,title,
+      window:terms.window,terms,observedAt:at,pairs:[]});
+    await f.setStorage({observation:current,observationBinding:{collectorCommandId:1,eventTabId:1,
+      sourceUrl:current.sourceUrl,roundKey:current.roundKey},collectorReadyCommandId:1,collectorStatus:'finding_current_market'});
+    f.render();await f.flush();
+    assert.equal(f.elements.get('countdown').textContent,'14:59');assert.equal(f.elements.get('event').textContent,title);
+    assert.notEqual(f.elements.get('recommendationTitle').textContent,'Finding current market');
+    assert.match(f.elements.get('analysisSessionStatus').textContent,/5\/5 elapsed windows · completed/);
+    assert.equal(Number(f.elements.get('providerInterval').value),5);
+    assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);
+    f.setNow(now+1000);f.render();assert.equal(f.elements.get('countdown').textContent,'14:58');
+  }
+  await f.setStorage({observationBinding:null});
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Finding current market');
+  assert.equal(f.elements.get('countdown').textContent,'14:58');
+  assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'),false);
+  assert.equal(f.providerRequests.some(request=>request.url.endsWith('/settings')),false);
+  assert.equal(f.modelTicks(),0);
+});
+
+test('both companion book quotes display their verified source and retain observed estimate values',async()=>{
+  const fixture=estimateFixture(),o=fixture.state.observation,at=o.observedAt;
+  const evidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',
+    instrumentId:'22222222-2222-4222-8222-222222222222',symbol:'KXBTC15M-SYNTHETIC',
+    sourceUrl:o.sourceUrl,roundKey:o.roundKey,sourceUpdatedAt:at,receivedAt:at,validatedAt:at,
+    metadataReceivedAt:at,identityVerifiedAt:at};
+  o.pairs=['YES','NO'].map((side,index)=>({...o.pairs[0],side,bid:index?54:42,ask:index?55:43,
+    observedAt:at,provenance:'companion-public-book',quoteEvidence:{...evidence}}));
+  fixture.providerStatus.lastForecast.inputObservation={...o,spotContext:fixture.state.spot};
+  const f=await harness({...fixture,panel:true});
+  assert.equal(f.elements.get('yesAsk').textContent,'43¢');assert.equal(f.elements.get('noAsk').textContent,'55¢');
+  for(const side of ['yes','no']){
+    assert.match(f.elements.get(side+'QuoteStatus').textContent,/Robinhood public book · current market verified/);
+    assert.notEqual(f.elements.get(side+'Recommended').textContent,'—');
+  }
+  assert.match(f.elements.get('comparisonStatus').textContent,/estimated original scenario value/);
+});
+
 test('manual entry requires selection then a separate exact-review submission, with no submit from render or refresh',async()=>{
   const fixture=candidateFixture('YES'),commitGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate});

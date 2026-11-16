@@ -37,7 +37,8 @@
     const identity=Market.roundKey(o.window,o.threshold,o.sourceUrl);
     const identityValid=!!identity&&(!o.roundKey||o.roundKey===identity);
     let verifiedFeed=null;
-    if(o.pairs?.some(pair=>pair?.provenance==='page-public-feed')){
+    const publicFeed=provenance=>['page-public-feed','companion-public-book'].includes(provenance);
+    if(o.pairs?.some(pair=>publicFeed(pair?.provenance))){
       try{verifiedFeed=PublicRecords?.sanitizeObservation(o);}catch{}
     }
     for(const side of ['YES','NO']) {
@@ -47,8 +48,8 @@
       const valid=identityValid&&Market.normalizeThreshold(pair.threshold)===Market.normalizeThreshold(o.threshold)
         &&end-start===900000&&start<=time&&time<=asOfMs&&asOfMs<end&&!o.conflicts?.length
         &&([undefined,'visible-dom','legacy-observation'].includes(pair.provenance)
-          ||pair.provenance==='page-public-feed'&&!verifiedFeed?.conflicts?.length
-            &&verifiedFeed?.pairs.some(value=>value.side===side&&value.provenance==='page-public-feed'
+          ||publicFeed(pair.provenance)&&!verifiedFeed?.conflicts?.length
+            &&verifiedFeed?.pairs.some(value=>value.side===side&&value.provenance===pair.provenance
               &&value.observedAt===observedAt&&value.bid===pair.bid&&value.ask===pair.ask));
       const fresh=valid&&asOfMs-time<maxAgeMs;
       result[side]={bid:pair.bid,ask:pair.ask,observedAt,fresh,stale:valid&&!fresh,implied:false,sourceSide:side,provenance:pair.provenance || 'legacy-observation'};

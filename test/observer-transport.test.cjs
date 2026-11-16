@@ -60,10 +60,20 @@ test('capture diagnostics are public enums bound to the acknowledged cycle and r
   assert.equal(f.transport.status().lastReceipt,null);
   send(first,diagnostic);
   const receipt=JSON.parse(JSON.stringify(f.transport.status().lastReceipt));
-  assert.deepEqual(receipt.diagnostics,{eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete'});
+  assert.deepEqual(receipt.diagnostics,{eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete',automaticState:null});
   assert.equal(receipt.cycleId,first.cycleId);
   assert.equal(JSON.stringify(receipt).includes('PRIVATE'),false);
   f.connect();assert.equal(f.transport.status().lastReceipt,null);
+});
+
+test('automatic state telemetry is explicit and unknown never becomes disarmed',()=>{
+  for(const value of ['disarmed','armed','submitting','paused','completed',undefined,null,'PRIVATE_FIXTURE',{state:'disarmed'}]){
+    const f=offlineTransport(),socket=f.connect(),first=socket.messages[0];
+    socket.emit('message',Buffer.from(JSON.stringify({...first,type:'cycle',status:'received',diagnostics:{automaticState:value,orders:'PRIVATE_FIXTURE'}})));
+    const expected=['disarmed','armed','submitting','paused','completed'].includes(value)?value:null;
+    assert.equal(f.transport.status().lastReceipt.diagnostics.automaticState,expected);
+    assert.equal(JSON.stringify(f.transport.status()).includes('PRIVATE_FIXTURE'),false);
+  }
 });
 test('loopback coordinator drives capture cycles without model ticks and rejects stale acknowledgments',async t=>{
   const server=http.createServer();let ticks=0;

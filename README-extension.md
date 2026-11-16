@@ -17,6 +17,8 @@ Use `npm ci`, install the pinned Playwright Chromium into `.test-browsers`, then
 
 Release gates remain full combined checks, independent review, controlled installation, and repeated background rollover/fault recovery with Jev paused. Live native order compatibility and realized ten-round profitability require their own evidence; synthetic tests cannot establish either.
 
+Run `PMAI-006-FIVE-ROUND-20261115` adds Isaac's separate recommendation-only live validation: five consecutive complete quarter-hour windows with Jev running and automatic submission off. The opening partial window does not count. Preserve the user's cadence; use a temporary six-window session limit for that partial window plus five complete windows, then restore the saved limit while stopped. The read-only `node scripts/jev-round-soak.cjs --run --interval-seconds 5` watcher verifies source identity/freshness, current-round forecasts, session completion and the observer's explicit automatic-state receipt. It cannot start Jev, acknowledge incidents, resume after a fault, or place an order. A stopped/erroring run retains its evidence and does not silently restart. Source tests and this recommendation test do not establish live-order compatibility or profitability.
+
 ## Current 0.0.5 completion candidate
 
 Run `PMAI-005-IMPLEMENT-20261115` adds the background observer and manual order workflow. The sections below this one are historical checkpoints and may describe superseded behavior.

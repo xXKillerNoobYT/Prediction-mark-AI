@@ -5,10 +5,11 @@ const text = element => (element?.innerText || '').trim().replace(/\s+/g, ' ');
 const exact = (selector, value) => [...document.querySelectorAll(selector)]
   .filter(element => visible(element) && text(element) === value);
 let hubTabClicked = false;
-let discoveryAttempted=false;
+let attemptedDiscoveryKey=null;
 let recoveryAttemptCount = 0;
 const observerDocumentId=globalThis.crypto?.randomUUID?.()||String(Date.now());
 const collectorRoute=()=>location.pathname+(location.search||'');
+const discoveryKey=href=>[observerDocumentId,collectorRoute(),new URL(href,location.origin).href].join('|');
 let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorRoute=collectorRoute();
 function beginCollectorNavigation(){navigationStartedAt=Date.now();navigationPending=true;}
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
@@ -82,7 +83,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
       .filter(element => visible(element) && Market.discoveryCandidate(element.href, text(element)));
     const destinations = [...new Map(links.map(link => [new URL(link.href).pathname, link])).values()];
     diagnostics.discoveryCandidateCount=Math.min(1000,destinations.length);
-    if (destinations.length === 1&&!discoveryAttempted) {
+    if (destinations.length === 1&&attemptedDiscoveryKey!==discoveryKey(destinations[0].href)) {
       return {progress:true,discoveryUrl:destinations[0].href,diagnostics};
     }
     if(tabs.length===0&&destinations.length===0&&!recovery?.hubCategoryAttempted){
@@ -145,6 +146,24 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
     return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{...diagnostics,phase:'closed_window',
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
       pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};
+  }
+
+  // A credential-free book already carries all four prices. Rebind it to the
+  // current About identity before traversing the ticket's repeated quote text.
+  if(identityObservation&&network?.publicBook&&globalThis.PublicQuoteFeed?.readNetwork&&globalThis.PublicRecords){
+    try{
+      const feed=PublicQuoteFeed.readNetwork(identityObservation,network.publicBook,Date.now(),Market);
+      if(feed?.status==='verified'&&feed.evidence?.kind==='companion-public-book'){
+        const candidate=PublicRecords.sanitizeObservation({...identityObservation,observedAt:feed.sourceHealth.lastReadAt,
+          sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
+          pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:feed.evidence}))});
+        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>pair.provenance==='companion-public-book')){
+          return {window,identityObservation,observation:candidate,usableQuote:true,diagnostics:{...diagnostics,phase:'event',
+            observedSideCount:0,pairedQuoteCount:2,currentControlCount:buttons.length,selectedSide:null,
+            publicFeedStatus:'verified',publicFeedReason:null}};
+        }
+      }
+    }catch{}
   }
 
   const labelPattern = /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/;
@@ -292,7 +311,7 @@ async function tick(request=null) {
     if (!allowed) return;
     const inspectedRoute=collectorRoute();
     if(inspectedRoute!==lastCollectorRoute){
-      lastCollectorRoute=inspectedRoute;hubTabClicked=false;discoveryAttempted=false;beginCollectorNavigation();
+      lastCollectorRoute=inspectedRoute;hubTabClicked=false;attemptedDiscoveryKey=null;beginCollectorNavigation();
     }
     const info = await read(inspect(state.collectorRecovery,false,request));
     const capture=(kind,value)=>{current();return {status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
@@ -315,9 +334,10 @@ async function tick(request=null) {
       currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
       navigationStartedAt,navigationPending,
     });
+    const navigationAllowed=['waiting','burst','catching_up','recovering'].includes(decision.status);
     const categoryDiscovery=info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
-    const discovery=!!(info.discoveryControl||info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery));
-    const plannedAction=discovery&&decision.status!=='verifying'?'FIND_CURRENT':decision.action;
+    const discovery=navigationAllowed&&!!(info.discoveryControl||info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery));
+    const plannedAction=discovery?'FIND_CURRENT':decision.action;
     current();reportDiagnostics(info.diagnostics,plannedAction);
     policyDelayMs = decision.delayMs;
     lastVerifiedWindow = info.window || lastVerifiedWindow;
@@ -333,10 +353,10 @@ async function tick(request=null) {
     if(decision.action==='OBSERVE')navigationPending=false;
     if (info.observation&&!request) void chrome.runtime.sendMessage({type:'observation',observation:info.observation,collectorCommandId:state.collectorCommandId}).catch(()=>{});
     let attemptedAction='NONE';
-    if(decision.status!=='verifying'){
+    if(navigationAllowed){
       if (info.discoveryControl) {hubTabClicked=true;beginCollectorNavigation();info.discoveryControl.click();attemptedAction='FIND_CURRENT';}
       if (info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery)) {
-        if(!info.discoveryCategory)discoveryAttempted=true;
+        if(!info.discoveryCategory)attemptedDiscoveryKey=discoveryKey(info.discoveryUrl);
         beginCollectorNavigation();location.assign(info.discoveryUrl);attemptedAction='FIND_CURRENT';
       }
       if (decision.action === 'CLICK_CURRENT') {beginCollectorNavigation();info.currentControl.click();attemptedAction='CLICK_CURRENT';}

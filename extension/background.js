@@ -457,7 +457,8 @@ async function collectPaired(request,epoch){
     }));
     const afterNetwork=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
     if(Date.now()>=expiresAt||!currentCollectorSession(afterNetwork,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
-    const captureRole=async kind=>{
+    const initialNavigation=['event','spot'].map(kind=>tabNavigationVersions.get(state[kind+'TabId'])||0);
+    const captureRole=async(kind,attemptDeadline=Math.min(expiresAt,Date.now()+1500))=>{
       const id=state[kind==='event'?'eventTabId':'spotTabId'];
       if(!Number.isInteger(id))return null;
       let expectedUrl=null;
@@ -465,6 +466,7 @@ async function collectPaired(request,epoch){
         const tab=await chrome.tabs.get(id);
         const valid=roleUrl(kind,tab?.url),navigationVersion=tabNavigationVersions.get(id)||0;
         diagnostics[kind]={result:'pending',frozen:tab.frozen===true,discarded:tab.discarded===true};
+        if(navigationVersion!==initialNavigation[kind==='event'?0:1]){diagnostics[kind].result='document_changed';return null;}
         if(!valid){diagnostics[kind].result='wrong_tab';return null;}
         expectedUrl=tab.url;
         if(tab.discarded){
@@ -473,12 +475,12 @@ async function collectPaired(request,epoch){
           return null;
         }
         if(tab.frozen){diagnostics[kind].result='frozen';await updateTabRecovery(id,kind,state,request,epoch,expectedUrl);return null;}
-        const remaining=expiresAt-Date.now();if(remaining<=0)return null;
+        const remaining=attemptDeadline-Date.now();if(remaining<=0){diagnostics[kind].result='timeout';return null;}
         const supplied=network[kind==='event'?0:1],publicInput=supplied?.sourceUrl===tab.url.split('?')[0]
           ?kind==='event'?{publicBook:supplied.publicBook}:{publicSpot:supplied.publicSpot}:{};
         const result=await messageDeadline(chrome.tabs.sendMessage(id,{type:'capturePair',generation:request.generation,cycleId:request.cycleId,
-          expiresAt,...publicInput}),Math.min(4000,remaining));
-        if(Date.now()>=expiresAt){diagnostics[kind].result='timeout';return null;}
+          expiresAt:attemptDeadline,...publicInput}),remaining);
+        if(Date.now()>=attemptDeadline){diagnostics[kind].result='timeout';return null;}
         const currentTab=await chrome.tabs.get(id);
         if(currentTab.url!==tab.url||navigationVersion!==(tabNavigationVersions.get(id)||0)){diagnostics[kind].result='document_changed';return null;}
         if(result?.status!=='captured'){
@@ -501,12 +503,23 @@ async function collectPaired(request,epoch){
         return null;
       }
     };
-    const results=await Promise.all(['event','spot'].map(captureRole));
+    const firstDeadline=Math.min(expiresAt,Date.now()+1500);
+    const results=await Promise.all(['event','spot'].map(kind=>captureRole(kind,firstDeadline)));
     for(let index=0;index<results.length;index++)if(results[index]&&results[index].tabNavigationVersion!==(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0)){
       results[index]=null;diagnostics[index===0?'event':'spot'].result='document_changed';
     }
     const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
     if(Date.now()>=expiresAt||!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
+    if(!results[0]&&diagnostics.event.result==='timeout'&&results[1]&&expiresAt-Date.now()>=500){
+      // A short retry must have its own content expiry. The first readonly task
+      // cannot resume publishing after its deadline, even if its reply arrives late.
+      results[0]=await captureRole('event');
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+      if(Date.now()>=expiresAt||!currentCollectorSession(latest,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
+      for(let i=0;i<results.length;i++)if(initialNavigation[i]!==(tabNavigationVersions.get(state[i===0?'eventTabId':'spotTabId'])||0)){
+        diagnostics[i===0?'event':'spot'].result='document_changed';return finish({status:'superseded'});
+      }
+    }
     let captured=globalThis.Acquisition?.pair(results[0],results[1],request,Date.now())||{status:'unavailable'};
     if(captured.status==='skewed'&&expiresAt-Date.now()>=500){
       const index=Date.parse(results[0].readAt)<Date.parse(results[1].readAt)?0:1,prior=results[index];
@@ -567,8 +580,10 @@ function connectObserver(){
     if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning,
       safetyState:['stopped','syncing','healthy','paused'].includes(message.safety?.state)?message.safety.state:'paused'}).catch(()=>{});
     void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(result=>{
+      const automatic=autoSession?.status()?.state;
+      const automaticState=['disarmed','armed','submitting','paused','completed'].includes(automatic)?automatic:null;
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status,
-        ...(result.diagnostics?{diagnostics:result.diagnostics}:{})}));
+        diagnostics:{...result.diagnostics,automaticState}}));
       if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true&&autoSession?.status().state==='armed')void autoSession.tick();
     });
   };

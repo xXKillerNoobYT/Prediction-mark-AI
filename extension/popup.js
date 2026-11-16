@@ -437,7 +437,7 @@ if (globalThis.chrome?.storage) {
       setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
       setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
       setText(side.toLowerCase()+'QuoteStatus',!quoteDisplayBound?'Refreshing current market; earlier readings remain in history.':pair
-        ? `Quote capture ${pair.status} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance==='page-public-feed'?'Robinhood public feed · page corroborated':pair.provenance==='visible-dom'?'observed DOM':'legacy observation'}. Event source ${eventSource.status} · last update ${eventSource.update}.`
+        ? `Quote capture ${pair.status} · ${ageLabel(pair.observedAt)} · ${pair.observedAt} · ${pair.provenance==='companion-public-book'?'Robinhood public book · current market verified':pair.provenance==='page-public-feed'?'Robinhood public feed · page corroborated':pair.provenance==='visible-dom'?'observed DOM':'legacy observation'}. Event source ${eventSource.status} · last update ${eventSource.update}.`
         : `No actual ${side} quote captured for this market.`);
     }
     const liveSelected=selected&&displayQuotes[selected.side]?.status==='fresh'?selected:null;
