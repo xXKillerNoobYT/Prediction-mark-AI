@@ -63,6 +63,32 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('explicit run billing snapshots read current-key usage without leaking private response fields',async()=>{
+  const f=fixture();let metadataCalls=0,usage=1;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},
+    usageFetchImpl:async(url,options)=>{metadataCalls++;assert.equal(url,'https://openrouter.ai/api/v1/key');assert.equal(options.method,'GET');
+      assert.equal(options.redirect,'error');assert.ok(options.signal);return new Response(JSON.stringify({data:{usage,label:'PRIVATE_CANARY',limit_remaining:500,organization_id:'PRIVATE_CANARY'}}));},
+    fetchImpl:async()=>new Response(JSON.stringify(response()))});
+  s.configure({key:'fake-test-key-only',commandId:1});assert.equal(s.canCaptureCostStart({action:'start',newSession:true,commandId:2}),true);
+  assert.equal(s.canCaptureCostStart({action:'start',commandId:2}),false);
+  await s.captureCostBoundary('start','2');s.control({action:'start',newSession:true,commandId:2});
+  assert.equal(s.canCaptureCostStart({action:'start',newSession:true,commandId:2}),false);
+  await s.tick();usage=1.001;s.control({action:'stop',commandId:3});await s.captureCostBoundary('end');
+  const value=s.status().costStudy;assert.equal(metadataCalls,2);assert.equal(value.reconciled,true);assert.equal(value.requestDelta,1);
+  assert.equal(value.keyUsageDeltaObserved,true);assert.equal(value.billingVerified,false);
+  assert.doesNotMatch(JSON.stringify(value),/PRIVATE_CANARY|limit_remaining|organization_id|fake-test-key-only|Authorization/);
+});
+
+test('a replacement key invalidates the old run billing baseline before its late response',async()=>{
+  const f=fixture();let release;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},usageFetchImpl:()=>new Promise(r=>{release=r;})});
+  s.configure({key:'fake-test-key-only',commandId:1});const pending=s.captureCostBoundary('start','2');await new Promise(setImmediate);
+  s.configure({key:'different-fake-test-key',commandId:3});
+  release(new Response(JSON.stringify({data:{usage:50}})));await pending;
+  assert.equal(s.status().costStudy.state,'invalidated');assert.equal(s.status().costStudy.keyUsageDeltaDollars,null);
+  assert.equal(s.status().running,false);
+});
+
 test('fractional strength evidence survives public recording without changing the rounded action gate',async()=>{
   const f=fixture(),records=[],data=response();
   data.answers.strength={type:'score',score:4.25,confidence:.35,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[String(i),i===4?.75:i===5?.25:0]))};
@@ -121,7 +147,8 @@ test('candidate facts use only their as-of math and the final state budget count
   assert.equal(facts.movementStatus,math.movement.status);
   for(const side of ['YES','NO'])assert.deepEqual(facts.conditionalContextProxy[side],{
     quoteStatus:math.sides[side].quote.status,askCents:math.sides[side].quote.askCents,
-    probabilityProxy:math.sides[side].probabilityProxy,netAfterAllCostsCents:math.sides[side].entry.netAfterAllCostsCents});
+    probabilityProxy:math.sides[side].probabilityProxy,netAfterTradingCostsCents:math.sides[side].entry.netAfterTradingCostsCents,
+    jevExpenseCents:math.costs.runningCostPerRoundCents.value,netAfterAllCostsCents:math.sides[side].entry.netAfterAllCostsCents});
   assert.equal(facts.settlementProbability,'unverified');assert.equal(facts.fillProbability,'unknown');assert.equal(facts.profitabilityVerified,false);
   assert.doesNotMatch(JSON.stringify(facts),/strength|recommendation|probabilityYes|forecast|PRIVATE/);
   assert.equal(base.candidateFacts,undefined,'the history packet remains unchanged');

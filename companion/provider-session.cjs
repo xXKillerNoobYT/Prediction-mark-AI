@@ -5,6 +5,7 @@ const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs')
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
+const {createKeyCostStudy}=require('./key-cost-study.cjs');
 
 function planningCosts(settings, estimate) {
   const decisionCosts={...settings.decisionCosts};
@@ -25,15 +26,17 @@ function candidateFacts(packet) {
     conditionalContextProxy:Object.fromEntries(['YES','NO'].map(side=>{
       const value=math.sides[side];
       return [side,{quoteStatus:value.quote.status,askCents:value.quote.askCents,
-        probabilityProxy:value.probabilityProxy,netAfterAllCostsCents:value.entry.netAfterAllCostsCents}];
+        probabilityProxy:value.probabilityProxy,netAfterTradingCostsCents:value.entry.netAfterTradingCostsCents,
+        jevExpenseCents:math.costs.runningCostPerRoundCents.value,netAfterAllCostsCents:value.entry.netAfterAllCostsCents}];
     })),settlementProbability:'unverified',fillProbability:'unknown',profitabilityVerified:false};
 }
 
-function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
+function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
   function runningCostEstimate(){
     try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
   }
-  function usage(kind,id,reportedCostDollars){try{onUsage(kind,{id,at:now(),...(kind==='complete'?{reportedCostDollars}:{})});}catch{}}
+  function usage(kind,id,reportedCostDollars){if(kind==='unknown')unknownBillingEvents++;
+    try{onUsage(kind,{id,at:now(),...(kind==='complete'?{reportedCostDollars}:{})});}catch{}}
   const readContext=settings=>{
     const planning=planningCosts(settings,runningCostEstimate());
     const decisionCosts=Object.fromEntries(Object.entries(planning.decisionCosts).map(([name,value])=>[name,{status:value===null?'unknown':'assumed',value}]));
@@ -48,6 +51,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     return packet;
   };
   let key = '';
+  let keyEpoch=0;
   let running = false;
   let analysisIntent=null;
   let forecastRefreshPending=false;
@@ -70,7 +74,27 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   let lastForecast = null;
   let lastSafetyBlock=null;
-  let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null;
+  let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null,unknownBillingEvents=0;
+  const keyCosts=createKeyCostStudy({now,readUsage:typeof usageFetchImpl==='function'?async()=>{
+    if(!key)return {status:'unknown'};
+    const epoch=keyEpoch;
+    try{
+      const response=await usageFetchImpl('https://openrouter.ai/api/v1/key',{method:'GET',
+        headers:{Authorization:'Bearer '+key},credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(1000)});
+      if(!response.ok)return {status:'unknown'};
+      const data=(await response.json())?.data;
+      if(epoch!==keyEpoch||!Number.isFinite(data?.usage)||data.usage<0||data.usage>1e9)return {status:'unknown'};
+      return {status:'known',usageDollars:data.usage,observedAt:new Date(now()).toISOString()};
+    }catch{return {status:'unknown'};}
+  }:null});
+  function captureCostBoundary(phase,id){
+    const totals={calls,reportedCost:cost,requestInFlight:busy,unknownBillingEvents};
+    if(phase==='start')return keyCosts.begin(String(id),totals);
+    if(phase==='end')return keyCosts.end(keyCosts.status().id,totals);
+    throw Error('invalid cost boundary');
+  }
+  function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
+    &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0;}
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
@@ -151,6 +175,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       forecastRefreshPending=false;
       waitUntil=null;
       state=key ? 'configured_stopped' : 'not_connected'; persist();
+      void captureCostBoundary('end');
     }
     if(waitUntil!==null&&currentTime>=waitUntil){
       waitUntil=null;
@@ -234,7 +259,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
       catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
     }
-    cancel();analysisIntent=null;forecastRefreshPending=false; key = body.key; running = false; state = 'configured_stopped';
+    cancel();analysisIntent=null;forecastRefreshPending=false;keyEpoch++;keyCosts.invalidate(); key = body.key; running = false; state = 'configured_stopped';
     return status();
   }
   function forget(body) {
@@ -270,12 +295,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;
     }
     cancel();waitUntil=null;
-    if (body.action === 'disconnect') key = '';
+    if (body.action === 'disconnect') {key='';keyEpoch++;keyCosts.invalidate();}
     running = body.action === 'start' && !!key;
     state = !key ? 'not_connected' : running ? 'running' : 'configured_stopped';
+    if(body.action==='stop')void captureCostBoundary('end');
     return status();
   }
-  function stop() { cancel();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected'; }
+  function stop() { cancel();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
@@ -315,7 +341,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     ];
     return {configured:!!key, running, requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
       decisionMath:current?.decisionMath || null,
-      calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),
+      calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),costStudy:keyCosts.status(),
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
@@ -410,6 +436,6 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
         ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
   }
-  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext,simulationState,isRunning:()=>running};
+  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,isRunning:()=>running};
 }
 module.exports = {createProviderSession};
