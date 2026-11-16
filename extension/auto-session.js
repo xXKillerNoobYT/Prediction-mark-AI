@@ -32,6 +32,16 @@
       const running=cycle(c.roundKey).runningCostCharged?0:Math.max(limits.runningCostCentsPerOrder,cost);
       return progress.spentCents+p.quantity*(p.limits?.recommendedCents+2+exitFee)+running>limits.maxSpendCents;
     }
+    function budgetComplete(c){
+      const s=c.privateReply.snapshot,slot=cycle(c.roundKey);
+      const exit=A.planningExitFeeCents(c.settlementFeeCents),cost=A.roundRunningCost(c.runningCostEstimate,new Date(Date.parse(c.roundEnd)-900000).toISOString(),now());
+      // Later quarters may be cheaper; only the configured running-cost floor is irreducible.
+      const exhausted=progress.spentCents>=limits.maxSpendCents||exit!==null&&cost!==null
+        &&limits.maxSpendCents-progress.spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
+      return exhausted&&progress.reservedCents===0&&!pending
+        &&s.position.state==='none'&&!s.previousRounds?.length
+        &&(!slot.entryAttempted||slot.closeAttempted||c.privateReply.order?.kind==='SETTLED');
+    }
     function privateProblem(c,{review=false,pendingReceipt=false}={}){
       const reply=c?.privateReply,s=reply?.snapshot,at=Date.parse(s?.observedAt);
       if(!Number.isFinite(at)||now()<at||now()-at>=5000)return 'private_data_stale';
@@ -78,7 +88,10 @@
       const active=state==='armed'||state==='submitting',code=reasonCode(why);
       generation++;recoveryPending=false;state=next;reason=code;
       if(active)Promise.resolve().then(()=>request('PAUSE',undefined,{reason:code})).catch(()=>{});
-      if(active&&next==='completed')Promise.resolve().then(()=>onComplete()).catch(()=>{});
+      const completedGeneration=generation;
+      if(active&&next==='completed')Promise.resolve().then(()=>{
+        if(generation===completedGeneration&&state==='completed')return onComplete();
+      }).catch(()=>{});
       return status();
     }
     function disarm(why='user_disarmed'){return stop('disarmed',why);}
@@ -168,6 +181,7 @@
         if(pending)return reconcilePending(c);
         const failure=armedProblem(c);if(failure)return stop('paused',failure);
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
+        if(budgetComplete(c))return stop('completed','spending_limit_reached');
         if(c.waitingForNextCycle===true){
           if(c.privateReply.snapshot.position.state!=='none'||!c.workflowCycle?.entryAttempted||!c.workflowCycle?.closeAttempted)
             return stop('paused','cycle_wait_unverified');

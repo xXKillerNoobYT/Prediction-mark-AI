@@ -39,6 +39,55 @@ test('an entry cap leaves analysis active for management instead of stopping bef
   await f.engine.tick();assert.equal(f.commits().length,1);f.engine.disarm();await Promise.resolve();assert.equal(f.completed(),0);
 });
 
+test('an exhausted Unlimited budget completes once only after a fresh known-flat read',async()=>{
+  const f=fixture();f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
+  await f.engine.arm({...LIMITS,roundLimit:0,maxSpendCents:46});await f.engine.tick();
+  assert.equal(f.engine.status().progress.spentCents,46);
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.completed(),0);
+  Object.assign(f.proposal,{id:'profitable-close',action:'CLOSE',probability:.1,scenarioEdgeCents:48,limits:{recommendedCents:60}});
+  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.completed(),0);
+  f.context.privateReply.snapshot.position={state:'none'};
+  await f.engine.tick();await Promise.resolve();
+  assert.equal(f.engine.status().state,'completed');assert.equal(f.engine.status().reason,'spending_limit_reached');assert.equal(f.completed(),1);
+  await f.engine.tick();assert.equal(f.completed(),1);assert.equal(f.commits().length,2);
+  assert.equal(f.engine.status().progress.spentCents,46,'close proceeds never replenish the spent budget');
+});
+
+test('residual budgets stop only below the minimum future entry and still allow its exact floor',async()=>{
+  for(const cap of [47,52,53]){
+    const f=fixture();f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
+    await f.engine.arm({...LIMITS,roundLimit:0,maxSpendCents:cap,runningCostCentsPerOrder:2});await f.engine.tick();
+    f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+    Object.assign(f.proposal,{id:'close',action:'CLOSE',probability:.1,limits:{recommendedCents:60}});
+    await f.engine.tick();assert.equal(f.commits().length,2);
+    f.advance(840000);const at=new Date(BASE+840000).toISOString();
+    Object.assign(f.context,{roundKey:'round-2',roundEnd:'2026-11-16T01:30:00.000Z',elapsedRounds:2,
+      runningCostEstimate:{status:'assumed',value:cap===53?80:2,roundStart:at,asOf:at}});
+    Object.assign(f.context.privateReply.snapshot,{observedAt:at,position:{state:'none'}});f.context.privateReply.snapshot.binding.roundKey='round-2';
+    Object.assign(f.proposal,{id:'expensive-new-entry',roundKey:'round-2',action:'BUY',probability:.8,limits:{recommendedCents:40},inputAsOf:at,expiresAt:new Date(BASE+850000).toISOString()});
+    await f.engine.tick();await Promise.resolve();
+    assert.equal(f.engine.status().state,cap<53?'completed':'armed');assert.equal(f.commits().length,2);
+    assert.equal(f.completed(),cap<53?1:0);assert.equal(f.engine.status().progress.spentCents,46);
+    if(cap===53){
+      f.context.runningCostEstimate.value=2;
+      Object.assign(f.proposal,{id:'minimum-price-entry',limits:{recommendedCents:1}});await f.engine.tick();
+      assert.equal(f.commits().length,3);assert.equal(f.engine.status().progress.spentCents,53);
+    }
+  }
+});
+
+test('unknown running or exit costs cannot prove a positive residual budget exhausted',async()=>{
+  for(const fault of ['running','exit']){
+    const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:47,runningCostCentsPerOrder:2});await f.engine.tick();
+    f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+    Object.assign(f.proposal,{id:'close',action:'CLOSE',probability:.1,limits:{recommendedCents:60}});await f.engine.tick();
+    f.context.privateReply.snapshot.position={state:'none'};
+    if(fault==='running')f.context.runningCostEstimate=null;else f.context.settlementFeeCents='unknown';
+    await f.engine.tick();assert.equal(f.engine.status().state,'armed',fault);assert.equal(f.completed(),0,fault);
+  }
+});
+
 test('same-session acquisition recovery preserves arming but cannot prepare or commit until fresh proposals return',async()=>{
   const f=fixture();await f.engine.arm(LIMITS);
   Object.assign(f.context,{ready:false,reason:'fresh_observed_quotes_required',acquisitionGrace:true,recoveryDeadline:new Date(BASE+5000).toISOString()});
@@ -75,7 +124,7 @@ test('entry budget includes the close reserve and entry caps never obstruct that
   f.proposal.id='another-close';await f.engine.tick();assert.equal(f.commits().length,2);
   f.context.privateReply.snapshot.position={state:'none'};
   Object.assign(f.proposal,{id:'another-entry',action:'BUY',probability:.8,limits:{recommendedCents:40}});
-  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().reason,'pending_next_cycle');
+  await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().state,'completed');assert.equal(f.engine.status().reason,'spending_limit_reached');
 });
 test('only the next matching quarter permits another entry and rearming does not reset the cycle cap',async()=>{
   const f=fixture();await f.engine.arm(LIMITS);await f.engine.tick();

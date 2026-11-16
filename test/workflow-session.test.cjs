@@ -50,11 +50,64 @@ test('unlimited removes the cycle cutoff but retains spend and per-cycle limits'
   assert.equal(f.flow.status().spentCents,46,'exit fees already reserved; proceeds do not replenish spending');
   assert.equal(f.flow.reserve(f.review('CLOSE',1,60),'2026-11-16T01:15:00Z'),'cycle_action_limit_reached');
 });
+
+test('known-flat budget completion stops Jev once without pretending the Unlimited countdown reached zero',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture();await f.start(mode,0,{...defaults,maxSpendCents:46});
+    f.flow.reserve(f.review(),'2026-11-16T01:15:00.000Z');f.flow.reserve(f.review('CLOSE',1,60),'2026-11-16T01:15:00.000Z');
+    const snapshot={observedAt:'2026-11-16T01:01:00.000Z',binding:{tabId:1,documentId:'doc',collectorCommandId:1,roundKey:'quarter',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'},
+      position:{state:'none'},previousRounds:[],orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0}};
+    const observation={roundKey:'quarter',sourceUrl:snapshot.binding.sourceUrl,window:{end:'2026-11-16T01:15:00.000Z'}};
+    const order={kind:'FILLED',result:{id:'close-receipt',status:'FILLED',action:'CLOSE'}};
+    await f.flow.observePrivate(snapshot,observation.window.end,order,observation);
+    assert.equal(f.flow.status().state,'completed');assert.equal(f.flow.status().reason,'spending_limit_reached');
+    assert.equal(f.flow.status().remainingCycles,null);assert.equal(f.flow.status().spentCents,46);
+    assert.equal(f.flow.check({action:'BUY'}),'spending_limit_reached');
+    await f.flow.observePrivate(snapshot,observation.window.end,order,observation);
+    assert.equal(f.controls.filter(item=>item.action==='stop').length,1);
+    assert.equal(f.controls.filter(item=>item.action==='wait_next_cycle').length,0);assert.equal(f.provider.running,false);
+  }
+});
+
+test('residual completion uses the minimum future entry floor and requires current cost evidence',async()=>{
+  for(const [cap,cost,expected] of [[47,2,'completed'],[52,2,'completed'],[53,2,'running'],[53,80,'running'],[47,null,'running']]){
+    const f=fixture();f.provider.runningCostEstimate=cost===null?null:{status:'assumed',value:cost,roundStart:iso(BASE-60000),asOf:iso(BASE-60000)};
+    await f.start('manual',0,{...defaults,maxSpendCents:cap});
+    f.flow.reserve(f.review(),'2026-11-16T01:15:00.000Z');f.flow.reserve(f.review('CLOSE',1,60),'2026-11-16T01:15:00.000Z');
+    const snapshot={observedAt:iso(BASE),binding:{tabId:1,documentId:'doc',collectorCommandId:1,roundKey:'quarter',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'},
+      position:{state:'none'},previousRounds:[],orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0}};
+    const observation={roundKey:'quarter',sourceUrl:snapshot.binding.sourceUrl,window:{end:'2026-11-16T01:15:00.000Z'}};
+    const order={kind:'FILLED',result:{id:'close-receipt',status:'FILLED',action:'CLOSE'}};
+    await f.flow.observePrivate(snapshot,observation.window.end,order,observation);
+    assert.equal(f.flow.status().state,expected,`${cap}/${cost}`);assert.equal(f.flow.status().remainingCycles,null);
+    assert.equal(f.flow.status().spentCents,46);assert.equal(f.controls.filter(item=>item.action==='stop').length,expected==='completed'?1:0);
+  }
+});
 test('mode switching preserves cycle quota and countdown anchor',async()=>{
   const f=fixture();await f.start();assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),null);
   await f.start('auto');assert.equal(f.controls.at(-1).newSession,false);
   assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),'cycle_action_limit_reached');
   assert.equal(f.flow.status().spentCents,46);
+});
+
+test('budget completion requires current flat proof and never interrupts a commit or unresolved order',async()=>{
+  for(const cap of [46,47])for(const fault of ['held','pending','partial','unknown','stale','previous','commit']){
+    const f=fixture();f.provider.runningCostEstimate={status:'assumed',value:2,roundStart:iso(BASE-60000),asOf:iso(BASE-60000)};
+    await f.start('manual',0,{...defaults,maxSpendCents:cap});
+    f.flow.reserve(f.review(),'2026-11-16T01:15:00.000Z');f.flow.reserve(f.review('CLOSE',1,60),'2026-11-16T01:15:00.000Z');
+    const snapshot={observedAt:'2026-11-16T01:01:00.000Z',binding:{tabId:1,documentId:'doc',collectorCommandId:1,roundKey:'quarter',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'},
+      position:{state:'none'},previousRounds:[],orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0}};
+    const observation={roundKey:'quarter',sourceUrl:snapshot.binding.sourceUrl,window:{end:'2026-11-16T01:15:00.000Z'}};
+    const order={kind:'FILLED',result:{id:'close-receipt',status:'FILLED',action:'CLOSE'}};
+    if(fault==='held')snapshot.position={state:'held',side:'YES',quantity:1};
+    if(fault==='pending')snapshot.orders.pendingCloseQuantity=1;
+    if(fault==='partial')order.kind='PARTIALLY_FILLED';
+    if(fault==='unknown')order.kind='UNKNOWN';
+    if(fault==='stale')snapshot.observedAt='2026-11-16T01:00:54.000Z';
+    if(fault==='previous')snapshot.previousRounds=[{state:'UNKNOWN'}];
+    await f.flow.observePrivate(snapshot,observation.window.end,order,observation,{allowBudgetComplete:fault!=='commit'});
+    assert.equal(f.flow.status().state,'running',fault);assert.equal(f.controls.filter(item=>item.action==='stop').length,0,fault);
+  }
 });
 test('stop during a pending start never late arms or reports running',async()=>{
   const f=fixture();let release;const gate=new Promise(resolve=>release=resolve);f.startHook(()=>gate);

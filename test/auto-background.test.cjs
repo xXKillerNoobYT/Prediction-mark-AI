@@ -104,6 +104,24 @@ test('confirmed flat auto cycle stays armed while intentional waiting has no for
   await r.tick();assert.equal(r.status().state,'armed');assert.notEqual(r.status().reason,'pending_next_cycle');
   assert.equal(r.events.filter(event=>event.event==='COMMIT').length,3,'a fresh next quarter can start the next entry episode');
 });
+
+test('an exhausted Unlimited dollar limit ends the shared run once after its close receipt is retained',async()=>{
+  for(const cap of [46,47]){
+  const r=rig({workflowWrites:true});r.provider.analysisSession.deadline=null;
+  const limits={...r.limits,maxSpendCents:cap,maxOrders:4,roundLimit:0,maxContractsPerCycle:1,runningCostCentsPerOrder:2};
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:0,limits})).state,'running');
+  await r.tick();assert.equal(r.account.position.state,'held');assert.equal(r.provider.running,true);
+  Object.assign(r.proposal,{id:'budget-close',action:'CLOSE',probability:.1});
+  await r.tick();assert.equal(r.account.position.state,'none');
+  await r.tick();await new Promise(setImmediate);
+  const status=await r.invoke({type:'WORKFLOW_STATUS'});
+  assert.equal(status.state,'completed');assert.equal(status.reason,'spending_limit_reached');assert.equal(status.remainingCycles,null);
+  assert.equal(status.spentCents,46);assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(item=>item.body.action==='stop').length,1);
+  assert.equal(r.writes.filter(item=>item.body.action==='wait_next_cycle').length,0);
+  assert.equal(r.events.filter(item=>item.event==='COMMIT').length,2);
+  }
+});
 test('waiting without completed-cycle proof or with stale sources still pauses automatic actions',async()=>{
   const missing=rig({workflowWrites:true});await missing.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:missing.limits});
   missing.provider.state='waiting_for_next_cycle';missing.provider.lastForecast=null;await missing.tick();

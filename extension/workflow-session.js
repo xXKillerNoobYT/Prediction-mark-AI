@@ -11,13 +11,20 @@
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false;
     let recoveryPending=false;
+    let planningCosts=null;
     const cycles=new Map();
     function cycle(key){if(!cycles.has(key)){cycles.set(key,{entry:false,entryContracts:0,close:false,exitReserveCents:0,runningCostCharged:false});if(cycles.size>32)cycles.delete(cycles.keys().next().value);}return cycles.get(key);}
+    function budgetComplete(roundEnd){
+      if(spentCents>=limits.maxSpendCents)return true;
+      const end=Date.parse(roundEnd),exit=root.AutoPolicy.planningExitFeeCents(planningCosts?.settlementFeeCents);
+      const cost=Number.isFinite(end)?root.AutoPolicy.roundRunningCost(planningCosts?.runningCostEstimate,new Date(end-900000).toISOString(),now()):null;
+      return exit!==null&&cost!==null&&limits.maxSpendCents-spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
+    }
     function expire(){const at=now();if((active(state)||recoveryPending)&&lastClock!==null&&at<lastClock)void stop('paused','clock_changed');
       lastClock=at;if((active(state)||recoveryPending)&&deadline!==null&&at>=deadline)void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,recoveryPending,cycleLimit,remainingCycles,limits:clone(limits),spentCents,automatic:automatic.status()};}
     async function stop(next='stopped',why='user_stopped'){
-      const token=++generation;state=next;reason=why;recoveryPending=false;automatic.disarm(why);if(next==='completed')remainingCycles=0;
+      const token=++generation;state=next;reason=why;recoveryPending=false;automatic.disarm(why);if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
       try{await Promise.all([controlProvider({action:'stop'}),pauseActions()]);}catch{if(token===generation){state='paused';reason='stop_unconfirmed';}}
       return status();
     }
@@ -34,6 +41,7 @@
       anchor=session.anchorStart;deadline=cycleLimit===0?null:Date.parse(session.deadline);
       if(cycleLimit>0&&(!Number.isFinite(deadline)||session.limit!==cycleLimit)){void stop('paused','countdown_unverified');return false;}
       remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((now()-start)/900000));
+      planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
     function start(options){
@@ -44,7 +52,7 @@
       const keepSession=state==='running',token=++generation;
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
       state='starting';reason=null;remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
-      if(!keepSession){spentCents=0;anchor=null;deadline=null;}
+      if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;}
       automatic.disarm('mode_changed');
       const valid=()=>token===generation;
       const task=(async()=>{
@@ -86,6 +94,7 @@
         if(!accept(provider))return status();
         const auto=automatic.status();
         if(acquisitionWaiting){state='paused';recoveryPending=true;reason='source_recovery_wait';automatic.pauseRecovery?.();return status();}
+        if(mode==='auto'&&auto.state==='completed'&&auto.reason==='spending_limit_reached')return stop('completed','spending_limit_reached');
         if(mode==='auto'&&!['armed','submitting'].includes(auto.state)&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
         if(mode==='auto'&&auto.recoveryPending){state='paused';recoveryPending=true;reason='source_recovery_wait';return status();}
         if(provider.safety?.ready!==true&&!provider.safety?.boundaryGrace&&!acquisitionWaiting)return stop('paused','source_or_safety_paused');
@@ -97,7 +106,7 @@
     }
     function check(proposal){
       expire();if(!started)return null;
-      if(state!=='running')return state==='completed'?'countdown_complete':'workflow_not_running';
+      if(state!=='running')return state==='completed'?reason==='spending_limit_reached'?reason:'countdown_complete':'workflow_not_running';
       if(acquisitionWaiting)return 'source_recovery_wait';
       if(!proposal||!['BUY','BUY_MORE','CLOSE'].includes(proposal.action)||typeof proposal.roundKey!=='string'
         ||!Number.isSafeInteger(proposal.quantity)||proposal.quantity<1)return 'workflow_action_unverified';
@@ -117,7 +126,7 @@
       spentCents+=expense;if(close){slot.close=true;slot.exitReserveCents=Math.max(0,slot.exitReserveCents-fees);}else{slot.entry=true;slot.entryContracts+=review.quantity;slot.exitReserveCents+=2*review.quantity;slot.runningCostCharged=true;}
       return null;
     }
-    async function observePrivate(snapshot,roundEnd,order,observation){
+    async function observePrivate(snapshot,roundEnd,order,observation,{allowBudgetComplete=true}={}){
       if(state!=='running'||snapshot?.orders?.state!=='known')return;
       const key=snapshot.binding?.roundKey;if(typeof key!=='string')return;
       if(snapshot.position?.state==='held'&&Number.isSafeInteger(snapshot.position.quantity)&&snapshot.position.quantity>0){
@@ -125,10 +134,17 @@
       }
       if(snapshot?.position?.state!=='none')return;
       if(['submissionPendingQuantity','pendingEntryQuantity','pendingCloseQuantity'].some(key=>snapshot.orders[key]!==0))return;
-      const slot=cycles.get(key);if(!slot?.entry||!slot.close||waitedRound===key)return;
-      const end=Date.parse(roundEnd);if(!Number.isFinite(end)||now()>=end)return;
+      const at=Date.parse(snapshot.observedAt),binding=bindingKey(snapshot.binding),end=Date.parse(roundEnd),slot=cycles.get(key);
+      const current=binding&&Number.isFinite(at)&&now()>=at&&now()-at<5000&&Number.isFinite(end)&&now()<end&&now()>=end-900000
+        &&observation?.roundKey===key&&observation?.sourceUrl===snapshot.binding.sourceUrl&&observation?.window?.end===roundEnd;
+      const exhausted=budgetComplete(roundEnd);
+      if(allowBudgetComplete&&exhausted&&current&&!snapshot.previousRounds?.length
+        &&['IDLE','PAUSED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(order?.kind)
+        &&(!slot?.entry||slot.close||order.kind==='SETTLED'))return stop('completed','spending_limit_reached');
+      if(exhausted)return;
+      if(!slot?.entry||!slot.close||waitedRound===key)return;
+      if(!Number.isFinite(end)||now()>=end)return;
       if(observation?.roundKey!==key||observation?.sourceUrl!==snapshot.binding?.sourceUrl||observation?.window?.end!==roundEnd)return;
-      const at=Date.parse(snapshot.observedAt),binding=bindingKey(snapshot.binding);
       if(!binding||!Number.isFinite(at)||now()<at||now()-at>=5000||order?.kind!=='FILLED'
         ||order.result?.status!=='FILLED'||order.result.action!=='CLOSE'||typeof order.result.id!=='string'||!order.result.id)return;
       const token=generation;

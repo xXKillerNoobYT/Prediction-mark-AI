@@ -89,6 +89,10 @@ async function automaticContext(statusOnly=false){
 }
 const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,
   onComplete:async()=>{
+    if(autoSession?.status().reason==='spending_limit_reached'&&workflow?.status().state!=='stopped'){
+      if(workflow.status().state!=='completed')await workflow.stop('completed','spending_limit_reached');
+      return;
+    }
     await fetch('http://127.0.0.1:8765/provider/control',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
       credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000),body:JSON.stringify({action:'stop',commandId:Date.now()+1})});
   },
@@ -736,7 +740,7 @@ function requestPrivate(message){
       const retained=retainPrivateReply(value,record.commandId);
       if(retained?.snapshot){
         void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
-        void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation)).catch(()=>{});
+        void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});
       }
       reply(retained);
     }).finally(()=>privateRequests.delete(record));
