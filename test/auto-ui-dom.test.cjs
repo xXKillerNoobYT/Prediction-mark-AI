@@ -39,3 +39,40 @@ test('workflow header controls and labeled run defaults fit sidebar and settings
     }
   }finally{await browser.close();}
 });
+
+test('expanded populated research tables scroll within the panel without widening cards or scenario controls',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    for(const file of ['popup.html','sidepanel.html'])for(const width of [350,700]){
+      const page=await browser.newPage({viewport:{width,height:900}});await page.route('**/*',route=>route.abort());
+      const html=fs.readFileSync(path.join(__dirname,'../extension',file),'utf8').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'');
+      await page.setContent(html);await page.addStyleTag({content:fs.readFileSync(path.join(__dirname,'../extension/popup.css'),'utf8')});
+      const result=await page.evaluate(()=>{
+        const research=document.getElementById('shadowResearch');research.open=true;
+        for(const details of research.querySelectorAll('details'))details.open=true;
+        const rows=document.getElementById('researchBudgetRows');
+        for(let i=1;i<=100;i++){
+          const tr=document.createElement('tr');
+          for(const value of ['$'+i+'.00','1–200','$23.00','$22.80','$48.50','$97.00']){const td=document.createElement('td');td.textContent=value;tr.appendChild(td);}
+          rows.appendChild(tr);
+        }
+        const bounds=node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right,width:r.width};};
+        const scroll=research.querySelector('.research-table-scroll'),table=scroll.querySelector('table');scroll.scrollLeft=100;
+        return {panel:bounds(document.querySelector('main.panel')),card:bounds(research.closest('.signal-card')),research:bounds(research),
+          nodes:[...research.querySelectorAll('.research-detail,.research-fields,.research-fields label,input,select,button,.research-table-scroll')]
+            .map(node=>({id:node.id||node.className,...bounds(node)})),rowCount:rows.children.length,columnCount:rows.children[0].children.length,
+          scroll:{...bounds(scroll),clientWidth:scroll.clientWidth,scrollWidth:scroll.scrollWidth,left:scroll.scrollLeft},tableWidth:table.getBoundingClientRect().width};
+      });
+      assert.equal(result.rowCount,100);assert.equal(result.columnCount,6);
+      for(const [label,box]of [['card',result.card],['research',result.research],...result.nodes.map(node=>[node.id,node])]){
+        assert.ok(box.width>0,`${file} ${width} ${label} is expanded`);
+        assert.ok(box.left>=result.panel.left-1&&box.right<=result.panel.right+1,
+          `${file} ${width} ${label} ${box.left}..${box.right} stays inside panel ${result.panel.left}..${result.panel.right}`);
+      }
+      assert.ok(result.scroll.scrollWidth>result.scroll.clientWidth,`${file} ${width} table overflow belongs to its scroll region`);
+      assert.ok(result.scroll.left>0,`${file} ${width} table can scroll horizontally`);
+      assert.ok(result.tableWidth>result.scroll.clientWidth);
+      await page.close();
+    }
+  }finally{await browser.close();}
+});

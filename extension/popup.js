@@ -6,6 +6,8 @@ if (globalThis.chrome?.storage) {
   let companionReachability = 'checking';
   let companionCheckedAt = null;
   let shadowStatus=null,shadowCheckedAt=-Infinity,shadowBusy=false;
+  let researchStatus=null,researchCheckedAt=-Infinity,researchBusy=false,researchFreezeBusy=false;
+  let researchBudgetCache=null,researchBudgetKey=null,researchBudgetHistoryAt=-Infinity,researchTableKey=null;
   let refreshing = false;
   let activating = false;
   let exporting = false;
@@ -96,8 +98,176 @@ if (globalThis.chrome?.storage) {
       if(!response.ok)throw Error('unavailable');
       const value=await response.json();
       shadowStatus=value?.version===1&&value.mode==='shadow'?value:null;
-    }catch{shadowStatus=null;}
-    finally{shadowCheckedAt=Date.now();shadowBusy=false;renderShadow();}
+      if(value?.research!==undefined)acceptResearch(value.research);else await refreshResearch();
+    }catch{shadowStatus=null;researchStatus=null;researchCheckedAt=Date.now();}
+    finally{shadowCheckedAt=Date.now();shadowBusy=false;renderShadow();renderResearch();}
+  }
+  const researchMoney=value=>Number.isFinite(value)&&Math.abs(value)<=1e12?`${value<0?'-':''}$${(Math.abs(value)/100).toFixed(2)}`:'Unknown';
+  const researchCount=value=>Number.isSafeInteger(value)&&value>=0&&value<=1e9?String(value):'Unknown';
+  const researchCents=value=>Number.isFinite(value)&&Math.abs(value)<=1e9?`${Number(value.toFixed(4))}¢`:'Unknown';
+  function researchPreferences(value=state.researchPreferences){
+    const number=x=>Number.isFinite(x)&&x>=0&&x<=100?x:null;
+    return {feeMode:['unknown','non_gold_kalshi','gold_kalshi','declared'].includes(value?.feeMode)?value.feeMode:'unknown',
+      openingFeeCents:number(value?.openingFeeCents),closingFeeCents:number(value?.closingFeeCents),settlementFeeCents:number(value?.settlementFeeCents),
+      side:['YES','NO'].includes(value?.side)?value.side:'YES',targetPriceCents:number(value?.targetPriceCents),stopPriceCents:number(value?.stopPriceCents)};
+  }
+  function researchFeeScenario(preferences){
+    if(preferences.feeMode==='unknown')return null;
+    const fees={settlementFeeCentsPerContract:preferences.settlementFeeCents};
+    if(preferences.feeMode==='declared')Object.assign(fees,{openingFeeCentsPerContract:preferences.openingFeeCents,closingFeeCentsPerContract:preferences.closingFeeCents});
+    else fees.schedule={tier:preferences.feeMode==='gold_kalshi'?'gold':'non_gold',venue:'kalshi'};
+    return fees;
+  }
+  function researchFresh(){
+    const age=Date.now()-Date.parse(researchStatus?.asOf);
+    return researchStatus?.schemaVersion==='research-panel/v1'&&researchStatus.status==='ready'
+      &&Number.isFinite(age)&&age>=0&&age<15000&&Date.now()>=researchCheckedAt&&Date.now()-researchCheckedAt<15000;
+  }
+  function acceptResearch(value){
+    researchStatus=value?.schemaVersion==='research-panel/v1'&&['ready','unavailable'].includes(value.status)?value:null;
+    researchCheckedAt=Date.now();
+  }
+  async function refreshResearch(){
+    if(!byId('researchStatus')||researchBusy||Date.now()>=researchCheckedAt&&Date.now()-researchCheckedAt<5000)return;
+    researchBusy=true;
+    try{const response=await fetch('http://127.0.0.1:8765/research',{method:'GET',cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+      if(!response.ok)throw Error();acceptResearch(await response.json());
+    }catch{researchStatus=null;researchCheckedAt=Date.now();}
+    finally{researchBusy=false;renderResearch();}
+  }
+  function researchEvaluation(){
+    const value=researchFresh()?researchStatus.evaluation:null;
+    return value?.schemaVersion==='research-evaluation/v1'&&value.mode==='shadow-research'&&value.profitabilityVerified===false
+      &&['recording','completed','closed'].includes(value.basis?.sourceStatus)?value:null;
+  }
+  function researchBudgetResult(evaluation,fees){
+    if(evaluation?.coverage?.tenAllInCycleComplete!==true||!evaluation.budgetHistory||!fees||!globalThis.ResearchReview)return null;
+    const h=evaluation.budgetHistory,at=Date.parse(h.asOf);
+    if(!Number.isFinite(at)||at>Date.now()||!Array.isArray(h.cycles)||h.cycles.length>100)return null;
+    // History and explicit public fee assumptions only; no native/account data.
+    const key=JSON.stringify({schemaVersion:h.schemaVersion,sourceMode:h.sourceMode,minimumCycles:h.minimumCycles,
+      actualExecutionVerified:h.actualExecutionVerified,feeScenario:fees,cycles:h.cycles});
+    if(key===researchBudgetKey&&researchBudgetCache&&at>=researchBudgetHistoryAt)return researchBudgetCache;
+    try{const result=ResearchReview.budgetComparison({history:h,feeScenario:fees},Date.now());
+      researchBudgetKey=key;researchBudgetCache=result;researchBudgetHistoryAt=at;return result;
+    }catch{researchBudgetKey=null;researchBudgetCache=null;researchBudgetHistoryAt=-Infinity;return null;}
+  }
+  function renderResearchBudget(result,available){
+    const valid=available&&result?.status==='conditional_replay'&&result.profitabilityVerified===false
+      &&Array.isArray(result.perRoundBudgets)&&result.perRoundBudgets.length===100;
+    setText('researchBudgetStatus',valid?'Conditional per-round entry-stake replay at the selected fees. The starting pool is separate. Larger fills, prices and payout timing are not verified.'
+      :'Unavailable: ten complete consecutive cycles and an explicit quantity-aware fee scenario are required. Eight cycles are a functional test only.');
+    setText('researchBudgetMinimum',valid&&Number.isFinite(result.minimumPerRoundBudgetCoverJevCents)
+      ?`Lowest tested per-round entry budget covering planned Jev expense: ${researchMoney(result.minimumPerRoundBudgetCoverJevCents)}. Conditional starting pool ${researchMoney(result.minimumPerRoundStartingPoolCoverJevCents)}; without reusing earlier credits ${researchMoney(result.minimumPerRoundNoCreditReusePoolCoverJevCents)}. Cash timing is unverified. This is not a safe bankroll.`
+      :valid?'No tested per-round level covers the planned Jev expense with positive trading profit.':'Minimum per-round stake and starting pool unknown. Live order limits are separate.');
+    const table=byId('researchBudgetRows');if(!table?.replaceChildren)return;
+    const key=valid?JSON.stringify(result.perRoundBudgets):'unavailable';if(key===researchTableKey)return;researchTableKey=key;
+    table.replaceChildren();
+    for(let i=0;i<100;i++){
+      const row=valid?result.perRoundBudgets[i]:null,verified=row?.budgetCents===(i+1)*100&&row.status==='conditional_replay';
+      const range=row?.quantityRange,knownRange=Number.isSafeInteger(range?.minimum)&&range.minimum>=0
+        &&Number.isSafeInteger(range.maximum)&&range.maximum>=range.minimum&&range.maximum<=1000000;
+      const contracts=knownRange?(range.minimum===range.maximum?researchCount(range.minimum):`${range.minimum}–${range.maximum}`):'—';
+      const tr=document.createElement('tr');
+      for(const value of [researchMoney((i+1)*100),verified?contracts:'—',
+        verified?researchMoney(row.netTradingPnlCents):'Unknown',verified?researchMoney(row.netAfterJevCents):'Unknown',
+        verified?researchMoney(row.minimumStartingTradingCapitalCents):'Unknown',verified?researchMoney(row.noCreditReuseCapitalCents):'Unknown']){
+        const td=document.createElement('td');td.textContent=value;tr.appendChild(td);
+      }table.appendChild(tr);
+    }
+  }
+  function researchBillingText(billing){
+    const unavailable='Provider billing comparison unavailable. Planned development expense is separate from an actual provider bill.';
+    if(billing?.schemaVersion!=='key-cost-study/v1')return unavailable;
+    const unknown='Current run cost: Unknown. Planned development expense is separate from an actual provider bill.';
+    if(billing.state==='invalidated')return `Previous cost study invalidated${billing.reason==='key_changed'?' after a key change':''}. ${unknown}`;
+    const progress={idle:'Provider cost study has not started',capturing_start:'Provider billing baseline pending',
+      recording:billing.reason==='baseline_unavailable'?'Provider cost study recording; baseline unavailable':'Provider cost study recording',
+      capturing_end:'Provider billing end comparison pending'};
+    if(progress[billing.state])return `${progress[billing.state]}; billing evidence is incomplete. ${unknown}`;
+    if(billing.state!=='completed')return unavailable;
+    if(billing.chargesMayBePending!==false||billing.reason==='charges_may_be_pending')return `Cost study completed with incomplete billing; charges may be pending. ${unknown}`;
+    const amount=value=>Number.isFinite(value)&&value>=0&&value<1e6;
+    let missing=null;
+    if(billing.start?.status!=='known'||!amount(billing.start.usageDollars))missing='baseline unavailable';
+    else if(billing.end?.status!=='known'||!amount(billing.end.usageDollars))missing='end usage unavailable';
+    else if(!Number.isSafeInteger(billing.requestDelta)||billing.requestDelta<0)missing='request totals unavailable';
+    else if(!amount(billing.reportedCostDeltaDollars))missing='provider cost totals unavailable';
+    else if(billing.keyUsageDeltaObserved!==true||!amount(billing.keyUsageDeltaDollars)
+      ||Math.abs(billing.end.usageDollars-billing.start.usageDollars-billing.keyUsageDeltaDollars)>=.000001)missing='whole-key usage change unverified';
+    if(missing)return `Cost study completed with incomplete billing; ${missing}. ${unknown}`;
+    const dollars=value=>'$'+value.toFixed(6);
+    const reconciled=billing.reconciled===true&&Math.abs(billing.keyUsageDeltaDollars-billing.reportedCostDeltaDollars)<.000001;
+    return `Completed cost-study observations. Provider-reported development spend: ${dollars(billing.reportedCostDeltaDollars)}; requests ${researchCount(billing.requestDelta)}. Whole-key usage change ${dollars(billing.keyUsageDeltaDollars)} (observed). Start ${dollars(billing.start.usageDollars)}; end ${dollars(billing.end.usageDollars)}. ${reconciled?'Reported spend matches the observed whole-key change; attribution remains unverified.':'Reported spend and whole-key change are not reconciled.'} Key-wide usage is unattributed and can include other calls. Billing is not verified.`;
+  }
+  function renderResearch(){
+    if(!byId('researchStatus'))return;
+    const current=researchFresh(),evaluation=researchEvaluation(),performance=evaluation?.performance,coverage=evaluation?.coverage;
+    setText('researchStatus',!current?'Research unavailable or stale · no current result claim':!evaluation?'Research ready · complete evaluation history unavailable'
+      :coverage?.tenTradingCycleComplete===true?'Ten-cycle trading-fee accounting complete · simulation only':'Research sample incomplete · simulation only');
+    setText('researchTradingNet',`Trading profit after fees: ${researchMoney(performance?.trading?.netCents)}`);
+    setText('researchJevExpense',`Jev development expense (planned): ${researchMoney(performance?.jev?.planningExpenseCents)}`);
+    setText('researchAllInNet',`Combined result after planned Jev: ${researchMoney(performance?.allIn?.netCents)}`);
+    const preferences=researchPreferences(),fees=researchFeeScenario(preferences);
+    for(const [id,value]of [['researchScenarioSide',preferences.side],['researchFeeMode',preferences.feeMode],['researchOpenFee',preferences.openingFeeCents??''],
+      ['researchCloseFee',preferences.closingFeeCents??''],['researchSettlementFee',preferences.settlementFeeCents??''],['researchTarget',preferences.targetPriceCents??''],['researchStop',preferences.stopPriceCents??'']])hydrate(id,value);
+    for(const id of ['researchOpenFee','researchCloseFee'])if(byId(id))byId(id).disabled=preferences.feeMode!=='declared';
+    let plan=null;
+    if(current&&globalThis.ResearchReview&&providerReachable&&Date.now()>=providerCheckedAt&&Date.now()-providerCheckedAt<3000){
+      const cost=providerStatus?.runningCostEstimate,start=state.observation?.window?.start,
+        value=Number.isFinite(cost?.value)&&cost.value>=0&&['assumed','calculated'].includes(cost.status)
+          &&cost.roundStart===start&&Date.parse(cost.asOf)>=Date.parse(start)&&Date.parse(cost.asOf)<=Date.now()?cost.value:null;
+      try{plan=ResearchReview.buildReview({observation:state.observation,spot:state.spot,forecast:providerStatus?.lastForecast,
+        decisionMath:providerStatus?.decisionMath,proposals:actionProposals(),privateFacts:privateSnapshot,
+        assumptions:{fees:fees||{},jevExpenseCents:value,sides:{[preferences.side]:{targetPriceCents:preferences.targetPriceCents,stopPriceCents:preferences.stopPriceCents}}}},Date.now());
+        if(plan.status!=='ready_for_review')plan=null;
+      }catch{plan=null;}
+    }
+    const side=plan?.sides?.[preferences.side];
+    const feeLabel={verified_native_review:'verified current Robinhood review',official_schedule_explicit_tier_and_venue:'chosen tier/venue schedule',declared_per_contract_assumption:'declared assumption',unknown:'unknown'};
+    setText('researchEntryPlan',side?`${preferences.side}: proposed bid ${researchCents(side.entryPriceCents)} × ${researchCount(side.quantity)}. Entry cash ${researchMoney(side.risk?.minimumEntryCapitalCents)}. Fee basis: ${feeLabel[side.holdToSettlement?.entryFee?.source]||'unknown'}. Conditional hold-to-settlement trading value ${researchMoney(side.holdToSettlement?.netTradingPnlCents)}.`:'Current entry plan unavailable. Fresh paired prices and the current Jev forecast are required.');
+    setText('researchExitPlan',side?`Current bid close comparison ${researchCents(side.currentClose?.priceCents)}; trading result ${researchMoney(side.currentClose?.netTradingPnlCents)}. Proposed target ${researchCents(side.executedTarget?.priceCents)} (${researchMoney(side.executedTarget?.netTradingPnlCents)}); stop ${researchCents(side.executedStop?.priceCents)} (${researchMoney(side.executedStop?.netTradingPnlCents)}). Neither exit executing leaves settlement exposure. Fill and path probabilities are unknown.`:'Future exit execution and settlement economics unknown.');
+    setText('researchRisk',side?`Planned stop loss ${researchMoney(side.risk?.plannedStopLossCents)}. Maximum settlement loss ${researchMoney(side.risk?.maximumSettlementLossCents)}; configured-path loss ${researchMoney(side.risk?.maximumConfiguredPlanLossCents)}. Exit-fee reserve ${researchMoney(side.risk?.exitFeeReserveCents)}. Loss bounds depend on the stated fees; stops are not guaranteed.`:'Planned loss, maximum loss and exit-fee reserve unknown.');
+    setText('researchInvalidation',plan?`Plan expires ${plan.expiresAt}. A changed contract, price, forecast, fee basis or stale source invalidates it. The horizon ends at ${plan.binding?.window?.end}.`:'Entry horizon and invalidation await current evidence.');
+    const fact=plan?.challenge?.items?.find(row=>row.code==='time_and_swing')?.fact;
+    setText('researchChallenge',plan?`Deterministic opposing case: the other side can win; a cheap bid can fill after the outlook worsens or never fill. BTC context differs from the settlement average. ${fact?`Time remaining ${researchCount(Number.isFinite(fact.secondsToCutoff)?Math.floor(fact.secondsToCutoff):null)}s; movement coverage ${researchCount(Number.isFinite(fact.coveredSeconds)?Math.floor(fact.coveredSeconds):null)}s.`:'Measured swing coverage unknown.'} WAIT remains an option. This is a factual stress review, not another independent model opinion.`:'Opposing-case and movement review unavailable. WAIT remains an option.');
+    const counts=performance?.counts,trading=performance?.trading;
+    setText('researchMetrics',`Cycles ${researchCount(coverage?.calendarCycles)}; completed hypothetical trades ${researchCount(counts?.completedTrades)}; losing trades ${researchCount(trading?.losingTrades)}; unfilled ${researchCount(counts?.unfilledCycles)}; skipped ${researchCount(counts?.skippedCycles)}; unknown ${researchCount(counts?.unknownTradingCycles)}. Missing cycles ${researchCount(counts?.missingCycles)}; rejected data ${researchCount(evaluation?.rejected?.rounds)}. Drawdown ${researchMoney(trading?.maxDrawdownCents)}; profit standard deviation ${researchMoney(trading?.profitStdDevCentsPerCycle)} per cycle.`);
+    const excursions=Array.isArray(evaluation?.excursions)?evaluation.excursions.slice(0,128):[],adverse=excursions.map(row=>row?.maximumAdverseCents).filter(Number.isFinite),favorable=excursions.map(row=>row?.maximumFavorableCents).filter(Number.isFinite);
+    setText('researchExcursions',`Observed bid excursion bounds: adverse ${researchCents(adverse.length?Math.max(...adverse):null)}, favorable ${researchCents(favorable.length?Math.max(...favorable):null)}. Sampled bounds are not continuous coverage or verified fills.`);
+    setText('researchBenchmarks',`Same-original-entry hold comparison ${researchMoney(evaluation?.comparators?.holdSameOriginalEntry?.netCents)}; no-trade with the same planned Jev expense ${researchMoney(evaluation?.comparators?.noTradeSameJevCost?.netCents)}. These comparison totals include planned development expense; neither proves incremental Jev skill.`);
+    const retention=current?researchStatus.markRetention:null;
+    setText('researchMarkRetention',`Retained public marks ${researchCount(retention?.count)} / ${researchCount(retention?.limit)}; trimmed ${researchCount(retention?.trimmed)}. Continuous market coverage is not established by a retained mark count.`);
+    const study=current?researchStatus.study:null,manifest=study?.record?.manifest,protocolChanged=study?.status==='protocol_changed',
+      studyCoverage=protocolChanged?null:study?.evaluation?.coverage;
+    const studyLabels={not_frozen:'No frozen study',waiting:'Frozen study waiting for the next quarter',collecting:'Frozen study collecting evidence',completed:'Declared study clock completed',
+      protocol_changed:study?.reason==='frozen_protocol_does_not_match_current_runtime'?'Frozen study no longer matches current runtime or cost assumptions':'Frozen study protocol changed',unavailable:'Study unavailable'};
+    setText('researchStudyStatus',`${studyLabels[study?.status]||'Study status unknown'}.${typeof manifest?.evaluationStart==='string'&&typeof manifest?.evaluationEnd==='string'?` Window ${manifest.evaluationStart.slice(0,40)} to ${manifest.evaluationEnd.slice(0,40)}.`:''} ${protocolChanged?'Original protocol retained; evaluation unavailable.':studyCoverage?.tenTradingCycleComplete===true?'Ten complete trading-fee cycles recorded.':'Complete ten-cycle evidence is not established.'} Calibration and profitability remain unverified.`);
+    if(byId('researchFreezeStudy'))byId('researchFreezeStudy').disabled=researchFreezeBusy||!current;
+    const billing=providerReachable&&Date.now()>=providerCheckedAt&&Date.now()-providerCheckedAt<3000?providerStatus?.costStudy:null;
+    setText('researchBillingStudy',researchBillingText(billing));
+    renderResearchBudget(researchBudgetResult(evaluation,fees),current);
+  }
+  async function applyResearchScenario(){
+    const number=id=>{const text=String(byId(id)?.value??'').trim();if(!text)return null;const value=Number(text);if(!Number.isFinite(value)||value<0||value>100)throw Error();return value;};
+    try{const draft={feeMode:byId('researchFeeMode')?.value,side:byId('researchScenarioSide')?.value,
+      openingFeeCents:number('researchOpenFee'),closingFeeCents:number('researchCloseFee'),settlementFeeCents:number('researchSettlementFee'),
+      targetPriceCents:number('researchTarget'),stopPriceCents:number('researchStop')};
+      const preferences=researchPreferences(draft);
+      await chrome.storage.local.set({researchPreferences:preferences});
+      for(const id of ['researchFeeMode','researchScenarioSide','researchOpenFee','researchCloseFee','researchSettlementFee','researchTarget','researchStop'])dirtyInputs.delete(id);
+      setText('researchScenarioStatus','Research scenario applied. Unknown values remain unknown.');renderResearch();
+    }catch{setText('researchScenarioStatus','Use a blank value or a number from 0 to 100 cents.');}
+  }
+  async function freezeResearchStudy(){
+    if(researchFreezeBusy||!researchFresh())return;researchFreezeBusy=true;renderResearch();
+    setText('researchStudyResult','Freezing the next ten-cycle comparison…');
+    try{const response=await fetch('http://127.0.0.1:8765/research/study',{method:'POST',cache:'no-store',credentials:'omit',redirect:'error',
+      headers:{'Content-Type':'application/json','X-Market-Observer':'1'},body:JSON.stringify({action:'freeze'}),signal:AbortSignal.timeout(3000)});
+      if(!response.ok)throw Error();const value=await response.json();if(!['frozen','already_frozen'].includes(value.status)||value.research?.schemaVersion!=='research-panel/v1')throw Error();
+      acceptResearch(value.research);setText('researchStudyResult',value.status==='already_frozen'?'The existing study remains frozen.':'Study frozen for the next ten quarter-hour cycles. Jev and trading were not started.');
+    }catch{researchStatus=null;researchCheckedAt=Date.now();setText('researchStudyResult','Study freeze unconfirmed. Refresh research before trying again.');}
+    finally{researchFreezeBusy=false;renderResearch();}
   }
   function hydrate(id, value, checkbox = false) {
     const element = byId(id);
@@ -189,7 +359,8 @@ if (globalThis.chrome?.storage) {
         &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryStatus,privateContext:privateSnapshot,
       tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:actionThreshold(),
       orderSizing:state.orderSizing,
-      sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null},Date.now());
+      sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null,
+      runningCostEstimate:providerStatus?.runningCostEstimate,settlementFeeCents:providerStatus?.settings?.decisionCosts?.settlementFeeCents},Date.now());
   }
   function renderDecisionMath(){
     const math=providerStatus?.decisionMath,age=Date.now()-Date.parse(math?.asOf);
@@ -317,6 +488,7 @@ if (globalThis.chrome?.storage) {
   function render() {
     renderAutomation();
     renderShadow();
+    renderResearch();
     setText('primarySignalLabel','Jev research signal');
     let observation = null;
     try {
@@ -683,7 +855,9 @@ if (globalThis.chrome?.storage) {
     if(byId('workflowCycleField'))byId('workflowCycleField').hidden=cycleLimit===0;
     if(byId('workflowCycles'))byId('workflowCycles').disabled=workflowBusy||active;
     const wait=workflowStatus.reason==='pending_next_cycle'||workflowStatus.automatic?.reason==='pending_next_cycle';
-    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running`:workflowStatus.state==='completed'?'Countdown complete. Jev and order actions stopped':`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
+    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running`:workflowStatus.state==='completed'
+      ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
+      :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
     setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
     setText('workflowHelp',mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
     setText('workflowStart',recovering?'Recovering…':active?'Running':`Start ${mode==='auto'?'Auto':'Manual'}`);
@@ -885,7 +1059,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences']).then(value => {
     state = value;
     stateLoaded=true;
     render();
@@ -903,6 +1077,12 @@ if (globalThis.chrome?.storage) {
   void refreshCompanion();
   void refreshWorkflow();
   void refreshShadow();
+
+  for(const id of ['researchFeeMode','researchScenarioSide','researchOpenFee','researchCloseFee','researchSettlementFee','researchTarget','researchStop']){
+    on(id,'input',()=>dirtyInputs.add(id));on(id,'change',()=>dirtyInputs.add(id));
+  }
+  on('researchScenarioSave','click',applyResearchScenario);
+  on('researchFreezeStudy','click',freezeResearchStudy);
 
   for (const id of ['interval','providerInterval','roundLimit','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold','liveSyncEnabled','strengthThreshold','sizingMode','manualContracts','autoBudget','autoMaxContracts','autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','workflowCycles']) {
     on(id,'input',()=>dirtyInputs.add(id));

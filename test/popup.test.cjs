@@ -36,6 +36,8 @@ async function harness(options = {}) {
       removeAttribute(name){delete this.attributes[name];},
       click() { return this.handlers.click?.(); }});
   }
+  const budgetTable=elements.get('researchBudgetRows');if(budgetTable){budgetTable.children=[];
+    budgetTable.appendChild=function(value){this.children.push(value);};budgetTable.replaceChildren=function(){this.children=[];};}
   const state = {eventTabId:1,collectorCommandId:1,collectorReadyCommandId:1,...options.state};
   if(state.observation&&!Object.hasOwn(options.state||{},'observationBinding')&&state.collectorReadyCommandId===state.collectorCommandId){
     const current=PublicRecords.sanitizeObservation(state.observation);
@@ -43,7 +45,8 @@ async function harness(options = {}) {
   }
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
-  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[];
+  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[],researchReads=[],researchWrites=[];
+  let budgetCalculations=0;
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
   let automaticStatus={state:'disarmed',reason:null,canArm:false,limits:null,progress:null,...options.automaticStatus};
@@ -126,6 +129,15 @@ async function harness(options = {}) {
     },
   };
   const fetch = async (url, config = {}) => {
+    if(url.endsWith('/research/study')){
+      researchWrites.push({url,...config,body:JSON.parse(config.body)});
+      if(options.failedResearchFreeze)throw Error('fixture freeze unavailable');
+      return new Response(JSON.stringify(options.researchFreezeResult||{status:'frozen',research:options.researchStatus}));
+    }
+    if(url.endsWith('/research')){
+      researchReads.push(config);if(options.offlineResearch)throw Error('fixture research unavailable');
+      return new Response(JSON.stringify(options.researchStatus||{}));
+    }
     if(url.endsWith('/shadow')){
       shadowReads.push(config);
       if(options.offlineShadow)throw Error('offline shadow');
@@ -184,11 +196,13 @@ async function harness(options = {}) {
   };
   class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){return now;} }
   const context = {
-    Market, PublicRecords, ExportData, Estimates, OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?require('../extension/proposals.js'):undefined,chrome, fetch, Blob, AbortSignal, Date:ClockDate,
+    Market, PublicRecords, ExportData, Estimates, OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?require('../extension/proposals.js'):undefined,
+    ResearchReview:{...require('../extension/research-review.js'),budgetComparison(...args){budgetCalculations++;return require('../extension/research-review.js').budgetComparison(...args);}},chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
       visibilityState:'visible',
       getElementById(id) { return elements.get(id) || null; },
       createElement(tag) {
+        if(['tr','td'].includes(tag))return {tagName:tag.toUpperCase(),textContent:'',children:[],appendChild(value){this.children.push(value);}};
         assert.equal(tag, 'a');
         return {click() { downloads.push({name:this.download, blob:blobs.get(this.href)}); }, remove() {}};
       },
@@ -201,7 +215,8 @@ async function harness(options = {}) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,researchReads,researchWrites,
+    budgetCalculations:()=>budgetCalculations,updateResearch(value){options.researchStatus=value;},
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
     updateAutomatic(value){automaticStatus={...automaticStatus,...value};},
     updateWorkflow(value){workflowStatus={...workflowStatus,...value};},
@@ -1452,6 +1467,203 @@ test('Start submits the same Manual or Auto mode displayed despite conflicting s
     const f=await harness({settings:true,state:{workflowPreferences:{mode:savedMode,cycleLimit:0}},workflowStatus:{state:'stopped',mode:runtimeMode}});
     assert.equal(f.elements.get('workflowStart').textContent,label);
     await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,runtimeMode);
+  }
+});
+
+function researchFixture(at=Date.parse('2026-11-14T23:34:00Z')){
+  const stamp=value=>new Date(value).toISOString(),end=Math.floor(at/900000)*900000;
+  const budgetHistory={schemaVersion:'research-history/v1',asOf:stamp(at),sourceMode:'shadow_reference',minimumCycles:10,feeScenario:null,
+    cycles:Array.from({length:10},(_,i)=>{const start=end-(10-i)*900000;return {roundId:'ui-record-'+i,start:stamp(start),end:stamp(start+900000),
+      coverageComplete:true,referenceQuantity:1,modeledFill:true,filled:true,entry:{side:'YES',priceCents:45,at:stamp(start+1000),priceObservedAt:stamp(start+500)},
+      exit:null,settlement:{winner:i<4?'NO':'YES',observedAt:stamp(start+901000)},jevExpenseCents:2};})};
+  return {schemaVersion:'research-panel/v1',asOf:stamp(at),status:'ready',reason:null,plans:[],review:null,budgets:null,
+    evaluation:{schemaVersion:'research-evaluation/v1',mode:'shadow-research',asOf:stamp(at),profitabilityVerified:false,basis:{sourceStatus:'completed',actualAccountPnl:'unknown'},
+      coverage:{calendarCycles:10,tenTradingCycleComplete:true,tenAllInCycleComplete:true,coverageComplete:true},budgetHistory,
+      performance:{trading:{netCents:110,losingTrades:4,maxDrawdownCents:196,profitStdDevCentsPerCycle:52},jev:{planningExpenseCents:20},allIn:{netCents:90},
+        counts:{completedTrades:10,unfilledCycles:0,skippedCycles:0,unknownTradingCycles:0,missingCycles:0}},rejected:{rounds:0},
+      excursions:[{maximumAdverseCents:8,maximumFavorableCents:22}],comparators:{holdSameOriginalEntry:{netCents:90},noTradeSameJevCost:{netCents:-20}}},
+    study:{status:'not_frozen',record:null,evaluation:null},markRetention:{count:20,limit:4096,trimmed:0,continuous:false}};
+}
+
+test('research renders trading profit development expense and combined result separately without financial activation',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),f=await harness({panel:true,now:at,researchStatus:researchFixture(at)});await f.flush();
+  assert.equal(f.elements.get('researchTradingNet').textContent,'Trading profit after fees: $1.10');
+  assert.equal(f.elements.get('researchJevExpense').textContent,'Jev development expense (planned): $0.20');
+  assert.equal(f.elements.get('researchAllInNet').textContent,'Combined result after planned Jev: $0.90');
+  assert.match(f.elements.get('researchMetrics').textContent,/Cycles 10; completed hypothetical trades 10; losing trades 4/);
+  assert.match(f.elements.get('researchMetrics').textContent,/Drawdown \$1\.96/);assert.match(f.elements.get('researchExcursions').textContent,/adverse 8¢, favorable 22¢/);
+  assert.match(f.elements.get('researchBenchmarks').textContent,/same planned Jev expense -\$0\.20/);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.commands.length,0);
+  assert.equal(f.panelMessages.some(message=>['AUTO_ARM','WORKFLOW_START'].includes(message.type)||message.event==='COMMIT'),false);
+});
+
+test('unknown fees and incomplete history render one hundred unavailable budget rows',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at);research.evaluation.budgetHistory=null;research.evaluation.coverage.calendarCycles=8;
+  research.evaluation.coverage.tenTradingCycleComplete=false;
+  const f=await harness({now:at,researchStatus:research,state:{researchPreferences:{feeMode:'non_gold_kalshi',settlementFeeCents:0}}});await f.flush();
+  const rows=f.elements.get('researchBudgetRows').children;assert.equal(rows.length,100);
+  assert.equal(rows[0].children[0].textContent,'$1.00');assert.equal(rows[99].children[0].textContent,'$100.00');
+  assert.ok(rows.every(row=>row.children[2].textContent==='Unknown'&&row.children[1].textContent==='—'));
+  assert.match(f.elements.get('researchBudgetStatus').textContent,/Eight cycles are a functional test only/);
+  assert.equal(f.budgetCalculations(),0);
+  const unknown=await harness({now:at,researchStatus:researchFixture(at)});await unknown.flush();
+  assert.equal(unknown.budgetCalculations(),0,'the UI never infers account tier or venue');
+});
+
+test('explicit historical fee selection renders actual calculator rows and caches the expensive replay',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at),f=await harness({now:at,researchStatus:research,
+    state:{researchPreferences:{feeMode:'non_gold_kalshi',settlementFeeCents:0}}});await f.flush();
+  const row=f.elements.get('researchBudgetRows').children[9];
+  assert.deepEqual(row.children.map(cell=>cell.textContent),['$10.00','20','$23.00','$22.80','$48.50','$97.00']);
+  assert.match(f.elements.get('researchBudgetMinimum').textContent,/per-round entry budget.*\$1\.00.*starting pool \$4\.85.*credits \$9\.70.*timing.*unverified/);
+  assert.match(f.html,/Per-round entry stake/);assert.match(f.html,/Conditional starting pool/);assert.match(f.html,/No-credit-reuse pool/);
+  assert.equal(f.budgetCalculations(),1);f.render();f.render();await f.flush();assert.equal(f.budgetCalculations(),1);
+  f.edit('researchTarget','80');await f.click('researchScenarioSave');await f.flush();assert.equal(f.budgetCalculations(),1,'changing only an exit scenario does not rerun history sizing');
+  assert.equal(f.state.orderSizing,undefined);assert.equal(f.state.workflowPreferences,undefined);
+});
+
+test('variable original entry prices display a per-round contract range without changing live order sizing',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at);research.evaluation.budgetHistory.cycles[0].entry.priceCents=90;
+  const f=await harness({now:at,researchStatus:research,state:{researchPreferences:{feeMode:'non_gold_kalshi',settlementFeeCents:0}}});await f.flush();
+  const one=f.elements.get('researchBudgetRows').children[0];assert.equal(one.children[1].textContent,'1–2');assert.equal(one.children.length,6);
+  assert.match(f.elements.get('researchBudgetStatus').textContent,/per-round.*starting pool.*separate/i);
+  assert.equal(f.state.orderSizing,undefined);assert.equal(f.providerRequests.length,0);
+});
+
+test('research scenarios persist only whitelisted assumptions while header mode and cycle placement remain unchanged',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),f=await harness({panel:true,now:at,researchStatus:researchFixture(at),
+    state:{workflowPreferences:{mode:'manual',cycleLimit:2,limits:{maxSpendCents:300,maxContractsPerCycle:1}},
+      researchPreferences:{privateKey:'PRIVATE_CANARY'}}});await f.flush();
+  const previous=JSON.stringify(f.state.workflowPreferences);
+  f.edit('researchFeeMode','non_gold_kalshi');f.edit('researchSettlementFee','0');f.edit('researchScenarioSide','NO');
+  f.edit('researchTarget','70');f.edit('researchStop','30');await f.click('researchScenarioSave');await f.flush();
+  assert.equal(f.state.researchPreferences.feeMode,'non_gold_kalshi');assert.equal(f.state.researchPreferences.side,'NO');
+  assert.equal(f.state.researchPreferences.targetPriceCents,70);assert.equal(f.state.researchPreferences.settlementFeeCents,0);
+  assert.doesNotMatch(JSON.stringify(f.state.researchPreferences),/PRIVATE_CANARY|privateKey/);assert.equal(JSON.stringify(f.state.workflowPreferences),previous);
+  assert.ok(f.html.indexOf('id="workflowManual"')<f.html.indexOf('id="workflowUnlimited"'));
+  assert.ok(f.html.indexOf('id="workflowUnlimited"')<f.html.indexOf('id="shadowResearch"'));
+  assert.equal(f.changes.every(change=>Object.keys(change).every(key=>key==='researchPreferences')),true);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.commands.length,0);
+});
+
+test('Freeze Study sends only its research operation and leaves Jev observations and trading stopped',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at),frozen={...research,study:{status:'waiting',record:{manifest:{
+    evaluationStart:new Date(at+660000).toISOString(),evaluationEnd:new Date(at+9660000).toISOString()}},evaluation:null}};
+  const f=await harness({now:at,researchStatus:research,researchFreezeResult:{status:'frozen',research:frozen},state:{enabled:false}});await f.flush();
+  await f.click('researchFreezeStudy');await f.flush();assert.equal(f.researchWrites.length,1);
+  assert.deepEqual(f.researchWrites[0].body,{action:'freeze'});assert.equal(f.researchWrites[0].headers['X-Market-Observer'],'1');
+  assert.equal(f.researchWrites[0].credentials,'omit');assert.match(f.elements.get('researchStudyStatus').textContent,/waiting for the next quarter/);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.commands.length,0);assert.equal(f.state.enabled,false);
+  assert.equal(f.panelMessages.some(message=>['WORKFLOW_START','AUTO_ARM'].includes(message.type)||message.event==='COMMIT'),false);
+});
+
+test('a frozen study invalidated by runtime changes explains the mismatch without promoting older coverage',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at);
+  research.study={status:'protocol_changed',reason:'frozen_protocol_does_not_match_current_runtime',record:{manifest:{
+    evaluationStart:new Date(at-9000000).toISOString(),evaluationEnd:new Date(at).toISOString()}},
+    evaluation:{coverage:{tenTradingCycleComplete:true}}};
+  const f=await harness({now:at,researchStatus:research});await f.flush();
+  const text=f.elements.get('researchStudyStatus').textContent;
+  assert.match(text,/Frozen study no longer matches current runtime or cost assumptions/);
+  assert.match(text,/Original protocol retained; evaluation unavailable/);assert.doesNotMatch(text,/Ten complete trading-fee cycles recorded/);
+  assert.equal(f.researchWrites.length,0);assert.equal(f.providerRequests.length,0);
+  assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'||message.event==='COMMIT'),false);
+});
+
+test('stale or unavailable research clears old profit and funding values rather than carrying them forward',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at),f=await harness({now:at,researchStatus:research,
+    state:{researchPreferences:{feeMode:'non_gold_kalshi',settlementFeeCents:0}}});await f.flush();
+  assert.match(f.elements.get('researchTradingNet').textContent,/\$1\.10/);
+  f.updateResearch({...research,asOf:new Date(at+16000).toISOString(),status:'unavailable'});f.setNow(at+16000);f.render();await f.flush();await f.flush();
+  for(const id of ['researchTradingNet','researchJevExpense','researchAllInNet'])assert.match(f.elements.get(id).textContent,/Unknown/);
+  assert.ok(f.elements.get('researchBudgetRows').children.every(row=>row.children[2].textContent==='Unknown'));
+  assert.equal(f.elements.get('researchFreezeStudy').disabled,true);assert.equal(f.providerRequests.length,0);
+});
+
+test('unverified source results and an eight-cycle report cannot unlock leftover ten-cycle budget history',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at);
+  research.evaluation.coverage={calendarCycles:8,tenTradingCycleComplete:false,tenAllInCycleComplete:false,coverageComplete:false};
+  const f=await harness({now:at,researchStatus:research,state:{researchPreferences:{feeMode:'non_gold_kalshi',settlementFeeCents:0}}});await f.flush();
+  assert.equal(f.budgetCalculations(),0);assert.ok(f.elements.get('researchBudgetRows').children.every(row=>row.children[2].textContent==='Unknown'));
+  research.evaluation.basis.sourceStatus='unavailable_or_unverified';
+  const blocked=await harness({now:at,researchStatus:research});await blocked.flush();
+  assert.match(blocked.elements.get('researchTradingNet').textContent,/Unknown/);
+});
+
+function completedCostStudy(){return {schemaVersion:'key-cost-study/v1',state:'completed',reason:'reported_costs_match_key_delta',chargesMayBePending:false,
+  reconciled:true,reportedCostDeltaDollars:.004,requestDelta:4,keyUsageDeltaDollars:.004,keyUsageDeltaObserved:true,
+  start:{status:'known',usageDollars:1},end:{status:'known',usageDollars:1.004}};}
+
+test('malformed research amounts never become HTML or a claimed profit and billing remains unattributed',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),research=researchFixture(at);
+  research.evaluation.performance.trading.netCents='<img src=x onerror=alert(1)>';
+  research.evaluation.performance.jev.planningExpenseCents={privateCanary:'PRIVATE_CANARY'};
+  research.evaluation.performance.allIn.netCents=Infinity;
+  const f=await harness({now:at,researchStatus:research,providerStatus:{costStudy:{...completedCostStudy(),keyUsageDeltaDollars:.01,end:{status:'known',usageDollars:1.01},reconciled:false,reason:'key_delta_not_reconciled'}}});await f.flush();
+  for(const id of ['researchTradingNet','researchJevExpense','researchAllInNet'])assert.match(f.elements.get(id).textContent,/Unknown/);
+  assert.doesNotMatch(f.elements.get('researchTradingNet').textContent,/img|alert/);
+  assert.match(f.elements.get('researchBillingStudy').textContent,/\$0\.004000.*requests 4.*\$0\.010000.*unattributed.*Billing is not verified/);
+});
+
+test('completed cost studies with pending charges do not present observed zero as a complete current cost',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z');
+  const f=await harness({now:at,researchStatus:researchFixture(at),providerStatus:{costStudy:{...completedCostStudy(),chargesMayBePending:true,
+    reason:'charges_may_be_pending',reportedCostDeltaDollars:0,keyUsageDeltaDollars:0,requestDelta:null,reconciled:false}}});await f.flush();
+  const text=f.elements.get('researchBillingStudy').textContent;
+  assert.match(text,/incomplete.*charges may be pending.*Current run cost: Unknown/);
+  assert.doesNotMatch(text,/\$0\.000000|requests 0|match.*observed/);
+});
+
+test('invalidated key cost study amounts are not displayed as the current key or run',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z');
+  const f=await harness({now:at,researchStatus:researchFixture(at),providerStatus:{costStudy:{...completedCostStudy(),state:'invalidated',reason:'key_changed'}}});await f.flush();
+  const text=f.elements.get('researchBillingStudy').textContent;
+  assert.match(text,/Previous cost study invalidated after a key change.*Current run cost: Unknown/);
+  assert.doesNotMatch(text,/\$0\.004000|requests 4|Start \$|end \$/);
+});
+
+test('recording, pending baseline and missing end billing evidence keep the current run cost unknown',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z');
+  for(const [changes,label]of [
+    [{state:'capturing_start',reason:'baseline_pending'},/baseline pending/],
+    [{state:'recording',reason:'collecting'},/recording/],
+    [{state:'recording',reason:'baseline_unavailable',start:{status:'unknown'}},/baseline unavailable/],
+    [{state:'capturing_end',reason:'collecting'},/end comparison pending/],
+    [{state:'completed',reason:'billing_delta_unverified',end:{status:'unknown'},keyUsageDeltaObserved:false,keyUsageDeltaDollars:null},/end usage unavailable/],
+    [{state:'completed',requestDelta:null},/request totals unavailable/],
+  ]){
+    const f=await harness({now:at,researchStatus:researchFixture(at),providerStatus:{costStudy:{...completedCostStudy(),...changes}}});await f.flush();
+    const text=f.elements.get('researchBillingStudy').textContent;assert.match(text,label);assert.match(text,/Current run cost: Unknown/);
+    assert.doesNotMatch(text,/\$0\.004000|requests 4|\$1\.004000/);
+  }
+});
+
+test('completed cost observations label reconciliation explicitly and clear when provider evidence becomes stale',async()=>{
+  const at=Date.parse('2026-11-14T23:34:00Z'),f=await harness({now:at,researchStatus:researchFixture(at),providerStatus:{costStudy:completedCostStudy()}});await f.flush();
+  assert.match(f.elements.get('researchBillingStudy').textContent,/matches the observed whole-key change.*attribution remains unverified/);
+  f.setNow(at+3001);f.render();assert.match(f.elements.get('researchBillingStudy').textContent,/billing comparison unavailable/);
+  assert.doesNotMatch(f.elements.get('researchBillingStudy').textContent,/\$0\.004000|requests 4/);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.panelMessages.some(message=>message.event==='PREPARE'||message.event==='COMMIT'),false);
+});
+
+test('current entry exit risk and horizon render locally from paired sources without submitting a proposal',async()=>{
+  const fixture=candidateFixture('YES');fixture.state.researchPreferences={feeMode:'non_gold_kalshi',settlementFeeCents:0,side:'YES',targetPriceCents:80,stopPriceCents:20};
+  fixture.providerStatus.runningCostEstimate={status:'assumed',value:2,roundStart:fixture.state.observation.window.start,asOf:fixture.state.observation.window.start};
+  const f=await harness({...fixture,panel:true,researchStatus:researchFixture(fixture.now)});await f.flush();
+  assert.match(f.elements.get('researchEntryPlan').textContent,/YES: proposed bid 40¢ × 1.*\$0\.44/);
+  assert.match(f.elements.get('researchExitPlan').textContent,/Proposed target 80¢ \(\$0\.33\); stop 20¢ \(-\$0\.27\)/);
+  assert.match(f.elements.get('researchRisk').textContent,/Planned stop loss \$0\.27.*Maximum settlement loss \$0\.44/);
+  assert.match(f.elements.get('researchInvalidation').textContent,/Plan expires.*changed contract, price, forecast, fee basis or stale source/);
+  assert.match(f.elements.get('researchChallenge').textContent,/WAIT remains an option.*not another independent model opinion/);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.panelMessages.some(message=>message.event==='PREPARE'||message.event==='COMMIT'),false);
+  f.setNow(fixture.now+5000);f.render();await f.flush();assert.match(f.elements.get('researchEntryPlan').textContent,/unavailable/);
+});
+
+test('spend-limit completion preserves the Unlimited or finite remaining-cycle label',async()=>{
+  for(const [cycleLimit,remainingCycles]of [[0,null],[5,3]]){
+    const f=await harness({workflowStatus:{state:'completed',mode:'auto',reason:'spending_limit_reached',cycleLimit,remainingCycles}});await f.flush();
+    assert.match(f.elements.get('workflowStatus').textContent,/Spend limit reached/);assert.doesNotMatch(f.elements.get('workflowStatus').textContent,/Countdown complete/);
+    assert.match(f.elements.get('workflowRemaining').textContent,cycleLimit===0?/Unlimited 15-minute cycles/:/3 cycles left/);
   }
 });
 
