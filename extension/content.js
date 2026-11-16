@@ -283,6 +283,28 @@ async function identifyObserverRole(request){
     ...(kind==='spot'?{spot:value}:{observation:value})};
 }
 
+function captureSuppliedSpot(request){
+  if(location.pathname!=='/crypto/BTC'||!request.publicSpot)return null;
+  if(location.origin!=='https://robinhood.com')return {status:'unavailable'};
+  if(!enabled)return {status:'inactive'};
+  const started=Date.now(),deadline=Math.min(started+4500,request.expiresAt),route=location.href;
+  if(!Number.isFinite(request.expiresAt)||started>=deadline)return {status:'expired'};
+  if(text(document.querySelector('h1'))!=='Bitcoin')return null;
+  const readAt=new Date(started).toISOString();
+  const spot=PublicRecords.sanitizeSpot({...request.publicSpot,observedAt:readAt,lastReadAt:readAt});
+  if(!spot?.sourceEvidence||!PublicRecords.sourceFresh(spot,started))return null;
+  const title=text(document.querySelector('h1')),completed=Date.now();
+  if(!contextAlive)return {status:'context_invalidated'};
+  if(!enabled||location.href!==route||title!=='Bitcoin')return {status:'inactive'};
+  if(completed<started||completed>=deadline)return {status:'expired'};
+  if(!PublicRecords.sourceFresh(spot,completed))return null;
+  spot.observedAt=spot.lastReadAt=new Date(completed).toISOString();
+  // This authenticated, read-only reply does not publish. The background checks
+  // ownership, command/session, navigation and deadline again before saving it.
+  return {status:'captured',kind:'spot',generation:request.generation,cycleId:request.cycleId,
+    documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:spot.lastReadAt,spot};
+}
+
 let busy = false;
 let activeCapture=null;
 async function tick(request=null) {
@@ -487,6 +509,10 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     if(typeof message.generation!=='string'||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return false;
     coordinatedUntil=Date.now()+5000;
     if(timer!==null)clearTimeout(timer);timer=null;
+    try{
+      const immediate=captureSuppliedSpot(message);
+      if(immediate){void reply(immediate);schedule();return false;}
+    }catch(error){void handleCollectionError(error).then(reply).finally(schedule);return true;}
     tick(message).then(reply,error=>handleCollectionError(error).then(reply)).finally(schedule);
     return true;
   }
