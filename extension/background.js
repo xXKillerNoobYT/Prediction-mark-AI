@@ -425,22 +425,30 @@ async function collectPaired(request,epoch){
   if(!state.enabled)return {status:'inactive'};
   if(pairedCollecting)return {status:'coalesced'};
   pairedCollecting=true;
-  const diagnostics={at:new Date().toISOString(),generation:request.generation,cycleId:request.cycleId,event:{result:'missing'},spot:{result:'missing'}};
+  const diagnostics={at:new Date().toISOString(),generation:request.generation,cycleId:request.cycleId,event:{result:'missing'},spot:{result:'missing'},
+    networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:0,spotAttempts:0};
+  const timing=value=>Number.isSafeInteger(value)&&value>=0&&value<=60000?value:null;
+  const addElapsed=(key,started)=>{
+    const elapsed=timing(Date.now()-started);
+    diagnostics[key]=diagnostics[key]===null||elapsed===null?null:timing(diagnostics[key]+elapsed);
+  };
   const finish=value=>{
     const result=v=>['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete','coalesced','inactive','context_invalidated','unavailable','timeout'].includes(v)?v:'unavailable';
     const source=v=>['fresh','stale','missing','unknown'].includes(v)?v:'unknown';
     return {...value,diagnostics:{eventResult:result(diagnostics.event.result),spotResult:result(diagnostics.spot.result),
       eventSource:source(diagnostics.event.sourceStatus),spotSource:source(diagnostics.spot.sourceStatus),
-      pairStatus:['paired','incomplete','stale','skewed'].includes(diagnostics.status)?diagnostics.status:'unavailable'}};
+      pairStatus:['paired','incomplete','stale','skewed'].includes(diagnostics.status)?diagnostics.status:'unavailable',
+      ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,timing(diagnostics[key])])),
+      ...Object.fromEntries(['retryRole','rereadRole'].map(key=>[key,['none','event','spot'].includes(diagnostics[key])?diagnostics[key]:'none'])),
+      ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,Number.isInteger(diagnostics[key])&&diagnostics[key]>=0&&diagnostics[key]<=3?diagnostics[key]:null]))}};
   };
   try{
     const rebound=await reattachCollectorRoles(state,request,epoch);
     if(rebound)return finish({status:rebound});
-    const networkTabs=await Promise.all(['event','spot'].map(kind=>collectorTab(state[kind+'TabId'])));
-    const networkBudget=Math.min(2200,expiresAt-Date.now()-500);
-    if(networkBudget<=0)return finish({status:'unavailable'});
-    const network=await Promise.all(['event','spot'].map(async(kind,index)=>{
-      const tab=networkTabs[index];if(!roleUrl(kind,tab?.url)||tab.frozen||tab.discarded)return null;
+    const fetchPublicInput=async(kind,deadline)=>{
+      const tab=await collectorTab(state[kind+'TabId']);
+      if(!roleUrl(kind,tab?.url)||tab.frozen||tab.discarded)return null;
+      const networkBudget=deadline-Date.now();if(networkBudget<=0)return null;
       const event=kind==='event',sourceUrl=tab.url.split('?')[0];
       if(event&&!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+$/.test(sourceUrl))return null;
       try{
@@ -449,18 +457,31 @@ async function collectPaired(request,epoch){
           headers:{'X-Market-Observer':'1',...(event?{'Content-Type':'application/json'}:{})},
           ...(event?{body:JSON.stringify({sourceUrl})}:{}),signal:AbortSignal.timeout(Math.floor(networkBudget)),
         }).then(async response=>response.ok?response.json():null),networkBudget);
-        if(response?.status!=='fresh')return null;
+        if(Date.now()>=deadline||response?.status!=='fresh')return null;
         if(event)return {sourceUrl,publicBook:response};
         const spot=PublicRecords.sanitizeSpot(response.spot);
         return spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now())?{sourceUrl,publicSpot:spot}:null;
       }catch{return null;}
-    }));
+    };
+    const fetchInputs=async(kinds,budget,timingKey)=>{
+      const started=Date.now(),deadline=Math.min(expiresAt-500,started+budget);
+      if(deadline<=started)return kinds.map(()=>null);
+      try{return await Promise.all(kinds.map(kind=>fetchPublicInput(kind,deadline)));}
+      finally{addElapsed(timingKey,started);}
+    };
+    const network=await fetchInputs(['event','spot'],2200,'networkMs');
     const afterNetwork=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
     if(Date.now()>=expiresAt||!currentCollectorSession(afterNetwork,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
     const initialNavigation=['event','spot'].map(kind=>tabNavigationVersions.get(state[kind+'TabId'])||0);
+    const stillCurrent=async()=>{
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+      return Date.now()<expiresAt&&currentCollectorSession(latest,state,request,epoch)&&request.cycleId===lastSocketCycle
+        &&initialNavigation.every((version,index)=>version===(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0));
+    };
     const captureRole=async(kind,attemptDeadline=Math.min(expiresAt,Date.now()+1500))=>{
       const id=state[kind==='event'?'eventTabId':'spotTabId'];
       if(!Number.isInteger(id))return null;
+      const started=Date.now();diagnostics[kind+'Attempts']++;
       let expectedUrl=null;
       try{
         const tab=await chrome.tabs.get(id);
@@ -501,7 +522,7 @@ async function collectPaired(request,epoch){
         diagnostics[kind].result=error.message==='content_timeout'?'timeout':'unavailable';
         if(expectedUrl)await updateTabRecovery(id,kind,state,request,epoch,expectedUrl).catch(()=>{});
         return null;
-      }
+      }finally{addElapsed(kind+'CaptureMs',started);}
     };
     const firstDeadline=Math.min(expiresAt,Date.now()+1500);
     const results=await Promise.all(['event','spot'].map(kind=>captureRole(kind,firstDeadline)));
@@ -513,9 +534,19 @@ async function collectPaired(request,epoch){
     const retryIndex=!results[0]&&diagnostics.event.result==='timeout'&&results[1]?0
       :!results[1]&&diagnostics.spot.result==='timeout'&&results[0]?1:-1;
     if(retryIndex>=0&&expiresAt-Date.now()>=500){
-      // A short retry must have its own content expiry. The first readonly task
-      // cannot resume publishing after its deadline, even if its reply arrives late.
-      results[retryIndex]=await captureRole(retryIndex===0?'event':'spot');
+      diagnostics.retryRole=retryIndex===0?'event':'spot';
+      const peerIndex=1-retryIndex,priorPeer=results[peerIndex];
+      // Retry with current public inputs for both roles. A new document read
+      // must not make a cycle-start quote appear to have renewed its source age.
+      const refreshed=await fetchInputs(['event','spot'],1000,'refreshMs');
+      if(!await stillCurrent())return finish({status:'superseded'});
+      network.splice(0,2,...refreshed);
+      const retryDeadline=Math.min(expiresAt,Date.now()+1500);
+      const repeated=await Promise.all(['event','spot'].map(kind=>captureRole(kind,retryDeadline)));
+      const peer=repeated[peerIndex];
+      if(peer&&(peer.documentId!==priorPeer.documentId||peer.sourceUrl!==priorPeer.sourceUrl
+        ||peer.tabNavigationVersion!==priorPeer.tabNavigationVersion))return finish({status:'superseded'});
+      results.splice(0,2,...repeated);
       const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
       if(Date.now()>=expiresAt||!currentCollectorSession(latest,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
       for(let i=0;i<results.length;i++)if(initialNavigation[i]!==(tabNavigationVersions.get(state[i===0?'eventTabId':'spotTabId'])||0)){
@@ -525,6 +556,10 @@ async function collectPaired(request,epoch){
     let captured=globalThis.Acquisition?.pair(results[0],results[1],request,Date.now())||{status:'unavailable'};
     if(captured.status==='skewed'&&expiresAt-Date.now()>=500){
       const index=Date.parse(results[0].readAt)<Date.parse(results[1].readAt)?0:1,prior=results[index];
+      diagnostics.rereadRole=index===0?'event':'spot';
+      const refreshed=await fetchInputs([diagnostics.rereadRole],1000,'refreshMs');
+      if(!await stillCurrent())return finish({status:'superseded'});
+      network[index]=refreshed[0];
       const repeated=await captureRole(index===0?'event':'spot');
       if(repeated&&repeated.documentId===prior.documentId&&repeated.sourceUrl===prior.sourceUrl
         &&repeated.tabNavigationVersion===prior.tabNavigationVersion)results[index]=repeated;

@@ -45,12 +45,16 @@ function receipt(value) {
   const results=['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete',
     'coalesced','inactive','context_invalidated','unavailable','timeout'];
   const d=value.diagnostics;
+  const bounded=(key,max)=>Number.isInteger(d?.[key])&&d[key]>=0&&d[key]<=max?d[key]:null;
   return {at:date(value.at),cycleId:value.cycleId,
     status:choice(value.status,['received','completed','coalesced','inactive','superseded','reattached','unavailable','incomplete','stale','skewed','finding_current_market']),
     diagnostics:d?{eventResult:choice(d.eventResult,results),spotResult:choice(d.spotResult,results),
       eventSource:choice(d.eventSource,['fresh','stale','missing','unknown']),spotSource:choice(d.spotSource,['fresh','stale','missing','unknown']),
       pairStatus:choice(d.pairStatus,['paired','incomplete','stale','skewed','unavailable']),
-      automaticState:choice(d.automaticState,['disarmed','armed','submitting','paused','completed'])}:null};
+      automaticState:choice(d.automaticState,['disarmed','armed','submitting','paused','completed']),
+      ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,bounded(key,60000)])),
+      ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,bounded(key,3)])),
+      retryRole:choice(d.retryRole,['none','event','spot']),rereadRole:choice(d.rereadRole,['none','event','spot'])}:null};
 }
 function quote(value) {
   const e = value?.quoteEvidence;

@@ -220,12 +220,28 @@ test('frame preserves original source/capture times and HTTP receipt offset with
   assert.equal(value.httpClockOffsetMs,-995);assert.equal(value.httpClockUncertaintyMs,1005);
   assert.equal(JSON.stringify(value).includes(privateMarker),false);
   assert.deepEqual(value.lastReceipt,{at:iso(now),cycleId:2,status:'incomplete',diagnostics:{
-    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete',automaticState:null}});
+    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete',automaticState:null,
+    networkMs:null,refreshMs:null,eventCaptureMs:null,spotCaptureMs:null,eventAttempts:null,spotAttempts:null,retryRole:null,rereadRole:null}});
   s.observerConnection.lastReceipt.diagnostics.automaticState='disarmed';
   assert.equal(frame(s,now-10,now).lastReceipt.diagnostics.automaticState,'disarmed');
   s.observedAt='1 Jan 2026 ('+privateMarker+')';
   assert.equal(frame(s,now-10,now).eventAt,null,'date comments cannot carry private text into logs');
 });
+test('sampled timing diagnostics retain observed delays but reject arbitrary or unbounded values',()=>{
+  const now=BASE+50000,s=snapshot(now);
+  s.observerConnection.lastReceipt={at:iso(now),cycleId:2,status:'received',diagnostics:{
+    networkMs:60000,refreshMs:0,eventCaptureMs:1500,spotCaptureMs:2950,eventAttempts:3,spotAttempts:2,
+    retryRole:'spot',rereadRole:'none',private:'PRIVATE_TIMING_CANARY'}};
+  let d=frame(s,now-10,now).lastReceipt.diagnostics;
+  for(const key of ['networkMs','refreshMs','eventCaptureMs','spotCaptureMs','eventAttempts','spotAttempts','retryRole','rereadRole'])
+    assert.equal(d[key],s.observerConnection.lastReceipt.diagnostics[key]);
+  Object.assign(s.observerConnection.lastReceipt.diagnostics,{networkMs:-1,refreshMs:60001,eventCaptureMs:1.5,
+    spotCaptureMs:'PRIVATE_TIMING_CANARY',eventAttempts:4,spotAttempts:-1,retryRole:'PRIVATE_TIMING_CANARY',rereadRole:{private:true}});
+  d=frame(s,now-10,now).lastReceipt.diagnostics;
+  for(const key of ['networkMs','refreshMs','eventCaptureMs','spotCaptureMs','eventAttempts','spotAttempts','retryRole','rereadRole'])assert.equal(d[key],null);
+  assert.equal(JSON.stringify(d).includes('PRIVATE'),false);
+});
+
 test('navigation trace retains bounded recovery facts without arbitrary diagnostics or private extras',()=>{
   const now=BASE+50000,s=snapshot(now),privateMarker='PRIVATE_DIAGNOSTIC_CANARY';
   s.collectorDiagnostics={at:iso(now),phase:'hub',plannedAction:'FIND_CURRENT',attemptedAction:'RELOAD',

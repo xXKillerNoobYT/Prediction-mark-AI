@@ -7,8 +7,12 @@ function captureDiagnostics(value) {
   const results=['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete',
     'coalesced','inactive','context_invalidated','unavailable','timeout'];
   const sources=['fresh','stale','missing','unknown'],pairs=['paired','incomplete','stale','skewed','unavailable'];
+  const bounded=(key,max)=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=max?value[key]:null;
   return {...Object.fromEntries(Object.entries({eventResult:results,spotResult:results,eventSource:sources,spotSource:sources,pairStatus:pairs})
     .map(([key,allowed])=>[key,allowed.includes(value[key])?value[key]:key.endsWith('Source')?'unknown':'unavailable'])),
+    ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,bounded(key,60000)])),
+    ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,bounded(key,3)])),
+    ...Object.fromEntries(['retryRole','rereadRole'].map(key=>[key,['none','event','spot'].includes(value[key])?value[key]:null])),
     automaticState:['disarmed','armed','submitting','paused','completed'].includes(value.automaticState)?value.automaticState:null};
 }
 

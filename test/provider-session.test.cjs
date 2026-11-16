@@ -124,6 +124,43 @@ test('safety failure aborts an in-flight request, discards late output and requi
   safety.resumeAvailable=true;assert.equal(s.control({action:'start',commandId:3}).running,false);
   assert.equal(s.control({action:'start',commandId:4,acknowledgedIncidentId:'test-incident'}).running,true);
 });
+
+test('reconciliation without an image or grant skips context work while safety and the existing session deadline still apply',()=>{
+  for(const screenshotEnabled of [false,true]){
+    const f=fixture();let contextCalls=0,safetyCalls=0,deadlineCallback=null,networkCalls=0;
+    let safety={state:'healthy',ready:true,resumeAvailable:true};
+    const s=createProviderSession({getContext:settings=>{contextCalls++;return f.getContext(settings);},now:f.now,
+      getSafety:()=>{safetyCalls++;return safety;},appendForecast:()=>assert.fail('unexpected forecast'),
+      fetchImpl:()=>{networkCalls++;throw Error('unexpected network');},
+      schedule:callback=>{deadlineCallback=callback;return {unref(){}};},cancelSchedule:()=>{deadlineCallback=null;}});
+    s.updateSettings({intervalSeconds:5,screenshotEnabled,missingScanThreshold:10,roundLimit:1});enable(s);
+    const active=s.status();assert.equal(active.analysisSession.phase,'active');assert.equal(active.screenshot.captureToken,null);
+    contextCalls=0;safetyCalls=0;
+    s.reconcileContext();s.reconcileContext();
+    assert.equal(contextCalls,0);assert.equal(safetyCalls,2);assert.equal(s.isRunning(),true);
+    safety={state:'paused',ready:false,resumeAvailable:false,reasons:['quotes_stale'],incidentId:'synthetic-incident'};
+    s.reconcileContext();assert.equal(s.isRunning(),false);assert.equal(contextCalls,0);assert.equal(safetyCalls,3);
+    f.advance(Date.parse(active.analysisSession.deadline)-f.now());assert.equal(typeof deadlineCallback,'function');deadlineCallback();
+    assert.equal(contextCalls,0);s.reconcileContext();assert.equal(contextCalls,0);assert.equal(safetyCalls,4);
+    const completed=s.status();assert.equal(completed.analysisSession.phase,'completed');assert.equal(completed.running,false);
+    assert.equal(completed.analysisSession.anchorStart,active.analysisSession.anchorStart);
+    assert.equal(completed.analysisSession.deadline,active.analysisSession.deadline);assert.equal(networkCalls,0);
+  }
+});
+
+test('a pending capture grant still reads context and is invalidated when that context becomes unavailable',()=>{
+  const f=fixture();let contextCalls=0,unavailable=false;
+  const s=createProviderSession({getContext:settings=>{
+    contextCalls++;if(unavailable)throw Error('synthetic context unavailable');
+    const packet=f.getContext(settings);packet.incompleteScans.thresholdReached=true;return packet;
+  },now:f.now,appendForecast:()=>assert.fail('unexpected forecast'),fetchImpl:()=>assert.fail('unexpected network')});
+  enable(s);const ready=s.updateSettings({intervalSeconds:5,screenshotEnabled:true,missingScanThreshold:2});
+  assert.match(ready.screenshot.captureToken,/^[a-f0-9]{64}$/);
+  contextCalls=0;s.reconcileContext();assert.equal(contextCalls,1);
+  unavailable=true;contextCalls=0;s.reconcileContext();assert.equal(contextCalls,1);
+  contextCalls=0;s.reconcileContext();assert.equal(contextCalls,0);
+  const status=s.status();assert.equal(status.screenshot.captureToken,null);assert.equal(status.screenshot.available,false);
+});
 module.exports={fixture,response};
 test('cost assumptions reach actual provider packet and status; explicit zero differs from unknown',async()=>{
   const f=fixture();let request;

@@ -383,7 +383,8 @@ test('background fetches public inputs once before short document captures and p
   assert.equal(f.publicRequests.length,1);assert.equal(f.bookRequests.length,1);
   assert.equal(f.publicRequests[0].options.credentials,'omit');assert.equal(f.bookRequests[0].options.credentials,'omit');
   assert.deepEqual(JSON.parse(f.bookRequests[0].options.body),{sourceUrl:'https://robinhood.com/events/example'});
-  assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',automaticState:null});
+  assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',
+    networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:1,spotAttempts:1,automaticState:null});
 });
 
 test('slow network prefetch never occupies a content task and late replies cannot survive Stop',async()=>{
@@ -393,18 +394,18 @@ test('slow network prefetch never occupies a content task and late replies canno
   assert.equal(f.requests.length,0);assert.equal(f.writes.length,0);assert.equal(f.socket.sent[0].status,'superseded');
 });
 
-test('an event retry refreshes an older BTC read once and still requires the same document and two-second skew',async()=>{
+test('an event timeout repeats both documents and still requires the healthy peer document and two-second skew',async()=>{
   for(const changedDocument of [false,true]){
     let eventReads=0,spotReads=0,release;const deadlines=[];
     const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>{
       if(id===1){eventReads++;return eventReads===1?new Promise(()=>{}):new Promise(resolve=>{release=()=>resolve(freshEvent(f.observation,message,2700));});}
-      spotReads++;return freshSpot(message,spotReads===1?{}:{readAt:iso(2700),...(changedDocument?{documentId:'other-document'}:{}),
+      spotReads++;return freshSpot(message,spotReads===1?{}:{readAt:iso(1500),...(changedDocument?{documentId:'other-document'}:{}),
         spot:{lastSourceUpdateAt:iso(0)}});
     }});
     f.tick();await f.flush();f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
     assert.equal(eventReads,2);f.setNow(now+2700);release();await f.flush();await f.flush();
-    if(changedDocument){assert.equal(f.state.observation,undefined);assert.equal(f.socket.sent[0].status,'incomplete');}
-    else {assert.equal(f.socket.sent[0].status,'received');assert.equal(f.state.observation.acquisition.pairSkewMs,0);
+    if(changedDocument){assert.equal(f.state.observation,undefined);assert.equal(f.socket.sent[0].status,'superseded');}
+    else {assert.equal(f.socket.sent[0].status,'received');assert.equal(f.state.observation.acquisition.pairSkewMs,1200);
       assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(0));}
     assert.equal(spotReads,2);
   }
@@ -418,7 +419,7 @@ test('a failed event retry releases fresh BTC by three seconds and late first re
   assert.equal(pending[0].message.expiresAt,now+1500);
   f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
   assert.equal(pending.length,2);assert.equal(pending[1].message.expiresAt,now+3000);assert.equal(f.writes.length,0);
-  f.setNow(now+3000);deadlines.at(-1).fn();await f.flush();
+  f.setNow(now+3000);deadlines.filter(t=>t.ms===1500).at(-2).fn();await f.flush();
   assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.writes[0].spot.lastSourceUpdateAt,iso(0));
   assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');
   f.setNow(now+3100);for(const p of pending)p.resolve(freshEvent(f.observation,p.message));await f.flush();
@@ -439,6 +440,119 @@ test('one timed-out BTC attempt retries within the same cycle and ignores its la
   assert.deepEqual(f.writes.map(r=>r.type),['observation']);assert.equal(f.state.observation.acquisition.pairSkewMs,1500);
   assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(0));
   late();await f.flush();assert.equal(f.writes.length,1);assert.equal(f.state.observation.spotContext.price,'$64,123.45');
+});
+
+test('timeout recovery refreshes both network originals before paired recapture instead of aging cycle-start inputs',async()=>{
+  for(const role of ['event','spot']){
+    let offset=0,release;const deadlines=[],reads={event:0,spot:0},fetches={event:0,spot:0};
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},
+      publicBook:()=>new Response(JSON.stringify({status:'fresh',sourceUpdatedAt:iso(++fetches.event===1?-1000:1400),privateCanary:'never-record'})),
+      publicBtc:()=>{fetches.spot++;const body=publicBtcBody();if(fetches.spot>1)Object.assign(body.spot,{observedAt:iso(1500),lastReadAt:iso(1500),
+        lastSourceUpdateAt:iso(1400),sourceEvidence:{...body.spot.sourceEvidence,sourceUpdatedAt:iso(1400),receivedAt:iso(1450)}});
+        return new Response(JSON.stringify(body));},
+      reply:(id,message)=>{
+        const kind=id===1?'event':'spot';reads[kind]++;
+        if(kind===role&&reads[kind]===1)return new Promise(()=>{});
+        const capture=()=>{
+          if(kind==='spot')return freshSpot(message,{readAt:iso(offset),spot:{...message.publicSpot,observedAt:iso(offset),lastReadAt:iso(offset)}});
+          const value=freshEvent(f.observation,message,offset);value.observation.sourceHealth.lastSourceUpdateAt=message.publicBook.sourceUpdatedAt;return value;
+        };
+        return kind===role?new Promise(resolve=>{release=()=>resolve(capture());}):capture();
+      }});
+    f.tick();await f.flush();offset=1500;f.setNow(now+offset);deadlines.filter(t=>t.ms===1500)[role==='event'?0:1].fn();await f.flush();
+    assert.deepEqual(fetches,{event:2,spot:2});assert.deepEqual(reads,{event:2,spot:2});
+    offset=2900;f.setNow(now+offset);release();await f.flush();
+    assert.equal(f.socket.sent[0].status,'received');assert.deepEqual(f.writes.map(r=>r.type),['observation']);
+    assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(1400));
+    assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(1400));
+    assert.equal(f.state.observation.spotContext.sourceEvidence.receivedAt,iso(1450));
+    assert.equal(PublicRecords.sourceFresh(f.state.observation.spotContext,now+4100),true);
+    assert.equal(f.state.observation.acquisition.pairSkewMs,1400);
+    const d=f.socket.sent[0].diagnostics;assert.equal(d.retryRole,role);assert.equal(d.rereadRole,'none');
+    assert.equal(d.eventAttempts,2);assert.equal(d.spotAttempts,2);assert.equal(d[role+'CaptureMs'],2900);
+    assert.doesNotMatch(JSON.stringify(d),/never-record|privateCanary|https|sourceUpdatedAt/);
+  }
+});
+
+test('a skew reread fetches the older role again and preserves its original timestamp and document binding',async()=>{
+  for(const changedDocument of [false,true]){
+    let eventReads=0,bookFetches=0;
+    const f=worker({publicBook:()=>new Response(JSON.stringify({status:'fresh',sourceUpdatedAt:iso(++bookFetches===1?-1000:2050)})),
+      publicBtc:()=>{f.setNow(now+2100);return new Response('{}');},reply:(id,message)=>{
+        if(id===2)return freshSpot(message,{readAt:iso(2100)});
+        const value=freshEvent(f.observation,message,++eventReads===1?0:2100);
+        value.observation.sourceHealth.lastSourceUpdateAt=message.publicBook.sourceUpdatedAt;
+        if(changedDocument&&eventReads>1)value.documentId='changed-document';return value;
+      }});
+    f.tick();await f.flush();await f.flush();
+    assert.equal(bookFetches,2);assert.equal(f.publicRequests.length,1);assert.equal(eventReads,2);
+    assert.equal(f.socket.sent[0].diagnostics.rereadRole,'event');
+    if(changedDocument)assert.equal(f.state.observation,undefined);
+    else {assert.equal(f.socket.sent[0].status,'received');assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(2050));
+      assert.equal(f.state.observation.acquisition.pairSkewMs,0);}
+  }
+});
+
+test('a hanging refresh is bounded and never reuses old network inputs or publishes its late replies',async()=>{
+  const deadlines=[],late=[],fetches={event:0,spot:0},reads={event:0,spot:0};
+  const network=kind=>{if(++fetches[kind]===1)return new Response(JSON.stringify(kind==='spot'?publicBtcBody():{status:'fresh'}));
+    return new Promise(resolve=>late.push(()=>resolve(new Response(JSON.stringify(kind==='spot'?publicBtcBody():{status:'fresh'})))));};
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},publicBook:()=>network('event'),publicBtc:()=>network('spot'),
+    reply:(id,message)=>{const kind=id===1?'event':'spot';reads[kind]++;
+      if(reads[kind]===1)return id===1?freshEvent(f.observation,message):new Promise(()=>{});
+      assert.equal(message.publicBook,undefined);assert.equal(message.publicSpot,undefined);return {status:'incomplete'};
+    }});
+  f.tick();await f.flush();f.setNow(now+1500);deadlines.filter(t=>t.ms===1500)[1].fn();await f.flush();
+  f.setNow(now+2500);for(const t of deadlines.filter(t=>t.ms===1000))t.fn();await f.flush();
+  assert.deepEqual(reads,{event:2,spot:2});assert.equal(f.socket.sent[0].status,'incomplete');
+  assert.equal(f.socket.sent[0].diagnostics.refreshMs,1000);assert.equal(f.writes.length,0);
+  for(const reply of late)reply();await f.flush();assert.equal(f.writes.length,0);assert.equal(f.socket.sent.length,1);
+});
+
+test('refresh and repeat captures never extend the overall deadline, while diagnostics retain a real timer overrun',async()=>{
+  for(const overrun of [false,true]){
+    const deadlines=[],first=[],fetches={event:0,spot:0},reads={event:0,spot:0};
+    const network=kind=>{if(++fetches[kind]===1)return new Promise(resolve=>first.push(()=>resolve(new Response('{}'))));return new Promise(()=>{});};
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},publicBook:()=>network('event'),publicBtc:()=>network('spot'),
+      reply:(id,message)=>{const kind=id===1?'event':'spot';reads[kind]++;
+        if(id===1&&reads.event===1)return freshEvent(f.observation,message,2000);
+        if(reads[kind]>1)assert.equal(message.expiresAt,now+4500);return new Promise(()=>{});
+      }});
+    f.tick();await f.flush();f.setNow(now+2000);for(const release of first)release();await f.flush();
+    f.setNow(now+3500);deadlines.filter(t=>t.ms===1500)[1].fn();await f.flush();
+    f.setNow(now+(overrun?6001:4000));for(const t of deadlines.filter(t=>t.ms===500))t.fn();await f.flush();
+    if(!overrun){f.setNow(now+4500);for(const t of deadlines.filter(t=>t.ms===500))t.fn();await f.flush();}
+    assert.equal(f.writes.length,0);assert.equal(f.socket.sent[0].status,'superseded');
+    assert.equal(f.socket.sent[0].diagnostics.networkMs,2000);
+    assert.equal(f.socket.sent[0].diagnostics.refreshMs,overrun?2501:500);
+    assert.deepEqual(reads,overrun?{event:1,spot:1}:{event:2,spot:2});
+  }
+});
+
+test('Stop, session, navigation, newer cycles and disconnect during refresh cancel both repeated captures',async()=>{
+  for(const change of ['stop','session','eventNavigation','spotNavigation','newerCycle','disconnect']){
+    const deadlines=[],late=[],fetches={event:0,spot:0};
+    const network=kind=>++fetches[kind]===1?new Response('{}'):new Promise(resolve=>late.push(()=>resolve(new Response('{}'))));
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},publicBook:()=>network('event'),publicBtc:()=>network('spot'),
+      reply:(id,message)=>id===1?freshEvent(f.observation,message):new Promise(()=>{})});
+    f.tick();await f.flush();f.setNow(now+1500);deadlines.filter(t=>t.ms===1500)[1].fn();await f.flush();
+    if(change==='stop')f.state.enabled=false;if(change==='session')f.state.collectorCommandId++;
+    if(change.endsWith('Navigation'))f.chrome.tabs.onUpdated.fire(change==='eventNavigation'?1:2,{status:'loading'});
+    if(change==='newerCycle')f.tick(2);if(change==='disconnect')f.socket.close();
+    for(const release of late)release();await f.flush();
+    assert.equal(f.requests.filter(r=>r.message.type==='capturePair').length,2,change);assert.equal(f.writes.length,0,change);
+    assert.equal(f.state.observation,undefined,change);
+  }
+});
+
+test('capture timing diagnostics use null for a reversed clock or an unbounded delayed reply',async()=>{
+  for(const elapsed of [-1,60001]){
+    let release;const f=worker({deadlineTimer:()=>null,reply:(id,message)=>id===2?freshSpot(message)
+      :new Promise(resolve=>{release=()=>resolve(freshEvent(f.observation,message));})});
+    f.tick();await f.flush();f.setNow(now+elapsed);release();await f.flush();
+    assert.equal(f.writes.length,0);assert.equal(f.socket.sent[0].diagnostics.eventCaptureMs,null);
+    assert.equal(f.socket.sent[0].diagnostics.spotCaptureMs,0);
+  }
 });
 
 test('simultaneous role timeouts do not trigger a speculative retry or publish either half',async()=>{

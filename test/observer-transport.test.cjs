@@ -60,7 +60,8 @@ test('capture diagnostics are public enums bound to the acknowledged cycle and r
   assert.equal(f.transport.status().lastReceipt,null);
   send(first,diagnostic);
   const receipt=JSON.parse(JSON.stringify(f.transport.status().lastReceipt));
-  assert.deepEqual(receipt.diagnostics,{eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete',automaticState:null});
+  assert.deepEqual(receipt.diagnostics,{eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete',automaticState:null,
+    networkMs:null,refreshMs:null,eventCaptureMs:null,spotCaptureMs:null,eventAttempts:null,spotAttempts:null,retryRole:null,rereadRole:null});
   assert.equal(receipt.cycleId,first.cycleId);
   assert.equal(JSON.stringify(receipt).includes('PRIVATE'),false);
   f.connect();assert.equal(f.transport.status().lastReceipt,null);
@@ -75,6 +76,26 @@ test('automatic state telemetry is explicit and unknown never becomes disarmed',
     assert.equal(JSON.stringify(f.transport.status()).includes('PRIVATE_FIXTURE'),false);
   }
 });
+test('capture timing diagnostics accept bounded numbers and roles without private payloads',()=>{
+  for(const input of [0,1,60000,-1,60001,1.5,'PRIVATE_FIXTURE',null,undefined]){
+    const f=offlineTransport(),socket=f.connect(),cycle=socket.messages[0];
+    const diagnostics={networkMs:input,refreshMs:input,eventCaptureMs:input,spotCaptureMs:input,
+      eventAttempts:input,spotAttempts:input,retryRole:'spot',rereadRole:'event',details:'PRIVATE_FIXTURE'};
+    socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received',diagnostics})));
+    const saved=f.transport.status().lastReceipt.diagnostics;
+    for(const key of ['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'])
+      assert.equal(saved[key],Number.isInteger(input)&&input>=0&&input<=60000?input:null);
+    for(const key of ['eventAttempts','spotAttempts'])assert.equal(saved[key],Number.isInteger(input)&&input>=0&&input<=3?input:null);
+    assert.equal(saved.retryRole,'spot');assert.equal(saved.rereadRole,'event');assert.equal(JSON.stringify(saved).includes('PRIVATE'),false);
+  }
+  for(const role of ['none','event','spot','PRIVATE_FIXTURE',null,undefined]){
+    const f=offlineTransport(),socket=f.connect(),cycle=socket.messages[0];
+    socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received',diagnostics:{retryRole:role,rereadRole:role}})));
+    const d=f.transport.status().lastReceipt.diagnostics,expected=['none','event','spot'].includes(role)?role:null;
+    assert.equal(d.retryRole,expected);assert.equal(d.rereadRole,expected);
+  }
+});
+
 test('loopback coordinator drives capture cycles without model ticks and rejects stale acknowledgments',async t=>{
   const server=http.createServer();let ticks=0;
   const origin='chrome-extension://'+'a'.repeat(32);

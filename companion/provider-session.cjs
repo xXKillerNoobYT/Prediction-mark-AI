@@ -156,6 +156,7 @@ function createProviderSession({getContext, appendForecast, getEligibility = () 
   }
   function reconcileContext() {
     enforceSafety();
+    if (!image && !captureGrant) return;
     try { currentImage(readContext(settings)); }
     catch { if (image || captureGrant) { cancel(); imageReason = 'Current context unavailable; capture discarded'; } }
   }
