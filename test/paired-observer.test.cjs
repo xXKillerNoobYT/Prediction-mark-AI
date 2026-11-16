@@ -46,7 +46,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
-    constructor(url){this.url=url;this.readyState=0;this.sent=[];sockets.push(this);}
+    constructor(url,protocols){this.url=url;this.protocols=protocols;this.readyState=0;this.sent=[];sockets.push(this);}
     send(message){this.sent.push(JSON.parse(message));}
     close(){this.readyState=3;this.onclose?.();}
   }
@@ -80,10 +80,108 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,bookRequests,
     publicBtc(message={},sender={id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0}){
       return new Promise(resolve=>{if(!listener({type:'publicBtc',sourceUrl:'https://robinhood.com/crypto/BTC',documentId:'btc-doc',...message},sender,resolve))resolve({status:'unavailable'});});},
-    tick(cycleId=1,generation='session-a'){socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId,at:new Date(time).toISOString()})});},
+    spot(message){return new Promise(resolve=>listener({type:'spot',...message},{id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0},resolve));},
+    tick(cycleId=1,generation='session-a',flags={}){socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId,at:new Date(time).toISOString(),...flags})});},
     private(message){return new Promise(resolve=>listener({type:'privateTicket',...message},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     setNow(value){time=value;},panel(){return new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));}};
 }
+
+test('a reconnect reuses only the current worker RAM tag and pauses its existing Auto intent',async()=>{
+  let state='armed',recoveryPending=false,pauses=0,disarms=0;
+  const automatic={status:()=>({state,recoveryPending}),pauseRecovery(){pauses++;state='paused';recoveryPending=true;},disarm(){disarms++;state='disarmed';recoveryPending=false;},tick(){}};
+  const f=worker({automatic}),protocols=f.socket.protocols;
+  assert.equal(protocols[0],'pmai-observer-v1');assert.match(protocols[1],/^instance-[0-9a-f-]{36}$/);
+  f.tick(1,'session-a',{jevRunning:true,safety:{state:'healthy',ready:true,observerInstanceId:protocols[1].slice(9)}});await f.flush();
+  f.socket.close();await f.flush();assert.equal(pauses,1);assert.equal(disarms,0);assert.equal(recoveryPending,true);
+  f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});assert.deepEqual(f.sockets.at(-1).protocols,protocols);
+  const replacement=worker();assert.notEqual(replacement.socket.protocols[1],protocols[1]);
+  assert.doesNotMatch(JSON.stringify(f.state)+JSON.stringify(f.writes),new RegExp(protocols[1].slice(9)));
+});
+
+test('an unrecognized observer owner never retains automatic recovery authority',async()=>{
+  let pauses=0,disarms=0;const automatic={status:()=>({state:'armed'}),pauseRecovery(){pauses++;},disarm(){disarms++;},tick(){}};
+  const f=worker({automatic});f.socket.close();await f.flush();assert.equal(pauses,0);assert.equal(disarms,1);
+});
+
+test('a hanging storage read cannot delay the cycle receipt or let its late task publish',async()=>{
+  const deadlines=[],f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;}}),get=f.chrome.storage.local.get;
+  let release;f.chrome.storage.local.get=keys=>new Promise(resolve=>{release=()=>resolve(get(keys));});
+  f.tick();await f.flush();assert.equal(f.socket.sent.length,0);assert.equal(f.requests.length,0);
+  f.setNow(now+4500);deadlines.find(value=>value.ms===4500).fn();await f.flush();assert.equal(f.socket.sent[0].status,'timeout');
+  f.chrome.storage.local.get=get;f.setNow(now+4501);f.tick(2);await f.flush();assert.equal(f.socket.sent[1].status,'received');
+  const count=f.writes.length;release();await f.flush();assert.equal(f.writes.length,count);assert.equal(f.state.observation.acquisition.cycleId,2);
+});
+
+test('a hanging diagnostic write cannot delay successful receipt or the next pair',async()=>{
+  const f=worker(),set=f.chrome.storage.local.set;
+  f.chrome.storage.local.set=value=>value.acquisitionDiagnostics?new Promise(()=>{}):set(value);
+  f.tick();await f.flush();assert.equal(f.socket.sent[0].status,'received');f.setNow(now+1000);f.tick(2);await f.flush();
+  assert.equal(f.socket.sent[1].status,'received');assert.equal(f.state.observation.acquisition.cycleId,2);
+});
+
+test('a hanging tab lookup expires before ACK timeout and its late continuation cannot overwrite the next pair',async()=>{
+  const deadlines=[],f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;}}),get=f.chrome.tabs.get;
+  let release;f.chrome.tabs.get=id=>id===1?new Promise(resolve=>{release=()=>resolve(get(id));}):get(id);
+  f.tick();await f.flush();f.setNow(now+4500);deadlines.find(value=>value.ms===4500).fn();await f.flush();
+  assert.equal(f.socket.sent[0].status,'timeout');f.chrome.tabs.get=get;f.setNow(now+4501);f.tick(2);await f.flush();
+  assert.equal(f.socket.sent[1].status,'received');release();await f.flush();assert.equal(f.state.observation.acquisition.cycleId,2);
+  assert.deepEqual(f.writes.map(value=>value.observation?.acquisition?.cycleId),[2]);
+});
+
+test('the expired task finally cannot release the newer in-flight capture lease',async()=>{
+  const deadlines=[],pending=[];let hold=true;
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>hold
+    ?new Promise(resolve=>pending.push({id,message,resolve})):id===1?freshEvent(f.observation,message,4501):freshSpot(message,{readAt:iso(4501)})});
+  const get=f.chrome.tabs.get;let release;
+  f.chrome.tabs.get=id=>id===1?new Promise(resolve=>{release=()=>resolve(get(id));}):get(id);
+  f.tick();await f.flush();f.setNow(now+4500);deadlines.find(value=>value.ms===4500).fn();await f.flush();
+  f.chrome.tabs.get=get;f.setNow(now+4501);f.tick(2);await f.flush();assert.equal(pending.length,2);
+  release();await f.flush();f.tick(3);await f.flush();assert.equal(f.socket.sent.at(-1).status,'coalesced');assert.equal(pending.length,2);
+  for(const value of pending)value.resolve(value.id===1?freshEvent(f.observation,value.message,4501):freshSpot(value.message,{readAt:iso(4501)}));
+  await f.flush();assert.equal(f.writes.length,0);hold=false;f.tick(4);await f.flush();
+  assert.equal(f.socket.sent.at(-1).status,'received');assert.equal(f.state.observation.acquisition.cycleId,4);
+});
+
+test('an unresolved storage mutation fences later pairs across expiry, Stop and reconnect until it settles',async()=>{
+  for(const change of ['expiry','stop','reconnect']){
+    const deadlines=[],f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;}}),set=f.chrome.storage.local.set;
+    let release,blocked=false;
+    f.chrome.storage.local.set=value=>{
+      if(value.observation&&!blocked){blocked=true;return new Promise(resolve=>{release=async()=>{await set(value);resolve();};});}
+      return set(value);
+    };
+    f.tick();await f.flush();assert.equal(typeof release,'function');f.setNow(now+4500);
+    deadlines.find(value=>value.ms===4500).fn();await f.flush();assert.equal(f.socket.sent[0].status,'timeout');
+    if(change==='stop')f.state.enabled=false;
+    let socket=f.socket,generation='session-a';
+    if(change==='reconnect'){
+      f.socket.close();assert.equal((await f.spot({price:'$65,000.00',observedAt:iso(4500)})).status,'busy');
+      f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});socket=f.sockets.at(-1);socket.readyState=1;socket.onopen();generation='second';
+    }
+    f.setNow(now+4501);socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId:2,at:iso(4501)})});await f.flush();
+    assert.equal(socket.sent.at(-1).status,'busy',change);assert.equal(f.state.observation,undefined);assert.equal(f.writes.length,0);
+    await release();await f.flush();assert.equal(f.writes.length,0);assert.equal(f.state.collectorReadyCommandId,null);assert.equal(f.state.observationBinding,null);
+    f.state.enabled=true;f.setNow(now+5001);socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId:3,at:iso(5001)})});await f.flush();
+    assert.equal(socket.sent.at(-1).status,'received',change);assert.equal(f.state.observation.acquisition.cycleId,3);
+    assert.deepEqual(f.writes.map(value=>value.observation?.acquisition?.cycleId),[3]);
+  }
+});
+
+test('a pending standalone BTC mutation also fences a later complete pair until its invalid completion is discarded',async()=>{
+  const deadlines=[];let incomplete=true;
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===1
+    ?incomplete?{status:'incomplete'}:freshEvent(f.observation,message,5001):freshSpot(message,{readAt:iso(incomplete?0:5001)})});
+  const set=f.chrome.storage.local.set;let release,blocked=false;
+  f.chrome.storage.local.set=value=>{
+    if(value.spot&&!value.observation&&!blocked){blocked=true;return new Promise(resolve=>{release=async()=>{await set(value);resolve();};});}
+    return set(value);
+  };
+  f.tick();await f.flush();assert.equal(typeof release,'function');f.setNow(now+4500);deadlines.find(value=>value.ms===4500).fn();await f.flush();
+  incomplete=false;f.setNow(now+4501);f.tick(2);await f.flush();assert.equal(f.socket.sent.at(-1).status,'busy');assert.equal(f.writes.length,0);
+  await release();await f.flush();assert.equal(f.writes.length,0);assert.equal(f.state.collectorReadyCommandId,null);
+  f.setNow(now+5001);f.tick(3);await f.flush();assert.equal(f.socket.sent.at(-1).status,'received');
+  assert.deepEqual(f.writes.map(value=>value.observation?.acquisition?.cycleId),[3]);
+});
 
 function roleIdentity(url,message,time=now){
   const readAt=new Date(time).toISOString(),sourceUrl=url?.split('?')[0];
@@ -582,12 +680,12 @@ test('Stop, changed sessions, navigation and newer cycles cancel either role ret
 
 test('alternating timeout and coalesced replies preserve one failure incident and all three bounded attempts',async()=>{
   let mode='timeout';const deadlines=[];
-  const f=worker({deadlineTimer:callback=>{deadlines.push(callback);return null;},reply:()=>mode==='timeout'?new Promise(()=>{}):{status:'coalesced'}});
+  const f=worker({deadlineTimer:(callback,ms)=>{deadlines.push({callback,ms});return null;},reply:()=>mode==='timeout'?new Promise(()=>{}):{status:'coalesced'}});
   let cycle=1;
   for(const [offset,nextMode]of [[0,'timeout'],[30000,'coalesced'],[60000,'timeout'],[90000,'coalesced'],
     [180000,'timeout'],[300000,'coalesced'],[420000,'timeout'],[480000,'coalesced']]){
     mode=nextMode;f.setNow(now+offset);f.tick(cycle++);await f.flush();
-    for(const deadline of deadlines.splice(0))deadline();await f.flush();
+    for(const deadline of deadlines.splice(0))if(deadline.ms<4500)deadline.callback();await f.flush();
     assert.equal(f.state.eventTransportRecovery.unavailableSince,now);assert.equal(f.state.spotRecovery.unavailableSince,now);
   }
   assert.deepEqual(f.reloads,[1,2,1,2,1,2]);assert.equal(f.state.eventTransportRecovery.reloads,3);assert.equal(f.state.spotRecovery.reloads,3);
@@ -596,7 +694,7 @@ test('alternating timeout and coalesced replies preserve one failure incident an
 
 test('only a validated capture resets exhausted recovery budgets for a later independent incident',async()=>{
   let mode='captured',offset=0;const deadlines=[];
-  const f=worker({deadlineTimer:callback=>{deadlines.push(callback);return null;},reply:(id,message)=>{
+  const f=worker({deadlineTimer:(callback,ms)=>{deadlines.push({callback,ms});return null;},reply:(id,message)=>{
     if(mode==='timeout')return new Promise(()=>{});
     if(mode!=='captured')return {status:mode};
     return id===1?freshEvent(f.observation,message,offset):freshSpot(message,{readAt:iso(offset)});
@@ -612,7 +710,7 @@ test('only a validated capture resets exhausted recovery budgets for a later ind
   deadlines.length=0;let cycle=3;
   for(const [at,nextMode]of [[1000,'coalesced'],[61000,'timeout'],[181000,'coalesced'],[421000,'timeout'],[480000,'coalesced']]){
     offset=at;mode=nextMode;f.setNow(now+offset);f.tick(cycle++);await f.flush();
-    for(const deadline of deadlines.splice(0))deadline();await f.flush();
+    for(const deadline of deadlines.splice(0))if(deadline.ms<4500)deadline.callback();await f.flush();
     assert.equal(f.state.eventTransportRecovery.unavailableSince,now+1000);
   }
   assert.deepEqual(f.reloads,[1,2,1,2,1,2]);assert.equal(f.state.eventTransportRecovery.reloads,3);assert.equal(f.state.spotRecovery.reloads,3);
@@ -640,9 +738,9 @@ test('short document deadlines reject stale reads and replies beyond their per-a
     const pending=[],deadlines=[];
     const f=worker({reply:(id,message)=>new Promise(resolve=>pending.push({id,message,resolve})),
       deadlineTimer:(callback,delay)=>{deadlines.push({callback,delay});return null;}});
-    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[2200,2200,1500,1500]);
+    f.tick();await f.flush();assert.deepEqual(deadlines.map(value=>value.delay),[4500,2200,2200,1500,1500]);
     if(invalid==='timeout'){
-      f.setNow(now+4000);for(const value of deadlines)value.callback();await f.flush();
+      f.setNow(now+4000);for(const value of deadlines)if(value.delay<4500)value.callback();await f.flush();
       assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');f.setNow(now+4100);
     }else f.setNow(now+1000);
     for(const value of pending){
@@ -785,18 +883,18 @@ test('missing receivers recover both owned tabs with persisted cooldowns and at 
 
 test('timed-out receivers recover and a later valid capture clears the failure streak',async()=>{
   let missing=true,offset=0;const deadlines=[];
-  const f=worker({deadlineTimer:callback=>{deadlines.push(callback);return null;},reply:(id,message)=>{
+  const f=worker({deadlineTimer:(callback,ms)=>{deadlines.push({callback,ms});return null;},reply:(id,message)=>{
     if(missing)return new Promise(()=>{});
     return id===1?{...capture('event'),readAt:iso(offset),generation:message.generation,cycleId:message.cycleId,
       observation:{...f.observation,observedAt:iso(offset),sourceHealth:{lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset),sourceStatus:'fresh'}}}
       :freshSpot(message,{readAt:iso(offset)});
   }});
   f.tick();await f.flush();
-  for(const deadline of deadlines.splice(0))deadline();await f.flush();
+  for(const deadline of deadlines.splice(0))if(deadline.ms<4500)deadline.callback();await f.flush();
   assert.equal(f.socket.sent.at(-1)?.cycleId,1,'first timed-out acquisition must finish before inspecting diagnostics');
   assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');assert.equal(f.reloads.length,0);
   offset=60000;f.setNow(now+offset);f.tick(2);await f.flush();
-  for(const deadline of deadlines.splice(0))deadline();await f.flush();
+  for(const deadline of deadlines.splice(0))if(deadline.ms<4500)deadline.callback();await f.flush();
   assert.equal(f.socket.sent.at(-1)?.cycleId,2,'second timed-out acquisition must finish before inspecting recovery');
   assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');
   assert.deepEqual(f.reloads,[1,2]);
@@ -846,13 +944,13 @@ test('transport recovery rechecks Stop, tab ownership, URL, and connection befor
 
 test('newer coalesced ticks do not erase the in-flight timeout recovery streak',async()=>{
   const deadlines=[];
-  const f=worker({reply:()=>new Promise(()=>{}),deadlineTimer:callback=>{deadlines.push(callback);return null;}});
+  const f=worker({reply:()=>new Promise(()=>{}),deadlineTimer:(callback,ms)=>{deadlines.push({callback,ms});return null;}});
   f.tick();await f.flush();f.tick(2);await f.flush();
-  for(const deadline of deadlines.splice(0))deadline();await f.flush();
+  for(const deadline of deadlines.splice(0))if(deadline.ms<4500)deadline.callback();await f.flush();
   assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');
   assert.equal(f.state.eventTransportRecovery.unavailableSince,now);assert.equal(f.reloads.length,0);
   f.setNow(now+60000);f.tick(3);await f.flush();f.tick(4);await f.flush();
-  for(const deadline of deadlines.splice(0))deadline();await f.flush();
+  for(const deadline of deadlines.splice(0))if(deadline.ms<4500)deadline.callback();await f.flush();
   assert.deepEqual(f.reloads,[1,2]);assert.equal(f.state.eventTransportRecovery.reloads,1);
   assert.equal(f.state.observation,undefined);assert.equal(f.writes.length,0);
   assert.equal(f.socket.sent.at(-1).status,'superseded');

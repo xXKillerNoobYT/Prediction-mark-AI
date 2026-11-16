@@ -109,11 +109,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   let captureGrant = null;
 
   function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  const ownsAnalysisTransport=safety=>analysisIntent&&(analysisIntent.instanceId
+    ?safety?.observerInstanceId===analysisIntent.instanceId:safety?.observerGeneration===analysisIntent.generation);
   function enforceSafety() {
     reconcileSession(null);
     let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
     if(analysisIntent&&!running&&state==='waiting_for_data_recovery'){
-      if(safety?.dataRecoveryEligible===true&&safety.observerGeneration===analysisIntent.generation){
+      if(safety?.dataRecoveryEligible===true&&ownsAnalysisTransport(safety)){
         if(safety.resumeAvailable===true){
           if(recoverSafetyData(analysisIntent)){
             safety=getSafety();if(safety?.ready){running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
@@ -128,7 +130,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(running){
       if(safety.state==='syncing'&&(safety.boundaryGrace||safety.acquisitionGrace))state='waiting_for_current_data';
       else {running=false;
-        if(analysisIntent&&safety.dataRecoveryEligible===true&&safety.observerGeneration===analysisIntent.generation)state='waiting_for_data_recovery';
+        if(safety.dataRecoveryEligible===true&&ownsAnalysisTransport(safety))state='waiting_for_data_recovery';
         else {analysisIntent=null;state='safety_paused';}}
     }
     return safety;
@@ -252,7 +254,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       if(safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
-      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null};
+      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null};
     }
     reconcileSession(null);
     if(body.action==='wait_next_cycle'){

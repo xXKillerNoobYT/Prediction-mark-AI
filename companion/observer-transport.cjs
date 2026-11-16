@@ -18,12 +18,25 @@ function captureDiagnostics(value) {
 
 function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
   const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
-  let client=null, generation=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
-  const issued=new Map();
+  let client=null, generation=null, instanceId=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
+  let lastDisconnectReason=null,lastDisconnectedAt=null,disconnectSequence=0,hardDisconnectSequence=0;
+  const issued=new Map(),closeReasons=new WeakMap();
+  function recordDisconnect(connection,reason){
+    if(['invalid_message','server_closed'].includes(closeReasons.get(connection)))return;
+    closeReasons.set(connection,reason);
+    if(connection===client){
+      lastDisconnectReason=reason;lastDisconnectedAt=new Date(now()).toISOString();disconnectSequence++;
+      if(['invalid_message','server_closed'].includes(reason))hardDisconnectSequence++;
+    }
+  }
+  function disconnect(connection,reason){
+    recordDisconnect(connection,reason);
+    connection.terminate();
+  }
   function sendCycle() {
     if (!client || client.readyState!==WebSocket.OPEN) return;
     if (pending) {
-      if (now()-pending.at>=5000) client.terminate();
+      if (now()-pending.at>=5000) disconnect(client,'capture_ack_timeout');
       return;
     }
     pending={id:++cycleId,at:now()};
@@ -33,16 +46,21 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
     client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning(),safety}));
   }
   server.on('upgrade', (request, socket, head) => {
+    const header=request.headers['sec-websocket-protocol'];
+    const protocols=typeof header==='string'?header.split(',').map(value=>value.trim()):[];
+    const tagged=protocols.length===2&&protocols[0]==='pmai-observer-v1'
+      &&/^instance-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(protocols[1]);
     if (request.url!=='/observer' || request.headers.origin!==origin
       || request.headers.host!==`127.0.0.1:${server.address()?.port}`
-      || !['127.0.0.1','::ffff:127.0.0.1','::1'].includes(request.socket.remoteAddress)) {
+      || !['127.0.0.1','::ffff:127.0.0.1','::1'].includes(request.socket.remoteAddress)
+      ||header!==undefined&&!tagged) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return;
     }
-    sockets.handleUpgrade(request,socket,head,connection=>sockets.emit('connection',connection));
+    sockets.handleUpgrade(request,socket,head,connection=>sockets.emit('connection',connection,tagged?protocols[1].slice(9):null));
   });
-  sockets.on('connection', connection => {
-    client?.terminate();
-    client=connection; generation=randomUUID(); cycleId=0; pending=null;lastReceipt=null;issued.clear();
+  sockets.on('connection', (connection,workerInstanceId=null) => {
+    if(client)disconnect(client,'superseded');
+    client=connection;instanceId=workerInstanceId;generation=randomUUID(); cycleId=0; pending=null;lastReceipt=null;issued.clear();
     if (timer) clearInterval(timer);
     timer=setInterval(sendCycle,intervalMs); timer.unref?.();
     connection.on('message', bytes => {
@@ -53,19 +71,21 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
           ||typeof value.status!=='string'||! /^[a-z_]{1,40}$/.test(value.status)) return;
         const diagnostics=captureDiagnostics(value.diagnostics);
         lastReceipt={at:new Date(now()).toISOString(),cycleId:value.cycleId,status:value.status,...(diagnostics?{diagnostics}:{})}; pending=null;
-      } catch {connection.close(1008,'Invalid observer message');}
+      } catch {recordDisconnect(connection,'invalid_message');connection.close(1008,'Invalid observer message');}
     });
-    connection.on('error',()=>{});
+    connection.on('error',()=>{if(connection===client&&!closeReasons.has(connection))recordDisconnect(connection,'socket_error');});
     connection.on('close',()=>{
       if (connection!==client) return;
+      if(!closeReasons.has(connection))recordDisconnect(connection,'socket_closed');
       client=null;pending=null;generation=null;issued.clear();
       clearInterval(timer);timer=null;
     });
     sendCycle();
   });
-  server.on('close',()=>{clearInterval(timer);client?.terminate();sockets.close();});
+  server.on('close',()=>{clearInterval(timer);if(client)disconnect(client,'server_closed');sockets.close();});
   return {
-    status:()=>({connected:client?.readyState===WebSocket.OPEN,generation,lastReceipt,pendingCycle:pending?.id||null,latestCycle:cycleId}),
+    status:()=>({connected:client?.readyState===WebSocket.OPEN,generation,instanceId,lastDisconnectReason,lastDisconnectedAt,disconnectSequence,hardDisconnectSequence,
+      lastReceipt,pendingCycle:pending?.id||null,latestCycle:cycleId}),
     accepts:acquisition=>client?.readyState===WebSocket.OPEN && acquisition?.generation===generation
       && Number.isSafeInteger(acquisition.cycleId) && acquisition.cycleId>0 && acquisition.cycleId===cycleId,
     acceptsRecord:acquisition=>{

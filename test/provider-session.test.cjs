@@ -144,6 +144,21 @@ test('acquisition recovery clears the forecast, makes no paid calls, resumes fre
   safety={state:'healthy',ready:true};assert.equal((await s.tick()).status,'not_started');assert.equal(calls,2);
 });
 
+test('transport recovery uses the original RAM worker intent and never sends its identity to Jev',async()=>{
+  const f=fixture(),instanceId='11111111-1111-4111-8111-111111111111';let calls=0,proof;
+  let safety={state:'healthy',ready:true,resumeAvailable:true,observerInstanceId:instanceId,observerGeneration:'first'};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,appendForecast:()=>{},
+    recoverSafetyData:value=>{proof=value;safety={...safety,state:'healthy',ready:true};return true;},
+    fetchImpl:async(_url,options)=>{calls++;assert.doesNotMatch(options.body,/11111111-1111|observerInstanceId/);return new Response(JSON.stringify(response()));}});
+  enable(s);await s.tick();safety={...safety,state:'paused',ready:false,resumeAvailable:false,dataRecoveryEligible:true,observerGeneration:null};
+  s.reconcileContext();assert.equal(s.status().analysisResumePending,true);assert.equal(s.status().lastForecast,null);
+  assert.equal((await s.tick()).status,'not_started');assert.equal(calls,1);
+  f.advance(1000);f.spot('$63,800.00');f.quoteTime();
+  safety={...safety,resumeAvailable:true,observerGeneration:'second'};
+  assert.equal(s.status().running,true);assert.equal(proof.instanceId,instanceId);assert.equal(proof.generation,'first');
+  assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);s.stop();
+});
+
 test('key configuration never starts requests or exposes key; explicit start records an uncalibrated forecast',async()=>{
   const f=fixture(), records=[];let calls=0;
   const s=session(f,async(url,options)=>{calls++;assert.equal(url,'https://openrouter.ai/api/alpha/decisions');

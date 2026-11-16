@@ -11,7 +11,7 @@ function rig({workflowWrites=false}={}){
     pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}};
   const p={...binding,id:'decision',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryPlanningNetCents:34,quantity:1,limits:{recommendedCents:40},probability:.8,
     strength:8,scenarioEdgeCents:38,inputFingerprint:'input',inputAsOf:iso(T),expiresAt:iso(T+15000)};
-  const provider={settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
+  const provider={configured:true,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
     deadline:iso(T+3540000),limit:4,elapsedWindows:1}};
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
   const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},

@@ -23,6 +23,54 @@ test('stale required input pauses immediately, queues once, and needs explicit f
 function boundInput(now){const p=input(now);Object.assign(p.snapshot,{roundKey:'round-1',eventUrl:'https://robinhood.com/events/synthetic',
   terms:{threshold:'100.00',condition:'at-or-above'},exchangeContractId:'contract-1'});return p;}
 
+const worker='11111111-1111-4111-8111-111111111111';
+function workerInput(now,generation='first',instanceId=worker){const p=boundInput(now);
+  p.connection={connected:true,generation,instanceId};p.snapshot.acquisition.generation=generation;return p;}
+
+test('same RAM worker recovers a transport pause using only a fresh new-generation pair',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(workerInput(now));
+  now+=1000;const gap=workerInput(now);gap.connection.connected=false;gap.connection.generation=null;gap.connection.lastDisconnectReason='capture_ack_timeout';
+  const paused=s.observe(gap);assert.equal(paused.ready,false);assert.equal(paused.dataRecoveryEligible,true);
+  const proof={startedAt:start,generation:'first',instanceId:worker};assert.equal(s.recoverData(proof),false);
+  now+=30000;const fresh=workerInput(now,'second');assert.equal(s.observe(fresh).resumeAvailable,true);
+  assert.equal(s.recoverData(proof),true);assert.equal(s.status().ready,true);
+});
+
+test('new workers, legacy reconnects, protocol faults, Stop and hard faults revoke transport recovery',()=>{
+  for(const fault of ['new_worker','legacy','protocol','stop','execution','archive','clock']){
+    let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(workerInput(now));
+    now+=1000;const gap=workerInput(now);gap.connection.connected=false;gap.connection.generation=null;
+    gap.connection.lastDisconnectReason='socket_closed';s.observe(gap);
+    const fresh=workerInput(now+100,'second');now+=100;
+    if(fault==='new_worker')fresh.connection.instanceId='22222222-2222-4222-8222-222222222222';
+    if(fault==='legacy')fresh.connection.instanceId=null;
+    if(fault==='protocol')fresh.connection.lastDisconnectReason='invalid_message';
+    if(fault==='stop')fresh.collectorStopped=true;
+    if(fault==='execution')fresh.executionUncertain=true;
+    if(fault==='archive')fresh.snapshot.logStatus='unavailable';
+    if(fault==='clock')now-=200;
+    s.observe(fresh);now+=1000;s.observe(workerInput(now,'third'));
+    assert.equal(s.recoverData({startedAt:start,generation:'first',instanceId:worker}),false,fault);
+  }
+});
+
+test('a replacement worker cannot bypass a pause by publishing a fresh first pair',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(workerInput(now));now+=100;
+  const replacement=workerInput(now,'second','22222222-2222-4222-8222-222222222222');
+  assert.equal(s.observe(replacement).ready,false);assert.equal(s.status().dataRecoveryEligible,false);
+});
+
+test('a soft reconnect cannot hide an unobserved hard transport fault from the original intent',()=>{
+  let now=start+10000;const s=createSafetySupervisor({now:()=>now}),first=workerInput(now);
+  first.connection.hardDisconnectSequence=0;s.observe(first);now+=100;
+  const recovered=workerInput(now,'third');Object.assign(recovered.connection,{lastDisconnectReason:'socket_closed',disconnectSequence:3,hardDisconnectSequence:1});
+  const paused=s.observe(recovered);assert.equal(paused.ready,false);assert.equal(paused.dataRecoveryEligible,false);
+  s.observe(recovered);assert.equal(s.recoverData({startedAt:start,generation:'first',instanceId:worker}),false);
+  assert.equal(s.resume(paused.incidentId),true,'only explicit fresh acknowledgement establishes a new baseline');
+  now+=100;const gap=workerInput(now,'third');Object.assign(gap.connection,{connected:false,generation:null,lastDisconnectReason:'socket_closed',disconnectSequence:4,hardDisconnectSequence:1});
+  assert.equal(s.observe(gap).dataRecoveryEligible,true,'a later explicitly activated baseline can recover ordinary disconnections');
+});
+
 test('a 226ms late paired publication waits without relabeling the original five-second quote as fresh',()=>{
   let now=start+10000;const s=createSafetySupervisor({now:()=>now});s.observe(boundInput(now));
   now+=5061;const delayed=boundInput(now);for(const side of ['YES','NO'])delayed.snapshot.quoteStatus[side].observedAt=new Date(now-5061).toISOString();

@@ -13,13 +13,48 @@ function offlineTransport(){
   vm.runInNewContext(fs.readFileSync(require.resolve('../companion/observer-transport.cjs'),'utf8'),context);
   const server=new EventEmitter();server.address=()=>({port:12345});
   const transport=context.module.exports.attachObserver(server,{origin:'chrome-extension://synthetic',providerRunning:()=>false,now:()=>now});
-  function connect(){const socket=new EventEmitter();socket.readyState=1;socket.messages=[];
+  function connect(instanceId=null){const socket=new EventEmitter();socket.readyState=1;socket.messages=[];
+    socket.close=code=>{socket.readyState=2;socket.closeCode=code;};
     socket.send=value=>socket.messages.push(JSON.parse(value));socket.terminate=()=>{socket.readyState=3;socket.emit('close');};
-    sockets.emit('connection',socket);return socket;}
+    sockets.emit('connection',socket,instanceId);return socket;}
   const capture=cycle=>({generation:cycle.generation,cycleId:cycle.cycleId,capturedAt:cycle.at,eventReadAt:cycle.at,spotReadAt:cycle.at});
-  return {transport,connect,capture,advance(ms){now+=ms;},issueNext(socket){const cycle=socket.messages.at(-1);
+  return {transport,connect,capture,advance(ms){now+=ms;},poll:()=>advanceCycle(),issueNext(socket){const cycle=socket.messages.at(-1);
     socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received'})));advanceCycle();return socket.messages.at(-1);}};
 }
+
+test('ACK timeout records a public reason and reconnect retains only the same RAM worker identity',()=>{
+  const f=offlineTransport(),instanceId='11111111-1111-4111-8111-111111111111',first=f.connect(instanceId),old=first.messages[0];
+  assert.equal(f.transport.status().instanceId,instanceId);f.advance(5000);f.poll();
+  assert.equal(f.transport.status().connected,false);assert.equal(f.transport.status().lastDisconnectReason,'capture_ack_timeout');
+  assert.equal(f.transport.status().instanceId,instanceId);assert.equal(f.transport.status().generation,null);
+  const second=f.connect(instanceId),current=second.messages[0];assert.notEqual(current.generation,old.generation);
+  assert.equal(f.transport.status().instanceId,instanceId);assert.equal(f.transport.acceptsRecord(f.capture(old)),false);
+  assert.equal(f.transport.acceptsRecord(f.capture(current)),true);
+});
+
+test('a hard protocol fault survives same-worker supersession and another soft disconnect before safety polling',()=>{
+  const f=offlineTransport(),worker='11111111-1111-4111-8111-111111111111',first=f.connect(worker);
+  first.emit('message',Buffer.from('invalid JSON'));
+  assert.equal(first.readyState,2);assert.equal(first.closeCode,1008);
+  assert.equal(f.transport.status().hardDisconnectSequence,1);
+  const second=f.connect(worker);assert.equal(f.transport.status().hardDisconnectSequence,1);
+  second.terminate();assert.equal(f.transport.status().lastDisconnectReason,'socket_closed');
+  f.connect(worker);assert.equal(f.transport.status().hardDisconnectSequence,1);
+});
+
+test('upgrade validates a RAM worker protocol tag before the first capture and rejects malformed tags',async t=>{
+  const server=http.createServer(),origin='chrome-extension://'+'c'.repeat(32),instanceId='22222222-2222-4222-8222-222222222222';
+  const transport=attachObserver(server,{origin,providerRunning:()=>false});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>server.close());
+  const url=`ws://127.0.0.1:${server.address().port}/observer`;
+  const socket=new WebSocket(url,['pmai-observer-v1','instance-'+instanceId],{origin});
+  t.after(()=>socket.terminate());await next(socket);assert.equal(transport.status().instanceId,instanceId);
+  for(const protocols of [['pmai-observer-v1'],['pmai-observer-v1','instance-PRIVATE_CANARY'],['pmai-observer-v1','instance-'+instanceId,'extra']]){
+    const rejected=new WebSocket(url,protocols,{origin});
+    const error=await new Promise(resolve=>rejected.once('error',resolve));assert.match(error.message,/403/);
+  }
+  assert.doesNotMatch(JSON.stringify(transport.status()),/PRIVATE_CANARY/);
+});
 
 test('issued records remain accepted after a later cycle while provider acceptance stays exact-current',()=>{
   const f=offlineTransport(),socket=f.connect(),first=socket.messages[0],capture=f.capture(first);

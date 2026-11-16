@@ -5,7 +5,16 @@ const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
 const fresh=(value,now)=>{const n=age(value,now);return n!==null&&n>=0&&n<5000;};
 const ACQUISITION_REASONS=new Set(['event_missing','event_stale','btc_missing','btc_stale','quotes_missing','quotes_stale','capture_unpaired','source_unverified']);
-const ANALYSIS_RECOVERY_REASONS=new Set([...ACQUISITION_REASONS,'round_expired']);
+const ANALYSIS_RECOVERY_REASONS=new Set([...ACQUISITION_REASONS,'round_expired','transport_disconnected']);
+const RECOVERABLE_DISCONNECTS=new Set(['capture_ack_timeout','socket_closed','socket_error','superseded']);
+function ownsTransport(origin,connection={}){
+  if(!origin)return false;
+  if((connection.hardDisconnectSequence??0)!==(origin.hardDisconnectSequence??0))return false;
+  if(!origin.instanceId)return connection.connected===true&&connection.generation===origin.generation;
+  if(connection.instanceId!==origin.instanceId)return false;
+  return !connection.lastDisconnectReason||RECOVERABLE_DISCONNECTS.has(connection.lastDisconnectReason)
+    ||Number.isSafeInteger(connection.disconnectSequence)&&connection.disconnectSequence<=origin.disconnectSequence;
+}
 const identity=s=>typeof s.roundKey==='string'&&typeof s.eventUrl==='string'&&s.terms&&typeof s.terms==='object'
   ?JSON.stringify([s.roundKey,s.eventUrl,s.terms,s.exchangeContractId||null]):null;
 function assess({snapshot={},connection={},collectorStopped=false,executionUncertain=false},now){
@@ -49,15 +58,16 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       state.incidents=state.incidents.slice(-19);
       state.incidents.push(i);state.activeId=i.id;
       const s=lastInput?.snapshot||{},prior=lastHealthyWindow;
-      recoveryOrigins.set(i.id,{generation:lastInput?.connection?.generation,start:prior?.start,end:prior?.end,identity:prior?.identity,
-        allowed:!a.recoveryBlocked&&!!prior?.identity&&identity(s)===prior.identity&&lastInput?.connection?.connected===true
-          &&lastInput.connection.generation===prior.generation&&a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))});
+      recoveryOrigins.set(i.id,{generation:prior?.generation,instanceId:prior?.instanceId,disconnectSequence:prior?.disconnectSequence,hardDisconnectSequence:prior?.hardDisconnectSequence,
+        start:prior?.start,end:prior?.end,identity:prior?.identity,
+        allowed:!a.recoveryBlocked&&!!prior?.identity&&identity(s)===prior.identity&&ownsTransport(prior,lastInput?.connection)
+          &&a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))});
       if(recoveryOrigins.size>20)recoveryOrigins.delete(recoveryOrigins.keys().next().value);persist();
     }else{const codes=[...new Set([...i.reasonCodes,...a.reasons])];
       if(codes.length!==i.reasonCodes.length){i.reasonCodes=codes;i.lastSeenAt=at;persist();}}
     const origin=recoveryOrigins.get(i.id);
     if(origin&&(a.recoveryBlocked||!a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))
-      ||lastInput?.connection?.connected!==true||lastInput.connection.generation!==origin.generation))origin.allowed=false;
+      ||a.stopped||!ownsTransport(origin,lastInput?.connection)))origin.allowed=false;
     return i;
   }
   function observe(input){
@@ -70,6 +80,10 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     const clockReversed=lastClock!==null&&time<lastClock;lastClock=time;
     const sameIdentity=prior?.identity!==null&&prior?.identity===identity(s);
     if(clockReversed){a.ready=false;a.recoveryBlocked=true;a.reasons=[...new Set([...a.reasons,'source_unverified'])];}
+    const transportChanged=prior&&!ownsTransport(prior,input.connection);
+    if((transportChanged&&!active())||['YES','NO'].some(side=>s.quoteStatus?.[side]?.status==='conflicting')){
+      a.ready=false;a.recoveryBlocked=true;a.reasons=[...new Set([...a.reasons,'capture_unpaired'])];
+    }
     const relatedWindow=prior&&(s.window==null||a.window&&(
       Date.parse(a.window.start)===prior.start&&Date.parse(a.window.end)===prior.end
       ||Date.parse(a.window.start)===prior.end&&Date.parse(a.window.end)===prior.end+900000));
@@ -91,7 +105,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       &&!['YES','NO'].some(side=>s.quoteStatus?.[side]?.status==='conflicting')
       &&a.reasons.every(reason=>ACQUISITION_REASONS.has(reason));
     if(acquisitionRecovery&&!a.boundaryGrace&&(time>=acquisitionRecovery.deadline||!acquisitionSafe)){
-      if(!sameIdentity||!uninterrupted||clockReversed)a.recoveryBlocked=true;
+      if(!sameIdentity||!ownsTransport(prior,input.connection)||clockReversed)a.recoveryBlocked=true;
       a.ready=false;a.reasons=[...new Set([...a.reasons,'source_unverified'])];acquisitionRecovery=null;
       trip(a);
     }
@@ -101,7 +115,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     }
     if(a.ready){hasBeenReady=true;lastHealthyAt=new Date(time).toISOString();badSince=null;
       acquisitionRecovery=null;
-      if(!active())lastHealthyWindow={start:Date.parse(a.window.start),end:Date.parse(a.window.end),at:time,generation:input.connection?.generation,identity:identity(s)};}
+      if(!active())rememberHealthy();}
     else if(!a.stopped&&!a.boundaryGrace&&!a.acquisitionGrace){
       badSince??=time;
       if(hasBeenReady||state.activeId||storeFailed||a.reasons.includes('execution_uncertain')
@@ -112,15 +126,24 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
           i.sourceStates=a.sourceStates;i.delivery.state='queued';persist();onIncident(clone(i));}
       }
     }else badSince=null;
+    if(active()&&(a.stopped||a.recoveryBlocked||!ownsTransport(recoveryOrigins.get(active().id),input.connection))){
+      const origin=recoveryOrigins.get(active().id);if(origin)origin.allowed=false;
+    }
     if(a.stopped){acquisitionRecovery=null;lastHealthyWindow=null;}
     return status();
+  }
+  function rememberHealthy(){const a=lastAssessment,s=lastInput?.snapshot||{};
+    lastHealthyWindow={start:Date.parse(a.window.start),end:Date.parse(a.window.end),at:now(),generation:lastInput?.connection?.generation,
+      instanceId:lastInput?.connection?.instanceId||null,disconnectSequence:lastInput?.connection?.disconnectSequence||0,
+      hardDisconnectSequence:lastInput?.connection?.hardDisconnectSequence||0,identity:identity(s)};
   }
   function status(){const a=lastAssessment||{ready:false,reasons:['event_missing','btc_missing'],stopped:false,boundaryGrace:false},i=active();
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,
       reasons:i?[...new Set([...i.reasonCodes,...a.reasons])]:a.reasons,incidentId:i?.id||null,
       firstSeenAt:i?.firstSeenAt||null,lastHealthyAt,resumeAvailable:a.ready&&!storeFailed,
       acknowledged:i?.acknowledged||false,boundaryGrace:a.boundaryGrace,acquisitionGrace:a.acquisitionGrace===true,recoveryDeadline:a.recoveryDeadline||null,
-      observerGeneration:lastInput?.connection?.generation||null,dataRecoveryEligible:!!(i&&recoveryOrigins.get(i.id)?.allowed),
+      observerGeneration:lastInput?.connection?.generation||null,observerInstanceId:lastInput?.connection?.instanceId||null,
+      dataRecoveryEligible:!!(i&&recoveryOrigins.get(i.id)?.allowed),
       incidentDelivery:i?clone(i.delivery):null,persistence:storeFailed?'unavailable':store?.supported?'durable':'memory'};
   }
   function acknowledge(id){const i=active();if(!i||i.id!==id)return false;i.acknowledged=true;persist();return !storeFailed;}
@@ -128,18 +151,19 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     if(!lastAssessment?.ready||storeFailed)return false;
     if(i){if(id!==i.id&&!i.acknowledged)return false;if(id===i.id&&!acknowledge(id))return false;
       i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';state.activeId=null;persist();}
-    return !storeFailed;
+    if(!storeFailed)rememberHealthy();return !storeFailed;
   }
-  function recoverData({startedAt,generation}={}){
+  function recoverData({startedAt,generation,instanceId}={}){
     if(lastInput)observe(lastInput);
     const i=active(),origin=i&&recoveryOrigins.get(i.id),s=lastInput?.snapshot||{},a=lastAssessment;
     const start=Date.parse(a?.window?.start),end=Date.parse(a?.window?.end);
     if(!i||!origin?.allowed||!Number.isFinite(startedAt)||Date.parse(i.firstSeenAt)<=startedAt
-      ||generation!==origin.generation||lastInput?.connection?.generation!==generation||lastInput.connection.connected!==true
+      ||(origin.instanceId?instanceId!==origin.instanceId:generation!==origin.generation)
+      ||!ownsTransport(origin,lastInput?.connection)||lastInput.connection.connected!==true
       ||storeFailed||!a?.ready||!identity(s)||!i.reasonCodes.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))
       ||!(start===origin.start&&end===origin.end&&identity(s)===origin.identity||start===origin.end&&end===origin.end+900000))return false;
     i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';
-    state.activeId=null;persist();return !storeFailed;
+    state.activeId=null;persist();if(!storeFailed)rememberHealthy();return !storeFailed;
   }
   function queued(){const terminal=new Set(['repair_interrupted','repair_time_limit','repair_reported_blocked','dispatcher_stopped','repair_authorization_changed','repair_output_limit']);
     return clone(state.incidents.filter(i=>i.resolvedAt===null&&['queued','maintenance','blocked','failed'].includes(i.delivery.state)
