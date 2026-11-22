@@ -243,6 +243,9 @@ async function harness(options = {}) {
     click(id) { return elements.get(id).click(); }};
 }
 
+// #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
+async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
+
 test('actual popup activation handler coalesces overlapping clicks and reuses owned tabs', async () => {
   const f = await harness();
   await Promise.all([f.click('toggleObservations'), f.click('toggleObservations')]);
@@ -416,7 +419,7 @@ test('cost settings preserve unknown defaults, explicit zero and user edits with
   const body=f.providerRequests.find(r=>r.url.endsWith('/settings')).body;
   assert.deepEqual(body.decisionCosts,{runningCostPerRoundCents:0,settlementFeeCents:1.25});
   const count=f.providerRequests.length;f.edit('roundRunningCost','-1');await f.click('saveProviderSettings');
-  assert.equal(f.providerRequests.length,count);assert.match(f.elements.get('keyStatus').textContent,/nonnegative/);
+  assert.equal(f.providerRequests.length,count);assert.match(f.elements.get('providerSettingsStatus').textContent,/Not saved: cost assumptions must be blank or 0 to 1,000,000/);
   assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'),false);
 });
 
@@ -1554,7 +1557,12 @@ test('header modes persist preferences without starting from status or saved Aut
   assert.equal(f.elements.has('autoSessionOrders'),false);
   for(let i=0;i<3;i++){f.render();await f.flush();}
   assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
-  await f.click('workflowAuto');
+  await f.click('workflowAuto');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'selecting Auto never starts it');
+  assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
+  await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'the first Start only asks for confirmation');
+  assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, 1 contract per round, entry price at most 99¢, minimum strength 7\/10, 5 cycles/);
+  await f.click('workflowStart');
   const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
   assert.equal(start.mode,'auto');assert.equal(start.cycleLimit,5);assert.equal(start.limits.maxSpendCents,300);assert.equal(start.limits.maxContractsPerCycle,1);
   assert.match(f.elements.get('workflowStatus').textContent,/Auto running/);
@@ -1627,7 +1635,7 @@ test('countdown and saved limits are explicit, while live status updates preserv
 
 test('Stop supersedes delayed Start and repeated Start coalesces',async()=>{
   const workflowStartGate=deferred(),f=await harness({settings:true,workflowStartGate});
-  const starting=f.click('workflowAuto');await f.flush();await f.click('workflowAuto');
+  const starting=f.click('workflowStart');await f.flush();await f.click('workflowStart');
   assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
   await f.click('workflowStop');assert.match(f.elements.get('workflowStatus').textContent,/stopped/);
   workflowStartGate.resolve();await starting;
@@ -1639,7 +1647,7 @@ test('unconfirmed stop and mismatched start remain unknown',async()=>{
   await f.click('workflowStop');assert.match(f.elements.get('workflowStatus').textContent,/unverified/);
   assert.match(f.elements.get('workflowControlResult').textContent,/do not assume an in-flight order was canceled/);
   const mismatch=await harness({settings:true,workflowStartResult:{mode:'manual'}});
-  await mismatch.click('workflowAuto');assert.match(mismatch.elements.get('workflowStatus').textContent,/unverified/);
+  await startAuto(mismatch);assert.match(mismatch.elements.get('workflowStatus').textContent,/unverified/);
   assert.match(mismatch.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
 });
 
@@ -1717,7 +1725,7 @@ test('Remember requires a successful protected-save receipt even when an older s
 
 test('Auto start with altered limits is unverified and never shows running approval',async()=>{
   const f=await harness({settings:true,workflowStartResult:{limits:{maxSpendCents:100000}}});
-  await f.click('workflowAuto');assert.match(f.elements.get('workflowStatus').textContent,/unverified/);
+  await startAuto(f);assert.match(f.elements.get('workflowStatus').textContent,/unverified/);
   assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
 });
 
@@ -1731,11 +1739,12 @@ test('completed countdown and Auto mode both block manual card submission',async
 });
 
 
-test('Start submits the same Manual or Auto mode displayed despite conflicting saved preferences',async()=>{
-  for(const [savedMode,runtimeMode,label] of [['auto','manual','Start Manual'],['manual','auto','Start Auto']]){
+test('outside a run, Start shows and submits the selected mode, not the last runtime mode',async()=>{
+  for(const [savedMode,runtimeMode,label] of [['auto','manual','Start Auto'],['manual','auto','Start Manual']]){
     const f=await harness({settings:true,state:{workflowPreferences:{mode:savedMode,cycleLimit:0}},workflowStatus:{state:'stopped',mode:runtimeMode}});
     assert.equal(f.elements.get('workflowStart').textContent,label);
-    await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,runtimeMode);
+    await f.click('workflowStart');if(savedMode==='auto')await f.click('workflowStart');
+    assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,savedMode);
   }
 });
 
@@ -1938,17 +1947,69 @@ test('spend-limit completion preserves the Unlimited or finite remaining-cycle l
 
 test('a stale status cannot change the mode between the Start label and its click',async()=>{
   const now=Date.parse('2026-11-14T23:34:00Z');
-  const f=await harness({settings:true,now,state:{workflowPreferences:{mode:'auto',cycleLimit:0}},workflowStatus:{state:'stopped',mode:'manual'}});
+  const f=await harness({settings:true,now,state:{workflowPreferences:{mode:'manual',cycleLimit:0}},workflowStatus:{state:'stopped',mode:'auto'}});
   assert.equal(f.elements.get('workflowStart').textContent,'Start Manual');f.setNow(now+3000);
   await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,'manual');
 });
 
-test('explicit mode toggles override the displayed mode',async()=>{
+test('explicit mode toggles select the mode that Start then uses',async()=>{
   for(const [runtimeMode,chosenMode] of [['manual','auto'],['auto','manual']]){
     const f=await harness({settings:true,workflowStatus:{state:'stopped',mode:runtimeMode}});
     await f.click(chosenMode==='auto'?'workflowAuto':'workflowManual');
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);assert.equal(f.state.workflowPreferences.mode,chosenMode);
+    await f.click('workflowStart');if(chosenMode==='auto')await f.click('workflowStart');
     assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').mode,chosenMode);
   }
+});
+test('mode buttons are disabled during a run and clicking them never switches or starts it',async()=>{
+  const f=await harness({settings:true,workflowStatus:{state:'running',mode:'manual'}});
+  assert.equal(f.elements.get('workflowAuto').disabled,true);assert.equal(f.elements.get('workflowManual').disabled,true);
+  await f.click('workflowAuto');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+  assert.equal(f.state.workflowPreferences,undefined);
+});
+test('Auto confirmation expires after ten seconds and needs a fresh confirmation',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),f=await harness({settings:true,now,state:{workflowPreferences:{mode:'auto',cycleLimit:0}}});
+  await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+  f.setNow(now+10001);f.render();await f.flush();assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
+  await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'an expired confirmation does not start');
+  await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+});
+test('unsaved limit edits block Start so the run never uses limits other than those shown',async()=>{
+  const f=await harness({settings:true});f.edit('autoSessionBudget','10.00');f.edit('autoSessionContracts','5');
+  await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+  assert.match(f.elements.get('workflowControlResult').textContent,/unsaved limit edits/);
+  await f.click('saveWorkflowLimits');await f.click('workflowStart');
+  const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
+  assert.equal(start.limits.maxSpendCents,1000);assert.equal(start.limits.maxContractsPerCycle,5);
+});
+test('Apply Jev settings validates locally, reports next to the button and never sends the countdown',async()=>{
+  const f=await harness({settings:true});
+  f.edit('providerInterval','0');await f.click('saveProviderSettings');
+  assert.equal(f.providerRequests.some(r=>r.url.endsWith('/settings')),false);
+  assert.match(f.elements.get('providerSettingsStatus').textContent,/whole number of seconds from 1 to 60/);
+  f.edit('providerInterval','20');f.edit('missingScanThreshold','11');await f.click('saveProviderSettings');
+  assert.match(f.elements.get('providerSettingsStatus').textContent,/from 1 to 10/);
+  f.edit('missingScanThreshold','3');await f.click('saveProviderSettings');
+  const body=f.providerRequests.find(r=>r.url.endsWith('/settings')).body;
+  assert.equal('roundLimit' in body,false);assert.equal(body.intervalSeconds,20);assert.equal(body.missingScanThreshold,3);
+  assert.match(f.elements.get('providerSettingsStatus').textContent,/^Saved\./);
+});
+test('Live Sync and the run share one minimum strength threshold',async()=>{
+  const f=await harness({settings:true,state:{liveSyncEnabled:true,strengthThreshold:9,workflowPreferences:{mode:'manual',cycleLimit:0,limits:{minRating:5}}}});
+  await f.flush();assert.equal(f.state.strengthThreshold,5,'a stale separate Live Sync threshold is aligned to the run preference');
+  assert.equal(f.elements.has('strengthThreshold'),false,'the duplicate threshold input is gone');
+  f.edit('autoSessionRating','6');await f.click('saveWorkflowLimits');assert.equal(f.state.strengthThreshold,6);
+  await f.click('saveLiveSync');assert.match(f.elements.get('liveSyncSettingsStatus').textContent,/minimum strength 6\/10/);
+});
+test('tabs follow the ARIA tabs pattern with arrow, Home and End keys',async()=>{
+  const f=await harness({panel:true});
+  f.elements.get('overviewTab').handlers.keydown({key:'ArrowRight',preventDefault(){}});
+  assert.equal(f.elements.get('observationsPane').hidden,false);assert.equal(f.elements.get('overview').hidden,true);
+  assert.equal(f.elements.get('observationsTab').attributes['aria-selected'],'true');assert.equal(f.elements.get('observationsTab').attributes.tabindex,'0');
+  assert.equal(f.elements.get('overviewTab').attributes.tabindex,'-1');
+  f.elements.get('observationsTab').handlers.keydown({key:'End',preventDefault(){}});assert.equal(f.elements.get('activity').hidden,false);
+  f.elements.get('activityTab').handlers.keydown({key:'ArrowRight',preventDefault(){}});assert.equal(f.elements.get('overview').hidden,false);
+  assert.match(f.html,/<nav class="tabs" role="tablist"/);assert.match(f.html,/id="settingsPane" class="body" role="tabpanel" aria-labelledby="openSettings"/);
 });
 
 test('a resolved but unconfirmed Stop response never claims the run stopped',async()=>{
