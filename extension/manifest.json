@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "BTC Market Observer",
+  "version": "0.0.6",
+  "description": "BTC observations, position actions, quantity presets and explicitly armed automatic sessions with issue pauses.",
+  "permissions": ["storage", "sidePanel", "activeTab", "alarms"],
+  "minimum_chrome_version": "120",
+  "host_permissions": ["https://robinhood.com/*", "http://127.0.0.1:8765/*"],
+  "background": {"service_worker": "background.js"},
+  "content_scripts": [
+    {"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*"], "js": ["public-quote-main.js"], "run_at":"document_start", "world":"MAIN"},
+    {"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*"], "js": ["public-quote-feed.js"], "run_at":"document_start", "world":"ISOLATED"},
+    {"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*", "https://robinhood.com/crypto/BTC*"], "js": ["market.js", "public-records.js", "estimate.js", "collector-policy.js", "acquisition.js", "capture-region.js", "order-sizing.js", "ticket.js", "live-sync.js", "order-controller.js", "content.js"]}
+  ],
+  "side_panel": {"default_path":"sidepanel.html"},
+  "options_ui": {"page":"settings.html", "open_in_tab":true},
+  "action": {"default_title":"Open BTC observer side panel"}
+}

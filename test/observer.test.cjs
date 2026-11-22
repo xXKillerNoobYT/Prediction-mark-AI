@@ -1,0 +1,280 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {windowUtc,wait,hypotheticalNet} = require('../extension/market.js');
+const {sanitize,parseDecision,createServer} = require('../companion/server.cjs');
+test('UTC windows reject invalid dates, timezone and duration', () => {
+  assert.deepEqual(windowUtc('November 14, 2026','BTC 15 min · 6:15–6:30 PM EST'),{start:'2026-11-14T23:15:00.000Z',end:'2026-11-14T23:30:00.000Z'});
+  assert.equal(windowUtc('November 14, 2026','BTC 15 min · 6:15–6:30 PM EDT'),null);
+  assert.equal(windowUtc('February 30, 2026','BTC 15 min · 6:15–6:30 PM EST'),null);
+  assert.equal(windowUtc('November 14, 2026','BTC 15 min · 6:15–6:45 PM EST'),null);
+});
+test('hold and unknown inputs never yield an entry', () => {
+  assert.equal(wait(null).action,'WAIT');
+  const r=wait({observedAt:'2026-11-14T23:15:00Z',window:{end:'2026-11-14T23:30:00Z'}},Date.parse('2026-11-14T23:31:00Z'));
+  assert.equal(r.limitCents,null); assert.match(r.reasons.join(' '),/expired/);
+});
+test('hypothetical fees count both transactions',()=>{assert.equal(hypotheticalNet(40,60),16); assert.equal(hypotheticalNet(40,100,false),58); assert.throws(()=>hypotheticalNet(-1,20));});
+test('records discard unrecognized and private fields',()=>{
+  const rec=sanitize({type:'observation',at:'2026-11-14T23:15:00Z',observation:{sourceUrl:'https://robinhood.com/events/abc',observedAt:'2026-11-14T23:15:00Z',labels:['secret-token','Yes · $63,703.82 or above'],quotes:['Bid 34¢ · Ask 35¢'],unknownGaps:['private'],balance:'secret'}});
+  assert.deepEqual(rec.observation.labels,['Yes · $63,703.82 or above']); assert.doesNotMatch(JSON.stringify(rec),/secret|private/);
+  assert.throws(()=>sanitize({type:'buy',at:'2026-11-14T23:15:00Z'}));
+});
+test('provider response validation is offline',()=>{
+  const response={model:'~typesafe/jev-latest',usage:{cost:0},answers:{action:{type:'choice',choice:'WAIT',confidence:.7,probabilities:{WAIT:.7,YES:.2,NO:.1}}}};
+  assert.equal(parseDecision(response).choice,'WAIT'); response.usage.cost=-1; assert.throws(()=>parseDecision(response));
+});
+test('loopback rejects wrong origin and buy route and deduplicates', async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'observer-')); const id='a'.repeat(32); const server=createServer({extensionId:id,logFile:path.join(dir,'log')});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port; t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const post=(url,origin,body)=>fetch(testOrigin+url,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'},body:JSON.stringify(body)});
+  const record={type:'signal',at:'2026-11-14T23:15:00Z',action:'WAIT'};
+  assert.equal((await post('/records','https://evil.example',record)).status,403);
+  assert.equal((await post('/buy','chrome-extension://'+id,record)).status,404);
+  assert.equal((await post('/records','chrome-extension://'+id,record)).status,201);
+  assert.equal((await post('/records','chrome-extension://'+id,record)).status,200);
+  assert.equal(fs.readFileSync(path.join(dir,'log'),'utf8').trim().split('\n').length,1);
+});
+
+test('mock provider returns an advisory action without a trade or forecast', async()=>{
+  const {offlineDecision}=require('../companion/jev.cjs');
+  const result=await offlineDecision({window:null,quotes:[]}, async request=>{
+    assert.equal(request.model,'~typesafe/jev-latest');
+    assert.equal(request.questions.action.type,'choice');
+    return {model:'~typesafe/jev-latest',usage:{cost:0},answers:{action:{type:'choice',choice:'YES',confidence:.8,probabilities:{WAIT:.1,YES:.8,NO:.1}}}};
+  });
+  assert.equal(result.decision.choice,'YES'); assert.equal(result.effectiveAction,undefined);
+  await assert.rejects(offlineDecision({},null));
+});
+
+test('experimental forecasts support a bounded limit only with all gates satisfied',()=>{
+  const {recommend}=require('../extension/market.js');
+  const now=Date.parse('2026-11-14T23:26:36Z');
+  const base={entryHold:false,entryState:'none',observation:{observedAt:'2026-11-14T23:26:36Z',window:{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},terms:{source:'designated source',condition:'at or above threshold',averaging:'specified average',cutoff:'23:30 UTC'},asks:{YES:70,NO:70}},forecasts:[{kind:'uncalibrated',side:'YES',probability:.92,method:'fixture method',version:'1',assumptions:['historical fixture']},{kind:'uncalibrated',side:'NO',probability:.08,method:'fixture method',version:'1',assumptions:['historical fixture']}],fees:{kind:'scenario',cents:2,label:'two cents assumed'},marginCents:5};
+  const result=recommend(base,now);
+  assert.equal(result.action,'BUY YES'); assert.equal(result.limitCents,85); assert.equal(result.expiry,'2026-11-14T23:27:06.000Z');
+  assert.equal(recommend({...base,entryHold:true},now).action,'WAIT');
+  assert.equal(recommend({...base,forecasts:null},now).action,'WAIT');
+  assert.equal(recommend({...base,fees:{kind:'scenario',cents:2}},now).action,'WAIT');
+  assert.equal(recommend({...base,observation:{...base.observation,terms:null}},now).action,'WAIT');
+  assert.equal(recommend(base,now+31000).action,'WAIT');
+  assert.equal(recommend({...base,observation:{...base.observation,asks:{YES:86,NO:70}}},now).limitCents,null);
+});
+test('early exit fixture uses the stated hypothetical fees',()=>assert.equal(hypotheticalNet(60,70),6));
+
+test('midnight and noon windows use the correct Eastern meridiem',()=>{
+  assert.deepEqual(windowUtc('November 14, 2026','BTC 15 min · 11:45–12:00 PM EST'),{start:'2026-11-14T16:45:00.000Z',end:'2026-11-14T17:00:00.000Z'});
+  assert.deepEqual(windowUtc('November 14, 2026','BTC 15 min · 11:45–12:00 AM EST'),{start:'2026-11-15T04:45:00.000Z',end:'2026-11-15T05:00:00.000Z'});
+});
+
+test('About accepts exact midnight cross-date settlement terms and rejects unrelated dates or invalid intervals',()=>{
+  const {parseAbout}=require('../extension/market.js');
+  const title='BTC 15 min · 11:45–12:00 AM EST';
+  const make=(end,start)=>`Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 12:00 AM EST on ${end} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 11:45 PM EST on ${start}, then the market resolves to Yes.`;
+  for(const [end,start,expected] of [['Nov 15, 2026','November 14, 2026','2026-11-15T04:45:00.000Z'],
+    ['Dec 1, 2026','November 30, 2026','2026-12-01T04:45:00.000Z'],['Jan 1, 2027','December 31, 2026','2027-01-01T04:45:00.000Z']]) {
+    const value=parseAbout(make(end,start),title,null);assert.ok(value);assert.equal(value.window.start,expected);
+    assert.equal(Date.parse(value.window.end)-Date.parse(value.window.start),900000);assert.match(value.condition,/is at least/);
+  }
+  for(const text of [make('Nov 16, 2026','November 14, 2026'),make('Nov 31, 2026','November 30, 2026'),
+    make('Nov 15, 2026','November 14, 2026').replace('12:00 AM','12:15 AM')])assert.equal(parseAbout(text,title,null),null);
+});
+
+test('displayed thresholds accept zero one or two decimals and normalize before terms quote and round identity',()=>{
+  const M=require('../extension/market.js'),P=require('../extension/public-records.js');
+  for(const [raw,canonical]of [['100','100.00'],['100.2','100.20'],['100.20','100.20'],['1,000.2','1,000.20']])assert.equal(M.normalizeThreshold(raw),canonical);
+  for(const raw of ['1,00.20','00.20','100.234','1e2','-100','100.','1,,000.2'])assert.equal(M.normalizeThreshold(raw),null);
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const make=value=>`Will the price of Bitcoin be at or above the $${value} target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.`;
+  const terms=M.parseAbout(make('100.2'),title,null);assert.equal(terms.threshold,'100.20');assert.equal(terms.displayThreshold,'100.2');
+  const pair=M.quotePair('Yes · $100.20 or above','Bid 32¢ · Ask 33¢');
+  const o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/decimal-fixture',title,terms,window:terms.window,observedAt:'2026-11-14T23:34:00Z',pairs:[pair]});
+  assert.equal(o.threshold,'100.20');assert.equal(o.conflicts.length,0);assert.equal(o.terms.displayThreshold,'100.2');
+  const second=P.sanitizeObservation({...o,terms:M.parseAbout(make('100.20'),title,null)});
+  assert.equal(P.marketFingerprint(o,null),P.marketFingerprint(second,null));
+  assert.equal(M.roundKey(terms.window,'100.2',o.sourceUrl),M.roundKey(terms.window,'100.20',o.sourceUrl));
+});
+test('quote pairs require an unambiguous labeled side and bounded bid ask',()=>{
+  const {quotePair,roundKey}=require('../extension/market.js');
+  const q=quotePair('Yes · $63,703.82 or above','Bid 69¢ · Ask 70¢');
+  assert.deepEqual(q,{side:'YES',threshold:'63,703.82',condition:'or above',bid:69,ask:70});
+  assert.equal(quotePair('Yes · $63,703.82 or above','Bid 71¢ · Ask 70¢'),null);
+  assert.equal(roundKey({start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},q.threshold,null),null);
+  assert.match(roundKey({start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},q.threshold,'https://robinhood.com/events/example'),/2026-11-14T23:15:00.000Z/);
+});
+test('live adapter is disabled by default and mock transport is bounded',async()=>{
+  const {createAdapter}=require('../companion/jev.cjs'); let calls=0;
+  const mock=async(url,options)=>{ calls++; assert.equal(url,'https://openrouter.ai/api/alpha/decisions'); assert.equal(JSON.parse(options.body).model,'~typesafe/jev-latest'); return new Response(JSON.stringify({model:'~typesafe/jev-latest',usage:{cost:0},answers:{action:{type:'choice',choice:'WAIT',confidence:.7,probabilities:{WAIT:.7,YES:.2,NO:.1}}}})); };
+  await assert.rejects(createAdapter({fetchImpl:mock})({})); assert.equal(calls,0);
+  const adapter=createAdapter({enabled:true,key:'test-only',fetchImpl:mock,now:()=>100000});
+  assert.equal((await adapter({})).choice,'WAIT'); await assert.rejects(adapter({})); assert.equal(calls,1);
+});
+
+test('reported outcomes require a preceding signal reference',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'observer-')); const id='b'.repeat(32); const server=createServer({extensionId:id,logFile:path.join(dir,'log')});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port; t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const post=body=>fetch(testOrigin + '/records',{method:'POST',headers:{Origin:'chrome-extension://'+id,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'},body:JSON.stringify(body)});
+  const at='2026-11-14T23:15:00Z',reference='c'.repeat(64),result={type:'user_reported_outcome',at,reference,outcome:'loss'};
+  assert.equal((await post(result)).status,400);
+  assert.equal((await post({type:'signal',at,reference,action:'WAIT'})).status,201);
+  assert.equal((await post(result)).status,201);
+});
+
+test('rollover destination must be a current later fifteen-minute window',()=>{
+  const {validDestination}=require('../extension/market.js');
+  const old={end:'2026-11-14T23:30:00Z'}, next={start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'};
+  assert.equal(validDestination(old,next,Date.parse('2026-11-14T23:31:00Z')),true);
+  assert.equal(validDestination(old,next,Date.parse('2026-11-14T23:29:59Z')),false);
+  assert.equal(validDestination(old,{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},Date.parse('2026-11-14T23:31:00Z')),false);
+  assert.equal(validDestination(old,null,Date.parse('2026-11-14T23:31:00Z')),false);
+});
+
+test('discovery accepts BTC event links without depending on slug dates',()=>{
+  const {discoveryCandidate}=require('../extension/market.js');
+  const label='Nov 14 BTC 15 min · 6:00–6:15 PM EST';
+  assert.equal(discoveryCandidate('/events/87523491-590f-4cca-a644-05788aa544f2',label),true);
+  assert.equal(discoveryCandidate('/events/btc-15-min-63-46342-target-nov-14-2026?source=prediction_hub_card',label),true);
+  assert.equal(discoveryCandidate('/events/abc?source=event_contract_position',label),false);
+  assert.equal(discoveryCandidate('https://elsewhere.example/events/abc',label),false);
+  assert.equal(discoveryCandidate('/events/abc','ETH 15 min'),false);
+});
+
+test('About terms parse exact settlement condition and reject a conflicting window',()=>{
+  const {parseAbout}=require('../extension/market.js');
+  const about="About Will the price of Bitcoin be at or above the $63,713.28 target price at the end of the 15-minute window? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const w={start:'2026-11-14T23:30:00.000Z',end:'2026-11-14T23:45:00.000Z'};
+  const result=parseAbout(about,'BTC 15 min · 6:30–6:45 PM EST',w);
+  assert.equal(result.threshold,'63,713.28'); assert.match(result.condition,/is at least/); assert.equal(result.source,"CF Benchmarks' BRTI");
+  assert.equal(parseAbout(about,'BTC 15 min · 6:15–6:30 PM EST',{start:'2026-11-14T23:15:00.000Z',end:'2026-11-14T23:30:00.000Z'}),null);
+});
+
+test('strength six watches, seven qualifies, and reported entry prevents re-entry',()=>{
+  const {recommend}=require('../extension/market.js'); const now=Date.parse('2026-11-14T23:26:36Z');
+  const forecast=(side,probability)=>({kind:'uncalibrated',side,probability,method:'fixture',version:'1',assumptions:['fixture']});
+  const input={entryHold:false,entryState:'none',observation:{observedAt:'2026-11-14T23:26:36Z',window:{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},terms:{source:'source',condition:'condition',averaging:'average',cutoff:'cutoff'},asks:{YES:70,NO:70}},fees:{kind:'scenario',cents:2,label:'assumed'},marginCents:5};
+  const watch=recommend({...input,forecasts:[forecast('YES',.87),forecast('NO',.13)]},now);
+  assert.equal(watch.action,'WAIT'); assert.equal(watch.displayAction,'WATCH YES'); assert.equal(watch.strength,6); assert.equal(watch.limitCents,null);
+  assert.equal(recommend({...input,forecasts:[forecast('YES',.89),forecast('NO',.11)]},now).action,'BUY YES');
+  assert.equal(recommend({...input,forecasts:[forecast('YES',.85),forecast('NO',.15)]},now).action,'WAIT');
+  assert.equal(recommend({...input,entryState:'filled',forecasts:[forecast('YES',.95),forecast('NO',.05)]},now).action,'WAIT');
+  assert.equal(recommend({...input,forecasts:[forecast('YES',.05),forecast('NO',.95)]},now).action,'BUY NO');
+  assert.equal(recommend({...input,forecasts:[forecast('YES',.95),{side:'NO'}]},now).action,'WAIT');
+});
+
+test('snapshot reports unavailable, fresh, stale and stopped without private fields',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'observer-')); const id='d'.repeat(32); let now=Date.parse('2026-11-14T23:26:36Z');
+  const server=createServer({extensionId:id,logFile:path.join(dir,'log'),now:()=>now});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port; t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const headers={Origin:'chrome-extension://'+id,'Content-Type':'application/json','X-Market-Observer':'1','Connection':'close'};
+  const get=()=>fetch(testOrigin + '/snapshot',{headers:{Connection:'close'}}).then(r=>r.json());
+  assert.equal((await get()).status,'unavailable');
+  const at='2026-11-14T23:26:36Z';
+  const record={type:'observation',at,observation:{sourceUrl:'https://robinhood.com/events/abc',observedAt:at,window:{start:'2026-11-14T23:15:00Z',end:'2026-11-14T23:30:00Z'},pairs:[{side:'YES',threshold:'63,703.82',condition:'or above',bid:69,ask:70}],spotContext:{price:'$63,778.61',observedAt:at},balance:'private'}};
+  assert.equal((await fetch(testOrigin + '/records',{method:'POST',headers,body:JSON.stringify(record)})).status,201);
+  const fresh=await get(); assert.equal(fresh.status,'incomplete'); assert.equal(fresh.usable,false); assert.equal(fresh.selectedQuote.ask,70); assert.equal(fresh.spotStatus,'fresh'); assert.doesNotMatch(JSON.stringify(fresh),/private/);
+  assert.equal((await fetch(testOrigin + '/snapshot',{headers:{Origin:'https://evil.example',Connection:'close'}})).status,403);
+  now+=30000; assert.equal((await get()).status,'stale');
+  assert.equal((await fetch(testOrigin + '/collector',{method:'POST',headers,body:JSON.stringify({active:false})})).status,200);
+  assert.equal((await get()).collector,'stopped');
+});
+
+test('snapshot preserves About identity, independent spot and stop through late writes', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-'));
+  const id = 'e'.repeat(32);
+  let now = Date.parse('2026-11-14T23:34:00Z');
+  let providerCalls = 0;
+  const server = createServer({extensionId:id, logFile:path.join(dir, 'log'), now:() => now,
+    fetchImpl:async () => { providerCalls++; throw Error('should not run'); }});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port;
+  t.after(() => { server.close(); fs.rmSync(dir, {recursive:true, force:true}); });
+  const headers = {Origin:'chrome-extension://' + id, 'Content-Type':'application/json',
+    'X-Market-Observer':'1', Connection:'close'};
+  const post = (route, body) => fetch(testOrigin + route,
+    {method:'POST', headers, body:JSON.stringify(body)});
+  const get = () => fetch(testOrigin + '/snapshot',
+    {headers:{Connection:'close'}}).then(response => response.json());
+  const text = "Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const title = 'BTC 15 min · 6:30–6:45 PM EST';
+  const terms = require('../extension/market.js').parseAbout(text, title, null);
+  const at = new Date(now).toISOString();
+  const record = {type:'observation', at, observation:{
+    sourceUrl:'https://robinhood.com/events/fixture', observedAt:at, title,
+    window:terms.window, terms,
+    pairs:[{side:'YES', threshold:'63,713.28', condition:'or above', bid:32, ask:33,
+      thresholdProvenance:'About'}],
+  }};
+  assert.equal((await post('/records', {type:'spot', at,
+    spot:{price:'$63,644.31', observedAt:at}})).status, 201);
+  assert.equal((await post('/records', record)).status, 201);
+  const fresh = await get();
+  assert.equal(fresh.status, 'fresh');
+  assert.equal(fresh.usable, true);
+  assert.equal(fresh.thresholdProvenance, 'About');
+  assert.match(fresh.terms.condition, /is at least/);
+  assert.match(fresh.roundKey, /23:30:00/);
+  assert.equal(fresh.exchangeContractId, null);
+  assert.equal(fresh.spotContext.price, '$63,644.31');
+  assert.equal((await post('/decisions', record)).status, 503);
+  assert.equal(providerCalls, 0);
+  assert.equal((await post('/collector', {active:false})).status, 200);
+  now += 1000;
+  record.at = record.observation.observedAt = new Date(now).toISOString();
+  assert.equal((await post('/records', record)).status, 201);
+  assert.equal((await post('/collector', {status:'burst'})).status, 200);
+  assert.equal((await get()).collector, 'stopped');
+  assert.equal((await get()).usable, false);
+  assert.equal((await post('/collector', {active:true})).status, 200);
+  assert.equal((await get()).usable, true);
+  const original = record.observation.observedAt;
+  record.at = record.observation.observedAt = '2026-11-14T23:33:59Z';
+  await post('/records', record);
+  assert.equal((await get()).observedAt, original);
+  now += 60000;
+  assert.equal((await get()).status, 'stale');
+});
+
+test('HTTP export reads only the configured repository log and rejects foreign origins', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observer-export-'));
+  const logFile = path.join(dir, 'runtime', 'records.jsonl');
+  const id = 'f'.repeat(32);
+  const server = createServer({extensionId:id, logFile});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const testOrigin = 'http://127.0.0.1:' + server.address().port;
+  t.after(() => { server.close(); fs.rmSync(dir, {recursive:true, force:true}); });
+  const headers = {Origin:'chrome-extension://' + id, 'Content-Type':'application/json',
+    'X-Market-Observer':'1', Connection:'close'};
+  const at = '2026-11-14T23:30:00Z';
+  const record = {type:'observation', at, observation:{
+    sourceUrl:'https://robinhood.com/events/export-fixture', observedAt:at,
+    title:'private-title', rawDOM:'private-DOM', balance:'secret',
+  }};
+  assert.equal((await fetch(testOrigin + '/records',
+    {method:'POST', headers, body:JSON.stringify(record)})).status, 201);
+  const response = await fetch(testOrigin + '/export', {headers:{Connection:'close'}});
+  const value = await response.json();
+  assert.equal(response.status, 200);
+  assert.equal(value.metadata.recordCount, 1);
+  assert.equal(value.metadata.coverage, 'companion_recorded_log');
+  assert.equal(value.metadata.logDestination, logFile);
+  assert.doesNotMatch(JSON.stringify(value), /secret|private-DOM|private-title|balance|rawDOM/);
+  const foreign = await fetch(testOrigin + '/export',
+    {headers:{Origin:'https://evil.example', Connection:'close'}});
+  assert.equal(foreign.status, 403);
+  assert.equal((await fetch(testOrigin + '/export?path=unrelated',
+    {headers:{Connection:'close'}})).status, 403);
+  const stop = await fetch(testOrigin + '/collector',
+    {method:'POST', headers, body:JSON.stringify({active:false, commandId:200})});
+  assert.equal(stop.status, 200);
+  const lateStart = await fetch(testOrigin + '/collector',
+    {method:'POST', headers, body:JSON.stringify({active:true, commandId:199})});
+  assert.equal((await lateStart.json()).status, 'superseded');
+  const snapshot = await fetch(testOrigin + '/snapshot', {headers:{Connection:'close'}});
+  assert.equal((await snapshot.json()).collector, 'stopped');
+});

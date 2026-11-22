@@ -1,0 +1,1 @@
+{"type":"object","additionalProperties":false,"properties":{"result":{"type":"string","enum":["diagnosed","checks_passed","blocked"]},"checksPassed":{"type":"boolean"},"sourceHead":{"type":"string","pattern":"^[a-f0-9]{40}$"}},"required":["result","checksPassed","sourceHead"]}

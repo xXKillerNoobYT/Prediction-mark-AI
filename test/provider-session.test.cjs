@@ -1,0 +1,398 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {createProviderSession} = require('../companion/provider-session.cjs');
+const {parseForecast, recommendation,forecastRequest} = require('../companion/forecast.cjs');
+const {createHistory} = require('../companion/market-context.cjs');
+const PublicRecords = require('../extension/public-records.js');
+const Market = require('../extension/market.js');
+
+const BASE = Date.parse('2026-11-14T23:34:00Z');
+function fixture() {
+  let now = BASE;
+  const title = 'BTC 15 min · 6:30–6:45 PM EST';
+  const about = "Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
+  const terms = Market.parseAbout(about,title,null);
+  let spot = {price:'$63,800.00',observedAt:new Date(now).toISOString()};
+  let current = PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/session',
+    observedAt:new Date(now).toISOString(),title,window:terms.window,terms,
+    pairs:[{side:'YES',threshold:'63,713.28',condition:'or above',bid:59,ask:60}],spotContext:spot});
+  const history=createHistory();
+  history.ingest({type:'observation',at:current.observedAt,evidenceReceivedAt:current.observedAt,observation:current});
+  return {history,getContext:settings=>history.packet(current,spot,now,settings),
+    now:()=>now, advance(ms){now+=ms;},
+    spot(value,time=now){spot={price:value,observedAt:new Date(time).toISOString()};},
+    quoteTime(time=now){const observedAt=new Date(time).toISOString();current={...current,observedAt,pairs:current.pairs.map(pair=>({...pair,observedAt}))};},
+    current:()=>current};
+}
+function response() {
+  return {model:'typesafe/jev-1.14',usage:{cost:0.001,input_tokens:100},answers:{
+    action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
+    settlement_yes:{type:'noul',noul:.806},
+    strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))},
+  }};
+}
+
+test('running cost estimate reaches decision math and shadow without changing saved settings',async()=>{
+  const f=fixture(),events=[];
+  const estimate={status:'assumed',value:2,source:'user-baseline-per-round'};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},getRunningCost:()=>estimate,
+    onUsage:(kind,event)=>events.push({kind,...event}),fetchImpl:async()=>new Response(JSON.stringify(response()))});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.equal(s.simulationState().decisionCosts.runningCostPerRoundCents,2);
+  assert.equal(s.status().decisionMath.costs.runningCostPerRoundCents.value,2);
+  assert.equal(s.status().settings.decisionCosts.runningCostPerRoundCents,null);
+  assert.deepEqual(events.map(x=>x.kind),['request','complete']);
+  assert.equal(events[0].id,events[1].id);assert.equal(events[1].reportedCostDollars,.001);
+  assert.doesNotMatch(JSON.stringify(events),/fake-test-key-only|Authorization|answers|holdings/);s.stop();
+});
+
+test('discarded replies retain reported costs and request failures record unknown billing',async()=>{
+  for(const fail of [false,true]){
+    const f=fixture(),events=[];let finish;
+    const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},onUsage:(kind,event)=>events.push({kind,...event}),
+      fetchImpl:()=>new Promise((resolve,reject)=>{finish=()=>fail?reject(Error('request failed')):resolve(new Response(JSON.stringify(response())));})});
+    enable(s);const pending=s.tick();s.stop();finish();assert.equal((await pending).status,'discarded');
+    assert.deepEqual(events.map(x=>x.kind),['request',fail?'unknown':'complete']);
+    assert.equal(events[0].id,events[1].id);
+    if(!fail)assert.equal(events[1].reportedCostDollars,.001);
+  }
+});
+function session(f, fetchImpl, records=[]) {
+  return createProviderSession({getContext:f.getContext,now:f.now,fetchImpl,
+    getEligibility:()=>({state:'none',hold:false}),appendForecast(record){records.push(PublicRecords.sanitize(record));}});
+}
+function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
+
+test('runtime state enforces safety and the original deadline without constructing model context',()=>{
+  const f=fixture();let packets=0,safety={state:'healthy',ready:true,resumeAvailable:true};
+  const s=createProviderSession({getContext:settings=>{packets++;return f.getContext(settings);},now:f.now,
+    getSafety:()=>safety,appendForecast:()=>{},schedule:()=>({unref(){}}),cancelSchedule:()=>{}});
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:1});enable(s);
+  assert.equal(s.status().analysisSession.phase,'active');packets=0;
+  assert.deepEqual(s.runtimeState(),{state:'running',running:true});assert.equal(packets,0);
+  safety={state:'paused',ready:false,resumeAvailable:false,reasons:['event_stale']};
+  assert.deepEqual(s.runtimeState(),{state:'safety_paused',running:false});assert.equal(packets,0);
+  safety={state:'healthy',ready:true,resumeAvailable:true};s.control({action:'start',commandId:3});packets=0;
+  f.advance(11*60000);
+  assert.deepEqual(s.runtimeState(),{state:'configured_stopped',running:false});assert.equal(packets,0);
+  const full=s.status();assert.equal(full.state,'configured_stopped');assert.equal(full.running,false);
+  assert.equal(full.analysisSession.phase,'completed');assert.equal(full.analysisSession.deadline,'2026-11-14T23:45:00.000Z');
+});
+
+test('explicit run billing snapshots read current-key usage without leaking private response fields',async()=>{
+  const f=fixture();let metadataCalls=0,usage=1;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},
+    usageFetchImpl:async(url,options)=>{metadataCalls++;assert.equal(url,'https://openrouter.ai/api/v1/key');assert.equal(options.method,'GET');
+      assert.equal(options.redirect,'error');assert.ok(options.signal);return new Response(JSON.stringify({data:{usage,label:'PRIVATE_CANARY',limit_remaining:500,organization_id:'PRIVATE_CANARY'}}));},
+    fetchImpl:async()=>new Response(JSON.stringify(response()))});
+  s.configure({key:'fake-test-key-only',commandId:1});assert.equal(s.canCaptureCostStart({action:'start',newSession:true,commandId:2}),true);
+  assert.equal(s.canCaptureCostStart({action:'start',commandId:2}),false);
+  await s.captureCostBoundary('start','2');s.control({action:'start',newSession:true,commandId:2});
+  assert.equal(s.canCaptureCostStart({action:'start',newSession:true,commandId:2}),false);
+  await s.tick();usage=1.001;s.control({action:'stop',commandId:3});await s.captureCostBoundary('end');
+  const value=s.status().costStudy;assert.equal(metadataCalls,2);assert.equal(value.reconciled,true);assert.equal(value.requestDelta,1);
+  assert.equal(value.keyUsageDeltaObserved,true);assert.equal(value.billingVerified,false);
+  assert.doesNotMatch(JSON.stringify(value),/PRIVATE_CANARY|limit_remaining|organization_id|fake-test-key-only|Authorization/);
+});
+
+test('a replacement key invalidates the old run billing baseline before its late response',async()=>{
+  const f=fixture();let release;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},usageFetchImpl:()=>new Promise(r=>{release=r;})});
+  s.configure({key:'fake-test-key-only',commandId:1});const pending=s.captureCostBoundary('start','2');await new Promise(setImmediate);
+  s.configure({key:'different-fake-test-key',commandId:3});
+  release(new Response(JSON.stringify({data:{usage:50}})));await pending;
+  assert.equal(s.status().costStudy.state,'invalidated');assert.equal(s.status().costStudy.keyUsageDeltaDollars,null);
+  assert.equal(s.status().running,false);
+});
+
+test('fractional strength evidence survives public recording without changing the rounded action gate',async()=>{
+  const f=fixture(),records=[],data=response();
+  data.answers.strength={type:'score',score:4.25,confidence:.35,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[String(i),i===4?.75:i===5?.25:0]))};
+  const s=session(f,async()=>new Response(JSON.stringify(data)),records);enable(s);
+  assert.equal((await s.tick()).status,'forecast_recorded');
+  const expected={score:4.25,confidence:.35,probabilities:data.answers.strength.probabilities};
+  assert.equal(s.status().lastForecast.strength,5);
+  assert.equal(s.status().lastForecast.actionConfidence,.9,'action confidence is distinct from score confidence');
+  assert.deepEqual(s.status().lastForecast.strengthEvidence,expected);
+  assert.deepEqual(records[0].forecast.strengthEvidence,expected);
+  const replay=PublicRecords.sanitize(JSON.parse(JSON.stringify(records[0])));
+  assert.deepEqual(replay.forecast.strengthEvidence,expected);
+  f.history.ingest(replay);
+  assert.equal(JSON.stringify(f.getContext({}).roundHistory).includes('strengthEvidence'),false,'past score bins are not repeated in the decision packet');
+  const legacy=structuredClone(replay);delete legacy.forecast.strengthEvidence;
+  assert.equal('strengthEvidence' in PublicRecords.sanitize(legacy).forecast,false);
+  const extra=structuredClone(replay);extra.forecast.strengthEvidence.privateKey='PRIVATE_CANARY';
+  assert.doesNotMatch(JSON.stringify(PublicRecords.sanitize(extra)),/PRIVATE_CANARY|privateKey/);
+  for(const mutate of [x=>x.score=10,x=>x.confidence=2,x=>x.probabilities[4]=.5,x=>x.score=7]){
+    const bad=structuredClone(replay);mutate(bad.forecast.strengthEvidence);assert.throws(()=>PublicRecords.sanitize(bad));
+  }
+  assert.equal(s.status().recommendation.action,'WAIT');s.stop();
+});
+
+test('model planning expenses retain declared zero and unknown while flooring finite exit assumptions',async()=>{
+  for(const declared of [0,.02,2,5,null]){
+    const f=fixture();let request,calls=0;
+    const s=session(f,async(_url,options)=>{calls++;request=JSON.parse(options.body);return new Response(JSON.stringify(response()));});
+    s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,decisionCosts:{runningCostPerRoundCents:2,settlementFeeCents:declared}});
+    enable(s);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,1);
+    const expected=declared===null?null:Math.max(2,declared),math=request.state.decisionMath;
+    assert.equal(s.status().settings.decisionCosts.settlementFeeCents,declared);
+    assert.equal(math.costs.settlementFeeCents.value,expected);
+    assert.equal(math.costs.settlementFeeCents.status,declared===null?'unknown':'assumed');
+    assert.equal(request.state.planningCostBasis.declaredSettlementFeeCents,declared);
+    assert.equal(request.state.planningCostBasis.effectiveSettlementFeeCents,expected);
+    assert.equal(request.state.planningCostBasis.actualFeeStatus,'unknown');
+    assert.equal(s.simulationState().decisionCosts.settlementFeeCents,expected);
+    assert.equal(s.simulationState().planningCostBasis.declaredSettlementFeeCents,declared);
+    if(declared===null)assert.equal(math.sides.YES.entry.netAfterAllCostsCents,null);
+    assert.ok(Buffer.byteLength(JSON.stringify(request.state))<=49152);s.stop();
+  }
+});
+
+test('candidate facts use only their as-of math and the final state budget counts added evidence',async()=>{
+  const f=fixture();let request,base;
+  const freeze=value=>{if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;};
+  const s=createProviderSession({getContext:settings=>{base=freeze(f.getContext(settings));return base;},now:f.now,
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:()=>{},
+    fetchImpl:async(_url,options)=>{request=JSON.parse(options.body);return new Response(JSON.stringify(response()));}});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
+  const packet=request.state,facts=packet.candidateFacts,math=packet.decisionMath;
+  assert.equal(packet.packetBudget.serializedBytes,Buffer.byteLength(JSON.stringify(packet)));
+  assert.equal(facts.asOf,packet.asOf);assert.equal(facts.secondsToCutoff,math.round.secondsToCutoff);
+  assert.equal(facts.contextRelation,math.round.relation);assert.equal(facts.coveredSeconds,math.movement.coverage.coveredSeconds);
+  assert.equal(facts.movementStatus,math.movement.status);
+  for(const side of ['YES','NO'])assert.deepEqual(facts.conditionalContextProxy[side],{
+    quoteStatus:math.sides[side].quote.status,askCents:math.sides[side].quote.askCents,
+    probabilityProxy:math.sides[side].probabilityProxy,netAfterTradingCostsCents:math.sides[side].entry.netAfterTradingCostsCents,
+    jevExpenseCents:math.costs.runningCostPerRoundCents.value,netAfterAllCostsCents:math.sides[side].entry.netAfterAllCostsCents});
+  assert.equal(facts.settlementProbability,'unverified');assert.equal(facts.fillProbability,'unknown');assert.equal(facts.profitabilityVerified,false);
+  assert.doesNotMatch(JSON.stringify(facts),/strength|recommendation|probabilityYes|forecast|PRIVATE/);
+  assert.equal(base.candidateFacts,undefined,'the history packet remains unchanged');
+  const exact=structuredClone(packet);exact.padding='';exact.padding='x'.repeat(49152-Buffer.byteLength(JSON.stringify(exact)));
+  assert.equal(Buffer.byteLength(JSON.stringify(exact)),49152);assert.doesNotThrow(()=>forecastRequest(exact));
+  exact.padding+='x';assert.throws(()=>forecastRequest(exact),/invalid context/);s.stop();
+});
+
+test('near-limit history still reaches Jev after final evidence is added, without altering current facts',async()=>{
+  const f=fixture(),base=f.getContext({});let request,calls=0;
+  base.priceHistory.lastMinuteSamples=Array.from({length:100},(_,i)=>({observedAt:new Date(BASE-100000+i*1000).toISOString(),priceUsd:63800,padding:'x'.repeat(200)}));
+  base.priceHistory.lastMinuteSamples[0].padding+='x'.repeat(49000-Buffer.byteLength(JSON.stringify(base)));
+  const original=structuredClone(base);assert.equal(Buffer.byteLength(JSON.stringify(base)),49000);
+  const s=createProviderSession({getContext:()=>base,now:f.now,appendForecast:()=>{},fetchImpl:async(_url,options)=>{
+    calls++;request=JSON.parse(options.body);return new Response(JSON.stringify(response()));}});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,1);
+  const packet=request.state;assert.ok(Buffer.byteLength(JSON.stringify(packet))<=49152);
+  assert.equal(packet.packetBudget.serializedBytes,Buffer.byteLength(JSON.stringify(packet)));
+  assert.deepEqual(packet.current,original.current);assert.deepEqual(packet.decisionMath,original.decisionMath);
+  assert.ok(packet.candidateFacts);assert.ok(packet.contextRetention.droppedOldest.lastMinuteSamples>0);
+  assert.equal(packet.priceHistory.lastMinuteSamples.at(-1).observedAt,original.priceHistory.lastMinuteSamples.at(-1).observedAt);
+  assert.equal(packet.priceHistory.lastMinuteCoverage.sampleCount,packet.priceHistory.lastMinuteSamples.length);
+  assert.deepEqual(base,original,'retention never mutates the history owner');s.stop();
+});
+
+test('an oversized mandatory context fails closed without a provider request',async()=>{
+  const f=fixture(),base=f.getContext({});let calls=0;
+  base.priceHistory.lastMinuteSamples=[];base.priceHistory.hourMinuteBars.values=[];base.priceHistory.fiveMinuteShortBars.values=[];
+  base.padding='';base.padding='x'.repeat(49000-Buffer.byteLength(JSON.stringify(base)));
+  const s=createProviderSession({getContext:()=>base,now:f.now,appendForecast:()=>{},fetchImpl:async()=>{calls++;throw Error('must not send');}});
+  enable(s);assert.deepEqual(await s.tick(),{status:'context_unavailable',reason:'context_budget_exceeded'});
+  assert.equal(s.status().state,'waiting_for_current_data');assert.equal(s.status().lastForecast,null);assert.equal(calls,0);s.stop();
+});
+
+test('acquisition recovery clears the forecast, makes no paid calls, resumes fresh and respects Stop',async()=>{
+  const f=fixture();let calls=0,safety={state:'healthy',ready:true,resumeAvailable:true};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,appendForecast:()=>{},
+    fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  enable(s);await s.tick();assert.equal(calls,1);assert.ok(s.status().lastForecast);
+  safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};
+  s.reconcileContext();assert.equal(s.status().running,true);assert.equal(s.status().lastForecast,null);
+  assert.equal((await s.tick()).status,'waiting_for_current_data');assert.equal(calls,1);
+  f.advance(15000);f.spot('$63,800.00');f.quoteTime();safety={state:'healthy',ready:true};
+  assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);
+  safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};s.reconcileContext();s.stop();
+  safety={state:'healthy',ready:true};assert.equal((await s.tick()).status,'not_started');assert.equal(calls,2);
+});
+
+test('transport recovery uses the original RAM worker intent and never sends its identity to Jev',async()=>{
+  const f=fixture(),instanceId='11111111-1111-4111-8111-111111111111';let calls=0,proof;
+  let safety={state:'healthy',ready:true,resumeAvailable:true,observerInstanceId:instanceId,observerGeneration:'first'};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,appendForecast:()=>{},
+    recoverSafetyData:value=>{proof=value;safety={...safety,state:'healthy',ready:true};return true;},
+    fetchImpl:async(_url,options)=>{calls++;assert.doesNotMatch(options.body,/11111111-1111|observerInstanceId/);return new Response(JSON.stringify(response()));}});
+  enable(s);await s.tick();safety={...safety,state:'paused',ready:false,resumeAvailable:false,dataRecoveryEligible:true,observerGeneration:null};
+  s.reconcileContext();assert.equal(s.status().analysisResumePending,true);assert.equal(s.status().lastForecast,null);
+  assert.equal((await s.tick()).status,'not_started');assert.equal(calls,1);
+  f.advance(1000);f.spot('$63,800.00');f.quoteTime();
+  safety={...safety,resumeAvailable:true,observerGeneration:'second'};
+  assert.equal(s.status().running,true);assert.equal(proof.instanceId,instanceId);assert.equal(proof.generation,'first');
+  assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);s.stop();
+});
+
+test('key configuration never starts requests or exposes key; explicit start records an uncalibrated forecast',async()=>{
+  const f=fixture(), records=[];let calls=0;
+  const s=session(f,async(url,options)=>{calls++;assert.equal(url,'https://openrouter.ai/api/alpha/decisions');
+    const body=JSON.parse(options.body);assert.equal(body.questions.settlement_yes.type,'noul');
+    assert.equal(body.state.schemaVersion,'btc-context/v1');assert.doesNotMatch(options.body,/fake-test-key-only|logDestination/);
+    return new Response(JSON.stringify(response()));},records);
+  assert.equal(s.configure({key:'fake-test-key-only',commandId:1}).running,false);
+  assert.equal((await s.tick()).status,'not_started');assert.equal(calls,0);
+  s.control({action:'start',commandId:2});
+  assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.equal(records[0].forecast.probabilityYes,.806);
+  assert.equal(s.status().recommendation.limitCents,73);
+  assert.doesNotMatch(JSON.stringify(records)+JSON.stringify(s.status()),/fake-test-key-only|Authorization/);
+  s.control({action:'disconnect',commandId:3});assert.equal(s.status().configured,false);
+});
+
+test('Stop cancels publication of a late provider response without a backlog',async()=>{
+  const f=fixture(),records=[];let resolve;
+  const s=session(f,()=>new Promise(done=>{resolve=done;}),records);enable(s);
+  const pending=s.tick();assert.equal((await s.tick()).status,'busy');
+  s.control({action:'stop',commandId:3});
+  resolve(new Response(JSON.stringify(response())));
+  assert.equal((await pending).status,'discarded');assert.equal(records.length,0);
+  assert.equal(s.status().recommendation,null);assert.equal(s.status().running,false);
+});
+
+test('original input expiry is immutable while live prices can change',async()=>{
+  const f=fixture();f.spot('$63,800.00',BASE-20000);
+  const s=session(f,async()=>new Response(JSON.stringify(response())));enable(s);await s.tick();
+  const expiry=s.status().lastForecast.expiresAt;
+  assert.equal(expiry,'2026-11-14T23:34:10.000Z');
+  f.advance(5000);f.spot('$63,800.00');
+  assert.equal(s.status().recommendation.action,'WAIT');assert.equal(s.status().estimateValidity.forecastCurrent,true);
+  assert.equal(s.status().estimateValidity.expired,false);
+  assert.equal(s.status().lastForecast.expiresAt,expiry);f.quoteTime();
+  assert.equal(s.status().recommendation.limitCents,73);assert.equal(s.status().lastForecast.expiresAt,expiry);
+  f.spot('$63,700.00');assert.equal(s.status().estimateValidity.forecastCurrent,true);
+  assert.equal(s.status().estimateValidity.inputsMatch,false);
+  assert.equal(s.status().lastForecast.expiresAt,expiry);
+  f.spot('$63,800.00');f.advance(6000);f.spot('$63,800.00');f.quoteTime();
+  assert.equal(s.status().recommendation,null);
+});
+
+test('changed spot while a request is in flight retains a bounded as-of forecast',async()=>{
+  const f=fixture();let resolve;const records=[];
+  const s=session(f,()=>new Promise(done=>{resolve=done;}),records);enable(s);
+  const pending=s.tick();f.spot('$63,600.00');resolve(new Response(JSON.stringify(response())));
+  assert.equal((await pending).status,'forecast_recorded');assert.equal(records.length,1);
+  assert.equal(records[0].forecast.inputObservation.spotContext.price,'$63,800.00');
+  assert.equal(s.status().estimateValidity.inputsMatch,false);
+});
+
+test('eligibility and actual two-sided scenario edges constrain Jev independently',()=>{
+  const packet=fixture().getContext({});const result=parseForecast(response());
+  assert.equal(recommendation(result,packet,{state:'filled',hold:false}).action,'WAIT');
+  assert.equal(recommendation(result,packet,{state:'none',hold:true}).action,'WAIT');
+  assert.equal(recommendation(result,packet).action,'WAIT');
+  packet.current.observation.pairs=[{side:'YES',ask:50},{side:'NO',ask:5}];
+  packet.current.liveQuoteStatus=PublicRecords.quoteStatuses(packet.current.observation,BASE,5000);
+  assert.equal(recommendation({...result,choice:'NO'},packet,{state:'none',hold:false}).action,'WAIT');
+  packet.current.observation.pairs=[{side:'NO',ask:5}];
+  packet.current.liveQuoteStatus=PublicRecords.quoteStatuses(packet.current.observation,BASE,5000);
+  const partial=recommendation({...result,choice:'NO'},packet,{state:'none',hold:false});
+  assert.equal(partial.action,'BUY NO');assert.match(partial.comparison,/partial/);
+});
+
+test('invalid Score probabilities, confidence and negative token counts are rejected',()=>{
+  for(const mutate of [r=>r.answers.strength.confidence=-1,r=>r.answers.strength.probabilities[0]=2,r=>r.usage.input_tokens=-1]){
+    const data=response();mutate(data);assert.throws(()=>parseForecast(data));
+  }
+});
+
+test('fractional zero-based Score boundaries preserve the existing one-based display conversion',()=>{
+  for(const [score,expected]of [[0,1],[4.49,5],[4.5,6],[9,10]]){
+    const data=response(),low=Math.floor(score),high=Math.ceil(score);
+    data.answers.strength.score=score;
+    data.answers.strength.probabilities=Object.fromEntries(Array.from({length:10},(_,i)=>[String(i),
+      low===high?(i===low?1:0):i===low?high-score:i===high?score-low:0]));
+    const value=parseForecast(data);assert.equal(value.strength,expected);assert.equal(value.strengthEvidence.score,score);
+    assert.deepEqual(value.strengthEvidence.probabilities,data.answers.strength.probabilities);
+  }
+});
+test('safety failure aborts an in-flight request, discards late output and requires explicit acknowledgement to resume',async()=>{
+  const f=fixture(),records=[];let finish,signal;
+  let safety={state:'healthy',ready:true,resumeAvailable:true,reasons:[]};
+  const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,
+    resumeSafety:id=>{if(id!=='test-incident')return false;safety={state:'healthy',ready:true,resumeAvailable:true,reasons:[]};return true;},
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),
+    fetchImpl:(_url,options)=>{signal=options.signal;return new Promise(resolve=>finish=resolve);}});
+  // The initial healthy start has no latch to acknowledge.
+  safety=null;s.configure({key:'fake-safety-test',commandId:1});s.control({action:'start',commandId:2});
+  const pending=s.tick();assert.equal(signal.aborted,false);
+  safety={state:'paused',ready:false,resumeAvailable:false,reasons:['quotes_stale'],incidentId:'test-incident'};
+  s.reconcileContext();assert.equal(signal.aborted,true);assert.equal(s.status().running,false);assert.equal(s.status().lastForecast,null);
+  finish(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');assert.equal(records.length,0);
+  safety.resumeAvailable=true;assert.equal(s.control({action:'start',commandId:3}).running,false);
+  assert.equal(s.control({action:'start',commandId:4,acknowledgedIncidentId:'test-incident'}).running,true);
+});
+
+test('reconciliation without an image or grant skips context work while safety and the existing session deadline still apply',()=>{
+  for(const screenshotEnabled of [false,true]){
+    const f=fixture();let contextCalls=0,safetyCalls=0,deadlineCallback=null,networkCalls=0;
+    let safety={state:'healthy',ready:true,resumeAvailable:true};
+    const s=createProviderSession({getContext:settings=>{contextCalls++;return f.getContext(settings);},now:f.now,
+      getSafety:()=>{safetyCalls++;return safety;},appendForecast:()=>assert.fail('unexpected forecast'),
+      fetchImpl:()=>{networkCalls++;throw Error('unexpected network');},
+      schedule:callback=>{deadlineCallback=callback;return {unref(){}};},cancelSchedule:()=>{deadlineCallback=null;}});
+    s.updateSettings({intervalSeconds:5,screenshotEnabled,missingScanThreshold:10,roundLimit:1});enable(s);
+    const active=s.status();assert.equal(active.analysisSession.phase,'active');assert.equal(active.screenshot.captureToken,null);
+    contextCalls=0;safetyCalls=0;
+    s.reconcileContext();s.reconcileContext();
+    assert.equal(contextCalls,0);assert.equal(safetyCalls,2);assert.equal(s.isRunning(),true);
+    safety={state:'paused',ready:false,resumeAvailable:false,reasons:['quotes_stale'],incidentId:'synthetic-incident'};
+    s.reconcileContext();assert.equal(s.isRunning(),false);assert.equal(contextCalls,0);assert.equal(safetyCalls,3);
+    f.advance(Date.parse(active.analysisSession.deadline)-f.now());assert.equal(typeof deadlineCallback,'function');deadlineCallback();
+    assert.equal(contextCalls,0);s.reconcileContext();assert.equal(contextCalls,0);assert.equal(safetyCalls,4);
+    const completed=s.status();assert.equal(completed.analysisSession.phase,'completed');assert.equal(completed.running,false);
+    assert.equal(completed.analysisSession.anchorStart,active.analysisSession.anchorStart);
+    assert.equal(completed.analysisSession.deadline,active.analysisSession.deadline);assert.equal(networkCalls,0);
+  }
+});
+
+test('a pending capture grant still reads context and is invalidated when that context becomes unavailable',()=>{
+  const f=fixture();let contextCalls=0,unavailable=false;
+  const s=createProviderSession({getContext:settings=>{
+    contextCalls++;if(unavailable)throw Error('synthetic context unavailable');
+    const packet=f.getContext(settings);packet.incompleteScans.thresholdReached=true;return packet;
+  },now:f.now,appendForecast:()=>assert.fail('unexpected forecast'),fetchImpl:()=>assert.fail('unexpected network')});
+  enable(s);const ready=s.updateSettings({intervalSeconds:5,screenshotEnabled:true,missingScanThreshold:2});
+  assert.match(ready.screenshot.captureToken,/^[a-f0-9]{64}$/);
+  contextCalls=0;s.reconcileContext();assert.equal(contextCalls,1);
+  unavailable=true;contextCalls=0;s.reconcileContext();assert.equal(contextCalls,1);
+  contextCalls=0;s.reconcileContext();assert.equal(contextCalls,0);
+  const status=s.status();assert.equal(status.screenshot.captureToken,null);assert.equal(status.screenshot.available,false);
+});
+module.exports={fixture,response};
+test('cost assumptions reach actual provider packet and status; explicit zero differs from unknown',async()=>{
+  const f=fixture();let request;
+  const s=session(f,async(_url,options)=>{request=JSON.parse(options.body);return new Response(JSON.stringify(response()));});
+  assert.deepEqual(s.status().settings.decisionCosts,{runningCostPerRoundCents:null,settlementFeeCents:null});
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:1.25,settlementFeeCents:0}});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.deepEqual(request.state.decisionMath.costs.runningCostPerRoundCents,{status:'assumed',value:1.25});
+  assert.deepEqual(request.state.decisionMath.costs.settlementFeeCents,{status:'assumed',value:2});
+  assert.equal(request.state.planningCostBasis.declaredSettlementFeeCents,0);
+  assert.equal(s.status().settings.decisionCosts.settlementFeeCents,0);
+  assert.equal(request.state.decisionMath.skippedWindowProjection.netAfterAllCostsCents,-12.5);
+  assert.equal(s.status().lastForecast.modelAction,'YES');assert.equal(s.status().lastForecast.actionConfidence,.9);
+  assert.equal(s.status().decisionMath.roundKey,f.current().roundKey);
+  const snapshot=s.status();snapshot.settings.decisionCosts.runningCostPerRoundCents=999;
+  assert.equal(s.status().settings.decisionCosts.runningCostPerRoundCents,1.25);
+  for(const invalid of [-1,Infinity,1000001,'0'])assert.throws(()=>s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:invalid,settlementFeeCents:null}}));
+});
+test('changing costs invalidates prior forecasts and a pending response without starting a request',async()=>{
+  const f=fixture();let resolve,calls=0;
+  const s=session(f,async()=>{calls++;return calls===1?new Response(JSON.stringify(response())):new Promise(done=>{resolve=done;});});
+  enable(s);await s.tick();assert.ok(s.status().lastForecast);
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:0,settlementFeeCents:null}});
+  assert.equal(s.status().lastForecast,null);assert.equal(calls,1);assert.equal(s.status().running,true);
+  const pending=s.tick();assert.equal(calls,2);
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
+    decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}});
+  resolve(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');
+  assert.equal(s.status().lastForecast,null);assert.equal(calls,2);
+});

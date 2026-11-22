@@ -1,0 +1,442 @@
+'use strict';
+
+const http = require('node:http');
+const crypto = require('node:crypto');
+const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics} = require('../extension/public-records.js');
+const ExportData = require('../extension/export-data.js');
+const {parseDecision} = require('./decision-parser.cjs');
+const {createHistory} = require('./market-context.cjs');
+const {fitContextBudget}=require('./context-budget.cjs');
+const {createProviderSession} = require('./provider-session.cjs');
+const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
+const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
+const {attachObserver} = require('./observer-transport.cjs');
+const {createSafetySupervisor}=require('./safety-supervisor.cjs');
+const {createIncidentStore}=require('./incident-store.cjs');
+const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.cjs');
+const {createPublicBtcReader}=require('./public-btc.cjs');
+const {createPublicBookReader}=require('./public-book.cjs');
+const {createShadowLedger}=require('./shadow-ledger.cjs');
+const {createPublicSettlementReader,sanitizeIdentity}=require('./public-settlement.cjs');
+const SettlementProof=require('../extension/public-settlement-proof.js');
+const {createRunningCostEstimator}=require('./running-cost.cjs');
+const Research=require('./research-evaluation.cjs'),Review=require('../extension/research-review.js');
+const {planRecord}=require('./research-store.cjs');
+const fs=require('node:fs');
+const path=require('node:path');
+const BUILD_VERSION=require('../package.json').version;
+
+const PORT = 8765;
+const MAX_BODY = 8192;
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book','/public-settlement','/research/study'];
+const researchHash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const sourceHash=files=>researchHash(files.map(file=>[file,fs.readFileSync(path.resolve(__dirname,file),'utf8')]));
+// Deliberately conservative public implementation identity, captured once at load.
+// These are repository code/dependency files, never credential backing stores,
+// environment files, runtime state, logs or agent instructions.
+const RESEARCH_RUNTIME=sourceHash([
+  'server.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
+  'forecast.cjs','market-context.cjs','context-budget.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
+  'public-settlement.cjs','public-book.cjs','public-btc.cjs','legend-public.cjs','observer-transport.cjs','safety-supervisor.cjs',
+  'screenshot.cjs','log-store.cjs','incident-store.cjs','repair-dispatcher.cjs','credential-store.cjs','codex-usage.cjs','jev.cjs',
+  '../extension/acquisition.js','../extension/auto-policy.js','../extension/auto-session.js','../extension/background.js',
+  '../extension/capture-background.js','../extension/capture-region.js','../extension/collector-policy.js','../extension/content.js',
+  '../extension/estimate.js','../extension/export-data.js','../extension/live-sync.js','../extension/market.js','../extension/order-controller.js',
+  '../extension/order-sizing.js','../extension/popup.js','../extension/proposals.js','../extension/public-quote-bridge.js',
+  '../extension/public-quote-feed.js','../extension/public-quote-main.js','../extension/public-records.js','../extension/research-review.js',
+  '../extension/public-settlement-proof.js',
+  '../extension/settings.js','../extension/ticket.js','../extension/workflow-session.js','../package.json','../package-lock.json',
+]);
+const RESEARCH_CODE=Object.freeze(Object.fromEntries(['rule','input','cost','regime'].map(role=>[role,researchHash([role,RESEARCH_RUNTIME])])));
+
+function recordedExport(logFile, now) {
+  const archive=readArchive(logFile,now);
+  return ExportData.bundle(archive.records, 'companion_recorded_log', new Date(now).toISOString(),
+    {...archive.metadata,logDestination:logFile});
+}
+
+function remember(set, value) {
+  set.add(value);
+  if (set.size > 1000) set.delete(set.values().next().value);
+}
+
+function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl,usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null,
+  incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
+  shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader}) {
+  if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
+  const origin = `chrome-extension://${extensionId}`;
+  const seen = new Set();
+  const signals = new Set();
+  let latest = null;
+  let latestSpot = null;
+  let collectorStopped = false;
+  let collectorPhase = 'waiting';
+  let collectorPhaseAt = null;
+  let lastCommandId = 0;
+  let logStatus = 'unknown';
+  let activeLogFile=logFile;
+  const entryEligibility = new Map();
+  const history = createHistory();
+  let archiveMetadata=null;
+  let collectorDiagnostics=null;
+  let executionUncertain=null,observerTransport=null,healthTimer=null;
+  const safety=createSafetySupervisor({now,store:incidentStore,buildVersion:BUILD_VERSION});
+  const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
+    controlStore:repairControlStore||{load:()=>null,folder:null},now});
+  const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const shadow=shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader});
+  const runningCosts=createRunningCostEstimator({now});
+  let shadowError=false;
+  const researchMarks=[];let trimmedMarks=0,researchAt=-Infinity,researchCache=null,researchError=false;
+  function rememberResearchMark(record){
+    if(record.type!=='observation')return;
+    // Restore and HTTP ingestion have already crossed the public-record sanitizer.
+    researchMarks.push(structuredClone({type:'observation',at:record.at,
+      evidenceReceivedAt:record.evidenceReceivedAt||new Date(now()).toISOString(),observation:record.observation}));
+    while(researchMarks.length>4096){researchMarks.shift();trimmedMarks++;}
+  }
+  function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
+    connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
+  try {
+    const archive=readArchive(logFile,now());archiveMetadata=archive.metadata;
+    if (archive.metadata.archivePartial) logStatus='restore_partial';
+    for (const record of archive.restoreRecords) {
+      history.ingest(record, new Date(now()).toISOString());
+      rememberResearchMark(record);
+      if ((record.type === 'signal' || record.type === 'forecast') && record.reference) remember(signals, record.reference);
+    }
+  } catch { logStatus = 'restore_unavailable'; }
+  function context(settings = {}) {
+    const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
+    packet.evidenceAvailability.archiveStatus = logStatus;
+    packet.evidenceAvailability.importedArchive = archiveMetadata ? {
+      loadedAt:archiveMetadata.loadedAt,partial:archiveMetadata.archivePartial,
+      duplicateRecords:archiveMetadata.duplicateRecordCount,withheldForAmbiguousReference:archiveMetadata.historyWithheldRecordCount,
+    } : {status:'unavailable'};
+    return fitContextBudget(packet);
+  }
+  function append(record) {
+    try {
+      activeLogFile=appendRecord(logFile,record);
+      logStatus = 'recording'; return true;
+    } catch { logStatus = 'unavailable'; return false; }
+  }
+  const provider = createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
+    onAcceptedForecast:()=>advanceShadow(),
+    getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
+    getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),recoverSafetyData:value=>safety.recoverData(value),
+    requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
+    getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
+    const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
+    if (!append(clean)) throw Error('archive unavailable');
+    history.ingest(clean); remember(signals, clean.reference);
+    try{
+      const view=provider.simulationState(),o=clean.forecast.inputObservation;
+      const plan=Review.buildPublicPlan({observation:o,spot:o.spotContext,forecast:clean.forecast,assumptions:researchAssumptions(view)},Date.parse(clean.at));
+      if(shadow.recordResearch&&!shadow.recordResearch('research_plan',planRecord(clean.reference,plan)))researchError=true;
+    }catch{researchError=true;}
+  }});
+  function researchAssumptions(view){
+    const costs=view.decisionCosts||view.settings?.decisionCosts||{},declared=costs.settlementFeeCents;
+    const estimate=view.runningCostEstimate,expense=['assumed','calculated'].includes(estimate?.status)&&Number.isFinite(estimate.value)&&estimate.value>=0?estimate.value:null;
+    return {jevExpenseCents:expense,fees:{openingFeeCentsPerContract:2,closingFeeCentsPerContract:2,
+      settlementFeeCentsPerContract:Number.isFinite(declared)?Math.max(2,declared):null}};
+  }
+  function researchFeeBasis(settings){const costs=settings?.decisionCosts||{},amount=value=>Number.isFinite(value)&&value>=0?value:null;
+    return {openingFeeCentsPerContract:2,closingFeeCentsPerContract:2,settlementFeeCentsPerContract:amount(costs.settlementFeeCents),
+      declaredRunningCostPerRoundCents:amount(costs.runningCostPerRoundCents),developmentCostMethod:'previous-three-completed-rounds-else-two-cent-baseline',
+      nativeFeeSchedule:null,actualFeesVerified:false};}
+  function studyFingerprints(feeBasis){return {rule:RESEARCH_CODE.rule,input:RESEARCH_CODE.input,cost:researchHash([RESEARCH_CODE.cost,feeBasis])};}
+  let researchFlight=null;
+  function researchPanel(force=false){
+    if(researchFlight)return force?researchFlight.then(()=>researchPanel(true)):researchFlight;
+    const at=now();if(!force&&researchCache&&at>=researchAt&&at-researchAt<5000)return Promise.resolve(researchCache);
+    researchFlight=buildResearchPanel(at).finally(()=>{researchFlight=null;});
+    return researchFlight;
+  }
+  async function buildResearchPanel(at){
+    const marks=researchMarks.slice(),trimmed=trimmedMarks;
+    try{
+      const p=provider.status(),state={...shadow.status(at),asOf:new Date(at).toISOString()},stored=shadow.research?.(at)||{plans:[],studies:[]};
+      const review=latest&&latestSpot&&p.lastForecast?Review.buildPublicPlan({observation:latest,spot:latestSpot,forecast:p.lastForecast,
+        decisionMath:p.decisionMath,assumptions:researchAssumptions(p)},at):null;
+      const record=stored.studies.at(-1)||null,study={status:'not_frozen',reason:null,record,evaluation:null};
+      const studyExport=record?shadow.export(at):null;
+      const evaluation=await Research.evaluateResearchAsync({shadow:state,publicRecords:marks});
+      if(record){
+        const start=Date.parse(record.manifest.evaluationStart),end=Date.parse(record.manifest.evaluationEnd);
+        const fingerprints=studyFingerprints(researchFeeBasis(p.settings));
+        const sameProtocol=['rule','input','cost'].every(role=>fingerprints[role]===record.manifest[role+'Fingerprint'])
+          &&RESEARCH_CODE.regime===record.manifest.regimeDefinitionFingerprint;
+        if(!sameProtocol){study.status='protocol_changed';study.reason='frozen_protocol_does_not_match_current_runtime';}
+        else{
+          study.status=at<start?'waiting':at<end?'collecting':'completed';
+          try{const exported=studyExport,rounds=(exported.history||exported.rounds).filter(r=>Date.parse(r.start)>=start&&Date.parse(r.end)<=end);
+            study.evaluation=await Research.evaluateResearchAsync({shadow:{...exported,rounds,asOf:new Date(at).toISOString()},publicRecords:marks,
+              holdoutManifest:record.manifest,fingerprints});
+            if(study.evaluation.holdout.status==='invalid_or_leaking_manifest')study.status='unavailable';
+          }catch{study.status='unavailable';}
+        }
+      }
+      const archiveBlocked=['blocked','unavailable'].includes(state.status);
+      researchCache={schemaVersion:'research-panel/v1',asOf:new Date(at).toISOString(),status:shadowError||researchError||archiveBlocked?'unavailable':'ready',
+        reason:shadowError?'shadow_processing_failed':researchError||archiveBlocked?'research_archive_unavailable':null,plans:stored.plans,review,evaluation,study,
+        budgets:Review.budgetComparison({history:evaluation.budgetHistory,feeScenario:null},at),
+        markRetention:{count:marks.length,limit:4096,trimmed,firstAt:marks[0]?.at||null,lastAt:marks.at(-1)?.at||null,continuous:false}};
+    }catch{researchCache={schemaVersion:'research-panel/v1',asOf:new Date(at).toISOString(),status:'unavailable',reason:'research_data_unavailable',
+      plans:[],review:null,evaluation:null,study:{status:'unavailable',record:null,evaluation:null},budgets:null,
+      markRetention:{count:marks.length,limit:4096,trimmed,firstAt:null,lastAt:null,continuous:false}};}
+    researchAt=now();return researchCache;
+  }
+  async function freezeResearchStudy(){
+    const at=now(),stored=shadow.research?.(at);if(!stored||!shadow.recordResearch)throw Error('research archive unavailable');
+    const old=stored.studies.at(-1);if(old&&at<Date.parse(old.manifest.evaluationEnd))return {status:'already_frozen',study:old,research:await researchPanel(true)};
+    const p=provider.status(),feeBasis=researchFeeBasis(p.settings),fingerprints=studyFingerprints(feeBasis),start=Math.floor(at/900000)*900000+900000;
+    const previous=shadow.export(at).history||shadow.status(at).rounds;
+    const manifest=Research.freezeHoldout({frozenAt:new Date(at).toISOString(),trainingEnd:new Date(at).toISOString(),
+      evaluationStart:new Date(start).toISOString(),evaluationEnd:new Date(start+10*900000).toISOString(),
+      trainingRoundIds:previous.filter(r=>Date.parse(r.end)<=at&&Date.parse(r.at)<=at).map(r=>r.id),
+      ruleFingerprint:fingerprints.rule,inputFingerprint:fingerprints.input,costFingerprint:fingerprints.cost,regimeDefinitionFingerprint:RESEARCH_CODE.regime});
+    const value={schemaVersion:'research-study-record/v1',id:manifest.fingerprint,createdAt:manifest.frozenAt,feeBasis,codeFingerprints:{...RESEARCH_CODE},manifest};
+    if(!shadow.recordResearch('research_study',value))throw Error('research archive unavailable');
+    return {status:'frozen',study:value,research:await researchPanel(true)};
+  }
+  function advanceShadow(){
+    try{
+      const view=provider.simulationState(),ready=safetyStatus().ready===true;
+      shadow.observe({observation:latest,spot:latestSpot,forecast:view.forecast,
+        observerRunning:!collectorStopped,jevRunning:view.running&&ready,
+        decisionCosts:view.decisionCosts,runningCostEstimate:view.runningCostEstimate,sessionId:view.sessionId,sessionDeadline:view.sessionDeadline},now());
+      shadowError=false;
+    }catch{shadowError=true;}
+  }
+  const server = http.createServer(async (req, res) => {
+    const reply = (code, body) => {
+      res.writeHead(code, {
+        'Content-Type':'application/json', 'Cache-Control':'no-store',
+        ...(req.headers.origin === origin
+          ? {'Access-Control-Allow-Origin':origin, 'Vary':'Origin'} : {}),
+      });
+      res.end(JSON.stringify(body));
+    };
+    if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
+      &&(!req.headers.origin||req.headers.origin===origin)){
+      try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,
+        ...(req.url==='/shadow/export'?{researchArchive:value.research||null}:{}),research:await researchPanel(),
+        ...(shadowError?{status:'unavailable',reason:'shadow_processing_failed'}:{})});}
+      catch{return reply(503,{version:1,mode:'shadow',status:'unavailable',reason:'shadow_processing_failed'});}
+    }
+    if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,await researchPanel());
+    if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
+      try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
+    }
+    if (req.method === 'GET' && req.url === '/snapshot'
+      && (!req.headers.origin || req.headers.origin === origin)) {
+      const runtime=provider.runtimeState();
+      return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
+        collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
+        logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
+        capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
+        observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:runtime.state,providerRunning:runtime.running,
+        safety:safetyStatus(),repair:repair.status()});
+    }
+    if (req.method === 'GET' && ['/provider/status','/context','/entry','/safety'].includes(req.url)
+      && (!req.headers.origin || req.headers.origin === origin)) {
+      if (req.url === '/entry') return reply(200,{roundKey:latest?.roundKey || null,
+        ...(entryEligibility.get(latest?.roundKey) || {state:'unknown',hold:true})});
+      if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status()});
+      if(req.url==='/context'){
+        try{return reply(200,context(provider.status().settings));}
+        catch(error){return reply(503,{status:'unavailable',reason:error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable'});}
+      }
+      return reply(200,provider.status());
+    }
+    if (req.method === 'GET' && req.url === '/export'
+      && (!req.headers.origin || req.headers.origin === origin)) {
+      try { return reply(200, recordedExport(logFile, now())); }
+      catch { return reply(503, {error:'recorded export unavailable'}); }
+    }
+    if (req.headers.origin !== origin) return reply(403, {error:'forbidden'});
+    const requestedHeaders = req.headers['access-control-request-headers'];
+    if (req.method === 'OPTIONS' && WRITE_ROUTES.includes(req.url)
+      && requestedHeaders?.toLowerCase().split(/\s*,\s*/)
+        .every(header => ['content-type', 'x-market-observer'].includes(header))) {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin':origin, 'Access-Control-Allow-Methods':'POST',
+        'Access-Control-Allow-Headers':'Content-Type, X-Market-Observer', 'Vary':'Origin',
+      });
+      return res.end();
+    }
+    if (req.method !== 'POST' || !WRITE_ROUTES.includes(req.url)
+      || req.headers['x-market-observer'] !== '1'
+      || req.headers['content-type'] !== 'application/json') {
+      return reply(404, {error:'not found'});
+    }
+    let body = '';
+    let size = 0;
+    req.setTimeout(3000, () => req.destroy());
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > (req.url === '/provider/image' ? MAX_IMAGE_BODY : MAX_BODY)) req.destroy();
+      else body += chunk;
+    });
+    req.on('end', async () => {
+      try {
+        const incoming = JSON.parse(body);
+        if(req.url==='/public-settlement'){
+          const fields=['sourceUrl','eventId','instrumentId','symbol','title','window','threshold','condition'];
+          if(!incoming||Object.keys(incoming).join(',')!=='identity'||!incoming.identity
+            ||Object.keys(incoming.identity).sort().join(',')!==[...fields].sort().join(',')
+            ||Object.keys(incoming.identity.window||{}).sort().join(',')!=='end,start')throw Error('invalid settlement identity');
+          const identity=sanitizeIdentity(incoming.identity);if(!identity)throw Error('invalid settlement identity');
+          const {fingerprint,...canonical}=identity;
+          if(fields.some(key=>key==='window'?JSON.stringify(canonical.window)!==JSON.stringify({start:incoming.identity.window.start,end:incoming.identity.window.end})
+            :canonical[key]!==incoming.identity[key]))throw Error('noncanonical settlement identity');
+          let result;try{result=await settlementReader.read(canonical);}catch{}
+          const receipt=await SettlementProof.verifyTerminalProof(canonical,{status:'settled',identity,proof:result},now());
+          if(receipt){const {reason,...proof}=receipt;return reply(200,{status:'settled',identity,proof});}
+          const allowed=new Set(['closed','identity_or_cutoff_unverified','reader_busy','settlement_unverified','response_invalid','response_too_large','request_timeout','request_failed']);
+          return reply(200,{status:'unknown',reason:allowed.has(result?.reason)?result.reason:'settlement_unverified',identityFingerprint:fingerprint});
+        }
+        if(req.url==='/research/study'){
+          if(!incoming||Object.keys(incoming).join(',')!=='action'||incoming.action!=='freeze')throw Error('invalid research study request');
+          try{return reply(200,await freezeResearchStudy());}catch{return reply(503,{status:'unavailable',reason:'research_archive_unavailable'});}
+        }
+        if(req.url==='/public-book'){
+          if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');
+          return reply(200,await publicBook.read(incoming.sourceUrl));
+        }
+        if(req.url==='/safety/ack'){
+          if(Object.keys(incoming).sort().join(',')!=='incidentId'||typeof incoming.incidentId!=='string')throw Error('invalid acknowledgement');
+          return reply(safety.acknowledge(incoming.incidentId)?200:409,safetyStatus());
+        }
+        if(req.url==='/safety/issue'){
+          if(Object.keys(incoming).sort().join(',')!=='active,reason,roundKey'||incoming.reason!=='execution_uncertain'
+            ||typeof incoming.active!=='boolean'||!latest?.roundKey||incoming.roundKey!==latest.roundKey)throw Error('invalid safety issue');
+          executionUncertain=incoming.active;provider.reconcileContext();return reply(200,safetyStatus());
+        }
+        if (req.url === '/entry') {
+          if (!latest?.roundKey || incoming.roundKey !== latest.roundKey
+            || !['none','filled','unknown'].includes(incoming.state) || typeof incoming.hold !== 'boolean') throw Error('invalid entry acknowledgement');
+          const previous = entryEligibility.get(incoming.roundKey);
+          if (previous?.state === 'filled' && incoming.state !== 'filled') return reply(409,{error:'entry already reported'});
+          entryEligibility.set(incoming.roundKey,{state:incoming.state,hold:incoming.hold});
+          if (entryEligibility.size > 11) entryEligibility.delete(entryEligibility.keys().next().value);
+          return reply(200,{state:incoming.state,hold:incoming.hold});
+        }
+        if (req.url === '/provider/key') return reply(200, provider.configure(incoming));
+        if (req.url === '/provider/forget') return reply(200, provider.forget(incoming));
+        if (req.url === '/provider/control') {
+          if(provider.canCaptureCostStart?.(incoming))try{await provider.captureCostBoundary('start',String(incoming.commandId));}catch{}
+          return reply(200, provider.control(incoming));
+        }
+        if (req.url === '/provider/settings') return reply(200, provider.updateSettings(incoming));
+        if (req.url === '/provider/image') return reply(200, provider.acceptImage(incoming));
+        if (req.url === '/provider/tick') return reply(200, await provider.tick());
+        if (req.url === '/collector') {
+          if (incoming.diagnostics) {
+            const value=sanitizeCollectorDiagnostics(incoming.diagnostics);
+            if (!collectorDiagnostics || value.at>collectorDiagnostics.at
+              || (value.at===collectorDiagnostics.at&&value.attemptedAction!=='NONE'))collectorDiagnostics=value;
+            return reply(200,{status:'diagnostics_received'});
+          }
+          if (typeof incoming?.active === 'boolean') {
+            if (incoming.commandId !== undefined) {
+              if (!Number.isSafeInteger(incoming.commandId) || incoming.commandId < 1) throw Error('invalid command');
+              if (incoming.commandId <= lastCommandId) return reply(200, {status:'superseded'});
+              lastCommandId = incoming.commandId;
+            } else if (lastCommandId) {
+              return reply(409, {error:'command ID required'});
+            }
+            collectorStopped = !incoming.active;
+            if (collectorStopped) provider.stop();
+            collectorPhase = collectorStopped ? 'stopped' : 'waiting';
+          } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed','boundary_wait','catching_up','verifying','clock_uncertain'].includes(incoming?.status)) {
+            if (!collectorStopped) collectorPhase = incoming.status;
+          } else {
+            throw Error('invalid collector state');
+          }
+          collectorPhaseAt = new Date(now()).toISOString();
+          return reply(200, {status:collectorStopped ? 'stopped' : collectorPhase});
+        }
+        if (incoming.type === 'forecast') throw Error('forecast must be provider issued');
+        const record = sanitize(incoming);
+        if (record.observation?.acquisition && !observerTransport.acceptsRecord(record.observation.acquisition)) {
+          return reply(409,{error:'superseded capture'});
+        }
+        if (req.url === '/decisions') {
+          return reply(503, {error:'use explicit provider controls'});
+        }
+        record.evidenceReceivedAt = new Date(now()).toISOString();
+        const observedAt = record.observation?.observedAt || record.spot?.observedAt;
+        if (observedAt && Date.parse(observedAt) > now() + 2000) {
+          throw Error('future observation');
+        }
+        const spot = record.spot || record.observation?.spotContext;
+        if (spot && Date.parse(spot.observedAt) > now() + 2000) throw Error('future spot');
+        if (record.type === 'user_reported_outcome' && !signals.has(record.reference)) {
+          throw Error('signal required');
+        }
+        const acquisition=record.observation?.acquisition;
+        const olderCycle=acquisition&&acquisition.generation===latest?.acquisition?.generation
+          &&acquisition.cycleId<latest.acquisition.cycleId;
+        if (record.type === 'observation'&&!olderCycle
+          && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
+          record.observation=mergeObservations(latest,record.observation);
+          latest = record.observation;
+        }
+        if (spot&&!olderCycle && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
+          latestSpot = spot;
+        }
+        provider.reconcileContext();
+        const line = JSON.stringify(record);
+        const hash = crypto.createHash('sha256').update(JSON.stringify({...record,evidenceReceivedAt:undefined})).digest('hex');
+        if (seen.has(hash)) return reply(200, {status:'duplicate'});
+        history.ingest(record);
+        if (!append(record)) {
+          return reply(507, {error:'log unavailable'});
+        }
+        rememberResearchMark(record);
+        if (record.type === 'signal' && record.reference) remember(signals, record.reference);
+        remember(seen, hash);
+        if(record.type==='observation'||record.type==='spot')advanceShadow();
+        if(record.type==='observation'&&record.observation?.acquisition&&!collectorStopped)void provider.tick().catch(()=>{});
+        return reply(201, {status:'recorded'});
+      } catch {
+        return reply(400, {error:'invalid record'});
+      }
+    });
+  });
+  observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
+    getSafety:()=>{provider.reconcileContext();return safety.status();}});
+  server.on('listening',()=>{healthTimer=setInterval(()=>{
+    runningCosts.heartbeat(now());provider.reconcileContext();advanceShadow();
+    void shadow.resolvePending().catch(()=>{shadowError=true;});
+    void repair.drain().catch(()=>{});
+  },healthIntervalMs);healthTimer.unref?.();});
+  server.on('close',()=>{clearInterval(healthTimer);repair.close();shadow.close();settlementReader.close();});
+  return server;
+}
+
+if (require.main === module) {
+  try {
+    const args = process.argv.slice(2);
+    if (args.length && (args.length !== 2 || args[0] !== '--repo-root')) throw Error('invalid option');
+    createServer({
+      extensionId:process.env.EXTENSION_ID,
+      usageFetchImpl:globalThis.fetch,
+      credentialStore:require('./credential-store.cjs').createCredentialStore(),
+      stateStore:require('./provider-state-store.cjs').createStateStore(),
+      incidentStore:createIncidentStore(),repairControlStore:createRepairControl(),repoRoot:args[1]||path.dirname(__dirname),
+      logFile:resolveLogFile(args[1]),
+    }).listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
+  } catch {
+    console.error('Invalid companion configuration');
+    process.exitCode = 1;
+  }
+}
+
+module.exports = {sanitize, parseDecision, createServer, snapshot, resolveLogFile, recordedExport};

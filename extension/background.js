@@ -1,0 +1,954 @@
+'use strict';
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js');
+chrome.runtime.onInstalled?.addListener(()=>{
+  void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
+    const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
+  }).catch(()=>{});
+});
+const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
+const tabNavigationVersions=new Map(),replacedTabs=new Map();
+chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
+chrome.tabs.onUpdated?.addListener((tabId,change)=>{
+  if(!change.url&&change.status!=='loading')return;
+  tabNavigationVersions.set(tabId,(tabNavigationVersions.get(tabId)||0)+1);
+  void chrome.storage.local.get(['eventTabId']).then(state=>{
+    if(state.eventTabId===tabId)return chrome.storage.local.set({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
+  }).catch(()=>{});
+});
+
+async function writeRecord(record) {
+  try {
+    const response = await fetch('http://127.0.0.1:8765/records', {
+      method:'POST',
+      headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
+      body:JSON.stringify(record),
+      signal:AbortSignal.timeout(3000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+let observing = false,observingOwner=null,publicationOwner=null;
+let panelCollecting = false;
+let lastPanelCollection = -Infinity;
+const privateRequests=new Set();
+let privateRelaySequence=0;
+const privateRounds=new Map();
+const terminalPrivateAudit=[];
+let privateOverflow=null,privateCapacityBlocked=false,settlementAuthority=0,settlementFlight=null;
+function revokeSettlementAuthority(){settlementAuthority++;settlementFlight?.controller.abort();}
+let automaticSequence=0,automaticRead=null,automaticReadAt=0;
+const automaticRequest=(event,proposal,extra={})=>requestPrivate({type:'privateTicket',event,proposal,...extra,
+  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)});
+async function automaticContext(statusOnly=false){
+  const started=Date.now(),keys=['enabled','eventTabId','observation','observationBinding','spot','collectorCommandId','collectorReadyCommandId','orderSizing','jevRunning','safetyState'];
+  try{
+    const state=await chrome.storage.local.get(keys);
+    if(statusOnly&&(state.enabled!==true||state.jevRunning!==true||state.safetyState!=='healthy')){
+      automaticRead={ready:false,reason:'jev_or_safety_paused'};automaticReadAt=Date.now();return automaticRead;
+    }
+    const responses=await Promise.all(['/provider/status','/entry'].map(path=>fetch('http://127.0.0.1:8765'+path,
+      {cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)})));
+    if(responses.some(response=>!response.ok))throw Error('provider_unavailable');
+    const [provider,entry]=await Promise.all(responses.map(response=>response.json()));
+    if(statusOnly&&(provider.running!==true||provider.safety?.ready!==true)){
+      automaticRead={ready:false,reason:'jev_or_safety_paused'};automaticReadAt=Date.now();return automaticRead;
+    }
+    const privateReply=await automaticRequest('READ');
+    const latest=await chrome.storage.local.get(keys),at=Date.now(),o=latest.observation;
+    const snapshot=PublicRecords.snapshot(o,latest.spot,!latest.enabled,'unknown',at);
+    const quotes=PublicRecords.quoteStatuses(o,at,5000),binding=latest.observationBinding,session=provider.analysisSession;
+    const privateContext=privateReply?.snapshot,held=privateContext?.position;
+    const entrySourcesReady=['YES','NO'].some(side=>quotes[side]?.askStatus==='fresh');
+    const heldBid=quotes[held?.side],closeSourceReady=held?.state==='held'&&privateContext?.orders?.state==='known'
+      &&heldBid?.bidStatus==='fresh'&&Number.isFinite(heldBid.bid)&&Math.floor(heldBid.bid)>=1;
+    let reason=null;
+    if(at<started||at-started>=3000)reason='context_read_stale';
+    else if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId)reason='observation_session_changed';
+    else if(binding?.collectorCommandId!==latest.collectorCommandId||binding?.eventTabId!==latest.eventTabId
+      ||binding?.roundKey!==o?.roundKey||binding?.sourceUrl!==o?.sourceUrl||latest.collectorReadyCommandId!==latest.collectorCommandId)reason='current_market_unverified';
+    else if(provider.running!==true||provider.safety?.ready!==true||latest.jevRunning!==true||latest.safetyState!=='healthy')reason='jev_or_safety_paused';
+    else if(session?.phase!=='active'||!session.anchorStart)reason='analysis_session_inactive';
+    else if(!snapshot.liveUsable||!entrySourcesReady&&!closeSourceReady)reason='fresh_observed_quotes_required';
+    const cost=provider.runningCostEstimate,runningCostEstimate=cost?{status:cost.status,value:cost.value,roundStart:cost.roundStart,asOf:cost.asOf}:null;
+    const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
+    const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
+      jevRunning:provider.running,entry:entry.roundKey===o?.roundKey?entry:null,privateContext,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
+      orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline,runningCostEstimate,settlementFeeCents},at);
+    const waitingForNextCycle=!reason&&workflow?.waitingForNextCycle(provider,o,privateContext)===true;
+    const settlementContextReady=!reason&&privateContext?.position?.state==='none'&&knownOrdersClear(privateContext?.orders)
+      &&!unresolvedOrder(privateReply?.order)&&privateContext?.binding?.roundKey===o?.roundKey
+      &&Number.isFinite(Date.parse(privateContext?.observedAt))&&at>=Date.parse(privateContext.observedAt)&&at-Date.parse(privateContext.observedAt)<5000;
+    const priors=privateContext?.previousRounds||[];
+    const settlementWait=settlementContextReady&&priors.length>0&&priors.every(item=>item.status==='settlement_pending'&&item.identityVerified===true);
+    if(settlementWait)reason='settlement_pending';
+    if(!reason&&!proposals.current&&!waitingForNextCycle)reason='forecast_unavailable_or_changed';
+    if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
+    if(!reason&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
+    const value={ready:!reason,reason,boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
+        &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
+      acquisitionGrace:provider.running===true&&provider.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId,
+      dataRecoveryPending:provider.analysisResumePending===true&&provider.safety?.dataRecoveryEligible===true,
+      forecastRefreshPending:provider.forecastRefreshPending===true&&provider.safety?.ready===true,
+      sessionId:session?.anchorStart,roundKey:o?.roundKey,roundEnd:o?.window?.end,
+      sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,runningCostEstimate,settlementFeeCents,
+      sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle?[]:Object.values(proposals.sides).flat(),privateReply,waitingForNextCycle,
+      workflowCycle:workflow?.cycleStatus(o?.roundKey),settlementContextReady,settlementWait};
+    if(settlementWait)queueSettlementProof(value,latest);
+    automaticRead=value;automaticReadAt=at;return value;
+  }catch{automaticRead={ready:false,reason:'automatic_context_unavailable'};automaticReadAt=Date.now();return automaticRead;}
+}
+const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,
+  onComplete:async()=>{
+    if(autoSession?.status().reason==='spending_limit_reached'&&workflow?.status().state!=='stopped'){
+      if(workflow.status().state!=='completed')await workflow.stop('completed','spending_limit_reached');
+      return;
+    }
+    await fetch('http://127.0.0.1:8765/provider/control',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+      credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000),body:JSON.stringify({action:'stop',commandId:Date.now()+1})});
+  },
+  reportIssue:async value=>{
+    const roundKey=typeof value==='string'?value:value?.roundKey;
+    if(!roundKey)return;
+    await fetch('http://127.0.0.1:8765/safety/issue',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+      credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000),
+      body:JSON.stringify({reason:'execution_uncertain',active:true,roundKey})}).catch(()=>{});
+  }});
+function automaticStatus(){
+  const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
+  return {...status,canArm:status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
+}
+let workflowCommandId=0;
+async function workflowPost(path,value){
+  const response=await fetch('http://127.0.0.1:8765'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+    credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2500),body:JSON.stringify(value)});
+  if(!response.ok)throw Error('workflow_unavailable');return response.json();
+}
+async function workflowProvider(){
+  const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+  if(!response.ok)throw Error('provider_unavailable');return response.json();
+}
+async function pauseWorkflowActions(){
+  const value=await automaticRequest('PAUSE'),status=value?.status,order=value?.order;
+  // This acknowledges pausing native preparations, never cancellation of broker orders.
+  if(!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
+    ||!Number.isSafeInteger(status.generation)||status.generation<0
+    ||order&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
+      ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true)))throw Error('workflow_pause_unconfirmed');
+  return true;
+}
+async function ensureWorkflowObservations(valid){
+  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+  if(!valid())return;
+  if(current.enabled===true&&Number.isInteger(current.eventTabId)&&Number.isInteger(current.spotTabId)){connectObserver();return;}
+  const matches=(tab,kind)=>kind==='event'?/^https:\/\/robinhood\.com\/(?:events\/[A-Za-z0-9-]+(?:\?|$)|prediction-markets)/.test(tab?.url||'')
+    :/^https:\/\/robinhood\.com\/(?:crypto\/BTC|legend\/)/.test(tab?.url||'');
+  async function ensure(id,kind,url){
+    if(Number.isInteger(id)){try{const tab=await chrome.tabs.get(id);if(matches(tab,kind))return id;}catch{}}
+    const tabs=await chrome.tabs.query({url:'https://robinhood.com/*'});if(!valid())return null;
+    const found=tabs.find(tab=>matches(tab,kind));if(found)return found.id;
+    return (await chrome.tabs.create({url,active:false})).id;
+  }
+  const eventTabId=await ensure(current.eventTabId,'event','https://robinhood.com/prediction-markets');if(!valid())return;
+  const spotTabId=await ensure(current.spotTabId,'spot','https://robinhood.com/crypto/BTC');if(!valid())return;
+  const id=Math.max(Date.now(),current.collectorCommandId||0)+1;
+  await chrome.storage.local.set({eventTabId,spotTabId,collectorCommandId:id,collectorReadyCommandId:null,observationBinding:null});if(!valid())return;
+  const result=await workflowPost('/collector',{active:true,commandId:id});if(!valid())return;
+  if(result.status==='superseded')throw Error('collector_changed');
+  await chrome.storage.local.set({enabled:true,collectorStatus:'waiting'});connectObserver();
+}
+const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
+  controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
+  ensureObservations:ensureWorkflowObservations,pauseActions:pauseWorkflowActions,
+  automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
+chrome.storage.onChanged?.addListener((changes,area)=>{
+  if(area!=='local')return;
+    if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
+    ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state)){
+    revokeSettlementAuthority();autoSession?.disarm('settings_or_session_changed');
+  }
+});
+const unresolvedOrder=order=>['SUBMITTING','UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(order?.kind);
+const knownOrderKinds=new Set(['IDLE','PAUSED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']);
+function knownOrdersClear(orders){return orders?.state==='known'
+  &&['submissionPendingQuantity','pendingEntryQuantity','pendingCloseQuantity'].every(key=>orders[key]===0)
+  &&(orders.items||[]).every(item=>['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.status));}
+function heldCanSettle(item){return item?.position?.state==='held'&&Number.isSafeInteger(item.position.quantity)&&item.position.quantity>0
+  &&knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)&&!!item.publicIdentity&&!item.publicIdentityConflict;}
+function privateBlockers(key){
+  const prior=[...privateRounds.values(),...(privateOverflow?[privateOverflow]:[])].filter(item=>item.roundKey!==key
+    &&(unresolvedOrder(item.order)||!knownOrdersClear(item.orders)||!['none','held'].includes(item.position?.state)
+      ||item.position?.state==='held'&&!item.terminalContractProof));
+  const result=prior.map(item=>heldCanSettle(item)&&!item.terminalContractProof
+    ?{roundKey:item.roundKey,status:'settlement_pending',orderKind:item.order.kind,identityVerified:true}
+    :{roundKey:item.roundKey,status:'unresolved',orderKind:item.order?.kind||'UNKNOWN'});
+  if(privateCapacityBlocked)result.push({roundKey:key,status:'capacity_blocked',orderKind:'UNKNOWN'});
+  return result;
+}
+function safeToArchive(item){return knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)
+  &&(item.position?.state==='none'||heldCanSettle(item)&&!!item.terminalContractProof);}
+function retainPrivateReply(value,commandId,observation){
+  const snapshot=value?.snapshot,key=snapshot?.binding?.roundKey;
+  if(!key)return value;
+  const previous=privateRounds.get(key)||(privateOverflow?.roundKey===key?privateOverflow:null);
+  if(previous&&commandId<previous.commandId)return {order:previous.order,status:value.status};
+  if(previous&&unresolvedOrder(previous.order)&&(previous.documentId!==snapshot.binding.documentId||previous.order.reason==='previous_document_submission_unresolved')){
+    const knownId=previous.order.result?.id,review=previous.order.review;
+    const candidates=snapshot.orders?.state==='known'?(snapshot.orders.items||[]).filter(item=>knownId?item.id===knownId
+      :review?.action==='CANCEL'?item.id===review.orderId:item.id&&!previous.orderIds?.includes(item.id)&&item.side===review?.side
+        &&item.action===(review?.action==='CLOSE'?'CLOSE':'BUY')&&item.quantity===review?.quantity&&item.limitCents===review?.limitCents):[];
+    const receipt=candidates.length===1?candidates[0]:null;
+    const resolved=receipt&&['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(receipt.status);
+    value={...value,order:resolved?{...previous.order,kind:receipt.status,result:receipt,reason:null}
+      :{...previous.order,kind:receipt&&['PENDING','PARTIALLY_FILLED'].includes(receipt.status)?receipt.status:'UNKNOWN',
+        ...(receipt?{result:receipt}:{}),reason:'previous_document_submission_unresolved'}};
+  }
+  const identity=globalThis.PublicSettlementProof?.captureIdentity(observation,snapshot.binding,Date.now());
+  const signature=JSON.stringify([snapshot.binding,value.order||previous?.order,snapshot.position,snapshot.orders]);
+  const item=previous||{roundKey:key,version:0,proofNextAt:0};
+  if(item.signature!==signature){item.version++;item.signature=signature;}
+  Object.assign(item,{documentId:snapshot.binding.documentId,order:value.order||previous?.order,orders:snapshot.orders,
+    position:snapshot.position,commandId,observedAt:snapshot.observedAt,orderIds:unresolvedOrder(previous?.order)?previous.orderIds:(snapshot.orders?.items||[]).map(order=>order.id).filter(Boolean)});
+  if(identity){
+    if(item.publicIdentity&&JSON.stringify(item.publicIdentity)!==JSON.stringify(identity))item.publicIdentityConflict=true;
+    else if(!item.publicIdentity)item.publicIdentity=identity;
+  }
+  if(!privateRounds.has(key)&&privateRounds.size>=11){
+    const safe=[...privateRounds.values()].find(old=>old.roundKey!==key&&safeToArchive(old));
+    if(safe){privateRounds.delete(safe.roundKey);if(safe.position?.state==='held'){terminalPrivateAudit.push(safe);if(terminalPrivateAudit.length>11)terminalPrivateAudit.shift();}}
+  }
+  if(privateRounds.has(key)||privateRounds.size<11){privateRounds.set(key,item);if(privateOverflow===item)privateOverflow=null;}
+  else if(!privateOverflow||privateOverflow===item)privateOverflow=item;
+  privateCapacityBlocked=!!privateOverflow;
+  return {...value,snapshot:{...snapshot,previousRounds:privateBlockers(key)}};
+}
+function queueSettlementProof(context,state){
+  if(settlementFlight||!globalThis.PublicSettlementProof||!['armed','submitting'].includes(autoSession?.status().state))return;
+  const at=Date.now(),item=[...privateRounds.values()].find(old=>old.roundKey!==context.roundKey&&heldCanSettle(old)
+    &&!old.terminalContractProof&&at>=old.proofNextAt&&at>=Date.parse(old.publicIdentity.window.end));
+  if(!item)return;
+  const identity=item.publicIdentity,version=item.version,authority=settlementAuthority,epoch=connectionEpoch,sourceGeneration=connectionGeneration;
+  const controller=new AbortController(),flight={controller};settlementFlight=flight;item.proofNextAt=at+5000;
+  const timer=setTimeout(()=>controller.abort(),2000);
+  void (async()=>{
+    try{
+      const response=await fetch('http://127.0.0.1:8765/public-settlement',{method:'POST',credentials:'omit',redirect:'error',
+        headers:{'Content-Type':'application/json','X-Market-Observer':'1'},body:JSON.stringify({identity}),signal:controller.signal});
+      if(!response.ok)return;
+      const body=await response.text();if(body.length>8192)return;
+      const proof=await PublicSettlementProof.verifyTerminalProof(identity,JSON.parse(body),Date.now());if(!proof)return;
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','jevRunning','safetyState']);
+      const now=Date.now(),status=autoSession?.status(),end=Date.parse(context.sessionDeadline);
+      if(now<at||now-Date.parse(proof.observedAt)>=5000||now<Date.parse(proof.observedAt)||controller.signal.aborted
+        ||authority!==settlementAuthority||epoch!==connectionEpoch||sourceGeneration!==connectionGeneration
+        ||privateRounds.get(item.roundKey)!==item||item.version!==version
+        ||item.publicIdentity!==identity||!heldCanSettle(item)||!['armed','submitting'].includes(status?.state)
+        ||automaticRead?.settlementContextReady!==true||automaticRead.sessionId!==context.sessionId
+        ||automaticRead.sessionDeadline!==context.sessionDeadline||automaticRead.roundLimit!==context.roundLimit
+        ||now<automaticReadAt||now-automaticReadAt>=3000
+        ||workflow?.status().state!=='running'&&workflow?.status().state!=='stopped'
+        ||latest.enabled!==true||latest.jevRunning!==true||latest.safetyState!=='healthy'
+        ||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId
+        ||Number.isFinite(end)&&now>=end||context.roundLimit>0&&context.elapsedRounds>context.roundLimit)return;
+      item.terminalContractProof=proof;
+    }catch{}finally{
+      clearTimeout(timer);if(settlementFlight===flight)settlementFlight=null;
+      if(!item.terminalContractProof){item.proofFailures=Math.min(4,(item.proofFailures||0)+1);item.proofNextAt=Date.now()+Math.min(60000,5000*2**(item.proofFailures-1));}
+    }
+  })();
+}
+const observerInstanceId=globalThis.crypto?.randomUUID?.()||null;
+let observerSocket=null,connectionEpoch=0,pairedCollecting=false,pairOwner=null,connectionGeneration=null,lastSocketCycle=-1,observerRunCanRecover=false;
+let recordDrain=false;
+const pendingRecords=[];
+function queueRecord(record){
+  if(pendingRecords.length>=20){void chrome.storage.local.set({logStatus:'Log backlog full'}).catch(()=>{});return;}
+  pendingRecords.push(record);
+  if(!recordDrain)void drainRecords();
+}
+async function drainRecords(){
+  recordDrain=true;
+  try{
+    while(pendingRecords.length){
+      const saved=await writeRecord(pendingRecords.shift());
+      await chrome.storage.local.set({logStatus:saved?'Recording':'Log unavailable'}).catch(()=>{});
+    }
+  }finally{recordDrain=false;}
+}
+function messageDeadline(promise,ms) {
+  let timer;
+  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('content_timeout')),ms);})])
+    .finally(()=>clearTimeout(timer));
+}
+async function collectFromVisiblePanel() {
+  if(observerSocket?.readyState===1)return {status:'background_owned'};
+  const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','intervalSeconds','observation','collectorStatus']);
+  await chrome.storage.local.set({panelLastTickAt:Date.now()});
+  if (!state.enabled) return {status:'inactive'};
+  const end = Date.parse(state.observation?.window?.end);
+  const now = Date.now();
+  const burst = Number.isFinite(end) && now >= end-60000 && now <= end+60000;
+  const normal = Number.isInteger(state.intervalSeconds) && state.intervalSeconds>=1 && state.intervalSeconds<=60 ? state.intervalSeconds*1000 : 1000;
+  const delay = state.collectorStatus === 'recovery_failed' ? Math.max(60000,normal) : burst ? 1000 : normal;
+  if (panelCollecting || now-lastPanelCollection < delay) return {status:'coalesced'};
+  panelCollecting = true; lastPanelCollection = now;
+  const bridge={at:new Date().toISOString(),event:{result:'not_checked'},spot:{result:'not_checked'}};
+  try {
+    for (const [kind,id] of [['event',state.eventTabId],['spot',state.spotTabId]]) {
+      if (!Number.isInteger(id)) continue;
+      try {
+        const tab = await chrome.tabs.get(id);
+        bridge[kind]={result:'pending',discarded:typeof tab.discarded==='boolean'?tab.discarded:null,
+          frozen:typeof tab.frozen==='boolean'?tab.frozen:null};
+        const valid = kind === 'spot' ? tab.url?.startsWith('https://robinhood.com/crypto/BTC')
+          : tab.url === 'https://robinhood.com/prediction-markets'
+            || /^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url || '');
+        const current = await chrome.storage.local.get('enabled');
+        if (valid && current.enabled === true) {
+          const result=await messageDeadline(chrome.tabs.sendMessage(id,{type:'collectNow'}),1500);
+          bridge[kind].result=['completed','coalesced','inactive','context_invalidated','unavailable'].includes(result?.status)?result.status:'replied';
+        } else bridge[kind].result='inactive_or_other_tab';
+      } catch(error) {bridge[kind]={...bridge[kind],result:error.message==='content_timeout'?'timeout':'unavailable'};}
+    }
+    return {status:'requested',nextDelayMs:delay};
+  } finally {
+    panelCollecting = false;
+    await chrome.storage.local.set({panelBridgeDiagnostics:bridge}).catch(()=>{});
+  }
+}
+async function saveObservation(message, sender) {
+  if(message.captureOwner&&(!captureAlive(message.captureOwner)||message.epoch!==connectionEpoch))return {status:'inactive'};
+  if (observing) return {status:'busy'};
+  const owner=message.captureOwner||{};observing = true;observingOwner=owner;
+  const navigationVersion=message.navigationVersion??(tabNavigationVersions.get(sender.tab.id)||0);
+  try {
+    const state = await chrome.storage.local.get(['eventTabId', 'enabled', 'spot', 'history','observation','collectorCommandId']);
+    if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
+    if (message.collectorCommandId !== state.collectorCommandId) return {status:'inactive'};
+    const direct=PublicRecords.sanitizeObservation({...message.observation,spotContext:message.pairedSpot||state.spot||null});
+    const now=Date.now(),start=Date.parse(direct.window?.start),end=Date.parse(direct.window?.end),observed=Date.parse(direct.observedAt);
+    if (!/^BTC 15 min · /.test(direct.title) || !direct.terms || !(start<=now && now<end)
+      || !(start<=observed && observed<=now && now-observed<30000)) return {status:'finding_current_market'};
+    const observation = PublicRecords.mergeObservations(state.observation,direct);
+    const history = [...(Array.isArray(state.history) ? state.history : []), observation].slice(-20);
+    const tab=await chrome.tabs.get(sender.tab.id).catch(()=>null);
+    const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+    if (current.enabled!==true || current.collectorCommandId!==state.collectorCommandId
+      ||message.expiresAt!==undefined&&Date.now()>=message.expiresAt
+      ||message.captureOwner&&!captureAlive(message.captureOwner)
+      ||current.eventTabId!==sender.tab.id||tab?.url?.split('?')[0]!==direct.sourceUrl
+      ||navigationVersion!==(tabNavigationVersions.get(sender.tab.id)||0)
+      ||message.pairedSpot&&(current.spotTabId!==message.spotTabId||message.spotNavigationVersion!==(tabNavigationVersions.get(message.spotTabId)||0))
+      ||message.epoch!==undefined&&(message.epoch!==connectionEpoch
+        ||direct.acquisition?.generation!==connectionGeneration||direct.acquisition?.cycleId!==lastSocketCycle)) return {status:'inactive'};
+    const saved=await publishObservedState({observation, history,
+      observationBinding:{collectorCommandId:state.collectorCommandId,eventTabId:state.eventTabId,sourceUrl:observation.sourceUrl,roundKey:observation.roundKey},
+      ...(message.pairedSpot?{spot:message.pairedSpot}:{}),
+      collectorReadyCommandId:message.pairedSpot&&!(direct.sourceHealth?.sourceStatus==='fresh'&&message.pairedSpot.sourceStatus==='fresh')?null:state.collectorCommandId},owner,async()=>{
+        if(message.captureOwner)return captureAlive(message.captureOwner);
+        const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId']);
+        return latest.enabled===true&&latest.collectorCommandId===state.collectorCommandId&&latest.eventTabId===sender.tab.id
+          &&navigationVersion===(tabNavigationVersions.get(sender.tab.id)||0);
+      });
+    if(!saved||message.captureOwner&&!captureAlive(message.captureOwner))return {status:'inactive'};
+    if(message.pairedSpot){
+      // The embedded spot and event must reach the companion in one commit.
+      // A separate spot write temporarily invalidates the preceding pair.
+      queueRecord({type:'observation',at:direct.observedAt,observation:direct});
+      return {status:'received'};
+    }
+    const observationSaved = await writeRecord({
+      type:'observation', at:direct.observedAt, observation:direct,
+    });
+    let reference;
+    if (observation.roundKey) {
+      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(observation.roundKey));
+      reference = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+    const signalSaved = await writeRecord({
+      type:'signal', at:observation.observedAt, action:'WAIT', reference,
+    });
+    await chrome.storage.local.set({
+      logStatus:observationSaved && signalSaved ? 'Recording' : 'Log unavailable',
+    });
+    return {status:observationSaved ? 'received' : 'log unavailable'};
+  } finally {
+    owner.publicationPending=false;
+    if(observingOwner===owner){observing=false;observingOwner=null;}
+  }
+}
+
+async function handleMessage(message, sender) {
+  if(message.type==='publicBtc'){
+    const sourceUrl='https://robinhood.com/crypto/BTC',id=sender.tab.id;
+    if(sender.frameId!==0||!Number.isInteger(id)||sender.tab.url.split('?')[0]!==sourceUrl||message.sourceUrl!==sourceUrl
+      ||typeof message.documentId!=='string'||!message.documentId||message.documentId.length>100)return {status:'unavailable'};
+    const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+    if(state.enabled!==true)return {status:'inactive'};
+    const navigation=tabNavigationVersions.get(id)||0,tab=await chrome.tabs.get(id);
+    if(tab?.url!==sender.tab.url||tab.frozen||tab.discarded)return {status:'unavailable'};
+    const response=await fetch('http://127.0.0.1:8765/public-btc',{method:'GET',credentials:'omit',redirect:'error',cache:'no-store',
+      headers:{'X-Market-Observer':'1'},signal:AbortSignal.timeout(3000)});
+    if(!response.ok)return {status:'unavailable'};
+    const body=await response.json(),currentTab=await chrome.tabs.get(id);
+    const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
+    if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId||currentTab?.url!==tab.url
+      ||currentTab.frozen||currentTab.discarded||navigation!==(tabNavigationVersions.get(id)||0))return {status:'unavailable'};
+    const spot=body?.status==='fresh'?PublicRecords.sanitizeSpot(body.spot):null;
+    return spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now())
+      ?{status:'fresh',spot,documentId:message.documentId,sourceUrl}:{status:'unavailable'};
+  }
+  if (message.type==='collectorDiagnostics') {
+    const state=await chrome.storage.local.get(['enabled','eventTabId']);
+    if (state.enabled!==true || sender.tab.id!==state.eventTabId) return {status:'inactive'};
+    const diagnostics=PublicRecords.sanitizeCollectorDiagnostics(message);
+    await chrome.storage.local.set({collectorDiagnostics:diagnostics});
+    void fetch('http://127.0.0.1:8765/collector',{method:'POST',
+      headers:{'Content-Type':'application/json','X-Market-Observer':'1'},body:JSON.stringify({diagnostics}),
+      signal:AbortSignal.timeout(3000)}).catch(()=>{});
+    return {status:'received'};
+  }
+  if (message.type === 'checkTab') {
+    const state = await chrome.storage.local.get(['enabled', 'eventTabId', 'spotTabId']);
+    return state.enabled === true
+      && (sender.tab.id === state.eventTabId || sender.tab.id === state.spotTabId);
+  }
+  if (message.type === 'spot') {
+    if(observerSocket?.readyState===1)return {status:'unpaired_read'};
+    if(publicationOwner)return {status:'busy'};
+    const state = await chrome.storage.local.get(['spotTabId', 'enabled','collectorCommandId']);
+    if (!state.enabled || sender.tab.id !== state.spotTabId) return {status:'inactive'};
+    if (!/^\$[\d,]+(?:\.\d{2})?$/.test(message.price || '')
+      || !Number.isFinite(Date.parse(message.observedAt))) return {status:'invalid'};
+    const spot = PublicRecords.sanitizeSpot(message);
+    const saved=await publishObservedState({spot},{},async()=>{
+      const latest=await chrome.storage.local.get(['spotTabId','enabled','collectorCommandId']);
+      return latest.enabled===true&&latest.spotTabId===state.spotTabId&&latest.collectorCommandId===state.collectorCommandId;
+    });
+    if(!saved)return {status:'inactive'};
+    await writeRecord({type:'spot', at:spot.observedAt, spot});
+    return {status:'received'};
+  }
+  if (message.type === 'observation') return observerSocket?.readyState===1?{status:'unpaired_read'}:saveObservation(message, sender);
+  if (message.type === 'collectorStatus') {
+    const state = await chrome.storage.local.get(['enabled', 'eventTabId']);
+    if (!state.enabled || sender.tab.id !== state.eventTabId) return {status:'inactive'};
+    try {
+      await fetch('http://127.0.0.1:8765/collector', {
+        method:'POST',
+        headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
+        body:JSON.stringify({status:message.status}),
+        signal:AbortSignal.timeout(3000),
+      });
+    } catch {}
+    return {status:'received'};
+  }
+  return {status:'unsupported'};
+}
+
+function currentCollectorSession(current,expected,request,epoch){
+  return epoch===connectionEpoch&&request.generation===connectionGeneration
+    &&(!request.captureOwner||captureAlive(request.captureOwner))
+    &&current.enabled===true&&current.collectorCommandId===expected.collectorCommandId
+    &&current.eventTabId===expected.eventTabId&&current.spotTabId===expected.spotTabId;
+}
+function roleUrl(kind,url){
+  return kind==='event'?/^https:\/\/robinhood\.com\/(?:events\/[A-Za-z0-9-]+(?:\?|$)|prediction-markets(?:\?|$))/.test(url||'')
+    :/^https:\/\/robinhood\.com\/crypto\/BTC(?:\?|$)/.test(url||'');
+}
+async function collectorTab(id){return Number.isInteger(id)?chrome.tabs.get(id).catch(()=>null):null;}
+function verifiedRole(result,kind,tab,request){
+  const now=Date.now(),read=Date.parse(result?.readAt);
+  if(result?.status!=='identified'||result.kind!==kind||result.generation!==request.generation||result.cycleId!==request.cycleId
+    ||typeof result.documentId!=='string'||!result.documentId||result.sourceUrl!==tab.url.split('?')[0]
+    ||!(read<=now&&now-read<5000))return false;
+  if(kind==='spot'){
+    const spot=PublicRecords.sanitizeSpot(result.spot);
+    return !!spot&&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt;
+  }
+  try{
+    const observation=PublicRecords.sanitizeObservation(result.observation),start=Date.parse(observation.window?.start),end=Date.parse(observation.window?.end),observed=Date.parse(observation.observedAt);
+    return /^BTC 15 min · /.test(observation.title)&&!!observation.terms&&!!observation.roundKey
+      &&observation.sourceUrl===result.sourceUrl&&observation.sourceHealth?.lastReadAt===result.readAt
+      &&start<=observed&&observed<=read&&now-observed<5000&&start<=now
+      &&(now<end?result.recoveryOnly!==true:result.recoveryOnly===true)&&end-start===900000&&start%900000===0
+      &&!(observation.conflicts?.length);
+  }catch{return false;}
+}
+function invalidatePrivateRole(){
+  autoSession?.disarm('observer_tab_changed');
+  for(const pending of privateRequests){
+    pending.roleInvalidated=true;pending.expiresAt=0;
+    if(pending.tabId!==null)void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
+  }
+  for(const value of privateRounds.values())if(value.order?.kind==='REVIEW_READY')value.order={kind:'PAUSED',reason:'observer_tab_changed'};
+}
+async function reattachCollectorRoles(state,request,epoch){
+  if(typeof chrome.tabs.query!=='function')return null;
+  const kinds=['event','spot'],tabs=await Promise.all(kinds.map(kind=>collectorTab(state[kind+'TabId'])));
+  if(request.captureOwner&&!captureAlive(request.captureOwner))return 'superseded';
+  const titleGuard=state.collectorDiagnostics?.phase==='title_guard'&&state.collectorDiagnostics.titleRecognized===false
+    &&Date.now()-Date.parse(state.collectorDiagnostics.at)>=0&&Date.now()-Date.parse(state.collectorDiagnostics.at)<5000;
+  const missing=kinds.filter((kind,index)=>!roleUrl(kind,tabs[index]?.url)||kind==='event'&&titleGuard);
+  if(!missing.length)return null;
+  const candidates=(await chrome.tabs.query({url:'https://robinhood.com/*'})).filter(tab=>Number.isInteger(tab.id)
+    &&missing.some(kind=>roleUrl(kind,tab.url))&&!tab.discarded&&!tab.frozen);
+  if(request.captureOwner&&!captureAlive(request.captureOwner))return 'superseded';
+  if(candidates.length>24)return null;
+  const identified=await Promise.all(candidates.map(async tab=>{
+    try{
+      const navigationVersion=tabNavigationVersions.get(tab.id)||0;
+      const result=await messageDeadline(chrome.tabs.sendMessage(tab.id,{type:'identifyObserverRole',generation:request.generation,cycleId:request.cycleId}),1800);
+      const current=await chrome.tabs.get(tab.id);
+      if(current?.url!==tab.url||navigationVersion!==(tabNavigationVersions.get(tab.id)||0))return null;
+      const kind=missing.find(value=>roleUrl(value,tab.url)&&verifiedRole(result,value,tab,request));
+      return kind?{kind,tab,result,navigationVersion}:null;
+    }catch{return null;}
+  }));
+  const selected=missing.map(kind=>{
+    const all=identified.filter(value=>value?.kind===kind),current=all.filter(value=>value.result.recoveryOnly!==true);
+    const matches=current.length?current:all,replacement=replacedTabs.get(state[kind+'TabId']);
+    return matches.find(value=>value.tab.id===replacement)||(matches.length===1?matches[0]:null);
+  }).filter(value=>value&&value.tab.id!==state[value.kind+'TabId']);
+  if(!selected.length)return null;
+  const currentTabs=await Promise.all(selected.map(value=>collectorTab(value.tab.id)));
+  const oldTabs=await Promise.all(kinds.map(kind=>collectorTab(state[kind+'TabId'])));
+  const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+  if(!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle
+    ||selected.some((value,index)=>currentTabs[index]?.url!==value.tab.url||value.navigationVersion!==(tabNavigationVersions.get(value.tab.id)||0)
+      ||!verifiedRole(value.result,value.kind,value.tab,request))
+    ||selected.some(value=>oldTabs[kinds.indexOf(value.kind)]?.url!==tabs[kinds.indexOf(value.kind)]?.url))return 'superseded';
+  const patch=Object.fromEntries(selected.map(value=>[value.kind+'TabId',value.tab.id]));
+  invalidatePrivateRole();
+  await chrome.storage.local.set({...patch,collectorCommandId:Math.max(Date.now(),state.collectorCommandId||0)+1,
+    collectorReadyCommandId:null,observationBinding:null});
+  return 'reattached';
+}
+function validatedCapture(result,kind,request){
+  const now=Date.now(),read=Date.parse(result?.readAt);
+  if(result?.status!=='captured'||result.kind!==kind||result.generation!==request.generation||result.cycleId!==request.cycleId
+    ||typeof result.documentId!=='string'||!result.documentId||!(Date.parse(request.at)<=read&&read<=now&&now-read<5000))return false;
+  if(kind==='spot'){
+    const spot=PublicRecords.sanitizeSpot(result.spot);
+    return !!spot&&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt;
+  }
+  try{
+    const observation=PublicRecords.sanitizeObservation(result.observation),start=Date.parse(observation.window?.start),end=Date.parse(observation.window?.end);
+    return observation.sourceUrl===result.sourceUrl&&/^BTC 15 min · /.test(observation.title)&&!!observation.terms&&!!observation.roundKey
+      &&observation.sourceHealth?.lastReadAt===result.readAt&&Date.parse(observation.observedAt)<=read
+      &&start<=Date.parse(observation.observedAt)&&start<=now&&now<end&&end-start===900000&&start%900000===0&&!observation.conflicts?.length;
+  }catch{return false;}
+}
+async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,outcome='unavailable'){
+  if(typeof chrome.tabs.reload!=='function')return;
+  const key=kind==='event'?'eventTransportRecovery':'spotRecovery';
+  if(outcome==='reachable'&&!Number.isFinite(expected[key]?.unavailableSince))return;
+  if(outcome==='captured'&&expected[key]?.reloads===0&&!Number.isFinite(expected[key]?.unavailableSince)&&expected[key].lastReloadAt===null)return;
+  const keys=['enabled','collectorCommandId','eventTabId','spotTabId',key,...(kind==='event'?['collectorRecovery']:[])];
+  const tab=await chrome.tabs.get(id).catch(()=>null);
+  const state=await chrome.storage.local.get(keys);
+  if(!pairedCollecting||observing||!currentCollectorSession(state,expected,request,epoch)||tab?.url!==expectedUrl)return;
+  const prior=state[key]||(kind==='event'?{reloads:state.collectorRecovery?.reloads,lastReloadAt:state.collectorRecovery?.lastReloadAt}:{});
+  const reloads=Number.isSafeInteger(prior.reloads)?Math.max(0,Math.min(3,prior.reloads)):0,now=Date.now();
+  if(outcome!=='unavailable'){
+    const {unavailableSince,...recovered}=prior;
+    await chrome.storage.local.set({[key]:outcome==='captured'?{...recovered,startedAt:now,reloads:0,lastReloadAt:null}:recovered});return;
+  }
+  if(!Number.isFinite(prior.unavailableSince)){
+    await chrome.storage.local.set({[key]:{...prior,startedAt:Number.isFinite(prior.startedAt)?prior.startedAt:now,
+      unavailableSince:now,reloads}});return;
+  }
+  const from=Math.max(prior.unavailableSince,Number.isFinite(prior.lastReloadAt)?prior.lastReloadAt:-Infinity);
+  if(reloads>=3||now-from<60000*Math.pow(2,reloads))return;
+  await chrome.storage.local.set({[key]:{...prior,reloads:reloads+1,lastReloadAt:now},collectorReadyCommandId:null});
+  const currentTab=await chrome.tabs.get(id).catch(()=>null);
+  const current=await chrome.storage.local.get(keys);
+  if(pairedCollecting&&!observing&&currentCollectorSession(current,expected,request,epoch)&&currentTab?.url===expectedUrl)await chrome.tabs.reload(id);
+}
+function captureAlive(owner){return pairOwner===owner&&owner.epoch===connectionEpoch&&Date.now()<owner.expiresAt;}
+async function publishObservedState(value,owner,valid){
+  if(publicationOwner)return false;
+  publicationOwner=owner;owner.publicationPending=true;
+  try{
+    await chrome.storage.local.set(value);
+    if(!await valid()){
+      await chrome.storage.local.set({collectorReadyCommandId:null,observationBinding:null});return false;
+    }
+    return true;
+  }finally{
+    owner.publicationPending=false;if(publicationOwner===owner)publicationOwner=null;
+  }
+}
+function releaseCapture(owner){
+  if(pairOwner===owner){pairOwner=null;pairedCollecting=false;}
+  if(observingOwner===owner&&!owner.publicationPending){observingOwner=null;observing=false;}
+}
+async function collectPaired(request,epoch){
+  if(publicationOwner)return {status:'busy'};
+  if(pairedCollecting)return {status:'coalesced'};
+  const expiresAt=Math.min(Date.now()+4500,Date.parse(request.at)+4500);
+  if(!Number.isFinite(expiresAt)||Date.now()>=expiresAt)return {status:'unavailable'};
+  const owner={epoch,expiresAt};pairOwner=owner;pairedCollecting=true;
+  let timer;
+  const deadline=new Promise((_,reject)=>{
+    timer=setTimeout(()=>reject(Error('capture_deadline')),expiresAt-Date.now());
+  });
+  try{return await Promise.race([collectPairedTask({...request,captureOwner:owner},epoch),deadline]);}
+  catch(error){return {status:error.message==='capture_deadline'?'timeout':'unavailable'};}
+  finally{clearTimeout(timer);releaseCapture(owner);}
+}
+async function collectPairedTask(request,epoch){
+  const expiresAt=request.captureOwner.expiresAt;
+  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics']);
+  if(!captureAlive(request.captureOwner))return {status:'superseded'};
+  if(!state.enabled)return {status:'inactive'};
+  const diagnostics={at:new Date().toISOString(),generation:request.generation,cycleId:request.cycleId,event:{result:'missing'},spot:{result:'missing'},
+    networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:0,spotAttempts:0};
+  const timing=value=>Number.isSafeInteger(value)&&value>=0&&value<=60000?value:null;
+  const addElapsed=(key,started)=>{
+    const elapsed=timing(Date.now()-started);
+    diagnostics[key]=diagnostics[key]===null||elapsed===null?null:timing(diagnostics[key]+elapsed);
+  };
+  const finish=value=>{
+    const result=v=>['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete','coalesced','inactive','context_invalidated','unavailable','timeout'].includes(v)?v:'unavailable';
+    const source=v=>['fresh','stale','missing','unknown'].includes(v)?v:'unknown';
+    return {...value,diagnostics:{eventResult:result(diagnostics.event.result),spotResult:result(diagnostics.spot.result),
+      eventSource:source(diagnostics.event.sourceStatus),spotSource:source(diagnostics.spot.sourceStatus),
+      pairStatus:['paired','incomplete','stale','skewed'].includes(diagnostics.status)?diagnostics.status:'unavailable',
+      ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,timing(diagnostics[key])])),
+      ...Object.fromEntries(['retryRole','rereadRole'].map(key=>[key,['none','event','spot'].includes(diagnostics[key])?diagnostics[key]:'none'])),
+      ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,Number.isInteger(diagnostics[key])&&diagnostics[key]>=0&&diagnostics[key]<=3?diagnostics[key]:null]))}};
+  };
+  try{
+    const rebound=await reattachCollectorRoles(state,request,epoch);
+    if(rebound)return finish({status:rebound});
+    const fetchPublicInput=async(kind,deadline)=>{
+      const tab=await collectorTab(state[kind+'TabId']);
+      if(!captureAlive(request.captureOwner)||!roleUrl(kind,tab?.url)||tab.frozen||tab.discarded)return null;
+      const networkBudget=deadline-Date.now();if(networkBudget<=0)return null;
+      const event=kind==='event',sourceUrl=tab.url.split('?')[0];
+      if(event&&!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+$/.test(sourceUrl))return null;
+      try{
+        const response=await messageDeadline(fetch('http://127.0.0.1:8765/'+(event?'public-book':'public-btc'),{
+          method:event?'POST':'GET',credentials:'omit',redirect:'error',cache:'no-store',
+          headers:{'X-Market-Observer':'1',...(event?{'Content-Type':'application/json'}:{})},
+          ...(event?{body:JSON.stringify({sourceUrl})}:{}),signal:AbortSignal.timeout(Math.floor(networkBudget)),
+        }).then(async response=>response.ok?response.json():null),networkBudget);
+        if(Date.now()>=deadline||response?.status!=='fresh')return null;
+        if(event)return {sourceUrl,publicBook:response};
+        const spot=PublicRecords.sanitizeSpot(response.spot);
+        return spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now())?{sourceUrl,publicSpot:spot}:null;
+      }catch{return null;}
+    };
+    const fetchInputs=async(kinds,budget,timingKey)=>{
+      const started=Date.now(),deadline=Math.min(expiresAt-500,started+budget);
+      if(deadline<=started)return kinds.map(()=>null);
+      try{return await Promise.all(kinds.map(kind=>fetchPublicInput(kind,deadline)));}
+      finally{addElapsed(timingKey,started);}
+    };
+    const network=await fetchInputs(['event','spot'],2200,'networkMs');
+    const afterNetwork=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+    if(Date.now()>=expiresAt||!currentCollectorSession(afterNetwork,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
+    const initialNavigation=['event','spot'].map(kind=>tabNavigationVersions.get(state[kind+'TabId'])||0);
+    const stillCurrent=async()=>{
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+      return Date.now()<expiresAt&&currentCollectorSession(latest,state,request,epoch)&&request.cycleId===lastSocketCycle
+        &&initialNavigation.every((version,index)=>version===(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0));
+    };
+    const captureRole=async(kind,attemptDeadline=Math.min(expiresAt,Date.now()+1500))=>{
+      const id=state[kind==='event'?'eventTabId':'spotTabId'];
+      if(!Number.isInteger(id))return null;
+      const started=Date.now();diagnostics[kind+'Attempts']++;
+      let expectedUrl=null;
+      try{
+        const tab=await chrome.tabs.get(id);
+        const valid=roleUrl(kind,tab?.url),navigationVersion=tabNavigationVersions.get(id)||0;
+        diagnostics[kind]={result:'pending',frozen:tab.frozen===true,discarded:tab.discarded===true};
+        if(navigationVersion!==initialNavigation[kind==='event'?0:1]){diagnostics[kind].result='document_changed';return null;}
+        if(!valid){diagnostics[kind].result='wrong_tab';return null;}
+        expectedUrl=tab.url;
+        if(tab.discarded){
+          diagnostics[kind].result='discarded';
+          await updateTabRecovery(id,kind,state,request,epoch,expectedUrl);
+          return null;
+        }
+        if(tab.frozen){diagnostics[kind].result='frozen';await updateTabRecovery(id,kind,state,request,epoch,expectedUrl);return null;}
+        const remaining=attemptDeadline-Date.now();if(remaining<=0){diagnostics[kind].result='timeout';return null;}
+        const supplied=network[kind==='event'?0:1],publicInput=supplied?.sourceUrl===tab.url.split('?')[0]
+          ?kind==='event'?{publicBook:supplied.publicBook}:{publicSpot:supplied.publicSpot}:{};
+        const result=await messageDeadline(chrome.tabs.sendMessage(id,{type:'capturePair',generation:request.generation,cycleId:request.cycleId,
+          expiresAt:attemptDeadline,...publicInput}),remaining);
+        if(Date.now()>=attemptDeadline){diagnostics[kind].result='timeout';return null;}
+        const currentTab=await chrome.tabs.get(id);
+        if(currentTab.url!==tab.url||navigationVersion!==(tabNavigationVersions.get(id)||0)){diagnostics[kind].result='document_changed';return null;}
+        if(result?.status!=='captured'){
+          const status=['incomplete','coalesced','inactive','context_invalidated','unavailable'].includes(result?.status)?result.status:'unavailable';
+          diagnostics[kind].result=status;
+          await updateTabRecovery(id,kind,state,request,epoch,expectedUrl,['incomplete','inactive'].includes(status)?'reachable':'unavailable');
+          return null;
+        }
+        if(result.sourceUrl!==tab.url.split('?')[0]){diagnostics[kind].result='document_changed';return null;}
+        if(!validatedCapture(result,kind,request)){
+          diagnostics[kind].result='unavailable';await updateTabRecovery(id,kind,state,request,epoch,expectedUrl);return null;
+        }
+        await updateTabRecovery(id,kind,state,request,epoch,expectedUrl,'captured');
+        diagnostics[kind].result=result.status;
+        diagnostics[kind].sourceStatus=(kind==='event'?result?.observation?.sourceHealth:result?.spot)?.sourceStatus||'unknown';
+        return {...result,tabNavigationVersion:navigationVersion};
+      }catch(error){
+        diagnostics[kind].result=error.message==='content_timeout'?'timeout':'unavailable';
+        if(expectedUrl)await updateTabRecovery(id,kind,state,request,epoch,expectedUrl).catch(()=>{});
+        return null;
+      }finally{addElapsed(kind+'CaptureMs',started);}
+    };
+    const firstDeadline=Math.min(expiresAt,Date.now()+1500);
+    const results=await Promise.all(['event','spot'].map(kind=>captureRole(kind,firstDeadline)));
+    for(let index=0;index<results.length;index++)if(results[index]&&results[index].tabNavigationVersion!==(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0)){
+      results[index]=null;diagnostics[index===0?'event':'spot'].result='document_changed';
+    }
+    const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+    if(Date.now()>=expiresAt||!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
+    const retryIndex=!results[0]&&diagnostics.event.result==='timeout'&&results[1]?0
+      :!results[1]&&diagnostics.spot.result==='timeout'&&results[0]?1:-1;
+    if(retryIndex>=0&&expiresAt-Date.now()>=500){
+      diagnostics.retryRole=retryIndex===0?'event':'spot';
+      const peerIndex=1-retryIndex,priorPeer=results[peerIndex];
+      // Retry with current public inputs for both roles. A new document read
+      // must not make a cycle-start quote appear to have renewed its source age.
+      const refreshed=await fetchInputs(['event','spot'],1000,'refreshMs');
+      if(!await stillCurrent())return finish({status:'superseded'});
+      network.splice(0,2,...refreshed);
+      const retryDeadline=Math.min(expiresAt,Date.now()+1500);
+      const repeated=await Promise.all(['event','spot'].map(kind=>captureRole(kind,retryDeadline)));
+      const peer=repeated[peerIndex];
+      if(peer&&(peer.documentId!==priorPeer.documentId||peer.sourceUrl!==priorPeer.sourceUrl
+        ||peer.tabNavigationVersion!==priorPeer.tabNavigationVersion))return finish({status:'superseded'});
+      results.splice(0,2,...repeated);
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+      if(Date.now()>=expiresAt||!currentCollectorSession(latest,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
+      for(let i=0;i<results.length;i++)if(initialNavigation[i]!==(tabNavigationVersions.get(state[i===0?'eventTabId':'spotTabId'])||0)){
+        diagnostics[i===0?'event':'spot'].result='document_changed';return finish({status:'superseded'});
+      }
+    }
+    let captured=globalThis.Acquisition?.pair(results[0],results[1],request,Date.now())||{status:'unavailable'};
+    if(captured.status==='skewed'&&expiresAt-Date.now()>=500){
+      const index=Date.parse(results[0].readAt)<Date.parse(results[1].readAt)?0:1,prior=results[index];
+      diagnostics.rereadRole=index===0?'event':'spot';
+      const refreshed=await fetchInputs([diagnostics.rereadRole],1000,'refreshMs');
+      if(!await stillCurrent())return finish({status:'superseded'});
+      network[index]=refreshed[0];
+      const repeated=await captureRole(index===0?'event':'spot');
+      if(repeated&&repeated.documentId===prior.documentId&&repeated.sourceUrl===prior.sourceUrl
+        &&repeated.tabNavigationVersion===prior.tabNavigationVersion)results[index]=repeated;
+      else results[index]=null;
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+      if(Date.now()>=expiresAt||!currentCollectorSession(latest,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
+      for(let i=0;i<results.length;i++)if(results[i]&&results[i].tabNavigationVersion!==(tabNavigationVersions.get(state[i===0?'eventTabId':'spotTabId'])||0))results[i]=null;
+      captured=globalThis.Acquisition?.pair(results[0],results[1],request,Date.now())||{status:'unavailable'};
+    }
+    diagnostics.status=captured.status;
+    if(captured.status==='paired'){
+      const saved=await saveObservation({observation:captured.observation,pairedSpot:captured.spot,collectorCommandId:state.collectorCommandId,epoch,captureOwner:request.captureOwner,
+        expiresAt,
+        navigationVersion:results[0].tabNavigationVersion,spotTabId:state.spotTabId,spotNavigationVersion:results[1].tabNavigationVersion},{tab:{id:state.eventTabId}});
+      if(saved.status!=='finding_current_market')return finish(saved);
+      diagnostics.status=saved.status;
+    }
+    const result=results[1];
+    const spot=result?.kind==='spot'&&result.status==='captured'&&result.generation===request.generation
+      &&result.cycleId===request.cycleId&&typeof result.documentId==='string'&&result.documentId
+      ?PublicRecords.sanitizeSpot(result.spot):null;
+    const tab=spot?await chrome.tabs.get(state.spotTabId).catch(()=>null):null;
+    const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']);
+    if(epoch!==connectionEpoch||request.generation!==connectionGeneration||request.cycleId!==lastSocketCycle
+      ||!captureAlive(request.captureOwner)
+      ||!latest.enabled||latest.collectorCommandId!==state.collectorCommandId
+      ||latest.eventTabId!==state.eventTabId||latest.spotTabId!==state.spotTabId||Date.now()>=expiresAt)return finish({status:'superseded'});
+    const priorRead=Date.parse(latest.spot?.lastReadAt||latest.spot?.observedAt);
+    const fresh=spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
+      &&result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
+      &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
+      &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead);
+    const saved=await publishObservedState({collectorReadyCommandId:null,...(fresh?{spot}:{})},request.captureOwner,
+      ()=>captureAlive(request.captureOwner)&&request.cycleId===lastSocketCycle);
+    if(fresh&&saved&&captureAlive(request.captureOwner)&&request.cycleId===lastSocketCycle)queueRecord({type:'spot',at:spot.observedAt,spot});
+    return finish({status:diagnostics.status});
+  }finally{
+    if(captureAlive(request.captureOwner))void chrome.storage.local.set({acquisitionDiagnostics:diagnostics}).catch(()=>{});
+  }
+}
+function connectObserver(){
+  if(typeof WebSocket==='undefined'||!observerInstanceId||observerSocket&&observerSocket.readyState<2)return;
+  const socket=new WebSocket('ws://127.0.0.1:8765/observer',['pmai-observer-v1','instance-'+observerInstanceId]);observerSocket=socket;
+  const epoch=++connectionEpoch;connectionGeneration=null;lastSocketCycle=-1;
+  socket.onopen=()=>{void chrome.storage.local.set({observerConnection:{status:'connected',at:new Date().toISOString()}}).catch(()=>{});};
+  socket.onmessage=event=>{
+    let message;try{message=JSON.parse(event.data);}catch{return;}
+    if(epoch!==connectionEpoch||message.type!=='collect'||typeof message.generation!=='string'||message.generation.length>100
+      ||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return;
+    const age=Date.now()-Date.parse(message.at);
+    if(!(age>=0&&age<5000)||connectionGeneration&&message.generation!==connectionGeneration||message.cycleId<=lastSocketCycle)return;
+    connectionGeneration=message.generation;lastSocketCycle=message.cycleId;
+    observerRunCanRecover=message.safety?.observerInstanceId===observerInstanceId
+      &&(message.jevRunning===true||message.safety?.dataRecoveryEligible===true);
+    const recoveryGrace=message.safety?.state==='syncing'&&(message.safety.boundaryGrace===true||message.safety.acquisitionGrace===true)&&!message.safety.incidentId;
+    const sourceRecovery=message.safety?.acquisitionGrace===true||message.safety?.dataRecoveryEligible===true;
+    if(sourceRecovery&&(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending))autoSession.pauseRecovery();
+    else if((message.jevRunning!==true||message.safety?.ready!==true&&!recoveryGrace)
+      &&(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending))autoSession.disarm('source_or_safety_paused');
+    if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning,
+      safetyState:['stopped','syncing','healthy','paused'].includes(message.safety?.state)?message.safety.state:'paused'}).catch(()=>{});
+    void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(async result=>{
+      const automatic=autoSession?.status()?.state;
+      const automaticState=['disarmed','armed','submitting','paused','completed'].includes(automatic)?automatic:null;
+      if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status,
+        diagnostics:{...result.diagnostics,automaticState,...(workflow?{workflow:workflow.publicStatus()}: {})}}));
+      if(epoch===connectionEpoch)await workflow?.refresh();
+      if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true
+        &&(autoSession?.status().state==='armed'||autoSession?.status().recoveryPending))void autoSession.tick();
+    });
+  };
+  socket.onclose=()=>{
+    if(epoch!==connectionEpoch)return;
+    connectionEpoch++;observerSocket=null;
+    if(pairOwner)releaseCapture(pairOwner);
+    if(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending){
+      if(observerRunCanRecover)autoSession.pauseRecovery();else autoSession.disarm('observer_disconnected');
+    }
+    void chrome.storage.local.set({collectorReadyCommandId:null,jevRunning:false,observerConnection:{status:'disconnected',at:new Date().toISOString()}}).catch(()=>{});
+  };
+  socket.onerror=()=>socket.close();
+}
+chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect'){connectObserver();void workflow?.refresh();}});
+if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
+connectObserver();
+
+function requestPrivate(message){
+  message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
+  return new Promise(reply=>{
+    const preparing=['PREPARE','PREPARE_CANCEL'].includes(message.event),manual=['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event);
+    const record={commandId:message.commandId,tabId:null,expiresAt:Math.min(Date.now()+(preparing?8000:manual?2000:1000),Number.isFinite(message.expiresAt)?message.expiresAt:Infinity)};
+    if(['PAUSE','OFF','ARM','PREPARE','PREPARE_CANCEL'].includes(message.event))for(const pending of privateRequests){
+      if(pending.tabId!==null&&pending.commandId<record.commandId)
+        void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
+    }
+    privateRequests.add(record);
+    async function cancel(){
+      if(record.submissionReserved){
+        const previous=privateRounds.get(record.roundKey);
+        if(previous){previous.version++;previous.order={...previous.order,kind:'UNKNOWN',reason:'previous_document_submission_unresolved'};}
+        return {order:previous?.order||{kind:'UNKNOWN',reason:'submission_response_lost'},status:{kind:'UNKNOWN',reason:'submission_response_lost'}};
+      }
+      if(record.tabId===null)return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};
+      try{
+        const result=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'privateTicket',event:'CANCEL',commandId:record.commandId}),500);
+        return result?.status&&typeof result.status==='object'?{status:result.status,...(result.order?{order:result.order}:{})}:{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
+      }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
+    }
+    Promise.resolve().then(async()=>{
+      const state=await chrome.storage.local.get(['eventTabId','enabled','observation']);
+      if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
+      record.tabId=state.eventTabId;record.originalObservation=state.observation;
+      if(['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event)){
+        await workflow?.refresh();
+        if(privateCapacityBlocked)return {order:{kind:'PAUSED',reason:'private_history_capacity'},status:{kind:'PAUSED',reason:'private_history_capacity'}};
+        const publicState=await chrome.storage.local.get('observation');
+        const prior=privateRounds.get(publicState.observation?.roundKey);
+        if(prior?.order?.reason==='previous_document_submission_unresolved')return {order:prior.order,status:{kind:'UNKNOWN',reason:prior.order.reason}};
+        if(message.event==='PREPARE'){
+          await workflow?.refresh();
+          const failure=workflow?.check(message.proposal);if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
+        }
+      }
+      const tab=await chrome.tabs.get(state.eventTabId);
+      if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||''))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
+      if(Date.now()>=record.expiresAt)return cancel();
+      if(message.event==='COMMIT'){
+        const publicState=await chrome.storage.local.get('observation'),prior=privateRounds.get(publicState.observation?.roundKey);
+        if(prior?.order?.kind!=='REVIEW_READY'||prior.order.review?.id!==message.reviewId)return {order:unresolvedOrder(prior?.order)?prior.order:{kind:'PAUSED',reason:'review_not_current'}};
+        if(prior.order.review?.action!=='CANCEL'){
+          const failure=workflow?.reserve(prior.order.review,publicState.observation?.window?.end);
+          if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
+        }
+        record.roundKey=publicState.observation.roundKey;record.submissionReserved=true;
+        prior.version++;prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
+      }
+      return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
+        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),preparing?8500:manual?2500:1500);
+    }).catch(cancel).then(async value=>{
+      if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
+      const retained=retainPrivateReply(value,record.commandId,record.originalObservation);
+      if(retained?.snapshot){
+        void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
+        void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});
+      }
+      reply(retained);
+    }).finally(()=>privateRequests.delete(record));
+  });
+}
+
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
+    if(message.type==='WORKFLOW_STOP'||message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
+    const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?workflow.start(message)
+      :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
+    task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
+  }
+  if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab
+    &&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(sender.url||sender.tab.url||'')){
+    chrome.storage.local.get('eventTabId').then(state=>{
+      if(state.eventTabId===sender.tab.id){revokeSettlementAuthority();autoSession?.disarm('manual_intervention');}reply({status:'received'});
+    });return true;
+  }
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&['AUTO_STATUS','AUTO_ARM','AUTO_DISARM'].includes(message.type)){
+    if(message.type==='AUTO_DISARM'){revokeSettlementAuthority();autoSession?.disarm('user_disarmed');reply(automaticStatus());return false;}
+    (async()=>{
+      if(!autoSession)return automaticStatus();
+      if(message.type==='AUTO_ARM'){revokeSettlementAuthority();await autoSession.arm(message.limits);}
+      else if(!['armed','submitting'].includes(autoSession.status().state)
+        &&(Date.now()-automaticReadAt>=1000||Date.now()<automaticReadAt))await automaticContext(true);
+      return automaticStatus();
+    })().then(reply,()=>reply({state:'paused',reason:'automatic_control_unavailable',canArm:false}));return true;
+  }
+  if(sender.id===chrome.runtime.id&&sender.url===chrome.runtime.getURL('sidepanel.html')&&message.type==='catchUp'){
+    chrome.storage.local.get(['enabled','eventTabId']).then(async state=>{
+      if(!state.enabled||!Number.isInteger(state.eventTabId))return {status:'inactive'};
+      return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'catchUp'}),1800);
+    }).then(reply,()=>reply({status:'unavailable'}));return true;
+  }
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html'].some(page=>sender.url===chrome.runtime.getURL(page))&&message.type==='privateTicket'){
+    if(message.event==='READ'&&['armed','submitting'].includes(autoSession?.status().state)){
+      const age=Date.now()-automaticReadAt;
+      reply(age>=0&&age<5000&&automaticRead?.privateReply?automaticRead.privateReply:{status:{kind:'PAUSED',reason:'automatic_read_pending'}});return false;
+    }
+    if(message.event!=='READ'){revokeSettlementAuthority();autoSession?.disarm('manual_action');}
+    Promise.resolve().then(()=>requestPrivate(message)).then(reply);return true;
+  }
+  if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']
+    .some(page=>sender.url===chrome.runtime.getURL(page)) && message.type==='cancelCapture') {
+    publicCapture?.cancel();reply({status:'cancelled'});return false;
+  }
+  if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('sidepanel.html')
+    && message.type === 'captureFallback') {
+    if (!publicCapture) {reply({status:'unavailable',reason:'Capture module unavailable'});return false;}
+    publicCapture.run().then(reply,()=>reply({status:'unavailable',reason:'Capture unavailable'}));
+    return true;
+  }
+  if (sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('sidepanel.html')
+    && message.type === 'panelTick') {
+    collectFromVisiblePanel().then(reply,()=>reply({status:'unavailable'}));
+    return true;
+  }
+  if (sender.id !== chrome.runtime.id || !sender.tab?.url?.startsWith('https://robinhood.com/')) {
+    return false;
+  }
+  handleMessage(message, sender).then(reply, () => reply({status:'unavailable'}));
+  return true;
+});
+if (chrome.sidePanel?.setPanelBehavior) {
+  chrome.sidePanel.setPanelBehavior({openPanelOnActionClick:true}).catch(()=>{});
+}

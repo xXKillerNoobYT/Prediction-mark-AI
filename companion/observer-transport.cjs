@@ -1,0 +1,116 @@
+'use strict';
+const {randomUUID} = require('node:crypto');
+const {WebSocketServer, WebSocket} = require('ws');
+
+function workflowHealth(value){
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const count=key=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=20?value[key]:null;
+  const flag=key=>typeof value[key]==='boolean'?value[key]:null;
+  const reasons=['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
+    'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
+    'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
+    'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain','blocked'];
+  const deadline=typeof value.deadline==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.deadline)
+    &&Number.isFinite(Date.parse(value.deadline))?value.deadline:null;
+  return {state:['starting','running','paused','stopped','completed'].includes(value.state)?value.state:null,
+    mode:['manual','auto'].includes(value.mode)?value.mode:null,reason:value.reason===null?null:reasons.includes(value.reason)?value.reason:'blocked',
+    recoveryPending:flag('recoveryPending'),stopPending:flag('stopPending'),cycleLimit:count('cycleLimit'),remainingCycles:count('remainingCycles'),deadline};
+}
+function captureDiagnostics(value) {
+  if (!value || typeof value!=='object' || Array.isArray(value)) return null;
+  const results=['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete',
+    'coalesced','inactive','context_invalidated','unavailable','timeout'];
+  const sources=['fresh','stale','missing','unknown'],pairs=['paired','incomplete','stale','skewed','unavailable'];
+  const bounded=(key,max)=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=max?value[key]:null;
+  return {...Object.fromEntries(Object.entries({eventResult:results,spotResult:results,eventSource:sources,spotSource:sources,pairStatus:pairs})
+    .map(([key,allowed])=>[key,allowed.includes(value[key])?value[key]:key.endsWith('Source')?'unknown':'unavailable'])),
+    ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,bounded(key,60000)])),
+    ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,bounded(key,3)])),
+    ...Object.fromEntries(['retryRole','rereadRole'].map(key=>[key,['none','event','spot'].includes(value[key])?value[key]:null])),
+    automaticState:['disarmed','armed','submitting','paused','completed'].includes(value.automaticState)?value.automaticState:null,
+    workflow:workflowHealth(value.workflow)};
+}
+
+function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
+  const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
+  let client=null, generation=null, instanceId=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
+  let lastDisconnectReason=null,lastDisconnectedAt=null,disconnectSequence=0,hardDisconnectSequence=0;
+  const issued=new Map(),closeReasons=new WeakMap();
+  function recordDisconnect(connection,reason){
+    if(['invalid_message','server_closed'].includes(closeReasons.get(connection)))return;
+    closeReasons.set(connection,reason);
+    if(connection===client){
+      lastDisconnectReason=reason;lastDisconnectedAt=new Date(now()).toISOString();disconnectSequence++;
+      if(['invalid_message','server_closed'].includes(reason))hardDisconnectSequence++;
+    }
+  }
+  function disconnect(connection,reason){
+    recordDisconnect(connection,reason);
+    connection.terminate();
+  }
+  function sendCycle() {
+    if (!client || client.readyState!==WebSocket.OPEN) return;
+    if (pending) {
+      if (now()-pending.at>=5000) disconnect(client,'capture_ack_timeout');
+      return;
+    }
+    pending={id:++cycleId,at:now()};
+    issued.set(cycleId,pending.at);
+    for(const [id,at]of issued)if(issued.size>64||pending.at-at>=30000)issued.delete(id);
+    const safety=getSafety();
+    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning(),safety}));
+  }
+  server.on('upgrade', (request, socket, head) => {
+    const header=request.headers['sec-websocket-protocol'];
+    const protocols=typeof header==='string'?header.split(',').map(value=>value.trim()):[];
+    const tagged=protocols.length===2&&protocols[0]==='pmai-observer-v1'
+      &&/^instance-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(protocols[1]);
+    if (request.url!=='/observer' || request.headers.origin!==origin
+      || request.headers.host!==`127.0.0.1:${server.address()?.port}`
+      || !['127.0.0.1','::ffff:127.0.0.1','::1'].includes(request.socket.remoteAddress)
+      ||header!==undefined&&!tagged) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); return;
+    }
+    sockets.handleUpgrade(request,socket,head,connection=>sockets.emit('connection',connection,tagged?protocols[1].slice(9):null));
+  });
+  sockets.on('connection', (connection,workerInstanceId=null) => {
+    if(client)disconnect(client,'superseded');
+    client=connection;instanceId=workerInstanceId;generation=randomUUID(); cycleId=0; pending=null;lastReceipt=null;issued.clear();
+    if (timer) clearInterval(timer);
+    timer=setInterval(sendCycle,intervalMs); timer.unref?.();
+    connection.on('message', bytes => {
+      if (connection!==client) return;
+      try {
+        const value=JSON.parse(bytes.toString());
+        if (value.type!=='cycle'||value.generation!==generation||value.cycleId!==pending?.id
+          ||typeof value.status!=='string'||! /^[a-z_]{1,40}$/.test(value.status)) return;
+        const diagnostics=captureDiagnostics(value.diagnostics);
+        lastReceipt={at:new Date(now()).toISOString(),cycleId:value.cycleId,status:value.status,...(diagnostics?{diagnostics}:{})}; pending=null;
+      } catch {recordDisconnect(connection,'invalid_message');connection.close(1008,'Invalid observer message');}
+    });
+    connection.on('error',()=>{if(connection===client&&!closeReasons.has(connection))recordDisconnect(connection,'socket_error');});
+    connection.on('close',()=>{
+      if (connection!==client) return;
+      if(!closeReasons.has(connection))recordDisconnect(connection,'socket_closed');
+      client=null;pending=null;generation=null;issued.clear();
+      clearInterval(timer);timer=null;
+    });
+    sendCycle();
+  });
+  server.on('close',()=>{clearInterval(timer);if(client)disconnect(client,'server_closed');sockets.close();});
+  return {
+    status:()=>({connected:client?.readyState===WebSocket.OPEN,generation,instanceId,lastDisconnectReason,lastDisconnectedAt,disconnectSequence,hardDisconnectSequence,
+      lastReceipt,pendingCycle:pending?.id||null,latestCycle:cycleId}),
+    accepts:acquisition=>client?.readyState===WebSocket.OPEN && acquisition?.generation===generation
+      && Number.isSafeInteger(acquisition.cycleId) && acquisition.cycleId>0 && acquisition.cycleId===cycleId,
+    acceptsRecord:acquisition=>{
+      if(client?.readyState!==WebSocket.OPEN||acquisition?.generation!==generation
+        ||!Number.isSafeInteger(acquisition?.cycleId)||!issued.has(acquisition.cycleId))return false;
+      const at=now(),started=issued.get(acquisition.cycleId),captured=Date.parse(acquisition.capturedAt);
+      const reads=[acquisition.eventReadAt,acquisition.spotReadAt].map(Date.parse);
+      return at>=started&&at-started<30000&&Number.isFinite(captured)&&captured>=started&&captured<=at
+        &&reads.every(time=>Number.isFinite(time)&&time>=started&&time<=captured&&at-time<30000);
+    },
+  };
+}
+module.exports={attachObserver,workflowHealth};

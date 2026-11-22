@@ -1,0 +1,450 @@
+'use strict';
+const crypto = require('node:crypto');
+const {validState,validSettings,UNKNOWN_DECISION_COSTS} = require('./provider-state-store.cjs');
+const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
+const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
+const {buildEstimate} = require('../extension/estimate.js');
+const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
+const {createKeyCostStudy}=require('./key-cost-study.cjs');
+const {fitContextBudget}=require('./context-budget.cjs');
+const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
+
+function planningCosts(settings, estimate) {
+  const decisionCosts={...settings.decisionCosts};
+  const declared=decisionCosts.settlementFeeCents;
+  // Prospective reserve only: the raw user assumption remains in saved settings.
+  if(Number.isFinite(declared))decisionCosts.settlementFeeCents=Math.max(2,declared);
+  if(estimate)decisionCosts.runningCostPerRoundCents=estimate.value;
+  return {decisionCosts,planningCostBasis:{declaredSettlementFeeCents:declared,
+    effectiveSettlementFeeCents:decisionCosts.settlementFeeCents,minimumExitReserveCents:2,
+    basis:'prospective_conservative_assumption',actualFeeStatus:'unknown'}};
+}
+
+function candidateFacts(packet) {
+  const math=packet.decisionMath;
+  if(math?.schemaVersion!=='decision-math/v1'||math.asOf!==packet.asOf)return null;
+  return {asOf:packet.asOf,secondsToCutoff:math.round.secondsToCutoff,contextRelation:math.round.relation,
+    movementStatus:math.movement.status,coveredSeconds:math.movement.coverage.coveredSeconds,
+    conditionalContextProxy:Object.fromEntries(['YES','NO'].map(side=>{
+      const value=math.sides[side];
+      return [side,{quoteStatus:value.quote.status,askCents:value.quote.askCents,
+        probabilityProxy:value.probabilityProxy,netAfterTradingCostsCents:value.entry.netAfterTradingCostsCents,
+        jevExpenseCents:math.costs.runningCostPerRoundCents.value,netAfterAllCostsCents:value.entry.netAfterAllCostsCents}];
+    })),settlementProbability:'unverified',fillProbability:'unknown',profitabilityVerified:false};
+}
+
+function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
+  function runningCostEstimate(){
+    try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
+  }
+  function usage(kind,id,reportedCostDollars){if(kind==='unknown')unknownBillingEvents++;
+    try{onUsage(kind,{id,at:now(),...(kind==='complete'?{reportedCostDollars}:{})});}catch{}}
+  const readContext=settings=>{
+    const planning=planningCosts(settings,runningCostEstimate());
+    const decisionCosts=Object.fromEntries(Object.entries(planning.decisionCosts).map(([name,value])=>[name,{status:value===null?'unknown':'assumed',value}]));
+    let packet={...getContext({...settings,decisionCosts}),planningCostBasis:planning.planningCostBasis};
+    const facts=candidateFacts(packet);if(facts)packet.candidateFacts=facts;
+    if(requireLive)packet={...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
+      missing:packet.current?.liveMissing||packet.current?.missing||[]}};
+    return fitContextBudget(packet);
+  };
+  let key = '';
+  let keyEpoch=0;
+  let running = false;
+  let analysisIntent=null;
+  let forecastRefreshPending=false;
+  let generation = 0;
+  let busy = false;
+  let controller = null;
+  let lastCommand = 0;
+  let state = 'not_connected';
+  let lastStartedAt = -Infinity;
+  let lastStartedRound = null;
+  let savedKey = {supported:!!credentialStore?.supported, saved:false, reason:credentialStore?.supported ? 'not_saved' : 'unsupported'};
+  if (credentialStore?.supported) {
+    try {
+      const restored = credentialStore.load();
+      if (restored !== null) {
+        if (!validKey(restored)) throw Error('invalid saved credential');
+        key = restored; state = 'configured_stopped'; savedKey = {supported:true,saved:true,reason:'saved'};
+      }
+    } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
+  }
+  let lastForecast = null;
+  let contextFailure=null;
+  let lastSafetyBlock=null;
+  let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null,unknownBillingEvents=0;
+  const keyCosts=createKeyCostStudy({now,readUsage:typeof usageFetchImpl==='function'?async()=>{
+    if(!key)return {status:'unknown'};
+    const epoch=keyEpoch;
+    try{
+      const response=await usageFetchImpl('https://openrouter.ai/api/v1/key',{method:'GET',
+        headers:{Authorization:'Bearer '+key},credentials:'omit',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(1000)});
+      if(!response.ok)return {status:'unknown'};
+      const data=(await response.json())?.data;
+      if(epoch!==keyEpoch||!Number.isFinite(data?.usage)||data.usage<0||data.usage>1e9)return {status:'unknown'};
+      return {status:'known',usageDollars:data.usage,observedAt:new Date(now()).toISOString()};
+    }catch{return {status:'unknown'};}
+  }:null});
+  function captureCostBoundary(phase,id){
+    const totals={calls,reportedCost:cost,requestInFlight:busy,unknownBillingEvents};
+    if(phase==='start')return keyCosts.begin(String(id),totals);
+    if(phase==='end')return keyCosts.end(keyCosts.status().id,totals);
+    throw Error('invalid cost boundary');
+  }
+  function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
+    &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0;}
+  let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
+  let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
+  let deadlineTimer = null;
+  let waitUntil = null;
+  let coverageStartedAt = new Date(now()).toISOString();
+  let persistence = {available:!!stateStore?.supported,reason:stateStore?.supported ? 'ready' : 'unsupported'};
+  let persistenceBlocked = false;
+  if (stateStore?.supported) {
+    try {
+      const saved = stateStore.load();
+      if (saved !== null) {
+        if (!validState(saved) || (saved.coverageStartedAt !== null && Date.parse(saved.coverageStartedAt) > now())) throw Error('invalid state');
+        if (saved.version >= 2 && ['active','completed'].includes(saved.analysisSession.phase)) {
+          const anchor = Date.parse(saved.analysisSession.anchorStart);
+          if (anchor > now() || (saved.analysisSession.phase === 'completed' && anchor + 900000 > now())) throw Error('invalid state');
+        }
+        settings = {...saved.settings,roundLimit:saved.version<3?0:saved.settings.roundLimit,
+          decisionCosts:saved.version<4?{...UNKNOWN_DECISION_COSTS}:{...saved.settings.decisionCosts}};
+        if (saved.version>=2) analysisSession = {...saved.analysisSession};
+        if (saved.version<3 && analysisSession.phase==='completed') analysisSession={phase:'idle',anchorStart:null,firstPartial:false};
+        calls = saved.calls; discarded = saved.discarded;
+        cost = saved.reportedCost; coverageStartedAt = saved.coverageStartedAt;
+      }
+    } catch { persistenceBlocked = true; persistence = {available:false,reason:'load_failed'}; }
+  }
+  function persist() {
+    if (!stateStore?.supported || persistenceBlocked) return;
+    try {
+      stateStore.save({version:4,settings:structuredClone(settings),calls,discarded,reportedCost:cost,coverageStartedAt,analysisSession:{...analysisSession}});
+      persistence = {available:true,reason:'saved'};
+    } catch { persistence = {available:false,reason:'save_failed'}; }
+  }
+  let image = null;
+  let lastImageAt = -Infinity;
+  let imageReason = 'Screenshot fallback is off';
+  let captureGrant = null;
+
+  function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  const ownsAnalysisTransport=safety=>analysisIntent&&(analysisIntent.instanceId
+    ?safety?.observerInstanceId===analysisIntent.instanceId:safety?.observerGeneration===analysisIntent.generation);
+  function enforceSafety() {
+    reconcileSession(null);
+    let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
+    if(analysisIntent&&!running&&state==='waiting_for_data_recovery'){
+      if(safety?.dataRecoveryEligible===true&&ownsAnalysisTransport(safety)){
+        if(safety.resumeAvailable===true){
+          if(recoverSafetyData(analysisIntent)){
+            safety=getSafety();if(safety?.ready){running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
+          }else {analysisIntent=null;state='safety_paused';}
+        }
+      }else {analysisIntent=null;state='safety_paused';}
+    }
+    if(!safety||safety.ready){lastSafetyBlock=null;return safety;}
+    const block=JSON.stringify([safety.state,safety.incidentId,safety.reasons]);
+    if(block!==lastSafetyBlock&&(running||lastForecast||controller)){cancel();lastSafetyBlock=block;}
+    lastForecast=null;
+    if(running){
+      if(safety.state==='syncing'&&(safety.boundaryGrace||safety.acquisitionGrace))state='waiting_for_current_data';
+      else {running=false;
+        if(safety.dataRecoveryEligible===true&&ownsAnalysisTransport(safety))state='waiting_for_data_recovery';
+        else {analysisIntent=null;state='safety_paused';}}
+    }
+    return safety;
+  }
+  function reconcileSession(packet) {
+    const currentTime=now();
+    if (analysisSession.phase==='waiting' && running && (packet?.current?.usable || freshResearchContext(packet,currentTime))) {
+      const o=packet.current.observation, start=Date.parse(o?.window?.start), end=Date.parse(o?.window?.end);
+      if (o?.roundKey && Number.isFinite(start) && end-start===900000 && currentTime>=start && currentTime<end) {
+        analysisSession={phase:'active',anchorStart:new Date(start).toISOString(),firstPartial:currentTime>start}; persist();
+      }
+    }
+    const start=Date.parse(analysisSession.anchorStart);
+    const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
+    if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
+      analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
+      analysisIntent=null;
+      forecastRefreshPending=false;
+      waitUntil=null;
+      state=key ? 'configured_stopped' : 'not_connected'; persist();
+      void captureCostBoundary('end');
+    }
+    if(waitUntil!==null&&currentTime>=waitUntil){
+      waitUntil=null;
+      if(running&&state==='waiting_for_next_cycle')state='running';
+    }
+    if (deadlineTimer) { cancelSchedule(deadlineTimer); deadlineTimer=null; }
+    if (analysisSession.phase==='active' && deadline!==null) {
+      deadlineTimer=schedule(()=>{deadlineTimer=null;reconcileSession(null);},Math.min(2147483647,Math.max(1,deadline-currentTime)));
+      deadlineTimer.unref?.();
+    }
+    const elapsed=Number.isFinite(start) ? Math.max(0,Math.floor((currentTime-start)/900000)+1) : 0;
+    return {...analysisSession,limit:settings.roundLimit,elapsedWindows:settings.roundLimit ? Math.min(settings.roundLimit,elapsed) : elapsed,
+      deadline:deadline===null ? null : new Date(deadline).toISOString(),coverage:'elapsed_windows_not_observed_count'};
+  }
+
+  function eligibleImageContext(packet) {
+    return running && !!key && settings.screenshotEnabled && packet?.incompleteScans?.thresholdReached === true
+      && freshResearchContext(packet, now()) && packet.evidenceAvailability?.archiveStatus !== 'unavailable';
+  }
+  function currentImage(packet) {
+    const o = packet?.current?.observation;
+    const staleImage = image && (image.metadata.roundKey !== o?.roundKey || image.metadata.sourceUrl !== o?.sourceUrl
+      || now() < Date.parse(image.metadata.capturedAt) || now() - Date.parse(image.metadata.capturedAt) >= IMAGE_TTL_MS);
+    const staleGrant = captureGrant && (captureGrant.generation !== generation
+      || captureGrant.roundKey !== o?.roundKey || captureGrant.sourceUrl !== o?.sourceUrl
+      || now() < captureGrant.issuedAt || now() - captureGrant.issuedAt >= IMAGE_TTL_MS);
+    if ((image || captureGrant) && (!eligibleImageContext(packet) || staleImage || staleGrant)) {
+      cancel(); imageReason = 'Image expired or current event changed; capture required';
+    }
+    return image;
+  }
+  function screenshotStatus(packet) {
+    const availableImage = currentImage(packet);
+    const requested = eligibleImageContext(packet);
+    if (requested && !availableImage && !busy && now() - lastImageAt >= IMAGE_TTL_MS && !captureGrant) {
+      captureGrant = {token:crypto.randomBytes(32).toString('hex'),issuedAt:now(),generation,
+        roundKey:packet.current.observation.roundKey,sourceUrl:packet.current.observation.sourceUrl};
+    }
+    return {optedIn:settings.screenshotEnabled,requested,available:!!availableImage,
+      kind:'about-settlement-terms',
+      reason:!settings.screenshotEnabled ? 'Screenshot fallback is off' : !running || !key
+        ? 'Start Jev before requesting a public About image' : !requested
+          ? 'Waiting for repeated missing data and a fresh verified event' : availableImage
+            ? 'About / settlement terms image ready; it does not verify prices or quotes' : imageReason,
+      ...(availableImage ? {metadata:{...availableImage.metadata}} : {}),
+      captureToken:captureGrant?.token || null,
+      cooldownRemainingMs:Math.max(0, IMAGE_TTL_MS - (now() - lastImageAt))};
+  }
+  function acceptImage(body) {
+    const packet = readContext(settings);
+    currentImage(packet);
+    if (!eligibleImageContext(packet)) throw Error('image capture not requested');
+    if (busy || now() - lastImageAt < IMAGE_TTL_MS) throw Error('image capture cooldown');
+    if (!captureGrant || body?.captureToken !== captureGrant.token
+      || captureGrant.generation !== generation || Date.parse(body?.capturedAt) < captureGrant.issuedAt) {
+      throw Error('capture token no longer current');
+    }
+    const candidate = validateImage(body,packet,now());
+    image = candidate; captureGrant = null; lastImageAt = now(); imageReason = 'About / settlement terms image ready';
+    return status();
+  }
+  function reconcileContext() {
+    enforceSafety();
+    if (!image && !captureGrant) return;
+    try { currentImage(readContext(settings)); }
+    catch { if (image || captureGrant) { cancel(); imageReason = 'Current context unavailable; capture discarded'; } }
+  }
+  function command(body) {
+    if (!Number.isSafeInteger(body.commandId) || body.commandId < 1) throw Error('invalid command');
+    if (body.commandId <= lastCommand) return false;
+    lastCommand = body.commandId; return true;
+  }
+  function validKey(value) {
+    return typeof value === 'string' && value.length >= 8 && value.length <= 512 && !/\s/.test(value);
+  }
+  function configure(body) {
+    if (!validKey(body?.key) || (body.remember !== undefined && typeof body.remember !== 'boolean')) throw Error('invalid provider configuration');
+    if (!command(body)) return status();
+    if (body.remember) {
+      if (!credentialStore?.supported) { savedKey = {supported:false,saved:false,reason:'unsupported'}; throw Error('credential storage unavailable'); }
+      try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
+      catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
+    }
+    cancel();analysisIntent=null;forecastRefreshPending=false;keyEpoch++;keyCosts.invalidate(); key = body.key; running = false; state = 'configured_stopped';
+    return status();
+  }
+  function forget(body) {
+    if (!command(body)) return status();
+    if (!credentialStore?.supported) throw Error('credential storage unavailable');
+    try { credentialStore.forget(); savedKey = {supported:true,saved:false,reason:'not_saved'}; }
+    catch { savedKey = {...savedKey,reason:'forget_failed'}; throw Error('credential storage unavailable'); }
+    return status();
+  }
+  function control(body) {
+    if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
+    if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
+    if (!command(body)) return status();
+    if(body.action==='stop'||body.action==='disconnect'){analysisIntent=null;forecastRefreshPending=false;}
+    if(body.action==='start'){
+      const safety=enforceSafety();
+      if(safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
+        cancel();running=false;lastForecast=null;state='safety_paused';return status();
+      }
+      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null};
+    }
+    reconcileSession(null);
+    if(body.action==='wait_next_cycle'){
+      const end=Date.parse(body.roundEnd),current=now();
+      if(!running||analysisSession.phase!=='active'||!Number.isFinite(end)
+        ||end!==Math.floor(current/900000)*900000+900000)throw Error('invalid cycle wait');
+      cancel();lastForecast=null;waitUntil=end;state='waiting_for_next_cycle';return status();
+    }
+    if (body.action === 'start' && running && body.newSession!==true) return status();
+    if (body.action === 'start' && key && (body.newSession===true||['idle','completed'].includes(analysisSession.phase))) {
+      forecastRefreshPending=false;
+      analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
+      lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;
+    }
+    cancel();waitUntil=null;
+    if (body.action === 'disconnect') {key='';keyEpoch++;keyCosts.invalidate();}
+    running = body.action === 'start' && !!key;
+    state = !key ? 'not_connected' : running ? 'running' : 'configured_stopped';
+    if(body.action==='stop')void captureCostBoundary('end');
+    return status();
+  }
+  function stop() { cancel();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
+  function updateSettings(body) {
+    const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
+      missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
+      decisionCosts:body.decisionCosts===undefined?{...settings.decisionCosts}:body.decisionCosts};
+    if (!validSettings(next)) throw Error('invalid settings');
+    const costsChanged=Object.keys(UNKNOWN_DECISION_COSTS).some(name=>next.decisionCosts[name]!==settings.decisionCosts[name]);
+    settings = structuredClone(next);
+    if(costsChanged){cancel();lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
+    persist();
+    if (!settings.screenshotEnabled && (image || captureGrant)) cancel();
+    imageReason = settings.screenshotEnabled ? 'Put the public About section in view to permit a verified crop' : 'Screenshot fallback is off';
+    return status();
+  }
+  function runtimeState() {
+    enforceSafety();
+    return {state,running};
+  }
+  function status() {
+    const safety=enforceSafety();
+    let current = null;
+    try { current = readContext(settings);contextFailure=null; } catch(error) { contextFailure=contextReason(error); }
+    const sessionStatus = reconcileSession(current);
+    const screenshot = screenshotStatus(current);
+    const valid = running && ['running','requesting'].includes(state) && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
+      && current.current.observation.roundKey === lastForecast.forecast.roundKey
+      && contractFingerprint(current.current.observation) === lastForecast.forecast.contractFingerprint
+      && now() < Date.parse(lastForecast.forecast.expiresAt);
+    const eligibleRecommendation = valid ? recommendation(lastForecast.result,current,
+      getEligibility(current.current.observation.roundKey)) : null;
+    const estimate = buildEstimate(lastForecast?.forecast);
+    const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
+    const inputsMatch = !!(sameRound && fingerprint(current) === lastForecast.forecast.inputFingerprint);
+    const termsMatch = !!(sameRound && contractFingerprint(current.current.observation)===lastForecast.forecast.contractFingerprint);
+    const expired = !!(estimate && now() >= Date.parse(estimate.expiresAt));
+    const reasonCodes = [
+      ...(!estimate ? ['no_estimate'] : []),...(!running || !key ? ['provider_stopped'] : []),
+      ...(!current || state === 'provider_unavailable' ? ['provider_unavailable'] : []),
+      ...(estimate && !sameRound ? ['round_changed'] : []),...(sameRound && !termsMatch ? ['terms_changed'] : []),
+      ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
+      ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
+    ];
+    return {configured:!!key, running, requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
+      decisionMath:current?.decisionMath || null,
+      calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),costStudy:keyCosts.status(),
+      persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
+      recommendation:eligibleRecommendation,
+      lastForecast:lastForecast?.forecast || null,
+      estimate,estimateValidity:{forecastCurrent:!!valid,eligible:!!eligibleRecommendation?.action?.startsWith('BUY '),
+        sameRound,inputsMatch,termsMatch,expired,asOfEstimate:true,reasonCodes:[...new Set(reasonCodes)]},
+      screenshot,
+      incompleteScans:current?.incompleteScans || null,
+      contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null,
+      contextStatus:{status:current?'ready':'unavailable',reason:contextFailure}};
+  }
+  async function tick() {
+    const safety=enforceSafety();reconcileSession(null);
+    if (!running || !key) return {status:'not_started'};
+    if(safety&&safety.ready!==true)return {status:'waiting_for_current_data'};
+    if (busy) return {status:'busy'};
+    let packet;
+    try{packet=readContext(settings);contextFailure=null;}
+    catch(error){
+      contextFailure=contextReason(error);lastForecast=null;forecastRefreshPending=true;state='waiting_for_current_data';
+      return {status:'context_unavailable',reason:contextFailure};
+    }
+    reconcileSession(packet);
+    if (!running) return {status:'not_started'};
+    if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
+    if(waitUntil!==null){state='waiting_for_next_cycle';return {status:state};}
+    if(!requestReady(packet)){state='waiting_for_current_data';return {status:state};}
+    const capture=packet.current?.observation?.acquisition;
+    const captureId=capture?JSON.stringify([capture.generation,capture.cycleId]):null;
+    if(requireLive&&(!captureId||captureId===lastRequestedCapture)){state='waiting_for_current_data';return {status:state};}
+    const roundChanged = packet.current?.usable && packet.current.observation?.roundKey
+      && lastStartedRound && packet.current.observation.roundKey !== lastStartedRound;
+    if (!roundChanged && now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
+    const observation = packet.current.observation;
+    const attachedImage = currentImage(packet);
+    const researchOnly = !packet.current.usable && !!attachedImage && eligibleImageContext(packet);
+    if ((!packet.current.usable && !researchOnly) || !observation?.roundKey || packet.evidenceAvailability?.archiveStatus === 'unavailable') {
+      state = 'waiting_for_current_data'; return {status:state};
+    }
+    if (attachedImage) {
+      const {captureToken:unusedCaptureToken,...imageStatus} = screenshotStatus(packet);
+      packet.screenshot = {...imageStatus,metadata:{...attachedImage.metadata},
+        scope:'About / settlement terms only; not chart, current price, or executable quotes',researchOnly};
+    }
+    const token = generation;
+    const signature = fingerprint(packet);
+    const contractSignature=contractFingerprint(observation);
+    const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
+    const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
+    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
+    const active = new AbortController(); controller = active;
+    const timeout = setTimeout(() => active.abort(), 5000);
+    const usageId=crypto.randomUUID();let costReceived=false;usage('request',usageId);
+    try {
+      const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage);
+      costReceived=true;usage('complete',usageId,result.cost);
+      cost += result.cost;
+      enforceSafety();
+      const current = readContext(settings);
+      currentImage(current);
+      if (token !== generation || !running || now() >= expiry || (!current.current.usable && !researchOnly)
+        || (researchOnly && !eligibleImageContext(current))
+        || current.current.observation?.roundKey !== observation.roundKey
+        || contractFingerprint(current.current.observation) !== contractSignature) {
+        discarded++; return {status:'discarded'};
+      }
+      const at = new Date(now()).toISOString();
+      const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
+        modelAction:result.choice,actionConfidence:result.confidence, strength:result.strength, model:result.model,
+        strengthEvidence:result.strengthEvidence,
+        inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
+        inputHash, inputFingerprint:signature,contractFingerprint:contractSignature,inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
+        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey)),
+        ...(attachedImage ? {image:{...attachedImage.metadata},researchOnly} : {})};
+      const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
+      const record = {type:'forecast', at, reference, forecast};
+      await appendForecast(record);
+      if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
+      lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
+      try{onAcceptedForecast(simulationState());}catch{}
+      if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
+      return {status:'forecast_recorded'};
+    } catch {
+      if(!costReceived)usage('unknown',usageId);
+      if (token === generation) state = 'provider_unavailable';
+      else discarded++;
+      return {status:token === generation ? 'provider_unavailable' : 'discarded'};
+    } finally {
+      clearTimeout(timeout); if (controller === active) controller = null; busy = false; persist();
+    }
+  }
+  reconcileSession(null);
+  function simulationState(){
+    const anchor=Date.parse(analysisSession.anchorStart);
+    const estimate=runningCostEstimate(),planning=planningCosts(settings,estimate);
+    return {running,forecast:lastForecast?.forecast?structuredClone(lastForecast.forecast):null,
+      decisionCosts:planning.decisionCosts,planningCostBasis:planning.planningCostBasis,
+      runningCostEstimate:estimate,sessionId:analysisSession.anchorStart,
+      sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
+        ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
+  }
+  return {configure, forget, control, stop, updateSettings, status, runtimeState, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,isRunning:()=>running};
+}
+module.exports = {createProviderSession};

@@ -1,0 +1,373 @@
+(function(root){
+  'use strict';
+  const P=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
+  const M=typeof module!=='undefined'?require('./market.js'):root.Market;
+  const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
+  const normalized=value=>String(value||'').trim().replace(/\s+/g,' ');
+  const text=node=>normalized(typeof node?.innerText==='string'?node.innerText:node?.textContent);
+  const visible=node=>!!node?.getClientRects?.().length;
+  const all=(node,selector)=>Array.from(node.querySelectorAll(selector)).filter(visible);
+  const count=value=>/^\d+$/.test(normalized(value))?Number(value):null;
+  const contractTitle=value=>normalized(value).replace(/^BTC 15 min(?: ·)? /,'BTC 15 min · ');
+  function cents(value){const m=/^(\$)?(\d+(?:\.\d+)?)(¢)?$/.exec(normalized(value));return m&&(m[1]||m[3])?Number(m[2])*(m[1]?100:1):null;}
+  function create({document,location,documentId,readPublic,now=Date.now}) {
+    let nodeId=0,writing=false,fields=null,reviewOwnership=null;const nodes=new WeakMap(),accountHistory=new Map();
+    const id=node=>{if(!nodes.has(node))nodes.set(node,++nodeId);return nodes.get(node);};
+    function fieldName(value){
+      const name=normalized(value);
+      const quoted=/^(Limit Price(?: \([¢$]\))?)\s*Bid\s+(?:\d+(?:\.\d+)?¢|\$\d+(?:\.\d+)?|—)\s*·\s*Ask\s+(?:\d+(?:\.\d+)?¢|\$\d+(?:\.\d+)?|—)$/i.exec(name);
+      return quoted?quoted[1]:name;
+    }
+    function label(input){
+      const aria=input.getAttribute('aria-label');if(aria)return fieldName(aria);
+      const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
+      if(ids.length){const names=ids.map(value=>document.getElementById(value));if(names.every(Boolean))return fieldName(names.map(text).join(' '));}
+      const labels=Array.from(input.labels||[]);
+      if(!labels.length&&input.id)labels.push(...Array.from(document.querySelectorAll('label')).filter(node=>node.htmlFor===input.id));
+      return fieldName(labels.map(node=>{
+        const copy=node.cloneNode(true);for(const control of copy.querySelectorAll('input, select, textarea, button, [role="combobox"]'))control.remove();
+        return copy.textContent;
+      }).join(' '));
+    }
+    function field(scope,pattern){const found=all(scope,'input').filter(input=>pattern.test(label(input))&&!input.disabled&&!input.readOnly);return found.length===1?found[0]:null;}
+    function selected(scope,name){
+      const found=all(scope,'select').filter(input=>label(input).toLowerCase()===name.toLowerCase());
+      if(found.length===1)return text(found[0].selectedOptions?.[0]);
+      const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
+      return combos.length===1?normalized(combos[0].getAttribute('aria-valuetext')||text(combos[0])):null;
+    }
+    function ticketIdentity(scope,o){
+      const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
+      const leaves=found.filter(item=>!found.some(other=>other!==item&&item.node.contains(other.node)));
+      if(leaves.length!==1)return null;
+      const match=leaves[0].match;
+      return M.normalizeThreshold(match[2])===o.terms.threshold&&o.pairs?.some(pair=>pair.side===match[1].toUpperCase()&&pair.condition===match[3])?match:null;
+    }
+    function buyOnlyPresentation(scope){
+      const buttons=all(scope,'button, [role="button"]');
+      if(buttons.some(node=>/^(?:Close|Sell)(?:\b|$)|^Buy more$/i.test(text(node))))return false;
+      const enabled=buttons.filter(node=>!node.disabled&&node.getAttribute('aria-disabled')!=='true');
+      return ['Buy Yes','Buy No'].every(name=>enabled.filter(node=>text(node)===name).length===1)
+        &&selected(scope,'Buy in')==='Contracts'&&!!uniqueButton(scope,/^Review order$/);
+    }
+    function section(name){
+      const candidates=all(document,'h2, h3, [role="heading"], div, p, span').filter(node=>node.matches('h2, h3, [role="heading"]')
+        ||/^(Your positions|Your orders|Select a contract|History|About|Timeline|Trading prohibitions)$/.test(text(node)));
+      const headings=candidates.filter(node=>!candidates.some(other=>other!==node&&node.contains(other)&&text(other)===text(node)));
+      const found=headings.filter(node=>text(node)===name);
+      if(found.length!==1)return null;
+      const heading=found[0],semantic=heading.closest('section, [role="region"]');
+      if(semantic&&all(semantic,'h2, h3, [role="heading"]').length===1)return semantic;
+      const end=headings.find(node=>node!==heading&&(heading.compareDocumentPosition(node)&4));
+      const contains=node=>!!node&&node!==heading&&!node.contains(heading)&&(!end||!node.contains(end))
+        &&!!(heading.compareDocumentPosition(node)&4)&&(!end||!!(node.compareDocumentPosition(end)&4));
+      const elements=Array.from(document.querySelectorAll('*')).filter(contains);
+      const roots=elements.filter(node=>!contains(node.parentElement));
+      return {boundedRange:true,contains,querySelectorAll:selector=>Array.from(document.querySelectorAll(selector)).filter(contains),
+        innerText:[name,...roots.map(text)].join(' ')};
+    }
+    function value(row,names){
+      const values=all(row,'dt').filter(node=>names.includes(text(node))).map(node=>text(node.nextElementSibling));
+      return values.length===1?values[0]:null;
+    }
+    function rows(scope,url){
+      const candidates=all(scope,'li, article, [role="row"], a[href]').filter(row=>[...(row.tagName==='A'?[row]:[]),...all(row,'a[href]')].some(a=>{
+        try{const u=new URL(a.href,location.origin);return u.origin+u.pathname===url;}catch{return false;}
+      }));
+      const structured=candidates.filter(row=>row.tagName!=='A');
+      return [...structured.filter(row=>!structured.some(other=>other!==row&&row.contains(other))),
+        ...candidates.filter(row=>row.tagName==='A'&&!structured.some(parent=>parent.contains(row)))];
+    }
+    function targetMatches(row,scope,o){
+      for(let container=row;container&&scope.contains(container);container=container.parentElement){
+        const links=[...(container.tagName==='A'?[container]:[]),...all(container,'a[href]')];
+        if(links.some(link=>{
+          try{const u=new URL(link.href,location.origin);return u.origin===location.origin&&/^\/events\/[^/]+$/.test(u.pathname)&&u.origin+u.pathname!==o.sourceUrl;}catch{return true;}
+        }))return false;
+        const evidence=[container,...all(container,'*')].filter(visible).map(node=>/^(?:(?:Yes|No) · )?\$([\d,.]+) (or above|or below)$/.exec(text(node))).filter(Boolean);
+        if(evidence.length){
+          const targets=new Set(evidence.map(match=>JSON.stringify([M.normalizeThreshold(match[1]),match[2]])));
+          const conditions=[...new Set((o.pairs||[]).map(pair=>pair.condition))];
+          const condition=conditions.length===1?conditions[0]:null;
+          return !!condition&&targets.size===1&&targets.has(JSON.stringify([o.terms.threshold,condition]));
+        }
+        if(container===scope)break;
+      }
+      if(scope.boundedRange){
+        const targets=new Set(all(scope,'*').map(node=>/^\$([\d,.]+) (or above|or below)$/.exec(text(node))).filter(Boolean)
+          .map(match=>JSON.stringify([M.normalizeThreshold(match[1]),match[2]])));
+        const conditions=[...new Set((o.pairs||[]).map(pair=>pair.condition))];
+        return targets.size===1&&conditions.length===1&&targets.has(JSON.stringify([o.terms.threshold,conditions[0]]));
+      }
+      return false;
+    }
+    const compactPosition=node=>/^(\d+) (Yes|No) · (BTC 15 min(?: ·)? .+?) @ (\d+(?:\.\d+)?)¢$/.exec(text(node));
+    function positionRows(scope,url){
+      const candidates=[...new Set([...rows(scope,url),...all(scope,'a, div, p, span').filter(compactPosition)])]
+        .filter(row=>compactPosition(row)||value(row,['Market','Contract']));
+      return candidates.filter(row=>!candidates.some(other=>other!==row&&row.contains(other)));
+    }
+    function privateState(o,ticket) {
+      let position={state:'unknown'},orders={state:'unknown'};
+      const positions=section('Your positions');
+      if(positions){
+        const matches=positionRows(positions,o.sourceUrl);
+        if(matches.length===0&&/^Your positions No positions(?: in this market)?\.?$/i.test(text(positions)))position={state:'none'};
+        if(matches.length===1){
+          const row=matches[0],compact=compactPosition(row);
+          const thresholdMatches=targetMatches(row,positions,o);
+          const validCompact=compact&&contractTitle(compact[3])===o.title&&thresholdMatches;
+          const structuredTitle=value(row,['Market','Contract']);
+          const identityMatched=thresholdMatches&&(validCompact||contractTitle(structuredTitle)===o.title);
+          const side=value(row,['Side'])||(validCompact?compact[2]:null),quantity=count(value(row,['Contracts','Quantity']))??(validCompact?Number(compact[1]):null);
+          const available=count(value(row,['Available contracts','Available to close']));
+          const average=cents(value(row,['Average price','Average entry']))??(validCompact?Number(compact[4]):null);
+          if(identityMatched&&['YES','NO'].includes(side?.toUpperCase())&&Number.isSafeInteger(quantity)&&quantity>0)
+            position={state:'held',side:side.toUpperCase(),quantity,availableCloseQuantity:available,averageEntryCents:average,
+              entryFeesCents:cents(value(row,['Entry fees','Opening fees'])),observedAt:new Date(now()).toISOString()};
+        }
+      }
+      const orderSection=section('Your orders');
+      if(orderSection){
+        const zero={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0,items:[]};
+        const matches=rows(orderSection,o.sourceUrl);
+        if(matches.length===0&&/^Your orders No orders(?: in this market)?\.?$/i.test(text(orderSection)))orders=zero;
+        if(matches.length>0&&!all(orderSection,'button, a').some(node=>/^(Load more|Next)$/i.test(text(node)))){
+          let valid=true;const result={...zero,items:[]},orderIds=new Set();
+          for(const row of matches){
+            if(!targetMatches(row,orderSection,o)||contractTitle(value(row,['Market','Contract']))!==o.title){valid=false;break;}
+            const action=value(row,['Action']),status=normalized(value(row,['Status'])).toLowerCase(),quantity=count(value(row,['Contracts','Quantity']));
+            const states={'submitting':'SUBMITTING','pending':'PENDING','open':'PENDING','placed':'PENDING','partially filled':'PARTIALLY_FILLED',
+              'filled':'FILLED','cancelled':'CANCELED','canceled':'CANCELED','rejected':'REJECTED','expired':'EXPIRED','settled':'SETTLED'};
+            if(!['Buy','Close','Sell'].includes(action)||!states[status]||!Number.isSafeInteger(quantity)||quantity<1){valid=false;break;}
+            const explicitFilled=count(value(row,['Filled contracts','Filled quantity']));
+            const filledQuantity=status==='filled'||status==='settled'?quantity:explicitFilled??(status==='partially filled'?null:0);
+            if(!Number.isSafeInteger(filledQuantity)||filledQuantity<0||filledQuantity>quantity){valid=false;break;}
+            const pending=['submitting','pending','open','placed','partially filled'].includes(status),remainingQuantity=pending?quantity-filledQuantity:0;
+            const orderId=value(row,['Order ID','Order number']);
+            if(orderId&&(orderId.length>120||! /^[A-Za-z0-9_-]+$/.test(orderId)||orderIds.has(orderId))){valid=false;break;}
+            if(orderId)orderIds.add(orderId);
+            if(status==='submitting')result.submissionPendingQuantity+=remainingQuantity;
+            else result['pending'+(action==='Buy'?'EntryQuantity':'CloseQuantity')]+=remainingQuantity;
+            result['filled'+(action==='Buy'?'EntryQuantity':'CloseQuantity')]+=filledQuantity;
+            const side=normalized(value(row,['Side'])).toUpperCase();
+            result.items.push({id:orderId||null,action:action==='Buy'?'BUY':'CLOSE',status:states[status],quantity,filledQuantity,remainingQuantity,
+              side:['YES','NO'].includes(side)?side:null,limitCents:cents(value(row,['Limit price','Limit Price'])),roundKey:o.roundKey});
+          }
+          if(valid)orders=result;
+        }
+      }
+      if(position.state==='held'&&position.availableCloseQuantity===null&&Number.isInteger(ticket?.available))position={...position,availableCloseQuantity:ticket.available};
+      return {position,orders};
+    }
+    function readAccount(tabId){
+      const env=readPublic(),o=env.observation,time=now(),url=location.origin+location.pathname;
+      const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&text(document.querySelector('h1'))===o.title
+        &&Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end);
+      const history=()=>Array.from(accountHistory.values()).filter(item=>item.roundKey!==o?.roundKey)
+        .map(item=>({...item,verification:'unobserved',state:'UNKNOWN'}));
+      const base={observedAt:new Date(time).toISOString(),position:{state:'unknown'},orders:{state:'unknown'},orderSizing:S.normalize(env.orderSizing),
+        ticket:{verified:false,reason:valid?'ticket_not_open':'current_market_not_verified'},previousRounds:history()};
+      if(!valid)return base;
+      const contractFingerprint=P.contractFingerprint?P.contractFingerprint(o):JSON.stringify([o.roundKey,o.terms]);
+      const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint};
+      const parsed=privateState(o,null);
+      if(parsed.position.state==='held'&&parsed.position.availableCloseQuantity===null){
+        const quantities=[];
+        for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
+          const identity=ticketIdentity(scope,o);
+          if(!identity||identity[1].toUpperCase()!==parsed.position.side)continue;
+          const input=field(scope,/^Contracts(?: \d+ available)?$/i),m=input&&/\b(\d+) available\b/.exec(text(input.closest('label')||input.parentElement));
+          if(m)quantities.push(Number(m[1]));
+        }
+        if(quantities.length&&new Set(quantities).size===1)parsed.position={...parsed.position,availableCloseQuantity:quantities[0]};
+      }
+      const result={...base,binding,contractFingerprint,...parsed,quotes:P.quoteStatuses(o,time,5000),window:o.window,
+        liveUsable:P.snapshot(o,env.spot,false,'unknown',time).liveUsable===true};
+      if(parsed.position.state==='held'||parsed.orders.state==='known'&&(parsed.orders.submissionPendingQuantity+parsed.orders.pendingEntryQuantity+parsed.orders.pendingCloseQuantity)>0){
+        accountHistory.set(o.roundKey,{roundKey:o.roundKey,sourceUrl:o.sourceUrl,...parsed,observedAt:result.observedAt});
+      }else if(parsed.position.state==='none'&&parsed.orders.state==='known')accountHistory.delete(o.roundKey);
+      return result;
+    }
+    function read(tabId) {
+      if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
+      fields=null;const env=readPublic(),o=env.observation,time=now();
+      const empty=readAccount(tabId);
+      const url=location.origin+location.pathname;
+      if(!env.enabled||!o?.terms||url!==o.sourceUrl||text(document.querySelector('h1'))!==o.title
+        ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
+      const candidates=[];let mappingReason='contracts_or_limit_price_label';
+      for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
+        const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
+        if(!quantity||!price)continue;
+        mappingReason='ticket_contract_identity';
+        const identity=ticketIdentity(scope,o);
+        if(!identity)continue;
+        const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(text);
+        const side=identity[1].toUpperCase();
+        const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
+          :modes.length===0&&buyOnlyPresentation(scope)?'BUY':null;
+        const priceText=normalized(price.value),adornment=text(price.closest('label')||price.parentElement);
+        const placeholder=normalized(price.getAttribute('placeholder'));
+        const unitEvidence=new Set([
+          ...(label(price).includes('¢')||[priceText,placeholder].some(value=>/^\d+(?:\.\d+)?¢$/.test(value))||/^Limit [Pp]rice\s*¢$/.test(adornment)?['cents']:[]),
+          ...(label(price).includes('$')||[priceText,placeholder].some(value=>/^\$\d+(?:\.\d+)?$/.test(value))||/^Limit [Pp]rice\s*\$$/.test(adornment)?['dollars']:[]),
+        ]);
+        const unit=unitEvidence.size===1?[...unitEvidence][0]:null;
+        const quantityMode=selected(scope,'Buy in');
+        const tif=selected(scope,'Time in force');
+        const stage=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Order submitted|Confirm order)$/i.test(text(node)))?'REVIEW':'ENTRY';
+        const reason=!mode?'selected_side_or_action':!unit?'limit_price_unit':mode==='BUY'&&quantityMode!=='Contracts'?'buy_in_contracts':tif!=='Good till date'?'time_in_force':null;
+        const availableMatch=/\b(\d+) available\b/.exec(text(quantity.closest('label')||quantity.parentElement));
+        candidates.push({scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null});
+      }
+      const unique=[...new Map(candidates.map(c=>[id(c.quantity)+'|'+id(c.price),c])).values()];
+      if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason}};
+      const c=unique[0],q=normalized(c.quantity.value),priceValue=normalized(c.price.value);
+      const ticket={verified:!c.reason,reason:c.reason,stage:c.stage,quantity:q===''?null:count(q),
+        limitCents:priceValue===''?null:/[¢$]/.test(priceValue)?cents(priceValue):Number(priceValue)*(c.unit==='dollars'?100:1),available:c.available,
+        feesCents:cents(value(c.scope,['Fees','Estimated fees']))};
+      const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
+        side:c.side,mode:c.mode,threshold:env.strengthThreshold||7,contractFingerprint:empty.contractFingerprint,mappingId:[id(c.quantity),id(c.price),c.unit,selected(c.scope,'Buy in'),selected(c.scope,'Time in force')].join('|')};
+      const parsed=privateState(o,ticket);fields=c;
+      const currentPair=o.pairs?.find(pair=>pair.side===c.side);
+      return {...empty,binding,threshold:binding.threshold,observedAt:new Date(time).toISOString(),ticket,...parsed,
+        currentQuoteObservedAt:currentPair?currentPair.observedAt||o.observedAt:null,inputFingerprint:P.marketFingerprint(o,env.spot)};
+    }
+    function write(values,before,canContinue) {
+      const f=fields;if(!f||!before.ticket.verified||!canContinue())return false;
+      const decorated=/[¢$]/.test(String(f.price.value));
+      const price=f.unit==='dollars'?(decorated?'$':'')+(values.limitCents/100).toFixed(2):String(values.limitCents)+(decorated?'¢':'');
+      for(const [input,value] of [[f.quantity,String(values.quantity)],[f.price,price]]){
+        if(!canContinue()||!input.isConnected)return false;
+        const number=Number(value.replace(/[¢$]/g,''));
+        if(input.min!==''&&Number.isFinite(Number(input.min))&&number<Number(input.min)
+          ||input.max!==''&&Number.isFinite(Number(input.max))&&number>Number(input.max))return false;
+        if(normalized(input.value)===value)continue;
+        writing=true;
+        try {
+          const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input),'value')?.set;
+          if(!setter)return false;
+          setter.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));
+        }finally{writing=false;}
+      }
+      return canContinue();
+    }
+    function scopes(){
+      const found=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]');
+      return found.filter(scope=>!found.some(other=>other!==scope&&scope.contains(other)));
+    }
+    function uniqueButton(scope,pattern){const buttons=all(scope,'button').filter(node=>pattern.test(text(node))&&!node.disabled);return buttons.length===1?buttons[0]:null;}
+    async function waitFor(readValue,check){
+      for(let attempt=0;attempt<25;attempt++){
+        if(!check())return null;const value=readValue();if(value)return value;
+        await new Promise(resolve=>setTimeout(resolve,40));
+      }
+      return null;
+    }
+    function click(node,check){if(!node?.isConnected||!check())return false;writing=true;try{node.click();}finally{writing=false;}return true;}
+    async function choose(scope,name,option,check){
+      if(selected(scope,name)===option)return true;
+      const selects=all(scope,'select').filter(input=>label(input).toLowerCase()===name.toLowerCase()&&!input.disabled);
+      if(selects.length===1){
+        const options=Array.from(selects[0].options).filter(node=>text(node)===option&&!node.disabled);
+        if(options.length!==1||!check())return false;
+        writing=true;try{selects[0].value=options[0].value;selects[0].dispatchEvent(new Event('input',{bubbles:true}));selects[0].dispatchEvent(new Event('change',{bubbles:true}));}finally{writing=false;}
+        return selected(scope,name)===option;
+      }
+      const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
+      if(combos.length!==1||!click(combos[0],check))return false;
+      const choice=await waitFor(()=>{const options=all(document,'[role="option"]').filter(node=>text(node)===option&&node.getAttribute('aria-disabled')!=='true');return options.length===1?options[0]:null;},check);
+      if(!click(choice,check))return false;
+      return !!await waitFor(()=>selected(scope,name)===option,check);
+    }
+    function readReview(tabId,action){
+      reviewOwnership=null;
+      const account=readAccount(tabId),o=readPublic().observation;
+      if(!account.binding)return {verified:false,reason:'current_market_not_verified'};
+      const matching=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/.test(text(node)):/^(Review order|Confirm order)$/.test(text(node))));
+      if(matching.length!==1)return {verified:false,reason:'review_mapping_unavailable'};
+      const scope=matching[0];
+      if(action==='CANCEL'){
+        const orderId=value(scope,['Order ID','Order number']),item=account.orders.items?.find(item=>item.id===orderId);
+        const final=uniqueButton(scope,/^(Cancel order|Confirm cancellation)$/);
+        if(!item||!final||!['PENDING','PARTIALLY_FILLED'].includes(item.status))return {verified:false,reason:'cancel_review_unavailable'};
+        reviewOwnership={scope,tabId,action};
+        return {verified:true,binding:account.binding,action:'CANCEL',orderId,side:item.side,quantity:item.remainingQuantity,
+          limitCents:item.limitCents,feesCents:0,timeInForce:null,expiration:null};
+      }
+      const headings=all(scope,'h2, h3, [role="heading"]').map(text).map(value=>/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(value)).filter(Boolean);
+      const side=normalized(value(scope,['Side'])).toUpperCase()||(headings.length===1?headings[0][1].toUpperCase():null);
+      const target=targetMatches(scope,scope,o);
+      const nativeAction=value(scope,['Action']),actualAction=['Close','Sell'].includes(nativeAction)?'CLOSE':['Buy','Buy more'].includes(nativeAction)?'BUY':null;
+      const quantity=count(value(scope,['Contracts','Quantity'])),limit=cents(value(scope,['Limit price','Limit Price']));
+      const fees=cents(value(scope,['Fees','Estimated fees'])),tif=value(scope,['Time in force']);
+      const expiration=value(scope,['Expiration','Expires','Good until']);
+      const final=uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
+      const title=value(scope,['Market','Contract']);
+      const verified=target&&['YES','NO'].includes(side)&&headings.length===1&&headings[0][1].toUpperCase()===side
+        &&o.pairs?.some(pair=>pair.side===side&&pair.condition===headings[0][3])&&(!title||contractTitle(title)===o.title)
+        &&actualAction=== (action==='CLOSE'?'CLOSE':'BUY')&&Number.isSafeInteger(quantity)&&quantity>0
+        &&Number.isInteger(limit)&&limit>=1&&limit<=99&&Number.isFinite(fees)&&fees>=0&&tif==='Good till date'&&!!expiration&&!!final;
+      if(verified)reviewOwnership={scope,tabId,action};
+      return {verified:!!verified,reason:verified?null:'review_fields_unverified',binding:account.binding,action,side,quantity,
+        limitCents:limit,feesCents:fees,timeInForce:tif,expiration};
+    }
+    async function prepare(proposal,tabId,check=()=>true){
+      const account=readAccount(tabId);
+      if(!account.binding||account.binding.roundKey!==proposal.roundKey||!check())return {verified:false,reason:'contract_changed'};
+      const reviews=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node))));
+      if(reviews.length){
+        const edit=reviews.length===1?uniqueButton(reviews[0],/^Edit order$/):null;
+        if(!click(edit,check)||!await waitFor(()=>read(tabId).ticket?.stage==='ENTRY',check))return {verified:false,reason:'edit_review_control_unavailable'};
+      }
+      let snapshot=read(tabId),scope=fields?.scope;
+      if(!scope){const found=scopes();if(found.length!==1)return {verified:false,reason:'ticket_mapping_unavailable'};scope=found[0];}
+      if(snapshot.binding?.side!==proposal.side||snapshot.binding?.mode!==proposal.mode){
+        const label=proposal.side==='YES'?'Yes':'No';
+        if(snapshot.binding?.side!==proposal.side){
+          const sideButton=uniqueButton(scope,new RegExp(`^(?:Buy )?${label}$`));
+          if(!click(sideButton,check))return {verified:false,reason:'side_control_unavailable'};
+        }
+        const actionButton=uniqueButton(scope,proposal.mode==='CLOSE'?/^Close$/:new RegExp(`^(Buy ${label}|Buy more)$`));
+        if(actionButton&&actionButton.getAttribute('aria-selected')!=='true'&&actionButton.getAttribute('aria-pressed')!=='true'){
+          if(!click(actionButton,check))return {verified:false,reason:'action_control_unavailable'};
+        }
+        snapshot=await waitFor(()=>{const v=read(tabId);return v.binding?.side===proposal.side&&v.binding?.mode===proposal.mode?v:null;},check);
+        if(!snapshot)return {verified:false,reason:'selected_action_unverified'};scope=fields.scope;
+      }
+      if(proposal.mode==='BUY'&&!await choose(scope,'Buy in','Contracts',check))return {verified:false,reason:'buy_in_contracts'};
+      if(!await choose(scope,'Time in force','Good till date',check))return {verified:false,reason:'time_in_force'};
+      snapshot=read(tabId);
+      if(!snapshot.ticket?.verified||snapshot.ticket.stage!=='ENTRY'||!write({quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents},snapshot,check))return {verified:false,reason:'ticket_write_unverified'};
+      const after=read(tabId);
+      if(after.ticket.quantity!==proposal.quantity||after.ticket.limitCents!==proposal.limits.recommendedCents)return {verified:false,reason:'ticket_write_unverified'};
+      const review=uniqueButton(fields.scope,/^Review order$/);
+      if(!click(review,check))return {verified:false,reason:'review_control_unavailable'};
+      return await waitFor(()=>{const value=readReview(tabId,proposal.action);return value.verified?value:null;},check)||{verified:false,reason:'review_fields_unverified'};
+    }
+    async function prepareCancel(orderId,tabId,check=()=>true){
+      const account=readAccount(tabId),o=readPublic().observation,orderSection=section('Your orders');
+      if(!account.binding||!orderSection||!account.orders.items?.some(item=>item.id===orderId&&['PENDING','PARTIALLY_FILLED'].includes(item.status)))return {verified:false,reason:'cancel_order_unavailable'};
+      const matches=rows(orderSection,o.sourceUrl).filter(row=>value(row,['Order ID','Order number'])===orderId&&targetMatches(row,orderSection,o));
+      const button=matches.length===1?uniqueButton(matches[0],/^Cancel order$/):null;
+      if(!click(button,check))return {verified:false,reason:'cancel_control_unavailable'};
+      return await waitFor(()=>{const review=readReview(tabId,'CANCEL');return review.verified?review:null;},check)||{verified:false,reason:'cancel_review_unavailable'};
+    }
+    function submit(review,tabId){
+      const actual=readReview(tabId,review.action),fingerprint=r=>JSON.stringify([r.binding,r.action,r.side,r.quantity,r.limitCents,r.feesCents,r.timeInForce,r.expiration,r.orderId]);
+      if(!actual.verified||fingerprint(actual)!==fingerprint(review))return {clicked:false,reason:'review_changed'};
+      const found=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>review.action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/.test(text(node)):/^(Review order|Confirm order)$/.test(text(node))));
+      const button=found.length===1?uniqueButton(found[0],review.action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/:/^(Submit|Submit order|Place order|Confirm order)$/):null;
+      if(!button)return {clicked:false,reason:'submit_control_unavailable'};
+      return {clicked:click(button,()=>true)};
+    }
+    function owns(node){
+      if(fields?.scope?.isConnected&&fields.scope.contains(node))return true;
+      if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
+      return !!(reviewOwnership?.scope?.isConnected&&reviewOwnership.scope.contains(node));
+    }
+    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,isWriting:()=>writing,owns};
+  }
+  const api={create};if(typeof module!=='undefined')module.exports=api;root.Ticket=api;
+})(globalThis);

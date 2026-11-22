@@ -1,0 +1,223 @@
+'use strict';
+const fs=require('node:fs');
+const path=require('node:path');
+const crypto=require('node:crypto');
+const childProcess=require('node:child_process');
+const {readCodexUsage,codexEnvironment}=require('./codex-usage.cjs');
+const validTime=v=>typeof v==='string'&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v;
+const exact=(v,names)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===names.split(',').sort().join(',');
+function validControl(v){
+  return exact(v,'version,enabled,maintenance,repoRoot,release,command,grant')&&v.version===1
+    &&typeof v.enabled==='boolean'&&typeof v.maintenance==='boolean'&&path.isAbsolute(v.repoRoot||'')
+    &&/^\d+\.\d+\.\d+$/.test(v.release||'')&&path.isAbsolute(v.command||'')&&/codex\.exe$/i.test(v.command)
+    &&exact(v.grant,'id,scope,accountId,limitId,resetAt,expiresAt,maxUsedPercent,maxJobs,maxRuntimeMs,requiredWindows')
+    &&/^[a-zA-Z0-9_-]{1,100}$/.test(v.grant.id)&&v.grant.scope==='PMAI-006-READINESS-20261115'
+    &&typeof v.grant.accountId==='string'&&v.grant.accountId.length>0&&v.grant.accountId.length<=100
+    &&v.grant.limitId==='codex'&&Number.isSafeInteger(v.grant.resetAt)&&validTime(v.grant.expiresAt)
+    &&Number.isFinite(v.grant.maxUsedPercent)&&v.grant.maxUsedPercent>1&&v.grant.maxUsedPercent<=90
+    &&Number.isInteger(v.grant.maxJobs)&&v.grant.maxJobs>=1&&v.grant.maxJobs<=3
+    &&Number.isInteger(v.grant.maxRuntimeMs)&&v.grant.maxRuntimeMs>=1000&&v.grant.maxRuntimeMs<=900000
+    &&Array.isArray(v.grant.requiredWindows)&&v.grant.requiredWindows.includes('primary')
+    &&v.grant.requiredWindows.every(w=>['primary','secondary'].includes(w))
+    &&new Set(v.grant.requiredWindows).size===v.grant.requiredWindows.length;
+}
+function createRepairControl({directory=process.env.LOCALAPPDATA}={}){
+  const folder=directory&&path.isAbsolute(directory)?path.join(directory,'PredictionMarketAI'):null;
+  const file=folder&&path.join(folder,'repair-control.json');
+  return {folder,
+    load(){if(!file)return null;let text;try{text=fs.readFileSync(file,'utf8');}catch(e){if(e.code==='ENOENT')return null;throw Error('repair_control_unavailable');}
+      if(Buffer.byteLength(text)>4096)throw Error('repair_control_invalid');const value=JSON.parse(text);if(!validControl(value))throw Error('repair_control_invalid');return value;},
+    save(value){if(!file||!validControl(value))throw Error('repair_control_invalid');fs.mkdirSync(folder,{recursive:true});
+      const tmp=path.join(folder,'repair-control-'+crypto.randomUUID()+'.tmp');try{fs.writeFileSync(tmp,JSON.stringify(value),{flag:'wx'});fs.renameSync(tmp,file);}finally{try{fs.unlinkSync(tmp);}catch{}}},
+  };
+}
+function admission(usage,control,now){
+  const g=control.grant,readAt=Date.parse(usage?.observedAt);
+  if(now>=Date.parse(g.expiresAt))return 'authorization_expired';
+  if(!Number.isFinite(readAt)||now<readAt||now-readAt>=60000)return 'usage_observation_stale';
+  if(usage.authType!=='chatgpt'||usage.ordinaryUsageAllowed!==true)return 'included_usage_unavailable';
+  if(usage.accountId!==g.accountId)return 'usage_account_changed';
+  const buckets=usage.rateLimitsByLimitId||{},ids=Object.keys(buckets);
+  if(ids.length!==1||ids[0]!==g.limitId)return 'usage_contract_changed';
+  const b=buckets[g.limitId];if(b.limitId!==g.limitId||b.spendControlReached!==false||b.individualLimit!==null)return 'usage_contract_changed';
+  for(const name of ['primary','secondary']){
+    const w=b[name],required=g.requiredWindows.includes(name);
+    if(!w){if(required)return 'usage_window_missing';continue;}
+    if(!required)return 'usage_contract_changed';
+    if(!Number.isFinite(w.usedPercent)||w.usedPercent<0||w.usedPercent>=100||!Number.isSafeInteger(w.resetsAt)
+      ||!Number.isInteger(w.windowDurationMins)||w.windowDurationMins<=0||now>=w.resetsAt*1000
+      ||now<(w.resetsAt-w.windowDurationMins*60)*1000)return 'usage_window_invalid';
+    if(name==='primary'&&(w.windowDurationMins!==10080||w.resetsAt!==g.resetAt))return 'usage_contract_changed';
+    if(name==='primary'&&w.usedPercent>=g.maxUsedPercent-1)return 'usage_checkpoint_required';
+  }
+  return null;
+}
+function repairPrompt(incident,release,head){
+  return [
+    `Run ID PMAI-006-REPAIR-${incident.id}.`,
+    `Repair only Prediction-mark-AI release ${release} from source head ${head}.`,
+    'Read AGENTS.md and applicable skills. Preserve all ownership and approval gates.',
+    'This is a fresh isolated worktree. Do not resume old chats or edit the installed checkout.',
+    'The supervisor paused Jev. Keep Jev and all financial actions paused.',
+    `Sanitized issue codes: ${incident.reasonCodes.join(', ')}.`,
+    `First observed UTC: ${incident.firstSeenAt}.`,
+    `Public round window: ${incident.window?incident.window.start+' to '+incident.window.end:'unavailable'}.`,
+    'Reproduce the issue with synthetic tests, make a scoped repair, and run deterministic checks.',
+    'Do not inspect auth files, balances, holdings, private transcripts, or live financial forms.',
+    'Do not call paid providers, spend money, submit orders, change accounts, or use API-key fallback.',
+    'Use included Codex usage only. Stop on capacity limits and preserve the checkpoint.',
+    'No merges, releases, deployments, runtime restart, Jev resume, or live trades from this job.',
+    'At most three attempts. Return a checked candidate for independent review.',
+    'Return the required JSON result. Do not include secrets, private data, or raw page content.',
+  ].join('\n');
+}
+// A grant's consumed jobs survive incident retention, restart, and acknowledgement.
+// Call only while holding the exclusive dispatcher lease; fail closed on corruption.
+function consumeGrant(folder,grant){
+  const file=path.join(folder,'repair-grant-'+grant.id+'.json');
+  let saved={version:1,grantId:grant.id,accountId:grant.accountId,resetAt:grant.resetAt,usedJobs:0};
+  try{const raw=fs.readFileSync(file,'utf8');if(raw.length>2048)throw Error();saved=JSON.parse(raw);}
+  catch(e){if(e.code!=='ENOENT')throw Error('authorization_ledger_unavailable');}
+  if(!exact(saved,'version,grantId,accountId,resetAt,usedJobs')||saved.version!==1||saved.grantId!==grant.id
+    ||saved.accountId!==grant.accountId||saved.resetAt!==grant.resetAt||!Number.isInteger(saved.usedJobs)
+    ||saved.usedJobs<0||saved.usedJobs>3)throw Error('authorization_ledger_unavailable');
+  if(saved.usedJobs>=grant.maxJobs)return false;
+  saved.usedJobs++;
+  const tmp=file+'.'+crypto.randomUUID()+'.tmp';
+  try{fs.writeFileSync(tmp,JSON.stringify(saved),{flag:'wx'});fs.renameSync(tmp,file);}
+  finally{try{fs.unlinkSync(tmp);}catch{}}
+  return true;
+}
+function createRepairDispatcher({supervisor,repoRoot,release='0.0.6',controlStore=createRepairControl(),
+  readUsage=readCodexUsage,spawn=childProcess.spawn,execFileSync=childProcess.execFileSync,now=Date.now,
+  schedule=setTimeout,cancelSchedule=clearTimeout,stopProcess=null}={}){
+  let checking=false,running=null,closed=false,nextCheckAt=0,lastStatus={state:'maintenance',reason:'repair_not_configured',activeJobId:null};
+  const stopOwned=stopProcess||((child)=>{
+    if(process.platform==='win32'&&Number.isInteger(child.pid)&&child.exitCode===null){
+      childProcess.execFile('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{windowsHide:true},()=>{});
+    }else child.kill();
+  });
+  function setStatus(state,reason=null,activeJobId=null){lastStatus={state,reason,activeJobId};return lastStatus;}
+  async function drain(){
+    if(closed||checking||running||now()<nextCheckAt)return lastStatus;
+    const incident=supervisor.queued().find(i=>!i.delivery.nextAttemptAt||now()>=Date.parse(i.delivery.nextAttemptAt));
+    if(!incident)return setStatus('idle');checking=true;nextCheckAt=now()+60000;
+    let control;
+    function authorizationProblem(){
+      if(closed)return 'dispatcher_stopped';
+      let current;try{current=controlStore.load();}catch{return 'repair_authorization_changed';}
+      if(!current||!current.enabled||current.maintenance)return 'maintenance';
+      return !validControl(current)||JSON.stringify(current)!==JSON.stringify(control)?'repair_authorization_changed':null;
+    }
+    const blocked=reason=>{supervisor.updateDelivery(incident.id,{state:'blocked',reason});return setStatus('blocked',reason);};
+    try{
+      control=controlStore.load();
+      if(!control||!control.enabled||control.maintenance){supervisor.updateDelivery(incident.id,{state:'maintenance',reason:'maintenance'});return setStatus('maintenance','maintenance');}
+      if(!validControl(control)||path.resolve(control.repoRoot)!==path.resolve(repoRoot)||control.release!==release)return blocked('repair_scope_mismatch');
+      // Freeze the admitted grant; a mutable store value cannot silently change it across an await.
+      control=JSON.parse(JSON.stringify(control));
+      if(supervisor.status().persistence==='unavailable')return blocked('incident_store_unavailable');
+      const totalAttempts=supervisor.incidents().reduce((n,i)=>n+i.delivery.attempts,0);
+      if(totalAttempts>=control.grant.maxJobs)return blocked('authorized_job_limit');
+      const usage=await readUsage({command:control.command});const reason=authorizationProblem()||admission(usage,control,now());if(reason)return blocked(reason);
+      if(supervisor.queued().find(i=>i.id===incident.id)?.resolvedAt!==null)return blocked('incident_changed');
+      if(!controlStore.folder||!path.isAbsolute(controlStore.folder))return blocked('repair_storage_unavailable');
+      const dirty=execFileSync('git',['status','--porcelain'],{cwd:repoRoot,encoding:'utf8',windowsHide:true});
+      if(dirty.trim())return blocked('source_has_pending_changes');
+      const head=execFileSync('git',['rev-parse','HEAD'],{cwd:repoRoot,encoding:'utf8',windowsHide:true}).trim();
+      if(!/^[a-f0-9]{40}$/.test(head))return blocked('source_head_unavailable');
+      const jobId=crypto.randomUUID(),folder=controlStore.folder,lock=path.join(folder,'repair-dispatch.lock');fs.mkdirSync(folder,{recursive:true});
+      try{fs.writeFileSync(lock,JSON.stringify({pid:process.pid,jobId}),{flag:'wx'});}catch{return blocked('dispatcher_lease_exists');}
+      const revoked=authorizationProblem()||admission(usage,control,now());
+      if(revoked){fs.unlinkSync(lock);return blocked(revoked);}
+      try{if(!consumeGrant(folder,control.grant)){fs.unlinkSync(lock);return blocked('authorized_job_limit');}}
+      catch{fs.unlinkSync(lock);return blocked('authorization_ledger_unavailable');}
+      const output=path.join(folder,'repair-result-'+jobId+'.json');
+      const attempt=incident.delivery.attempts+1;
+      if(!supervisor.updateDelivery(incident.id,{state:'launching',attempts:attempt,lastAttemptAt:new Date(now()).toISOString(),nextAttemptAt:null,jobId,reason:null})){
+        fs.unlinkSync(lock);return blocked('incident_store_unavailable');}
+      let child,deadline,monitor,done=false,stopping=null,buffer='',bytes=0;
+      const finish=(state,reason)=>{
+        if(done)return;done=true;cancelSchedule(deadline);cancelSchedule(monitor);running=null;
+        supervisor.updateDelivery(incident.id,{state,reason,nextAttemptAt:state==='failed'&&attempt<3?new Date(now()+300000).toISOString():null});
+        try{const lease=JSON.parse(fs.readFileSync(lock,'utf8'));if(lease.jobId===jobId)fs.unlinkSync(lock);}catch{}
+        setStatus(state,reason,null);
+      };
+      const requestStop=(state,reason)=>{
+        if(done||stopping)return;
+        stopping={state,reason};cancelSchedule(deadline);cancelSchedule(monitor);
+        supervisor.updateDelivery(incident.id,{state:'blocked',reason,nextAttemptAt:null});
+        setStatus('blocked',reason,jobId);
+        // The process, not a kill request, owns lease release. If termination fails,
+        // keep the lease and running slot held for explicit maintenance recovery.
+        try{stopOwned(child);}catch{
+          supervisor.updateDelivery(incident.id,{state:'blocked',reason:'repair_termination_unconfirmed'});
+          setStatus('blocked','repair_termination_unconfirmed',jobId);
+        }
+      };
+      const launchRevoked=authorizationProblem()||admission(usage,control,now());
+      if(launchRevoked){finish('blocked',launchRevoked);return lastStatus;}
+      let worktree;
+      try{
+        const ownedFolder=fs.realpathSync(folder),parent=path.join(ownedFolder,'repair-worktrees');
+        try{fs.mkdirSync(parent);}catch(error){if(error.code!=='EEXIST')throw error;}
+        if(!fs.lstatSync(parent).isDirectory()||fs.realpathSync(parent)!==parent)throw Error('Invalid worktree parent');
+        worktree=path.join(parent,jobId);
+        // Reserve a new directory atomically. Git accepts our empty directory;
+        // an existing candidate is never reused or removed, even after failure.
+        fs.mkdirSync(worktree);
+        execFileSync('git',['worktree','add','--detach',worktree,head],{cwd:repoRoot,encoding:'utf8',windowsHide:true});
+        if(fs.realpathSync(worktree)!==worktree)throw Error('Invalid worktree path');
+      }catch{finish('blocked','repair_worktree_failed');return lastStatus;}
+      // Worktree creation may take time or trigger a maintenance revocation.
+      const stagedRevoked=authorizationProblem()||admission(usage,control,now());
+      if(stagedRevoked){finish('blocked',stagedRevoked);return lastStatus;}
+      const args=['-c','forced_login_method="chatgpt"','-c','model_provider="openai"','-c','model_reasoning_effort="high"',
+        'exec','--ignore-user-config','--sandbox','workspace-write','--json','--color','never',
+        '--output-schema',path.join(__dirname,'repair-result.schema.json'),'--output-last-message',output,'-C',worktree,'-'];
+      try{child=spawn(control.command,args,{cwd:worktree,stdio:['pipe','pipe','pipe'],windowsHide:true,shell:false,env:codexEnvironment()});}
+      catch{finish('failed','repair_launch_failed');return lastStatus;}
+      running={child,jobId,incidentId:incident.id,requestStop};setStatus('launching',null,jobId);
+      child.on('error',()=>{
+        if(Number.isInteger(child.pid))requestStop('blocked','repair_process_error');
+        else finish('failed','repair_launch_failed');
+      });child.stdin.on('error',()=>{});child.stderr.on('data',()=>{});
+      child.stdout.on('data',chunk=>{
+        if(done||stopping)return;
+        bytes+=chunk.length;if(bytes>10485760){requestStop('blocked','repair_output_limit');return;}
+        buffer+=chunk.toString();let end;
+        while((end=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);let event;try{event=JSON.parse(line);}catch{continue;}
+          if(event.type==='thread.started'){const threadId=/^[a-f0-9-]{36}$/.test(event.thread_id||'')?event.thread_id:null;
+            supervisor.updateDelivery(incident.id,{state:'running',threadId});setStatus('running',null,jobId);}}
+      });
+      child.on('exit',code=>{
+        if(done)return;
+        if(stopping){finish(stopping.state,stopping.reason);return;}
+        if(code!==0){finish('failed','repair_process_failed');return;}
+        try{const text=fs.readFileSync(output,'utf8');if(text.length>1024)throw Error();const result=JSON.parse(text);
+          if(!exact(result,'result,checksPassed,sourceHead')||!['diagnosed','checks_passed','blocked'].includes(result.result)
+            ||typeof result.checksPassed!=='boolean'||! /^[a-f0-9]{40}$/.test(result.sourceHead))throw Error();
+          if(result.result==='checks_passed'&&!result.checksPassed)throw Error();
+          finish(result.result==='checks_passed'?'awaiting_review':'blocked',result.result==='checks_passed'?null:'repair_reported_blocked');
+        }catch{finish('failed','repair_result_invalid');}
+      });
+      deadline=schedule(()=>{if(done||stopping)return;requestStop('blocked','repair_time_limit');},control.grant.maxRuntimeMs);deadline.unref?.();
+      const monitorUsage=async()=>{
+        if(done||stopping)return;
+        try{const usage=await readUsage({command:control.command});
+          if(done||stopping)return;
+          const reason=authorizationProblem()||admission(usage,control,now());
+          if(reason){requestStop('blocked',reason);return;}}
+        catch{if(done||stopping)return;requestStop('blocked','usage_unavailable');return;}
+        monitor=schedule(monitorUsage,60000);monitor.unref?.();
+      };
+      monitor=schedule(monitorUsage,60000);monitor.unref?.();
+      child.stdin.end(repairPrompt(incident,release,head));
+      return lastStatus;
+    }catch{return blocked('repair_preflight_unavailable');}
+    finally{checking=false;}
+  }
+  function close(){closed=true;if(running)running.requestStop('blocked','dispatcher_stopped');}
+  return {drain,status:()=>({...lastStatus}),close};
+}
+module.exports={createRepairDispatcher,createRepairControl,validControl,admission,repairPrompt};
