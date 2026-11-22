@@ -376,3 +376,11 @@ test('automatic context permits a sole held-side bid for management while entry 
  r.account.orders.state='unknown';assert.equal((await r.automaticContext()).ready,false);
  r.account.orders.state='known';r.quotes.YES.bid=null;r.quotes.YES.bidStatus='unavailable';assert.equal((await r.automaticContext()).ready,false);
 });
+
+for(const side of ['YES','NO'])test('automatic context accepts a fresh entry ask with a stale opposite '+side+' quote',async()=>{
+ const r=rig(),other=side==='YES'?'NO':'YES';
+ Object.assign(r.quotes[side],{status:'partial',bidStatus:'unavailable',askStatus:'fresh',bid:null,ask:40});
+ Object.assign(r.quotes[other],{status:'stale',bidStatus:'stale',askStatus:'stale',bid:57,ask:59});
+ assert.equal((await r.automaticContext()).ready,true);assert.equal(r.events.filter(x=>x.event!=='READ').length,0);
+ r.quotes[side].ask=null;r.quotes[side].askStatus='unavailable';assert.equal((await r.automaticContext()).ready,false);
+});

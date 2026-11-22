@@ -61,7 +61,7 @@ async function automaticContext(statusOnly=false){
     const snapshot=PublicRecords.snapshot(o,latest.spot,!latest.enabled,'unknown',at);
     const quotes=PublicRecords.quoteStatuses(o,at,5000),binding=latest.observationBinding,session=provider.analysisSession;
     const privateContext=privateReply?.snapshot,held=privateContext?.position;
-    const entrySourcesReady=['YES','NO'].every(side=>quotes[side]?.bidStatus==='fresh'||quotes[side]?.askStatus==='fresh');
+    const entrySourcesReady=['YES','NO'].some(side=>quotes[side]?.askStatus==='fresh');
     const heldBid=quotes[held?.side],closeSourceReady=held?.state==='held'&&privateContext?.orders?.state==='known'
       &&heldBid?.bidStatus==='fresh'&&Number.isFinite(heldBid.bid)&&Math.floor(heldBid.bid)>=1;
     let reason=null;

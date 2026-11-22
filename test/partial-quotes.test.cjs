@@ -3,6 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const M=require('../extension/market.js'),P=require('../extension/public-records.js'),E=require('../extension/estimate.js');
 const A=require('../extension/auto-policy.js'),Live=require('../extension/proposals.js');
 const {createPublicBookReader}=require('../companion/public-book.cjs');
+const {assess}=require('../companion/safety-supervisor.cjs');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=x=>new Date(x).toISOString();
 const EVENT='11111111-1111-4111-8111-111111111111',ID='22222222-2222-4222-8222-222222222222',SLUG='btc-partial-'+EVENT;
 const URL='https://robinhood.com/events/'+SLUG,TITLE='BTC 15 min · 6:30–6:45 PM EST',SYMBOL='KXBTC15M-26NOV141845-45';
@@ -17,6 +18,42 @@ function fixture(){
  inputObservation:observation,inputAsOf:iso(T),expiresAt:iso(T+5000),roundKey:observation.roundKey,inputFingerprint:P.marketFingerprint(observation,spot)};
  return {observation,spot,forecast,running:true,jevRunning:true,position:{state:'none'},threshold:7};
 }
+
+for(const side of ['YES','NO'])test(side+' fresh close bid survives a stale opposite quote throughout public safety and proposals',()=>{
+ const f=fixture(),other=side==='YES'?'NO':'YES';f.forecast.probabilityYes=side==='YES'?.2:.8;
+ const selected=f.observation.pairs.find(q=>q.side===side),opposite=f.observation.pairs.find(q=>q.side===other);
+ selected.bid=99;selected.ask=null;opposite.observedAt=iso(T-6000);
+ f.position={state:'held',side,quantity:1,availableCloseQuantity:1,averageEntryCents:20};
+ const before=structuredClone(f.observation),snapshot=P.snapshot(f.observation,f.spot,false,'recording',T);
+ assert.equal(snapshot.liveUsable,true);assert.equal(P.quoteStatuses(f.observation,T,5000)[other].status,'stale');
+ assert.equal(assess({snapshot,connection:{connected:true,generation:'partial'}},T).ready,true);
+ const close=A.buildScenarios(f,T).sides[side].find(p=>p.action==='CLOSE');
+ assert.equal(close.eligible,true);assert.equal(close.limits.recommendedCents,99);assert.equal(A.publicEligible(close,{minRating:7},T),true);
+ assert.deepEqual(f.observation,before);assert.equal(snapshot.quoteStatus[other].observedAt,iso(T-6000));
+ for(const change of [()=>selected.observedAt=iso(T-5000),()=>{selected.observedAt=iso(T);selected.bid=null;}]){
+  change();const blocked=A.buildScenarios(f,T).sides[side].find(p=>p.action==='CLOSE');
+  assert.equal(blocked.eligible,false);assert.equal(blocked.publicInputsReady,false);
+ }
+});
+
+for(const side of ['YES','NO'])for(const held of [false,true])test(side+' fresh entry ask permits '+(held?'buy more':'buy')+' with a stale opposite quote',()=>{
+ const f=fixture(),other=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.8:.2;
+ f.observation.pairs.find(q=>q.side===other).observedAt=iso(T-6000);
+ if(held)f.position={state:'held',side,quantity:1,availableCloseQuantity:1,averageEntryCents:20};
+ const action=held?'BUY_MORE':'BUY',before=structuredClone(f.observation);
+ const buy=A.buildScenarios(f,T).sides[side].find(p=>p.action===action);
+ assert.equal(buy.eligible,true);assert.equal(buy.publicInputsReady,true);assert.equal(A.publicEligible(buy,{minRating:7},T),true);
+ assert.deepEqual(f.observation,before);
+ for(const change of [f=>f.observation.pairs.find(q=>q.side===side).observedAt=iso(T-5000),
+  f=>f.observation.pairs.find(q=>q.side===side).observedAt=iso(T+1),
+  f=>f.observation.pairs.find(q=>q.side===side).ask=null,
+  f=>f.observation.pairs.find(q=>q.side===side).threshold='101.00',
+  f=>f.observation.conflicts=['Conflicting quotes for one side']]){
+  const g={...f,observation:structuredClone(before)};change(g);
+  const blocked=A.buildScenarios(g,T).sides[side].find(p=>p.action===action);
+  assert.equal(blocked.eligible,false);assert.equal(blocked.publicInputsReady,false);assert.equal(A.publicEligible(blocked,{minRating:7},T),false);
+ }
+});
 for(const side of ['YES','NO'])test(side+' bid-only quote survives sanitizing and permits a close without fabricating an ask',()=>{
  const f=fixture(),pair=f.observation.pairs.find(q=>q.side===side);pair.ask=null;pair.bid=99.9;
  f.observation=P.sanitizeObservation(f.observation);f.position={state:'held',side,quantity:1,availableCloseQuantity:1,averageEntryCents:20};

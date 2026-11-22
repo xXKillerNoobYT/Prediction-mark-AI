@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+const {createSafetySupervisor,assess}=require('../companion/safety-supervisor.cjs');
 const {validState}=require('../companion/incident-store.cjs');
 const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
 const start=Date.parse('2026-11-15T21:00:00.000Z');
@@ -10,6 +10,17 @@ function input(now,windowStart=start){const at=new Date(now).toISOString();retur
     window:{start:new Date(windowStart).toISOString(),end:new Date(windowStart+900000).toISOString()},
     quoteStatus:{YES:{status:'fresh',bid:40,ask:42,observedAt:at},NO:{status:'fresh',bid:57,ask:59,observedAt:at}},
     acquisition:{generation:'test'},liveUsable:true,liveMissing:[],logStatus:'recording'}};}
+
+for(const side of ['YES','NO'])test('one fresh actual leg stays healthy with a stale opposite '+side+' quote',()=>{
+ const now=start+10000,p=input(now),other=side==='YES'?'NO':'YES';
+ Object.assign(p.snapshot.quoteStatus[side],{status:'partial',ask:null,bidStatus:'fresh',askStatus:'unavailable'});
+ Object.assign(p.snapshot.quoteStatus[other],{status:'stale',bidStatus:'stale',askStatus:'stale',observedAt:new Date(now-6000).toISOString()});
+ const before=structuredClone(p),a=assess(p,now);assert.equal(a.ready,true);assert.deepEqual(a.reasons,[]);assert.deepEqual(p,before);
+ p.snapshot.quoteStatus[side].observedAt=new Date(now-5000).toISOString();p.snapshot.quoteStatus[side].status='stale';
+ const stale=assess(p,now);assert.equal(stale.ready,false);assert.ok(stale.reasons.includes('quotes_stale'));
+ for(const q of Object.values(p.snapshot.quoteStatus))Object.assign(q,{status:'unavailable',bid:null,ask:null});
+ const missing=assess(p,now);assert.equal(missing.ready,false);assert.ok(missing.reasons.includes('quotes_missing'));
+});
 test('stale required input pauses immediately, queues once, and needs explicit fresh acknowledgement',()=>{
   let now=start+10000,saved=null,queued=0;const store={supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save:v=>{assert.ok(validState(v));saved=structuredClone(v);}};
   const s=createSafetySupervisor({now:()=>now,store,onIncident:()=>queued++});const fresh=input(now);
@@ -180,16 +191,21 @@ test('restricted data recovery cannot resolve an older, restored or execution-un
   s.observe({...boundInput(now),executionUncertain:true});s.observe({...boundInput(now),executionUncertain:false});
   assert.equal(s.recoverData({startedAt:start,generation:'test'}),false);
 });
-test('a retained opposite quote cannot satisfy full market health',()=>{
+test('a retained opposite quote stays stale without blocking a fresh actual leg',()=>{
   const now=start+20000,s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(input(now)).ready,true);
   const p=input(now);p.snapshot.quoteStatus.NO.observedAt=new Date(now-5000).toISOString();
+  const healthy=s.observe(p);assert.equal(healthy.state,'healthy');assert.equal(healthy.ready,true);assert.equal(assess(p,now).captureAgesMs.no,5000);
+  assert.equal(p.snapshot.quoteStatus.NO.observedAt,new Date(now-5000).toISOString());
+  p.snapshot.quoteStatus.YES.observedAt=new Date(now-5000).toISOString();
   assert.equal(s.observe(p).state,'paused');assert.ok(s.status().reasons.includes('quotes_stale'));
 });
-test('a new capture timestamp cannot make a conflicting opposite quote healthy',()=>{
-  const now=start+20000,s=createSafetySupervisor({now:()=>now});s.observe(input(now));
+test('conflicting opposite evidence stays blocked while unavailable history does not veto a fresh leg',()=>{
+  const now=start+20000;
   for(const status of ['conflicting','unavailable','stale',undefined]){
+    const s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(input(now)).ready,true);
     const p=input(now);p.snapshot.quoteStatus.NO.status=status;
-    assert.equal(s.observe(p).ready,false);assert.ok(s.status().reasons.includes('quotes_stale'));
+    const result=s.observe(p);assert.equal(result.ready,status!=='conflicting');
+    if(status==='conflicting')assert.ok(result.reasons.includes('capture_unpaired'));
   }
 });
 test('verified rollover recovery lasts less than two minutes and complete fresh next data ends it',()=>{
