@@ -38,7 +38,7 @@
         ||!Public.sourceFresh(o.sourceHealth,now)||binding.roundKey!==o.roundKey||binding.sourceUrl!==o.sourceUrl
         ||binding.contractFingerprint!==Public.contractFingerprint(o)
         ||['source','condition','averaging','cutoff','provenance','threshold'].some(key=>observation.terms?.[key]!==o.terms[key])
-        ||!['YES','NO'].every(side=>quotes[side]?.status==='fresh'))return null;
+        ||!['YES','NO'].every(side=>(quotes[side]?.bidStatus==='fresh'||quotes[side]?.askStatus==='fresh')))return null;
       const evidence=['YES','NO'].map(side=>o.pairs.find(pair=>pair.side===side)?.quoteEvidence);
       if(evidence.some(e=>!e||!['sourceUpdatedAt','receivedAt','validatedAt'].every(key=>fresh(e[key],now))
         ||e.kind==='companion-public-book'&&(!fresh(e.identityVerifiedAt,now)||!fresh(e.metadataReceivedAt,now))

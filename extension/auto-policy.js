@@ -18,7 +18,7 @@
     const held=position?.state==='held'&&['YES','NO'].includes(position.side)&&Number.isSafeInteger(position.quantity)&&position.quantity>0;
     const scenarios=observation?E.quoteScenarios(observation,now):{};
     const liveQuotes=P.quoteStatuses(observation,now,5000);
-    const publicInputsReady=current&&['YES','NO'].every(side=>liveQuotes[side]?.status==='fresh'&&scenarios[side]&&!scenarios[side].implied);
+    const publicInputsReady=current&&['YES','NO'].every(side=>(liveQuotes[side]?.bidStatus==='fresh'||liveQuotes[side]?.askStatus==='fresh')&&scenarios[side]&&!scenarios[side].implied);
     const quoteStateVerified=!observation?.pairs?.some(pair=>pair.quoteEvidence?.quoteState==='inactive');
     const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
@@ -26,12 +26,13 @@
     for(const side of ['YES','NO']) {
       const q=scenarios[side],p=estimate?(side==='YES'?estimate.probabilityYes:1-estimate.probabilityYes):null;
       const maximum=estimate&&exitFeeReserveCents!==null?E.sideMaximumCents(estimate.probabilityYes,side,2+exitFeeReserveCents):null;
-      const low=q&&maximum!==null?Math.max(1,Math.min(Math.floor(q.bid),maximum-2)):null;
+      const low=q&&maximum!==null&&Number.isFinite(q.ask)?Math.max(1,Math.min(Math.floor(Number.isFinite(q.bid)?q.bid:q.ask),maximum-2)):null;
       const preferred=low;
-      const actual=liveQuotes[side]?.status==='fresh'&&q&&!q.implied;
-      const buyEdge=q?.fresh&&p!==null?p*100-q.ask-2:null;
-      const closeEdge=q?.fresh&&p!==null?q.bid-2-p*100:null;
-      const holdEdge=q?.fresh&&p!==null?p*100-(q.bid-2):null;
+      const actual=(liveQuotes[side]?.bidStatus==='fresh'||liveQuotes[side]?.askStatus==='fresh')&&q?.fresh===true&&!q.implied;
+      const askReady=actual&&Number.isFinite(q.ask),bidReady=actual&&Number.isFinite(q.bid)&&Math.floor(q.bid)>=1;
+      const buyEdge=askReady&&p!==null?p*100-q.ask-2:null;
+      const closeEdge=bidReady&&p!==null?Math.min(99,Math.floor(q.bid))-2-p*100:null;
+      const holdEdge=bidReady&&p!==null?p*100-(Math.min(99,Math.floor(q.bid))-2):null;
       const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,
         inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,contractFingerprint,expiresAt:forecast?.expiresAt||null,
         quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
@@ -47,7 +48,7 @@
         if((action==='BUY'||action==='BUY_MORE')&&forecast?.modelAction!==side)reasons.push(forecast?.modelAction==='WAIT'?'model_wait':!['YES','NO'].includes(forecast?.modelAction)?'model_action_unverified':'model_recommends_other_side');
         if(action!=='CLOSE'&&!current)reasons.push('forecast_unavailable_or_changed');
         if(action==='CLOSE'&&(!running||!s.usable))reasons.push('observation_unavailable');
-        if(!actual)reasons.push('fresh_observed_quote_required');
+        if(!(action==='CLOSE'||action==='HOLD'?bidReady:askReady))reasons.push('fresh_observed_quote_required');
         if(action!=='CLOSE'&&(strength===null||strength<threshold))reasons.push('strength_below_entry_threshold');
         let available=0,quantity=1,limits=null;
         if(action==='CLOSE') {
@@ -55,30 +56,30 @@
           available=held&&Number.isSafeInteger(position.availableCloseQuantity)?Math.min(position.availableCloseQuantity,position.quantity):0;
           quantity=available;
           if(!Number.isInteger(available)||available<1)reasons.push('close_quantity_unavailable');
-          if(q?.fresh)limits={minimumCents:Math.max(1,Math.floor(q.bid)),recommendedCents:Math.max(1,Math.floor(q.bid)),maximumCents:Math.min(99,Math.max(1,Math.ceil(q.ask)))};
+          if(bidReady){const bid=Math.min(99,Math.floor(q.bid));limits={minimumCents:bid,recommendedCents:bid,maximumCents:Number.isFinite(q.ask)?Math.min(99,Math.max(bid,Math.ceil(q.ask))):bid};}
         }else if(action==='HOLD') {
           quantity=0;reasons.push('hold_has_no_form_action');
         }else {
-          limits=current&&actual&&maximum!==null?{minimumCents:low,recommendedCents:preferred,maximumCents:maximum}:null;
+          limits=current&&askReady&&maximum!==null?{minimumCents:low,recommendedCents:preferred,maximumCents:maximum}:null;
           if(held&&position.side!==side)reasons.push('opposite_position_held');
-          if(!limits||limits.maximumCents===null||!q||q.ask>limits.maximumCents)reasons.push('ask_above_maximum');
+          if(!limits||limits.maximumCents===null||!askReady||q.ask>limits.maximumCents)reasons.push('ask_above_maximum');
         }
         const sizing=action==='BUY'||action==='BUY_MORE'?S.resolve(orderSizing,actual?q:null,limits?.recommendedCents):null;
         if(sizing){quantity=sizing.quantity||0;if(sizing.reason)reasons.push(sizing.reason);}
         if(limits&&!Object.values(limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99))reasons.push('limit_unavailable');
         const entryCost=held&&Number.isFinite(position.averageEntryCents)?quantity*position.averageEntryCents:null;
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
-        const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&actual&&exitFeeReserveCents!==null
+        const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&askReady&&exitFeeReserveCents!==null
           ?quantity*(p*100-q.ask-2-exitFeeReserveCents):null;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const proposal={...common,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
+        const proposal={...common,publicInputsReady:action==='CLOSE'?current&&bidReady:publicInputsReady&&askReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
           estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,entryTradingNetCents,exitFeeReserveCents,
           netAfterTradingCostsCents:entryTradingNetCents,netAfterAllCostsCents:entryPlanningNetCents,jevExpenseCents:roundCost,
           profitabilityBasis:'trading_fees_only',jevExpenseAllocation:'same-cycle operating expense; separate from action profitability',
           exitFeeReserveStatus:exitFeeReserveCents===null?'unverified':Number.isFinite(settlementFeeCents)&&settlementFeeCents>=2?'declared':'assumed',
           hypotheticalNetProfitCents:proceeds!==null&&entryCost!==null?proceeds-entryCost-4*quantity:null,
-          incrementalCostCents:action==='BUY'||action==='BUY_MORE'?actual&&quantity?q.ask*quantity:null:null,
+          incrementalCostCents:action==='BUY'||action==='BUY_MORE'?askReady&&quantity?q.ask*quantity:null:null,
           resultingQuantity:action==='BUY'||action==='BUY_MORE'?(held?position.quantity:0)+quantity:held?position.quantity:null,
           settlementValueCents:held&&p!==null?p*100*position.quantity:null};
         if(action==='CLOSE'&&!current&&actual){proposal.inputAsOf=q.observedAt;proposal.expiresAt=new Date(Math.min(Date.parse(q.observedAt)+5000,Date.parse(observation.window.end))).toISOString();}

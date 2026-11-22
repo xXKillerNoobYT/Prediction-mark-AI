@@ -107,7 +107,7 @@ function sourceMarks(records,asOf,rejections){
       const identity=identityFromObservation(r.observation);if(!identity)throw Error();
       const quotes=Public.quoteStatuses(r.observation,known,5000);
       for(const side of SIDES){const q=quotes[side],pair=r.observation.pairs.find(v=>v.side===side);
-        if(q?.status!=='fresh'||!Number.isFinite(q.bid)||pair?.quoteEvidence?.quoteState&&pair.quoteEvidence.quoteState!=='active')continue;
+        if(q?.bidStatus!=='fresh'||!Number.isFinite(q.bid)||pair?.quoteEvidence?.quoteState&&pair.quoteEvidence.quoteState!=='active')continue;
         marks.push({identity:identity.fingerprint,side,at:time(q.observedAt),knownAt:known,bidCents:q.bid});}
     }catch{rejections.publicRecords++;}
   }

@@ -2,6 +2,7 @@
 const Feed=require('../extension/public-quote-feed.js');
 const Market=require('../extension/market.js');
 const MAX_BYTES=262144;
+const MAX_INSTRUMENTS=8;
 const TRANSIENT=new Set(['request_timeout','network_unavailable','http_unavailable','rate_limited']);
 const REASONS=new Set(['response_invalid','identity_invalid','network_identity_unverified','quote_identity_or_state','quote_stale','book_incomplete',
   'source_regressed','conflicting_quote','body_too_large','body_unavailable','body_invalid',...TRANSIENT]);
@@ -37,7 +38,7 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
   async function refresh(current,request){
     const startedAt=now(),deadlineAt=startedAt+timeoutMs,priorRecords=current.records,prior=current.lastQuote;
     let timer,live=true,activeController=null,hardFailure=null,identityChanged=false,rateLimited=false,retryAfterAt=0;
-    let currentBinding=null,quoteStateChanged=false;const inactiveIds=new Set();
+    let currentBinding=null,quoteStateChanged=false,priorBookContradicted=false;const inactiveIds=new Set();
     const unverifiedState=()=>currentBinding?inactiveIds.has(currentBinding.contract.id)
       &&!Feed.networkBookStateAllowed(currentBinding.event,currentBinding.contract,'inactive'):inactiveIds.size>0;
     function assertOverall(){
@@ -65,12 +66,18 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
         if(currentBinding&&unverifiedState())throw Error('quote_identity_or_state');
       }
       if(!(stamp<=received&&received<=at&&at-stamp<5000&&at-received<5000))throw Error('quote_stale');
-      if(['YES','NO'].some(side=>quote.book[side].bid===null||quote.book[side].ask===null))throw Error('book_incomplete');
-      if(current.conflictId===quote.instrumentId&&stamp<=current.conflictAt)throw Error('conflicting_quote');
-      if(prior?.value.instrumentId===quote.instrumentId){
-        const previous=Date.parse(prior.value.updatedAt);
+      const seen=current.quoteEvidence.get(quote.instrumentId),previous=seen&&Date.parse(seen.record.value.updatedAt);
+      if(seen){
+        if(quote.symbol!==seen.record.value.symbol)throw Error('quote_identity_or_state');
         if(stamp<previous)throw Error('source_regressed');
-        if(stamp===previous&&JSON.stringify(quote)!==JSON.stringify(prior.value))throw Error('conflicting_quote');
+        if(stamp===previous&&(seen.conflicted||JSON.stringify(quote)!==JSON.stringify(seen.record.value))){
+          seen.conflicted=true;throw Error('conflicting_quote');
+        }
+      }else if(current.quoteEvidence.size>=MAX_INSTRUMENTS)throw Error('network_identity_unverified');
+      // Quote ordering survives a failed metadata peer and later refreshes.
+      if(!seen||stamp>previous)current.quoteEvidence.set(quote.instrumentId,{record,conflicted:false});
+      if(prior?.value.instrumentId===quote.instrumentId){
+        if(stamp>Date.parse(prior.value.updatedAt)&&JSON.stringify(quote.book)!==JSON.stringify(prior.value.book))priorBookContradicted=true;
       }
     }
     async function attempt(budget){
@@ -147,14 +154,10 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
       })]);
       assertOverall();
       current.records=records;current.lastQuote=records[1];current.failures=0;current.reason=null;current.nextAt=now()+1000;
-      current.conflictId=null;current.conflictAt=null;
     }catch(error){
       const reason=hardFailure||(unverifiedState()?'quote_identity_or_state':rateLimited?'rate_limited':error?.message);
-      if(reason==='conflicting_quote'&&current.lastQuote){
-        current.conflictId=current.lastQuote.value.instrumentId;current.conflictAt=Date.parse(current.lastQuote.value.updatedAt);
-      }
       current.reason=REASONS.has(reason)?reason:'request_failed';
-      current.records=TRANSIENT.has(reason)&&!identityChanged&&!quoteStateChanged?priorRecords:null;
+      current.records=TRANSIENT.has(reason)&&!identityChanged&&!quoteStateChanged&&!priorBookContradicted?priorRecords:null;
       if(current.records&&result(current).status!=='fresh')current.records=null;
       current.failures=Math.min(5,current.failures+1);
       const delay=current.records&&reason!=='rate_limited'?1000:Math.min(30000,1000*2**current.failures);
@@ -164,7 +167,7 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
   return {async read(sourceUrl){
     const request=requestFor(sourceUrl);if(!request)return unavailable('source_url_invalid');
     if(pending&&entry?.sourceUrl!==sourceUrl)return unavailable('reader_busy');
-    if(entry?.sourceUrl!==sourceUrl)entry={sourceUrl,records:null,reason:'not_read',nextAt:0,failures:0};
+    if(entry?.sourceUrl!==sourceUrl)entry={sourceUrl,records:null,reason:'not_read',nextAt:0,failures:0,quoteEvidence:new Map()};
     const current=entry;
     if(!pending&&now()>=current.nextAt)pending=refresh(current,request).finally(()=>{pending=null;});
     if(pending)await pending;

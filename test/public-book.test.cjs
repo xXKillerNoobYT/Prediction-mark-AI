@@ -97,7 +97,7 @@ test('public book coalesces one owned request and rejects arbitrary URLs without
   assert.deepEqual(await a,await b);assert.equal(calls,2);
 });
 test('missing actual book fields, mismatched metadata, stale sources and identity changes fail closed',async()=>{
-  for(const mutate of [f=>f.quote.data[0].data.no_ask_price=null,f=>f.meta.event.urlSlugs=[],
+  for(const mutate of [f=>delete f.quote.data[0].data.no_ask_price,f=>f.meta.event.urlSlugs=[],
     f=>f.meta.event.eventContracts[0].eventId=ID,f=>f.meta.event.eventContracts[0].openDate=iso(T),
     f=>f.quote.data[0].data.instrument_id=EVENT,f=>f.quote.data[0].data.updated_at=iso(T-5000),
     f=>f.quote.data[0].data.updated_at=iso(T+1),f=>f.quote.data[0].data.state='settled']){
@@ -175,7 +175,7 @@ test('hard quote failures received before a hanging metadata peer invalidate the
     ['body_invalid',()=>new Response('{',{headers:{'content-type':'application/json'}})],
     ['body_too_large',()=>new Response('x'.repeat(262145),{headers:{'content-type':'application/json'}})],
     ['identity_invalid',()=>{const value=book();value.data[0].data.instrument_id=EVENT;return json(value);}],
-    ['book_incomplete',()=>{const value=book();value.data[0].data.no_ask_price=null;return json(value);}],
+    ['conflicting_quote',()=>{const value=book();value.data[0].data.no_ask_price=null;return json(value);}],
     ['quote_identity_or_state',()=>{const value=book(T+900);value.data[0].data.state='inactive';return json(value);}],
     ['conflicting_quote',()=>{const value=book();value.data[0].data.state='inactive';return json(value);}],
     ['quote_stale',()=>json(book(T-5000))],
@@ -249,4 +249,111 @@ test('public book HTTP route enforces origin/header/body scope and never calls a
   assert.equal(calls,0);
   const invalid=await fetch(url,{method:'POST',headers,body:JSON.stringify({sourceUrl:URL,extra:'unwanted'})});assert.equal(invalid.status,400);assert.equal(calls,0);
   const response=await fetch(url,{method:'POST',headers,body:JSON.stringify({sourceUrl:URL})});assert.equal(response.status,200);assert.equal((await response.json()).status,'fresh');assert.equal(calls,2);
+});
+
+for(const change of ['withdrawal','adverse_price','unchanged_heartbeat'])test('newer '+change+' cannot be lost behind hanging metadata and retry',async()=>{
+ let warm=false,bookCalls=0;
+ const f=fixture({timeoutMs:80,fetchImpl:async url=>{
+  if(!warm)return json(url.includes('/prediction-markets/')?metadata():book());
+  if(url.includes('/prediction-markets/'))return new Promise(()=>{});
+  if(++bookCalls>1)return new Promise(()=>{});
+  const value=book(T+900);
+  if(change==='withdrawal')value.data[0].data.yes_bid_price=null;
+  if(change==='adverse_price')value.data[0].data.yes_bid_price='0.41';
+  return json(value);
+ }});
+ const before=await f.reader.read(URL);assert.equal(before.status,'fresh');warm=true;f.setNow(T+1000);
+ const after=await f.reader.read(URL);assert.equal(after.reason,'request_timeout');
+ if(change==='unchanged_heartbeat'){
+  assert.equal(after.status,'fresh');assert.deepEqual(after.records,before.records);
+  assert.equal(after.records[1].value.updatedAt,iso(T-100));
+ }else {assert.equal(after.status,'unavailable');assert.deepEqual(after.records,[]);}
+ assert.equal(bookCalls,2,'the contradicted first attempt cannot be forgotten by a hanging retry');
+});
+
+for(const side of ['yes','no'])for(const change of ['withdrawal','adverse_price'])for(const replay of ['older','equal_conflict'])
+test(side+' '+change+' survives a successful '+replay+' retry and later refresh',async()=>{
+ let mode='initial',metadataCalls=0,bookCalls=0;
+ const changed=()=>{const value=book(T+900);value.data[0].data[side+'_bid_price']=change==='withdrawal'?null:side==='yes'?'0.41':'0.54';return value;};
+ const f=fixture({timeoutMs:80,fetchImpl:async url=>{
+  if(url.includes('/prediction-markets/')){
+   if(mode==='retry'&&++metadataCalls===1)return new Promise(()=>{});
+   return json(metadata());
+  }
+  if(mode==='retry')return json(++bookCalls===1?changed():book(replay==='older'?T-100:T+900));
+  if(mode==='later')return json(replay==='older'?book():changed());
+  return json(book(mode==='recovered'?T+6900:T-100));
+ }});
+ const original=await f.reader.read(URL);assert.equal(original.status,'fresh');
+ mode='retry';f.setNow(T+1000);const rejected=await f.reader.read(URL);
+ assert.equal(rejected.status,'unavailable');assert.equal(rejected.reason,replay==='older'?'source_regressed':'conflicting_quote');
+ assert.equal(metadataCalls,2);assert.equal(bookCalls,2);assert.deepEqual(rejected.records,[]);
+ mode='later';f.setNow(T+3000);const later=await f.reader.read(URL);
+ assert.equal(later.status,'unavailable');assert.equal(later.reason,replay==='older'?'source_regressed':'conflicting_quote');
+ mode='recovered';f.setNow(T+7000);const recovered=await f.reader.read(URL);
+ assert.equal(recovered.status,'fresh');assert.equal(recovered.records[1].value.book[side.toUpperCase()].bid,side==='yes'?42:55);
+ assert.equal(recovered.records[1].value.updatedAt,iso(T+6900));assert.equal(original.records[1].value.updatedAt,iso(T-100));
+});
+
+for(const side of ['yes','no'])for(const change of ['withdrawal','adverse_price'])
+test(side+' '+change+' remains newer than the cache after both metadata attempts time out',async()=>{
+ let mode='initial',bookCalls=0;
+ const f=fixture({timeoutMs:80,fetchImpl:async url=>{
+  if(url.includes('/prediction-markets/'))return mode==='timeout'?new Promise(()=>{}):json(metadata());
+  if(mode==='timeout'){
+   if(++bookCalls>1)return new Promise(()=>{});
+   const value=book(T+900);value.data[0].data[side+'_bid_price']=change==='withdrawal'?null:side==='yes'?'0.41':'0.54';return json(value);
+  }
+  return json(book(mode==='recovered'?T+6900:T-100));
+ }});
+ assert.equal((await f.reader.read(URL)).status,'fresh');
+ mode='timeout';f.setNow(T+1000);const timedOut=await f.reader.read(URL);
+ assert.equal(timedOut.status,'unavailable');assert.equal(timedOut.reason,'request_timeout');
+ mode='replay';f.setNow(T+3000);const replayed=await f.reader.read(URL);
+ assert.equal(replayed.status,'unavailable');assert.equal(replayed.reason,'source_regressed');
+ mode='recovered';f.setNow(T+7000);assert.equal((await f.reader.read(URL)).status,'fresh');
+});
+
+test('late aborted quotes cannot advance evidence beyond a newer completed refresh',async()=>{
+ let mode='initial';const late=[];
+ const f=fixture({timeoutMs:80,fetchImpl:async url=>{
+  if(url.includes('/prediction-markets/'))return json(metadata());
+  if(mode==='timeout')return new Promise(resolve=>late.push(()=>resolve(json(book(T+2900)))));
+  return json(book(mode==='recovered'?T+1900:T-100));
+ }});
+ const initial=await f.reader.read(URL);assert.equal(initial.status,'fresh');
+ mode='timeout';f.setNow(T+1000);const retained=await f.reader.read(URL);
+ assert.equal(retained.status,'fresh');assert.equal(retained.reason,'request_timeout');
+ mode='recovered';f.setNow(T+2000);const recovered=await f.reader.read(URL);
+ assert.equal(recovered.status,'fresh');assert.equal(recovered.records[1].value.updatedAt,iso(T+1900));
+ f.setNow(T+3000);for(const finish of late)finish();await new Promise(resolve=>setImmediate(resolve));
+ const repeated=await f.reader.read(URL);assert.equal(repeated.status,'fresh');assert.deepEqual(repeated.records[1],recovered.records[1]);
+});
+
+test('instrument evidence has a finite bound without evicting previously observed instruments',async()=>{
+ const ids=Array.from({length:9},(_,index)=>String(index+1).padStart(8,'0')+'-1111-4111-8111-111111111111');
+ let selected=0,at=T;
+ const reader=createPublicBookReader({now:()=>at,fetchImpl:async url=>{
+  if(url.includes('/prediction-markets/')){const value=metadata();value.event.eventContracts[0].id=ids[selected];return json(value);}
+  const value=book(at-100);value.data[0].data.instrument_id=new globalThis.URL(url).searchParams.get('ids');return json(value);
+ }});
+ for(selected=0;selected<8;selected++){at=T+selected*1000;assert.equal((await reader.read(URL)).status,'fresh');}
+ at=T+8000;const rejected=await reader.read(URL);assert.equal(rejected.status,'unavailable');assert.equal(rejected.reason,'network_identity_unverified');
+ selected=0;at=T+10000;const recovered=await reader.read(URL);
+ assert.equal(recovered.status,'fresh');assert.equal(recovered.records[1].value.instrumentId,ids[0]);
+});
+
+test('clock reversal cannot make rejected quote evidence older than a replay',async()=>{
+ let mode='initial';
+ const f=fixture({timeoutMs:80,fetchImpl:async url=>{
+  if(url.includes('/prediction-markets/'))return mode==='timeout'?new Promise(()=>{}):json(metadata());
+  const value=book(mode==='timeout'?T+900:mode==='recovered'?T+6900:T-100);
+  if(mode==='timeout')value.data[0].data.yes_bid_price=null;
+  return json(value);
+ }});
+ assert.equal((await f.reader.read(URL)).status,'fresh');
+ mode='timeout';f.setNow(T+1000);assert.equal((await f.reader.read(URL)).status,'unavailable');
+ mode='replay';f.setNow(T);assert.equal((await f.reader.read(URL)).status,'unavailable');
+ f.setNow(T+3000);const rejected=await f.reader.read(URL);assert.equal(rejected.status,'unavailable');assert.equal(rejected.reason,'source_regressed');
+ mode='recovered';f.setNow(T+7000);assert.equal((await f.reader.read(URL)).status,'fresh');
 });

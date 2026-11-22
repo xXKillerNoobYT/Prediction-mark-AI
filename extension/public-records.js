@@ -127,7 +127,7 @@ function sanitizeObservation(observation) {
   for (const pair of Array.isArray(o.pairs) ? o.pairs.slice(0, 8) : []) {
     if (!pair || !['YES', 'NO'].includes(pair.side)) continue;
     const label = `${pair.side === 'YES' ? 'Yes' : 'No'} · $${pair.threshold} ${pair.condition}`;
-    const parsed = Market.quotePair(label, `Bid ${pair.bid}¢ · Ask ${pair.ask}¢`);
+    const parsed = Market.quoteValues(label, pair.bid, pair.ask);
     if (!parsed) continue;
     let pairTime;
     try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
@@ -212,7 +212,10 @@ function quoteStatuses(observation, now, maxAgeMs=30000) {
     const ageMs = Number.isFinite(time) ? now - time : null;
     const inWindow = time >= Date.parse(observation?.window?.start) && time < Date.parse(observation?.window?.end)
       &&now>=Date.parse(observation?.window?.start)&&now<Date.parse(observation?.window?.end);
-    result[side] = {status:!pair ? 'unavailable' : ageMs !== null && ageMs >= 0 && ageMs < maxAgeMs && inWindow ? 'fresh' : 'stale',
+    const timely = ageMs !== null && ageMs >= 0 && ageMs < maxAgeMs && inWindow;
+    const fieldStatus = field => !Number.isFinite(pair?.[field]) ? 'unavailable' : timely ? 'fresh' : 'stale';
+    const bidStatus=fieldStatus('bid'),askStatus=fieldStatus('ask');
+    result[side] = {status:bidStatus==='unavailable' && askStatus==='unavailable' ? 'unavailable' : timely ? bidStatus==='fresh' && askStatus==='fresh' ? 'fresh' : 'partial' : 'stale',bidStatus,askStatus,
       observedAt:pair ? observedAt : null,ageMs,bid:pair?.bid ?? null,ask:pair?.ask ?? null,
       provenance:pair ? pair.provenance || 'legacy-observation' : null};
   }
@@ -221,7 +224,7 @@ function quoteStatuses(observation, now, maxAgeMs=30000) {
 
 function inputExpiryMs(observation, spot, asOf, image = null) {
   const quotes = quoteStatuses(observation,asOf);
-  const fresh = ['YES','NO'].filter(side=>quotes[side].status==='fresh')
+  const fresh = ['YES','NO'].filter(side=>quotes[side].bidStatus==='fresh'||quotes[side].askStatus==='fresh')
     .map(side=>Date.parse(quotes[side].observedAt)+30000);
   return Math.min(Date.parse(observation?.observedAt)+30000,Date.parse(spot?.observedAt)+30000,
     Date.parse(observation?.window?.end),...fresh,
@@ -364,7 +367,7 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
   const end = Date.parse(latest.window?.end);
   const start = Date.parse(latest.window?.start);
   const quoteStatus = quoteStatuses(latest,now);
-  const freshPairs = latest.pairs.filter(pair=>quoteStatus[pair.side]?.status==='fresh');
+  const freshPairs = latest.pairs.filter(pair=>quoteStatus[pair.side]?.bidStatus==='fresh'||quoteStatus[pair.side]?.askStatus==='fresh');
   const expiry = Math.min(Date.parse(latest.observedAt) + 30000,
     Number.isFinite(end) ? end : Infinity,...freshPairs.map(pair=>Date.parse(pair.observedAt ?? latest.observedAt)+30000));
   const timely = ageMs >= 0 && ageMs < 30000 && now >= start && now < end

@@ -221,7 +221,7 @@
     const spot=P.sanitizeSpot(input.spot),fingerprint=o?P.contractFingerprint(o):null,estimate=E.buildEstimate(input.forecast);
     const start=Date.parse(o?.window?.start),end=Date.parse(o?.window?.end),quotes=P.quoteStatuses(o,now,5000);
     const fresh=!!o&&start<=now&&now<end&&P.sourceFresh(o.sourceHealth,now)&&!!spot&&P.sourceFresh(spot,now)&&Date.parse(spot.observedAt)<=now
-      &&['YES','NO'].every(side=>quotes[side]?.status==='fresh');
+      &&['YES','NO'].every(side=>(quotes[side]?.bidStatus==='fresh'||quotes[side]?.askStatus==='fresh'));
     const current=!!estimate&&fresh&&estimate.roundKey===o.roundKey&&Date.parse(estimate.inputAsOf)<=now
       &&Date.parse(estimate.inputAsOf)>=start&&now<Date.parse(estimate.expiresAt)
       &&P.contractFingerprint(input.forecast.inputObservation)===fingerprint;
@@ -231,7 +231,7 @@
     const sides={};
     for(const side of ['YES','NO']){
       const config=assumptions.sides?.[side]||{},q=quotes[side],proposal=proposalFor(input,side,o,fingerprint);
-      const entry=fresh&&entryPrice(proposal?.limits?.recommendedCents)?proposal.limits.recommendedCents:fresh&&entryPrice(Math.floor(q?.bid))?Math.floor(q.bid):null;
+      const entry=fresh&&entryPrice(proposal?.limits?.recommendedCents)?proposal.limits.recommendedCents:fresh&&Number.isFinite(q?.bid)&&entryPrice(Math.floor(q.bid))?Math.floor(q.bid):null;
       const count=quantity(proposal?.quantity)?proposal.quantity:1,p=current?(side==='YES'?estimate.probabilityYes:1-estimate.probabilityYes):null;
       const binding=input.privateFacts?.binding,privateFresh=!!o&&binding?.roundKey===o.roundKey&&binding.contractFingerprint===fingerprint
         &&binding.sourceUrl===o?.sourceUrl&&now>=Date.parse(input.privateFacts?.observedAt)&&now-Date.parse(input.privateFacts?.observedAt)<5000;
@@ -248,7 +248,7 @@
           ?count*(exitPrice-entry)-hold.entryFee.amountCents-fee.amountCents:null;
         return {priceCents:exitPrice,fee,proposed:name!=='currentClose',executionGuaranteed:false,...net(trading,running)};
       };
-      const target=exit('target',config.targetPriceCents),stop=exit('stop',config.stopPriceCents),currentClose=exit('currentClose',fresh?q?.bid:null);
+      const target=exit('target',config.targetPriceCents),stop=exit('stop',config.stopPriceCents),currentClose=exit('currentClose',fresh&&q?.bidStatus==='fresh'?q.bid:null);
       const expiryP=probability(config.expiryProbabilityYes)?side==='YES'?config.expiryProbabilityYes:1-config.expiryProbabilityYes:null;
       const expiryTrading=entry!==null&&expiryP!==null&&hold.entryFee.amountCents!==null&&money(fees.settlementFeeCentsPerContract)
         ?count*(100*expiryP-entry)-hold.entryFee.amountCents-count*fees.settlementFeeCentsPerContract:null;
@@ -272,7 +272,7 @@
           settlementFeeCents:actual.settlementFeeCents,totalFeeCents:rounded(actual.openingFeeCents+actual.closingFeeCents+actual.settlementFeeCents)}
         :{status:'unknown',totalFeeCents:null};
       sides[side]={side,quantity:count,entryPriceCents:entry,entryBasis:proposal?'current_proposal_limit_conditional_on_fill':'current_bid_limit_conditional_on_fill',
-        probability:p,probabilityStatus:'uncalibrated_jev_judgment',spreadCents:fresh?rounded(q.ask-q.bid):null,
+        probability:p,probabilityStatus:'uncalibrated_jev_judgment',spreadCents:fresh&&Number.isFinite(q?.ask)&&Number.isFinite(q?.bid)?rounded(q.ask-q.bid):null,
         holdToSettlement:hold,executedTarget:target,executedStop:stop,neitherExitExecutes:expiryBranch,currentClose,
         entryUnfilled:net(0,running),exitProbabilities:validWeights?{target:weights.target,stop:weights.stop,expiry:weights.expiry}:null,
         conditionalFilledPlan:net(conditional,running),entryFillProbability:fill,wholePlan:net(total,running),
@@ -321,7 +321,7 @@
       ||now<Date.parse(plan?.asOf)||now>=Date.parse(plan?.expiresAt))reasons.push('expired_or_clock_changed');
     if(!o||P.contractFingerprint(o)!==plan?.binding?.contractFingerprint||o.window?.end!==plan?.binding?.window?.end)reasons.push('contract_changed');
     if(!s||!P.sourceFresh(s,now)||!P.sourceFresh(o?.sourceHealth,now)
-      ||!['YES','NO'].every(side=>P.quoteStatuses(o,now,5000)[side]?.status==='fresh'))reasons.push('sources_unavailable');
+      ||!['YES','NO'].every(side=>['bidStatus','askStatus'].some(field=>P.quoteStatuses(o,now,5000)[side]?.[field]==='fresh')))reasons.push('sources_unavailable');
     if(o&&P.marketFingerprint(o,s)!==plan?.binding?.marketFingerprint)reasons.push('price_changed');
     const estimate=E.buildEstimate(input.forecast);
     if(!estimate||Date.parse(estimate.inputAsOf)>now||now>=Date.parse(estimate.expiresAt)

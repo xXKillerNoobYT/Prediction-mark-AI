@@ -54,6 +54,13 @@
     const oldEnd=Date.parse(previous?.end), start=Date.parse(next?.start), end=Date.parse(next?.end);
     return [oldEnd,start,end].every(Number.isFinite) && end-start===900000 && start%900000===0 && start>=oldEnd && now>=start && now<end;
   }
+  function quoteValues(label, bid, ask) {
+    const side = /^(Yes|No) · \$([\d,]+(?:\.\d{1,2})?) (or above|or below)$/.exec(label || '');
+    const valid = value => value === null || typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100;
+    if (!side || !normalizeThreshold(side[2]) || !valid(bid) || !valid(ask)
+      || bid !== null && ask !== null && bid > ask) return null;
+    return {side:side[1].toUpperCase(),threshold:normalizeThreshold(side[2]),condition:side[3],bid,ask};
+  }
   function quotePair(label, quote) {
     const side = /^(Yes|No) · \$([\d,]+(?:\.\d{1,2})?) (or above|or below)$/.exec(label || '');
     const q = /^Bid (\d+(?:\.\d+)?)¢ · Ask (\d+(?:\.\d+)?)¢$/.exec(quote || '');
@@ -116,7 +123,7 @@
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 60
       ? value : fallback;
   }
-  const api = {normalizeThreshold,windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
+  const api = {normalizeThreshold,windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, quoteValues, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
   if (typeof module !== 'undefined') module.exports = api;
   root.Market = api;
 })(globalThis);

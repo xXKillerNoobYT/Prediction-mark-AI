@@ -510,7 +510,7 @@ if (globalThis.chrome?.storage) {
     const rec = valid ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
     const entryCandidate=rec?.action?.startsWith('BUY ') && rec.strength>=7 && entryStatus?.state==='none' && entryStatus?.hold===false
-      && liveQuotes[proposedSide]?.status==='fresh' ? proposedSide : null;
+      && liveQuotes[proposedSide]?.askStatus==='fresh' ? proposedSide : null;
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
     const side = issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
     const target = estimate?.targets?.[side];
@@ -627,7 +627,7 @@ if (globalThis.chrome?.storage) {
       :!localMatch?'market inputs changed; waiting for next forecast'
       :Date.now()>=Date.parse(issued.expiresAt)?'forecast expired; waiting for next forecast'
       :!status.usable?'current observations incomplete or stale'
-      :rec?.action?.startsWith('BUY ')&&liveQuotes[proposedSide]?.status!=='fresh'?'current observed quote exceeds 5s; waiting for a fresh reading'
+      :rec?.action?.startsWith('BUY ')&&liveQuotes[proposedSide]?.askStatus!=='fresh'?'current observed quote exceeds 5s; waiting for a fresh reading'
       :entryStatus?.state!=='none'||entryStatus?.hold!==false?'research entry is held or unknown'
       :issued.strength<7?`strength ${issued.strength}/10; entry requires at least 7/10`
       :policyReasons.length?policyReasons.join('; ')

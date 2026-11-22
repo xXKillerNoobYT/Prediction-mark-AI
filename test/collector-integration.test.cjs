@@ -251,14 +251,13 @@ test('background supplied public book binds fresh About identity without requiri
   assert.notEqual((await conflict.capturePair(4,{publicBook})).observation?.pairs?.[0]?.provenance,'companion-public-book');
 });
 
-test('stale, mismatched, partial or malformed feed evidence leaves direct DOM quotes intact',async()=>{
+test('stale, mismatched or malformed feed evidence leaves direct DOM quotes intact',async()=>{
   for(const alter of [
     value=>({...value,status:'unavailable',reason:'stale'}),
     value=>({...value,evidence:{...value.evidence,sourceUrl:'https://robinhood.com/events/other'}}),
     value=>({...value,evidence:{...value.evidence,roundKey:'another-round'}}),
     value=>({...value,evidence:{...value.evidence,receivedAt:'2026-11-14T23:33:50Z'}}),
     value=>({...value,pairs:[value.pairs[0]]}),
-    value=>({...value,pairs:[value.pairs[0],{...value.pairs[1],ask:null}]}),
   ]){
     const f=await fixture({feed:{read:(o,now)=>alter(feedResult(o,now))}}),capture=await f.capturePair();
     assert.equal(capture.observation.pairs.length,1);assert.equal(capture.observation.pairs[0].provenance,'visible-dom');
@@ -872,4 +871,12 @@ test('an expired event attempt cannot publish after a fresh retry in the same cy
   const retry=await f.capturePair(1,{expiresAt:now+1500});assert.equal(retry.status,'captured');assert.equal(retry.cycleId,1);
   const messages=f.messages.length,calls=f.apiCalls.length;release();await f.flush();
   assert.equal(f.messages.length,messages);assert.equal(f.apiCalls.length,calls);assert.equal(f.navigations.length,0);
+});
+
+test('valid partial feed evidence preserves actual prices without falling back to a complete DOM pair',async()=>{
+ const f=await fixture({feed:{read:(o,now)=>{const value=feedResult(o,now);return {...value,pairs:[value.pairs[0],{...value.pairs[1],ask:null}]};}}});
+ const {observation:o}=await f.capturePair();assert.equal(o.pairs.length,2);
+ assert.equal(o.pairs[0].provenance,'page-public-feed');assert.equal(o.pairs[0].bid,32);assert.equal(o.pairs[0].ask,33);
+ assert.equal(o.pairs[1].bid,74);assert.equal(o.pairs[1].ask,null);assert.equal(o.sourceHealth.sourceStatus,'fresh');
+ assert.equal(o.pairs[1].observedAt,o.sourceHealth.lastSourceUpdateAt);assert.ok(o.exchangeContractId);
 });

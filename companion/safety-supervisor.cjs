@@ -51,8 +51,9 @@ function assess({snapshot={},connection={},collectorStopped=false,executionUncer
   if(!validWindow)reasons.push('round_unverified');
   if(validWindow&&now>=end)reasons.push('round_expired');else if(validWindow&&now<start)reasons.push('round_future');
   const quotes=['YES','NO'].map(side=>s.quoteStatus?.[side]);
-  if(quotes.some(q=>!q||!Number.isFinite(q.bid)||!Number.isFinite(q.ask)))reasons.push('quotes_missing');
-  else if(quotes.some(q=>q.status!=='fresh'||!fresh(q.observedAt,now)))reasons.push('quotes_stale');
+  const observable=quotes.filter(q=>Number.isFinite(q?.bid)||Number.isFinite(q?.ask));
+  if(!observable.length)reasons.push('quotes_missing');
+  else if(observable.some(q=>!['fresh','partial'].includes(q.status)||!fresh(q.observedAt,now)))reasons.push('quotes_stale');
   if(connection.connected!==true)reasons.push('transport_disconnected');
   if(s.liveUsable!==true||s.acquisition?.generation!==connection.generation)reasons.push('capture_unpaired');
   if(s.liveMissing?.some(r=>/source freshness/.test(r)))reasons.push('source_unverified');

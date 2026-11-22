@@ -234,7 +234,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     function fill(order){
       if(!order||order.fill)return;
       const q=quotes[order.side],value=order.action==='BUY'?q?.ask:q?.bid,source=Date.parse(q?.observedAt);
-      if(q?.status!=='fresh'||!Number.isFinite(value)||source<Date.parse(order.quoteSourceAt)||source>Date.parse(observation.observedAt)
+      if((order.action==='BUY'?q?.askStatus:q?.bidStatus)!=='fresh'||!Number.isFinite(value)||source<Date.parse(order.quoteSourceAt)||source>Date.parse(observation.observedAt)
         ||at>Date.parse(order.preparedAt)&&source<=Date.parse(order.quoteSourceAt)
         ||at-source>=5000||order.action==='BUY'&&value>order.limitCents||order.action==='CLOSE'&&value<order.limitCents)return;
       order.fill={at:stamp(at),sourceAt:stamp(source),quoteCents:value,priceCents:order.limitCents,quantity:1,

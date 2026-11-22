@@ -60,6 +60,10 @@ async function automaticContext(statusOnly=false){
     const latest=await chrome.storage.local.get(keys),at=Date.now(),o=latest.observation;
     const snapshot=PublicRecords.snapshot(o,latest.spot,!latest.enabled,'unknown',at);
     const quotes=PublicRecords.quoteStatuses(o,at,5000),binding=latest.observationBinding,session=provider.analysisSession;
+    const privateContext=privateReply?.snapshot,held=privateContext?.position;
+    const entrySourcesReady=['YES','NO'].every(side=>quotes[side]?.bidStatus==='fresh'||quotes[side]?.askStatus==='fresh');
+    const heldBid=quotes[held?.side],closeSourceReady=held?.state==='held'&&privateContext?.orders?.state==='known'
+      &&heldBid?.bidStatus==='fresh'&&Number.isFinite(heldBid.bid)&&Math.floor(heldBid.bid)>=1;
     let reason=null;
     if(at<started||at-started>=3000)reason='context_read_stale';
     else if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId)reason='observation_session_changed';
@@ -67,8 +71,7 @@ async function automaticContext(statusOnly=false){
       ||binding?.roundKey!==o?.roundKey||binding?.sourceUrl!==o?.sourceUrl||latest.collectorReadyCommandId!==latest.collectorCommandId)reason='current_market_unverified';
     else if(provider.running!==true||provider.safety?.ready!==true||latest.jevRunning!==true||latest.safetyState!=='healthy')reason='jev_or_safety_paused';
     else if(session?.phase!=='active'||!session.anchorStart)reason='analysis_session_inactive';
-    else if(!snapshot.liveUsable||!['YES','NO'].every(side=>quotes[side]?.status==='fresh'))reason='fresh_observed_quotes_required';
-    const privateContext=privateReply?.snapshot;
+    else if(!snapshot.liveUsable||!entrySourcesReady&&!closeSourceReady)reason='fresh_observed_quotes_required';
     const cost=provider.runningCostEstimate,runningCostEstimate=cost?{status:cost.status,value:cost.value,roundStart:cost.roundStart,asOf:cost.asOf}:null;
     const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
     const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,

@@ -30,8 +30,9 @@
     const values = observation.pairs.filter(value => value?.side === side);
     if (values.length !== 1) return null;
     const value = values[0];
-    return Number.isFinite(value.bid) && Number.isFinite(value.ask)
-      && value.bid >= 0 && value.ask <= 100 && value.bid <= value.ask ? value : null;
+    const valid = price => price === null || Number.isFinite(price) && price >= 0 && price <= 100;
+    return valid(value.bid) && valid(value.ask) && (Number.isFinite(value.bid) || Number.isFinite(value.ask))
+      && (value.bid === null || value.ask === null || value.bid <= value.ask) ? value : null;
   }
   function quoteScenarios(observation, asOfMs, options={}) {
     const o=observation || {},result={},start=Date.parse(o.window?.start),end=Date.parse(o.window?.end);
@@ -60,7 +61,7 @@
       const existing=result[side];
       if(existing?.fresh||existing&&!(options.preferImpliedWhenStale&&existing.stale)||!existing&&o.pairs?.some(pair=>pair?.side===side))continue;
       const other=side==='YES'?'NO':'YES',source=result[other];
-      if(!source?.fresh || source.implied)continue;
+      if(!source?.fresh || source.implied || !Number.isFinite(source.bid) || !Number.isFinite(source.ask))continue;
       result[side]={bid:Number((100-source.ask).toFixed(8)),ask:Number((100-source.bid).toFixed(8)),
         observedAt:source.observedAt,fresh:true,implied:true,sourceSide:other,provenance:source.provenance,
         ...(existing?{retainedActualObservedAt:existing.observedAt}:{})};
@@ -92,9 +93,10 @@
       const quoteAt=pair?.observedAt || null;
       const quoteFresh=pair?.fresh===true;
       let low = null, preferred = null;
-      if (maximum !== null && quoteFresh) {
-        low = Math.max(1,Math.min(Math.floor(pair.bid),maximum - 2));
-        preferred = Math.max(low,Math.min(Math.floor((pair.bid + pair.ask) / 2),Math.max(low,maximum - 1)));
+      if (maximum !== null && quoteFresh && Number.isFinite(pair.ask)) {
+        const bid = Number.isFinite(pair.bid) ? pair.bid : pair.ask;
+        low = Math.max(1,Math.min(Math.floor(bid),maximum - 2));
+        preferred = Math.max(low,Math.min(Math.floor((bid + pair.ask) / 2),Math.max(low,maximum - 1)));
       }
       const probability = side === 'YES' ? f.probabilityYes : 1 - f.probabilityYes;
       conditionalMaximumCents[side] = maximum;
@@ -103,7 +105,7 @@
         quoteBidCents:pair?.bid ?? null,quoteAskCents:pair?.ask ?? null,
         quoteKind:pair ? pair.implied?'implied':'observed' : 'unavailable',sourceSide:pair?.sourceSide || null,sourceProvenance:pair?.provenance || null,
         observedAt:quoteAt,freshAtInput:quoteFresh,
-        scenarioNetEdgeCents:quoteFresh ? probability * 100 - FEE_CENTS - pair.ask : null});
+        scenarioNetEdgeCents:quoteFresh && Number.isFinite(pair.ask) ? probability * 100 - FEE_CENTS - pair.ask : null});
     }
     return Object.freeze({roundKey:f.roundKey,inputAsOf:f.inputAsOf,expiresAt:f.expiresAt,
       strength:f.strength,probabilityYes:f.probabilityYes,feeScenarioCents:FEE_CENTS,

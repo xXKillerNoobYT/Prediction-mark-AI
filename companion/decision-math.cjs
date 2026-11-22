@@ -116,13 +116,13 @@ function buildDecisionMath({observation,spot,samples=[],now,costs:input}={}){
   const quotes=valid?Public.quoteStatuses(o,now,5000):{},sides={};
   for(const side of SIDES){
     const q=quotes[side],other=quotes[side==='YES'?'NO':'YES'];
-    const fresh=q?.status==='fresh'&&finite(q.bid)&&finite(q.ask),p=probability===null?null:side==='YES'?probability:1-probability;
-    const gross=fresh&&p!==null?100*p-q.ask:null;
+    const bidFresh=q?.bidStatus==='fresh'&&finite(q.bid),askFresh=q?.askStatus==='fresh'&&finite(q.ask),fresh=bidFresh||askFresh,p=probability===null?null:side==='YES'?probability:1-probability;
+    const gross=askFresh&&p!==null?100*p-q.ask:null;
     const knownMax=p===null?null:100*p-allEntry.provided-(costs.marginCents.value??0);
     const tradingMax=p===null?null:100*p-additionalEntry.provided-(costs.marginCents.value??0);
-    const holdValue=p===null?null:100*p-hold.provided,closeValue=fresh?q.bid-close.provided:null;
-    const switchValue=fresh&&other?.status==='fresh'&&p!==null?q.bid-other.ask+100*(1-p)-switchCost.provided:null;
-    sides[side]={probabilityProxy:round(p,6),quote:{status:fresh?'fresh_observed':'unavailable',bidCents:fresh?q.bid:null,askCents:fresh?q.ask:null,
+    const holdValue=p===null?null:100*p-hold.provided,closeValue=bidFresh?q.bid-close.provided:null;
+    const switchValue=bidFresh&&other?.askStatus==='fresh'&&finite(other.ask)&&p!==null?q.bid-other.ask+100*(1-p)-switchCost.provided:null;
+    sides[side]={probabilityProxy:round(p,6),quote:{status:fresh?'fresh_observed':'unavailable',bidCents:bidFresh?q.bid:null,askCents:askFresh?q.ask:null,
       observedAt:fresh?q.observedAt:null,fillProbability:'unknown',depth:'unknown',affordability:'unknown'},
       entry:{grossExpectedValueCents:round(gross),netAfterProvidedCostsCents:gross===null?null:round(gross-allEntry.provided),
         netAfterAllCostsCents:gross!==null&&allEntry.complete?round(gross-allEntry.provided):null,
@@ -140,9 +140,9 @@ function buildDecisionMath({observation,spot,samples=[],now,costs:input}={}){
         missingCosts:{buyMore:additionalEntry.missing,hold:hold.missing,close:close.missing,switch:switchCost.missing},
         runningCost:'Same per-window running cost cancels in hold/close/switch comparisons; included in ten-window projection',
         realizedPnlCents:null,profitLockGuaranteed:false},
-      tenRoundProjection:fresh&&p!==null?tenRoundScenario({priceCents:q.ask,probability:p,costs}):null};
+      tenRoundProjection:askFresh&&p!==null?tenRoundScenario({priceCents:q.ask,probability:p,costs}):null};
   }
-  const freshSides=SIDES.filter(side=>sides[side].quote.status==='fresh_observed'),rank=key=>freshSides.length===2
+  const freshSides=SIDES.filter(side=>sides[side].quote.status==='fresh_observed'&&finite(sides[side].quote.askCents)),rank=key=>freshSides.length===2
     &&sides.YES.entry[key]!==null&&sides.NO.entry[key]!==null&&sides.YES.entry[key]!==sides.NO.entry[key]
     ?sides.YES.entry[key]>sides.NO.entry[key]?'YES':'NO':null;
   const {sigma,...summary}=m;

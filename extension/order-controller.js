@@ -37,7 +37,9 @@
       }
       if(!['none','held'].includes(s.position?.state))return 'account_state_unknown';
       if(p.eligible!==true||!['BUY','BUY_MORE','CLOSE'].includes(p.action)||!['YES','NO'].includes(p.side))return 'proposal_unavailable';
-      if(s.liveUsable!==true||s.quotes?.[p.side]?.status!=='fresh')return 'live_inputs_unavailable';
+      const quote=s.quotes?.[p.side],price=p.action==='CLOSE'?quote?.bid:quote?.ask;
+      if(s.liveUsable!==true||(p.action==='CLOSE'?quote?.bidStatus??quote?.status:quote?.askStatus??quote?.status)!=='fresh'||!Number.isFinite(price)||price<0||price>100)return 'live_inputs_unavailable';
+      if(p.action==='CLOSE'&&p.limits?.recommendedCents>price)return 'close_bid_unavailable';
       if(!Number.isFinite(Date.parse(p.expiresAt))||now()>=Date.parse(p.expiresAt))return 'proposal_expired';
       if(!Number.isInteger(p.limits?.recommendedCents)||p.limits.recommendedCents<1||p.limits.recommendedCents>99)return 'invalid_limit';
       if(s.orders.submissionPendingQuantity>0)return 'submission_pending';

@@ -143,7 +143,6 @@
     const start=Date.parse(observation.window.start),end=Date.parse(observation.window.end);
     if(book.instrumentId!==contract.id||book.symbol!==contract.symbol||!networkBookStateAllowed(binding.event,contract,book.state))return unavailable('quote_identity_or_state');
     if(!(updated>=start&&updated<end&&updated<=received&&received<=at&&at-updated<5000&&at-received<5000))return unavailable('quote_stale');
-    if(['YES','NO'].some(side=>book.book[side].bid===null||book.book[side].ask===null))return unavailable('book_incomplete');
     const readAt=new Date(at).toISOString(),evidence={kind:'companion-public-book',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,
       eventId:binding.event.id,instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,
       identityVerifiedAt:binding.identityVerifiedAt,metadataReceivedAt:binding.metadataReceivedAt,validatedAt:readAt,
@@ -229,7 +228,7 @@
         bidVenueTimestamp:book.bidVenueTimestamp,askVenueTimestamp:book.askVenueTimestamp,quoteState:book.state,
         ...(event.state===undefined?{}:{eventState:event.state}),
         ...(contract.tradability===undefined?{}:{contractTradability:contract.tradability})};
-      const pairs=['YES','NO'].filter(side=>book.book[side].bid!==null&&book.book[side].ask!==null).map(side=>({side,
+      const pairs=['YES','NO'].map(side=>({side,
         threshold:observation.terms.threshold,condition,bid:book.book[side].bid,ask:book.book[side].ask,
         observedAt:book.updatedAt,provenance:'page-public-feed',thresholdProvenance:'About'}));
       return {status:'verified',pairs,sourceHealth:{lastReadAt:new Date(at).toISOString(),lastSourceUpdateAt:book.updatedAt,sourceStatus:'fresh'},

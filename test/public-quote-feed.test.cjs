@@ -149,7 +149,7 @@ test('network books reject stale or conflicting identity, missing prices and cha
     f=>f.payload.records[0].value.eventContracts[0].displayShortName='$100.00 or below',
     f=>f.payload.records[0].value.eventContracts[0].floorStrikeValue='101.00',
     f=>f.payload.records[1].value.instrumentId=EVENT,f=>f.payload.records[1].value.symbol='KXBTC15M-OTHER',
-    f=>f.payload.records[1].value.state='expired',f=>f.payload.records[1].value.book.NO.ask=null,
+    f=>f.payload.records[1].value.state='expired',f=>delete f.payload.records[1].value.book.NO.ask,
     f=>f.payload.records[1].value.updatedAt=iso(T-5000),f=>f.payload.records[1].receivedAt=iso(T-5000),
     f=>f.payload.records[1].value.updatedAt=iso(T+1),f=>f.payload.records[1].receivedAt=iso(T+1)]){
     const f=make();mutate(f);assert.equal(Feed.readNetwork(f.o,f.payload,T,Market).status,'unavailable');
@@ -179,7 +179,7 @@ test('inactive quote flags remain visible observations only with current active 
     assert.equal(Feed.readNetwork(o,{status:'fresh',records:[...records(EVENT_URL,altered),...records(QUOTE_URL,book)]},T,Market).status,'unavailable');
   }
   for(const mutate of [p=>p.records[0].receivedAt=iso(T-5000),p=>p.records[1].value.updatedAt=iso(T-5000),
-    p=>p.records[1].value.updatedAt=iso(T+1),p=>p.records[1].value.instrumentId=EVENT,p=>p.records[1].value.book.NO.ask=null]){
+    p=>p.records[1].value.updatedAt=iso(T+1),p=>p.records[1].value.instrumentId=EVENT,p=>delete p.records[1].value.book.NO.ask]){
     const altered=clone(payload);mutate(altered);assert.equal(Feed.readNetwork(o,altered,T,Market).status,'unavailable');
   }
   for(const mutate of [e=>delete e.eventState,e=>delete e.contractTradability,e=>e.eventState='ARSENAL_EVENT_STATE_INACTIVE',
@@ -275,7 +275,7 @@ test('verified feed quotes bind to DOM terms, target, window, slug, symbol and s
 test('missing half-books stay nullable and never create a complete opposite pair',()=>{
   const q=quotes();q.data[0].data.no_bid_price=null;
   const value=cached(metadata(),q).cache.read(observation(),T);
-  assert.equal(value.status,'verified');assert.equal(value.pairs.length,1);assert.equal(value.book.NO.bid,null);assert.equal(value.book.NO.ask,60);
+  assert.equal(value.status,'verified');assert.equal(value.pairs.length,2);assert.equal(value.pairs[1].bid,null);assert.equal(value.pairs[1].ask,60);assert.equal(value.book.NO.bid,null);assert.equal(value.book.NO.ask,60);
 });
 
 test('independent DOM and public-book arrivals use a short exact corroboration lease with original times',()=>{

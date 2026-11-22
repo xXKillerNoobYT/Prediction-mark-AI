@@ -4,7 +4,7 @@ const T=Date.parse('2026-11-14T23:34:00Z');
 function rig(action='BUY'){
   let time=T,clicks=0,prepares=0,afterSubmit=null,onPrepare=null;
   const binding={tabId:1,documentId:'document-1',collectorCommandId:4,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'contract'};
-  const account={binding,contractFingerprint:'contract',liveUsable:true,observedAt:new Date(T).toISOString(),quotes:{YES:{status:'fresh'}},
+  const account={binding,contractFingerprint:'contract',liveUsable:true,observedAt:new Date(T).toISOString(),quotes:{YES:{status:'fresh',bid:40,ask:42}},
     position:action==='CLOSE'?{state:'held',side:'YES',quantity:3,availableCloseQuantity:2}:{state:'none'},
     orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:action==='CLOSE'?1:0,items:[]}};
   const proposal={...binding,action,mode:action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:action==='CLOSE'?2:1,eligible:true,
@@ -132,4 +132,16 @@ test('Manual quantity and frozen Auto sizing accept explicit presets but reject 
   const r=rig();r.account.orderSizing={mode:'auto',manualContracts:1,autoBudgetCents:120,autoMaxContracts:3,revision:1};
   r.proposal.sizing=S.resolve(r.account.orderSizing,{ask:40},40);r.proposal.quantity=3;r.review.quantity=3;
   const result=await r.controller.prepare(r.proposal,1);assert.equal(result.kind,'PAUSED');assert.equal(result.reason,'review_total_exceeds_budget');assert.equal(r.clicks(),0);
+});
+
+for(const side of ['YES','NO'])test('native '+side+' close uses its fresh bid while missing ask is harmless',async()=>{
+ const r=rig('CLOSE');r.proposal.side=side;r.review.side=side;r.account.position.side=side;
+ r.account.quotes={[side]:{status:'partial',bidStatus:'fresh',askStatus:'unavailable',bid:40,ask:null}};
+ assert.equal((await r.controller.prepare(r.proposal,1)).kind,'REVIEW_READY');assert.equal(r.clicks(),0);
+});
+test('native close blocks missing zero or stale bid and unknown orders or fees',async()=>{
+ for(const change of [r=>r.account.quotes.YES.bid=null,r=>r.account.quotes.YES.bid=0,r=>r.account.quotes.YES.status='stale',
+  r=>r.account.orders.state='unknown',r=>r.account.position.state='unknown',r=>r.review.feesCents=null]){
+  const r=rig('CLOSE');change(r);assert.equal((await r.controller.prepare(r.proposal,1)).kind,'PAUSED');assert.equal(r.clicks(),0);
+ }
 });

@@ -270,3 +270,13 @@ test('restart marks an interrupted repair blocked without automatically retrying
   assert.equal(restored.status().incidentDelivery.state,'blocked');assert.equal(restored.status().incidentDelivery.reason,'repair_interrupted');
   assert.equal(restored.queued().length,0);
 });
+
+test('fresh partial books preserve market observation health while all missing prices stay blocked',()=>{
+ const now=start+10000,p=input(now),s=createSafetySupervisor({now:()=>now});
+ Object.assign(p.snapshot.quoteStatus.YES,{status:'partial',ask:null,bidStatus:'fresh',askStatus:'unavailable'});
+ Object.assign(p.snapshot.quoteStatus.NO,{status:'partial',bid:null,bidStatus:'unavailable',askStatus:'fresh'});
+ assert.equal(s.observe(p).ready,true);
+ p.executionUncertain=true;assert.equal(s.observe(p).ready,false);
+ const empty=input(now);for(const q of Object.values(empty.snapshot.quoteStatus))Object.assign(q,{status:'unavailable',bid:null,ask:null});
+ const other=createSafetySupervisor({now:()=>now});assert.equal(other.observe(empty).ready,false);assert.ok(other.status().reasons.includes('quotes_missing'));
+});

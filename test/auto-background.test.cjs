@@ -7,6 +7,7 @@ const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
 function rig({workflowWrites=false,settlement=false}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true;const writes=[];
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
+  const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
   const state={enabled:true,jevRunning:true,safetyState:'healthy',eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observationBinding:{...binding,eventTabId:1},
     observation:{roundKey:'round',sourceUrl:binding.sourceUrl,window:{start:iso(T-60000),end:iso(T+840000)}},spot:{},orderSizing:{}};
   const account={binding,observedAt:iso(T),position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,
@@ -45,7 +46,7 @@ function rig({workflowWrites=false,settlement=false}={}){
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
   const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,setTimeout,clearTimeout,console,
-    OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>({YES:{status:'fresh'},NO:{status:'fresh'}})},
+    OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
     Proposals:{build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
     fetch:async(url,options)=>{
       if(url.endsWith('/public-settlement')){const body=JSON.parse(options.body);proofRequests.push(body);return new Response(JSON.stringify(await proofReply(body)));}
@@ -69,7 +70,7 @@ function rig({workflowWrites=false,settlement=false}={}){
   const invoke=(message,sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'})=>new Promise(resolve=>{
     if(!listener(message,sender,resolve))resolve(null);
   });
-  return {invoke,limits,events,writes,provider,account,state,proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
+  return {invoke,limits,events,writes,provider,account,state,quotes,automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
       observedAt:iso(now),resolutionTime:identity.window.end,settlementTime:identity.window.end,value:'100.00',winner:'YES',source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'}};},
     nextCycle:()=>{now=T+840000;Object.assign(binding,{roundKey:'next-round'});account.observedAt=iso(now);account.position={state:'none'};
@@ -265,4 +266,14 @@ test('fault or changed observation settings revoke automation without rearming',
   r.changes()({enabled:{newValue:false}},'local');await r.tick();
   assert.equal(r.status().state,'disarmed');assert.equal(r.events.some(x=>x.event==='COMMIT'),false);
   r.state.enabled=true;await r.tick();assert.equal(r.status().state,'disarmed');
+});
+
+test('automatic context permits a sole held-side bid for management while entry and unknown orders remain blocked',async()=>{
+ const r=rig();Object.assign(r.quotes.YES,{status:'partial',bidStatus:'fresh',askStatus:'unavailable',bid:40,ask:null});
+ Object.assign(r.quotes.NO,{status:'unavailable',bidStatus:'unavailable',askStatus:'unavailable',bid:null,ask:null});
+ assert.equal((await r.automaticContext()).ready,false);
+ r.account.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};Object.assign(r.proposal,{action:'CLOSE',id:'held-close'});
+ assert.equal((await r.automaticContext()).ready,true);assert.equal(r.events.filter(x=>x.event!=='READ').length,0);
+ r.account.orders.state='unknown';assert.equal((await r.automaticContext()).ready,false);
+ r.account.orders.state='known';r.quotes.YES.bid=null;r.quotes.YES.bidStatus='unavailable';assert.equal((await r.automaticContext()).ready,false);
 });
