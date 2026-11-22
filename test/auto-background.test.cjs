@@ -233,12 +233,16 @@ test('an exhausted Unlimited dollar limit ends the shared run once after its clo
   assert.equal(r.events.filter(item=>item.event==='COMMIT').length,2);
   }
 });
-test('waiting without completed-cycle proof or with stale sources still pauses automatic actions',async()=>{
+test('waiting without completed-cycle proof or with stale sources holds actions while the run stays armed',async()=>{
   const missing=rig({workflowWrites:true});await missing.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:missing.limits});
+  const missingCommits=missing.events.filter(event=>event.event==='COMMIT').length;
   missing.provider.state='waiting_for_next_cycle';missing.provider.lastForecast=null;await missing.tick();
-  assert.equal(missing.status().state,'paused');assert.equal(missing.status().reason,'forecast_unavailable_or_changed');
-  const stale=await completedAutoCycle();stale.stale();await stale.tick();assert.equal(stale.status().state,'paused');
+  assert.equal(missing.status().state,'armed');assert.equal(missing.status().reason,'forecast_unavailable_or_changed');
+  assert.equal(missing.events.filter(event=>event.event==='COMMIT').length,missingCommits,'no action while the forecast is missing');
+  const stale=await completedAutoCycle(),staleCommits=stale.events.filter(event=>event.event==='COMMIT').length;
+  stale.stale();await stale.tick();assert.equal(stale.status().state,'armed');
   assert.equal(stale.status().reason,'fresh_observed_quotes_required');
+  assert.equal(stale.events.filter(event=>event.event==='COMMIT').length,staleCommits,'no action on stale quotes');
 });
 test('page messages cannot arm and disarmed inspection never sends native pause',async()=>{
   const r=rig();await r.invoke({type:'AUTO_ARM',limits:r.limits},{id:'owned',url:'https://robinhood.com/events/synthetic',tab:{id:1},frameId:0});
