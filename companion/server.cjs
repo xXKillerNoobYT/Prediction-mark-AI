@@ -6,6 +6,7 @@ const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics} = requ
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
+const {fitContextBudget}=require('./context-budget.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
@@ -35,7 +36,7 @@ const sourceHash=files=>researchHash(files.map(file=>[file,fs.readFileSync(path.
 // environment files, runtime state, logs or agent instructions.
 const RESEARCH_RUNTIME=sourceHash([
   'server.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
-  'forecast.cjs','market-context.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
+  'forecast.cjs','market-context.cjs','context-budget.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
   'public-settlement.cjs','public-book.cjs','public-btc.cjs','legend-public.cjs','observer-transport.cjs','safety-supervisor.cjs',
   'screenshot.cjs','log-store.cjs','incident-store.cjs','repair-dispatcher.cjs','credential-store.cjs','codex-usage.cjs','jev.cjs',
   '../extension/acquisition.js','../extension/auto-policy.js','../extension/auto-session.js','../extension/background.js',
@@ -114,7 +115,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       loadedAt:archiveMetadata.loadedAt,partial:archiveMetadata.archivePartial,
       duplicateRecords:archiveMetadata.duplicateRecordCount,withheldForAmbiguousReference:archiveMetadata.historyWithheldRecordCount,
     } : {status:'unavailable'};
-    return packet;
+    return fitContextBudget(packet);
   }
   function append(record) {
     try {
@@ -247,7 +248,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       if (req.url === '/entry') return reply(200,{roundKey:latest?.roundKey || null,
         ...(entryEligibility.get(latest?.roundKey) || {state:'unknown',hold:true})});
       if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status()});
-      return reply(200, req.url === '/context' ? context(provider.status().settings) : provider.status());
+      if(req.url==='/context'){
+        try{return reply(200,context(provider.status().settings));}
+        catch(error){return reply(503,{status:'unavailable',reason:error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable'});}
+      }
+      return reply(200,provider.status());
     }
     if (req.method === 'GET' && req.url === '/export'
       && (!req.headers.origin || req.headers.origin === origin)) {

@@ -195,7 +195,8 @@ test('an oversized mandatory context fails closed without a provider request',as
   base.priceHistory.lastMinuteSamples=[];base.priceHistory.hourMinuteBars.values=[];base.priceHistory.fiveMinuteShortBars.values=[];
   base.padding='';base.padding='x'.repeat(49000-Buffer.byteLength(JSON.stringify(base)));
   const s=createProviderSession({getContext:()=>base,now:f.now,appendForecast:()=>{},fetchImpl:async()=>{calls++;throw Error('must not send');}});
-  enable(s);await assert.rejects(s.tick(),/context budget exceeded/);assert.equal(calls,0);s.stop();
+  enable(s);assert.deepEqual(await s.tick(),{status:'context_unavailable',reason:'context_budget_exceeded'});
+  assert.equal(s.status().state,'waiting_for_current_data');assert.equal(s.status().lastForecast,null);assert.equal(calls,0);s.stop();
 });
 
 test('acquisition recovery clears the forecast, makes no paid calls, resumes fresh and respects Stop',async()=>{

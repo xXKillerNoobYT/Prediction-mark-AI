@@ -536,6 +536,7 @@ if (globalThis.chrome?.storage) {
       if (!rec?.action?.startsWith('BUY') && issued?.recommendation?.action==='WAIT') states.push('model/policy WAIT');
     }
     const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
+    const contextWaiting = currentProvider && providerStatus?.running===true && providerStatus.contextStatus?.status==='unavailable';
     const observationAge=Date.now()-Date.parse(observation?.observedAt);
     const headerReady=currentMarketReady()&&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
     const price=Number(status.spotContext?.price?.replace(/[$,]/g,'')),threshold=Number(status.threshold?.replace(/,/g,''));
@@ -552,7 +553,7 @@ if (globalThis.chrome?.storage) {
     const pendingLabel=pendingJevAction==='stop'?'Stopping Jev…':pendingJevAction==='disconnect'?'Disconnecting Jev…'
       :pendingJevAction==='start'?'Starting Jev…':null;
     setText('recommendationTitle', pendingLabel ? pendingLabel
-      : recovering ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : 'No prediction');
+      : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : 'No prediction');
     const safety=providerStatus?.safety,latched=!!safety?.incidentId&&safety.state==='paused';
     const startLabel=latched?'Resume Jev after repair':'Start Jev recommendations';
     setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':recovering?'Recovering Jev…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
@@ -582,7 +583,7 @@ if (globalThis.chrome?.storage) {
     setText('estimateState', estimate ? `Last estimate · ${states.length?states.join(' · '):'current inputs match'} · ${estimate.inputAsOf}` : 'No original estimate available');
     setText('estimateQuote', estimate ? `${side} ${target?.quoteKind || 'unknown'} original quote ${target?.observedAt || 'time unknown'}: bid ${cents(target?.quoteBidCents)}, ask ${cents(target?.quoteAskCents)}; ${target?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
-    setText('jevControlStatus', jevControlError || (providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
+    setText('jevControlStatus', jevControlError || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled===false
       ? !pendingJevAction && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
         : 'Observations stopped locally. Jev stop is unconfirmed.'
@@ -590,7 +591,7 @@ if (globalThis.chrome?.storage) {
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
-      : `${recovering?'Paused — recovering':latched?'Auto-paused':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
+      : `${recovering&&!contextWaiting?'Paused — recovering':latched?'Auto-paused':contextWaiting?'Waiting for usable input':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', issued ? `Last forecast ${issued.inputAsOf} · ${ageLabel(issued.inputAsOf)}` : 'No successful forecast yet');
     setText('providerChecked', Number.isFinite(providerCheckedAt)
       ? `Session last checked ${new Date(providerCheckedAt).toISOString()}` : 'Session has not been verified');

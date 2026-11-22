@@ -6,6 +6,8 @@ const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
 const {createKeyCostStudy}=require('./key-cost-study.cjs');
+const {fitContextBudget}=require('./context-budget.cjs');
+const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
 
 function planningCosts(settings, estimate) {
   const decisionCosts={...settings.decisionCosts};
@@ -44,31 +46,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const facts=candidateFacts(packet);if(facts)packet.candidateFacts=facts;
     if(requireLive)packet={...packet,current:{...packet.current,usable:packet.current?.liveUsable===true,
       missing:packet.current?.liveMissing||packet.current?.missing||[]}};
-    if(packet.packetBudget){
-      packet.packetBudget={...packet.packetBudget};
-      for(let i=0;i<3;i++)packet.packetBudget.serializedBytes=Buffer.byteLength(JSON.stringify(packet));
-    }
-    if(Buffer.byteLength(JSON.stringify(packet))>49152){
-      packet=structuredClone(packet);
-      const dropped=packet.contextRetention={method:'drop-oldest-optional-history',droppedOldest:{}};
-      const groups=[['lastMinuteSamples',packet.priceHistory?.lastMinuteSamples],
-        ['hourMinuteBars',packet.priceHistory?.hourMinuteBars?.values],
-        ['fiveMinuteShortBars',packet.priceHistory?.fiveMinuteShortBars?.values]];
-      const bytes=()=>{if(packet.packetBudget)for(let i=0;i<3;i++)packet.packetBudget.serializedBytes=Buffer.byteLength(JSON.stringify(packet));
-        return Buffer.byteLength(JSON.stringify(packet));};
-      for(const [name,values] of groups){
-        while(Array.isArray(values)&&values.length&&bytes()>49152){
-          values.shift();dropped.droppedOldest[name]=(dropped.droppedOldest[name]||0)+1;
-          if(name==='lastMinuteSamples'){
-            const times=values.map(value=>value.observedAt).filter(Boolean).sort();
-            packet.priceHistory.lastMinuteCoverage={...packet.priceHistory.lastMinuteCoverage,
-              sampleCount:times.length,from:times[0]||null,to:times.at(-1)||null,complete:false};
-          }
-        }
-      }
-      if(bytes()>49152)throw Error('context budget exceeded');
-    }
-    return packet;
+    return fitContextBudget(packet);
   };
   let key = '';
   let keyEpoch=0;
@@ -93,6 +71,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
   }
   let lastForecast = null;
+  let contextFailure=null;
   let lastSafetyBlock=null;
   let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null,unknownBillingEvents=0;
   const keyCosts=createKeyCostStudy({now,readUsage:typeof usageFetchImpl==='function'?async()=>{
@@ -342,7 +321,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function status() {
     const safety=enforceSafety();
     let current = null;
-    try { current = readContext(settings); } catch {}
+    try { current = readContext(settings);contextFailure=null; } catch(error) { contextFailure=contextReason(error); }
     const sessionStatus = reconcileSession(current);
     const screenshot = screenshotStatus(current);
     const valid = running && ['running','requesting'].includes(state) && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
@@ -373,14 +352,20 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         sameRound,inputsMatch,termsMatch,expired,asOfEstimate:true,reasonCodes:[...new Set(reasonCodes)]},
       screenshot,
       incompleteScans:current?.incompleteScans || null,
-      contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null};
+      contextBytes:current ? Buffer.byteLength(JSON.stringify(current)) : null,
+      contextStatus:{status:current?'ready':'unavailable',reason:contextFailure}};
   }
   async function tick() {
     const safety=enforceSafety();reconcileSession(null);
     if (!running || !key) return {status:'not_started'};
     if(safety&&safety.ready!==true)return {status:'waiting_for_current_data'};
     if (busy) return {status:'busy'};
-    const packet = readContext(settings);
+    let packet;
+    try{packet=readContext(settings);contextFailure=null;}
+    catch(error){
+      contextFailure=contextReason(error);lastForecast=null;forecastRefreshPending=true;state='waiting_for_current_data';
+      return {status:'context_unavailable',reason:contextFailure};
+    }
     reconcileSession(packet);
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};

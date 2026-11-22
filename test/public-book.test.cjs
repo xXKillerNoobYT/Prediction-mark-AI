@@ -251,19 +251,24 @@ test('public book HTTP route enforces origin/header/body scope and never calls a
   const response=await fetch(url,{method:'POST',headers,body:JSON.stringify({sourceUrl:URL})});assert.equal(response.status,200);assert.equal((await response.json()).status,'fresh');assert.equal(calls,2);
 });
 
-for(const change of ['withdrawal','adverse_price','unchanged_heartbeat'])test('newer '+change+' cannot be lost behind hanging metadata and retry',async()=>{
- let warm=false,bookCalls=0;
+for(const change of ['withdrawal','adverse_price','unchanged_heartbeat'])test('newer '+change+' cannot be lost behind hanging metadata and retry',async t=>{
+ let warm=false,bookCalls=0,metadataCalls=0;
  const f=fixture({timeoutMs:80,fetchImpl:async url=>{
   if(!warm)return json(url.includes('/prediction-markets/')?metadata():book());
-  if(url.includes('/prediction-markets/'))return new Promise(()=>{});
+  if(url.includes('/prediction-markets/')){metadataCalls++;return new Promise(()=>{});}
   if(++bookCalls>1)return new Promise(()=>{});
   const value=book(T+900);
   if(change==='withdrawal')value.data[0].data.yes_bid_price=null;
   if(change==='adverse_price')value.data[0].data.yes_bid_price='0.41';
   return json(value);
  }});
- const before=await f.reader.read(URL);assert.equal(before.status,'fresh');warm=true;f.setNow(T+1000);
- const after=await f.reader.read(URL);assert.equal(after.reason,'request_timeout');
+ const before=await f.reader.read(URL);assert.equal(before.status,'fresh');
+ t.mock.timers.enable({apis:['setTimeout']});warm=true;f.setNow(T+1000);
+ const pending=f.reader.read(URL);await new Promise(setImmediate);
+ assert.equal(bookCalls,1);assert.equal(metadataCalls,1);
+ t.mock.timers.tick(40);await new Promise(setImmediate);
+ assert.equal(bookCalls,2);assert.equal(metadataCalls,2);
+ t.mock.timers.tick(40);const after=await pending;assert.equal(after.reason,'request_timeout');
  if(change==='unchanged_heartbeat'){
   assert.equal(after.status,'fresh');assert.deepEqual(after.records,before.records);
   assert.equal(after.records[1].value.updatedAt,iso(T-100));

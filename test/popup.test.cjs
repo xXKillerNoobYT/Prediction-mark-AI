@@ -684,6 +684,133 @@ function candidateFixture(side) {
     inputObservation:{...clean,spotContext:f.state.spot},inputFingerprint:PublicRecords.marketFingerprint(clean,f.state.spot),recommendation:rec});
   f.providerStatus.recommendation=rec;return f;
 }
+test('provider refresh updates prediction cards and gates through waiting, new forecasts and rollover',async()=>{
+  const fixture=candidateFixture('YES');
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
+  assert.equal(f.elements.get('yesMaximum').textContent,'57¢');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:00/);
+
+  f.setNow(fixture.now+1000);
+  f.updateProvider({state:'waiting_for_current_data',contextStatus:{status:'unavailable',reason:'context_budget_exceeded'},lastForecast:null,recommendation:null});
+  f.render();await f.flush();
+  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  for(const id of ['yesMinimum','yesRecommended','yesMaximum'])assert.equal(f.elements.get(id).textContent,'—');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.equal(f.elements.get('lastSuccess').textContent,'No successful forecast yet');
+
+  const at='2026-11-14T23:34:02.000Z',spot=spotObservation(at,'$63,810.00');
+  const fresh=PublicRecords.sanitizeObservation(pairedObservation({...fixture.state.observation,observedAt:at,
+    pairs:fixture.state.observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side==='YES'?{bid:50,ask:52}:{})}))}));
+  const recommendation={action:'BUY YES',side:'YES',strength:7};
+  const forecast={...fixture.providerStatus.lastForecast,strength:7,probabilityYes:.72,inputAsOf:at,expiresAt:'2026-11-14T23:34:32.000Z',
+    inputObservation:{...fresh,spotContext:spot},inputFingerprint:PublicRecords.marketFingerprint(fresh,spot),recommendation};
+  f.setNow(fixture.now+2000);
+  await f.setStorage({observation:fresh,spot});
+  f.updateProvider({state:'running',contextStatus:{status:'ready',reason:null},lastForecast:forecast,recommendation});f.render();await f.flush();
+  assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
+  assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:02/);
+  assert.match(f.elements.get('forecastDetails').textContent,/pYES 0\.72/);
+
+  const title='BTC 15 min · 6:45–7:00 PM EST',nextAt='2026-11-14T23:45:01.000Z';
+  const about=fresh.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
+    .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If ');
+  const terms=Market.parseAbout(about,title,null),next=PublicRecords.sanitizeObservation(pairedObservation({...fresh,title,terms,
+    window:terms.window,observedAt:nextAt,pairs:fresh.pairs.map(pair=>({...pair,observedAt:nextAt}))}));
+  f.setNow(Date.parse(nextAt));
+  await f.setStorage({observation:next,spot:spotObservation(nextAt),observationBinding:{collectorCommandId:f.state.collectorCommandId,
+    eventTabId:f.state.eventTabId,sourceUrl:next.sourceUrl,roundKey:next.roundKey}});
+  f.render();await f.flush();
+  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('yesRecommended').textContent,'—');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.equal(f.modelTicks(),0);
+  assert.equal(f.providerRequests.length,0);
+  assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT'].includes(message.event)),false);
+});
+
+test('a running Jev session waiting for context is labeled as waiting in the panel',async()=>{
+  const fixture=estimateFixture();
+  const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,state:'waiting_for_current_data',
+    contextStatus:{status:'unavailable',reason:'context_budget_exceeded'},lastForecast:null,recommendation:null}});
+  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for usable input');
+  assert.match(f.elements.get('jevStatus').textContent,/Waiting for usable input/);
+  assert.match(f.elements.get('jevControlStatus').textContent,/waiting for usable input/i);
+  assert.equal(f.modelTicks(),0);
+});
+
+test('retained source recovery keeps its recovering label when context is also unavailable',async()=>{
+  const fixture=estimateFixture();
+  const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,running:false,state:'waiting_for_data_recovery',
+    analysisResumePending:true,forecastRefreshPending:true,contextStatus:{status:'unavailable',reason:'context_unavailable'},lastForecast:null,
+    safety:{state:'paused',ready:false,incidentId:'synthetic-recovery',dataRecoveryEligible:true,resumeAvailable:false}}});
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Paused — recovering data');
+  assert.match(f.elements.get('jevStatus').textContent,/^Paused — recovering/);
+  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.modelTicks(),0);
+});
+
+test('real provider results reach the panel and resume after a blocked context without panel-driven calls',async()=>{
+  const {createHistory}=require('../companion/market-context.cjs');
+  const {createProviderSession}=require('../companion/provider-session.cjs');
+  const fixture=candidateFixture('YES'),history=createHistory(),requests=[];
+  let now=fixture.now,current=fixture.state.observation,spot=fixture.state.spot,blocked=false;
+  const ingest=()=>{
+    history.ingest({type:'observation',at:current.observedAt,evidenceReceivedAt:current.observedAt,observation:current});
+    history.ingest({type:'spot',at:spot.observedAt,evidenceReceivedAt:spot.observedAt,spot});
+  };
+  ingest();
+  const session=createProviderSession({now:()=>now,getEligibility:()=>({state:'none',hold:false}),
+    getContext:settings=>{if(blocked)throw Error('context budget exceeded');return history.packet(current,spot,now,settings);},
+    appendForecast:record=>history.ingest(record),fetchImpl:async(_url,options)=>{
+      requests.push(JSON.parse(options.body));
+      return new Response(JSON.stringify({model:'typesafe/jev-1.14',usage:{cost:.001,input_tokens:100},answers:{
+        action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
+        settlement_yes:{type:'noul',noul:requests.length===1?.64:.72},
+        strength:{type:'score',score:requests.length===1?7:6,confidence:.9,
+          probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===(requests.length===1?7:6)?1:0]))}}}));
+    }});
+  try{
+    session.configure({key:'offline-ui-flow-test-key',commandId:1});session.control({action:'start',commandId:2});
+    assert.equal((await session.tick()).status,'forecast_recorded');
+    const f=await harness({...fixture,panel:true,proposals:true,providerStatus:session.status(),privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+    assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+
+    blocked=true;now+=1000;assert.equal((await session.tick()).status,'context_unavailable');
+    f.setNow(now);f.updateProvider(session.status());f.render();await f.flush();
+    assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for usable input');
+    assert.equal(f.elements.get('strengthNumber').textContent,'—');
+    assert.equal(f.elements.get('yesMaximum').textContent,'—');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    assert.equal(requests.length,1);
+
+    blocked=false;now+=30000;const at=new Date(now).toISOString();
+    current=PublicRecords.sanitizeObservation(pairedObservation({...current,observedAt:at,
+      pairs:current.pairs.map(pair=>({...pair,observedAt:at,...(pair.side==='YES'?{bid:50,ask:52}:{})}))}));
+    spot=spotObservation(at,'$63,810.00');ingest();
+    assert.equal((await session.tick()).status,'forecast_recorded');
+    f.setNow(now);await f.setStorage({observation:current,spot});f.updatePrivate(privateFixture({now,state:{observation:current}}));
+    f.updateProvider(session.status());f.render();await f.flush();
+    assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+    assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
+    assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:31/);
+    assert.equal(requests.length,2);assert.equal(f.modelTicks(),0);assert.equal(f.providerRequests.length,0);
+    assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT'].includes(message.event)),false);
+  }finally{session.stop();}
+});
+
 test('model WAIT disables buy preparation and displays score separately from confidence',async()=>{
   const fixture=candidateFixture('YES');fixture.providerStatus.lastForecast.modelAction='WAIT';
   fixture.providerStatus.lastForecast.actionConfidence=.73;

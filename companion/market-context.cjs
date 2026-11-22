@@ -3,6 +3,7 @@
 const {sanitizeObservation, sanitizeSpot, snapshot,quoteStatuses} = require('../extension/public-records.js');
 const {quoteScenarios}=require('../extension/estimate.js');
 const {buildDecisionMath}=require('./decision-math.cjs');
+const {fitContextBudget}=require('./context-budget.cjs');
 
 function coverage(values, field = 'observedAt') {
   const times = values.map(value => value[field]).filter(Boolean).sort();
@@ -172,15 +173,11 @@ function createHistory() {
         requested:options.screenshotEnabled===true && incomplete>=threshold,
         reason:'Safe public-region capture not verified; no image captured or sent'},
     };
-    while (Buffer.byteLength(JSON.stringify(result)) > 48000 && result.priceHistory.lastMinuteSamples.length) {
-      result.priceHistory.lastMinuteSamples.shift();
-    }
     result.priceHistory.lastMinuteCoverage = coverage(result.priceHistory.lastMinuteSamples);
     result.packetBudget = {maxBytes:49152, serializedBytes:Buffer.byteLength(JSON.stringify(result)),
       targetTokenRange:[5000,10000], measuredTokens:null,
       note:'Useful-context target only; no padding or unmeasured token-count claim'};
-    if (Buffer.byteLength(JSON.stringify(result)) > 49152) throw Error('context budget exceeded');
-    return result;
+    return fitContextBudget(result);
   }
   return {ingest, packet};
 }
