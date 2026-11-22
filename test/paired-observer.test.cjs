@@ -52,7 +52,8 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   }
   const observation={sourceUrl:'https://robinhood.com/events/example',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
     sourceHealth:{lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'},observedAt:iso(0),roundKey:'test-round'};
-  const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
+  const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);},
+    async remove(keys){for(const key of Array.isArray(keys)?keys:[keys])delete state[key];}}},
     tabs:{async get(id){return tabMap.get(id);},async query(options){queries.push(options);return [...tabMap].map(([id,tab])=>({id,...tab}));},
       onUpdated:{addListener(fn){this.fire=fn;}},onReplaced:{addListener(fn){this.fire=fn;}},
       async reload(id){reloads.push(id);},async sendMessage(id,message){requests.push({id,message});
@@ -525,6 +526,48 @@ test('an event timeout releases fresh BTC before its retry finishes and late rep
   assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');
   f.setNow(now+3100);for(const p of pending)p.resolve(freshEvent(f.observation,p.message));await f.flush();
   assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.state.observation,undefined);
+});
+
+test('a pending early BTC write rolls back after session, tabs, navigation, cycle, disconnect, or freshness invalidation',async t=>{
+  for(const change of ['stop','session','event-tab','spot-tab','navigation','new-cycle','disconnect','stale','newer-spot'])await t.test(change,async()=>{
+    const deadlines=[];
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
+    const newerSpot={price:'$64,124.00',observedAt:iso(1600),lastReadAt:iso(1600),lastSourceUpdateAt:iso(1600),sourceStatus:'fresh'};
+    const set=f.chrome.storage.local.set;let release,blocked=false;
+    f.chrome.storage.local.set=value=>{
+      if(value.spot&&!blocked){blocked=true;return new Promise(resolve=>{release=async()=>{
+        await set(value);if(change==='newer-spot')f.state.spot=newerSpot;resolve();
+      };});}
+      return set(value);
+    };
+    f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();await f.flush();
+    assert.equal(typeof release,'function');
+    if(change==='stop')f.state.enabled=false;
+    if(change==='session')f.state.collectorCommandId++;
+    if(change==='event-tab')f.state.eventTabId=3;
+    if(change==='spot-tab')f.state.spotTabId=3;
+    if(change==='navigation')f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+    if(change==='new-cycle'){f.tick(2);await f.flush();}
+    if(change==='disconnect'){f.socket.close();await f.flush();}
+    if(change==='stale')f.setNow(now+5000);
+    await release();await f.flush();await f.flush();
+    assert.deepEqual(f.state.spot,change==='newer-spot'?newerSpot:undefined,change);assert.deepEqual(f.writes,[],change);
+    assert.equal(f.state.collectorReadyCommandId,null,change);
+  });
+});
+
+test('a hanging early BTC write cannot suppress the event retry or its timeout diagnostics',async()=>{
+  const deadlines=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
+  const set=f.chrome.storage.local.set;
+  f.chrome.storage.local.set=value=>value.spot?new Promise(()=>{}):set(value);
+  f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();await f.flush();
+  const eventAttempts=f.requests.filter(value=>value.id===1&&value.message.type==='capturePair').length;
+  f.setNow(now+4500);deadlines.find(value=>value.ms===4500).fn();await f.flush();
+  assert.equal(eventAttempts,2);assert.equal(f.socket.sent[0].status,'timeout');
+  assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');
+  assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');
+  assert.equal(f.writes.length,0);assert.equal(f.state.spot,undefined);
 });
 
 test('one timed-out BTC attempt retries within the same cycle and ignores its late first reply',async()=>{
