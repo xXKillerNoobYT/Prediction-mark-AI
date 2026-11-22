@@ -2,15 +2,24 @@
   'use strict';
   const clone=value=>JSON.parse(JSON.stringify(value));
   const active=state=>state==='running'||state==='starting';
+  const publicReasons=new Set(['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
+    'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
+    'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
+    'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain']);
+  const transport=safety=>safety?.observerInstanceId?'instance:'+safety.observerInstanceId
+    :safety?.observerGeneration?'generation:'+safety.observerGeneration:null;
+  const providerOff=value=>value?.running===false&&value.requestInFlight===false
+    &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
   const bindingKey=value=>value&&Number.isInteger(value.tabId)&&typeof value.documentId==='string'&&value.documentId
     &&typeof value.contractFingerprint==='string'&&value.contractFingerprint&&Number.isSafeInteger(value.collectorCommandId)
     ?JSON.stringify(['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].map(key=>value[key])):null;
   const defaults={maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-  function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>{},now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
+  function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false;
     let recoveryPending=false;
+    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null;
     let planningCosts=null;
     const cycles=new Map();
     function cycle(key){if(!cycles.has(key)){cycles.set(key,{entry:false,entryContracts:0,close:false,exitReserveCents:0,runningCostCharged:false});if(cycles.size>32)cycles.delete(cycles.keys().next().value);}return cycles.get(key);}
@@ -20,45 +29,78 @@
       const cost=Number.isFinite(end)?root.AutoPolicy.roundRunningCost(planningCosts?.runningCostEstimate,new Date(end-900000).toISOString(),now()):null;
       return exit!==null&&cost!==null&&limits.maxSpendCents-spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
     }
-    function expire(){const at=now();if((active(state)||recoveryPending)&&lastClock!==null&&at<lastClock)void stop('paused','clock_changed');
-      lastClock=at;if((active(state)||recoveryPending)&&deadline!==null&&at>=deadline)void stop('completed','countdown_complete');}
-    function status(){expire();return {state,mode,reason,recoveryPending,cycleLimit,remainingCycles,limits:clone(limits),spentCents,automatic:automatic.status()};}
-    async function stop(next='stopped',why='user_stopped'){
-      const token=++generation;state=next;reason=why;recoveryPending=false;automatic.disarm(why);if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
-      try{await Promise.all([controlProvider({action:'stop'}),pauseActions()]);}catch{if(token===generation){state='paused';reason='stop_unconfirmed';}}
+    function expire(){const at=now(),tracking=active(state)||recoveryPending||stopIntent!==null;
+      if(tracking&&lastClock!==null&&at<lastClock&&!stopIntent)void stop('paused','clock_changed');
+      lastClock=at;
+      if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
+      if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
+    function status(){expire();return {state,mode,reason,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
+      deadline:deadline===null?null:new Date(deadline).toISOString(),limits:clone(limits),spentCents,automatic:automatic.status()};}
+    function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
+      recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline};}
+    function confirmStop(intent,provider){
+      if(stopIntent!==intent||!intent.actionsPaused||!providerOff(provider))return false;
+      stopIntent=null;state=intent.next;reason=intent.why;return true;
+    }
+    function attemptStop(intent){
+      if(stopTask)return stopTask;
+      const task=(async()=>{
+        intent.attempts++;
+        const [provider,actions]=await Promise.allSettled([Promise.resolve().then(()=>controlProvider({action:'stop'})),Promise.resolve().then(pauseActions)]);
+        if(stopIntent===intent){if(actions.status==='fulfilled'&&actions.value===true)intent.actionsPaused=true;
+          if(provider.status==='fulfilled')confirmStop(intent,provider.value);}
+        return status();
+      })();
+      stopTask=task;task.finally(()=>{if(stopTask===task)stopTask=null;});return task;
+    }
+    function stop(next='stopped',why='user_stopped'){
+      ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
+      if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
+      const intent=stopIntent={next,why,attempts:0,actionsPaused:false};
+      // A newer Stop owns its own confirmation, even if an older request is still resolving.
+      return stopTask?stopTask.then(()=>stopIntent===intent?attemptStop(intent):status()):attemptStop(intent);
+    }
+    async function reconcileStop(){
+      if(stopTask)await stopTask;
+      const intent=stopIntent;if(!intent)return status();
+      try{const provider=await readProvider();if(confirmStop(intent,provider))return status();}catch{}
+      if(stopIntent===intent&&intent.attempts<2)return attemptStop(intent);
       return status();
     }
     function accept(provider){
       acquisitionWaiting=provider?.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId
         ||provider?.analysisResumePending===true||provider?.forecastRefreshPending===true;
       const session=provider?.analysisSession;
-      if(session?.phase==='completed'){void stop('completed','countdown_complete');return false;}
+      if(transportProof!==null&&transport(provider?.safety)!==transportProof||readRecovery&&transportProof===null){void stop('paused','session_changed');return false;}
+      if(session?.phase==='completed'&&session.anchorStart===anchor&&deadline!==null&&now()>=deadline){void stop('completed','countdown_complete');return false;}
       if(!provider?.running&&!provider?.analysisResumePending){void stop('paused',provider?.state==='not_connected'?'jev_not_connected':'jev_paused');return false;}
       if(session?.phase!=='active'||typeof session.anchorStart!=='string')return false;
       const start=Date.parse(session.anchorStart);
       if(!Number.isFinite(start)||start%900000!==0||now()<start){void stop('paused','countdown_unverified');return false;}
       if(anchor!==null&&anchor!==session.anchorStart){void stop('paused','session_changed');return false;}
-      anchor=session.anchorStart;deadline=cycleLimit===0?null:Date.parse(session.deadline);
-      if(cycleLimit>0&&(!Number.isFinite(deadline)||session.limit!==cycleLimit)){void stop('paused','countdown_unverified');return false;}
+      const end=cycleLimit===0?null:Date.parse(session.deadline),expected=cycleLimit===0?null:start+cycleLimit*900000;
+      if(session.limit!==cycleLimit||cycleLimit===0&&session.deadline!==null||end!==expected||deadline!==null&&deadline!==end){void stop('paused','countdown_unverified');return false;}
+      anchor=session.anchorStart;deadline=end;
+      if(transportProof===null&&!readRecovery&&provider.safety?.ready===true)transportProof=transport(provider.safety);
       remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((now()-start)/900000));
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
     function start(options){
       if(startTask&&state==='starting')return startTask;
-      if(recoveryPending)return Promise.resolve(status());
+      if(recoveryPending||stopIntent)return Promise.resolve(status());
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
       state='starting';reason=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
-      if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;}
+      if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;transportProof=null;readRecovery=false;}
       automatic.disarm('mode_changed');
       const valid=()=>token===generation;
       const task=(async()=>{
         try{
-          await pauseActions();if(!valid())return status();
           await ensureObservations(valid);if(!valid())return status();
+          if(await pauseActions()!==true)throw Error('workflow_pause_unconfirmed');if(!valid())return status();
           const before=await readProvider();if(!valid())return status();
           await configureProvider({...before.settings,roundLimit:cycleLimit});if(!valid())return status();
           let provider=before,startSent=false;const until=now()+10000;
@@ -98,22 +140,29 @@
       startTask=task;task.finally(()=>{if(startTask===task)startTask=null;});return task;
     }
     function refresh(){
-      expire();if(!active(state)&&!recoveryPending||state==='starting')return Promise.resolve(status());
+      expire();if(!active(state)&&!recoveryPending&&!stopIntent||state==='starting')return Promise.resolve(status());
       if(refreshTask)return refreshTask;const token=generation;
       const task=(async()=>{try{
-        const provider=await readProvider();if(token!==generation)return status();
+        if(stopIntent)return reconcileStop();
+        const before=now(),provider=await readProvider();if(token!==generation)return status();
+        if(now()<before){return stop('paused','clock_changed');}if(now()-before>=3000)throw Error('stale_status');
         if(!accept(provider))return status();
         const auto=automatic.status();
-        if(acquisitionWaiting){state='paused';recoveryPending=true;reason='source_recovery_wait';automatic.pauseRecovery?.();return status();}
+        if(provider.safety?.incidentId&&provider.safety.dataRecoveryEligible!==true)return stop('paused','source_or_safety_paused');
         if(mode==='auto'&&auto.state==='completed'&&auto.reason==='spending_limit_reached')return stop('completed','spending_limit_reached');
         if(mode==='auto'&&!['armed','submitting'].includes(auto.state)&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
+        if(acquisitionWaiting){state='paused';recoveryPending=true;reason='source_recovery_wait';automatic.pauseRecovery?.();return status();}
         if(mode==='auto'&&auto.recoveryPending){state='paused';recoveryPending=true;reason='source_recovery_wait';return status();}
         if(provider.safety?.ready!==true&&!provider.safety?.boundaryGrace&&!acquisitionWaiting)return stop('paused','source_or_safety_paused');
-        if(recoveryPending){state='running';recoveryPending=false;}
+        if(recoveryPending){state='running';recoveryPending=false;readRecovery=false;}
         reason=mode==='auto'&&auto.settlementWaiting===true?auto.reason:acquisitionWaiting?'source_recovery_wait'
           :provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
         return status();
-      }catch{if(token===generation)return stop('paused','workflow_status_unavailable');return status();}})();
+      }catch{if(token===generation){
+        automatic.pauseRecovery?.();const auto=automatic.status();
+        if(mode==='auto'&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
+        state='paused';recoveryPending=true;readRecovery=true;reason='workflow_status_unavailable';
+      }return status();}})();
       refreshTask=task;task.finally(()=>{if(refreshTask===task)refreshTask=null;});return task;
     }
     function check(proposal){
@@ -176,7 +225,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,refresh,status,check,reserve,observePrivate,cycleStatus,waitingForNextCycle};
+    return {start,stop,refresh,status,publicStatus,check,reserve,observePrivate,cycleStatus,waitingForNextCycle};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

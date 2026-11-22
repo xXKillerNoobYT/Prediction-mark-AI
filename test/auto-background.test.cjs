@@ -4,17 +4,18 @@ const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false}={}){
-  let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true;const writes=[];
+function rig({workflowWrites=false,settlement=false,heartbeat=false,coldStart=false,collectorGate=null}={}){
+  let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
   const state={enabled:true,jevRunning:true,safetyState:'healthy',eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observationBinding:{...binding,eventTabId:1},
     observation:{roundKey:'round',sourceUrl:binding.sourceUrl,window:{start:iso(T-60000),end:iso(T+840000)}},spot:{},orderSizing:{}};
+  if(coldStart)Object.assign(state,{enabled:false,eventTabId:null,spotTabId:null,collectorReadyCommandId:null,observationBinding:null});
   const account={binding,observedAt:iso(T),position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,
     pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}};
   const p={...binding,id:'decision',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryTradingNetCents:36,entryPlanningNetCents:34,quantity:1,limits:{recommendedCents:40},probability:.8,
     strength:8,scenarioEdgeCents:38,inputFingerprint:'input',inputAsOf:iso(T),expiresAt:iso(T+15000)};
-  const provider={configured:true,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
+  const provider={configured:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy',observerInstanceId:'worker-1'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
     deadline:iso(T+3540000),limit:4,elapsedWindows:1}};
   let proofReply=()=>({status:'unknown',reason:'settlement_pending'});const proofRequests=[];
   if(settlement){
@@ -34,17 +35,24 @@ function rig({workflowWrites=false,settlement=false}={}){
   }
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
   const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
-    tabs:{async get(){return {url:binding.sourceUrl};},async sendMessage(id,m){events.push(m);
+    tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl};},
+      async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
       if(m.event==='PREPARE')order={kind:'REVIEW_READY',review:{id:'review',verified:true,binding,action:p.action,side:p.side,quantity:1,
         limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff',preparedAt:iso(now)}};
       if(m.event==='COMMIT'){
         order={kind:'FILLED',result:{id:'synthetic-receipt-'+p.action,action:p.action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'}};
         account.position=p.action==='CLOSE'?{state:'none'}:{state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
       }
-      if(m.event==='PAUSE')order={kind:'PAUSED',reason:'user_pause'};
+      if(m.event==='PAUSE'){
+        if(pauseReply)return structuredClone(pauseReply);
+        order={kind:'PAUSED',reason:'user_pause'};
+        return {...reply(),status:{kind:'OFF',reason:'user_pause',generation:1}};
+      }
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
-  const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
+  let providerReadHook=null;const sockets=[];
+  class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
+  const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,setTimeout,clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
     Proposals:{build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
@@ -53,24 +61,27 @@ function rig({workflowWrites=false,settlement=false}={}){
       if(options.method){
         assert.equal(workflowWrites,true,'automatic inspection never writes to companion');
         const body=JSON.parse(options.body);writes.push({url,body});
+        if(url.endsWith('/collector')){if(collectorGate)await collectorGate;return new Response(JSON.stringify({status:'received'}));}
         if(url.endsWith('/provider/settings')){provider.settings=body;provider.analysisSession.limit=body.roundLimit;}
         else if(url.endsWith('/provider/control')){
-          provider.running=body.action!=='stop';
+          provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}
           if(body.action==='wait_next_cycle'){provider.state='waiting_for_next_cycle';provider.lastForecast=null;}
         }
         else throw Error('unexpected write route');
         return new Response(JSON.stringify(provider));
       }
-      if(url.endsWith('/provider/status')){providerReads++;return new Response(JSON.stringify(provider));}
+      if(url.endsWith('/provider/status')){providerReads++;if(providerReadHook)await providerReadHook();return new Response(JSON.stringify(provider));}
       if(url.endsWith('/entry')){entryReads++;return new Response(JSON.stringify({roundKey:state.observation.roundKey,state:'none',hold:false}));}
       throw Error('unexpected route');
     }});
   vm.runInContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),context);
+  if(heartbeat)vm.runInContext('collectPaired=async()=>({status:"received",diagnostics:{pairStatus:"paired"}})',context);
   const limits={maxSpendCents:200,maxContracts:2,maxOrders:2,minRating:7,roundLimit:4,runningCostCentsPerOrder:1};
   const invoke=(message,sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'})=>new Promise(resolve=>{
     if(!listener(message,sender,resolve))resolve(null);
   });
-  return {invoke,limits,events,writes,provider,account,state,quotes,automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
+  return {invoke,limits,events,writes,provider,account,state,quotes,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
+    health:()=>vm.runInContext('workflow.publicStatus()',context),sockets,automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
       observedAt:iso(now),resolutionTime:identity.window.end,settlementTime:identity.window.end,value:'100.00',winner:'YES',source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'}};},
     nextCycle:()=>{now=T+840000;Object.assign(binding,{roundKey:'next-round'});account.observedAt=iso(now);account.position={state:'none'};
@@ -180,6 +191,94 @@ test('only trusted explicit workflow start starts Jev and manual mode never arms
   assert.equal(r.writes.at(-1).body.newSession,true);
   await r.invoke({type:'WORKFLOW_STOP'});assert.equal(r.state.enabled,true);assert.equal(r.writes.at(-1).body.action,'stop');
   assert.ok(r.writes.at(-1).body.commandId>r.writes.at(-2).body.commandId);
+});
+
+test('real background Auto recovers a status-read pause only through its existing private/order checks',async()=>{
+  for(const uncertain of [false,true]){
+    const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});
+    const before=await r.invoke({type:'WORKFLOW_STATUS'}),writes=r.writes.length;
+    r.readHook(()=>{throw Error('PRIVATE_CANARY');});assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).recoveryPending,true);
+    assert.equal(r.writes.length,writes,'a failed read does not Stop the companion');
+    r.readHook(null);if(uncertain)r.account.orders.submissionPendingQuantity=1;
+    await r.tick();const after=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(after.recoveryPending,false);assert.equal(after.deadline,before.deadline);assert.deepEqual(after.limits,before.limits);
+    assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
+    assert.equal(r.events.filter(v=>v.event==='COMMIT').length,uncertain?0:1);
+    assert.equal(after.state,uncertain?'paused':'running');assert.equal(r.status().state,uncertain?'disarmed':'armed');
+  }
+});
+
+test('heartbeat carries public workflow state without financial details and cannot enrich provider requests',async()=>{
+  const r=rig({workflowWrites:true,heartbeat:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
+  const socket=r.sockets[0];socket.onmessage({data:JSON.stringify({type:'collect',generation:'cycle-1',cycleId:1,at:iso(T),jevRunning:true,safety:r.provider.safety})});
+  for(let n=0;n<20&&!socket.sent.length;n++)await new Promise(setImmediate);
+  assert.equal(socket.sent.length,1);const health=socket.sent[0].diagnostics.workflow;
+  assert.equal(health.mode,'manual');assert.equal(health.state,'running');assert.equal(health.cycleLimit,4);assert.equal(health.remainingCycles,4);
+  assert.deepEqual(Object.keys(health).sort(),['cycleLimit','deadline','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
+  assert.equal(Object.hasOwn(health,'limits'),false);assert.equal(Object.hasOwn(health,'automatic'),false);assert.equal(Object.hasOwn(health,'spentCents'),false);
+  assert.ok(r.writes.every(v=>!Object.hasOwn(v.body,'workflow')));assert.ok(Buffer.byteLength(JSON.stringify(socket.sent[0]))<1024);
+});
+
+test('workflow Stop requires affirmative native preparation Pause and blocks restart on unknown or malformed ACKs',async()=>{
+  const good={kind:'OFF',reason:'user_pause',generation:1};
+  for(const reply of [
+    {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN'}},
+    {},{status:{kind:'OFF'}},{status:{...good,reason:'request_timeout'}},{status:{...good,generation:-1}},
+    {status:{...good,generation:'PRIVATE_CANARY'}},{status:good,order:{kind:'REVIEW_READY'}},
+    {status:good,order:{kind:'UNKNOWN',reason:'user_pause',paused:true}},
+    {status:good,order:{kind:'SUBMITTING',reason:'user_pause',paused:true}},
+  ]){
+    const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
+    r.pauseReply(reply);const stopped=await r.invoke({type:'WORKFLOW_STOP'});
+    assert.equal(r.provider.running,false);assert.equal(r.provider.requestInFlight,false);
+    assert.equal(r.provider.analysisResumePending,false);assert.equal(r.provider.forecastRefreshPending,false);
+    assert.equal(stopped.state,'paused');assert.equal(stopped.reason,'stop_unconfirmed');assert.equal(stopped.stopPending,true);
+    const starts=r.writes.filter(v=>v.body.action==='start').length;
+    const restarting=await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});
+    assert.equal(restarting.stopPending,true);assert.equal(r.writes.filter(v=>v.body.action==='start').length,starts);
+    await r.invoke({type:'WORKFLOW_STATUS'});await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2,'bad Pause never replenishes the Stop retry budget');
+    assert.equal(r.status().state,'disarmed');assert.equal(r.events.some(v=>['PREPARE','COMMIT','PREPARE_CANCEL'].includes(v.event)),false);
+    r.pauseReply({status:{kind:'PAUSED',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
+    assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).state,'stopped','explicit retry can obtain affirmative Pause');
+    assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  }
+});
+
+test('OFF and already-PAUSED native preparation ACKs confirm Stop while known broker orders remain uncanceled',async()=>{
+  for(const kind of ['OFF','PAUSED'])for(const orderKind of ['PAUSED','PENDING','PARTIALLY_FILLED']){
+    const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
+    const pending=orderKind!=='PAUSED';
+    r.account.orders.pendingEntryQuantity=pending?1:0;
+    r.order({kind:orderKind,reason:null});await r.invoke({type:'privateTicket',event:'READ'});
+    r.pauseReply({status:{kind,reason:'user_pause',generation:2},order:{kind:orderKind,reason:'user_pause',...(pending?{paused:true}:{})}});
+    const stopped=await r.invoke({type:'WORKFLOW_STOP'});
+    assert.equal(stopped.state,'stopped');assert.equal(stopped.stopPending,false);assert.equal(stopped.recoveryPending,false);
+    assert.equal(r.account.orders.pendingEntryQuantity,pending?1:0,'stopping preparations does not cancel a broker order');
+    assert.equal(r.retained()[0].order.kind,orderKind);assert.equal(r.events.some(v=>['COMMIT','PREPARE_CANCEL'].includes(v.event)),false);
+  }
+});
+
+test('one cold Manual Start establishes owned observations before requiring affirmative native Pause and starting Jev',async()=>{
+  const r=rig({workflowWrites:true,coldStart:true});r.provider.running=false;r.provider.state='configured_stopped';
+  assert.equal(r.state.eventTabId,null);assert.equal(r.state.enabled,false);
+  const started=await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(started.state,'running');assert.equal(started.mode,'manual');assert.equal(r.state.enabled,true);
+  assert.equal(r.state.eventTabId,1);assert.equal(r.state.spotTabId,2);
+  assert.equal(r.writes[0].url,'http://127.0.0.1:8765/collector');assert.equal(r.writes[0].body.active,true);
+  assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
+  assert.equal(r.events.some(v=>['PREPARE','COMMIT'].includes(v.event)),false);assert.equal(r.status().state,'disarmed');
+});
+
+test('Stop during deferred observation setup prevents a late provider Start or automatic arm',async()=>{
+  let release;const gate=new Promise(resolve=>release=resolve),r=rig({workflowWrites:true,coldStart:true,collectorGate:gate});
+  r.provider.running=false;r.provider.state='configured_stopped';
+  const starting=r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});
+  while(!r.writes.some(v=>v.url.endsWith('/collector')))await new Promise(setImmediate);
+  assert.equal(r.state.eventTabId,1);assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).state,'stopped');
+  release();assert.equal((await starting).state,'stopped');assert.equal(r.writes.filter(v=>v.body.action==='start').length,0);
+  assert.equal(r.events.some(v=>['ARM','PREPARE','COMMIT'].includes(v.event)),false);assert.equal(r.status().state,'disarmed');
+  assert.equal(r.state.enabled,false,'a late collector response cannot finish the canceled activation');
 });
 test('a manual workflow submit consumes one cycle entry and stopped workflow rejects new preparations',async()=>{
   const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});

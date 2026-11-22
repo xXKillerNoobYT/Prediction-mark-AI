@@ -130,6 +130,15 @@ async function workflowProvider(){
   const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
   if(!response.ok)throw Error('provider_unavailable');return response.json();
 }
+async function pauseWorkflowActions(){
+  const value=await automaticRequest('PAUSE'),status=value?.status,order=value?.order;
+  // This acknowledges pausing native preparations, never cancellation of broker orders.
+  if(!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
+    ||!Number.isSafeInteger(status.generation)||status.generation<0
+    ||order&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
+      ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true)))throw Error('workflow_pause_unconfirmed');
+  return true;
+}
 async function ensureWorkflowObservations(valid){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
   if(!valid())return;
@@ -152,7 +161,7 @@ async function ensureWorkflowObservations(valid){
 }
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
-  ensureObservations:ensureWorkflowObservations,pauseActions:()=>automaticRequest('PAUSE'),
+  ensureObservations:ensureWorkflowObservations,pauseActions:pauseWorkflowActions,
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
@@ -795,7 +804,7 @@ function connectObserver(){
       const automatic=autoSession?.status()?.state;
       const automaticState=['disarmed','armed','submitting','paused','completed'].includes(automatic)?automatic:null;
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status,
-        diagnostics:{...result.diagnostics,automaticState}}));
+        diagnostics:{...result.diagnostics,automaticState,...(workflow?{workflow:workflow.publicStatus()}: {})}}));
       if(epoch===connectionEpoch)await workflow?.refresh();
       if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true
         &&(autoSession?.status().state==='armed'||autoSession?.status().recoveryPending))void autoSession.tick();
@@ -849,6 +858,7 @@ function requestPrivate(message){
         const prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.reason==='previous_document_submission_unresolved')return {order:prior.order,status:{kind:'UNKNOWN',reason:prior.order.reason}};
         if(message.event==='PREPARE'){
+          await workflow?.refresh();
           const failure=workflow?.check(message.proposal);if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
         }
       }

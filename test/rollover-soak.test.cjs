@@ -220,12 +220,24 @@ test('frame preserves original source/capture times and HTTP receipt offset with
   assert.equal(value.httpClockOffsetMs,-995);assert.equal(value.httpClockUncertaintyMs,1005);
   assert.equal(JSON.stringify(value).includes(privateMarker),false);
   assert.deepEqual(value.lastReceipt,{at:iso(now),cycleId:2,status:'incomplete',diagnostics:{
-    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete',automaticState:null,
+    eventResult:'captured',spotResult:'timeout',eventSource:'fresh',spotSource:null,pairStatus:'incomplete',automaticState:null,workflow:null,
     networkMs:null,refreshMs:null,eventCaptureMs:null,spotCaptureMs:null,eventAttempts:null,spotAttempts:null,retryRole:null,rereadRole:null}});
   s.observerConnection.lastReceipt.diagnostics.automaticState='disarmed';
   assert.equal(frame(s,now-10,now).lastReceipt.diagnostics.automaticState,'disarmed');
   s.observedAt='1 Jan 2026 ('+privateMarker+')';
   assert.equal(frame(s,now-10,now).eventAt,null,'date comments cannot carry private text into logs');
+});
+
+test('workflow receipt whitelist retains only public controller health and marks missing data unknown',()=>{
+  const now=BASE+50000,s=snapshot(now),marker='PRIVATE_FIXTURE_DO_NOT_COPY';
+  s.observerConnection.lastReceipt={at:iso(now),cycleId:2,status:'received',diagnostics:{workflow:{
+    state:'paused',mode:'manual',reason:'stop_unconfirmed',recoveryPending:false,stopPending:true,cycleLimit:5,remainingCycles:4,
+    deadline:iso(BASE+5*QUARTER),positions:marker,orders:marker,spentCents:10,key:marker}}};
+  const health=frame(s,now-10,now).lastReceipt.diagnostics.workflow;
+  assert.deepEqual(health,{state:'paused',mode:'manual',reason:'stop_unconfirmed',recoveryPending:false,stopPending:true,
+    cycleLimit:5,remainingCycles:4,deadline:iso(BASE+5*QUARTER)});
+  assert.equal(JSON.stringify(health).includes(marker),false);assert.equal(Object.hasOwn(health,'spentCents'),false);
+  delete s.observerConnection.lastReceipt.diagnostics.workflow;assert.equal(frame(s,now-10,now).lastReceipt.diagnostics.workflow,null);
 });
 test('sampled timing diagnostics retain observed delays but reject arbitrary or unbounded values',()=>{
   const now=BASE+50000,s=snapshot(now);
