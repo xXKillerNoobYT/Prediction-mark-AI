@@ -90,7 +90,13 @@ async function harness(options = {}) {
           if(options.failedAutomaticDisarm)throw Error('fixture disarm unavailable');
           automaticStatus={...automaticStatus,state:'disarmed',reason:'user_disarmed',canArm:true};return automaticStatus;
         }
+        if(message.type==='captureFallback'){
+          if(options.captureGate)await options.captureGate.promise;
+          return {status:'received'};
+        }
         if(message.type==='privateTicket'&&options.privateSnapshot){
+          const readSnapshot=message.event==='READ'?options.privateSnapshot:null;
+          if(message.event==='READ'&&options.readGate)await options.readGate.promise;
           if(message.event==='PAUSE'){privatePhase='PAUSED';privateOrder={kind:'PAUSED'};}
           if(message.event==='PREPARE') {
             privateOrder={kind:'REVIEW_READY',review:{id:'fixture-review',action:message.proposal.action,side:message.proposal.side,
@@ -102,7 +108,7 @@ async function harness(options = {}) {
             if(options.commitGate)await options.commitGate.promise;
             privateOrder=options.commitOutcome||{kind:'SUBMITTED',reason:'order_pending'};
           }
-          return {snapshot:options.privateSnapshot,status:{kind:privatePhase},order:privateOrder};
+          return {snapshot:readSnapshot||options.privateSnapshot,status:{kind:privatePhase},order:privateOrder};
         }
         return {status:'requested'};
       }},
@@ -159,8 +165,15 @@ async function harness(options = {}) {
       if (command.active && options.startGate) await options.startGate.promise;
       return new Response(JSON.stringify({status:'received'}));
     }
-    if (url.endsWith('/provider/status')) {if(options.offlineProvider)throw Error('fixture offline');return new Response(JSON.stringify(mockProvider));}
-    if (url.endsWith('/entry')) return new Response(JSON.stringify(options.entryStatus || {state:'none',hold:false}));
+    if (url.endsWith('/provider/status')) {
+      if(options.offlineProvider)throw Error('fixture offline');
+      if(options.providerStatusGate)await options.providerStatusGate.promise;
+      return new Response(JSON.stringify(mockProvider));
+    }
+    if (url.endsWith('/entry')) {
+      if(options.entryGate)await options.entryGate.promise;
+      return new Response(JSON.stringify(options.entryStatus || {state:'none',hold:false}));
+    }
     if(url.endsWith('/safety/issue')){providerRequests.push({url,body:JSON.parse(config.body)});return new Response('{}');}
     if (url.includes('/provider/')) {
       const body=JSON.parse(config.body);providerRequests.push({url,body});
@@ -684,6 +697,135 @@ function candidateFixture(side) {
     inputObservation:{...clean,spotContext:f.state.spot},inputFingerprint:PublicRecords.marketFingerprint(clean,f.state.spot),recommendation:rec});
   f.providerStatus.recommendation=rec;return f;
 }
+async function advancePublicCandidate(f,fixture,at,{strength=7,bid=50,observation=fixture.state.observation,commandId=f.state.collectorCommandId}={}){
+  const spot=spotObservation(at,'$63,810.00'),current=PublicRecords.sanitizeObservation(pairedObservation({...observation,observedAt:at,
+    pairs:observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side==='YES'?{bid,ask:bid+2}:{})}))}));
+  const recommendation={action:'BUY YES',side:'YES',strength};
+  const lastForecast={...fixture.providerStatus.lastForecast,strength,probabilityYes:.72,inputAsOf:at,expiresAt:new Date(Date.parse(at)+30000).toISOString(),
+    roundKey:current.roundKey,contractFingerprint:PublicRecords.contractFingerprint(current),inputObservation:{...current,spotContext:spot},
+    inputFingerprint:PublicRecords.marketFingerprint(current,spot),recommendation};
+  f.setNow(Date.parse(at));
+  await f.setStorage({observation:current,spot,collectorCommandId:commandId,collectorReadyCommandId:commandId,
+    observationBinding:{collectorCommandId:commandId,eventTabId:f.state.eventTabId,sourceUrl:current.sourceUrl,roundKey:current.roundKey}});
+  f.updateProvider({lastForecast,recommendation});f.render();await f.flush();
+  return current;
+}
+function assertPassivePanel(f){
+  assert.equal(f.modelTicks(),0);assert.equal(f.providerRequests.length,0);
+  assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT','UPDATE'].includes(message.event)),false);
+}
+test('delayed private READ leaves each public forecast refresh live through the three-second timeout',async()=>{
+  const fixture=candidateFixture('YES'),readGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),readGate,workflowStatus:{limits:{minRating:1}}});
+  f.render();await f.flush();const initialReads=f.snapshotReads.length;
+  assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
+  for(let second=1;second<=3;second++){
+    const at=new Date(fixture.now+second*1000).toISOString();
+    await advancePublicCandidate(f,fixture,at,{strength:6+second,bid:49+second});
+    assert.equal(f.snapshotReads.length,initialReads+second,'public status refresh must not wait for the private READ');
+    assert.equal(f.elements.get('strengthNumber').textContent,`${6+second}/10`);
+    assert.equal(f.elements.get('yesRecommended').textContent,`${49+second}¢`);
+    assert.match(f.elements.get('lastSuccess').textContent,new RegExp(at.replace('.000Z','')));
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true,'pending private verification still blocks actions');
+    assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1,'coalesce private reads while one is pending');
+  }
+  assert.equal(f.fireTimeout(3000),true);await f.flush();
+  assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN.*ticket timeout stop unconfirmed/);
+  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  readGate.resolve();await f.flush();
+  assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN/,'a response after timeout cannot restore private authority');
+  assertPassivePanel(f);
+});
+test('delayed private READ resolution preserves the latest forecast without overlapping reads or submitting',async()=>{
+  const fixture=candidateFixture('YES'),readGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),readGate,workflowStatus:{limits:{minRating:1}}});
+  f.render();await f.flush();
+  await advancePublicCandidate(f,fixture,'2026-11-14T23:34:01.000Z');
+  await advancePublicCandidate(f,fixture,'2026-11-14T23:34:02.000Z',{strength:9,bid:51});
+  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'51¢');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
+  readGate.resolve();await f.flush();
+  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'51¢');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false,'a resolved current private read can restore an eligible manual action');
+  assert.equal(f.fireTimeout(3000),false);
+  assertPassivePanel(f);
+});
+test('public polling stays fresh when a private READ resolves within its timeout after slower public requests',async()=>{
+  const fixture=candidateFixture('YES'),readGate=deferred(),providerStatusGate=deferred(),entryGate=deferred();
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),readGate,workflowStatus:{limits:{minRating:1}}};
+  const f=await harness(options),initialReads=f.snapshotReads.length;
+  options.providerStatusGate=providerStatusGate;options.entryGate=entryGate;
+  f.render();await f.flush();assert.equal(f.snapshotReads.length,initialReads+1);
+  f.setNow(fixture.now+1000);providerStatusGate.resolve();await f.flush();
+  assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,0);
+  f.setNow(fixture.now+1500);entryGate.resolve();await f.flush();
+  assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
+  for(let second=2;second<=4;second++){
+    await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
+    assert.equal(f.snapshotReads.length,initialReads+second,'a READ pending for less than three seconds cannot starve public polling');
+    assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+    assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  }
+  f.setNow(fixture.now+4200);readGate.resolve();await f.flush();
+  assert.equal(f.fireTimeout(3000),false,'the READ resolved after 2700ms, before its production timeout');
+  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assertPassivePanel(f);
+});
+test('a pending public capture cannot hold the panel status refresh lock or duplicate captures',async()=>{
+  const fixture=candidateFixture('YES'),captureGate=deferred();
+  fixture.providerStatus.settings={screenshotEnabled:true};fixture.providerStatus.screenshot={requested:true,available:false};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),captureGate});
+  f.render();await f.flush();const initialReads=f.snapshotReads.length;
+  assert.equal(f.panelMessages.filter(message=>message.type==='captureFallback').length,1);
+  for(let second=1;second<=3;second++){
+    await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
+    assert.equal(f.snapshotReads.length,initialReads+second,'an unresolved optional capture cannot starve public polling');
+    assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+    assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+    assert.equal(f.panelMessages.filter(message=>message.type==='captureFallback').length,1);
+  }
+  captureGate.resolve();await f.flush();
+  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assertPassivePanel(f);
+});
+test('late private READ after Stop cannot restore the stopped run or authorize actions',async()=>{
+  const fixture=candidateFixture('YES'),readGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),readGate,workflowStatus:{limits:{minRating:1}}});
+  f.render();await f.flush();await f.click('workflowStop');
+  await advancePublicCandidate(f,fixture,'2026-11-14T23:34:01.000Z');
+  readGate.resolve();await f.flush();
+  assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);
+  assert.match(f.elements.get('positionStatus').textContent,/position or relevant order state unknown/);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.equal(f.panelMessages.filter(message=>message.type==='WORKFLOW_START').length,0);
+  assertPassivePanel(f);
+});
+for(const change of ['collector command','market rollover'])test(`late private READ from the previous ${change} cannot authorize the current forecast`,async()=>{
+  const fixture=candidateFixture('YES'),readGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),readGate,workflowStatus:{limits:{minRating:1}}});
+  f.render();await f.flush();let observation=fixture.state.observation,at='2026-11-14T23:34:01.000Z',commandId=2;
+  if(change==='market rollover'){
+    const title='BTC 15 min · 6:45–7:00 PM EST',about=observation.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
+      .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If ');
+    const terms=Market.parseAbout(about,title,null);observation={...observation,title,terms,window:terms.window};
+    at='2026-11-14T23:45:01.000Z';commandId=1;
+  }
+  await advancePublicCandidate(f,fixture,at,{observation,commandId});
+  assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+  assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
+  readGate.resolve();await f.flush();
+  assert.match(f.elements.get('positionStatus').textContent,/position or relevant order state unknown/);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assertPassivePanel(f);
+});
 test('provider refresh updates prediction cards and gates through waiting, new forecasts and rollover',async()=>{
   const fixture=candidateFixture('YES');
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});

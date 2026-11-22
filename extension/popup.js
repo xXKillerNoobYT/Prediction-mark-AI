@@ -803,12 +803,12 @@ if (globalThis.chrome?.storage) {
       if (!stopRequested && currentMarketReady() && providerStatus?.running && providerStatus.settings?.screenshotEnabled
         && providerStatus.screenshot?.requested && !providerStatus.screenshot.available && !providerBusy) {
         providerBusy=true;
-        try {
-          const capture=await chrome.runtime.sendMessage({type:'captureFallback'});
+        void chrome.runtime.sendMessage({type:'captureFallback'}).then(capture=>{
           captureStatus=capture?.status==='received'?'Public About image accepted for this session.':`Capture unavailable: ${capture?.reason||'verified region missing'}.`;
-        } finally {providerBusy=false;}
+        }).catch(()=>{panelBridgeWarning='Status refresh unavailable.';}).finally(()=>{providerBusy=false;});
       }
-      await refreshPrivateTicket();
+      // Private verification has its own busy/generation guards and must not delay public refreshes.
+      void refreshPrivateTicket().catch(()=>{panelBridgeWarning='Status refresh unavailable.';});
     } catch {panelBridgeWarning='Status refresh unavailable.';}
     finally {panelBusy=false;}
   }
