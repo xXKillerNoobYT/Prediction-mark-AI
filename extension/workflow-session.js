@@ -48,6 +48,8 @@
     function start(options){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending)return Promise.resolve(status());
+      // The panel's Start button only starts a stopped run; switching an active run needs Stop first (#28).
+      if(options?.requireStopped===true&&(state==='running'||state==='starting'))return Promise.resolve({...status(),reason:'run_already_active'});
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;

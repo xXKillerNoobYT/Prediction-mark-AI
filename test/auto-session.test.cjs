@@ -342,13 +342,13 @@ function restingFixture(){
 function withClock(f){let at=BASE;const advance=f.advance;f.advance=ms=>{at+=ms;advance(ms);f.context.privateReply.snapshot.observedAt=new Date(at).toISOString();return at;};f.now=()=>at;return f;}
 
 test('an expired zero-fill entry keeps Unlimited Auto armed, refunds unspent money and frees the slot for a new entry',async()=>{
-  const f=fixture();f.context.roundLimit=0;f.context.sessionDeadline=null;
+  const f=withClock(fixture());f.context.roundLimit=0;f.context.sessionDeadline=null;
   f.commit(()=>{f.context.privateReply.order={kind:'EXPIRED',result:{id:'native',status:'EXPIRED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
   await f.engine.arm({...LIMITS,roundLimit:0});await f.engine.tick();
   assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'order_expired');assert.deepEqual(f.issues,[]);
   assert.equal(f.engine.status().progress.spentCents,2,'only the cycle running cost stays charged');
   assert.equal(f.engine.status().cycle.entryAttempted,false);
-  f.commit(null);f.context.privateReply.order={kind:'IDLE'};f.proposal.id='second-chance';await f.engine.tick();
+  f.commit(null);f.context.privateReply.order={kind:'IDLE'};f.proposal.id='second-chance';f.advance(10000);await f.engine.tick();
   assert.equal(f.commits().length,2);assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().progress.spentCents,90);
 });
 test('a stale private read waits without ending the run and trades once fresh evidence returns',async()=>{
@@ -416,7 +416,7 @@ test('a close that is not submitted or expires unfilled can be retried in the sa
   f.commit(()=>{f.context.privateReply.order={kind:'EXPIRED',result:{id:'c2',status:'EXPIRED',side:'YES',action:'CLOSE',quantity:1,limitCents:60,filledQuantity:0}};return structuredClone(f.context.privateReply);});
   f.advance(10000);f.proposal.id='close-2';await f.engine.tick();assert.equal(f.engine.status().reason,'order_expired');
   assert.equal(f.engine.status().cycle.closeAttempted,false);
-  f.context.privateReply.order={kind:'IDLE'};f.proposal.id='close-3';await f.engine.tick();
+  f.context.privateReply.order={kind:'IDLE'};f.proposal.id='close-3';f.advance(10000);await f.engine.tick();
   assert.equal(f.commits().length,4,'entry plus three close attempts');assert.equal(f.engine.status().cycle.closeRetries,3);
   f.context.privateReply.order={kind:'IDLE'};f.proposal.id='close-4';f.advance(10000);await f.engine.tick();
   assert.equal(f.commits().length,4,'failed attempts per quarter stay bounded');
@@ -426,4 +426,66 @@ test('successful Buy more entries are not limited by the failed-attempt cap',asy
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   for(let i=2;i<=5;i++){f.proposal.id='add-'+i;f.proposal.action='BUY_MORE';await f.engine.tick();}
   assert.equal(f.commits().length,5);assert.equal(f.engine.status().cycle.entryContracts,5);
+});
+
+test('entry review misses never delay an exit: a close still commits after three Buy more misses',async()=>{
+  const f=withClock(fixture());f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:5});await f.engine.tick();
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  f.pause(()=>{f.context.privateReply.order={kind:'PAUSED'};});
+  let changeNext=false;f.prepare(()=>{changeNext=true;});f.read(()=>{if(changeNext){changeNext=false;f.context.proposals[0].strength=8;}});
+  for(let i=0;i<3;i++){Object.assign(f.proposal,{id:'more-'+i,action:'BUY_MORE',strength:9});await f.engine.tick();f.advance(10000);}
+  assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'proposal_changed');
+  f.prepare(null);f.read(null);
+  Object.assign(f.proposal,{id:'exit',action:'CLOSE',probability:.1,scenarioEdgeCents:48,strength:9,limits:{recommendedCents:60},expiresAt:new Date(f.now()+15000).toISOString()});
+  await f.engine.tick();assert.equal(f.commits().length,2,'the close is not blocked by the entry lockout');
+});
+test('a rejected order waits for the cooldown before its retry',async()=>{
+  const f=withClock(fixture());
+  f.commit(()=>{f.context.privateReply.order={kind:'REJECTED',result:{id:'r',status:'REJECTED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.engine.status().reason,'order_rejected');
+  f.context.privateReply.order={kind:'IDLE'};f.proposal.id='retry';await f.engine.tick();
+  assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'retry_cooldown');
+  f.advance(10000);await f.engine.tick();assert.equal(f.commits().length,2);
+});
+test('#16 acceptance: an Unlimited run survives an expired order in Q1 and a stale read in Q2, then trades in Q3 and Q4',async()=>{
+  const f=withClock(fixture());f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
+  const quarter=n=>{const start=BASE-60000+n*900000,at=start+60000;f.advance(at-f.now());
+    Object.assign(f.context,{roundKey:'q'+n,roundEnd:new Date(start+900000).toISOString(),elapsedRounds:n+1,
+      runningCostEstimate:{status:'assumed',value:2,roundStart:new Date(start).toISOString(),asOf:new Date(start).toISOString()}});
+    f.context.privateReply.snapshot.binding.roundKey='q'+n;f.context.privateReply.snapshot.position={state:'none'};f.context.privateReply.order={kind:'IDLE'};
+    Object.assign(f.proposal,{id:'entry-q'+n,roundKey:'q'+n,inputAsOf:new Date(at).toISOString(),expiresAt:new Date(at+30000).toISOString()});};
+  quarter(0);f.commit(()=>{f.context.privateReply.order={kind:'EXPIRED',result:{id:'x',status:'EXPIRED',side:'YES',action:'BUY',quantity:1,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
+  await f.engine.arm({...LIMITS,roundLimit:0});await f.engine.tick();
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'order_expired');f.commit(null);
+  quarter(1);f.context.privateReply.snapshot.observedAt=new Date(f.now()-6000).toISOString();await f.engine.tick();
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'private_data_stale');
+  for(const n of [2,3]){quarter(n);await f.engine.tick();f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};}
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.commits().length,3,'Q1 attempt plus Q3 and Q4 entries');
+  assert.deepEqual(f.issues,[]);
+});
+test('the real order controller cancels a resting order, including a retry after an unclicked cancel',async()=>{
+  const OrderController=require('../extension/order-controller.js');
+  const f=withClock(restingFixture());const binding=f.context.privateReply.snapshot.binding;let clicks=0;
+  const item={id:'native',action:'BUY',status:'PENDING',quantity:2,filledQuantity:0,remainingQuantity:2,side:'YES',limitCents:40,roundKey:'round-1'};
+  const account=()=>({binding:structuredClone(binding),contractFingerprint:binding.contractFingerprint,observedAt:new Date(f.now()).toISOString(),position:{state:'none'},
+    orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:item.status==='PENDING'?2:0,pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0,items:[structuredClone(item)]}});
+  const review={verified:true,binding:structuredClone(binding),action:'CANCEL',orderId:'native',side:'YES',quantity:2};
+  const controller=OrderController.create({now:()=>f.now(),adapter:{readAccount:account,readReview:()=>structuredClone(review),
+    prepareCancel:async()=>structuredClone(review),submit:async()=>{if(++clicks===1)return {clicked:false,reason:'submit_control_unavailable'};item.status='CANCELED';return {clicked:true};}}});
+  let cancelling=false;
+  const sync=()=>{if(!cancelling)return;f.context.privateReply.order=controller.status();Object.assign(f.context.privateReply.snapshot,{orders:account().orders,observedAt:new Date(f.now()).toISOString()});};
+  f.read(sync);
+  f.cancel(async extra=>{cancelling=true;const order=await controller.prepareCancel(extra.orderId,1);f.context.privateReply.order=order;return structuredClone(f.context.privateReply);});
+  f.commit(async extra=>{
+    if(cancelling){const {snapshot,...order}=await controller.submit(extra.reviewId,1);f.context.privateReply.order=order;return structuredClone(f.context.privateReply);}
+    f.context.privateReply.order={kind:'PENDING',result:structuredClone(item)};f.context.privateReply.snapshot.orders={...account().orders};return structuredClone(f.context.privateReply);
+  });
+  await f.engine.arm({...LIMITS,roundLimit:0});await f.engine.tick();assert.equal(f.engine.status().reason,'order_pending');
+  f.advance(120000);await f.engine.tick();
+  assert.equal(clicks,1);assert.equal(controller.status().kind,'PAUSED','an unclicked cancel leaves the controller paused without a receipt');
+  f.advance(1000);await f.engine.tick();assert.equal(f.engine.status().state,'armed','the native order list keeps the receipt verifiable');
+  f.advance(10000);await f.engine.tick();assert.equal(clicks,2);
+  f.advance(1000);await f.engine.tick();
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'order_canceled');assert.deepEqual(f.issues,[]);
+  assert.equal(f.engine.status().cycle.entryAttempted,false);
 });

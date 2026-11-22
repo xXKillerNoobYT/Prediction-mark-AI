@@ -4,7 +4,7 @@ const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false}={}){
+function rig({workflowWrites=false,settlement=false,respond=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true;const writes=[];
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
@@ -35,6 +35,7 @@ function rig({workflowWrites=false,settlement=false}={}){
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
   const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
     tabs:{async get(){return {url:binding.sourceUrl};},async sendMessage(id,m){events.push(m);
+      if(respond?.(m,{account,setOrder:value=>order=value,now:()=>now}))return reply();
       if(m.event==='PREPARE')order={kind:'REVIEW_READY',review:{id:'review',verified:true,binding,action:p.action,side:p.side,quantity:1,
         limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff',preparedAt:iso(now)}};
       if(m.event==='COMMIT'){
@@ -280,4 +281,31 @@ test('automatic context permits a sole held-side bid for management while entry 
  assert.equal((await r.automaticContext()).ready,true);assert.equal(r.events.filter(x=>x.event!=='READ').length,0);
  r.account.orders.state='unknown';assert.equal((await r.automaticContext()).ready,false);
  r.account.orders.state='known';r.quotes.YES.bid=null;r.quotes.YES.bidStatus='unavailable';assert.equal((await r.automaticContext()).ready,false);
+});
+
+test('a resting Auto order is cancelled end to end and both ledgers release its slot for a new entry',async()=>{
+  const native={id:'native-1',action:'BUY',side:'YES',quantity:1,limitCents:40,filledQuantity:0,remainingQuantity:1};
+  const r=rig({workflowWrites:true,respond:(m,{account,setOrder,now})=>{
+    account.observedAt=iso(now());
+    if(m.event==='PREPARE_CANCEL'){setOrder({kind:'REVIEW_READY',review:{id:'cancel-review',verified:true,action:'CANCEL',orderId:m.orderId}});return true;}
+    if(m.event==='COMMIT'&&m.reviewId==='cancel-review'){
+      account.orders={...account.orders,pendingEntryQuantity:0,items:[{...native,status:'CANCELED'}]};
+      setOrder({kind:'CANCELED',review:{id:'cancel-review',action:'CANCEL'},result:{...native,status:'CANCELED'}});return true;}
+    if(m.event==='COMMIT'&&!resting){resting=true;account.orders={...account.orders,pendingEntryQuantity:1,items:[{...native,status:'PENDING'}]};
+      setOrder({kind:'PENDING',review:{id:'review'},result:{...native,status:'PENDING'}});return true;}
+    return false;}});
+  let resting=false;
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+  await r.tick();assert.equal(r.status().reason,'order_pending');
+  r.advance(120000);r.account.observedAt=iso(T+120000);await r.tick();
+  assert.ok(r.events.some(e=>e.event==='PREPARE_CANCEL'&&e.orderId==='native-1'));
+  r.advance(1000);r.account.observedAt=iso(T+121000);await r.tick();
+  assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'order_canceled');
+  const workflow=await r.invoke({type:'WORKFLOW_STATUS'});
+  assert.equal(workflow.state,'running');assert.equal(workflow.spentCents,1,'only the running-cost allowance stays charged');
+  r.account.orders={...r.account.orders,items:[]};
+  r.advance(10000);const at=T+131000;r.account.observedAt=iso(at);Object.assign(r.proposal,{id:'second-entry',inputAsOf:iso(at),expiresAt:iso(at+15000)});
+  await r.tick();
+  assert.equal(r.events.filter(e=>e.event==='COMMIT').length,3,'entry, cancel, and a new entry in the same quarter');
+  assert.equal(r.account.position.state,'held');
 });

@@ -20,13 +20,16 @@
     :Number.isSafeInteger(order?.result?.filledQuantity)&&order.result.filledQuantity>=0&&order.result.filledQuantity<=quantity?order.result.filledQuantity:null;
   function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now}){
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
-    let recoveryPending=false,settlementWaiting=false,retryAt=0;
+    let recoveryPending=false,settlementWaiting=false;
+    // Retry pacing is per action class so entry misses never delay an exit.
+    const retryAt={entry:0,close:0};
+    const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
     let progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:0};
     const consumed=new Set();
     const cycles=new Map();
     function cycle(key){
       if(!cycles.has(key)){cycles.set(key,{entryAttempted:false,entryContracts:0,closeAttempted:false,exitReserveCents:0,runningCostCharged:false,
-        entryRetries:0,closeRetries:0,skips:0});
+        entryRetries:0,closeRetries:0,entrySkips:0,closeSkips:0});
         if(cycles.size>32)cycles.delete(cycles.keys().next().value);}
       return cycles.get(key);
     }
@@ -134,7 +137,7 @@
       if(token!==generation)return status();lastContext=c;
       const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
-      limits=requested;consumed.clear();lastClock=now();pending=null;retryAt=0;
+      limits=requested;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
       session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
         roundKey:c.roundKey,roundEnd:c.roundEnd,binding:binding(c.privateReply.snapshot.binding),
@@ -146,7 +149,7 @@
       const s=c.privateReply.snapshot;
       if(!A.publicEligible(p,limits,now())||consumed.has(p.id)||p.roundKey!==c.roundKey)return false;
       const current=cycle(c.roundKey);
-      if((p.action==='CLOSE'?current.closeRetries:current.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE)return false;
+      if((p.action==='CLOSE'?current.closeRetries:current.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE||now()<retryAt[actionClass(p)])return false;
       const shared=c.workflowCycle,entryUsed=current.entryAttempted||shared?.entryAttempted;
       const entryContracts=Math.max(current.entryContracts,shared?.entryContracts||0);
       if(p.action==='CLOSE'?current.closeAttempted||shared?.closeAttempted
@@ -173,6 +176,7 @@
     // Return reservations for contracts that verifiably did not trade. Unknown fills stay charged.
     function release(record,filled){
       const slot=cycle(record.roundKey);
+      if(filled===null||filled<record.quantity)retryAt[record.isClose?'close':'entry']=now()+RETRY_COOLDOWN_MS;
       if(record.isClose){
         if(filled===null||filled<record.quantity){slot.closeAttempted=false;slot.closeRetries++;}
         if(filled===0){progress.spentCents=Math.max(0,progress.spentCents-record.reserved);slot.exitReserveCents+=record.exitCredit;}
@@ -186,9 +190,9 @@
       if(filled===0){slot.entryAttempted=record.previousEntryAttempted;slot.entryRetries++;}
     }
     // A routine miss after preparing a review: discard the review, keep the run armed and retry after a cooldown.
-    async function skip(code,c,token){
-      const slot=cycle(c.roundKey);slot.skips++;
-      retryAt=slot.skips>=MAX_FAILED_ATTEMPTS_PER_CYCLE?Date.parse(c.roundEnd):now()+RETRY_COOLDOWN_MS;
+    async function skip(code,c,token,proposal){
+      const kind=actionClass(proposal),slot=cycle(c.roundKey),key=kind+'Skips';slot[key]++;
+      retryAt[kind]=slot[key]>=MAX_FAILED_ATTEMPTS_PER_CYCLE?Date.parse(c.roundEnd):now()+RETRY_COOLDOWN_MS;
       try{await request('PAUSE',undefined,{reason:code});}catch{}
       if(token===generation&&(state==='armed'||state==='submitting')){state='armed';reason=code;}
       return status();
@@ -214,8 +218,18 @@
       if(![...LIVE,...TERMINAL].includes(kind)){uncertain(record.roundKey);return stop('paused','execution_uncertain');}
       return status();
     }
+    // After an attempted cancel the controller may hold the cancel review (or PAUSED) instead of the order receipt;
+    // then the order is read from the native "Your orders" list by its exact id and terms.
+    function pendingReceipt(c){
+      const order=c?.privateReply?.order;
+      if(receiptMatches(order,pending))return order;
+      if(!pending.cancelAttempts||!(order?.kind==='PAUSED'||order?.review?.action==='CANCEL'))return order;
+      const orders=c?.privateReply?.snapshot?.orders,found=orders?.state==='known'?(orders.items||[]).filter(item=>item?.id===pending.orderId):[];
+      const candidate=found.length===1?{kind:found[0].status,result:found[0]}:null;
+      return candidate&&receiptMatches(candidate,pending)?candidate:order;
+    }
     async function reconcilePending(c,token){
-      const order=c?.privateReply?.order,identity= c?.privateReply?.snapshot?.binding;
+      const order=pendingReceipt(c),identity= c?.privateReply?.snapshot?.binding;
       if(c?.roundKey!==pending.roundKey||binding(identity)!==pending.binding
         ||!receiptMatches(order,pending)||![...LIVE,...TERMINAL].includes(order?.kind)){
         uncertain(pending.roundKey);return stop('paused','execution_uncertain');
@@ -259,7 +273,6 @@
         }
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
         settlementWaiting=false;
-        if(now()<retryAt)return status();
         if(budgetComplete(c))return stop('completed','spending_limit_reached');
         if(c.waitingForNextCycle===true){
           if(c.privateReply.snapshot.position.state!=='none'||!c.workflowCycle?.entryAttempted||!c.workflowCycle?.closeAttempted)
@@ -268,7 +281,8 @@
         }
         const proposals=Array.isArray(c.proposals)?c.proposals:[];
         const p=A.select(proposals.filter(p=>eligible(p,c)),limits,now());
-        if(!p){reason=proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
+        if(!p){reason=proposals.some(value=>A.publicEligible(value,limits,now())&&now()<retryAt[actionClass(value)])?'retry_cooldown'
+          :proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
           :(cycle(c.roundKey).entryAttempted||c.workflowCycle?.entryAttempted)&&c.privateReply.snapshot.position.state==='none'?'pending_next_cycle'
           :proposals.some(value=>A.publicEligible(value,limits,now())&&entryExceedsBudget(value,c))?'spending_limit_reached'
           :proposals.some(value=>value.action!=='CLOSE'&&entryLimit(value))?'entry_limit_reached':'no_eligible_opportunity';return status();}
@@ -278,16 +292,16 @@
           const recovery=clone(await read());if(token!==generation)return status();
           if(recovering(recovery))return pauseRecovery();
         }
-        if(prepared?.order?.kind!=='REVIEW_READY'||reviewProblem(prepared.order.review,frozen,c))return skip('review_unverified',c,token);
+        if(prepared?.order?.kind!=='REVIEW_READY'||reviewProblem(prepared.order.review,frozen,c))return skip('review_unverified',c,token,frozen);
         const r=clone(prepared.order.review),reviewIdentity=reviewKey(r);
         const fresh=clone(await read());if(token!==generation)return status();lastContext=fresh;
         if(recovering(fresh)){await request('PAUSE',undefined,{reason:'source_recovery_wait'});if(token===generation)return pauseRecovery();return status();}
-        const changed=armedProblem(fresh,{review:true});if(changed)return SKIPPABLE.has(changed)?skip(changed,c,token):stop('paused',changed);
-        if(fresh.roundKey!==c.roundKey||binding(fresh.privateReply.snapshot.binding)!==binding(c.privateReply.snapshot.binding))return skip('contract_changed',c,token);
+        const changed=armedProblem(fresh,{review:true});if(changed)return SKIPPABLE.has(changed)?skip(changed,c,token,frozen):stop('paused',changed);
+        if(fresh.roundKey!==c.roundKey||binding(fresh.privateReply.snapshot.binding)!==binding(c.privateReply.snapshot.binding))return skip('contract_changed',c,token,frozen);
         const current=Array.isArray(fresh.proposals)?fresh.proposals.find(q=>q.id===frozen.id):null;
-        if(!eligible(current,fresh)||decision(current)!==original)return skip('proposal_changed',c,token);
+        if(!eligible(current,fresh)||decision(current)!==original)return skip('proposal_changed',c,token,frozen);
         if(fresh.privateReply.order?.kind!=='REVIEW_READY'||reviewKey(fresh.privateReply.order.review)!==reviewIdentity
-          ||reviewProblem(fresh.privateReply.order.review,frozen,fresh))return skip('review_changed',c,token);
+          ||reviewProblem(fresh.privateReply.order.review,frozen,fresh))return skip('review_changed',c,token,frozen);
         const gross=frozen.quantity*r.limitCents,isClose=frozen.action==='CLOSE';
         if(!Number.isSafeInteger(gross))return stop('paused','review_total_unverified');
         const roundCost=isClose?0:A.roundRunningCost(fresh.runningCostEstimate,new Date(Date.parse(fresh.roundEnd)-900000).toISOString(),now());
@@ -301,7 +315,7 @@
           feesCents:reviewedTradingFees});
         const currentCycle=cycle(c.roundKey),exitCredit=isClose?Math.min(currentCycle.exitReserveCents,planningFees):0;
         const reserved=Math.ceil((isClose?0:gross)+expense-exitCredit);
-        if(!Number.isFinite(marginal)||marginal<=0)return skip('reviewed_edge_not_positive',c,token);
+        if(!Number.isFinite(marginal)||marginal<=0)return skip('reviewed_edge_not_positive',c,token,frozen);
         if(!Number.isSafeInteger(reserved)||reserved<0)return stop('paused','review_total_unverified');
         if(progress.spentCents+reserved>limits.maxSpendCents){
           await request('PAUSE',undefined,{reason:'spending_limit_reached'});if(token!==generation)return status();
@@ -330,7 +344,7 @@
         state='armed';
         if(kind==='PAUSED'){
           // The native submit was never clicked, so nothing traded: return the reservation and retry after a cooldown.
-          release(record,0);return skip('submission_not_confirmed',c,token);
+          release(record,0);return skip('submission_not_confirmed',c,token,frozen);
         }
         release(record,filledOf(result.order,record.quantity));
         reason=['FILLED','SETTLED'].includes(kind)?null:'order_'+kind.toLowerCase();return status();

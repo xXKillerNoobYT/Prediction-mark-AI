@@ -1510,7 +1510,7 @@ test('quantity preset defaults Manual one; invalid Auto cannot save and changed 
   const fixture=candidateFixture('YES');const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   assert.equal(f.elements.get('sizingMode').value,'manual');assert.equal(f.elements.get('manualContracts').value,1);
   f.edit('sizingMode','auto');await f.click('saveOrderSizing');assert.equal(f.state.orderSizing,undefined);
-  assert.match(f.elements.get('orderSizingStatus').textContent,/Auto also requires/);
+  assert.match(f.elements.get('orderSizingStatus').textContent,/Budget-based sizing also requires/);
   f.edit('autoBudget','2.50');f.edit('autoMaxContracts','4');await f.click('saveOrderSizing');
   assert.equal(f.state.orderSizing.mode,'auto');assert.equal(f.state.orderSizing.autoBudgetCents,250);assert.equal(f.state.orderSizing.autoMaxContracts,4);
   assert.equal(f.state.orderSizing.revision,1);assert.equal(f.elements.get('submitManualOrder').disabled,true);
@@ -1973,6 +1973,20 @@ test('Auto confirmation expires after ten seconds and needs a fresh confirmation
   f.setNow(now+10001);f.render();await f.flush();assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
   await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'an expired confirmation does not start');
   await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+});
+test('an Auto confirmation is invalidated when the limits or countdown change before Confirm',async()=>{
+  const f=await harness({settings:true,state:{workflowPreferences:{mode:'auto',cycleLimit:0}}});
+  await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+  f.edit('autoSessionBudget','9.00');await f.click('saveWorkflowLimits');
+  assert.equal(f.elements.get('workflowStart').textContent,'Start Auto','changed limits require a fresh confirmation');
+  await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$9\.00/);
+  await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').limits.maxSpendCents,900);
+});
+test('Start reports an already active run instead of claiming a mismatch',async()=>{
+  const f=await harness({settings:true,workflowStartResult:{state:'running',mode:'manual',reason:'run_already_active'}});
+  await f.click('workflowStart');assert.match(f.elements.get('workflowControlResult').textContent,/already active/);
+  assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').requireStopped,true);
 });
 test('unsaved limit edits block Start so the run never uses limits other than those shown',async()=>{
   const f=await harness({settings:true});f.edit('autoSessionBudget','10.00');f.edit('autoSessionContracts','5');

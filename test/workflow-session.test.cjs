@@ -265,3 +265,10 @@ test('an unknown or filled outcome keeps the slot charged and retries stay bound
   for(const id of ['a','b','c']){assert.equal(g.flow.reserve({...g.review(),id},end),null);g.flow.releaseReview(id);}
   assert.equal(g.flow.check({action:'BUY',roundKey:'quarter',quantity:1}),'cycle_attempt_limit_reached');
 });
+
+test('the panel Start button cannot switch or restart an active run',async()=>{
+  const f=fixture();await f.start('manual',5);const spent=f.flow.status().spentCents;
+  const value=await f.flow.start({mode:'auto',cycleLimit:5,limits:{...defaults,roundLimit:5},requireStopped:true});
+  assert.equal(value.reason,'run_already_active');assert.equal(f.flow.status().mode,'manual');assert.equal(f.flow.status().state,'running');
+  assert.equal(f.flow.status().spentCents,spent);assert.equal(f.events.includes('arm'),false);
+});

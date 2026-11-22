@@ -39,7 +39,7 @@ if (globalThis.chrome?.storage) {
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
-  let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,workflowReadBusy=false,workflowGeneration=0,autoConfirmUntil=0;
+  let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,workflowReadBusy=false,workflowGeneration=0,autoConfirmUntil=0,autoConfirmFingerprint=null;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -824,7 +824,9 @@ if (globalThis.chrome?.storage) {
   function workflowRecovering(){return workflowFresh()&&workflowStatus.state==='paused'&&workflowStatus.recoveryPending===true;}
   function workflowOwnsRun(){return workflowFresh()&&(['starting','running'].includes(workflowStatus.state)||workflowStatus.state==='paused'&&workflowStatus.recoveryPending===true);}
   function workflowMode(){return workflowOwnsRun()&&['manual','auto'].includes(workflowStatus.mode)?workflowStatus.mode:workflowPreferences().mode;}
-  function autoConfirmPending(){return Date.now()<autoConfirmUntil&&!workflowOwnsRun()&&workflowMode()==='auto';}
+  // The confirmation is bound to the exact mode, countdown and limits it displayed.
+  function startFingerprint(){const p=workflowPreferences();return JSON.stringify([workflowMode(),p.cycleLimit,p.limits]);}
+  function autoConfirmPending(){return Date.now()<autoConfirmUntil&&!workflowOwnsRun()&&workflowMode()==='auto'&&autoConfirmFingerprint===startFingerprint();}
   function limitEditsPending(){return LIMIT_INPUTS.some(id=>dirtyInputs.has(id));}
   function manualWorkflowReady(){return workflowFresh()&&workflowStatus.state==='running'&&workflowStatus.mode==='manual'&&!workflowBusy;}
   function acceptWorkflow(value){
@@ -860,7 +862,9 @@ if (globalThis.chrome?.storage) {
     if(byId('workflowCycleField'))byId('workflowCycleField').hidden=cycleLimit===0;
     if(byId('workflowCycles'))byId('workflowCycles').disabled=workflowBusy||active;
     const wait=workflowStatus.reason==='pending_next_cycle'||workflowStatus.automatic?.reason==='pending_next_cycle';
-    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running`:workflowStatus.state==='completed'
+    const autoReason=mode==='auto'&&workflowStatus.automatic?.state==='armed'&&typeof workflowStatus.automatic.reason==='string'?workflowStatus.automatic.reason:null;
+    const autoNote=autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
+    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
     setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
@@ -894,11 +898,11 @@ if (globalThis.chrome?.storage) {
     if(limitEditsPending()){setText('workflowControlResult','You have unsaved limit edits. Save limits (or reload to discard them) before starting, so the run uses what you see.');return;}
     const mode=workflowMode(),preferences=workflowPreferences();
     if(mode==='auto'&&!autoConfirmPending()){
-      autoConfirmUntil=Date.now()+10000;
+      autoConfirmUntil=Date.now()+10000;autoConfirmFingerprint=startFingerprint();
       setText('workflowControlResult',`Auto will select and submit orders on its own: ${describeLimits(preferences.limits,preferences.cycleLimit)}. Press Confirm Start Auto within 10 seconds.`);
       renderWorkflow();return;
     }
-    autoConfirmUntil=0;return startWorkflow(mode);
+    autoConfirmUntil=0;autoConfirmFingerprint=null;return startWorkflow(mode);
   }
   async function startWorkflow(mode=workflowMode()){
     if(workflowBusy||workflowRecovering()||!stateLoaded)return;
@@ -907,8 +911,9 @@ if (globalThis.chrome?.storage) {
     setText('workflowControlResult','Starting observations and Jev. Orders wait for verified current inputs.');
     try{
       const limits={...preferences.limits,roundLimit:preferences.cycleLimit};
-      const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits});if(generation!==workflowGeneration)return;
+      const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration)return;
       acceptWorkflow(value);
+      if(value.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
       if(value.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       await chrome.storage.local.set({workflowPreferences:{...preferences,mode},strengthThreshold:limits.minRating});
       for(const id of LIMIT_INPUTS)dirtyInputs.delete(id);
@@ -1176,12 +1181,12 @@ if (globalThis.chrome?.storage) {
     const next=OrderSizing.normalize({mode,manualContracts,autoBudgetCents:budgetText?Math.round(Number(budgetText)*100):null,
       autoMaxContracts:capText?Number(capText):null,revision:(current?.revision||0)+1});
     if(!budgetValid||!next||mode==='auto'&&(!next.autoBudgetCents||!next.autoMaxContracts)){
-      setText('orderSizingStatus','Use a positive whole contract count. Auto also requires a positive budget in dollars (up to two decimals) and a whole-number contract cap.');return;
+      setText('orderSizingStatus','Use a positive whole contract count. Budget-based sizing also requires a positive budget in dollars (up to two decimals) and a whole-number contract cap.');return;
     }
     privateUiGeneration++;selectedIntent=null;manualStatus={kind:'PAUSED',reason:'sizing_settings_changed'};
     await privateRequest('PAUSE');await chrome.storage.local.set({orderSizing:next});
     for(const id of ['sizingMode','manualContracts','autoBudget','autoMaxContracts'])dirtyInputs.delete(id);
-    setText('orderSizingStatus',`Saved ${mode==='manual'?'Manual '+manualContracts:'Auto up to $'+(next.autoBudgetCents/100).toFixed(2)+' and '+next.autoMaxContracts+' contracts'}. Select a fresh proposal; actual fees and total must pass review. Use Manual or Auto in the header to start with these quantities.`);render();
+    setText('orderSizingStatus',`Saved ${mode==='manual'?'fixed '+manualContracts+' per buy':'budget-based, up to $'+(next.autoBudgetCents/100).toFixed(2)+' and '+next.autoMaxContracts+' contracts per buy'}. Select a fresh proposal; actual fees and total must pass review. Start Manual or Auto in the header to use these quantities.`);render();
   });
 
   on('exportJsonl','click', () => saveExport('jsonl'));
