@@ -48,6 +48,26 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       packet.packetBudget={...packet.packetBudget};
       for(let i=0;i<3;i++)packet.packetBudget.serializedBytes=Buffer.byteLength(JSON.stringify(packet));
     }
+    if(Buffer.byteLength(JSON.stringify(packet))>49152){
+      packet=structuredClone(packet);
+      const dropped=packet.contextRetention={method:'drop-oldest-optional-history',droppedOldest:{}};
+      const groups=[['lastMinuteSamples',packet.priceHistory?.lastMinuteSamples],
+        ['hourMinuteBars',packet.priceHistory?.hourMinuteBars?.values],
+        ['fiveMinuteShortBars',packet.priceHistory?.fiveMinuteShortBars?.values]];
+      const bytes=()=>{if(packet.packetBudget)for(let i=0;i<3;i++)packet.packetBudget.serializedBytes=Buffer.byteLength(JSON.stringify(packet));
+        return Buffer.byteLength(JSON.stringify(packet));};
+      for(const [name,values] of groups){
+        while(Array.isArray(values)&&values.length&&bytes()>49152){
+          values.shift();dropped.droppedOldest[name]=(dropped.droppedOldest[name]||0)+1;
+          if(name==='lastMinuteSamples'){
+            const times=values.map(value=>value.observedAt).filter(Boolean).sort();
+            packet.priceHistory.lastMinuteCoverage={...packet.priceHistory.lastMinuteCoverage,
+              sampleCount:times.length,from:times[0]||null,to:times.at(-1)||null,complete:false};
+          }
+        }
+      }
+      if(bytes()>49152)throw Error('context budget exceeded');
+    }
     return packet;
   };
   let key = '';

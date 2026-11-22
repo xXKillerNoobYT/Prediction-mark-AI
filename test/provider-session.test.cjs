@@ -173,6 +173,31 @@ test('candidate facts use only their as-of math and the final state budget count
   exact.padding+='x';assert.throws(()=>forecastRequest(exact),/invalid context/);s.stop();
 });
 
+test('near-limit history still reaches Jev after final evidence is added, without altering current facts',async()=>{
+  const f=fixture(),base=f.getContext({});let request,calls=0;
+  base.priceHistory.lastMinuteSamples=Array.from({length:100},(_,i)=>({observedAt:new Date(BASE-100000+i*1000).toISOString(),priceUsd:63800,padding:'x'.repeat(200)}));
+  base.priceHistory.lastMinuteSamples[0].padding+='x'.repeat(49000-Buffer.byteLength(JSON.stringify(base)));
+  const original=structuredClone(base);assert.equal(Buffer.byteLength(JSON.stringify(base)),49000);
+  const s=createProviderSession({getContext:()=>base,now:f.now,appendForecast:()=>{},fetchImpl:async(_url,options)=>{
+    calls++;request=JSON.parse(options.body);return new Response(JSON.stringify(response()));}});
+  enable(s);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,1);
+  const packet=request.state;assert.ok(Buffer.byteLength(JSON.stringify(packet))<=49152);
+  assert.equal(packet.packetBudget.serializedBytes,Buffer.byteLength(JSON.stringify(packet)));
+  assert.deepEqual(packet.current,original.current);assert.deepEqual(packet.decisionMath,original.decisionMath);
+  assert.ok(packet.candidateFacts);assert.ok(packet.contextRetention.droppedOldest.lastMinuteSamples>0);
+  assert.equal(packet.priceHistory.lastMinuteSamples.at(-1).observedAt,original.priceHistory.lastMinuteSamples.at(-1).observedAt);
+  assert.equal(packet.priceHistory.lastMinuteCoverage.sampleCount,packet.priceHistory.lastMinuteSamples.length);
+  assert.deepEqual(base,original,'retention never mutates the history owner');s.stop();
+});
+
+test('an oversized mandatory context fails closed without a provider request',async()=>{
+  const f=fixture(),base=f.getContext({});let calls=0;
+  base.priceHistory.lastMinuteSamples=[];base.priceHistory.hourMinuteBars.values=[];base.priceHistory.fiveMinuteShortBars.values=[];
+  base.padding='';base.padding='x'.repeat(49000-Buffer.byteLength(JSON.stringify(base)));
+  const s=createProviderSession({getContext:()=>base,now:f.now,appendForecast:()=>{},fetchImpl:async()=>{calls++;throw Error('must not send');}});
+  enable(s);await assert.rejects(s.tick(),/context budget exceeded/);assert.equal(calls,0);s.stop();
+});
+
 test('acquisition recovery clears the forecast, makes no paid calls, resumes fresh and respects Stop',async()=>{
   const f=fixture();let calls=0,safety={state:'healthy',ready:true,resumeAvailable:true};
   const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,appendForecast:()=>{},
