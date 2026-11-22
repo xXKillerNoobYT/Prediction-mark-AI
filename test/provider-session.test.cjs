@@ -63,6 +63,22 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('runtime state enforces safety and the original deadline without constructing model context',()=>{
+  const f=fixture();let packets=0,safety={state:'healthy',ready:true,resumeAvailable:true};
+  const s=createProviderSession({getContext:settings=>{packets++;return f.getContext(settings);},now:f.now,
+    getSafety:()=>safety,appendForecast:()=>{},schedule:()=>({unref(){}}),cancelSchedule:()=>{}});
+  s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:1});enable(s);
+  assert.equal(s.status().analysisSession.phase,'active');packets=0;
+  assert.deepEqual(s.runtimeState(),{state:'running',running:true});assert.equal(packets,0);
+  safety={state:'paused',ready:false,resumeAvailable:false,reasons:['event_stale']};
+  assert.deepEqual(s.runtimeState(),{state:'safety_paused',running:false});assert.equal(packets,0);
+  safety={state:'healthy',ready:true,resumeAvailable:true};s.control({action:'start',commandId:3});packets=0;
+  f.advance(11*60000);
+  assert.deepEqual(s.runtimeState(),{state:'configured_stopped',running:false});assert.equal(packets,0);
+  const full=s.status();assert.equal(full.state,'configured_stopped');assert.equal(full.running,false);
+  assert.equal(full.analysisSession.phase,'completed');assert.equal(full.analysisSession.deadline,'2026-11-14T23:45:00.000Z');
+});
+
 test('explicit run billing snapshots read current-key usage without leaking private response fields',async()=>{
   const f=fixture();let metadataCalls=0,usage=1;
   const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},

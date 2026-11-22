@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),{createHash}=require('node:crypto');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
-const {evaluateResearch,freezeHoldout}=require('../companion/research-evaluation.cjs');
+const {evaluateResearch,evaluateResearchAsync,freezeHoldout}=require('../companion/research-evaluation.cjs');
 const {createShadowLedger}=require('../companion/shadow-ledger.cjs');
 const P=require('../extension/public-records.js'),M=require('../extension/market.js');
 const {identityFromObservation}=require('../companion/public-settlement.cjs');
@@ -39,6 +39,19 @@ function row(n,{entry=40,exit=60,winner='YES',running=2,unfilled=false,partial=f
 }
 const shadow=(rounds,asOf=T+20*Q)=>({mode:'shadow',status:'completed',asOf:iso(asOf),rounds});
 const evaluate=(rounds,extra={})=>evaluateResearch({shadow:shadow(rounds),...extra});
+
+test('live research yields between bounded batches without changing evidence or economics',async()=>{
+  const publicRecords=Array.from({length:24},(_,i)=>({type:'observation',at:iso(T+2000+i),evidenceReceivedAt:iso(T+2000+i),observation:observation(0,T+2000+i,30+i)}));
+  publicRecords.push({type:'observation',at:'invalid',observation:null});
+  const input={shadow:shadow([row(0)]),publicRecords},expected=evaluateResearch(input);
+  let turns=0,active=true;const pulse=()=>{if(active){turns++;setImmediate(pulse);}};setImmediate(pulse);
+  const pending=evaluateResearchAsync(input);
+  input.publicRecords[0].observation.pairs[0].bid=99;
+  const actual=await pending;active=false;
+  assert.ok(turns>=3,'public collection gets event-loop turns during research');
+  assert.deepEqual(actual,expected,'frozen original evidence and rejection counts are preserved');
+  await assert.rejects(evaluateResearchAsync({shadow:{mode:'shadow',rounds:[],asOf:'invalid'}}),/invalid_research_input/);
+});
 
 test('trading fees and Jev expense remain separate, with skipped and unfilled costs charged once',()=>{
   const rows=[row(0),row(1,{entry:50,exit:null,winner:'NO'}),row(2,{entry:null}),row(3,{unfilled:true})];

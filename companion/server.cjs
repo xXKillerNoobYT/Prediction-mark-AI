@@ -148,14 +148,22 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       declaredRunningCostPerRoundCents:amount(costs.runningCostPerRoundCents),developmentCostMethod:'previous-three-completed-rounds-else-two-cent-baseline',
       nativeFeeSchedule:null,actualFeesVerified:false};}
   function studyFingerprints(feeBasis){return {rule:RESEARCH_CODE.rule,input:RESEARCH_CODE.input,cost:researchHash([RESEARCH_CODE.cost,feeBasis])};}
+  let researchFlight=null;
   function researchPanel(force=false){
-    const at=now();if(!force&&researchCache&&at>=researchAt&&at-researchAt<5000)return researchCache;
+    if(researchFlight)return force?researchFlight.then(()=>researchPanel(true)):researchFlight;
+    const at=now();if(!force&&researchCache&&at>=researchAt&&at-researchAt<5000)return Promise.resolve(researchCache);
+    researchFlight=buildResearchPanel(at).finally(()=>{researchFlight=null;});
+    return researchFlight;
+  }
+  async function buildResearchPanel(at){
+    const marks=researchMarks.slice(),trimmed=trimmedMarks;
     try{
       const p=provider.status(),state={...shadow.status(at),asOf:new Date(at).toISOString()},stored=shadow.research?.(at)||{plans:[],studies:[]};
-      const evaluation=Research.evaluateResearch({shadow:state,publicRecords:researchMarks});
       const review=latest&&latestSpot&&p.lastForecast?Review.buildPublicPlan({observation:latest,spot:latestSpot,forecast:p.lastForecast,
         decisionMath:p.decisionMath,assumptions:researchAssumptions(p)},at):null;
       const record=stored.studies.at(-1)||null,study={status:'not_frozen',reason:null,record,evaluation:null};
+      const studyExport=record?shadow.export(at):null;
+      const evaluation=await Research.evaluateResearchAsync({shadow:state,publicRecords:marks});
       if(record){
         const start=Date.parse(record.manifest.evaluationStart),end=Date.parse(record.manifest.evaluationEnd);
         const fingerprints=studyFingerprints(researchFeeBasis(p.settings));
@@ -164,8 +172,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if(!sameProtocol){study.status='protocol_changed';study.reason='frozen_protocol_does_not_match_current_runtime';}
         else{
           study.status=at<start?'waiting':at<end?'collecting':'completed';
-          try{const exported=shadow.export(at),rounds=(exported.history||exported.rounds).filter(r=>Date.parse(r.start)>=start&&Date.parse(r.end)<=end);
-            study.evaluation=Research.evaluateResearch({shadow:{...exported,rounds,asOf:new Date(at).toISOString()},publicRecords:researchMarks,
+          try{const exported=studyExport,rounds=(exported.history||exported.rounds).filter(r=>Date.parse(r.start)>=start&&Date.parse(r.end)<=end);
+            study.evaluation=await Research.evaluateResearchAsync({shadow:{...exported,rounds,asOf:new Date(at).toISOString()},publicRecords:marks,
               holdoutManifest:record.manifest,fingerprints});
             if(study.evaluation.holdout.status==='invalid_or_leaking_manifest')study.status='unavailable';
           }catch{study.status='unavailable';}
@@ -175,15 +183,15 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       researchCache={schemaVersion:'research-panel/v1',asOf:new Date(at).toISOString(),status:shadowError||researchError||archiveBlocked?'unavailable':'ready',
         reason:shadowError?'shadow_processing_failed':researchError||archiveBlocked?'research_archive_unavailable':null,plans:stored.plans,review,evaluation,study,
         budgets:Review.budgetComparison({history:evaluation.budgetHistory,feeScenario:null},at),
-        markRetention:{count:researchMarks.length,limit:4096,trimmed:trimmedMarks,firstAt:researchMarks[0]?.at||null,lastAt:researchMarks.at(-1)?.at||null,continuous:false}};
+        markRetention:{count:marks.length,limit:4096,trimmed,firstAt:marks[0]?.at||null,lastAt:marks.at(-1)?.at||null,continuous:false}};
     }catch{researchCache={schemaVersion:'research-panel/v1',asOf:new Date(at).toISOString(),status:'unavailable',reason:'research_data_unavailable',
       plans:[],review:null,evaluation:null,study:{status:'unavailable',record:null,evaluation:null},budgets:null,
-      markRetention:{count:researchMarks.length,limit:4096,trimmed:trimmedMarks,firstAt:null,lastAt:null,continuous:false}};}
-    researchAt=at;return researchCache;
+      markRetention:{count:marks.length,limit:4096,trimmed,firstAt:null,lastAt:null,continuous:false}};}
+    researchAt=now();return researchCache;
   }
-  function freezeResearchStudy(){
+  async function freezeResearchStudy(){
     const at=now(),stored=shadow.research?.(at);if(!stored||!shadow.recordResearch)throw Error('research archive unavailable');
-    const old=stored.studies.at(-1);if(old&&at<Date.parse(old.manifest.evaluationEnd))return {status:'already_frozen',study:old,research:researchPanel(true)};
+    const old=stored.studies.at(-1);if(old&&at<Date.parse(old.manifest.evaluationEnd))return {status:'already_frozen',study:old,research:await researchPanel(true)};
     const p=provider.status(),feeBasis=researchFeeBasis(p.settings),fingerprints=studyFingerprints(feeBasis),start=Math.floor(at/900000)*900000+900000;
     const previous=shadow.export(at).history||shadow.status(at).rounds;
     const manifest=Research.freezeHoldout({frozenAt:new Date(at).toISOString(),trainingEnd:new Date(at).toISOString(),
@@ -192,7 +200,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       ruleFingerprint:fingerprints.rule,inputFingerprint:fingerprints.input,costFingerprint:fingerprints.cost,regimeDefinitionFingerprint:RESEARCH_CODE.regime});
     const value={schemaVersion:'research-study-record/v1',id:manifest.fingerprint,createdAt:manifest.frozenAt,feeBasis,codeFingerprints:{...RESEARCH_CODE},manifest};
     if(!shadow.recordResearch('research_study',value))throw Error('research archive unavailable');
-    return {status:'frozen',study:value,research:researchPanel(true)};
+    return {status:'frozen',study:value,research:await researchPanel(true)};
   }
   function advanceShadow(){
     try{
@@ -216,21 +224,22 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
       &&(!req.headers.origin||req.headers.origin===origin)){
       try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,
-        ...(req.url==='/shadow/export'?{researchArchive:value.research||null}:{}),research:researchPanel(),
+        ...(req.url==='/shadow/export'?{researchArchive:value.research||null}:{}),research:await researchPanel(),
         ...(shadowError?{status:'unavailable',reason:'shadow_processing_failed'}:{})});}
       catch{return reply(503,{version:1,mode:'shadow',status:'unavailable',reason:'shadow_processing_failed'});}
     }
-    if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,researchPanel());
+    if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,await researchPanel());
     if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
       try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
     }
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
+      const runtime=provider.runtimeState();
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
         capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
-        observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:provider.status().state,providerRunning:provider.isRunning(),
+        observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:runtime.state,providerRunning:runtime.running,
         safety:safetyStatus(),repair:repair.status()});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry','/safety'].includes(req.url)
@@ -289,7 +298,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if(req.url==='/research/study'){
           if(!incoming||Object.keys(incoming).join(',')!=='action'||incoming.action!=='freeze')throw Error('invalid research study request');
-          try{return reply(200,freezeResearchStudy());}catch{return reply(503,{status:'unavailable',reason:'research_archive_unavailable'});}
+          try{return reply(200,await freezeResearchStudy());}catch{return reply(503,{status:'unavailable',reason:'research_archive_unavailable'});}
         }
         if(req.url==='/public-book'){
           if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');

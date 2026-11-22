@@ -13,12 +13,13 @@ const {createShadowLedger}=require('../companion/shadow-ledger.cjs');
 const {appendRecord}=require('../companion/log-store.cjs');
 const {WebSocket}=require('ws');
 const vm=require('node:vm'),{createRequire}=require('node:module');
-function virtualResearchServer(changedFile=null){
+function virtualResearchServer(changedFile=null,researchOverride=null){
   const filename=require.resolve('../companion/server.cjs'),localRequire=createRequire(filename),reads=new Map();
   const replacement=changedFile?path.resolve(path.dirname(filename),changedFile):null;
   const virtualFs={...fs,readFileSync(file,options){const resolved=path.resolve(file);reads.set(resolved,(reads.get(resolved)||0)+1);
     const original=fs.readFileSync(file,options);return resolved===replacement?original+'\n// synthetic protocol change\n':original;}};
-  const scopedRequire=name=>name==='node:fs'?virtualFs:localRequire(name);scopedRequire.main=localRequire.main;
+  const scopedRequire=name=>name==='node:fs'?virtualFs:name==='./research-evaluation.cjs'&&researchOverride
+    ?{...localRequire(name),evaluateResearchAsync:researchOverride}:localRequire(name);scopedRequire.main=localRequire.main;
   const context={module:{exports:{}},require:scopedRequire,__dirname:path.dirname(filename),__filename:filename,
     Buffer,structuredClone,setInterval,clearInterval,setTimeout,clearTimeout};
   vm.runInNewContext(fs.readFileSync(filename,'utf8')+'\nmodule.exports.testFingerprints=RESEARCH_CODE;',context,{filename});
@@ -188,6 +189,40 @@ test('public research reads share a five-second RAM cache and restored source ma
   assert.equal(f.reads(),reads+1);assert.equal(f.modelCalls(),0);assert.equal(updated.evaluation.profitabilityVerified,false);
   assert.equal((await f.get('/research','https://foreign.example')).status,403);
   assert.doesNotMatch(JSON.stringify(updated),/key-cost-study|Authorization|privateFacts|confirmedTradeCosts/);
+});
+
+test('in-flight research is shared while current observations remain responsive',async t=>{
+  const f=await researchFixture(t);let release,started,calls=0;
+  const entered=new Promise(resolve=>started=resolve),gate=new Promise(resolve=>release=resolve);
+  const real=require('../companion/research-evaluation.cjs').evaluateResearchAsync;
+  const virtual=virtualResearchServer(null,async input=>{calls++;started();await gate;return real(input);});
+  await f.restart(virtual.createServer);
+  const first=f.get('/research').then(r=>r.json());await entered;
+  const second=f.get('/research').then(r=>r.json());
+  const snapshot=await f.get('/snapshot').then(r=>r.json());
+  assert.equal(snapshot.providerRunning,false);assert.equal(calls,1);
+  release();const [a,b]=await Promise.all([first,second]);assert.deepEqual(a,b);
+  assert.equal(a.schemaVersion,'research-panel/v1');assert.equal(calls,1);assert.equal(f.modelCalls(),0);
+});
+
+test('research captures the study export before yielding to later collection',async t=>{
+  const f=await researchFixture(t);await f.post('/research/study',{action:'freeze'});
+  let release,started,exports=0,arrived=false;
+  const entered=new Promise(resolve=>started=resolve),gate=new Promise(resolve=>release=resolve);
+  const real=require('../companion/research-evaluation.cjs').evaluateResearchAsync;
+  const virtual=virtualResearchServer(null,async input=>{started();await gate;return real(input);});
+  await f.restart(options=>virtual.createServer({...options,shadowLedgerFactory:settings=>{
+    const ledger=options.shadowLedgerFactory(settings);
+    return {...ledger,export(at){exports++;assert.equal(arrived,false,'the export cannot read later-arriving evidence');return ledger.export(at);}};
+  }}));
+  const pending=f.get('/research').then(r=>r.json());await entered;
+  assert.equal(exports,1);arrived=true;f.advance(1000);
+  const capturedAt=f.now()-1000;
+  await f.post('/records',{type:'observation',at:new Date(capturedAt).toISOString(),observation:{
+    sourceUrl:'https://robinhood.com/events/late-research',observedAt:new Date(capturedAt).toISOString(),pairs:[]}});
+  release();const panel=await pending;
+  assert.equal(panel.asOf,new Date(capturedAt).toISOString());assert.equal(panel.markRetention.count,0);assert.equal(exports,1);
+  assert.equal(panel.study.status,'waiting');assert.equal(f.modelCalls(),0);
 });
 
 test('trusted research freeze is next-quarter, append-only, idempotent and never activates Jev or trading',async t=>{

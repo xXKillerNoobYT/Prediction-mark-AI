@@ -4,7 +4,35 @@ const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
 const childProcess=require('node:child_process');
+const vm=require('node:vm');
+const {createRequire}=require('node:module');
 const {createServer}=require('../companion/server.cjs');
+
+test('snapshot status path keeps safety current without building an unused provider packet',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'snapshot-state-'));
+  const source=require.resolve('../companion/server.cjs'),originalRequire=createRequire(source),loaded={exports:{}};
+  let packets=0,now=Date.parse('2026-11-22T03:00:00Z'),modelCalls=0;
+  const requireWithHistory=name=>{
+    const value=originalRequire(name);if(name!=='./market-context.cjs')return value;
+    return {...value,createHistory(){const history=value.createHistory();return {...history,packet(...args){packets++;return history.packet(...args);}};}};
+  };
+  vm.runInNewContext(fs.readFileSync(source,'utf8'),{require:requireWithHistory,module:loaded,__dirname:path.dirname(source),__filename:source,
+    Buffer,URL,structuredClone,AbortController,setTimeout,clearTimeout,setInterval,clearInterval,console,process});
+  const server=loaded.exports.createServer({extensionId:'a'.repeat(32),logFile:path.join(dir,'log'),now:()=>now,healthIntervalMs:60000,
+    credentialStore:{supported:true,load:()=> 'fake-snapshot-state-key'},fetchImpl:async()=>{modelCalls++;throw Error('no model request');}});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>{server.close();const resolved=fs.realpathSync(dir);assert.equal(path.dirname(resolved),fs.realpathSync(os.tmpdir()));
+    assert.match(path.basename(resolved),/^snapshot-state-/);fs.rmSync(resolved,{recursive:true,force:true});});
+  const get=async route=>(await fetch('http://127.0.0.1:'+server.address().port+route,{headers:{Connection:'close'}})).json();
+  const first=await get('/snapshot');
+  assert.equal(first.providerState,'configured_stopped');assert.equal(first.providerRunning,false);assert.equal(first.safety.state,'syncing');
+  assert.equal(packets,0,'observations do not request a model history packet');
+  now+=120001;
+  const fault=await get('/snapshot');assert.equal(fault.providerState,'configured_stopped');assert.equal(fault.providerRunning,false);
+  assert.equal(fault.safety.state,'paused');assert.equal(fault.safety.ready,false);assert.equal(packets,0);
+  const full=await get('/provider/status');assert.equal(full.state,'configured_stopped');assert.equal(full.running,false);
+  assert.ok(packets>0,'the measured history path is exercised by the full provider endpoint');assert.equal(modelCalls,0);
+});
 
 test('key API is Origin restricted, RAM only, never echoed/exported, and Save makes no provider request',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'provider-http-'));

@@ -146,10 +146,14 @@ function holdoutCheck(manifest,fingerprints,rows,asOf){
     return {status:asOf<time(frozen.evaluationStart)?'waiting_for_evaluation_start':asOf<time(frozen.evaluationEnd)?'partial_declared_holdout':'completed_declared_holdout',valid:true,manifest:frozen};
   }catch{return {status:'invalid_or_leaking_manifest',valid:false};}
 }
-function evaluateResearch({shadow,publicRecords=[],asOf=shadow?.asOf,holdoutManifest=null,fingerprints=null,regimeLabels=[]}={}){
+function validateInput({shadow,publicRecords=[],asOf=shadow?.asOf,regimeLabels=[]}={}){
   const at=time(asOf);if(!Number.isFinite(at)||!Number.isFinite(time(shadow?.asOf))||at>time(shadow.asOf)
     ||shadow?.mode!=='shadow'||!Array.isArray(shadow.rounds)||shadow.rounds.length>128
     ||!Array.isArray(publicRecords)||publicRecords.length>100000||!Array.isArray(regimeLabels)||regimeLabels.length>128)throw Error('invalid_research_input');
+  return at;
+}
+function evaluateCore({shadow,publicRecords=[],asOf=shadow?.asOf,holdoutManifest=null,fingerprints=null,regimeLabels=[]}={},prepared=null){
+  const at=validateInput({shadow,publicRecords,asOf,regimeLabels});
   const rejected={rounds:0,ambiguousCycles:0,publicRecords:0,regimeLabels:0};
   const normalized=[],starts=[];
   for(const raw of shadow.rounds){const start=time(raw?.start),end=time(raw?.end);if(start%Q===0&&end-start===Q&&end<=at)starts.push(start);
@@ -174,7 +178,8 @@ function evaluateResearch({shadow,publicRecords=[],asOf=shadow?.asOf,holdoutMani
     else if(r?.settlement&&r.policy.settlementFeeCents!==null&&c.jevExpenseCents!==null)
       net=(r.settlement.winner===r.entry.side?100:0)-r.entry.fill.priceCents-2-r.policy.settlementFeeCents-c.jevExpenseCents;
     return {...c,terminal:!!r?.entry?.fill&&!!r?.settlement,comparatorNetCents:net};});
-  const marks=sourceMarks(publicRecords,at,rejected),regimes=new Map();
+  const marks=prepared?prepared.marks:sourceMarks(publicRecords,at,rejected),regimes=new Map();
+  if(prepared)rejected.publicRecords=prepared.rejections;
   for(const c of cycles){const r=rows.find(v=>v.id===c.roundId),decision=time(r?.entry?.preparedAt)||time(c.start);
     const labels=regimeLabels.filter(v=>v?.roundId===c.roundId),valid=labels.filter(v=>REGIMES.has(v.label)
       &&Number.isFinite(time(v.observedAt))&&time(v.observedAt)<=decision&&time(v.receivedAt)>=time(v.observedAt)&&time(v.receivedAt)<=decision
@@ -214,4 +219,17 @@ function evaluateResearch({shadow,publicRecords=[],asOf=shadow?.asOf,holdoutMani
     budgetHistory,capitalScenarios:{stakeDollars:Array.from({length:100},(_,i)=>i+1),currentReferenceContracts:1,minimumSizeStatus:'not_established; requires measured positive edge and complete uncertainty/accounting evidence',executionLimitsChanged:false},
     rejected,profitabilityVerified:false};
 }
-module.exports={evaluateResearch,freezeHoldout};
+function evaluateResearch(input){return evaluateCore(input);}
+async function evaluateResearchAsync(input){
+  validateInput(input);
+  // Freeze availability and evidence before yielding to live collection. Never
+  // let records arriving during this calculation enter its earlier as-of view.
+  const frozen=structuredClone(input),at=time(frozen.asOf??frozen.shadow.asOf);
+  const records=frozen.publicRecords||[],marks=[],rejected={publicRecords:0};
+  for(let i=0;i<records.length;i+=8){
+    await new Promise(resolve=>setImmediate(resolve));
+    marks.push(...sourceMarks(records.slice(i,i+8),at,rejected));
+  }
+  return evaluateCore(frozen,{marks,rejections:rejected.publicRecords});
+}
+module.exports={evaluateResearch,evaluateResearchAsync,freezeHoldout};

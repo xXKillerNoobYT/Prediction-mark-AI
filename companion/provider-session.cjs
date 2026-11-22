@@ -315,6 +315,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     imageReason = settings.screenshotEnabled ? 'Put the public About section in view to permit a verified crop' : 'Screenshot fallback is off';
     return status();
   }
+  function runtimeState() {
+    enforceSafety();
+    return {state,running};
+  }
   function status() {
     const safety=enforceSafety();
     let current = null;
@@ -436,6 +440,6 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
         ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
   }
-  return {configure, forget, control, stop, updateSettings, status, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,isRunning:()=>running};
+  return {configure, forget, control, stop, updateSettings, status, runtimeState, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,isRunning:()=>running};
 }
 module.exports = {createProviderSession};
