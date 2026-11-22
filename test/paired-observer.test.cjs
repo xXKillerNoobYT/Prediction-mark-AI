@@ -509,16 +509,19 @@ test('an event timeout repeats both documents and still requires the healthy pee
   }
 });
 
-test('a failed event retry releases fresh BTC by three seconds and late first replies cannot publish',async()=>{
+test('an event timeout releases fresh BTC before its retry finishes and late replies cannot publish',async()=>{
   const deadlines=[],pending=[];
   const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message)
     :new Promise(resolve=>pending.push({message,resolve}))});
   f.tick();await f.flush();assert.equal(f.writes.length,0);
   assert.equal(pending[0].message.expiresAt,now+1500);
   f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
-  assert.equal(pending.length,2);assert.equal(pending[1].message.expiresAt,now+3000);assert.equal(f.writes.length,0);
+  assert.equal(pending.length,2);assert.equal(pending[1].message.expiresAt,now+3000);
+  assert.equal(f.socket.sent.length,0);assert.deepEqual(f.writes.map(r=>r.type),['spot']);
+  assert.equal(f.writes[0].spot.observedAt,iso(0));assert.equal(f.writes[0].spot.lastReadAt,iso(0));
+  assert.equal(f.writes[0].spot.lastSourceUpdateAt,iso(0));
   f.setNow(now+3000);deadlines.filter(t=>t.ms===1500).at(-2).fn();await f.flush();
-  assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.writes[0].spot.lastSourceUpdateAt,iso(0));
+  assert.deepEqual(f.writes.map(r=>r.type),['spot']);
   assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');
   f.setNow(now+3100);for(const p of pending)p.resolve(freshEvent(f.observation,p.message));await f.flush();
   assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.state.observation,undefined);
@@ -560,7 +563,8 @@ test('timeout recovery refreshes both network originals before paired recapture 
     f.tick();await f.flush();offset=1500;f.setNow(now+offset);deadlines.filter(t=>t.ms===1500)[role==='event'?0:1].fn();await f.flush();
     assert.deepEqual(fetches,{event:2,spot:2});assert.deepEqual(reads,{event:2,spot:2});
     offset=2900;f.setNow(now+offset);release();await f.flush();
-    assert.equal(f.socket.sent[0].status,'received');assert.deepEqual(f.writes.map(r=>r.type),['observation']);
+    assert.equal(f.socket.sent[0].status,'received');
+    assert.deepEqual(f.writes.map(r=>r.type),role==='event'?['spot','observation']:['observation']);
     assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(1400));
     assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(1400));
     assert.equal(f.state.observation.spotContext.sourceEvidence.receivedAt,iso(1450));
@@ -660,7 +664,7 @@ test('simultaneous role timeouts do not trigger a speculative retry or publish e
   assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');assert.equal(f.socket.sent[0].diagnostics.spotResult,'timeout');
 });
 
-test('Stop, changed sessions, navigation and newer cycles cancel either role retry before publication',async()=>{
+test('Stop, changed sessions, navigation and newer cycles cancel retries without retracting released BTC',async()=>{
   for(const role of ['event','spot'])for(const change of ['stop','session','eventNavigation','spotNavigation','newerCycle']){
     const deadlines=[],pending=[];
     const value=(message,offset)=>role==='event'?freshEvent(f.observation,message,offset):freshSpot(message,{readAt:iso(offset)});
@@ -673,7 +677,8 @@ test('Stop, changed sessions, navigation and newer cycles cancel either role ret
     if(change==='newerCycle'){f.tick(2);await f.flush();}
     f.setNow(now+2000);pending[1].resolve(value(pending[1].message,2000));await f.flush();
     pending[0].resolve(value(pending[0].message,0));await f.flush();
-    assert.equal(f.writes.length,0,change);assert.equal(f.state.observation,undefined,change);
+    assert.deepEqual(f.writes.map(r=>r.type),role==='event'?['spot']:[],change);
+    assert.equal(f.state.observation,undefined,change);
     assert.equal(f.socket.sent.at(-1).status,'superseded',change);
   }
 });

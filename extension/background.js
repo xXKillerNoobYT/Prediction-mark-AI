@@ -691,6 +691,26 @@ async function collectPairedTask(request,epoch){
         return null;
       }finally{addElapsed(kind+'CaptureMs',started);}
     };
+    const publishStandaloneSpot=async result=>{
+      const spot=result?.kind==='spot'&&result.status==='captured'&&result.generation===request.generation
+        &&result.cycleId===request.cycleId&&typeof result.documentId==='string'&&result.documentId
+        ?PublicRecords.sanitizeSpot(result.spot):null;
+      const tab=spot?await chrome.tabs.get(state.spotTabId).catch(()=>null):null;
+      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']);
+      if(epoch!==connectionEpoch||request.generation!==connectionGeneration||request.cycleId!==lastSocketCycle
+        ||!captureAlive(request.captureOwner)
+        ||!latest.enabled||latest.collectorCommandId!==state.collectorCommandId
+        ||latest.eventTabId!==state.eventTabId||latest.spotTabId!==state.spotTabId||Date.now()>=expiresAt)return false;
+      const priorRead=Date.parse(latest.spot?.lastReadAt||latest.spot?.observedAt);
+      const fresh=spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
+        &&result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
+        &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
+        &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead);
+      const saved=await publishObservedState({collectorReadyCommandId:null,...(fresh?{spot}:{})},request.captureOwner,
+        ()=>captureAlive(request.captureOwner)&&request.cycleId===lastSocketCycle);
+      if(fresh&&saved&&captureAlive(request.captureOwner)&&request.cycleId===lastSocketCycle)queueRecord({type:'spot',at:spot.observedAt,spot});
+      return saved;
+    };
     const firstDeadline=Math.min(expiresAt,Date.now()+1500);
     const results=await Promise.all(['event','spot'].map(kind=>captureRole(kind,firstDeadline)));
     for(let index=0;index<results.length;index++)if(results[index]&&results[index].tabNavigationVersion!==(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0)){
@@ -700,6 +720,8 @@ async function collectPairedTask(request,epoch){
     if(Date.now()>=expiresAt||!currentCollectorSession(current,state,request,epoch)||request.cycleId!==lastSocketCycle)return finish({status:'superseded'});
     const retryIndex=!results[0]&&diagnostics.event.result==='timeout'&&results[1]?0
       :!results[1]&&diagnostics.spot.result==='timeout'&&results[0]?1:-1;
+    // Do not hold a validated BTC read behind the event role's second deadline.
+    if(retryIndex===0&&!await publishStandaloneSpot(results[1]))return finish({status:'superseded'});
     if(retryIndex>=0&&expiresAt-Date.now()>=500){
       diagnostics.retryRole=retryIndex===0?'event':'spot';
       const peerIndex=1-retryIndex,priorPeer=results[peerIndex];
@@ -744,24 +766,7 @@ async function collectPairedTask(request,epoch){
       if(saved.status!=='finding_current_market')return finish(saved);
       diagnostics.status=saved.status;
     }
-    const result=results[1];
-    const spot=result?.kind==='spot'&&result.status==='captured'&&result.generation===request.generation
-      &&result.cycleId===request.cycleId&&typeof result.documentId==='string'&&result.documentId
-      ?PublicRecords.sanitizeSpot(result.spot):null;
-    const tab=spot?await chrome.tabs.get(state.spotTabId).catch(()=>null):null;
-    const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']);
-    if(epoch!==connectionEpoch||request.generation!==connectionGeneration||request.cycleId!==lastSocketCycle
-      ||!captureAlive(request.captureOwner)
-      ||!latest.enabled||latest.collectorCommandId!==state.collectorCommandId
-      ||latest.eventTabId!==state.eventTabId||latest.spotTabId!==state.spotTabId||Date.now()>=expiresAt)return finish({status:'superseded'});
-    const priorRead=Date.parse(latest.spot?.lastReadAt||latest.spot?.observedAt);
-    const fresh=spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
-      &&result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
-      &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
-      &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead);
-    const saved=await publishObservedState({collectorReadyCommandId:null,...(fresh?{spot}:{})},request.captureOwner,
-      ()=>captureAlive(request.captureOwner)&&request.cycleId===lastSocketCycle);
-    if(fresh&&saved&&captureAlive(request.captureOwner)&&request.cycleId===lastSocketCycle)queueRecord({type:'spot',at:spot.observedAt,spot});
+    if(!await publishStandaloneSpot(results[1]))return finish({status:'superseded'});
     return finish({status:diagnostics.status});
   }finally{
     if(captureAlive(request.captureOwner))void chrome.storage.local.set({acquisitionDiagnostics:diagnostics}).catch(()=>{});
