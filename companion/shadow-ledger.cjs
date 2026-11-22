@@ -214,7 +214,15 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     const round=clone(current);let observation=null,spot=null;
     try{observation=Public.sanitizeObservation(input.observation);spot=Public.sanitizeSpot(input.spot);}catch{}
     const running=input.jevRunning===true&&input.observerRunning===true;
-    const ready=running&&observation&&Public.snapshot(observation,spot,false,'ok',at).liveUsable===true;
+    const quotes=Public.quoteStatuses(observation,at,5000);
+    const quoteExpiries=Object.values(quotes).filter(q=>q.bidStatus==='fresh'||q.askStatus==='fresh')
+      .map(q=>Date.parse(q.observedAt)+5000);
+    const pair=observation?.acquisition;
+    const sourceTimes=[observation?.observedAt,observation?.sourceHealth?.lastReadAt,observation?.sourceHealth?.lastSourceUpdateAt,
+      spot?.observedAt,spot?.lastReadAt,spot?.lastSourceUpdateAt,pair?.eventReadAt,pair?.spotReadAt,pair?.capturedAt].map(Date.parse);
+    const coveredUntil=Math.min(Date.parse(round.end),...sourceTimes.map(time=>time+5000),quoteExpiries.length?Math.max(...quoteExpiries):-Infinity);
+    const ready=running&&observation&&Public.snapshot(observation,spot,false,'ok',at).liveUsable===true
+      &&Number.isFinite(coveredUntil)&&coveredUntil>at;
     const identity=ready?identityFromObservation(observation):null;
     if(!ready||!identity){round.hasGap=true;round.reason=running?'public_inputs_unavailable':'session_paused';save(round,at);return status(at);}
     if(identity.window.start!==round.start||round.identity&&round.identity.fingerprint!==identity.fingerprint){
@@ -224,13 +232,9 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     round.identity=identity;round.observedData=true;round.reason='watching';
     const previousCoverage=Date.parse(round.coverage.coveredUntil),first=round.coverage.firstFreshAt;
     const gap=first?Math.max(0,at-previousCoverage):Math.max(0,at-Date.parse(round.start));
-    const times=[observation.observedAt,observation.sourceHealth?.lastSourceUpdateAt,spot.observedAt,spot.lastSourceUpdateAt,
-      ...observation.pairs.flatMap(p=>[p.observedAt,p.quoteEvidence?.receivedAt,p.quoteEvidence?.identityVerifiedAt,p.quoteEvidence?.metadataReceivedAt])]
-      .filter(Boolean).map(Date.parse);
-    round.coverage={firstFreshAt:first||stamp(at),lastFreshAt:stamp(at),coveredUntil:stamp(Math.min(Date.parse(round.end),...times.map(t=>t+5000))),
+    round.coverage={firstFreshAt:first||stamp(at),lastFreshAt:stamp(at),coveredUntil:stamp(coveredUntil),
       maxGapMs:Math.max(round.coverage.maxGapMs,gap)};
     round.hasGap||=gap>0;
-    const quotes=Public.quoteStatuses(observation,at,5000);
     function fill(order){
       if(!order||order.fill)return;
       const q=quotes[order.side],value=order.action==='BUY'?q?.ask:q?.bid,source=Date.parse(q?.observedAt);

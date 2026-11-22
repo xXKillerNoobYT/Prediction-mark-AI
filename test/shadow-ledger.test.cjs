@@ -31,6 +31,10 @@ function fixture(t,options={}){
   let at=T;const filePath=path.join(dir,'public.shadow.jsonl'),ledger=createShadowLedger({filePath,now:()=>at,...options});
   return {ledger,filePath,setNow:n=>{at=n;},get now(){return at;},reopen:()=>createShadowLedger({filePath,now:()=>at,...options})};
 }
+function quoteAt(value,side,at){
+  const pair=value.observation.pairs.find(q=>q.side===side),time=iso(at);pair.observedAt=time;
+  pair.quoteEvidence={...pair.quoteEvidence,...Object.fromEntries(['sourceUpdatedAt','receivedAt','validatedAt','identityVerifiedAt','metadataReceivedAt'].map(key=>[key,time]))};
+}
 const current=s=>s.rounds.at(-1);
 function settled(identity,at,winner='YES'){
   return {status:'settled',reason:null,identityFingerprint:identity.fingerprint,observedAt:iso(at),resolutionTime:identity.window.end,
@@ -46,13 +50,82 @@ test('shadow records a public would-prepare, never a real holding, and resting l
   const restart=f.reopen();assert.deepEqual(restart.status(T+1000),s);restart.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
   assert.equal(current(restart.status(T+1000)).entry.quantity,1);
 });
-test('no prospective backfill or actions while paused, stale, implied, expired, incomplete or model WAIT',t=>{
+test('no prospective backfill or actions while paused or with stale, missing or implied selected quotes, expired input or model WAIT',t=>{
   const f=fixture(t);assert.equal(f.ledger.observe({...input(),jevRunning:false}).rounds.length,0);
   const changes=[v=>v.forecast.modelAction='WAIT',v=>v.forecast.expiresAt=iso(T),v=>v.spot.lastSourceUpdateAt=iso(T-5000),
-    v=>v.observation.pairs.pop(),v=>v.observation.pairs[0].provenance='implied'];
+    v=>{v.observation.pairs=v.observation.pairs.filter(q=>q.side!=='YES');},v=>quoteAt(v,'YES',T-5000),v=>quoteAt(v,'YES',T+1),
+    v=>v.observation.pairs.find(q=>q.side==='YES').ask=null,v=>v.observation.pairs[0].provenance='implied'];
   for(const change of changes){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-shadow-invalid-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
-    const ledger=createShadowLedger({filePath:path.join(dir,'p.shadow.jsonl'),now:()=>T}),v=input();change(v);assert.equal(current(ledger.observe(v)).entry,null);}
+    const ledger=createShadowLedger({filePath:path.join(dir,'p.shadow.jsonl'),now:()=>T}),v=input();change(v);const result=ledger.observe(v);
+    assert.equal(result.status,'recording');assert.equal(current(result).entry,null);}
   const s=f.ledger.observe(input());assert.equal(s.rounds.length,1);assert.equal(current(s).partialStart,true);
+});
+
+for(const side of ['YES','NO'])for(const opposite of ['missing','stale'])test('shadow permits a fresh '+side+' ask with '+opposite+' opposite history without inventing execution',t=>{
+  const f=fixture(t),v=input(T,side==='YES'?{}:{action:'NO',p:.2,yesBid:29,yesAsk:30,noBid:59,noAsk:60}),other=side==='YES'?'NO':'YES';
+  if(opposite==='missing')v.observation.pairs=v.observation.pairs.filter(q=>q.side===side);else quoteAt(v,other,T-6000);
+  const original=structuredClone(v.observation),safe=P.sanitizeObservation(v.observation),quotes=P.quoteStatuses(safe,T,5000);
+  assert.equal(quotes[side].askStatus,'fresh');assert.equal(quotes[other].askStatus,opposite==='missing'?'unavailable':'stale');
+  const result=f.ledger.observe(v),order=current(result).entry;assert.equal(result.status,'recording');
+  assert.equal(order.action,'BUY');assert.equal(order.side,side);assert.equal(order.wouldPrepare,true);assert.equal(order.exactLiveSubmission,false);
+  assert.equal(order.quoteSourceAt,iso(T-100));assert.equal(order.preparedAt,iso(T));assert.equal(order.forecastInputAt,iso(T));assert.equal(order.fill,null);
+  assert.deepEqual(v.observation,original);if(opposite==='stale')assert.equal(quotes[other].observedAt,iso(T-6000));
+  assert.equal(current(result).coverage.coveredUntil,iso(T+4900));assert.ok(Date.parse(current(result).coverage.coveredUntil)>Date.parse(current(result).coverage.lastFreshAt));
+  const saved=fs.readFileSync(f.filePath,'utf8');assert.deepEqual(f.ledger.observe(v),result);assert.equal(fs.readFileSync(f.filePath,'utf8'),saved);
+  assert.deepEqual(f.reopen().status(T),result);
+});
+
+test('fresh actual leg handoffs preserve continuous quote coverage without a false gap',t=>{
+  const f=fixture(t),start=Math.floor(T/Q)*Q;
+  const first=JSON.parse(JSON.stringify(input(start+100,{action:'WAIT'})).replaceAll(iso(start+100),iso(start)));
+  first.observation.pairs=first.observation.pairs.filter(q=>q.side==='YES');
+  let result=f.ledger.observe(first,start);assert.equal(result.status,'recording');assert.equal(current(result).coverage.coveredUntil,iso(start+5000));
+  const next=input(start+4000,{action:'WAIT'});quoteAt(next,'YES',start);quoteAt(next,'NO',start+3500);
+  result=f.ledger.observe(next,start+4000);assert.equal(current(result).coverage.coveredUntil,iso(start+8500));
+  const last=input(start+8000,{action:'WAIT'});quoteAt(last,'YES',start+7500);quoteAt(last,'NO',start+3500);
+  result=f.ledger.observe(last,start+8000);assert.equal(result.status,'recording');assert.equal(current(result).coverage.coveredUntil,iso(start+12500));
+  assert.equal(current(result).coverage.maxGapMs,0);assert.equal(current(result).hasGap,false);assert.deepEqual(f.reopen().status(start+8000),result);
+});
+
+test('original identity metadata remains valid relative to validation without renewing its timestamps',t=>{
+  const f=fixture(t),at=T+1000,v=input(at,{action:'WAIT'});v.observation.pairs=v.observation.pairs.filter(q=>q.side==='YES');quoteAt(v,'YES',T-100);
+  Object.assign(v.observation.pairs[0].quoteEvidence,{identityVerifiedAt:iso(T-4900),metadataReceivedAt:iso(T-4900)});
+  const original=structuredClone(v.observation),safe=P.sanitizeObservation(v.observation);assert.deepEqual(safe.conflicts,[]);
+  const result=f.ledger.observe(v,at);assert.equal(result.status,'recording');assert.equal(current(result).coverage.lastFreshAt,iso(at));
+  assert.equal(current(result).coverage.coveredUntil,iso(T+4900));assert.deepEqual(v.observation,original);
+  assert.equal(safe.pairs[0].quoteEvidence.identityVerifiedAt,iso(T-4900));assert.deepEqual(f.reopen().status(at),result);
+});
+
+test('all stale or absent actual quote legs leave an honest gap without damaging the shadow archive',t=>{
+  for(const unavailable of ['stale','missing']){
+    const f=fixture(t),v=input();
+    if(unavailable==='stale')for(const side of ['YES','NO'])quoteAt(v,side,T-5000);
+    else for(const pair of v.observation.pairs){pair.bid=null;pair.ask=null;}
+    const result=f.ledger.observe(v);assert.equal(result.status,'recording');assert.equal(current(result).reason,'public_inputs_unavailable');
+    assert.equal(current(result).entry,null);assert.equal(current(result).hasGap,true);assert.equal(current(result).coverage.lastFreshAt,null);
+    assert.equal(current(result).coverage.coveredUntil,null);assert.deepEqual(f.reopen().status(T),result);
+  }
+});
+
+test('exact quote expiry cannot renew shadow coverage from a newer capture alone',t=>{
+  const f=fixture(t),first=input(T,{action:'WAIT'});first.observation.pairs=first.observation.pairs.filter(q=>q.side==='YES');
+  f.ledger.observe(first,T);
+  const before=input(T+4899,{action:'WAIT'});before.observation.pairs=before.observation.pairs.filter(q=>q.side==='YES');quoteAt(before,'YES',T-100);
+  let result=f.ledger.observe(before,T+4899);assert.equal(result.status,'recording');assert.equal(current(result).coverage.lastFreshAt,iso(T+4899));assert.equal(current(result).coverage.coveredUntil,iso(T+4900));
+  const expired=input(T+4900,{action:'WAIT'});expired.observation.pairs=expired.observation.pairs.filter(q=>q.side==='YES');quoteAt(expired,'YES',T-100);
+  result=f.ledger.observe(expired,T+4900);assert.equal(result.status,'recording');assert.equal(current(result).reason,'public_inputs_unavailable');
+  assert.equal(current(result).coverage.lastFreshAt,iso(T+4899));assert.equal(current(result).coverage.coveredUntil,iso(T+4900));
+  const fresh=input(T+5000,{action:'WAIT'});fresh.observation.pairs=fresh.observation.pairs.filter(q=>q.side==='YES');
+  result=f.ledger.observe(fresh,T+5000);assert.equal(result.status,'recording');assert.equal(current(result).coverage.coveredUntil,iso(T+9900));
+});
+
+test('an old selected source cannot create a forward fill while another actual leg is fresh',t=>{
+  const f=fixture(t);f.ledger.observe(input());
+  const retained=input(T+1000,{yesBid:58,yesAsk:59});quoteAt(retained,'YES',T-100);
+  const original=structuredClone(retained.observation);let result=f.ledger.observe(retained,T+1000);
+  assert.equal(result.status,'recording');assert.equal(current(result).entry.fill,null);assert.equal(current(result).entry.quoteSourceAt,iso(T-100));assert.deepEqual(retained.observation,original);
+  result=f.ledger.observe(input(T+2000,{yesBid:58,yesAsk:59}),T+2000);assert.equal(result.status,'recording');
+  assert.equal(current(result).entry.fill.sourceAt,iso(T+1900));assert.equal(current(result).entry.fill.at,iso(T+2000));assert.equal(current(result).entry.exactLiveSubmission,false);
 });
 test('ten consecutive calendar quarters include skipped and unfilled quarters, with running costs charged once',t=>{
   const f=fixture(t);f.ledger.observe(input());
