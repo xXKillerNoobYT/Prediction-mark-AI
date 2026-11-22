@@ -40,7 +40,7 @@ test('non-quarter event windows cannot become event identities',()=>{
 });
 
 function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLogs=false,deadlineTimer=setTimeout}={}){
-  let time=now,listener;
+  let time=now,listener,storageListener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
   const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
@@ -52,8 +52,11 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   }
   const observation={sourceUrl:'https://robinhood.com/events/example',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
     sourceHealth:{lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'},observedAt:iso(0),roundKey:'test-round'};
-  const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);},
-    async remove(keys){for(const key of Array.isArray(keys)?keys:[keys])delete state[key];}}},
+  const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){
+      const changes=Object.fromEntries(Object.entries(value).filter(([key,next])=>state[key]!==next).map(([key,next])=>[key,{oldValue:state[key],newValue:next}]));
+      Object.assign(state,value);if(Object.keys(changes).length)storageListener?.(changes,'local');
+    },async remove(keys){for(const key of Array.isArray(keys)?keys:[keys])delete state[key];}},
+    onChanged:{addListener(fn){storageListener=fn;}}},
     tabs:{async get(id){return tabMap.get(id);},async query(options){queries.push(options);return [...tabMap].map(([id,tab])=>({id,...tab}));},
       onUpdated:{addListener(fn){this.fire=fn;}},onReplaced:{addListener(fn){this.fire=fn;}},
       async reload(id){reloads.push(id);},async sendMessage(id,message){requests.push({id,message});
@@ -100,7 +103,7 @@ test('a reconnect reuses only the current worker RAM tag and pauses its existing
 });
 
 test('an unrecognized observer owner never retains automatic recovery authority',async()=>{
-  let pauses=0,disarms=0;const automatic={status:()=>({state:'armed'}),pauseRecovery(){pauses++;},disarm(){disarms++;},tick(){}};
+  let pauses=0,disarms=0,state='armed';const automatic={status:()=>({state}),pauseRecovery(){pauses++;},disarm(){disarms++;state='disarmed';},tick(){}};
   const f=worker({automatic});f.socket.close();await f.flush();assert.equal(pauses,0);assert.equal(disarms,1);
 });
 
@@ -519,6 +522,8 @@ test('an event timeout releases fresh BTC before its retry finishes and late rep
   f.setNow(now+1500);deadlines.find(t=>t.ms===1500).fn();await f.flush();
   assert.equal(pending.length,2);assert.equal(pending[1].message.expiresAt,now+3000);
   assert.equal(f.socket.sent.length,0);assert.deepEqual(f.writes.map(r=>r.type),['spot']);
+  assert.equal(f.state.spot,undefined);assert.equal(f.state.observation,undefined);
+  assert.notEqual(f.state.collectorReadyCommandId,f.state.collectorCommandId);
   assert.equal(f.writes[0].spot.observedAt,iso(0));assert.equal(f.writes[0].spot.lastReadAt,iso(0));
   assert.equal(f.writes[0].spot.lastSourceUpdateAt,iso(0));
   f.setNow(now+3000);deadlines.filter(t=>t.ms===1500).at(-2).fn();await f.flush();
@@ -528,39 +533,41 @@ test('an event timeout releases fresh BTC before its retry finishes and late rep
   assert.deepEqual(f.writes.map(r=>r.type),['spot']);assert.equal(f.state.observation,undefined);
 });
 
-test('a pending early BTC write rolls back after session, tabs, navigation, cycle, disconnect, or freshness invalidation',async t=>{
+test('a pending early BTC release is fenced by session, tabs, navigation, cycle, disconnect, and freshness',async t=>{
   for(const change of ['stop','session','event-tab','spot-tab','navigation','new-cycle','disconnect','stale','newer-spot'])await t.test(change,async()=>{
     const deadlines=[];
     const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
     const newerSpot={price:'$64,124.00',observedAt:iso(1600),lastReadAt:iso(1600),lastSourceUpdateAt:iso(1600),sourceStatus:'fresh'};
-    const set=f.chrome.storage.local.set;let release,blocked=false;
-    f.chrome.storage.local.set=value=>{
-      if(value.spot&&!blocked){blocked=true;return new Promise(resolve=>{release=async()=>{
-        await set(value);if(change==='newer-spot')f.state.spot=newerSpot;resolve();
-      };});}
-      return set(value);
+    const get=f.chrome.storage.local.get;let release,blocked=false;
+    f.chrome.storage.local.get=async keys=>{
+      const value=await get(keys);
+      if(Array.isArray(keys)&&keys.includes('spot')&&!blocked){
+        blocked=true;return new Promise(resolve=>{release=()=>resolve(value);});
+      }
+      return value;
     };
     f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();await f.flush();
     assert.equal(typeof release,'function');
-    if(change==='stop')f.state.enabled=false;
-    if(change==='session')f.state.collectorCommandId++;
-    if(change==='event-tab')f.state.eventTabId=3;
-    if(change==='spot-tab')f.state.spotTabId=3;
+    if(change==='stop')await f.chrome.storage.local.set({enabled:false});
+    if(change==='session')await f.chrome.storage.local.set({collectorCommandId:6});
+    if(change==='event-tab')await f.chrome.storage.local.set({eventTabId:3});
+    if(change==='spot-tab')await f.chrome.storage.local.set({spotTabId:3});
     if(change==='navigation')f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
     if(change==='new-cycle'){f.tick(2);await f.flush();}
     if(change==='disconnect'){f.socket.close();await f.flush();}
     if(change==='stale')f.setNow(now+5000);
+    if(change==='newer-spot')await f.chrome.storage.local.set({spot:newerSpot});
     await release();await f.flush();await f.flush();
     assert.deepEqual(f.state.spot,change==='newer-spot'?newerSpot:undefined,change);assert.deepEqual(f.writes,[],change);
-    assert.equal(f.state.collectorReadyCommandId,null,change);
+    assert.notEqual(f.state.collectorReadyCommandId,f.state.collectorCommandId,change);
   });
 });
 
-test('a hanging early BTC write cannot suppress the event retry or its timeout diagnostics',async()=>{
+test('a hanging early BTC validation cannot suppress the event retry or its timeout diagnostics',async()=>{
   const deadlines=[];
   const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
-  const set=f.chrome.storage.local.set;
-  f.chrome.storage.local.set=value=>value.spot?new Promise(()=>{}):set(value);
+  const get=f.chrome.storage.local.get;
+  f.chrome.storage.local.get=keys=>Array.isArray(keys)&&keys.includes('spot')?new Promise(()=>{}):get(keys);
   f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();await f.flush();
   const eventAttempts=f.requests.filter(value=>value.id===1&&value.message.type==='capturePair').length;
   f.setNow(now+4500);deadlines.find(value=>value.ms===4500).fn();await f.flush();
@@ -568,6 +575,74 @@ test('a hanging early BTC write cannot suppress the event retry or its timeout d
   assert.equal(f.socket.sent[0].diagnostics.eventResult,'timeout');
   assert.equal(f.state.acquisitionDiagnostics.event.result,'timeout');
   assert.equal(f.writes.length,0);assert.equal(f.state.spot,undefined);
+});
+
+test('Stop wins over a stale BTC validation snapshot without leaving state or a queued record',async()=>{
+  const deadlines=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
+  const get=f.chrome.storage.local.get;let release;
+  f.chrome.storage.local.get=async keys=>{
+    const value=await get(keys);
+    if(Array.isArray(keys)&&keys.includes('spot')&&!release){
+      const stale={...value,enabled:true};return new Promise(resolve=>{release=()=>resolve(stale);});
+    }
+    return value;
+  };
+  f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();
+  for(let i=0;i<5&&!release;i++)await f.flush();assert.equal(typeof release,'function');
+  await f.chrome.storage.local.set({enabled:false});release();await f.flush();await f.flush();
+  assert.equal(f.state.spot,undefined);assert.deepEqual(f.writes,[]);
+});
+
+test('early BTC release never rolls back or removes a newer valid spot',async()=>{
+  const deadlines=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
+  const get=f.chrome.storage.local.get,remove=f.chrome.storage.local.remove;
+  const newer={price:'$64,124.00',observedAt:iso(1600),lastReadAt:iso(1600),lastSourceUpdateAt:iso(1600),sourceStatus:'fresh'};
+  let release,blocked=false,removeCalls=0;
+  f.chrome.storage.local.get=async keys=>{
+    const value=await get(keys);
+    if(Array.isArray(keys)&&keys.includes('spot')&&!blocked){blocked=true;return new Promise(resolve=>{release=()=>resolve(value);});}
+    return value;
+  };
+  f.chrome.storage.local.remove=async keys=>{removeCalls++;return remove(keys);};
+  f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();await f.flush();
+  assert.equal(typeof release,'function');await f.chrome.storage.local.set({spot:newer,enabled:false});release();await f.flush();await f.flush();
+  assert.deepEqual(f.state.spot,newer);assert.equal(removeCalls,0);assert.deepEqual(f.writes,[]);
+});
+
+test('rejecting early BTC validation is handled immediately while event retry remains bounded',async t=>{
+  const deadlines=[],unhandled=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>id===2?freshSpot(message):new Promise(()=>{})});
+  const get=f.chrome.storage.local.get;let rejectNext=false;
+  f.chrome.storage.local.get=keys=>rejectNext&&Array.isArray(keys)&&keys.includes('spot')
+    ?(rejectNext=false,Promise.reject(Error('early_validation_rejected'))):get(keys);
+  const onUnhandled=reason=>{if(reason?.message==='early_validation_rejected')unhandled.push(reason);};
+  process.on('unhandledRejection',onUnhandled);t.after(()=>process.off('unhandledRejection',onUnhandled));
+  f.tick();await f.flush();rejectNext=true;f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();
+  await f.flush();await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.requests.filter(value=>value.id===1&&value.message.type==='capturePair').length,2);
+  assert.deepEqual(unhandled,[]);assert.deepEqual(f.writes,[]);
+});
+
+test('a delayed timeout diagnostic checkpoint cannot overwrite a newer completed cycle',async()=>{
+  const deadlines=[];let firstEvent=true;
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>{
+    if(message.cycleId===1&&id===1&&firstEvent){firstEvent=false;return new Promise(()=>{});}
+    if(message.cycleId===1&&id===1)return {status:'incomplete'};
+    return id===1?freshEvent(f.observation,message,2000):freshSpot(message,{readAt:iso(message.cycleId===1?1500:2000)});
+  }});
+  const set=f.chrome.storage.local.set;let release,held=false;
+  f.chrome.storage.local.set=value=>{
+    if(value.acquisitionDiagnostics&&!held){held=true;return new Promise(resolve=>{release=async()=>{await set(value);resolve();};});}
+    return set(value);
+  };
+  f.tick();await f.flush();f.setNow(now+1500);deadlines.find(value=>value.ms===1500).fn();
+  for(let i=0;i<8&&!f.socket.sent.length;i++)await f.flush();assert.equal(typeof release,'function');
+  f.setNow(now+2000);f.tick(2);for(let i=0;i<8&&f.socket.sent.length<2;i++)await f.flush();
+  assert.equal(f.socket.sent.at(-1).cycleId,2);
+  await release();await f.flush();await f.flush();
+  assert.equal(f.state.acquisitionDiagnostics.cycleId,2);
 });
 
 test('one timed-out BTC attempt retries within the same cycle and ignores its late first reply',async()=>{

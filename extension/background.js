@@ -7,9 +7,12 @@ chrome.runtime.onInstalled?.addListener(()=>{
 });
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 const tabNavigationVersions=new Map(),replacedTabs=new Map();
-chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
+let observerLifecycleGeneration=0,observerSpotGeneration=0;
+chrome.tabs.onReplaced?.addListener((added,removed)=>{
+  replacedTabs.set(removed,added);tabNavigationVersions.set(removed,(tabNavigationVersions.get(removed)||0)+1);
+});
 chrome.tabs.onUpdated?.addListener((tabId,change)=>{
-  if(!change.url&&change.status!=='loading')return;
+  if(!change.url&&change.status!=='loading'&&!Object.hasOwn(change,'frozen')&&!Object.hasOwn(change,'discarded'))return;
   tabNavigationVersions.set(tabId,(tabNavigationVersions.get(tabId)||0)+1);
   void chrome.storage.local.get(['eventTabId']).then(state=>{
     if(state.eventTabId===tabId)return chrome.storage.local.set({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
@@ -153,7 +156,9 @@ const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:wor
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
-    if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
+  if(changes.enabled||changes.collectorCommandId||changes.eventTabId||changes.spotTabId)observerLifecycleGeneration++;
+  if(changes.spot)observerSpotGeneration++;
+  if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
     ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state)){
     revokeSettlementAuthority();autoSession?.disarm('settings_or_session_changed');
   }
@@ -251,6 +256,11 @@ const observerInstanceId=globalThis.crypto?.randomUUID?.()||null;
 let observerSocket=null,connectionEpoch=0,pairedCollecting=false,pairOwner=null,connectionGeneration=null,lastSocketCycle=-1,observerRunCanRecover=false;
 let recordDrain=false;
 const pendingRecords=[];
+let acquisitionDiagnosticsWrite=Promise.resolve();
+function persistAcquisitionDiagnostics(value){
+  const snapshot={...value,event:{...value.event},spot:{...value.spot}};
+  acquisitionDiagnosticsWrite=acquisitionDiagnosticsWrite.then(()=>chrome.storage.local.set({acquisitionDiagnostics:snapshot})).catch(()=>{});
+}
 function queueRecord(record){
   if(pendingRecords.length>=20){void chrome.storage.local.set({logStatus:'Log backlog full'}).catch(()=>{});return;}
   pendingRecords.push(record);
@@ -307,7 +317,7 @@ async function collectFromVisiblePanel() {
   }
 }
 async function saveObservation(message, sender) {
-  if(message.captureOwner&&(!captureAlive(message.captureOwner)||message.epoch!==connectionEpoch))return {status:'inactive'};
+  if(message.captureOwner&&(!captureCurrent(message.captureOwner)||message.epoch!==connectionEpoch))return {status:'inactive'};
   if (observing) return {status:'busy'};
   const owner=message.captureOwner||{};observing = true;observingOwner=owner;
   const navigationVersion=message.navigationVersion??(tabNavigationVersions.get(sender.tab.id)||0);
@@ -335,12 +345,12 @@ async function saveObservation(message, sender) {
       observationBinding:{collectorCommandId:state.collectorCommandId,eventTabId:state.eventTabId,sourceUrl:observation.sourceUrl,roundKey:observation.roundKey},
       ...(message.pairedSpot?{spot:message.pairedSpot}:{}),
       collectorReadyCommandId:message.pairedSpot&&!(direct.sourceHealth?.sourceStatus==='fresh'&&message.pairedSpot.sourceStatus==='fresh')?null:state.collectorCommandId},owner,async()=>{
-        if(message.captureOwner)return captureAlive(message.captureOwner);
+        if(message.captureOwner)return captureCurrent(message.captureOwner);
         const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId']);
         return latest.enabled===true&&latest.collectorCommandId===state.collectorCommandId&&latest.eventTabId===sender.tab.id
           &&navigationVersion===(tabNavigationVersions.get(sender.tab.id)||0);
       });
-    if(!saved||message.captureOwner&&!captureAlive(message.captureOwner))return {status:'inactive'};
+    if(!saved||message.captureOwner&&!captureCurrent(message.captureOwner))return {status:'inactive'};
     if(message.pairedSpot){
       // The embedded spot and event must reach the companion in one commit.
       // A separate spot write temporarily invalidates the preceding pair.
@@ -555,14 +565,15 @@ async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,outc
   const current=await chrome.storage.local.get(keys);
   if(pairedCollecting&&!observing&&currentCollectorSession(current,expected,request,epoch)&&currentTab?.url===expectedUrl)await chrome.tabs.reload(id);
 }
-function captureAlive(owner){return pairOwner===owner&&owner.epoch===connectionEpoch&&Date.now()<owner.expiresAt;}
-async function publishObservedState(value,owner,valid,rollback,commit){
+function captureAlive(owner){return pairOwner===owner&&owner.epoch===connectionEpoch&&owner.generation===connectionGeneration
+  &&owner.lifecycleGeneration===observerLifecycleGeneration&&Date.now()<owner.expiresAt;}
+function captureCurrent(owner){return captureAlive(owner)&&owner.cycleId===lastSocketCycle;}
+async function publishObservedState(value,owner,valid){
   if(publicationOwner)return false;
   publicationOwner=owner;owner.publicationPending=true;
   try{
     await chrome.storage.local.set(value);
-    if(!await valid()||commit&&!await commit()){
-      if(rollback)await rollback();
+    if(!await valid()){
       await chrome.storage.local.set({collectorReadyCommandId:null,observationBinding:null});return false;
     }
     return true;
@@ -579,7 +590,7 @@ async function collectPaired(request,epoch){
   if(pairedCollecting)return {status:'coalesced'};
   const expiresAt=Math.min(Date.now()+4500,Date.parse(request.at)+4500);
   if(!Number.isFinite(expiresAt)||Date.now()>=expiresAt)return {status:'unavailable'};
-  const owner={epoch,expiresAt};pairOwner=owner;pairedCollecting=true;
+  const owner={epoch,expiresAt,generation:request.generation,cycleId:request.cycleId,lifecycleGeneration:observerLifecycleGeneration};pairOwner=owner;pairedCollecting=true;
   let timer;
   const deadline=new Promise((_,reject)=>{
     timer=setTimeout(()=>reject(Error('capture_deadline')),expiresAt-Date.now());
@@ -616,8 +627,7 @@ async function collectPairedTask(request,epoch){
   };
   const checkpointDiagnostics=()=>{
     request.captureOwner.diagnostics=receiptDiagnostics();
-    const snapshot={...diagnostics,event:{...diagnostics.event},spot:{...diagnostics.spot}};
-    void chrome.storage.local.set({acquisitionDiagnostics:snapshot}).catch(()=>{});
+    persistAcquisitionDiagnostics(diagnostics);
   };
   try{
     const rebound=await reattachCollectorRoles(state,request,epoch);
@@ -701,46 +711,51 @@ async function collectPairedTask(request,epoch){
         return null;
       }finally{addElapsed(kind+'CaptureMs',started);}
     };
-    const publishStandaloneSpot=async result=>{
+    const inspectStandaloneSpot=async result=>{
+      const lifecycleGeneration=observerLifecycleGeneration,spotGeneration=observerSpotGeneration;
       const spot=result?.kind==='spot'&&result.status==='captured'&&result.generation===request.generation
         &&result.cycleId===request.cycleId&&typeof result.documentId==='string'&&result.documentId
         ?PublicRecords.sanitizeSpot(result.spot):null;
-      const tab=spot?await chrome.tabs.get(state.spotTabId).catch(()=>null):null;
-      const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']);
+      const [tab,latest]=await Promise.all([
+        spot?chrome.tabs.get(state.spotTabId).catch(()=>null):null,
+        chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']),
+      ]);
       const priorRead=Date.parse(latest.spot?.lastReadAt||latest.spot?.observedAt);
-      const sameSpot=(left,right)=>left?.price===right?.price&&left?.observedAt===right?.observedAt
-        &&left?.lastReadAt===right?.lastReadAt&&left?.lastSourceUpdateAt===right?.lastSourceUpdateAt;
-      const current=async requireFresh=>{
-        const currentTab=await chrome.tabs.get(state.spotTabId).catch(()=>null);
-        const currentState=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','spot']);
-        return epoch===connectionEpoch&&request.generation===connectionGeneration&&request.cycleId===lastSocketCycle
-          &&captureAlive(request.captureOwner)&&currentState.enabled===true
-          &&currentState.collectorCommandId===state.collectorCommandId&&currentState.eventTabId===state.eventTabId
-          &&currentState.spotTabId===state.spotTabId&&Date.now()<expiresAt
-          &&(!requireFresh||sameSpot(currentState.spot,spot)&&typeof currentTab?.url==='string'
-            &&currentTab.url.split('?')[0]===result.sourceUrl&&!currentTab.frozen&&!currentTab.discarded
-            &&result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
-            &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
-            &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead));
-      };
-      if(!await current(false))return false;
-      const fresh=spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
+      const session=lifecycleGeneration===observerLifecycleGeneration&&captureAlive(request.captureOwner)
+        &&latest.enabled===true&&latest.collectorCommandId===state.collectorCommandId
+        &&latest.eventTabId===state.eventTabId&&latest.spotTabId===state.spotTabId;
+      const fresh=session&&spot&&typeof tab?.url==='string'&&tab.url.split('?')[0]===result.sourceUrl&&!tab.frozen&&!tab.discarded
         &&result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
         &&spot.observedAt===result.readAt&&spot.lastReadAt===result.readAt
         &&PublicRecords.sourceFresh(spot,Date.now())&&(!Number.isFinite(priorRead)||Date.parse(result.readAt)>priorRead);
-      const rollback=async()=>{
-        if(!fresh)return;
-        const stored=await chrome.storage.local.get('spot');
-        if(!sameSpot(stored.spot,spot))return;
-        if(latest.spot===undefined)await chrome.storage.local.remove('spot');
-        else await chrome.storage.local.set({spot:latest.spot});
+      return {result,spot,lifecycleGeneration,spotGeneration,session,fresh};
+    };
+    const standaloneSpotCurrent=(candidate,requireFresh,checkStoredSpot=false)=>candidate.lifecycleGeneration===observerLifecycleGeneration
+      &&captureCurrent(request.captureOwner)&&initialNavigation.every((version,index)=>
+        version===(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0))
+      &&(!checkStoredSpot||candidate.spotGeneration===observerSpotGeneration)
+      &&(!requireFresh||candidate.fresh&&candidate.result.tabNavigationVersion===(tabNavigationVersions.get(state.spotTabId)||0)
+        &&candidate.spot.observedAt===candidate.result.readAt&&candidate.spot.lastReadAt===candidate.result.readAt
+        &&PublicRecords.sourceFresh(candidate.spot,Date.now()));
+    const releaseStandaloneSpot=async result=>{
+      const candidate=await inspectStandaloneSpot(result);
+      if(!candidate.fresh||!standaloneSpotCurrent(candidate,true,true))return false;
+      // This synchronous fence and queue are the release linearization point.
+      queueRecord({type:'spot',at:candidate.spot.observedAt,spot:candidate.spot});return true;
+    };
+    const publishStandaloneSpot=async(result,queue=true)=>{
+      const candidate=await inspectStandaloneSpot(result);
+      if(!candidate.session||!standaloneSpotCurrent(candidate,!!candidate.fresh,!!candidate.fresh))return false;
+      const saved=await publishObservedState({collectorReadyCommandId:null,...(candidate.fresh?{spot:candidate.spot}:{})},request.captureOwner,async()=>{
+        const latest=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId']);
+        return latest.enabled===true&&latest.collectorCommandId===state.collectorCommandId
+          &&latest.eventTabId===state.eventTabId&&latest.spotTabId===state.spotTabId
+          &&standaloneSpotCurrent(candidate,!!candidate.fresh);
+      });
+      if(candidate.fresh&&saved&&queue&&standaloneSpotCurrent(candidate,true)){
+        queueRecord({type:'spot',at:candidate.spot.observedAt,spot:candidate.spot});
       };
-      return publishObservedState({collectorReadyCommandId:null,...(fresh?{spot}:{})},request.captureOwner,
-        ()=>current(!!fresh),rollback,async()=>{
-          if(!fresh)return true;
-          if(!await current(true))return false;
-          queueRecord({type:'spot',at:spot.observedAt,spot});return true;
-        });
+      return saved;
     };
     const firstDeadline=Math.min(expiresAt,Date.now()+1500);
     const results=await Promise.all(['event','spot'].map(kind=>captureRole(kind,firstDeadline)));
@@ -754,9 +769,11 @@ async function collectPairedTask(request,epoch){
     const retryEligible=retryIndex>=0&&expiresAt-Date.now()>=500;
     if(retryEligible)diagnostics.retryRole=retryIndex===0?'event':'spot';
     let earlySpotPublication=null;
-    // Start a validated BTC publication without holding the bounded event retry
-    // behind storage. Its commit remains fenced and serialized below.
-    if(retryIndex===0){checkpointDiagnostics();earlySpotPublication=publishStandaloneSpot(results[1]);}
+    // Release only the companion record here. Persistent state stays on the
+    // established final path and cannot race a rollback.
+    if(retryIndex===0){
+      checkpointDiagnostics();earlySpotPublication=releaseStandaloneSpot(results[1]).catch(()=>false);
+    }
     if(retryEligible){
       const peerIndex=1-retryIndex,priorPeer=results[peerIndex];
       // Retry with current public inputs for both roles. A new document read
@@ -801,10 +818,11 @@ async function collectPairedTask(request,epoch){
       if(saved.status!=='finding_current_market')return finish(saved);
       diagnostics.status=saved.status;
     }
-    if(!await (earlySpotPublication||publishStandaloneSpot(results[1])))return finish({status:'superseded'});
+    const earlySpotReleased=earlySpotPublication?await earlySpotPublication:false;
+    if(!await publishStandaloneSpot(results[1],!earlySpotReleased))return finish({status:'superseded'});
     return finish({status:diagnostics.status});
   }finally{
-    if(captureAlive(request.captureOwner))void chrome.storage.local.set({acquisitionDiagnostics:diagnostics}).catch(()=>{});
+    if(captureAlive(request.captureOwner))persistAcquisitionDiagnostics(diagnostics);
   }
 }
 function connectObserver(){
