@@ -43,6 +43,12 @@ Run `PMAI-006-READINESS-20261115` is the current source candidate. The older sec
 
 Use `npm ci`, install the pinned Playwright Chromium into `.test-browsers`, then `npm run check`. The check rejects skipped tests and verifies the generated page bridge. `npm start` runs the loopback companion using the existing extension-ID configuration. Keep keys out of shell commands and repository files. Reload the unpacked extension without removing it, then refresh its two owned source tabs; preserve existing storage, logs and protected saved credentials. Restored analysis stays stopped.
 
+### Pull-request checks
+
+`.github/workflows/check.yml` defines `Windows full check` for pull requests to every base branch, pushes to `main`, and manual dispatch. It uses Windows 2025 and Node 22 LTS, installs the lockfile dependencies with `npm ci --include=dev`, then installs Chromium through the locked Playwright 1.65.1 CLI. Read-only checkout credentials are not retained. Superseded runs are canceled, and each job has a 20-minute limit.
+
+The job runs `node scripts/check.cjs` without skipping or suppressing failures. That command verifies the generated page bridge, checks JavaScript syntax, runs every test, and rejects skipped tests. Windows is required for the synthetic DPAPI and absolute-path cases. Tests use mocked Codex and provider calls, so no Codex installation, account authentication, or API keys are required. Read a failed check's log, repair the reported failure, and update the pull request to run the checks again.
+
 Release gates remain full combined checks, independent review, controlled installation and staged live acceptance, including four consecutive complete cycles without a process-stopping fault. Source acquisition checks can run with Jev paused; approved recommendation studies require Jev active and automatic submission off. Live native order compatibility and realized ten-cycle profitability require their own evidence; synthetic tests cannot establish either.
 
 ### Research support and the fourteen transferred concepts
