@@ -5,6 +5,20 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner_target:
+        description: Runner for this manual check
+        type: choice
+        options: [hosted, local]
+        default: hosted
+      expected_sha:
+        description: Reviewed commit SHA required for local checks
+        type: string
+        default: ''
+      local_runner_nonce:
+        description: Unique 32-character runner nonce required for local checks
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -16,7 +30,7 @@ concurrency:
 jobs:
   check:
     name: Windows full check
-    runs-on: windows-2025
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner_target == 'local' && format('pmai-reviewed-{0}', inputs.local_runner_nonce) || 'windows-2025' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -24,10 +38,69 @@ jobs:
     env:
       CI: 'true'
       PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.test-browsers
+      CI_EVENT_NAME: ${{ github.event_name }}
+      CI_RUNNER_TARGET: ${{ inputs.runner_target }}
+      CI_EXPECTED_SHA: ${{ inputs.expected_sha }}
+      CI_LOCAL_RUNNER_NONCE: ${{ inputs.local_runner_nonce }}
+      CI_RUN_SHA: ${{ github.sha }}
     steps:
+      - name: Validate reviewed local dispatch
+        run: |
+          if ($env:CI_EVENT_NAME -eq 'workflow_dispatch' -and $env:CI_RUNNER_TARGET -eq 'local') {
+            if ($env:CI_EXPECTED_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'A full reviewed commit SHA is required for local checks.' }
+            if ($env:CI_LOCAL_RUNNER_NONCE -cnotmatch '^[0-9a-f]{32}$') { throw 'A unique runner nonce is required for local checks.' }
+            if ($env:CI_RUN_SHA -cne $env:CI_EXPECTED_SHA) { throw 'The dispatched ref does not match the reviewed commit.' }
+          }
+      - name: Validate local worker isolation
+        run: |
+          function Assert-PmaiLocalWorker([string]$Sid, [bool]$IsAdmin) {
+            if ($Sid -ne 'S-1-5-20') { throw 'Local checks require the restricted NetworkService identity.' }
+            if ($IsAdmin) { throw 'Local checks must not run as an administrator.' }
+          }
+          function Assert-PmaiLoopbackRefused([scriptblock]$Connect) {
+            try { & $Connect }
+            catch {
+              $failure = $_.Exception
+              while ($failure.InnerException) { $failure = $failure.InnerException }
+              if ($failure -is [Net.Sockets.SocketException] -and $failure.SocketErrorCode -eq [Net.Sockets.SocketError]::ConnectionRefused) { return }
+              throw 'Finance companion shutdown could not be verified.'
+            }
+            throw 'The finance companion must remain offline during local checks.'
+          }
+          function Assert-PmaiDenyOpen([string]$Path, [scriptblock]$Open) {
+            try { $stream = & $Open $Path }
+            catch {
+              $failure = $_.Exception
+              while ($failure.InnerException) { $failure = $failure.InnerException }
+              if ($failure -is [UnauthorizedAccessException]) { return }
+              throw 'Private-folder isolation could not be verified.'
+            }
+            if ($null -ne $stream) { $stream.Dispose() }
+            throw 'The local worker can open a protected isolation canary.'
+          }
+
+          if ($env:CI_EVENT_NAME -eq 'workflow_dispatch' -and $env:CI_RUNNER_TARGET -eq 'local') {
+            $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+            Assert-PmaiLocalWorker $identity.User.Value ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
+            Assert-PmaiLoopbackRefused {
+              $client = [Net.Sockets.TcpClient]::new()
+              try { $client.ConnectAsync('127.0.0.1', 8765).WaitAsync([TimeSpan]::FromSeconds(2)).GetAwaiter().GetResult() }
+              finally { $client.Dispose() }
+            }
+            $openCanary = { param($path) [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite) }
+            Assert-PmaiDenyOpen "C:/Users/weird/AppData/Local/Microsoft/Edge/User Data/.pmai-runner-canary-$env:CI_LOCAL_RUNNER_NONCE" $openCanary
+            Assert-PmaiDenyOpen "C:/Users/weird/GitHub/Prediction-mark-AI/runtime/.pmai-runner-canary-$env:CI_LOCAL_RUNNER_NONCE" $openCanary
+          }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Verify reviewed checkout
+        run: |
+          if ($env:CI_EVENT_NAME -eq 'workflow_dispatch' -and $env:CI_RUNNER_TARGET -eq 'local') {
+            $checkedOut = & git rev-parse HEAD
+            if ($LASTEXITCODE -ne 0 -or $checkedOut.Trim() -cne $env:CI_EXPECTED_SHA) { throw 'The checkout does not match the reviewed commit.' }
+          }
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '22'
