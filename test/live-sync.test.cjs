@@ -65,22 +65,22 @@ function rig(mode='BUY'){
   const machine=create({now:()=>now,read:()=>context,write(value,before,check){if(onWrite)onWrite();if(!check())return false;writes++;Object.assign(context.ticket,{quantity:value.quantity,limitCents:value.limitCents});return true;}});
   return {context,proposal,machine,writes:()=>writes,setNow:value=>{now=value;context.observedAt=iso(value);},onWrite:value=>{onWrite=value;}};
 }
-test('entry scores show Jev strength while side choice and price eligibility remain independent',()=>{
+test('entry scores show independent current-ask EV while Jev strength remains informational',()=>{
   const f=fixture(),p=Proposals.build(f,T);
-  assert.equal(p.sides.YES[0].strength,8);assert.equal(p.sides.NO[0].strength,8);
+  assert.equal(p.sides.YES[0].strength,10);assert.equal(p.sides.NO[0].strength,1);
   assert.equal(p.sides.YES[0].eligible,true);assert.equal(p.sides.NO[0].eligible,false);
   assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
-  assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'price-aware-action-v1');
+  assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'ev-entry-action-v2');
 });
-test('model WAIT or unknown action blocks buys and buying more while preserving a fresh close',()=>{
+test('valid model advice does not veto entries while unknown protocol blocks entries and preserves close',()=>{
   for(const action of ['WAIT',undefined,'NO']){
     const f=fixture();f.forecast.modelAction=action;
-    const entry=Proposals.build(f,T).sides.YES[0];assert.equal(entry.eligible,false);
-    assert.ok(entry.reasons.includes(action==='WAIT'?'model_wait':action===undefined?'model_action_unverified':'model_recommends_other_side'));
+    const entry=Proposals.build(f,T).sides.YES[0];assert.equal(entry.eligible,action!==undefined);
+    assert.equal(entry.reasons.includes('model_action_unverified'),action===undefined);
     f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
-    f.privateContext.orders.filledEntryQuantity=2;f.entry={state:'filled',hold:false};
+    f.privateContext.orders.filledEntryQuantity=2;f.privateContext.orders.items=[{action:'BUY',side:'YES',status:'FILLED',quantity:2,filledQuantity:2,roundKey:f.observation.roundKey}];f.entry={state:'filled',hold:false};
     const held=Proposals.build(f,T).sides.YES;
-    assert.equal(held.find(p=>p.action==='BUY_MORE').eligible,false);
+    assert.equal(held.find(p=>p.action==='BUY_MORE').eligible,action!==undefined);
     assert.equal(held.find(p=>p.action==='CLOSE').eligible,true);
   }
   const f=fixture();f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
@@ -90,8 +90,8 @@ test('model WAIT or unknown action blocks buys and buying more while preserving 
 test('entry recommendation strength remains separate from model action confidence',()=>{
   const f=fixture();f.forecast.strength=5;f.forecast.actionConfidence=.82;
   const p=Proposals.build(f,T).sides.YES[0];
-  assert.equal(p.strength,5);assert.equal(p.recommendationStrength,5);assert.equal(p.actionConfidence,.82);
-  assert.equal(p.scenarioEdgeCents,18);assert.equal(p.eligible,false);assert.equal(p.confidence,undefined);
+  assert.equal(p.strength,10);assert.equal(p.recommendationStrength,5);assert.equal(p.actionConfidence,.82);
+  assert.equal(p.scenarioEdgeCents,18);assert.equal(p.eligible,true);assert.equal(p.confidence,undefined);
 });
 test('pending entry is not ownership and pending or unknown orders block another entry',()=>{
   for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{submissionPendingQuantity:1},{pendingCloseQuantity:1}]){

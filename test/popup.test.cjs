@@ -36,6 +36,9 @@ async function harness(options = {}) {
       removeAttribute(name){delete this.attributes[name];},
       click() { return this.handlers.click?.(); }});
   }
+  const ratingInput=elements.get('autoSessionRating');if(ratingInput){
+    ratingInput.labels=[{textContent:html.match(/<label for="autoSessionRating">([^<]+)<\/label>/)?.[1]}];
+    ratingInput.help={textContent:''};ratingInput.closest=()=>({querySelector:()=>ratingInput.help});}
   const budgetTable=elements.get('researchBudgetRows');if(budgetTable){budgetTable.children=[];
     budgetTable.appendChild=function(value){this.children.push(value);};budgetTable.replaceChildren=function(){this.children=[];};}
   const state = {eventTabId:1,collectorCommandId:1,collectorReadyCommandId:1,...options.state};
@@ -51,7 +54,7 @@ async function harness(options = {}) {
   let modelTicks = 0;
   let automaticStatus={state:'disarmed',reason:null,canArm:false,limits:null,progress:null,...options.automaticStatus};
   let workflowStatus={state:options.privateSnapshot?'running':'stopped',mode:'manual',cycleLimit:0,remainingCycles:null,reason:null,stopPending:false,recoveryPending:false,...options.workflowStatus};
-  let privatePhase='OFF';
+  let privatePhase='OFF',workflowCommand=0;
   let privateOrder=options.privateOrder||{kind:'IDLE'};
   let entryEpoch=0,entryPending=false,entryQueue=Promise.resolve();
   const entryView=(epoch,entry,confirmed=true)=>({authority:{instance:'fixture-entry',epoch,roundKey:state.observation?.roundKey},
@@ -89,14 +92,20 @@ async function harness(options = {}) {
           return {...workflowStatus,automatic:automaticStatus};
         }
         if(message.type==='WORKFLOW_START'){
+          const command=++workflowCommand;
           const value={state:'running',mode:message.mode,cycleLimit:message.cycleLimit,remainingCycles:message.cycleLimit||null,reason:null,limits:message.limits,...options.workflowStartResult};
-          workflowStatus=value;
           if(options.workflowStartGate)await options.workflowStartGate.promise;
+          if(command!==workflowCommand)return {...workflowStatus,automatic:automaticStatus};
+          workflowStatus=value;
+          if(value.state==='running')mockProvider={...mockProvider,running:true,state:'running'};
           return {...value,automatic:automaticStatus};
         }
         if(message.type==='WORKFLOW_STOP'){
+          ++workflowCommand;
           if(options.failedWorkflowStop)throw Error('fixture stop unavailable');
-          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false,...options.workflowStopResult};return {...workflowStatus,automatic:automaticStatus};
+          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false,...options.workflowStopResult};
+          if(workflowStatus.state==='stopped'&&workflowStatus.stopPending===false)mockProvider={...mockProvider,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'configured_stopped'};
+          return {...workflowStatus,automatic:automaticStatus};
         }
         if(message.type==='AUTO_STATUS')return automaticStatus;
         if(message.type==='AUTO_ARM'){
@@ -372,7 +381,7 @@ test('render retains a contract-matched forecast across spot changes and hides i
   assert.match(f.elements.get('signal').textContent,/recommended target 65¢/);
   assert.doesNotMatch(f.elements.get('signal').textContent,/85¢/);
   assert.equal(f.elements.get('recommendationCard').style.order,'0');
-  assert.equal(f.elements.get('strengthMeter').value,8);
+  assert.equal(f.elements.get('strengthMeter').hidden,true);assert.match(f.elements.get('forecastDetails').textContent,/Jev advisory strength 8\/10/);
   await f.setStorage({spot:{...spot,price:'$63,700.00'}});
   assert.match(f.elements.get('signal').textContent,/BUY NO/);
   await f.setStorage({spot});f.setNow(at+31000);f.render();
@@ -380,7 +389,7 @@ test('render retains a contract-matched forecast across spot changes and hides i
   f.setNow(at);options.offlineSnapshot=true;await f.setStorage({logStatus:'Recording'});await f.flush();
   assert.match(f.elements.get('signal').textContent,/WAIT/);
   assert.equal(f.elements.get('strengthMeter').hidden,true);
-  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.equal(f.elements.get('noMaximum').textContent,'—');
   assert.match(f.elements.get('noHistoricalLimits').textContent,/maximum 85¢/);
   assert.match(f.elements.get('estimateState').textContent,/provider unavailable/);
@@ -526,14 +535,14 @@ function estimateFixture() {
 test('original targets remain in historical details while current targets clear on expiry and Stop',async()=>{
   const options=estimateFixture(),f=await harness({...options,panel:true});
   assert.equal(f.elements.get('yesMinimum').textContent,'57¢');assert.equal(f.elements.get('yesRecommended').textContent,'58¢');
-  assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('strengthNumber').textContent,'6/10');
+  assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'6/10'+' is informational only'));
   assert.match(f.elements.get('estimateQuote').textContent,/-28¢/);assert.match(f.elements.get('estimateState').textContent,/ask above maximum/);
   await f.setStorage({spot:{...options.state.spot,price:'$63,900.00'}});
   assert.doesNotMatch(f.elements.get('estimateState').textContent,/contract terms changed|inputs changed/);
   assert.equal(f.elements.get('yesMaximum').textContent,'59¢');assert.equal(f.elements.get('recommendationCard').style.order,'0');
   f.setNow(options.now+31000);f.render();assert.match(f.elements.get('estimateState').textContent,/expired/);
   assert.equal(f.elements.get('yesRecommended').textContent,'—');assert.match(f.elements.get('yesHistoricalLimits').textContent,/preferred 58¢/);assert.match(f.elements.get('proposalStatus').textContent,/historical/);
-  await f.click('toggleJev');assert.equal(f.elements.get('strengthNumber').textContent,'—');assert.match(f.elements.get('signal').textContent,/Stopped — waiting for Jev/);
+  await f.click('toggleJev');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('signal').textContent,/Stopped — waiting for Jev/);
   assert.equal(f.elements.get('noMaximum').textContent,'—');assert.equal(f.elements.get('noRecommended').textContent,'—');
   assert.match(f.elements.get('noHistoricalLimits').textContent,/low 10¢, preferred 10¢, maximum 31¢/);
   assert.equal(f.elements.get('noMinimum').textContent,'—');assert.equal(f.html.includes('id="proposalSide"'),false);
@@ -550,7 +559,8 @@ test('inline Settings uses one panel loop; stopping observations stops Jev and s
   assert.equal(f.providerRequests.find(value=>value.url.endsWith('/control')).body.action,'stop');
   const before=f.modelTicks();f.render();await f.flush();assert.equal(f.modelTicks(),before);
   await f.click('toggleJev');assert.equal(f.state.enabled,true);
-  assert.equal(f.providerRequests.at(-1).body.action,'start');
+  assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').at(-1).cycleLimit,5);
+  assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').at(-1).mode,'manual');
 });
 
 test('legacy companion receives Stop for both and no provider ticks run while observations are stopped',async()=>{
@@ -629,7 +639,8 @@ test('a new Start after canceled activation starts fresh rather than reusing the
   const createGate=deferred(),f=await harness({panel:true,createGate,state:{enabled:false},providerStatus:{configured:true}});
   const first=f.click('toggleJev');await f.flush();await f.click('stop');
   const newest=f.click('toggleJev');await f.flush();createGate.resolve();await Promise.all([first,newest]);
-  assert.equal(f.state.enabled,true);assert.equal(f.providerRequests.filter(value=>value.body.action==='start').length,1);
+  assert.equal(f.state.enabled,true);assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').length,1);
+  assert.equal(f.providerRequests.filter(value=>value.body.action==='start').length,0);
   assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
 });
 
@@ -758,7 +769,7 @@ test('delayed private READ leaves each public forecast refresh live through the 
     const at=new Date(fixture.now+second*1000).toISOString();
     await advancePublicCandidate(f,fixture,at,{strength:6+second,bid:49+second});
     assert.equal(f.snapshotReads.length,initialReads+second,'public status refresh must not wait for the private READ');
-    assert.equal(f.elements.get('strengthNumber').textContent,`${6+second}/10`);
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+`${6+second}/10`+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,`${49+second}¢`);
     assert.match(f.elements.get('lastSuccess').textContent,new RegExp(at.replace('.000Z','')));
     assert.equal(f.elements.get('yesSelectBUY').disabled,true,'pending private verification still blocks actions');
@@ -766,7 +777,7 @@ test('delayed private READ leaves each public forecast refresh live through the 
   }
   assert.equal(f.fireTimeout(3000),true);await f.flush();
   assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN.*ticket timeout stop unconfirmed/);
-  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   readGate.resolve();await f.flush();
@@ -779,12 +790,12 @@ test('delayed private READ resolution preserves the latest forecast without over
   f.render();await f.flush();
   await advancePublicCandidate(f,fixture,'2026-11-14T23:34:01.000Z');
   await advancePublicCandidate(f,fixture,'2026-11-14T23:34:02.000Z',{strength:9,bid:51});
-  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'51¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
   readGate.resolve();await f.flush();
-  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'51¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false,'a resolved current private read can restore an eligible manual action');
   assert.equal(f.fireTimeout(3000),false);
@@ -803,13 +814,13 @@ test('public polling stays fresh when a private READ resolves within its timeout
   for(let second=2;second<=4;second++){
     await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
     assert.equal(f.snapshotReads.length,initialReads+second,'a READ pending for less than three seconds cannot starve public polling');
-    assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   }
   f.setNow(fixture.now+4200);readGate.resolve();await f.flush();
   assert.equal(f.fireTimeout(3000),false,'the READ resolved after 2700ms, before its production timeout');
-  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
   assertPassivePanel(f);
 });
@@ -822,12 +833,12 @@ test('a pending public capture cannot hold the panel status refresh lock or dupl
   for(let second=1;second<=3;second++){
     await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
     assert.equal(f.snapshotReads.length,initialReads+second,'an unresolved optional capture cannot starve public polling');
-    assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
     assert.equal(f.panelMessages.filter(message=>message.type==='captureFallback').length,1);
   }
   captureGate.resolve();await f.flush();
-  assert.equal(f.elements.get('strengthNumber').textContent,'9/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
   assertPassivePanel(f);
 });
@@ -854,7 +865,7 @@ for(const change of ['collector command','market rollover'])test(`late private R
     at='2026-11-14T23:45:01.000Z';commandId=1;
   }
   await advancePublicCandidate(f,fixture,at,{observation,commandId});
-  assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
   readGate.resolve();await f.flush();
   assert.match(f.elements.get('positionStatus').textContent,/position or relevant order state unknown/);
@@ -865,7 +876,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   const fixture=candidateFixture('YES');
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
   await f.click('checkTicket');
-  assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
   assert.equal(f.elements.get('yesMaximum').textContent,'57¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -874,7 +885,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   f.setNow(fixture.now+1000);
   f.updateProvider({state:'waiting_for_current_data',contextStatus:{status:'unavailable',reason:'context_budget_exceeded'},lastForecast:null,recommendation:null});
   f.render();await f.flush();
-  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   for(const id of ['yesMinimum','yesRecommended','yesMaximum'])assert.equal(f.elements.get(id).textContent,'—');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   assert.equal(f.elements.get('lastSuccess').textContent,'No successful forecast yet');
@@ -888,7 +899,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   f.setNow(fixture.now+2000);
   await f.setStorage({observation:fresh,spot});
   f.updateProvider({state:'running',contextStatus:{status:'ready',reason:null},lastForecast:forecast,recommendation});f.render();await f.flush();
-  assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
   assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -904,7 +915,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   await f.setStorage({observation:next,spot:spotObservation(nextAt),observationBinding:{collectorCommandId:f.state.collectorCommandId,
     eventTabId:f.state.eventTabId,sourceUrl:next.sourceUrl,roundKey:next.roundKey}});
   f.render();await f.flush();
-  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.equal(f.elements.get('yesRecommended').textContent,'—');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   assert.equal(f.modelTicks(),0);
@@ -916,7 +927,7 @@ test('a running Jev session waiting for context is labeled as waiting in the pan
   const fixture=estimateFixture();
   const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,state:'waiting_for_current_data',
     contextStatus:{status:'unavailable',reason:'context_budget_exceeded'},lastForecast:null,recommendation:null}});
-  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for usable input');
   assert.match(f.elements.get('jevStatus').textContent,/Waiting for usable input/);
   assert.match(f.elements.get('jevControlStatus').textContent,/waiting for usable input/i);
@@ -930,7 +941,7 @@ test('retained source recovery keeps its recovering label when context is also u
     safety:{state:'paused',ready:false,incidentId:'synthetic-recovery',dataRecoveryEligible:true,resumeAvailable:false}}});
   assert.equal(f.elements.get('recommendationTitle').textContent,'Paused — recovering data');
   assert.match(f.elements.get('jevStatus').textContent,/^Paused — recovering/);
-  assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.equal(f.modelTicks(),0);
 });
 
@@ -959,14 +970,14 @@ test('real provider results reach the panel and resume after a blocked context w
     assert.equal((await session.tick()).status,'forecast_recorded');
     const f=await harness({...fixture,panel:true,proposals:true,providerStatus:session.status(),privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
     await f.click('checkTicket');
-    assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
 
     blocked=true;now+=1000;assert.equal((await session.tick()).status,'context_unavailable');
     f.setNow(now);f.updateProvider(session.status());f.render();await f.flush();
     assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for usable input');
-    assert.equal(f.elements.get('strengthNumber').textContent,'—');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
     assert.equal(f.elements.get('yesMaximum').textContent,'—');
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     assert.equal(requests.length,1);
@@ -978,7 +989,7 @@ test('real provider results reach the panel and resume after a blocked context w
     assert.equal((await session.tick()).status,'forecast_recorded');
     f.setNow(now);await f.setStorage({observation:current,spot});f.updatePrivate(privateFixture({now,state:{observation:current}}));
     f.updateProvider(session.status());f.render();await f.flush();
-    assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
     assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -1024,7 +1035,7 @@ test('real provider history survives data gaps without repopulating current card
       f.updateProvider(session.status());f.render();await f.flush();
     };
     const inactive=()=>{
-      assert.equal(f.elements.get('strengthNumber').textContent,'—');
+      assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
       for(const side of ['yes','no']){
         assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
         for(const field of ['Minimum','Recommended','Maximum'])assert.equal(f.elements.get(side+field).textContent,'—');
@@ -1032,7 +1043,7 @@ test('real provider history survives data gaps without repopulating current card
       }
     };
     await f.click('checkTicket');
-    assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     const originalTargets=f.elements.get('yesHistoricalLimits').textContent;
@@ -1059,7 +1070,7 @@ test('real provider history survives data gaps without repopulating current card
     assert.equal(session.status().lastSuccessfulForecast.expiresAt,original.expiresAt);
 
     assert.equal((await session.tick()).status,'forecast_recorded');await sync();await f.click('checkTicket');
-    assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
     assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:31/);
     assert.match(f.elements.get('forecastDetails').textContent,/pYES 0\.72/);
     assert.match(f.elements.get('estimateState').textContent,/forecast strength 7\/10/);
@@ -1150,26 +1161,26 @@ test('another popup revokes a pending entry through shared authority metadata',a
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
 });
 
-test('model WAIT disables buy preparation and displays score separately from confidence',async()=>{
+test('model WAIT is advisory and entry EV remains separate from action confidence',async()=>{
   const fixture=candidateFixture('YES');fixture.providerStatus.lastForecast.modelAction='WAIT';
   fixture.providerStatus.lastForecast.actionConfidence=.73;
   fixture.providerStatus.recommendation={action:'WAIT',strength:8,reasonCodes:['model_wait']};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
-  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
-  assert.match(f.elements.get('yesFillState').textContent,/model wait/);
-  assert.match(f.elements.get('yesSignalMath').textContent,/recommendation strength 8\/10 sets the entry score/);
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  assert.match(f.elements.get('yesFillState').textContent,/entry EV heuristic/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/advisory strength 8\/10 is informational only/);
   assert.match(f.elements.get('yesSignalMath').textContent,/action confidence 73\.0%/);
   assert.doesNotMatch(f.elements.get('yesSignalMath').textContent,/Model confidence 8/);
-  await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(m=>m.type==='privateTicket'&&m.event==='PREPARE'),false);
+  await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
 });
 test('Manual action threshold follows the active frozen limit instead of the legacy strength setting',async()=>{
-  for(const [active,saved,disabled]of [[5,5,false],[7,5,true]]){
+  for(const [active,saved,disabled]of [[9,9,false],[10,9,true]]){
     const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;fixture.providerStatus.lastForecast.strength=5;
     fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:saved}};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:active}}});
-    await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'5');
+    await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'9');
     assert.equal(f.elements.get('yesSelectBUY').disabled,disabled);
-    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`5/10.*minimum ${active}/10`));
+    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`9/10.*minimum ${active}/10`));
     assert.equal(f.elements.get('autoSessionRating').value,active);
   }
 });
@@ -1181,19 +1192,19 @@ test('preview strength uses saved run settings while Manual locks still require 
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus});
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     assert.match(f.elements.get('yesFillState').textContent,/Fill blocked/);
-    assert.match(f.elements.get('yesFillState').textContent,/5\/10.*minimum 5\/10/);
+    assert.match(f.elements.get('yesFillState').textContent,/9\/10.*minimum 5\/10/);
     assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Fill eligible/);
     await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(value=>value.event==='PREPARE'),false);
   }
 });
 
-test('meeting the Manual threshold cannot override WAIT or paused inputs and held choices explain their locks',async()=>{
+test('WAIT remains advisory while paused inputs still lock all held actions',async()=>{
   const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
   fixture.state.workflowPreferences={limits:{minRating:5}};fixture.providerStatus.lastForecast.modelAction='WAIT';
   const snapshot=privateFixture(fixture);snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:5}}});
-  await f.click('checkTicket');assert.equal(f.elements.get('heldBUY_MORESelect').disabled,true);
-  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/model wait.*8\/10.*minimum 5\/10/);
+  await f.click('checkTicket');assert.equal(f.elements.get('heldBUY_MORESelect').disabled,false);
+  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/9\/10.*minimum 5\/10/);
   f.updateWorkflow({state:'paused',reason:'source_or_safety_paused'});f.render();await f.flush();
   for(const action of ['BUY_MORE','CLOSE','HOLD']){
     assert.equal(f.elements.get('held'+action+'Select').disabled,true);
@@ -1259,7 +1270,7 @@ test('YES and NO outlined boxes highlight only the eligible explicit BUY side an
   for(const side of ['YES','NO']) {
     const fixture=candidateFixture(side),f=await harness({panel:true,...fixture});
     assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
-    assert.match(f.elements.get('signal').textContent,new RegExp('BUY '+side+' · recommended target .* · 8/10'));
+    assert.match(f.elements.get('signal').textContent,new RegExp('BUY '+side+' · recommended target .* · Jev advisory only'));
     for(const view of ['YES','NO']) {
       assert.equal(f.elements.get(view.toLowerCase()+'EstimateBox').attributes['data-recommended'],String(view===side));
       assert.equal(f.elements.get(view.toLowerCase()+'Candidate').textContent,view===side?'Recommended side':'Estimate only');
@@ -1269,8 +1280,8 @@ test('YES and NO outlined boxes highlight only the eligible explicit BUY side an
     await f.click('overviewTab');assert.equal(f.elements.get('summary').hidden,false);
   }
 });
-test('WAIT, low strength, stale and held forecasts keep both side boxes neutral with a specific current reason',async()=>{
-  for(const reason of ['WAIT','low','stale','held']) {
+test('advisory WAIT, stale and held legacy previews keep both side boxes neutral with a specific current reason',async()=>{
+  for(const reason of ['WAIT','stale','held']) {
     const fixture=candidateFixture('YES');
     if(reason==='WAIT')fixture.providerStatus.recommendation.action='WAIT';
     if(reason==='low'){fixture.providerStatus.recommendation.strength=4;fixture.providerStatus.lastForecast.strength=4;}
@@ -1351,7 +1362,7 @@ test('selecting another ineligible side revokes a prior review before reading th
   const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
-  assert.equal(f.elements.get('yesActionStrength').textContent,'8');assert.equal(f.elements.get('noActionStrength').textContent,'8');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
   await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
   assert.equal(messages.at(-2).event,'PAUSE');assert.equal(messages.at(-1).event,'READ');
   assert.equal(messages.filter(m=>m.event==='PREPARE').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
@@ -1473,7 +1484,7 @@ test('unknown submission outcomes remain visible and are never replayed by refre
   assert.equal(f.elements.get('submitManualOrder').disabled,true);
 });
 
-test('pausing Jev preserves observation updates and permits a fresh manual close without an active forecast',async()=>{
+test('pausing Jev preserves observations but close requires a fresh valid Manual run after coherent Stop',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   snapshot.orders.filledEntryQuantity=2;
@@ -1487,6 +1498,11 @@ test('pausing Jev preserves observation updates and permits a fresh manual close
   assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
   assert.match(f.elements.get('sourceHealth').textContent,/Fresh paired data/);
   assert.equal(f.elements.get('yesSelectBUY_MORE').disabled,true);
+  assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+  assert.equal(f.elements.get('yesSelectCLOSE').disabled,true);
+  await f.click('yesSelectCLOSE');assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,0);
+  await f.click('toggleJev');await f.click('checkTicket');
+  const start=f.panelMessages.filter(m=>m.type==='WORKFLOW_START').at(-1);assert.equal(start.mode,'manual');assert.equal(start.cycleLimit,5);
   assert.equal(f.elements.get('yesSelectCLOSE').disabled,false);
   await f.click('yesSelectCLOSE');
   const prepared=f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE');
@@ -1640,16 +1656,16 @@ test('held YES and NO positions show independent action meters and clear unavail
     snapshot.binding.side=side;snapshot.position={state:'held',side,quantity:3,availableCloseQuantity:2};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
     assert.equal(f.elements.get('positionChoices').hidden,false);
-    for(const [action,value]of Object.entries({BUY_MORE:8,CLOSE:1,HOLD:10})){
+    for(const [action,value]of Object.entries({BUY_MORE:9,CLOSE:1,HOLD:10})){
       const id='held'+action;
       assert.equal(f.elements.get(id+'ActionStrength').textContent,String(value));
       assert.equal(f.elements.get(id+'StrengthGauge').attributes['aria-valuenow'],String(value));
-      assert.match(f.elements.get(id+'StrengthGauge').attributes['aria-valuetext'],action==='BUY_MORE'?/Jev recommendation strength/:/value heuristic; not Jev confidence/);
+      assert.match(f.elements.get(id+'StrengthGauge').attributes['aria-valuetext'],action==='BUY_MORE'?/Entry EV heuristic/:/value heuristic; not Jev confidence/);
       assert.equal(f.elements.get(id+'StrengthArc').attributes['stroke-dasharray'],`${(value-1)/9*157} 157`);
     }
     f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,strength:7}});f.render();await f.flush();
-    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'10');assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'7');
-    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'7');
+    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'10');assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'9');
+    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'9');
     assert.equal(f.elements.get('heldCLOSEActionStrength').textContent,'1');
     f.updatePrivate({...snapshot,position:{state:'unknown'}});await f.click('checkTicket');
     for(const action of ['BUY_MORE','CLOSE','HOLD']){
@@ -1695,7 +1711,7 @@ test('paused and stale forecasts clear current BUY prices while retaining collap
   const fixture=candidateFixture('YES');const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   await f.click('checkTicket');assert.notEqual(f.elements.get('yesRecommended').textContent,'—');
   await f.click('toggleJev');assert.equal(f.elements.get('yesRecommended').textContent,'—');
-  assert.equal(f.elements.get('yesActionStrength').textContent,'—');assert.equal(f.elements.get('strengthNumber').textContent,'—');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'—');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.doesNotMatch(f.elements.get('yesActionName').textContent,/BUY/);
   assert.match(f.elements.get('yesHistoricalLimits').textContent,/Original YES targets/);
 });
@@ -1718,7 +1734,8 @@ test('incident repair requires explicit Resume acknowledgement and cannot auto-r
   await f.click('toggleJev');assert.equal(f.providerRequests.filter(r=>r.url.endsWith('/control')).length,0);
   f.updateProvider({safety:{...safety,ready:true,resumeAvailable:true}});f.render();await f.flush();
   assert.equal(f.providerRequests.filter(r=>r.url.endsWith('/control')).length,0);assert.equal(f.elements.get('toggleJev').disabled,false);
-  await f.click('toggleJev');assert.equal(f.providerRequests.at(-1).body.acknowledgedIncidentId,'synthetic-incident');
+  await f.click('toggleJev');assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').at(-1).mode,'manual');
+  assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').at(-1).cycleLimit,5);
 });
 
 
@@ -1755,7 +1772,7 @@ test('header modes persist preferences without starting from status or saved Aut
   assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
   await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'the first Start only asks for confirmation');
   assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
-  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, 1 contract per round, entry price at most 99¢, minimum entry strength 7\/10, 5 cycles/);
+  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, 1 contract per round, entry price at most 99¢, minimum entry EV score 7\/10, 5 cycles/);
   await f.click('workflowStart');
   const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
   assert.equal(start.mode,'auto');assert.equal(start.cycleLimit,5);assert.equal(start.limits.maxSpendCents,300);assert.equal(start.limits.maxContractsPerCycle,1);
@@ -2258,7 +2275,7 @@ test('Live Sync and the run share one minimum strength threshold',async()=>{
   await f.flush();assert.equal(f.state.strengthThreshold,5,'a stale separate Live Sync threshold is aligned to the run preference');
   assert.equal(f.elements.has('strengthThreshold'),false,'the duplicate threshold input is gone');
   f.edit('autoSessionRating','6');await f.click('saveWorkflowLimits');assert.equal(f.state.strengthThreshold,6);
-  await f.click('saveLiveSync');assert.match(f.elements.get('liveSyncSettingsStatus').textContent,/minimum strength 6\/10/);
+  await f.click('saveLiveSync');assert.match(f.elements.get('liveSyncSettingsStatus').textContent,/minimum entry EV score 6\/10/);
 });
 test('tabs follow the ARIA tabs pattern with arrow, Home and End keys',async()=>{
   const f=await harness({panel:true});
@@ -2317,23 +2334,92 @@ test('inline Jev Start cannot bypass an owned controller Stop awaiting confirmat
     assert.match(f.elements.get('jevControlStatus').textContent,/Stop is unconfirmed/);
     assert.equal(f.elements.get('workflowStop').disabled,false,'explicit run Stop remains available');
     f.updateWorkflow({state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false});f.render();await f.flush();
-    await f.click('settingsStartJev');assert.equal(f.providerRequests.at(-1).body.action,'start','standalone analysis remains available after confirmed Stop');
-    assert.equal(f.panelMessages.some(v=>v.type==='AUTO_ARM'||v.type==='WORKFLOW_START'),false);
+    await f.click('settingsStartJev');assert.equal(f.panelMessages.filter(v=>v.type==='WORKFLOW_START').at(-1).mode,'manual','standalone analysis starts a bounded Manual run after confirmed Stop');
+    assert.equal(f.panelMessages.filter(v=>v.type==='WORKFLOW_START').at(-1).cycleLimit,5);
+    assert.equal(f.panelMessages.some(v=>v.type==='AUTO_ARM'),false);
   }
 });
 
-test('entry cards expose the gated Jev strength and close cards identify an independent exit-value score',async()=>{
+test('entry cards expose the gated EV score and close cards identify an independent exit-value score',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});
   Object.assign(fixture.providerStatus.lastForecast,{strength:7,probabilityYes:.67});
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:7}}});
   await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'7');
-  assert.equal(f.elements.get('yesSelectBUY').disabled,false);assert.match(f.elements.get('yesActionName').textContent,/Jev entry strength/);
-  assert.match(f.elements.get('yesSignalMath').textContent,/7\/10 sets the entry score/);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);assert.match(f.elements.get('yesActionName').textContent,/entry EV heuristic/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/7\/10 is informational only/);
   const closing=candidateFixture('YES'),held=privateFixture(closing);Object.assign(closing.state.observation.pairs[0],{bid:60,ask:61});
   Object.assign(closing.providerStatus.lastForecast,{strength:4,probabilityYes:.3});held.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   const panel=await harness({...closing,panel:true,proposals:true,privateSnapshot:held,workflowStatus:{limits:{minRating:7}}});await panel.click('checkTicket');
   assert.equal(panel.elements.get('heldCLOSEActionStrength').textContent,'10');assert.equal(panel.elements.get('heldCLOSESelect').disabled,false);
   assert.match(panel.elements.get('heldCLOSERating').textContent,/exit-value score/);
   assert.match(panel.elements.get('heldCLOSEStrengthGauge').attributes['aria-valuetext'],/not Jev confidence/);
+});
+
+
+test('VR2 entry cards show independent current-ask EV and leave historical accuracy unrated',async()=>{
+  const fixture=candidateFixture('YES');Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.8});
+  Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});Object.assign(fixture.state.observation.pairs[1],{bid:29,ask:30});
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});await f.click('checkTicket');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
+  assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00¢ per contract.*current ask.*assumed trading fees/);
+  assert.match(f.elements.get('noSignalMath').textContent,/-14\.00¢ per contract/);
+  assert.match(f.elements.get('yesActionName').textContent,/entry EV heuristic/);assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('strengthLabel').textContent,/Accuracy confidence: not established/);
+  assert.match(f.elements.get('forecastDetails').textContent,/Jev advisory strength 1\/10.*informational only/);
+  const original=JSON.stringify(fixture.providerStatus.lastForecast);
+  await f.setStorage({observation:{...fixture.state.observation,pairs:fixture.state.observation.pairs.map(p=>({...p,bid:p.side==='YES'?84:9,ask:p.side==='YES'?85:10}))}});
+  assert.equal(f.elements.get('yesActionStrength').textContent,'3');assert.equal(f.elements.get('noActionStrength').textContent,'8');
+  assert.equal(f.elements.get('noSelectBUY').disabled,false);assert.equal(JSON.stringify(fixture.providerStatus.lastForecast),original);
+  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('yesActionStrength').textContent,'—');
+  assert.equal(f.elements.get('noActionStrength').textContent,'—');assert.equal(f.elements.get('noSelectBUY').disabled,true);
+});
+test('VR2 startup blockers show safe concrete reasons and never promise automatic recovery for a stopped attempt',async()=>{
+  for(const [code,phrase]of [['private_state_unverified','position and orders'],['execution_uncertain','uncertain'],['forecast_unavailable_or_changed','forecast'],['automatic_context_unavailable','transport'],['limits_required','limits'],['PRIVATE_CANARY','unknown']]){
+    const f=await harness({panel:true,workflowStatus:{state:'paused',mode:'auto',reason:'automatic_not_ready',startBlocker:code,recoveryPending:false,stopPending:false}});
+    assert.match(f.elements.get('workflowStatus').textContent,new RegExp(phrase,'i'));assert.match(f.elements.get('workflowHelp').textContent,/Start Auto again/);
+    assert.doesNotMatch(f.elements.get('workflowStatus').textContent,/PRIVATE_CANARY|resumes automatically/);
+  }
+});
+
+
+test('VR2 Settings relabels the linked threshold and accessible name as entry EV',async()=>{
+  const f=await harness({settings:true});const input=f.elements.get('autoSessionRating');
+  assert.equal(input.labels[0].textContent,'Minimum entry EV score');assert.equal(input.attributes['aria-label'],'Minimum entry EV score');
+  assert.match(input.help.textContent,/7 means at least 3¢ net per contract/);assert.match(input.help.textContent,/Jev strength is informational/);
+});
+
+
+test('SM2 standalone Jev start uses bounded Manual five and never implicitly arms Auto',async()=>{
+  for(const [settings,id]of [[false,'toggleJev'],[true,'startJev'],[false,'settingsStartJev']]){
+    const f=await harness({settings,panel:!settings,state:{enabled:true,workflowPreferences:{mode:'auto',cycleLimit:0}},providerStatus:{configured:true,running:false}});
+    await f.click(id);const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');assert.equal(starts.length,1);
+    assert.equal(starts[0].mode,'manual');assert.equal(starts[0].cycleLimit,5);assert.equal(starts[0].requireStopped,true);
+    assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'),false);assert.equal(f.providerRequests.some(r=>r.body.action==='start'),false);
+  }
+});
+test('SM2 owned runs preserve mode countdown limits and identity on Jev resume and use workflow Stop for pause',async()=>{
+  for(const mode of ['manual','auto']){
+    const status={state:'running',mode,cycleLimit:3,remainingCycles:2,deadline:'2026-11-15T00:00:00Z',spentCents:45,limits:{minRating:7}};
+    const f=await harness({panel:true,now:Date.parse('2026-11-14T23:34:00Z'),state:{enabled:true},providerStatus:{configured:true,running:false},workflowStatus:status});
+    await f.click('toggleJev');assert.equal(f.providerRequests.at(-1).body.action,'start');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+    assert.equal(f.state.workflowPreferences,undefined);assert.equal(f.elements.get('workflowRemaining').textContent,'2 cycles left');
+    await f.click('toggleJev');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+  }
+});
+test('SM2 startup cannot bypass unknown workflow exhausted countdown or execution uncertainty',async()=>{
+  for(const workflowStatus of [{state:'unknown',mode:null},{state:'running',mode:'auto',cycleLimit:3,remainingCycles:0},
+    {state:'paused',mode:'auto',reason:'automatic_not_ready',startBlocker:'execution_uncertain',recoveryPending:false}]){
+    const f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:false},workflowStatus});await f.click('toggleJev');
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);assert.equal(f.providerRequests.some(r=>r.body.action==='start'),false);
+  }
+});
+
+
+test('SM2 Stop wins over an in-flight standalone Manual five start without automatic activation',async()=>{
+  const gate=deferred(),f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:false},workflowStartGate:gate});
+  const starting=f.click('toggleJev');await f.flush();assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+  await f.click('workflowStop');gate.resolve();await starting;assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+  assert.equal(f.elements.get('workflowStatus').textContent,'stopped · user stopped');assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'),false);
+  assert.equal(f.providerRequests.some(r=>r.body.action==='start'),false);
 });

@@ -43,13 +43,13 @@ test('current positive exit value is selectable independently of Jev entry confi
   }
 });
 
-test('entry confidence and positive after-trading-fee value are separate requirements',()=>{
+test('entry EV and positive after-trading-fee value govern entries independently of Jev advice',()=>{
   const f=fixture();Object.assign(f.forecast,{strength:7,probabilityYes:.67});
   const entry=A.buildScenarios(f,T).sides.YES.find(p=>p.action==='BUY');
   assert.equal(entry.strength,7);assert.equal(entry.recommendationStrength,7);assert.equal(entry.entryTradingNetCents,3);
   assert.equal(entry.eligible,true);assert.equal(A.select([entry],{minRating:7},T)?.action,'BUY');
-  assert.match(entry.ratingLabel,/Jev recommendation strength/);
-  f.forecast.strength=6;const weak=A.buildScenarios(f,T).sides.YES[0];assert.equal(weak.eligible,false);assert.equal(A.select([weak],{minRating:7},T),null);
+  assert.match(entry.ratingLabel,/Entry EV heuristic/);
+  f.forecast.strength=1;const weak=A.buildScenarios(f,T).sides.YES[0];assert.equal(weak.eligible,true);assert.equal(A.select([weak],{minRating:7},T).side,'YES');
   f.forecast.strength=7;f.forecast.probabilityYes=.64;const unprofitable=A.buildScenarios(f,T).sides.YES[0];
   assert.equal(unprofitable.entryTradingNetCents,0);assert.equal(A.select([unprofitable],{minRating:7},T),null);
 });
@@ -90,12 +90,12 @@ test('actual reviewed trade fees can veto positive hypothetical entry and unknow
   for(const fee of [null,undefined,NaN,-1])assert.equal(A.marginalValue({action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:fee}),null);
 });
 
-test('WAIT blocks buy and buy-more while close remains a separately valued scenario',()=>{
+test('WAIT advice permits EV-qualified entries while close remains a separately valued scenario',()=>{
   const f=fixture();f.forecast.modelAction='WAIT';
-  assert.equal(A.select(A.buildScenarios(f,T).sides.YES,{minRating:1},T),null);
+  assert.equal(A.select(A.buildScenarios(f,T).sides.YES,{minRating:7},T).action,'BUY');
   f.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:1,averageEntryCents:20,entryFeesCents:4};
   const candidates=A.buildScenarios(f,T).sides.YES;
-  assert.equal(candidates.find(p=>p.action==='BUY_MORE').eligible,false);
+  assert.equal(candidates.find(p=>p.action==='BUY_MORE').eligible,true);
   const close=candidates.find(p=>p.action==='CLOSE');assert.equal(close.quantity,1);assert.ok(close.hypotheticalNetProfitCents>0);
   assert.equal(A.publicEligible(close,{minRating:1},T),false,'profitable close mark need not beat expected hold');
   f.forecast.probabilityYes=.1;
@@ -161,4 +161,37 @@ test('declared settlement fees above the two-cent exit assumption can veto an ot
   assert.equal(expensive.exitFeeReserveCents,20);assert.equal(expensive.exitFeeReserveStatus,'declared');assert.equal(expensive.entryPlanningNetCents,-4);
   assert.equal(A.publicEligible(expensive,{minRating:7},T),false);
   assert.equal(A.planningExitFeeCents(0),2);assert.equal(A.planningExitFeeCents(null),2);assert.equal(A.planningExitFeeCents(-1),null);
+});
+
+
+test('VR2 independent entry EV gates ignore advisory strength and valid model direction',()=>{
+  for(const strength of [1,2,10])for(const modelAction of ['YES','NO','WAIT']){
+    const f=fixture();Object.assign(f.forecast,{strength,modelAction,probabilityYes:.5});
+    Object.assign(f.observation.pairs[0],{bid:35,ask:36});Object.assign(f.observation.pairs[1],{bid:32,ask:33});
+    const p=A.buildScenarios(f,T),yes=p.sides.YES[0],no=p.sides.NO[0];
+    assert.equal(yes.strength,9);assert.equal(no.strength,10);assert.equal(yes.recommendationStrength,strength);
+    assert.equal(yes.eligible,true);assert.equal(no.eligible,true);assert.equal(A.select([yes,no],{minRating:7},T).side,'NO');
+  }
+});
+test('VR2 entry EV thresholds stay conservative and invalid protocol never gains authority',()=>{
+  for(const [ev,score]of [[-1,5],[0,6],[2.999,6],[3,7],[6,8],[9,9],[12,10]]){
+    const f=fixture();f.forecast.probabilityYes=.8;f.observation.pairs[0].ask=76-ev;
+    const p=A.buildScenarios(f,T).sides.YES[0];assert.equal(p.strength,score,String(ev));assert.equal(!!A.select([p],{minRating:7},T),ev>=3,String(ev));
+  }
+  for(const action of [undefined,'INVALID']){const f=fixture();f.forecast.modelAction=action;assert.equal(A.buildScenarios(f,T).sides.YES[0].eligible,false);}
+  for(const fault of ['stale','missing','fee']){const f=fixture();if(fault==='stale')f.forecast.expiresAt=iso(T);if(fault==='missing')f.observation.pairs=[];if(fault==='fee')f.settlementFeeCents=NaN;
+    assert.equal(A.select(Object.values(A.buildScenarios(f,T).sides).flat(),{minRating:7},T),null,fault);}
+});
+
+
+test('VR2 R2 exact decimal EV bands are symmetric and never round a below-boundary quote up',()=>{
+  for(const side of ['YES','NO'])for(const [yesProbability,noProbability,net,score]of [[.58,.42,3,7],[.61,.39,6,8],[.64,.36,9,9],[.67,.33,12,10],[.5799999999999999,.4200000000000001,2.99999999999999,6]]){
+    const f=fixture();f.forecast.probabilityYes=side==='YES'?yesProbability:noProbability;f.forecast.strength=1;f.forecast.modelAction='WAIT';
+    Object.assign(f.observation.pairs.find(p=>p.side===side),{bid:50,ask:51});const p=A.buildScenarios(f,T).sides[side][0];
+    assert.equal(p.strength,score,side+' '+yesProbability);assert.equal(p.entryTradingNetCents,score===6&&side==='YES'?2.99999999999998:net);assert.equal(A.publicEligible(p,{minRating:7},T),score>=7);
+  }
+  for(const [ask,fee,net,score]of [[51.5,2,3,7],[51,2.5,3,7],[51,2.500000000000001,2.999999999999999,6]]){
+    const f=fixture();f.forecast.probabilityYes=.585;f.settlementFeeCents=fee;Object.assign(f.observation.pairs[0],{bid:50,ask});
+    const p=A.buildScenarios(f,T).sides.YES[0];assert.equal(p.askCents,ask);assert.equal(p.strength,score);assert.equal(p.entryTradingNetCents,net);
+  }
 });

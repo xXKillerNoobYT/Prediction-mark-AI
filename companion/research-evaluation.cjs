@@ -50,7 +50,7 @@ function normalize(value,asOf){
   const start=time(value?.start),end=time(value?.end),at=time(value?.at),p=value?.policy;
   if(!Number.isFinite(start)||start%Q!==0||end-start!==Q||!Number.isFinite(at)||at<start||at>asOf
     ||!HEX.test(value.id||'')||!HEX.test(value.cohortId||'')||value.id!==hash([value.cohortId,stamp(start)])
-    ||!p||p.id!=='price-aware-action-v1'||p.version!==1||p.quantity!==1||p.entryFeeCents!==2||p.exitFeeCents!==2||p.minRating!==7
+    ||!p||!['price-aware-action-v1','ev-entry-action-v2'].includes(p.id)||p.version!==1||p.quantity!==1||p.entryFeeCents!==2||p.exitFeeCents!==2||p.minRating!==7
     ||typeof value.partialStart!=='boolean'||typeof value.hasGap!=='boolean'||typeof value.observedData!=='boolean')throw Error('invalid_or_future_round');
   const identity=value.identity===null?null:sanitizeIdentity(value.identity);
   if(value.identity!==null&&(!identity||time(identity.window.start)!==start||time(identity.window.end)!==end))throw Error('ambiguous_identity');
@@ -64,7 +64,7 @@ function normalize(value,asOf){
     ||estimate.source==='previous-three-completed-rounds'&&estimate.status!=='calculated'
     ||estimate.asOf!==null&&(!Number.isFinite(time(estimate.asOf))||time(estimate.asOf)>originalAt)
     ||estimate.roundStart!==null&&time(estimate.roundStart)!==start))running=null;
-  const frozenPolicy={quantity:1,entryFeeCents:2,exitFeeCents:2,runningCostPerRoundCents:running,settlementFeeCents:money(p.settlementFeeCents)};
+  const frozenPolicy={id:p.id,version:p.version,quantity:1,entryFeeCents:2,exitFeeCents:2,runningCostPerRoundCents:running,settlementFeeCents:money(p.settlementFeeCents)};
   const coverage=value.coverage,coveredUntil=time(coverage?.coveredUntil),first=time(coverage?.firstFreshAt),last=time(coverage?.lastFreshAt);
   const coverageComplete=!!identity&&!value.partialStart&&!value.hasGap&&value.observedData&&first===start&&last<end
     &&last>=start&&coveredUntil===end&&coveredUntil-last<=5000&&coverage?.maxGapMs===0;
@@ -159,6 +159,7 @@ function evaluateCore({shadow,publicRecords=[],asOf=shadow?.asOf,holdoutManifest
   for(const raw of shadow.rounds){const start=time(raw?.start),end=time(raw?.end);if(start%Q===0&&end-start===Q&&end<=at)starts.push(start);
     try{const r=normalize(raw,at);if(time(r.end)<=at)normalized.push(r);}catch{rejected.rounds++;}}
   if(new Set(normalized.map(r=>r.cohortId)).size>1)throw Error('ambiguous_cohort');
+  if(new Set(normalized.map(r=>r.policy.id)).size>1)throw Error('ambiguous_policy');
   const holdout=holdoutCheck(holdoutManifest,fingerprints,normalized,at),manifest=holdout.valid?holdout.manifest:null;
   const include=n=>holdoutManifest&&!holdout.valid?false:!manifest||n>=time(manifest.evaluationStart)&&n+Q<=time(manifest.evaluationEnd);
   const windowStarts=starts.filter(include),byStart=new Map();
@@ -198,7 +199,7 @@ function evaluateCore({shadow,publicRecords=[],asOf=shadow?.asOf,holdoutManifest
         exit:exit?{priceCents:exit.priceCents,at:exit.at,priceObservedAt:exit.sourceAt}:null,
         settlement:r.settlement?{winner:r.settlement.winner,observedAt:r.settlement.observedAt}:null,jevExpenseCents:c.jevExpenseCents};})}:null;
   return {schemaVersion:'research-evaluation/v1',mode:'shadow-research',asOf:stamp(at),units:{cash:'US cents',cycle:'15-minute calendar quarter'},
-    basis:{fills:'hypothetical quote crossing; not actual execution',tradingFees:'saved reference policy assumptions',jev:'frozen prospective per-cycle planning expense; not provider bill',
+    basis:{policyId:normalized[0]?.policy.id??null,policyVersion:normalized[0]?.policy.version??null,fills:'hypothetical quote crossing; not actual execution',tradingFees:'saved reference policy assumptions',jev:'frozen prospective per-cycle planning expense; not provider bill',
       originalAvailability:'saved order timestamps; no independent arrival attestation',sourceStatus:sourceUsable?shadow.status:'unavailable_or_unverified',
       billingAddedAgain:false,actualAccountPnl:'unknown'},
     coverage:{calendarCycles:cycles.length,knownTradingCycles:trading.knownCycles,knownAllInCycles:allIn.knownCycles,

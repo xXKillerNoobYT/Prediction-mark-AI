@@ -646,3 +646,11 @@ test('a native submitting row stops the run while an ordinary resting order only
   assert.equal(submitting.engine.status().state,'paused');assert.equal(submitting.engine.status().reason,'execution_uncertain');
   assert.equal(submitting.prepares().length,0);
 });
+
+
+test('VR2 an EV-qualified opposite-side entry ignores weak advisory metadata but retains native unknown-state gates',async()=>{
+  const f=fixture();Object.assign(f.proposal,{side:'NO',strength:7,recommendationStrength:1,modelAction:'WAIT'});
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.commits()[0].p.side,'NO');
+  const blocked=fixture();Object.assign(blocked.proposal,{strength:10,recommendationStrength:2});blocked.context.privateReply.snapshot.position={state:'unknown'};
+  assert.equal((await blocked.engine.arm(LIMITS)).reason,'private_state_unknown');await blocked.engine.tick();assert.equal(blocked.commits().length,0);
+});
