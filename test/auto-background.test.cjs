@@ -4,7 +4,7 @@ const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,heartbeat=false,coldStart=false,collectorGate=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
@@ -37,6 +37,7 @@ function rig({workflowWrites=false,settlement=false,heartbeat=false,coldStart=fa
   const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
     tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
+      if(respond?.(m,{account,setOrder:value=>order=value,now:()=>now}))return reply();
       if(m.event==='PREPARE')order={kind:'REVIEW_READY',review:{id:'review',verified:true,binding,action:p.action,side:p.side,quantity:1,
         limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff',preparedAt:iso(now)}};
       if(m.event==='COMMIT'){
@@ -88,7 +89,7 @@ function rig({workflowWrites=false,settlement=false,heartbeat=false,coldStart=fa
       Object.assign(state.observation,{roundKey:'next-round',window:{start:iso(now),end:iso(now+900000)}});state.observationBinding.roundKey='next-round';
       provider.analysisSession.elapsedWindows=2;provider.runningCostEstimate={status:'assumed',value:2,roundStart:iso(now),asOf:iso(now)};
       Object.assign(p,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(now),expiresAt:iso(now+15000)});},
-    retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,
+    retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,fresh:()=>liveUsable=true,
     tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context)};
 }
 test('trusted explicit arm reads separate current entry gate and background ticks use one verified commit',async()=>{
@@ -205,6 +206,40 @@ test('real background Auto recovers a status-read pause only through its existin
     assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
     assert.equal(r.events.filter(v=>v.event==='COMMIT').length,uncertain?0:1);
     assert.equal(after.state,uncertain?'paused':'running');assert.equal(r.status().state,uncertain?'disarmed':'armed');
+  }
+});
+
+test('real background uncertainty remains a hard hold through public and private staleness',async()=>{
+  for(const stale of ['none','public','private','both']){
+    const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});
+    r.order({kind:'UNKNOWN',reason:'submission_response_lost'});r.account.orders.submissionPendingQuantity=1;
+    if(stale==='public'||stale==='both')r.stale();if(stale==='private'||stale==='both')r.advance(6000);
+    const context=await r.automaticContext();assert.equal(context.privateReply.order.kind,'UNKNOWN');
+    await r.tick();assert.equal(r.status().state,'paused');assert.equal(r.status().reason,'execution_uncertain');
+    r.order({kind:'IDLE'});r.account.orders.submissionPendingQuantity=0;r.account.observedAt=iso(T+6000);r.fresh();
+    if(stale==='none'||stale==='public')r.account.observedAt=iso(T);
+    await r.tick();assert.equal(r.status().state,'paused');assert.equal(r.events.filter(event=>event.event==='COMMIT').length,0);
+  }
+  const ordinary=rig({workflowWrites:true});await ordinary.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:ordinary.limits});
+  ordinary.stale();await ordinary.tick();assert.equal(ordinary.status().state,'armed');ordinary.fresh();await ordinary.tick();
+  assert.equal(ordinary.events.filter(event=>event.event==='COMMIT').length,1,'ordinary source recovery still proceeds without an uncertainty latch');
+});
+
+test('actual background preparation uncertainty cannot become an automatic retry',async()=>{
+  for(const evidence of ['UNKNOWN','SUBMITTING','submission quantity','ordinary miss']){
+    let injected=false;
+    const r=rig({workflowWrites:true,respond:(message,{account,setOrder})=>{
+      if(message.event!=='PREPARE'||injected)return false;injected=true;
+      setOrder({kind:evidence==='submission quantity'||evidence==='ordinary miss'?'PAUSED':evidence,reason:'request_outcome_unconfirmed'});
+      if(evidence==='submission quantity')account.orders.submissionPendingQuantity=1;
+      return true;
+    }});
+    await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});await r.tick();
+    assert.equal(r.status().state,evidence==='ordinary miss'?'armed':'paused');
+    assert.equal(r.status().reason,evidence==='ordinary miss'?'review_unverified':'execution_uncertain');
+    r.order({kind:'IDLE'});r.account.orders.submissionPendingQuantity=0;r.advance(10000);r.account.observedAt=iso(T+10000);
+    Object.assign(r.proposal,{inputAsOf:iso(T+10000),expiresAt:iso(T+25000)});await r.tick();
+    assert.equal(r.events.filter(event=>event.event==='COMMIT').length,evidence==='ordinary miss'?1:0);
   }
 });
 
@@ -332,12 +367,16 @@ test('an exhausted Unlimited dollar limit ends the shared run once after its clo
   assert.equal(r.events.filter(item=>item.event==='COMMIT').length,2);
   }
 });
-test('waiting without completed-cycle proof or with stale sources still pauses automatic actions',async()=>{
+test('waiting without completed-cycle proof or with stale sources holds actions while the run stays armed',async()=>{
   const missing=rig({workflowWrites:true});await missing.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:missing.limits});
+  const missingCommits=missing.events.filter(event=>event.event==='COMMIT').length;
   missing.provider.state='waiting_for_next_cycle';missing.provider.lastForecast=null;await missing.tick();
-  assert.equal(missing.status().state,'paused');assert.equal(missing.status().reason,'forecast_unavailable_or_changed');
-  const stale=await completedAutoCycle();stale.stale();await stale.tick();assert.equal(stale.status().state,'paused');
+  assert.equal(missing.status().state,'armed');assert.equal(missing.status().reason,'forecast_unavailable_or_changed');
+  assert.equal(missing.events.filter(event=>event.event==='COMMIT').length,missingCommits,'no action while the forecast is missing');
+  const stale=await completedAutoCycle(),staleCommits=stale.events.filter(event=>event.event==='COMMIT').length;
+  stale.stale();await stale.tick();assert.equal(stale.status().state,'armed');
   assert.equal(stale.status().reason,'fresh_observed_quotes_required');
+  assert.equal(stale.events.filter(event=>event.event==='COMMIT').length,staleCommits,'no action on stale quotes');
 });
 test('page messages cannot arm and disarmed inspection never sends native pause',async()=>{
   const r=rig();await r.invoke({type:'AUTO_ARM',limits:r.limits},{id:'owned',url:'https://robinhood.com/events/synthetic',tab:{id:1},frameId:0});
@@ -375,6 +414,33 @@ test('automatic context permits a sole held-side bid for management while entry 
  assert.equal((await r.automaticContext()).ready,true);assert.equal(r.events.filter(x=>x.event!=='READ').length,0);
  r.account.orders.state='unknown';assert.equal((await r.automaticContext()).ready,false);
  r.account.orders.state='known';r.quotes.YES.bid=null;r.quotes.YES.bidStatus='unavailable';assert.equal((await r.automaticContext()).ready,false);
+});
+
+test('a resting Auto order is cancelled end to end and both ledgers release its slot for a new entry',async()=>{
+  const native={id:'native-1',action:'BUY',side:'YES',quantity:1,limitCents:40,filledQuantity:0,remainingQuantity:1};
+  const r=rig({workflowWrites:true,respond:(m,{account,setOrder,now})=>{
+    account.observedAt=iso(now());
+    if(m.event==='PREPARE_CANCEL'){setOrder({kind:'REVIEW_READY',review:{id:'cancel-review',verified:true,action:'CANCEL',orderId:m.orderId}});return true;}
+    if(m.event==='COMMIT'&&m.reviewId==='cancel-review'){
+      account.orders={...account.orders,pendingEntryQuantity:0,items:[{...native,status:'CANCELED'}]};
+      setOrder({kind:'CANCELED',review:{id:'cancel-review',action:'CANCEL'},result:{...native,status:'CANCELED'}});return true;}
+    if(m.event==='COMMIT'&&!resting){resting=true;account.orders={...account.orders,pendingEntryQuantity:1,items:[{...native,status:'PENDING'}]};
+      setOrder({kind:'PENDING',review:{id:'review'},result:{...native,status:'PENDING'}});return true;}
+    return false;}});
+  let resting=false;
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+  await r.tick();assert.equal(r.status().reason,'order_pending');
+  r.advance(120000);r.account.observedAt=iso(T+120000);await r.tick();
+  assert.ok(r.events.some(e=>e.event==='PREPARE_CANCEL'&&e.orderId==='native-1'));
+  r.advance(1000);r.account.observedAt=iso(T+121000);await r.tick();
+  assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'order_canceled');
+  const workflow=await r.invoke({type:'WORKFLOW_STATUS'});
+  assert.equal(workflow.state,'running');assert.equal(workflow.spentCents,1,'only the running-cost allowance stays charged');
+  r.account.orders={...r.account.orders,items:[]};
+  r.advance(10000);const at=T+131000;r.account.observedAt=iso(at);Object.assign(r.proposal,{id:'second-entry',inputAsOf:iso(at),expiresAt:iso(at+15000)});
+  await r.tick();
+  assert.equal(r.events.filter(e=>e.event==='COMMIT').length,3,'entry, cancel, and a new entry in the same quarter');
+  assert.equal(r.account.position.state,'held');
 });
 
 for(const side of ['YES','NO'])test('automatic context accepts a fresh entry ask with a stale opposite '+side+' quote',async()=>{

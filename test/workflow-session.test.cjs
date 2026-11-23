@@ -241,6 +241,45 @@ test('a late failed wait request cannot stop a newer explicit run',async()=>{
   assert.notEqual(f.flow.status().reason,'cycle_wait_unconfirmed');
 });
 
+// #17: a reservation that verifiably did not trade returns its slot and unspent money.
+test('a close or entry that was never submitted or ended unfilled releases its cycle slot and refund',async()=>{
+  const f=fixture();await f.start('manual',5);const end='2026-11-16T01:15:00.000Z';
+  const entry={...f.review(),id:'entry-review'};assert.equal(f.flow.reserve(entry,end),null);
+  const spent=f.flow.status().spentCents;assert.ok(spent>0);
+  assert.equal(f.flow.releaseReview('entry-review'),true);assert.equal(f.flow.releaseReview('entry-review'),false,'idempotent');
+  assert.equal(f.flow.status().spentCents,spent-(spent-defaults.runningCostCentsPerOrder));
+  assert.equal(f.flow.cycleStatus('quarter').entryAttempted,false);
+  assert.equal(f.flow.reserve({...f.review(),id:'entry-2'},end),null);
+  const close={...f.review('CLOSE'),id:'close-review'};assert.equal(f.flow.reserve(close,end),null);
+  assert.equal(f.flow.check({action:'CLOSE',roundKey:'quarter',quantity:1}),'cycle_action_limit_reached');
+  const snapshot={orders:{state:'unknown'}};
+  await f.flow.observePrivate(snapshot,end,{kind:'PENDING',review:{id:'close-review'},result:{id:'close-order',status:'PENDING'}});
+  await f.flow.observePrivate(snapshot,end,{kind:'CANCELED',review:{id:'cancel-review',action:'CANCEL'},result:{id:'close-order',status:'CANCELED',filledQuantity:0}});
+  assert.equal(f.flow.check({action:'CLOSE',roundKey:'quarter',quantity:1}),null,'the exit can be retried');
+  assert.equal(f.flow.cycleStatus('quarter').entryAttempted,true,'the filled entry keeps its slot');
+});
+test('an unknown or filled outcome keeps the slot charged and retries stay bounded per quarter',async()=>{
+  const f=fixture();await f.start('manual',5);const end='2026-11-16T01:15:00.000Z',snapshot={orders:{state:'unknown'}};
+  assert.equal(f.flow.reserve({...f.review('CLOSE'),id:'c1'},end),null);
+  await f.flow.observePrivate(snapshot,end,{kind:'CANCELED',review:{id:'c1'},result:{id:'o1',status:'CANCELED'}});
+  assert.equal(f.flow.check({action:'CLOSE',roundKey:'quarter',quantity:1}),null,'a close with unknown fill may be retried; quantity comes from the position');
+  const spent=f.flow.status().spentCents;
+  assert.equal(f.flow.reserve({...f.review('CLOSE'),id:'c2'},end),null);
+  await f.flow.observePrivate(snapshot,end,{kind:'FILLED',review:{id:'c2'},result:{id:'o2',status:'FILLED',filledQuantity:1}});
+  assert.equal(f.flow.check({action:'CLOSE',roundKey:'quarter',quantity:1}),'cycle_action_limit_reached');
+  assert.ok(f.flow.status().spentCents>=spent);
+  const g=fixture();await g.start('manual',5);
+  for(const id of ['a','b','c']){assert.equal(g.flow.reserve({...g.review(),id},end),null);g.flow.releaseReview(id);}
+  assert.equal(g.flow.check({action:'BUY',roundKey:'quarter',quantity:1}),'cycle_attempt_limit_reached');
+});
+
+test('the panel Start button cannot switch or restart an active run',async()=>{
+  const f=fixture();await f.start('manual',5);const spent=f.flow.status().spentCents;
+  const value=await f.flow.start({mode:'auto',cycleLimit:5,limits:{...defaults,roundLimit:5},requireStopped:true});
+  assert.equal(value.reason,'run_already_active');assert.equal(f.flow.status().mode,'manual');assert.equal(f.flow.status().state,'running');
+  assert.equal(f.flow.status().spentCents,spent);assert.equal(f.events.includes('arm'),false);
+});
+
 test('a failed status read pauses locally and the same verified Manual run resumes with its original budget and deadline',async()=>{
   const f=fixture();await f.start('manual',5);f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');
   const before=f.flow.status(),starts=f.controls.length;

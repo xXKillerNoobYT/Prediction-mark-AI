@@ -880,6 +880,8 @@ function requestPrivate(message){
     }).catch(cancel).then(async value=>{
       if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
       const retained=retainPrivateReply(value,record.commandId,record.originalObservation);
+      // A COMMIT that came back PAUSED never clicked the native submit, so its reservation is returned (#17).
+      if(message.event==='COMMIT'&&record.submissionReserved&&retained?.order?.kind==='PAUSED')workflow?.releaseReview(message.reviewId);
       if(retained?.snapshot){
         void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
         void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});

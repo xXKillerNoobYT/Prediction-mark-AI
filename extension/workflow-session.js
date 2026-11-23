@@ -13,6 +13,7 @@
   const bindingKey=value=>value&&Number.isInteger(value.tabId)&&typeof value.documentId==='string'&&value.documentId
     &&typeof value.contractFingerprint==='string'&&value.contractFingerprint&&Number.isSafeInteger(value.collectorCommandId)
     ?JSON.stringify(['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].map(key=>value[key])):null;
+  const MAX_FAILED_ATTEMPTS_PER_CYCLE=3;
   const defaults={maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
   function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
@@ -21,8 +22,8 @@
     let recoveryPending=false;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null;
     let planningCosts=null;
-    const cycles=new Map();
-    function cycle(key){if(!cycles.has(key)){cycles.set(key,{entry:false,entryContracts:0,close:false,exitReserveCents:0,runningCostCharged:false});if(cycles.size>32)cycles.delete(cycles.keys().next().value);}return cycles.get(key);}
+    const cycles=new Map(),reservations=new Map();
+    function cycle(key){if(!cycles.has(key)){cycles.set(key,{entry:false,entryContracts:0,close:false,exitReserveCents:0,runningCostCharged:false,entryRetries:0,closeRetries:0});if(cycles.size>32)cycles.delete(cycles.keys().next().value);}return cycles.get(key);}
     function budgetComplete(roundEnd){
       if(spentCents>=limits.maxSpendCents)return true;
       const end=Date.parse(roundEnd),exit=root.AutoPolicy.planningExitFeeCents(planningCosts?.settlementFeeCents);
@@ -89,12 +90,14 @@
     function start(options){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
+      // The panel's Start button only starts a stopped run; switching an active run needs Stop first (#28).
+      if(options?.requireStopped===true&&(state==='running'||state==='starting'))return Promise.resolve({...status(),reason:'run_already_active'});
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
       state='starting';reason=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
-      if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;transportProof=null;readRecovery=false;}
+      if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;transportProof=null;readRecovery=false;reservations.clear();}
       automatic.disarm('mode_changed');
       const valid=()=>token===generation;
       const task=(async()=>{
@@ -173,6 +176,7 @@
         ||!Number.isSafeInteger(proposal.quantity)||proposal.quantity<1)return 'workflow_action_unverified';
       const slot=cycle(proposal.roundKey),close=proposal.action==='CLOSE';
       if(close?slot.close:slot.close||proposal.action==='BUY'&&slot.entry)return 'cycle_action_limit_reached';
+      if((close?slot.closeRetries:slot.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE)return 'cycle_attempt_limit_reached';
       if(!close&&(slot.entryContracts+proposal.quantity>limits.maxContractsPerCycle||proposal.limits?.recommendedCents>limits.maxPriceCents))return 'entry_limit_reached';
       return null;
     }
@@ -184,11 +188,47 @@
       const close=review.action==='CLOSE',slot=cycle(p.roundKey),fees=Math.max(review.feesCents,review.quantity*2);
       const expense=close?Math.max(0,fees-slot.exitReserveCents):review.quantity*(review.limitCents+2)+fees+(slot.runningCostCharged?0:limits.runningCostCentsPerOrder);
       if(spentCents+expense>limits.maxSpendCents)return 'spending_limit_reached';
+      const record={reviewId:review.id,orderId:null,roundKey:p.roundKey,close,quantity:review.quantity,limitCents:review.limitCents,expense,
+        runningCost:close||slot.runningCostCharged?0:limits.runningCostCentsPerOrder,exitUsed:close?Math.min(fees,slot.exitReserveCents):0,previousEntry:slot.entry};
+      if(typeof review.id==='string'&&review.id){reservations.set(review.id,record);if(reservations.size>64)reservations.delete(reservations.keys().next().value);}
       spentCents+=expense;if(close){slot.close=true;slot.exitReserveCents=Math.max(0,slot.exitReserveCents-fees);}else{slot.entry=true;slot.entryContracts+=review.quantity;slot.exitReserveCents+=2*review.quantity;slot.runningCostCharged=true;}
       return null;
     }
+    // Unknown fills stay charged; a close retry still requires fresh native position and order verification.
+    function undo(record,filled){
+      const slot=cycle(record.roundKey);
+      if(record.close){
+        if(filled===null||filled<record.quantity){slot.close=false;slot.closeRetries++;}
+        if(filled===0){spentCents=Math.max(0,spentCents-record.expense);slot.exitReserveCents+=record.exitUsed;}
+        return;
+      }
+      if(filled===null||filled>=record.quantity)return;
+      const unfilled=record.quantity-filled;
+      const refund=filled===0?record.expense-record.runningCost:unfilled*(record.limitCents+2);
+      spentCents=Math.max(0,spentCents-Math.max(0,refund));
+      slot.entryContracts=Math.max(0,slot.entryContracts-unfilled);slot.exitReserveCents=Math.max(0,slot.exitReserveCents-2*unfilled);
+      if(filled===0){slot.entry=record.previousEntry;slot.entryRetries++;}
+    }
+    function releaseReview(reviewId){
+      const record=reservations.get(reviewId);if(!record)return false;
+      reservations.delete(reviewId);undo(record,0);return true;
+    }
+    function settleReservation(order){
+      const reviewId=order?.review?.id,orderId=order?.result?.id;
+      if(typeof reviewId==='string'&&reservations.has(reviewId)&&typeof orderId==='string'&&orderId)reservations.get(reviewId).orderId=orderId;
+      const record=typeof orderId==='string'&&orderId&&[...reservations.values()].find(value=>value.orderId===orderId)
+        ||(typeof reviewId==='string'?reservations.get(reviewId):null);
+      if(!record)return;
+      if(['FILLED','SETTLED'].includes(order.kind)){reservations.delete(record.reviewId);return;}
+      if(!['CANCELED','REJECTED','EXPIRED'].includes(order.kind)||order.result?.id!==record.orderId)return;
+      const filled=order.result?.filledQuantity;
+      reservations.delete(record.reviewId);
+      undo(record,Number.isSafeInteger(filled)&&filled>=0&&filled<=record.quantity?filled:null);
+    }
     async function observePrivate(snapshot,roundEnd,order,observation,{allowBudgetComplete=true}={}){
-      if(state!=='running'||snapshot?.orders?.state!=='known')return;
+      if(state!=='running')return;
+      settleReservation(order);
+      if(snapshot?.orders?.state!=='known')return;
       const key=snapshot.binding?.roundKey;if(typeof key!=='string')return;
       if(snapshot.position?.state==='held'&&Number.isSafeInteger(snapshot.position.quantity)&&snapshot.position.quantity>0){
         const held=cycle(key);held.entry=true;held.entryContracts=Math.max(held.entryContracts,snapshot.position.quantity);return;
@@ -225,7 +265,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,refresh,status,publicStatus,check,reserve,observePrivate,cycleStatus,waitingForNextCycle};
+    return {start,stop,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

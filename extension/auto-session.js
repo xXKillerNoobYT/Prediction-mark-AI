@@ -11,14 +11,25 @@
     p?.inputFingerprint,p?.inputAsOf,p?.expiresAt,p?.quantity,p?.limits?.recommendedCents,p?.probability,p?.strength,p?.sizing?.settingsFingerprint]);
   const reviewKey=r=>JSON.stringify([r?.id,r?.verified,binding(r?.binding),r?.action,r?.side,r?.quantity,r?.limitCents,r?.feesCents,r?.timeInForce,r?.expiration]);
   const validLimits=A.validLimits;
+  // Routine, non-financial conditions: the run stays armed and re-evaluates on the next tick.
+  const SKIPPABLE=new Set(['private_data_stale','context_read_stale','fresh_observed_quotes_required','forecast_unavailable_or_changed',
+    'automatic_context_unavailable','order_pending']);
+  const RESTING_MS=120000,CUTOFF_MARGIN_MS=30000,CANCEL_CONFIRM_MS=30000,RETRY_COOLDOWN_MS=10000,MAX_FAILED_ATTEMPTS_PER_CYCLE=3,MAX_CANCEL_ATTEMPTS=3;
+  const LIVE=['PENDING','PARTIALLY_FILLED'],TERMINAL=['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'];
+  const filledOf=(order,quantity)=>['FILLED','SETTLED'].includes(order?.kind)?quantity
+    :Number.isSafeInteger(order?.result?.filledQuantity)&&order.result.filledQuantity>=0&&order.result.filledQuantity<=quantity?order.result.filledQuantity:null;
   function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now}){
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
     let recoveryPending=false,settlementWaiting=false;
+    // Retry pacing is per action class so entry misses never delay an exit.
+    const retryAt={entry:0,close:0};
+    const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
     let progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:0};
     const consumed=new Set();
     const cycles=new Map();
     function cycle(key){
-      if(!cycles.has(key)){cycles.set(key,{entryAttempted:false,entryContracts:0,closeAttempted:false,exitReserveCents:0,runningCostCharged:false});
+      if(!cycles.has(key)){cycles.set(key,{entryAttempted:false,entryContracts:0,closeAttempted:false,exitReserveCents:0,runningCostCharged:false,
+        entryRetries:0,closeRetries:0,entrySkips:0,closeSkips:0});
         if(cycles.size>32)cycles.delete(cycles.keys().next().value);}
       return cycles.get(key);
     }
@@ -42,20 +53,35 @@
         &&s.position.state==='none'&&!s.previousRounds?.length
         &&(!slot.entryAttempted||slot.closeAttempted||c.privateReply.order?.kind==='SETTLED');
     }
+    function executionUncertain(value){const reply=value?.privateReply||value;
+      return ['UNKNOWN','SUBMITTING'].includes(reply?.order?.kind)||reply?.snapshot?.orders?.submissionPendingQuantity>0;}
+    function haltUncertainty(value,token,roundKey){
+      if(token!==generation||!executionUncertain(value))return false;
+      uncertain(roundKey||value?.roundKey||session?.roundKey);stop('paused','execution_uncertain');return true;
+    }
+    async function readContext(token,roundKey){
+      const value=clone(await read());
+      if(token===generation){lastContext=value;haltUncertainty(value,token,roundKey);}
+      return value;
+    }
+    async function requestPrivate(event,proposal,extra,token,roundKey){
+      const reply=await request(event,proposal,extra);haltUncertainty(reply,token,roundKey);return reply;
+    }
     function privateProblem(c,{review=false,pendingReceipt=false}={}){
+      if(executionUncertain(c))return 'execution_uncertain';
       const reply=c?.privateReply,s=reply?.snapshot,at=Date.parse(s?.observedAt);
       if(!Number.isFinite(at)||now()<at||now()-at>=5000)return 'private_data_stale';
       if(!s?.binding||s.binding.roundKey!==c.roundKey||!s.binding.documentId||!s.binding.contractFingerprint)return 'private_identity_unverified';
       if(!['none','held'].includes(s.position?.state)||s.orders?.state!=='known'
         ||counts.some(key=>!Number.isSafeInteger(s.orders[key])||s.orders[key]<0))return 'private_state_unknown';
       if(s.position.state==='held'&&(!positive(s.position.quantity)||!['YES','NO'].includes(s.position.side)))return 'private_state_unknown';
-      if(!pendingReceipt&&(s.orders.submissionPendingQuantity||s.orders.pendingEntryQuantity||s.orders.pendingCloseQuantity))return 'order_pending';
-      if(reply.order?.kind==='UNKNOWN'||reply.order?.kind==='SUBMITTING')return 'execution_uncertain';
+      if(!pendingReceipt&&(s.orders.pendingEntryQuantity||s.orders.pendingCloseQuantity))return 'order_pending';
       if(review?reply.order?.kind!=='REVIEW_READY':!kinds.has(reply.order?.kind)&&!(pendingReceipt&&['PENDING','PARTIALLY_FILLED'].includes(reply.order?.kind)))return 'order_not_idle';
       if(reply.order?.reason==='manual_edit'||reply.status?.reason==='manual_edit')return 'manual_edit';
       return null;
     }
     function problem(c,options={}){
+      if(executionUncertain(c))return 'execution_uncertain';
       if(!c||c.ready!==true)return reasonCode(c?.reason);
       if(typeof c.sessionId!=='string'||!c.sessionId||typeof c.roundKey!=='string'||!c.roundKey
         ||typeof c.sizingFingerprint!=='string'||!c.sizingFingerprint||!positive(c.elapsedRounds))return 'session_unverified';
@@ -106,7 +132,7 @@
     function pauseRecovery(){
       if(state==='submitting'){uncertain(lastContext?.roundKey);return stop('paused','execution_uncertain');}
       if(state!=='armed'&&!recoveryPending)return status();
-      if(!recoveryPending){generation++;Promise.resolve().then(()=>request('PAUSE',undefined,{reason:'source_recovery_wait'})).catch(()=>{});}
+      if(!recoveryPending){const token=++generation;Promise.resolve().then(()=>requestPrivate('PAUSE',undefined,{reason:'source_recovery_wait'},token,session?.roundKey)).catch(()=>{});}
       state='paused';recoveryPending=true;reason='source_recovery_wait';return status();
     }
     function recovering(c){
@@ -122,11 +148,11 @@
       if(!validLimits(value)){reason='limits_required';return status();}
       const requested=clone(value);
       const token=++generation;let c;
-      try{c=clone(await read());}catch{if(token===generation){state='paused';reason='context_unavailable';}return status();}
+      try{c=await readContext(token);}catch{if(token===generation){state='paused';reason='context_unavailable';}return status();}
       if(token!==generation)return status();lastContext=c;
       const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
-      limits=requested;consumed.clear();lastClock=now();pending=null;
+      limits=requested;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
       session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
         roundKey:c.roundKey,roundEnd:c.roundEnd,binding:binding(c.privateReply.snapshot.binding),
@@ -138,6 +164,7 @@
       const s=c.privateReply.snapshot;
       if(!A.publicEligible(p,limits,now())||consumed.has(p.id)||p.roundKey!==c.roundKey)return false;
       const current=cycle(c.roundKey);
+      if((p.action==='CLOSE'?current.closeRetries:current.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE||now()<retryAt[actionClass(p)])return false;
       const shared=c.workflowCycle,entryUsed=current.entryAttempted||shared?.entryAttempted;
       const entryContracts=Math.max(current.entryContracts,shared?.entryContracts||0);
       if(p.action==='CLOSE'?current.closeAttempted||shared?.closeAttempted
@@ -161,37 +188,105 @@
         &&item.side===expected.side&&item.action===expected.action&&item.quantity===expected.quantity&&item.limitCents===expected.limitCents
         &&item.status===order.kind;
     }
-    function reconcilePending(c){
-      const order=c?.privateReply?.order,identity= c?.privateReply?.snapshot?.binding;
-      if(c?.roundKey!==pending.roundKey||binding(identity)!==pending.binding||now()>=pending.deadline
-        ||!receiptMatches(order,pending)||!['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(order?.kind)){
+    // Return reservations for contracts that verifiably did not trade. Unknown fills stay charged.
+    function release(record,filled){
+      const slot=cycle(record.roundKey);
+      if(filled===null||filled<record.quantity)retryAt[record.isClose?'close':'entry']=now()+RETRY_COOLDOWN_MS;
+      if(record.isClose){
+        if(filled===null||filled<record.quantity){slot.closeAttempted=false;slot.closeRetries++;}
+        if(filled===0){progress.spentCents=Math.max(0,progress.spentCents-record.reserved);slot.exitReserveCents+=record.exitCredit;}
+        return;
+      }
+      if(filled===null||filled>=record.quantity)return;
+      const unfilled=record.quantity-filled;
+      const refund=filled===0?record.reserved-record.runningCost:Math.floor(unfilled*(record.limitCents+record.exitReservePerContract));
+      progress.spentCents=Math.max(0,progress.spentCents-Math.max(0,refund));progress.contracts=Math.max(0,progress.contracts-unfilled);
+      slot.entryContracts=Math.max(0,slot.entryContracts-unfilled);slot.exitReserveCents=Math.max(0,slot.exitReserveCents-record.exitReservePerContract*unfilled);
+      if(filled===0){slot.entryAttempted=record.previousEntryAttempted;slot.entryRetries++;}
+    }
+    // A routine miss after preparing a review: discard the review, keep the run armed and retry after a cooldown.
+    async function skip(code,c,token,proposal){
+      const kind=actionClass(proposal),slot=cycle(c.roundKey),key=kind+'Skips';slot[key]++;
+      retryAt[kind]=slot[key]>=MAX_FAILED_ATTEMPTS_PER_CYCLE?Date.parse(c.roundEnd):now()+RETRY_COOLDOWN_MS;
+      try{await requestPrivate('PAUSE',undefined,{reason:code},token,c.roundKey);}catch{}
+      if(token===generation&&(state==='armed'||state==='submitting')){state='armed';reason=code;}
+      return status();
+    }
+    function restingDeadline(roundEnd){
+      const end=Date.parse(roundEnd);
+      return Math.max(now()+5000,Math.min(end-CUTOFF_MARGIN_MS,now()+RESTING_MS));
+    }
+    async function cancelResting(token){
+      const record=pending;record.canceling=true;record.cancelAttempts=(record.cancelAttempts||0)+1;
+      record.deadline=now()+CANCEL_CONFIRM_MS;reason='order_cancel_pending';
+      const prepared=await requestPrivate('PREPARE_CANCEL',undefined,{orderId:record.orderId},token,record.roundKey);
+      if(token!==generation)return status();
+      const r=prepared?.order?.review;
+      if(prepared?.order?.kind!=='REVIEW_READY'||r?.verified!==true||r.action!=='CANCEL'||r.orderId!==record.orderId||typeof r.id!=='string'||!r.id){
+        // The order may have filled meanwhile; the next read reconciles it. Retry the cancel a bounded number of times.
+        record.canceling=false;record.deadline=now()+RETRY_COOLDOWN_MS;return status();
+      }
+      const committed=await requestPrivate('COMMIT',undefined,{reviewId:r.id},token,record.roundKey);
+      if(token!==generation)return status();
+      const kind=committed?.order?.kind;
+      if(kind==='PAUSED'){record.canceling=false;record.deadline=now()+RETRY_COOLDOWN_MS;return status();}
+      if(![...LIVE,...TERMINAL].includes(kind)){uncertain(record.roundKey);return stop('paused','execution_uncertain');}
+      return status();
+    }
+    // After an attempted cancel the controller may hold the cancel review (or PAUSED) instead of the order receipt;
+    // then the order is read from the native "Your orders" list by its exact id and terms.
+    function pendingReceipt(c){
+      const order=c?.privateReply?.order;
+      if(receiptMatches(order,pending))return order;
+      if(!pending.cancelAttempts||!(order?.kind==='PAUSED'||order?.review?.action==='CANCEL'))return order;
+      const orders=c?.privateReply?.snapshot?.orders,found=orders?.state==='known'?(orders.items||[]).filter(item=>item?.id===pending.orderId):[];
+      const candidate=found.length===1?{kind:found[0].status,result:found[0]}:null;
+      return candidate&&receiptMatches(candidate,pending)?candidate:order;
+    }
+    async function reconcilePending(c,token){
+      const order=pendingReceipt(c),identity= c?.privateReply?.snapshot?.binding;
+      if(c?.roundKey!==pending.roundKey||binding(identity)!==pending.binding
+        ||!receiptMatches(order,pending)||![...LIVE,...TERMINAL].includes(order?.kind)){
         uncertain(pending.roundKey);return stop('paused','execution_uncertain');
       }
       const failure=armedProblem(c,{pendingReceipt:true});if(failure){
-        if(failure==='execution_uncertain')uncertain(pending.roundKey);return stop('paused',failure);
+        if(failure==='execution_uncertain'){uncertain(pending.roundKey);return stop('paused',failure);}
+        if(!SKIPPABLE.has(failure))return stop('paused',failure);
+        // Keep managing the resting order on fresh private evidence even while forecasts or quotes are briefly unavailable.
+        const privateFailure=privateProblem(c,{pendingReceipt:true});
+        if(privateFailure==='execution_uncertain'){uncertain(pending.roundKey);return stop('paused',privateFailure);}
+        if(privateFailure){reason=privateFailure;return status();}
       }
-      if(['PENDING','PARTIALLY_FILLED'].includes(order.kind)){reason='order_pending';return status();}
-      pending=null;
-      if(order.kind!=='FILLED')return stop('paused','order_'+order.kind.toLowerCase());
-      reason=null;return status();
+      if(LIVE.includes(order.kind)){
+        if(now()<pending.deadline){reason=pending.canceling?'order_cancel_pending':'order_pending';return status();}
+        if(pending.canceling||pending.cancelAttempts>=MAX_CANCEL_ATTEMPTS){uncertain(pending.roundKey);return stop('paused','execution_uncertain');}
+        return cancelResting(token);
+      }
+      const record=pending;pending=null;
+      release(record,filledOf(order,record.quantity));
+      reason=['FILLED','SETTLED'].includes(order.kind)?null:'order_'+order.kind.toLowerCase();return status();
     }
     async function run(){
       if(state!=='armed'&&!recoveryPending)return status();const token=generation;let c,submitted=false;
       try{
-        c=clone(await read());if(token!==generation)return status();lastContext=c;
+        c=await readContext(token);if(token!==generation)return status();
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
         if(recovering(c)){lastClock=now();return pauseRecovery();}
         if(!pending&&c.boundaryGrace===true&&c.sessionId===session.id&&c.sizingFingerprint===session.sizing
           &&Number.isFinite(cutoff)&&recoveryDeadline===cutoff+120000&&now()>=cutoff&&now()<recoveryDeadline&&now()<session.deadline){
           reason='rollover_wait';return status();
         }
-        if(pending)return reconcilePending(c);
+        if(pending)return reconcilePending(c,token);
         if(settlementWaitAllowed(c,settlementWaiting)){
           const failure=armedProblem({...c,ready:true});if(failure)return stop('paused',failure);
           if(recoveryPending){state='armed';recoveryPending=false;}
           settlementWaiting=true;reason=c.settlementWait?'settlement_pending':'settlement_forecast_wait';return status();
         }
-        const failure=armedProblem(c);if(failure)return stop('paused',failure);
+        const failure=armedProblem(c);if(failure){
+          if(!SKIPPABLE.has(failure))return stop('paused',failure);
+          if(recoveryPending){state='armed';recoveryPending=false;}
+          settlementWaiting=false;reason=failure;return status();
+        }
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
         settlementWaiting=false;
         if(budgetComplete(c))return stop('completed','spending_limit_reached');
@@ -202,26 +297,27 @@
         }
         const proposals=Array.isArray(c.proposals)?c.proposals:[];
         const p=A.select(proposals.filter(p=>eligible(p,c)),limits,now());
-        if(!p){reason=proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
+        if(!p){reason=proposals.some(value=>A.publicEligible(value,limits,now())&&now()<retryAt[actionClass(value)])?'retry_cooldown'
+          :proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
           :(cycle(c.roundKey).entryAttempted||c.workflowCycle?.entryAttempted)&&c.privateReply.snapshot.position.state==='none'?'pending_next_cycle'
           :proposals.some(value=>A.publicEligible(value,limits,now())&&entryExceedsBudget(value,c))?'spending_limit_reached'
           :proposals.some(value=>value.action!=='CLOSE'&&entryLimit(value))?'entry_limit_reached':'no_eligible_opportunity';return status();}
-        const frozen=clone(p),original=decision(p),prepared=await request('PREPARE',frozen,{});
+        const frozen=clone(p),original=decision(p),prepared=await requestPrivate('PREPARE',frozen,{},token,c.roundKey);
         if(token!==generation)return status();
         if(prepared?.order?.reason==='source_recovery_wait'){
-          const recovery=clone(await read());if(token!==generation)return status();
+          const recovery=await readContext(token,c.roundKey);if(token!==generation)return status();
           if(recovering(recovery))return pauseRecovery();
         }
-        if(prepared?.order?.kind!=='REVIEW_READY'||reviewProblem(prepared.order.review,frozen,c))return stop('paused','review_unverified');
+        if(prepared?.order?.kind!=='REVIEW_READY'||reviewProblem(prepared.order.review,frozen,c))return skip('review_unverified',c,token,frozen);
         const r=clone(prepared.order.review),reviewIdentity=reviewKey(r);
-        const fresh=clone(await read());if(token!==generation)return status();lastContext=fresh;
-        if(recovering(fresh)){await request('PAUSE',undefined,{reason:'source_recovery_wait'});if(token===generation)return pauseRecovery();return status();}
-        const changed=armedProblem(fresh,{review:true});if(changed)return stop('paused',changed);
-        if(fresh.roundKey!==c.roundKey||binding(fresh.privateReply.snapshot.binding)!==binding(c.privateReply.snapshot.binding))return stop('paused','contract_changed');
+        const fresh=await readContext(token,c.roundKey);if(token!==generation)return status();
+        if(recovering(fresh)){await requestPrivate('PAUSE',undefined,{reason:'source_recovery_wait'},token,c.roundKey);if(token===generation)return pauseRecovery();return status();}
+        const changed=armedProblem(fresh,{review:true});if(changed)return SKIPPABLE.has(changed)?skip(changed,c,token,frozen):stop('paused',changed);
+        if(fresh.roundKey!==c.roundKey||binding(fresh.privateReply.snapshot.binding)!==binding(c.privateReply.snapshot.binding))return skip('contract_changed',c,token,frozen);
         const current=Array.isArray(fresh.proposals)?fresh.proposals.find(q=>q.id===frozen.id):null;
-        if(!eligible(current,fresh)||decision(current)!==original)return stop('paused','proposal_changed');
+        if(!eligible(current,fresh)||decision(current)!==original)return skip('proposal_changed',c,token,frozen);
         if(fresh.privateReply.order?.kind!=='REVIEW_READY'||reviewKey(fresh.privateReply.order.review)!==reviewIdentity
-          ||reviewProblem(fresh.privateReply.order.review,frozen,fresh))return stop('paused','review_changed');
+          ||reviewProblem(fresh.privateReply.order.review,frozen,fresh))return skip('review_changed',c,token,frozen);
         const gross=frozen.quantity*r.limitCents,isClose=frozen.action==='CLOSE';
         if(!Number.isSafeInteger(gross))return stop('paused','review_total_unverified');
         const roundCost=isClose?0:A.roundRunningCost(fresh.runningCostEstimate,new Date(Date.parse(fresh.roundEnd)-900000).toISOString(),now());
@@ -235,18 +331,22 @@
           feesCents:reviewedTradingFees});
         const currentCycle=cycle(c.roundKey),exitCredit=isClose?Math.min(currentCycle.exitReserveCents,planningFees):0;
         const reserved=Math.ceil((isClose?0:gross)+expense-exitCredit);
-        if(!Number.isFinite(marginal)||marginal<=0)return stop('paused','reviewed_edge_not_positive');
+        if(!Number.isFinite(marginal)||marginal<=0)return skip('reviewed_edge_not_positive',c,token,frozen);
         if(!Number.isSafeInteger(reserved)||reserved<0)return stop('paused','review_total_unverified');
         if(progress.spentCents+reserved>limits.maxSpendCents){
-          await request('PAUSE',undefined,{reason:'spending_limit_reached'});if(token!==generation)return status();
+          await requestPrivate('PAUSE',undefined,{reason:'spending_limit_reached'},token,c.roundKey);if(token!==generation)return status();
           reason='spending_limit_reached';return status();
         }
+        const record={roundKey:c.roundKey,isClose,quantity:frozen.quantity,limitCents:r.limitCents,reserved,runningCost,exitCredit,
+          exitReservePerContract:exitReserve,previousEntryAttempted:currentCycle.entryAttempted};
         consumed.add(frozen.id);progress.reservedCents=reserved;if(!isClose)progress.contracts+=frozen.quantity;progress.submittedOrders++;
         if(isClose){currentCycle.closeAttempted=true;currentCycle.exitReserveCents-=exitCredit;}
         else{currentCycle.entryAttempted=true;currentCycle.entryContracts+=frozen.quantity;currentCycle.exitReserveCents+=exitReserve*frozen.quantity;currentCycle.runningCostCharged=true;}
         state='submitting';reason=null;submitted=true;
         const result=await request('COMMIT',frozen,{reviewId:r.id});
         progress.spentCents+=reserved;progress.reservedCents=0;
+        // An attempted submission stays charged before its uncertain reply revokes authority.
+        if(haltUncertainty(result,token,c.roundKey))return status();
         const kind=result?.order?.kind;
         if(!['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED','PENDING','PARTIALLY_FILLED','PAUSED'].includes(kind)){
           uncertain(c.roundKey);if(token===generation)stop('paused','execution_uncertain');return status();
@@ -255,12 +355,17 @@
         if(['PENDING','PARTIALLY_FILLED'].includes(kind)){
           const expected={roundKey:c.roundKey,binding:binding(c.privateReply.snapshot.binding),side:frozen.side,
             action:frozen.action==='CLOSE'?'CLOSE':'BUY',quantity:frozen.quantity,limitCents:r.limitCents,
-            deadline:Math.min(Date.parse(c.roundEnd),now()+120000)};
+            deadline:restingDeadline(c.roundEnd)};
           if(!receiptMatches(result.order,expected)){uncertain(c.roundKey);return stop('paused','execution_uncertain');}
-          pending={...expected,orderId:result.order.result.id};state='armed';reason='order_pending';return status();
+          pending={...expected,...record,orderId:result.order.result.id};state='armed';reason='order_pending';return status();
         }
-        if(kind!=='FILLED')return stop('paused',kind==='PAUSED'?'submission_not_confirmed':'order_'+kind.toLowerCase());
-        state='armed';reason=null;return status();
+        state='armed';
+        if(kind==='PAUSED'){
+          // The native submit was never clicked, so nothing traded: return the reservation and retry after a cooldown.
+          release(record,0);return skip('submission_not_confirmed',c,token,frozen);
+        }
+        release(record,filledOf(result.order,record.quantity));
+        reason=['FILLED','SETTLED'].includes(kind)?null:'order_'+kind.toLowerCase();return status();
       }catch{
         if(submitted){progress.spentCents+=progress.reservedCents;progress.reservedCents=0;uncertain(c?.roundKey);}
         if(token===generation)stop('paused',submitted?'execution_uncertain':'context_unavailable');
