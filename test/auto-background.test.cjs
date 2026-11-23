@@ -317,7 +317,10 @@ test('Stop during deferred observation setup prevents a late provider Start or a
 });
 test('a manual workflow submit consumes one cycle entry and stopped workflow rejects new preparations',async()=>{
   const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
-  const proposal={action:'BUY',side:'YES',roundKey:'round',quantity:1,limits:{recommendedCents:40}};
+  const unstamped={action:'BUY',side:'YES',roundKey:'round',quantity:1,limits:{recommendedCents:40}};
+  assert.equal((await r.invoke({type:'privateTicket',event:'PREPARE',proposal:unstamped,expiresAt:T+8000})).order.reason,'research_entry_changed');
+  const authority=(await r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:'round'})).authority;
+  const proposal={...unstamped,entryAuthority:authority};
   const prepare=()=>r.invoke({type:'privateTicket',event:'PREPARE',proposal,expiresAt:T+8000});
   assert.equal((await prepare()).order.kind,'REVIEW_READY');
   const result=await r.invoke({type:'privateTicket',event:'COMMIT',reviewId:'review',proposal,expiresAt:T+2000});

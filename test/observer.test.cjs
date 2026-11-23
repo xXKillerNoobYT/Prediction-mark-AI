@@ -6,6 +6,65 @@ const os = require('node:os');
 const path = require('node:path');
 const {windowUtc,wait,hypotheticalNet} = require('../extension/market.js');
 const {sanitize,parseDecision,createServer} = require('../companion/server.cjs');
+
+test('real entry handler and Manual workflow preserve acknowledgement provenance through Start recovery and rollover',async t=>{
+  const vm=require('node:vm'),{createRequire}=require('node:module'),{Readable}=require('node:stream');
+  const P=require('../extension/public-records.js'),Market=require('../extension/market.js'),Workflow=require('../extension/workflow-session.js');
+  const filename=require.resolve('../companion/server.cjs'),scopedRequire=createRequire(filename),directory=fs.mkdtempSync(path.join(os.tmpdir(),'entry-gate-'));
+  const logFile=path.join(directory,'synthetic-public.jsonl'),iso=n=>new Date(n).toISOString();
+  let now=Date.parse('2026-11-14T23:34:00Z'),running=false,settings={intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5};
+  let anchor=Math.floor(now/900000)*900000,options,runtimeReads=0,statusReads=0,networkCalls=0;
+  let recovery=false;const view=()=>({configured:true,running,requestInFlight:false,analysisResumePending:recovery,forecastRefreshPending:false,state:running?'running':'configured_stopped',
+    settings,safety:{ready:!recovery,state:recovery?'syncing':'healthy',acquisitionGrace:recovery,resumeAvailable:true,observerInstanceId:'synthetic-entry-worker'},
+    analysisSession:{phase:'active',anchorStart:iso(anchor),deadline:iso(anchor+settings.roundLimit*900000),limit:settings.roundLimit}});
+  const fake={isRunning:()=>running,runtimeState(){runtimeReads++;return {running,state:view().state};},status(){statusReads++;return view();},reconcileContext(){},simulationState:()=>({running,forecast:null})};
+  const controlledRequire=name=>name==='./provider-session.cjs'?{createProviderSession(config){options=config;
+    assert.equal(config.getEligibility('cold-construction').researchRunning,false,'cold construction must not enter a provider TDZ');return fake;}}:scopedRequire(name);
+  const context={module:{exports:{}},require:controlledRequire,__dirname:path.dirname(filename),__filename:filename,Buffer,structuredClone,setInterval,clearInterval,setTimeout,clearTimeout};
+  vm.runInNewContext(fs.readFileSync(filename,'utf8'),context,{filename});
+  const denyNetwork=async()=>{networkCalls++;throw Error('unexpected network');};
+  const server=context.module.exports.createServer({extensionId:'c'.repeat(32),logFile,now:()=>now,fetchImpl:denyNetwork,publicFetchImpl:denyNetwork,
+    repairDispatcherFactory:()=>({status:()=>({}),drain:async()=>{},close(){}}),shadowLedgerFactory:()=>({observe(){},close(){}}),settlementReaderFactory:()=>({close(){}})});
+  server.address=()=>({port:18765});t.after(()=>{server.emit('close');assert.ok(path.resolve(directory).startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(directory,{recursive:true,force:true});});
+  const handler=server.listeners('request')[0];
+  const route=(method,url,body)=>new Promise((resolve,reject)=>{
+    const req=Readable.from(body===undefined?[]:[Buffer.from(JSON.stringify(body))]);
+    Object.assign(req,{method,url,headers:{host:'127.0.0.1:18765',origin:'chrome-extension://'+'c'.repeat(32),'content-type':'application/json','x-market-observer':'1'},setTimeout(){},destroy:reject});
+    const res={writeHead(code){this.code=code;},end(text){try{resolve({code:this.code,body:JSON.parse(text)});}catch(error){reject(error);}}};
+    Promise.resolve(handler(req,res)).catch(reject);
+  });
+  const makeObservation=(minute)=>{
+    const title=`BTC 15 min · 6:${minute}–${minute==='30'?'6:45':'7:00'} PM EST`;
+    const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before "+(minute==='30'?'6:45':'7:00')+" PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:"+minute+" PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+    const health={sourceStatus:'fresh',lastReadAt:iso(now),lastSourceUpdateAt:iso(now)};
+    return P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-entry-'+minute,title,terms,window:terms.window,observedAt:iso(now),sourceHealth:health,
+      spotContext:{price:'$101.00',observedAt:iso(now),...health},pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60}]});
+  };
+  let observation=makeObservation('30');assert.equal((await route('POST','/records',{type:'observation',at:iso(now),observation})).code,201);
+  const entry=async()=>{const response=await route('GET','/entry');assert.equal(response.code,200);return response.body;};
+  let e=await entry();assert.equal(e.origin,'default');assert.equal(e.state,'unknown');assert.equal(e.hold,true);assert.equal(P.researchEntryAllowed(e,observation.roundKey,{running:true,now}),false);
+  const controls=[],flow=Workflow.create({now:()=>now,readProvider:async()=>view(),configureProvider:async value=>{settings=value;},ensureObservations:async()=>{},pauseActions:async()=>true,
+    controlProvider:async value=>{controls.push(value.action);running=value.action!=='stop';if(value.newSession)anchor=Math.floor(now/900000)*900000;return view();},
+    automatic:{status:()=>({state:'disarmed'}),disarm(){},pauseRecovery(){}}});
+  assert.equal((await flow.start({mode:'manual',cycleLimit:5,limits:{...Workflow.defaults}})).state,'running');
+  e=await entry();assert.equal(e.state,'unknown');assert.equal(e.hold,true);assert.equal(P.researchEntryAllowed(e,observation.roundKey,{running:true,now}),true);
+  const reads=statusReads,callback=options.getEligibility(observation.roundKey);assert.equal(callback.origin,'default');assert.equal(callback.researchRunning,true);assert.equal(statusReads,reads,'eligibility must not call status recursively');
+  assert.equal(options.getEligibility('other').researchRunning,false);
+  assert.equal((await route('POST','/entry',{roundKey:observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:iso(now)})).code,200);
+  e=await entry();assert.equal(e.origin,'user');assert.equal(P.researchEntryAllowed(e,observation.roundKey,{running:true,now}),false,'client provenance cannot turn Pause into a default');
+  recovery=true;running=false;await flow.refresh();assert.equal(flow.status().recoveryPending,true);
+  running=true;recovery=false;await flow.refresh();assert.equal(flow.status().state,'running');assert.equal((await entry()).origin,'user');
+  await flow.stop();assert.equal((await entry()).researchRunning,false);await flow.start({mode:'manual',cycleLimit:5,limits:{...Workflow.defaults}});
+  assert.equal(P.researchEntryAllowed(await entry(),observation.roundKey,{running:true,now}),false,'Start must not clear an explicit hold');
+  assert.equal((await route('POST','/entry',{roundKey:observation.roundKey,state:'filled',hold:true})).code,200);
+  assert.equal((await route('POST','/entry',{roundKey:observation.roundKey,state:'none',hold:false,origin:'default'})).code,409);
+  assert.equal((await route('POST','/entry',{roundKey:'other',state:'none',hold:false})).code,400);
+  assert.equal((await route('POST','/entry',{roundKey:observation.roundKey,state:'invalid',hold:false})).code,400);
+  now+=900000;observation=makeObservation('45');assert.equal((await route('POST','/records',{type:'observation',at:iso(now),observation})).code,201);
+  e=await entry();assert.equal(e.origin,'default');assert.equal(e.state,'unknown');assert.equal(e.hold,true);assert.equal(P.researchEntryAllowed(e,observation.roundKey,{running:true,now}),true);
+  assert.ok(runtimeReads>0);assert.equal(networkCalls,0);assert.equal(server.listening,false);assert.deepEqual(controls,['start','stop','start']);
+  assert.doesNotMatch(fs.readFileSync(logFile,'utf8'),/"(?:position|orders|hold|origin|researchRunning)":/);
+});
 test('UTC windows reject invalid dates, timezone and duration', () => {
   assert.deepEqual(windowUtc('November 14, 2026','BTC 15 min · 6:15–6:30 PM EST'),{start:'2026-11-14T23:15:00.000Z',end:'2026-11-14T23:30:00.000Z'});
   assert.equal(windowUtc('November 14, 2026','BTC 15 min · 6:15–6:30 PM EDT'),null);

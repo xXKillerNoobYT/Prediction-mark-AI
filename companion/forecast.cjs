@@ -1,6 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
-const {marketFingerprint,quoteStatuses,sanitizeStrengthEvidence} = require('../extension/public-records.js');
+const {marketFingerprint,quoteStatuses,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
 
@@ -70,7 +70,7 @@ async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch
   } catch { throw Error('provider unavailable or invalid response'); }
 }
 
-function recommendation(result, packet, eligibility) {
+function recommendation(result, packet, eligibility, now=Date.now()) {
   eligibility = eligibility || {state:packet.current.entryState || 'unknown', hold:packet.current.entryHold !== false};
   const side = result.choice === 'YES' || result.choice === 'NO' ? result.choice : null;
   const perSide = quoteStatuses(packet.current.observation,Date.parse(packet.asOf));
@@ -86,7 +86,7 @@ function recommendation(result, packet, eligibility) {
   const base = {action:'WAIT', strength:result.strength, side:null, limitCents:null,
     method:'jev-noul-v1', uncalibrated:true, executionEnabled:false,
     reasons:['2¢ opening fee and 3¢ margin are hypothetical', 'Luna hold and execution restrictions unchanged'],reasonCodes:[]};
-  if (eligibility.state !== 'none' || eligibility.hold !== false) {
+  if (!researchEntryAllowed(eligibility,packet.current.observation?.roundKey,{running:eligibility.researchRunning===true,now})) {
     return {...base, reasons:['Round entry eligibility is held, filled, or unknown', ...base.reasons],
       reasonCodes:[eligibility.state === 'filled' ? 'entry_already' : eligibility.state !== 'none' ? 'entry_unknown' : 'entry_hold']};
   }

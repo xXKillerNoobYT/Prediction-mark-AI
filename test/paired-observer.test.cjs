@@ -70,6 +70,10 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
     crypto:require('node:crypto').webcrypto,
     PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
+      if(url==='http://127.0.0.1:8765/entry'){
+        assert.equal(options.method,undefined);
+        return new Response(JSON.stringify({roundKey:state.observation?.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(time).toISOString()}));
+      }
       if(url==='http://127.0.0.1:8765/public-btc'){publicRequests.push({url,options});return publicBtc?publicBtc(url,options):new Response('{}');}
       if(url==='http://127.0.0.1:8765/public-book'){bookRequests.push({url,options});return publicBook?publicBook(url,options):new Response('{}');}
       const record=JSON.parse(options.body);writes.push(record);onWrite?.(record);
@@ -78,6 +82,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   const socket=sockets[0];socket.readyState=1;socket.onopen();
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,bookRequests,
+    research(message){return new Promise(resolve=>listener(message,{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     publicBtc(message={},sender={id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0}){
       return new Promise(resolve=>{if(!listener({type:'publicBtc',sourceUrl:'https://robinhood.com/crypto/BTC',documentId:'btc-doc',...message},sender,resolve))resolve({status:'unavailable'});});},
     spot(message){return new Promise(resolve=>listener({type:'spot',...message},{id:'owned',tab:{id:2,url:'https://robinhood.com/crypto/BTC'},frameId:0},resolve));},
@@ -364,7 +369,9 @@ test('role reattachment preserves an unresolved submission and prevents replay',
     if(message.event==='COMMIT')return new Promise(resolve=>{release=()=>resolve({order:{kind:'SUBMITTED'},status:{kind:'PAUSED'}});});
     return {status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
   }});
-  f.state.observation=f.observation;await f.private({event:'PREPARE',commandId:10});
+  f.state.observation=f.observation;
+  const authority=(await f.research({type:'RESEARCH_ENTRY_STATUS',roundKey:f.observation.roundKey})).authority;
+  await f.private({event:'PREPARE',commandId:10,proposal:{action:'BUY',roundKey:f.observation.roundKey,entryAuthority:authority}});
   const submission=f.private({event:'COMMIT',commandId:11,reviewId:'old-review'});await f.flush();
   f.tabMap.delete(1);f.tabMap.set(11,{url:'https://robinhood.com/events/current'});f.tick();await f.flush();release();await f.flush();
   assert.equal((await submission).order.kind,'UNKNOWN');

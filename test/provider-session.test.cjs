@@ -63,6 +63,21 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('a current running default permits research after model latency without declaring an account state',async()=>{
+  const f=fixture(),records=[];let running=false,ack=null,s;
+  const entry=()=>({roundKey:f.current().roundKey,state:ack?.state??'unknown',hold:ack?.hold??true,
+    origin:ack?'user':'default',researchRunning:running,asOf:new Date(f.now()).toISOString()});
+  s=createProviderSession({getContext:f.getContext,now:f.now,getEligibility:entry,appendForecast:r=>records.push(r),
+    fetchImpl:async()=>{f.advance(1000);return new Response(JSON.stringify(response()));}});
+  enable(s);running=true;assert.equal((await s.tick()).status,'forecast_recorded');
+  assert.equal(records[0].forecast.recommendation.action,'BUY YES');assert.equal(s.status().recommendation.action,'BUY YES');
+  assert.equal(entry().state,'unknown');assert.equal(entry().hold,true);
+  ack={state:'unknown',hold:true};assert.equal(s.status().recommendation.action,'WAIT');
+  s.control({action:'stop',commandId:3});running=false;s.control({action:'start',commandId:4});running=true;
+  assert.equal(s.status().recommendation.action,'WAIT','Start must not erase the explicit research hold');
+  s.stop();running=false;assert.equal(s.status().recommendation,null);
+});
+
 test('runtime state enforces safety and the original deadline without constructing model context',()=>{
   const f=fixture();let packets=0,safety={state:'healthy',ready:true,resumeAvailable:true};
   const s=createProviderSession({getContext:settings=>{packets++;return f.getContext(settings);},now:f.now,
