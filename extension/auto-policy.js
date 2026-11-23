@@ -41,7 +41,8 @@
       const actions=held&&position.side===side?['BUY_MORE','HOLD','CLOSE']:['BUY'];
       for(const action of actions) {
         const edge=action==='CLOSE'?closeEdge:action==='HOLD'?holdEdge:buyEdge;
-        const strength=current&&actual?rating(edge,estimate?.strength):null;
+        const entry=action==='BUY'||action==='BUY_MORE';
+        const strength=current&&actual?entry?estimate.strength:rating(edge,10):null;
         const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
@@ -72,7 +73,9 @@
         const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&askReady&&exitFeeReserveCents!==null
           ?quantity*(p*100-q.ask-2-exitFeeReserveCents):null;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const proposal={...common,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
+        const ratingLabel=entry?'Jev recommendation strength; model-selected side required; not win probability'
+          :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
+        const proposal={...common,ratingLabel,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
           estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,entryTradingNetCents,exitFeeReserveCents,
           netAfterTradingCostsCents:entryTradingNetCents,netAfterAllCostsCents:entryPlanningNetCents,jevExpenseCents:roundCost,
@@ -113,7 +116,7 @@
       &&typeof p.id==='string'&&p.id.length>0&&positive(p.quantity)
       &&Number.isInteger(p.limits?.recommendedCents)&&p.limits.recommendedCents>=1&&p.limits.recommendedCents<=99
       &&Number.isInteger(limits?.minRating)&&limits.minRating>=1&&limits.minRating<=10
-      &&Number.isInteger(p.strength)&&p.strength>=limits.minRating&&p.strength<=10
+      &&Number.isInteger(p.strength)&&p.strength>=1&&p.strength<=10&&(p.action==='CLOSE'||p.strength>=limits.minRating)
       &&Number.isFinite(p.scenarioEdgeCents)&&p.scenarioEdgeCents>0&&Number.isFinite(p.probability)&&p.probability>=0&&p.probability<=1
       &&(p.action==='CLOSE'||Number.isFinite(p.entryTradingNetCents)&&p.entryTradingNetCents>0)
       &&(p.reviewedTradingNetCents==null||Number.isFinite(p.reviewedTradingNetCents)&&p.reviewedTradingNetCents>0)

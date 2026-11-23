@@ -35,6 +35,20 @@ test('restart is disarmed, explicit limits and fresh known private state are req
   f.context.privateReply.snapshot.position={state:'unknown'};await f.engine.arm(LIMITS);assert.equal(f.engine.status().state,'paused');
   assert.equal(f.events.length,0);
 });
+
+test('a current positive close below the entry rating threshold still reaches verified commit',async()=>{
+  const f=fixture();Object.assign(f.proposal,{action:'CLOSE',strength:2,probability:.3,scenarioEdgeCents:4,limits:{recommendedCents:36}});
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.commits()[0].p.action,'CLOSE');
+  assert.equal(f.commits()[0].p.limits.recommendedCents,36);assert.deepEqual(f.issues,[]);
+  const blocked=fixture();Object.assign(blocked.proposal,{action:'CLOSE',strength:2,probability:null,scenarioEdgeCents:4,limits:{recommendedCents:36}});
+  blocked.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  await blocked.engine.arm(LIMITS);await blocked.engine.tick();assert.equal(blocked.commits().length,0);
+  const expensive=fixture();Object.assign(expensive.proposal,{action:'CLOSE',strength:2,probability:.3,scenarioEdgeCents:4,limits:{recommendedCents:36}});
+  expensive.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};expensive.fees(12);
+  await expensive.engine.arm(LIMITS);await expensive.engine.tick();assert.equal(expensive.commits().length,0);
+  assert.equal(expensive.engine.status().reason,'reviewed_edge_not_positive');
+});
 test('an entry cap leaves analysis active for management instead of stopping before a close',async()=>{
   const f=fixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();
   await Promise.resolve();assert.equal(f.engine.status().state,'armed');assert.equal(f.completed(),0);
