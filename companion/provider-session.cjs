@@ -71,6 +71,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
   }
   let lastForecast = null;
+  // Display history is never a fallback for the current action forecast.
+  let lastSuccessfulForecast = null;
   let contextFailure=null;
   let lastSafetyBlock=null;
   let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null,unknownBillingEvents=0;
@@ -348,6 +350,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
+      lastSuccessfulForecast:lastSuccessfulForecast ? structuredClone(lastSuccessfulForecast) : null,
       estimate,estimateValidity:{forecastCurrent:!!valid,eligible:!!eligibleRecommendation?.action?.startsWith('BUY '),
         sameRound,inputsMatch,termsMatch,expired,asOfEstimate:true,reasonCodes:[...new Set(reasonCodes)]},
       screenshot,
@@ -423,6 +426,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       await appendForecast(record);
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
       lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
+      lastSuccessfulForecast = structuredClone(forecast);
       try{onAcceptedForecast(simulationState());}catch{}
       if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
       return {status:'forecast_recorded'};

@@ -507,6 +507,9 @@ if (globalThis.chrome?.storage) {
     const eventSource=sourceDisplay(status.sourceHealth),btcSource=sourceDisplay(status.spotContext);
     const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
     const issued = providerStatus?.lastForecast;
+    const displayIssued = issued || providerStatus?.lastSuccessfulForecast;
+    const displayEstimate = globalThis.Estimates?.buildEstimate(displayIssued) || null;
+    const displayForecast = displayEstimate ? displayIssued : null;
     const localMatch = issued && issued.roundKey === observation?.roundKey
       && (issued.contractFingerprint||PublicRecords.contractFingerprint(issued.inputObservation)) === PublicRecords.contractFingerprint(observation);
     const marketReady=currentMarketReady(),quoteDisplayBound=currentObservationBound(observation);
@@ -521,6 +524,8 @@ if (globalThis.chrome?.storage) {
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
     const side = issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
     const target = estimate?.targets?.[side];
+    const displaySide = displayForecast?.recommendation?.side || displayForecast?.inputObservation?.pairs?.[0]?.side || 'YES';
+    const displayTarget = displayEstimate?.targets?.[displaySide];
     const cents = value => Number.isFinite(value) ? `${Number(value.toFixed(2))}¢` : '—';
     const states=[];
     if (estimate) {
@@ -560,7 +565,7 @@ if (globalThis.chrome?.storage) {
     const pendingLabel=pendingJevAction==='stop'?'Stopping Jev…':pendingJevAction==='disconnect'?'Disconnecting Jev…'
       :pendingJevAction==='start'?'Starting Jev…':null;
     setText('recommendationTitle', pendingLabel ? pendingLabel
-      : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : 'No prediction');
+      : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : displayForecast ? 'Waiting for next forecast' : 'No prediction');
     const safety=providerStatus?.safety,latched=!!safety?.incidentId&&safety.state==='paused';
     const startLabel=latched?'Resume Jev after repair':'Start Jev recommendations';
     setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':stopUnconfirmed?'Retry Jev pause':recovering?'Recovering Jev…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
@@ -576,19 +581,23 @@ if (globalThis.chrome?.storage) {
     for(const viewSide of ['YES','NO']){
       const prices=estimate?.targets?.[viewSide],prefix=viewSide.toLowerCase();
       setText(prefix+'Minimum',valid?cents(prices?.lowOfferCents):'—');setText(prefix+'Recommended',valid?cents(prices?.preferredCents):'—');setText(prefix+'Maximum',valid?cents(prices?.maximumCents):'—');
-      setText(prefix+'HistoricalLimits',`Original ${viewSide} targets: low ${cents(prices?.lowOfferCents)}, preferred ${cents(prices?.preferredCents)}, maximum ${cents(prices?.maximumCents)}.`);
+      const original = displayEstimate?.targets?.[viewSide];
+      setText(prefix+'HistoricalLimits',`Original ${viewSide} targets: low ${cents(original?.lowOfferCents)}, preferred ${cents(original?.preferredCents)}, maximum ${cents(original?.maximumCents)}.`);
       setText(prefix+'EstimateAge',prices?.observedAt?`${prices.quoteKind==='implied'?`Implied from ${prices.sourceSide}; not executable`:'Observed original quote'} · ${prices.sourceProvenance || 'legacy observation'} · ${prices.observedAt}${prices.freshAtInput?'':' · stale/conflicting at input'}`:'Original quote unknown');
       const chosen=entryCandidate===viewSide;
       byId(prefix+'EstimateBox')?.setAttribute('data-recommended',String(chosen));
       setText(prefix+'Candidate',chosen?'Recommended side':'Estimate only');
     }
-    const comparable=['YES','NO'].filter(value=>Number.isFinite(estimate?.targets?.[value]?.scenarioNetEdgeCents));
-    const best=comparable.length===2 ? estimate.targets.YES.scenarioNetEdgeCents===estimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : estimate.targets.YES.scenarioNetEdgeCents>estimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
-    setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(estimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(estimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
+    const comparable=['YES','NO'].filter(value=>Number.isFinite(displayEstimate?.targets?.[value]?.scenarioNetEdgeCents));
+    const best=comparable.length===2 ? displayEstimate.targets.YES.scenarioNetEdgeCents===displayEstimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : displayEstimate.targets.YES.scenarioNetEdgeCents>displayEstimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
+    setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(displayEstimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(displayEstimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
     setText('proposalLimit',entryCandidate?cents(estimate?.targets?.[entryCandidate]?.preferredCents):'—');
     setText('strengthNumber', valid&&estimate ? `${estimate.strength}/10` : '—');
-    setText('estimateState', estimate ? `Last estimate · ${states.length?states.join(' · '):'current inputs match'} · ${estimate.inputAsOf}` : 'No original estimate available');
-    setText('estimateQuote', estimate ? `${side} ${target?.quoteKind || 'unknown'} original quote ${target?.observedAt || 'time unknown'}: bid ${cents(target?.quoteBidCents)}, ask ${cents(target?.quoteAskCents)}; ${target?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(target?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
+    const displayStates = issued ? states : ['historical only; not actionable',
+      ...(displayEstimate?.roundKey!==observation?.roundKey?['previous round']:[]),
+      ...(Date.now()>=Date.parse(displayEstimate?.expiresAt)?['expired']:[])];
+    setText('estimateState', displayEstimate ? `Last estimate · ${displayStates.length?displayStates.join(' · '):'current inputs match'} · forecast strength ${displayEstimate.strength}/10 · ${displayEstimate.inputAsOf} · expires ${displayEstimate.expiresAt}` : 'No original estimate available');
+    setText('estimateQuote', displayEstimate ? `${displaySide} ${displayTarget?.quoteKind || 'unknown'} original quote ${displayTarget?.observedAt || 'time unknown'}: bid ${cents(displayTarget?.quoteBidCents)}, ask ${cents(displayTarget?.quoteAskCents)}; ${displayTarget?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(displayTarget?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled===false
@@ -599,7 +608,7 @@ if (globalThis.chrome?.storage) {
       ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
       : `${recovering&&!contextWaiting?'Paused — recovering':latched?'Auto-paused':contextWaiting?'Waiting for usable input':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
-    setText('lastSuccess', issued ? `Last forecast ${issued.inputAsOf} · ${ageLabel(issued.inputAsOf)}` : 'No successful forecast yet');
+    setText('lastSuccess', displayForecast ? `Last forecast ${displayForecast.inputAsOf} · ${ageLabel(displayForecast.inputAsOf)}${!valid?' · historical only':''}` : 'No successful forecast yet');
     setText('providerChecked', Number.isFinite(providerCheckedAt)
       ? `Session last checked ${new Date(providerCheckedAt).toISOString()}` : 'Session has not been verified');
     setText('usageCalls', providerStatus?.calls ?? '—');
@@ -631,7 +640,7 @@ if (globalThis.chrome?.storage) {
     const policyReasons=[...new Set([...(rec?.reasonCodes || []),...(providerStatus?.estimateValidity?.reasonCodes || [])]
       .map(code=>reasonLabels[code]).filter(Boolean))];
     const waitReason=!providerReachable?'Jev connection unavailable':!providerStatus?.configured?'Jev not connected'
-      :state.enabled!==true?'observations paused':!issued?'waiting for first forecast'
+      :state.enabled!==true?'observations paused':!issued?displayForecast?'waiting for next fresh forecast; previous result is historical only':'waiting for first forecast'
       :!localMatch?'market inputs changed; waiting for next forecast'
       :Date.now()>=Date.parse(issued.expiresAt)?'forecast expired; waiting for next forecast'
       :!status.usable?'current observations incomplete or stale'
@@ -653,9 +662,9 @@ if (globalThis.chrome?.storage) {
     if (meter) { meter.hidden = !valid||!estimate; if (valid&&estimate) meter.value = estimate.strength; }
     setText('strengthLabel',valid&&estimate ? `Current estimate strength ${estimate.strength}/10 · heuristic, not win probability` : 'Current strength unavailable; previous forecast details below.');
     setText('entryGate', `Research entry: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Existing experiment restrictions remain active.`);
-    setText('forecastDetails', providerStatus?.lastForecast
-      ? `Last issued uncalibrated pYES ${providerStatus.lastForecast.probabilityYes}; action confidence is separate. `
-        + `Input asOf ${providerStatus.lastForecast.inputAsOf}; expires ${providerStatus.lastForecast.expiresAt}. `
+    setText('forecastDetails', displayForecast
+      ? `${!valid?'Historical only. ':''}Last issued uncalibrated pYES ${displayForecast.probabilityYes}; action confidence is separate. `
+        + `Input asOf ${displayForecast.inputAsOf}; expires ${displayForecast.expiresAt}. `
         + `Forecast scenario: 2¢ fee + 3¢ margin. Actual order fees and your running-cost allowance are checked separately.` : 'No experimental outcome forecast issued.');
     setText('cadenceMode',companion?.observerConnection?.connected
       ?'Background observer connected. Closing this panel does not pause observations or Jev.'

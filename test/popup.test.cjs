@@ -961,6 +961,105 @@ test('real provider results reach the panel and resume after a blocked context w
   }finally{session.stop();}
 });
 
+test('real provider history survives data gaps without repopulating current cards or action authority',async()=>{
+  const {createHistory}=require('../companion/market-context.cjs');
+  const {createProviderSession}=require('../companion/provider-session.cjs');
+  const fixture=candidateFixture('YES'),history=createHistory();
+  let now=fixture.now,current=fixture.state.observation,spot=fixture.state.spot,calls=0,blocked=false;
+  let safety={state:'healthy',ready:true,resumeAvailable:true};
+  const ingest=()=>{
+    history.ingest({type:'observation',at:current.observedAt,evidenceReceivedAt:current.observedAt,observation:current});
+    history.ingest({type:'spot',at:spot.observedAt,evidenceReceivedAt:spot.observedAt,spot});
+  };
+  const advance=ms=>{now+=ms;const at=new Date(now).toISOString();
+    current=PublicRecords.sanitizeObservation(pairedObservation({...current,observedAt:at,pairs:current.pairs.map(pair=>({...pair,observedAt:at}))}));
+    spot=spotObservation(at);ingest();};
+  ingest();
+  const session=createProviderSession({now:()=>now,getSafety:()=>safety,getEligibility:()=>({state:'none',hold:false}),
+    getContext:settings=>{if(blocked)throw Error('context budget exceeded');return history.packet(current,spot,now,settings);},
+    appendForecast:record=>history.ingest(record),fetchImpl:async()=>{
+      calls++;return new Response(JSON.stringify({model:'typesafe/jev-1.14',usage:{cost:.001,input_tokens:100},answers:{
+        action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
+        settlement_yes:{type:'noul',noul:calls===1?.64:.72},
+        strength:{type:'score',score:calls===1?7:6,confidence:.9,
+          probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===(calls===1?7:6)?1:0]))}}}));
+    }});
+  session.updateSettings({intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2});
+  try{
+    session.configure({key:'offline-display-history-test-key',commandId:1});session.control({action:'start',commandId:2});
+    assert.equal((await session.tick()).status,'forecast_recorded');
+    const original=structuredClone(session.status().lastForecast);
+    const f=await harness({...fixture,panel:true,proposals:true,providerStatus:session.status(),privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
+    const sync=async()=>{
+      f.setNow(now);await f.setStorage({observation:current,spot,observationBinding:{collectorCommandId:f.state.collectorCommandId,
+        eventTabId:f.state.eventTabId,sourceUrl:current.sourceUrl,roundKey:current.roundKey}});
+      f.updatePrivate(privateFixture({now,state:{observation:current}}));
+      f.updateProvider(session.status());f.render();await f.flush();
+    };
+    const inactive=()=>{
+      assert.equal(f.elements.get('strengthNumber').textContent,'—');
+      for(const side of ['yes','no']){
+        assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
+        for(const field of ['Minimum','Recommended','Maximum'])assert.equal(f.elements.get(side+field).textContent,'—');
+        for(const action of ['BUY','BUY_MORE','CLOSE'])assert.equal(f.elements.get(side+'Select'+action).disabled,true);
+      }
+    };
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('strengthNumber').textContent,'8/10');
+    assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    const originalTargets=f.elements.get('yesHistoricalLimits').textContent;
+
+    safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};session.reconcileContext();
+    advance(1000);safety={state:'healthy',ready:true,resumeAvailable:true};
+    assert.equal((await session.tick()).status,'not_due');await sync();inactive();
+    assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for next forecast');
+    assert.match(f.elements.get('signal').textContent,/waiting for next fresh forecast; previous result is historical only/);
+    assert.match(f.elements.get('lastSuccess').textContent,/Last forecast 2026-11-14T23:34:00.*historical only/);
+    assert.equal(f.elements.get('yesHistoricalLimits').textContent,originalTargets);
+    assert.match(f.elements.get('estimateState').textContent,/historical only; not actionable.*forecast strength 8\/10/);
+    assert.ok(f.elements.get('estimateState').textContent.includes(original.expiresAt));
+    assert.match(f.elements.get('forecastDetails').textContent,/Historical only.*pYES 0\.64/);
+    assert.equal(calls,1);
+
+    blocked=true;assert.equal((await session.tick()).status,'context_unavailable');await sync();inactive();
+    assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for usable input');
+    assert.ok(f.elements.get('lastSuccess').textContent.includes(original.inputAsOf));
+    blocked=false;assert.equal((await session.tick()).status,'not_due');await sync();inactive();
+    assert.ok(f.elements.get('estimateState').textContent.includes(original.expiresAt));
+    advance(30000);await sync();inactive();
+    assert.match(f.elements.get('estimateState').textContent,/expired/);
+    assert.equal(session.status().lastSuccessfulForecast.expiresAt,original.expiresAt);
+
+    assert.equal((await session.tick()).status,'forecast_recorded');await sync();await f.click('checkTicket');
+    assert.equal(f.elements.get('strengthNumber').textContent,'7/10');
+    assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:31/);
+    assert.match(f.elements.get('forecastDetails').textContent,/pYES 0\.72/);
+    assert.match(f.elements.get('estimateState').textContent,/forecast strength 7\/10/);
+    const next=session.status().lastSuccessfulForecast;
+    assert.equal(calls,2);
+
+    session.control({action:'stop',commandId:3});await sync();inactive();
+    assert.match(f.elements.get('recommendationTitle').textContent,/Stopped/);
+    session.control({action:'start',newSession:true,commandId:4});await sync();inactive();
+    assert.equal(session.status().lastForecast,null);
+    assert.match(f.elements.get('estimateState').textContent,/historical only; not actionable/);
+
+    const title='BTC 15 min · 6:45–7:00 PM EST',at='2026-11-14T23:45:01.000Z';
+    const about=current.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
+      .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If ');
+    const terms=Market.parseAbout(about,title,null);now=Date.parse(at);
+    current=PublicRecords.sanitizeObservation(pairedObservation({...current,title,terms,window:terms.window,observedAt:at,
+      pairs:current.pairs.map(pair=>({...pair,observedAt:at}))}));spot=spotObservation(at);ingest();
+    await sync();inactive();
+    assert.match(f.elements.get('estimateState').textContent,/previous round.*expired/);
+    assert.ok(f.elements.get('lastSuccess').textContent.includes(next.inputAsOf));
+    assert.equal(session.status().lastSuccessfulForecast.expiresAt,next.expiresAt);
+    assert.equal(calls,2);assert.equal(f.modelTicks(),0);assert.equal(f.providerRequests.length,0);
+    assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT'].includes(message.event)),false);
+  }finally{session.stop();}
+});
+
 test('model WAIT disables buy preparation and displays score separately from confidence',async()=>{
   const fixture=candidateFixture('YES');fixture.providerStatus.lastForecast.modelAction='WAIT';
   fixture.providerStatus.lastForecast.actionConfidence=.73;
