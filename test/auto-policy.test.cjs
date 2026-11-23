@@ -76,11 +76,14 @@ test('WAIT blocks buy and buy-more while close remains a separately valued scena
   f.forecast.probabilityYes=.1;
   assert.equal(A.select(A.buildScenarios(f,T).sides.YES,{minRating:7},T).action,'CLOSE');
 });
-test('both actual sides, fresh BTC, matching forecast and strict expiry are required by shared selector',()=>{
-  for(const change of [f=>{f.observation.pairs=f.observation.pairs.filter(q=>q.side==='YES');},f=>{f.spot.lastSourceUpdateAt=iso(T-5000);},
+test('selected actual ask, fresh BTC, matching forecast and strict expiry are required by shared selector',()=>{
+  for(const change of [f=>{f.observation.pairs=f.observation.pairs.filter(q=>q.side==='NO');},f=>{f.spot.lastSourceUpdateAt=iso(T-5000);},
     f=>{f.forecast.roundKey='wrong';},f=>{f.forecast.inputAsOf=iso(T+1);},f=>{f.forecast.expiresAt=iso(T);},f=>{f.jevRunning=false;}]){
     const f=fixture();change(f);const m=A.buildScenarios(f,T);assert.equal(A.select(Object.values(m.sides).flat(),{minRating:1},T),null);
   }
+  const oneSide=fixture();oneSide.observation.pairs=oneSide.observation.pairs.filter(q=>q.side==='YES');
+  const partial=A.buildScenarios(oneSide,T);assert.equal(A.select(Object.values(partial.sides).flat(),{minRating:7},T).side,'YES');
+  assert.equal(partial.sides.NO[0].publicInputsReady,false);
   const f=fixture();f.forecast.modelAction='NO';f.forecast.probabilityYes=.1;
   const chosen=A.select(Object.values(A.buildScenarios(f,T).sides).flat(),{minRating:7},T);
   assert.equal(chosen.side,'NO');assert.equal(chosen.probability,.9);

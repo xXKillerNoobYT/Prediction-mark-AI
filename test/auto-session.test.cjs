@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {create}=require('../extension/auto-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00.000Z');
 const LIMITS={maxSpendCents:1000,maxContracts:10,maxOrders:10,minRating:7,roundLimit:10,runningCostCentsPerOrder:1};
-function fixture(){
+function fixture(replyTransform=reply=>reply){
   let now=BASE,prepareHook=null,commitHook=null,readHook=null,cancelHook=null,pauseHook=null,completed=0,reviewFees=2;const events=[],issues=[];
   const binding={tabId:1,documentId:'document',collectorCommandId:1,roundKey:'round-1',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const proposal={...binding,id:'decision-1',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryTradingNetCents:72,entryPlanningNetCents:70,quantity:2,limits:{recommendedCents:40},probability:.8,
@@ -18,11 +18,11 @@ function fixture(){
     limitCents:proposal.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'End of event',preparedAt:new Date(now).toISOString()});
   const engine=create({now:()=>now,onComplete:()=>completed++,read:async()=>{if(readHook)await readHook();return structuredClone(context);},reportIssue:value=>issues.push(value),
     request:async(event,p,extra)=>{events.push({event,p,extra});
-      if(event==='PREPARE'){if(prepareHook)await prepareHook();context.privateReply.order={kind:'REVIEW_READY',review:review()};return structuredClone(context.privateReply);}
-      if(event==='PREPARE_CANCEL'&&cancelHook)return cancelHook(extra);
+      if(event==='PREPARE'){if(prepareHook)await prepareHook();context.privateReply.order={kind:'REVIEW_READY',review:review()};return replyTransform(structuredClone(context.privateReply),event,extra);}
+      if(event==='PREPARE_CANCEL'&&cancelHook)return replyTransform(await cancelHook(extra),event,extra);
       if(event==='PAUSE'&&pauseHook)pauseHook(extra);
-      if(event==='COMMIT'){if(commitHook)return commitHook(extra);context.privateReply.order={kind:'FILLED'};return structuredClone(context.privateReply);}
-      return {order:{kind:'PAUSED'}};
+      if(event==='COMMIT'){if(commitHook)return replyTransform(await commitHook(extra),event,extra);context.privateReply.order={kind:'FILLED'};return replyTransform(structuredClone(context.privateReply),event,extra);}
+      return replyTransform({order:{kind:'PAUSED'}},event,extra);
     }});
   return {engine,events,issues,context,proposal,completed:()=>completed,advance:ms=>now+=ms,
     prepare:fn=>prepareHook=fn,commit:fn=>commitHook=fn,read:fn=>readHook=fn,cancel:fn=>cancelHook=fn,pause:fn=>pauseHook=fn,fees:value=>reviewFees=value,
@@ -328,8 +328,8 @@ test('post-review settlement fee reserve uses the newest declared per-contract a
 
 // #16: routine outcomes keep an Unlimited run armed; #15: resting bids are cancelled; #17: unfilled slots are released.
 const nativeOrder=(f,kind,filledQuantity=0)=>({id:'native',status:kind,side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity,remainingQuantity:2-filledQuantity});
-function restingFixture(){
-  const f=fixture();f.context.roundLimit=0;f.context.sessionDeadline=null;
+function restingFixture(replyTransform){
+  const f=fixture(replyTransform);f.context.roundLimit=0;f.context.sessionDeadline=null;
   f.commit(extra=>{
     if(extra?.reviewId==='cancel-review'){f.context.privateReply.order={kind:'PENDING',review:{id:'cancel-review',action:'CANCEL'},result:nativeOrder(f,'PENDING')};return structuredClone(f.context.privateReply);}
     f.context.privateReply.order={kind:'PENDING',result:nativeOrder(f,'PENDING')};f.context.privateReply.snapshot.orders.pendingEntryQuantity=2;return structuredClone(f.context.privateReply);
@@ -340,6 +340,115 @@ function restingFixture(){
   return Object.assign(f,{settle});
 }
 function withClock(f){let at=BASE;const advance=f.advance;f.advance=ms=>{at+=ms;advance(ms);f.context.privateReply.snapshot.observedAt=new Date(at).toISOString();return at;};f.now=()=>at;return f;}
+
+test('routine order waits never absorb an uncertain submission or unknown receipt',async()=>{
+  for(const [kind,field] of [['IDLE','submissionPendingQuantity'],['UNKNOWN','pendingEntryQuantity'],['SUBMITTING','pendingCloseQuantity']]){
+    const f=fixture();await f.engine.arm(LIMITS);
+    f.context.privateReply.order={kind};f.context.privateReply.snapshot.orders[field]=1;
+    await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
+    f.context.privateReply.order={kind:'IDLE'};f.context.privateReply.snapshot.orders[field]=0;
+    await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.commits().length,0);
+  }
+  const known=fixture();await known.engine.arm(LIMITS);known.context.privateReply.snapshot.orders.pendingEntryQuantity=1;
+  await known.engine.tick();assert.equal(known.engine.status().state,'armed');assert.equal(known.engine.status().reason,'order_pending');
+  known.context.privateReply.snapshot.orders.pendingEntryQuantity=0;await known.engine.tick();assert.equal(known.commits().length,1);
+});
+
+test('explicit execution uncertainty dominates public readiness private freshness and recovery intent',async()=>{
+  for(const reason of [null,'fresh_observed_quotes_required','forecast_unavailable_or_changed','automatic_context_unavailable'])
+    for(const kind of ['UNKNOWN','SUBMITTING','IDLE'])for(const stale of [false,true]){
+      const f=fixture();await f.engine.arm(LIMITS);f.context.ready=reason===null;f.context.reason=reason;
+      f.context.privateReply.order={kind};if(kind==='IDLE')f.context.privateReply.snapshot.orders.submissionPendingQuantity=1;
+      if(stale)f.context.privateReply.snapshot.observedAt=new Date(BASE-6000).toISOString();
+      await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
+      assert.equal(f.issues.length,1);assert.equal(f.commits().length,0);
+      Object.assign(f.context,{ready:true,reason:null});f.context.privateReply.order={kind:'IDLE'};
+      Object.assign(f.context.privateReply.snapshot,{observedAt:new Date(BASE).toISOString()});f.context.privateReply.snapshot.orders.submissionPendingQuantity=0;
+      await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.commits().length,0);
+      await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1,'only an explicit fresh arm restores authority');
+    }
+  const recovering=fixture();await recovering.engine.arm(LIMITS);recovering.context.dataRecoveryPending=true;
+  recovering.context.privateReply.order={kind:'UNKNOWN'};await recovering.engine.tick();
+  assert.equal(recovering.engine.status().reason,'execution_uncertain');assert.equal(recovering.engine.status().recoveryPending,false);
+});
+
+test('pending native receipts cannot retain authority when uncertainty accompanies stale public or private data',async()=>{
+  for(const stale of ['public','private','both']){
+    const f=withClock(restingFixture());await f.engine.arm({...LIMITS,roundLimit:0});await f.engine.tick();
+    if(stale!=='private'){f.context.ready=false;f.context.reason='forecast_unavailable_or_changed';}
+    if(stale!=='public')f.context.privateReply.snapshot.observedAt=new Date(BASE-6000).toISOString();
+    f.context.privateReply.snapshot.orders.submissionPendingQuantity=1;
+    await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.issues.length,1);
+    Object.assign(f.context,{ready:true,reason:null});f.context.privateReply.snapshot.observedAt=new Date(BASE).toISOString();
+    f.context.privateReply.snapshot.orders.submissionPendingQuantity=0;await f.engine.tick();
+    assert.equal(f.engine.status().state,'paused');assert.equal(f.commits().length,1,'the original pending submission is never replayed');
+  }
+});
+
+function uncertainReply(reply,evidence){return evidence==='submission quantity'
+  ?{...reply,snapshot:{...reply?.snapshot,orders:{...reply?.snapshot?.orders,submissionPendingQuantity:1}}}
+  :{...reply,order:{kind:evidence,reason:'request_outcome_unconfirmed'}};}
+
+test('uncertain PREPARE replies latch an incident while an ordinary preparation miss can recover',async()=>{
+  for(const evidence of ['UNKNOWN','SUBMITTING','submission quantity']){
+    let injected=false;
+    const f=withClock(fixture((reply,event)=>event==='PREPARE'&&!injected?(injected=true,uncertainReply(reply,evidence)):reply));
+    f.pause(()=>{f.context.privateReply.order={kind:'PAUSED'};});await f.engine.arm(LIMITS);await f.engine.tick();
+    assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.issues.length,1);
+    f.advance(10000);await f.engine.tick();assert.equal(f.commits().length,0,'a clean later read cannot restore authority');
+    f.context.privateReply.order={kind:'IDLE'};await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);
+  }
+  let missed=false;
+  const ordinary=withClock(fixture((reply,event)=>event==='PREPARE'&&!missed?(missed=true,{order:{kind:'PAUSED'}}):reply));
+  ordinary.pause(()=>{ordinary.context.privateReply.order={kind:'PAUSED'};});await ordinary.engine.arm(LIMITS);await ordinary.engine.tick();
+  assert.equal(ordinary.engine.status().state,'armed');assert.equal(ordinary.engine.status().reason,'review_unverified');assert.equal(ordinary.issues.length,0);
+  ordinary.advance(10000);await ordinary.engine.tick();assert.equal(ordinary.commits().length,1);
+});
+
+test('uncertain cancellation preparation and commit replies latch without refunding the resting entry',async()=>{
+  for(const boundary of ['PREPARE_CANCEL','cancel COMMIT','entry COMMIT'])for(const evidence of ['UNKNOWN','SUBMITTING','submission quantity']){
+    let injected=false,cancelPrepared=false;
+    const transform=(reply,event)=>{
+      if(event==='PREPARE_CANCEL')cancelPrepared=true;
+      const selected=event===boundary||event==='COMMIT'&&(boundary==='entry COMMIT'&&!cancelPrepared||boundary==='cancel COMMIT'&&cancelPrepared);
+      return selected&&!injected?(injected=true,uncertainReply(reply,evidence)):reply;
+    };
+    const f=withClock(boundary==='entry COMMIT'?fixture(transform):restingFixture(transform));
+    await f.engine.arm({...LIMITS,roundLimit:boundary==='entry COMMIT'?LIMITS.roundLimit:0});await f.engine.tick();
+    if(boundary!=='entry COMMIT'){f.advance(120000);await f.engine.tick();}
+    assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.issues.length,1);
+    assert.equal(f.engine.status().progress.spentCents,90);
+    const commits=f.commits().length;assert.equal(commits,boundary==='cancel COMMIT'?2:1);
+    f.advance(10000);await f.engine.tick();assert.equal(f.commits().length,commits);assert.equal(f.engine.status().state,'paused');
+  }
+});
+
+test('post-PREPARE reads and cleanup replies report uncertainty before recovery or retry',async()=>{
+  for(const recoveryRead of [false,true]){
+    const f=fixture((reply,event)=>recoveryRead&&event==='PREPARE'?{order:{kind:'PAUSED',reason:'source_recovery_wait'}}:reply);
+    await f.engine.arm(LIMITS);let reads=0;f.read(()=>{if(++reads===2){f.context.privateReply.order={kind:'UNKNOWN'};
+      Object.assign(f.context,{ready:false,reason:'forecast_unavailable_or_changed',dataRecoveryPending:true});}});
+    await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
+    assert.equal(f.engine.status().recoveryPending,false);assert.equal(f.issues.length,1);assert.equal(f.commits().length,0);
+  }
+  for(const boundary of ['skip','recovery','budget','source pause']){
+    const f=fixture((reply,event)=>event==='PAUSE'?uncertainReply(reply,'UNKNOWN'):boundary==='skip'&&event==='PREPARE'?{order:{kind:'PAUSED'}}:reply);
+    if(boundary==='budget')f.fees(20);
+    await f.engine.arm({...LIMITS,maxSpendCents:boundary==='budget'?100:LIMITS.maxSpendCents});
+    if(boundary==='recovery'){let reads=0;f.read(()=>{if(++reads===2)f.context.dataRecoveryPending=true;});}
+    if(boundary==='source pause'){f.engine.pauseRecovery();await new Promise(setImmediate);}else await f.engine.tick();
+    assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
+    assert.equal(f.engine.status().recoveryPending,false);assert.equal(f.issues.length,1);assert.equal(f.commits().length,0);
+  }
+});
+
+test('a late uncertain preparation reply cannot overwrite Stop or restore authority',async()=>{
+  const f=fixture((reply,event)=>event==='PREPARE'?uncertainReply(reply,'UNKNOWN'):reply);let release;
+  f.prepare(()=>new Promise(done=>{release=done;}));await f.engine.arm(LIMITS);const tick=f.engine.tick();
+  while(!release)await Promise.resolve();f.engine.disarm('user_disarmed');release();await tick;
+  assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status().reason,'user_disarmed');
+  assert.equal(f.issues.length,0);await f.engine.tick();assert.equal(f.commits().length,0);
+});
 
 test('an expired zero-fill entry keeps Unlimited Auto armed, refunds unspent money and frees the slot for a new entry',async()=>{
   const f=withClock(fixture());f.context.roundLimit=0;f.context.sessionDeadline=null;
@@ -421,6 +530,30 @@ test('a close that is not submitted or expires unfilled can be retried in the sa
   f.context.privateReply.order={kind:'IDLE'};f.proposal.id='close-4';f.advance(10000);await f.engine.tick();
   assert.equal(f.commits().length,4,'failed attempts per quarter stay bounded');
 });
+test('unknown close fills retain charges and retries require fresh scoped capacity without a second entry episode',async()=>{
+  for(const fault of ['unknown orders','unknown submission','stale read','excess quantity','changed binding','none']){
+    const f=withClock(fixture());f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:1});await f.engine.tick();
+    f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+    Object.assign(f.proposal,{id:'close-1',action:'CLOSE',probability:.1,scenarioEdgeCents:48,limits:{recommendedCents:60}});f.fees(5);
+    f.commit(()=>{f.context.privateReply.order={kind:'CANCELED',result:{id:'close-order',status:'CANCELED',side:'YES',action:'CLOSE',quantity:1,limitCents:60}};return structuredClone(f.context.privateReply);});
+    await f.engine.tick();assert.equal(f.engine.status().progress.spentCents,49,'an unknown fill does not refund the reserved close expense');
+    f.commit(null);f.proposal.id='close-2';f.advance(10000);
+    if(fault==='unknown orders')f.context.privateReply.snapshot.orders.state='unknown';
+    if(fault==='unknown submission')f.context.privateReply.snapshot.orders.submissionPendingQuantity=1;
+    if(fault==='stale read')f.context.privateReply.snapshot.observedAt=new Date(BASE).toISOString();
+    if(fault==='excess quantity')f.proposal.quantity=2;
+    if(fault==='changed binding')f.context.privateReply.snapshot.binding.collectorCommandId=2;
+    await f.engine.tick();assert.equal(f.commits().length,fault==='none'?3:2,fault);
+    if(fault==='none'){
+      assert.equal(f.commits().at(-1).extra.reviewId,'review-1');
+      assert.equal(f.prepares().at(-1).p.quantity,1);
+      f.context.privateReply.snapshot.position={state:'none'};
+      Object.assign(f.proposal,{id:'second-entry',action:'BUY',probability:.8,limits:{recommendedCents:40}});
+      await f.engine.tick();assert.equal(f.commits().length,3,'a completed close cannot reopen the default single entry episode');
+    }
+  }
+});
+
 test('successful Buy more entries are not limited by the failed-attempt cap',async()=>{
   const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:5});await f.engine.tick();
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};

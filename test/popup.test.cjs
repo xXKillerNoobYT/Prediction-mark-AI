@@ -44,13 +44,13 @@ async function harness(options = {}) {
     state.observationBinding={collectorCommandId:state.collectorCommandId,eventTabId:state.eventTabId,sourceUrl:current.sourceUrl,roundKey:current.roundKey};
   }
   let now = options.now || Date.now();
-  let mockProvider = {configured:false,running:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
+  let mockProvider = {configured:false,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
   const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[],researchReads=[],researchWrites=[];
   let budgetCalculations=0;
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
   let automaticStatus={state:'disarmed',reason:null,canArm:false,limits:null,progress:null,...options.automaticStatus};
-  let workflowStatus={state:options.privateSnapshot?'running':'stopped',mode:'manual',cycleLimit:0,remainingCycles:null,reason:null,...options.workflowStatus};
+  let workflowStatus={state:options.privateSnapshot?'running':'stopped',mode:'manual',cycleLimit:0,remainingCycles:null,reason:null,stopPending:false,recoveryPending:false,...options.workflowStatus};
   let privatePhase='OFF';
   let privateOrder=options.privateOrder||{kind:'IDLE'};
   const changes = [];
@@ -78,7 +78,7 @@ async function harness(options = {}) {
         }
         if(message.type==='WORKFLOW_STOP'){
           if(options.failedWorkflowStop)throw Error('fixture stop unavailable');
-          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',...options.workflowStopResult};return {...workflowStatus,automatic:automaticStatus};
+          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false,...options.workflowStopResult};return {...workflowStatus,automatic:automaticStatus};
         }
         if(message.type==='AUTO_STATUS')return automaticStatus;
         if(message.type==='AUTO_ARM'){
@@ -116,6 +116,10 @@ async function harness(options = {}) {
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
       async set(values) {
+        if(values.workflowPreferences?.cycleLimit===1){
+          if(options.delayCyclesStorage)await options.delayCyclesStorage.promise;
+          if(options.failCyclesStorage)throw Error('fixture countdown storage unavailable');
+        }
         changes.push(values);
         const change = {};
         for (const [key, value] of Object.entries(values)) { change[key] = {newValue:value}; state[key] = value; }
@@ -186,7 +190,8 @@ async function harness(options = {}) {
       if(url.endsWith('/forget'))mockProvider={...mockProvider,savedKey:{supported:true,saved:false,reason:'forgotten'}};
       if(url.endsWith('/control')) {
         if(body.action==='start')assert.equal(state.enabled,true,'Jev can start only after observations start');
-        mockProvider={...mockProvider,running:body.action==='start',configured:body.action!=='disconnect',state:body.action==='start'?'running':'configured_stopped'};
+        mockProvider={...mockProvider,running:body.action==='start',configured:body.action!=='disconnect',state:body.action==='start'?'running':'configured_stopped',
+          ...(body.action!=='start'?{analysisResumePending:false,forecastRefreshPending:false,...options.providerStopResult}:{})};
         const value=JSON.stringify(mockProvider);
         if(body.action==='stop'&&options.providerStopGate)await options.providerStopGate.promise;
         if(body.action==='start' && options.providerStartGate) await options.providerStartGate.promise;
@@ -1974,6 +1979,57 @@ test('Auto confirmation expires after ten seconds and needs a fresh confirmation
   await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'an expired confirmation does not start');
   await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
 });
+test('Stop revokes pending Auto consent even when its outcome is unconfirmed',async()=>{
+  for(const options of [{},{failedWorkflowStop:true},{workflowStopResult:{state:'paused',reason:'stop_unconfirmed',stopPending:true}}]){
+    const f=await harness({settings:true,state:{workflowPreferences:{mode:'auto',cycleLimit:2}},...options});
+    await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+    await f.click('workflowStop');assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
+    await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0,'Stop requires a new review before an Auto start request');
+    if(!options.failedWorkflowStop&&!options.workflowStopResult){
+      await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+    }
+  }
+});
+
+test('dirty invalid and saving countdowns revoke Auto consent until the saved value is freshly reviewed',async()=>{
+  for(const surface of [{settings:true},{panel:true}]){
+    for(const invalid of ['1.5','']){
+      const f=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}}});
+      await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+      f.edit('workflowCycles',invalid);assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
+      assert.equal(f.elements.get('workflowStart').disabled,true);await f.click('workflowStart');
+      assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+      await f.elements.get('workflowCycles').handlers.change();assert.match(f.elements.get('workflowControlResult').textContent,/Choose 1 to 20/);
+      await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    }
+    const gate=deferred(),f=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}},delayCyclesStorage:gate});
+    await f.click('workflowStart');f.edit('workflowCycles','1');const saving=f.elements.get('workflowCycles').handlers.change();await f.flush();
+    await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    assert.equal(f.state.workflowPreferences.cycleLimit,5);assert.equal(f.elements.get('workflowStart').disabled,true);
+    gate.resolve();await saving;assert.equal(f.state.workflowPreferences.cycleLimit,1);assert.equal(f.elements.get('workflowStart').disabled,false);
+    await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+    assert.match(f.elements.get('workflowControlResult').textContent,/1 cycles/);assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    await f.click('workflowStart');assert.equal(f.panelMessages.find(m=>m.type==='WORKFLOW_START').cycleLimit,1);
+  }
+});
+
+test('failed countdown saves and late saves after Stop keep Start blocked until another durable save',async()=>{
+  for(const surface of [{settings:true},{panel:true}]){
+    const failed=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}},failCyclesStorage:true});
+    await failed.click('workflowStart');failed.edit('workflowCycles','1');await failed.elements.get('workflowCycles').handlers.change();
+    assert.match(failed.elements.get('workflowControlResult').textContent,/Countdown not saved/);assert.equal(failed.state.workflowPreferences.cycleLimit,5);
+    await failed.click('workflowStart');assert.equal(failed.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    const gate=deferred(),f=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}},delayCyclesStorage:gate});
+    await f.click('workflowStart');f.edit('workflowCycles','1');const saving=f.elements.get('workflowCycles').handlers.change();await f.flush();
+    await f.click('workflowStop');gate.resolve();await saving;
+    assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);assert.equal(f.elements.get('workflowStart').disabled,true);
+    await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    await f.elements.get('workflowCycles').handlers.change();await f.click('workflowStart');
+    assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+  }
+});
+
 test('an Auto confirmation is invalidated when the limits or countdown change before Confirm',async()=>{
   const f=await harness({settings:true,state:{workflowPreferences:{mode:'auto',cycleLimit:0}}});
   await f.click('workflowStart');assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
@@ -2033,5 +2089,46 @@ test('a resolved but unconfirmed Stop response never claims the run stopped',asy
     assert.match(f.elements.get('workflowControlResult').textContent,/Stop is unconfirmed/);
     assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/Run stopped/);
     assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+  }
+});
+
+test('direct Jev pause rejects ignored Stop acknowledgments and only confirmed OFF clears the hold',async()=>{
+  for(const flag of ['running','requestInFlight','analysisResumePending','forecastRefreshPending']){
+    const options={panel:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running'},
+      providerStopResult:{[flag]:true,...(flag==='running'?{state:'running'}:{})}};
+    const f=await harness(options);await f.click('toggleJev');
+    assert.match(f.elements.get('jevControlStatus').textContent,/Stop is unconfirmed/,flag);
+    assert.equal(f.elements.get('toggleJev').textContent,'Retry Jev pause',flag);
+    assert.notEqual(f.elements.get('recommendationTitle').textContent,'BUY YES');
+    const before=f.providerRequests.length;await f.click('settingsStartJev');
+    assert.equal(f.providerRequests.length,before,'Start cannot overwrite an unconfirmed Stop');
+    options.providerStopResult={};f.updateProvider({running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+    await f.click('toggleJev');assert.equal(f.providerRequests.at(-1).body.action,'stop');
+    assert.doesNotMatch(f.elements.get('jevControlStatus').textContent,/unconfirmed/);assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
+    assert.equal(f.providerRequests.filter(v=>v.body.action==='start').length,0);
+  }
+});
+
+test('late unconfirmed direct Pause reply cannot overwrite a newer confirmed Stop',async()=>{
+  const gate=deferred(),options={panel:true,state:{enabled:true},providerStatus:{configured:true,running:true,state:'running'},
+    providerStopGate:gate,providerStopResult:{running:true,state:'running'}};
+  const f=await harness(options),first=f.click('toggleJev');await f.flush();
+  options.providerStopResult={};options.providerStopGate=null;const second=f.click('settingsStopJev');await second;
+  assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
+  gate.resolve();await first;assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
+  assert.doesNotMatch(f.elements.get('jevControlStatus').textContent,/unconfirmed/);
+  assert.equal(f.providerRequests.filter(v=>v.body.action==='stop').length,2);assert.equal(f.providerRequests.filter(v=>v.body.action==='start').length,0);
+});
+
+test('inline Jev Start cannot bypass an owned controller Stop awaiting confirmation',async()=>{
+  for(const running of [false,true]){
+    const f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running,state:running?'running':'configured_stopped'},
+      workflowStatus:{state:'paused',mode:'manual',cycleLimit:2,remainingCycles:1,reason:'stop_unconfirmed',stopPending:true,recoveryPending:false}});
+    await f.click('settingsStartJev');assert.equal(f.providerRequests.some(v=>v.body.action==='start'),false);
+    assert.match(f.elements.get('jevControlStatus').textContent,/Stop is unconfirmed/);
+    assert.equal(f.elements.get('workflowStop').disabled,false,'explicit run Stop remains available');
+    f.updateWorkflow({state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false});f.render();await f.flush();
+    await f.click('settingsStartJev');assert.equal(f.providerRequests.at(-1).body.action,'start','standalone analysis remains available after confirmed Stop');
+    assert.equal(f.panelMessages.some(v=>v.type==='AUTO_ARM'||v.type==='WORKFLOW_START'),false);
   }
 });

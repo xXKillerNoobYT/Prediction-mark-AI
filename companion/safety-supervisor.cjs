@@ -53,7 +53,7 @@ function assess({snapshot={},connection={},collectorStopped=false,executionUncer
   const quotes=['YES','NO'].map(side=>s.quoteStatus?.[side]);
   const observable=quotes.filter(q=>Number.isFinite(q?.bid)||Number.isFinite(q?.ask));
   if(!observable.length)reasons.push('quotes_missing');
-  else if(observable.some(q=>!['fresh','partial'].includes(q.status)||!fresh(q.observedAt,now)))reasons.push('quotes_stale');
+  else if(!observable.some(q=>['fresh','partial'].includes(q.status)&&fresh(q.observedAt,now)))reasons.push('quotes_stale');
   if(connection.connected!==true)reasons.push('transport_disconnected');
   if(s.liveUsable!==true||s.acquisition?.generation!==connection.generation)reasons.push('capture_unpaired');
   if(s.liveMissing?.some(r=>/source freshness/.test(r)))reasons.push('source_unverified');

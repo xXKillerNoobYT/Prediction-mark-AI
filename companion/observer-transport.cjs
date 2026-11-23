@@ -2,6 +2,20 @@
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
 
+function workflowHealth(value){
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const count=key=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=20?value[key]:null;
+  const flag=key=>typeof value[key]==='boolean'?value[key]:null;
+  const reasons=['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
+    'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
+    'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
+    'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain','blocked'];
+  const deadline=typeof value.deadline==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.deadline)
+    &&Number.isFinite(Date.parse(value.deadline))?value.deadline:null;
+  return {state:['starting','running','paused','stopped','completed'].includes(value.state)?value.state:null,
+    mode:['manual','auto'].includes(value.mode)?value.mode:null,reason:value.reason===null?null:reasons.includes(value.reason)?value.reason:'blocked',
+    recoveryPending:flag('recoveryPending'),stopPending:flag('stopPending'),cycleLimit:count('cycleLimit'),remainingCycles:count('remainingCycles'),deadline};
+}
 function captureDiagnostics(value) {
   if (!value || typeof value!=='object' || Array.isArray(value)) return null;
   const results=['missing','pending','wrong_tab','discarded','frozen','document_changed','captured','incomplete',
@@ -13,7 +27,8 @@ function captureDiagnostics(value) {
     ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,bounded(key,60000)])),
     ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,bounded(key,3)])),
     ...Object.fromEntries(['retryRole','rereadRole'].map(key=>[key,['none','event','spot'].includes(value[key])?value[key]:null])),
-    automaticState:['disarmed','armed','submitting','paused','completed'].includes(value.automaticState)?value.automaticState:null};
+    automaticState:['disarmed','armed','submitting','paused','completed'].includes(value.automaticState)?value.automaticState:null,
+    workflow:workflowHealth(value.workflow)};
 }
 
 function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
@@ -98,4 +113,4 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
     },
   };
 }
-module.exports={attachObserver};
+module.exports={attachObserver,workflowHealth};

@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const {spawnSync} = require('node:child_process');
 const Market = require('../extension/market.js');
+const {workflowHealth} = require('../companion/observer-transport.cjs');
 const RUN_ID = 'PMAI-006-ROLLOVER-SOAK-20261115';
 const QUARTER = 900000, FRESH_MS = 5000, RECOVERY_MS = 120000, INTERVAL_MS = 1000, MAX_SAMPLE_GAP_MS = 2500;
 const ENDPOINT = 'http://127.0.0.1:8765/snapshot';
@@ -52,6 +53,7 @@ function receipt(value) {
       eventSource:choice(d.eventSource,['fresh','stale','missing','unknown']),spotSource:choice(d.spotSource,['fresh','stale','missing','unknown']),
       pairStatus:choice(d.pairStatus,['paired','incomplete','stale','skewed','unavailable']),
       automaticState:choice(d.automaticState,['disarmed','armed','submitting','paused','completed']),
+      workflow:workflowHealth(d.workflow),
       ...Object.fromEntries(['networkMs','refreshMs','eventCaptureMs','spotCaptureMs'].map(key=>[key,bounded(key,60000)])),
       ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,bounded(key,3)])),
       retryRole:choice(d.retryRole,['none','event','spot']),rereadRole:choice(d.rereadRole,['none','event','spot'])}:null};
