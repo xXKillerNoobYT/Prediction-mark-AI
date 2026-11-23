@@ -3,7 +3,7 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {create,defaults}=require('../extension/workflow-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00Z'),iso=value=>new Date(value).toISOString();
 function fixture(){
-  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null;const controls=[],events=[];
+  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null;const controls=[],events=[];
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
   const flow=create({now:()=>now,delay:async ms=>{if(delayHook)await delayHook(ms);now+=ms;},ensureObservations:async()=>events.push('observations'),
@@ -13,14 +13,14 @@ function fixture(){
       provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
     controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();
       if(body.action==='stop'&&stopHook)return stopHook();provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}return structuredClone(provider);},
-    automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto={state:'armed'};return auto;},
+    automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto=armHook?await armHook():{state:'armed'};return auto;},
       pauseRecovery:()=>{if(auto.state==='submitting'){auto={state:'paused',reason:'execution_uncertain',recoveryPending:false};}
         else if(auto.state==='armed'||auto.recoveryPending)auto={...auto,state:'paused',reason:'source_recovery_wait',recoveryPending:true};},
       disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
   const start=(mode='manual',cycleLimit=5,limits={...defaults})=>flow.start({mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit}});
   const review=(action='BUY',quantity=1,price=40)=>({verified:true,binding:{roundKey:'quarter'},action,quantity,limitCents:price,feesCents:2*quantity});
   return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,
-    stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn};
+    armHook:fn=>armHook=fn,stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn};
 }
 
 test('one Start waits for paired data, coalesces clicks and preserves a custom 30-second cadence',async()=>{
@@ -398,5 +398,18 @@ test('a fulfilled but unattested preparation pause cannot confirm Stop or permit
     const starts=f.controls.filter(v=>v.action==='start').length;await f.start();
     assert.equal(f.controls.filter(v=>v.action==='start').length,starts);assert.equal(f.provider.running,false);
     f.pauseHook(()=>true);assert.equal((await f.flow.stop()).state,'stopped');
+  }
+});
+
+
+test('VR2 startup preserves only a safe arm blocker across internal Stop and clears it for fresh intent',async()=>{
+  for(const code of ['private_state_unverified','execution_uncertain','forecast_unavailable_or_changed','automatic_context_unavailable','limits_required','PRIVATE_CANARY']){
+    const f=fixture();f.armHook(()=>({state:'paused',reason:code,private:'PRIVATE_CANARY'}));const blocked=await f.start('auto',2);
+    assert.equal(blocked.reason,'automatic_not_ready');assert.equal(blocked.startBlocker,code==='PRIVATE_CANARY'?'unknown_startup_blocker':code);
+    assert.equal(blocked.automatic.reason,'automatic_not_ready');assert.equal(blocked.recoveryPending,false);
+    const receipt=f.flow.publicStatus();assert.deepEqual(Object.keys(receipt).sort(),['cycleLimit','deadline','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
+    assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE|startBlocker/);assert.doesNotMatch(JSON.stringify(blocked),/PRIVATE/);
+    f.armHook(null);assert.equal((await f.start('auto',2)).startBlocker,null);assert.equal(f.flow.status().state,'running');
+    await f.flow.stop();assert.equal(f.flow.status().startBlocker,null);
   }
 });

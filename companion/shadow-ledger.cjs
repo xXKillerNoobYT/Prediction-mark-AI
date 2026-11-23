@@ -22,15 +22,15 @@ function costEstimate(value){
   if(value.asOf!==null&&!asOf||value.roundStart!==null&&!roundStart)return null;
   return {status:value.status,value:value.value,source:value.source,asOf,roundStart};
 }
-function policy(costs={},estimate=null){
+function policy(costs={},estimate=null,id=Auto.POLICY){
   const runningCostEstimate=costEstimate(estimate);
-  return {id:Auto.POLICY,version:1,label:'Reference shadow: one hypothetical contract and one entry per round',minRating:7,quantity:1,
+  return {id,version:1,label:'Reference shadow: one hypothetical contract and one entry per round',minRating:7,quantity:1,
     entryFeeCents:2,exitFeeCents:2,runningCostPerRoundCents:runningCostEstimate?.value??cost(costs?.runningCostPerRoundCents),
     settlementFeeCents:cost(costs?.settlementFeeCents),runningCostEstimate};
 }
 function cleanPolicy(value){
-  if(value?.id!==Auto.POLICY||value.version!==1||value.minRating!==7||value.quantity!==1||value.entryFeeCents!==2||value.exitFeeCents!==2)return null;
-  return policy(value,value.runningCostEstimate);
+  if(!['price-aware-action-v1','ev-entry-action-v2'].includes(value?.id)||value.version!==1||value.minRating!==7||value.quantity!==1||value.entryFeeCents!==2||value.exitFeeCents!==2)return null;
+  return policy(value,value.runningCostEstimate,value.id);
 }
 function cleanCoverage(value,start,end){
   if(!value||!Number.isFinite(value.maxGapMs)||value.maxGapMs<0||value.maxGapMs>Q)return null;
@@ -187,7 +187,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     for(let start=from;start<=latest;start+=Q){
       const id=hash([cohort.id,stamp(start)]);if(rounds.has(id))continue;
       const fallback={status:'assumed',value:2,source:'user-baseline-per-round',asOf:null,roundStart:null};
-      save({id,cohortId:cohort.id,start:stamp(start),end:stamp(start+Q),policy:start===Math.floor(at/Q)*Q&&currentPolicy?currentPolicy:policy(cohort.policy,fallback),
+      save({id,cohortId:cohort.id,start:stamp(start),end:stamp(start+Q),policy:start===Math.floor(at/Q)*Q&&currentPolicy?currentPolicy:policy(cohort.policy,fallback,cohort.policy.id),
         partialStart:start<=Date.parse(cohort.startedAt)&&Date.parse(cohort.startedAt)>start,
         observedData:false,hasGap:start<Math.floor(at/Q)*Q,coverage:{firstFreshAt:null,lastFreshAt:null,coveredUntil:null,maxGapMs:0},identity:null,entry:null,exit:null,settlement:null,
         resolutionAttempts:0,nextResolutionAt:null,reason:'watching'},at);
@@ -202,12 +202,13 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     const validEstimate=suppliedEstimate&&(!suppliedEstimate.asOf||Date.parse(suppliedEstimate.asOf)<=at)
       &&(!suppliedEstimate.roundStart||Date.parse(suppliedEstimate.roundStart)===Math.floor(at/Q)*Q)?suppliedEstimate:null;
     const roundPolicy=policy(input.decisionCosts,validEstimate);
-    const sessionKey=hash(input.sessionId?['session',String(input.sessionId)]:['deadline',deadline]);
+    const sessionKey=hash(input.sessionId?['session',String(input.sessionId),Auto.POLICY]:['deadline',deadline,Auto.POLICY]);
     if(input.jevRunning===true&&input.observerRunning===true&&(!deadline||at<Date.parse(deadline))
       &&(!cohort||cohort.sessionKey!==sessionKey)){
       advance(at,null,false);
       const startedAt=stamp(at);persist('cohort',{id:hash([sessionKey,startedAt]),sessionKey,startedAt,deadline,policy:roundPolicy});
     }
+    if(cohort&&cohort.policy.id!==Auto.POLICY)return status(at);
     advance(at,roundPolicy);
     if(!cohort||cohort.deadline&&at>=Date.parse(cohort.deadline))return status(at);
     const current=rounds.get(hash([cohort.id,stamp(Math.floor(at/Q)*Q)]));if(!current)return status(at);

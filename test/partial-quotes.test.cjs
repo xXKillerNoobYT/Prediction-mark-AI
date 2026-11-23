@@ -69,7 +69,9 @@ for(const side of ['YES','NO'])test(side+' bid-only quote survives sanitizing an
 test('ask-only entry retains finite limits and requires its actual ask and normal entry gates',()=>{
  const f=fixture();f.observation.pairs[0].bid=null;f.observation=P.sanitizeObservation(f.observation);
  let p=A.buildScenarios(f,T).sides.YES[0];assert.equal(p.eligible,true);assert.equal(p.bidCents,null);assert.ok(Number.isInteger(p.limits.recommendedCents));
- assert.ok(p.entryTradingNetCents>0);f.forecast.modelAction='WAIT';assert.equal(A.buildScenarios(f,T).sides.YES[0].eligible,false);
+ assert.ok(p.entryTradingNetCents>0);f.forecast.modelAction='WAIT';assert.equal(A.buildScenarios(f,T).sides.YES[0].eligible,true);
+ for(const action of [undefined,'INVALID']){f.forecast.modelAction=action;const blocked=A.buildScenarios(f,T).sides.YES[0];
+  assert.equal(blocked.eligible,false);assert.ok(blocked.reasons.includes('model_action_unverified'));}
  f.forecast.modelAction='YES';f.observation.pairs[0].ask=null;p=A.buildScenarios(f,T).sides.YES[0];
  assert.equal(p.eligible,false);assert.equal(p.entryTradingNetCents,null);assert.equal(p.limits,null);
 });

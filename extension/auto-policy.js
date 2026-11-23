@@ -3,9 +3,18 @@
   const E=typeof module!=='undefined'?require('./estimate.js'):root.Estimates;
   const P=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
   const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
-  const POLICY='price-aware-action-v1';
+  const POLICY='ev-entry-action-v2';
   const rating=(edge,confidence)=>Number.isFinite(edge)&&Number.isInteger(confidence)
     ?Math.min(confidence,Math.max(1,Math.min(10,1+Math.floor(Math.max(0,edge-3)/2)))):null;
+  function entryValue(probabilityYes,side,ask,reserve){
+    const p=E.probabilityRatio(probabilityYes),a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);
+    const denominator=p.denominator*a.denominator*f.denominator,probability=side==='YES'?p.numerator:p.denominator-p.numerator;
+    const numerator=100n*probability*a.denominator*f.denominator-a.numerator*p.denominator*f.denominator
+      -(2n*f.denominator+f.numerator)*p.denominator*a.denominator;
+    let score=1;
+    for(let band=2;band<=10;band++)if(numerator>=BigInt(3*band-18)*denominator)score=band;
+    return {score,netCents:Number(`${numerator}e-${denominator.toString().length-1}`)};
+  }
   function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents},now=Date.now()) {
     threshold=Number.isInteger(threshold)&&threshold>=1&&threshold<=10?threshold:7;
     const estimate=E.buildEstimate(forecast),s=P.snapshot(observation,spot,!running,'unknown',now);
@@ -42,11 +51,13 @@
       for(const action of actions) {
         const edge=action==='CLOSE'?closeEdge:action==='HOLD'?holdEdge:buyEdge;
         const entry=action==='BUY'||action==='BUY_MORE';
-        const strength=current&&actual?entry?estimate.strength:rating(edge,10):null;
+        const value=current&&askReady&&exitFeeReserveCents!==null?entryValue(estimate.probabilityYes,side,q.ask,exitFeeReserveCents):null;
+        const entryNet=value?.netCents??null;
+        let strength=current&&actual?entry?value?.score??null:rating(edge,10):null;
         const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
-        if((action==='BUY'||action==='BUY_MORE')&&forecast?.modelAction!==side)reasons.push(forecast?.modelAction==='WAIT'?'model_wait':!['YES','NO'].includes(forecast?.modelAction)?'model_action_unverified':'model_recommends_other_side');
+        if(entry&&!['YES','NO','WAIT'].includes(forecast?.modelAction))reasons.push('model_action_unverified');
         if(action!=='CLOSE'&&!current)reasons.push('forecast_unavailable_or_changed');
         if(action==='CLOSE'&&(!running||!s.usable))reasons.push('observation_unavailable');
         if(!quoteReady)reasons.push('fresh_observed_quote_required');
@@ -67,13 +78,14 @@
         }
         const sizing=action==='BUY'||action==='BUY_MORE'?S.resolve(orderSizing,actual?q:null,limits?.recommendedCents):null;
         if(sizing){quantity=sizing.quantity||0;if(sizing.reason)reasons.push(sizing.reason);}
+        if(entry&&quantity<1)strength=null;
         if(limits&&!Object.values(limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99))reasons.push('limit_unavailable');
         const entryCost=held&&Number.isFinite(position.averageEntryCents)?quantity*position.averageEntryCents:null;
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
         const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&askReady&&exitFeeReserveCents!==null
-          ?quantity*(p*100-q.ask-2-exitFeeReserveCents):null;
+          ?quantity*entryNet:null;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const ratingLabel=entry?'Jev recommendation strength; model-selected side required; not win probability'
+        const ratingLabel=entry?'Entry EV heuristic; not Jev confidence or win probability; not empirically calibrated'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
         const proposal={...common,ratingLabel,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,

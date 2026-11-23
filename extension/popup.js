@@ -357,7 +357,7 @@ if (globalThis.chrome?.storage) {
   }
   function actionRatingText(proposal){
     const score=proposal?.strength==null?'unavailable':proposal.strength+'/10';
-    return ['BUY','BUY_MORE'].includes(proposal?.action)?`${score} Jev strength; entry minimum ${proposal.threshold}/10`:`${score} ${proposal?.action==='CLOSE'?'exit':'hold'}-value score`;
+    return ['BUY','BUY_MORE'].includes(proposal?.action)?`${score} entry EV heuristic; entry minimum ${proposal.threshold}/10; Jev strength is informational only`:`${score} ${proposal?.action==='CLOSE'?'exit':'hold'}-value score`;
   }
   function actionProposals(){
     if(!globalThis.Proposals)return null;
@@ -390,6 +390,11 @@ if (globalThis.chrome?.storage) {
     const running=math.costs?.runningCostPerRoundCents,settlement=math.costs?.settlementFeeCents;
     setText('mathTenRounds',`Ten-window conditional net: ${totals.join(' · ')}. One contract per entered window at identical price/probability; not realized results. Running cost ${cash(running?.value)} per window (${running?.status||'unknown'}), charged in all ten windows including skips; settlement fee ${cash(settlement?.value)} per contract (${settlement?.status||'unknown'}). Ten skipped windows: ${cash(math.skippedWindowProjection?.netAfterAllCostsCents)}.`);
   }
+  function entryValueText(p){
+    return p?.publicInputsReady===true&&p.quoteKind==='observed'&&Number.isSafeInteger(p.quantity)&&p.quantity>0&&Number.isFinite(p.entryTradingNetCents)
+      ?`${p.entryTradingNetCents>=0?'+':''}${(p.entryTradingNetCents/p.quantity).toFixed(2)}¢ per contract at current ask ${p.askCents}¢ after assumed trading fees (2¢ opening + ${p.exitFeeReserveCents}¢ exit). Operating expense excluded.`
+      :'Planning net at current ask unavailable.';
+  }
   function renderStrengthGauge(prefix,strength,ratingLabel){
     const value=Number.isInteger(strength)&&strength>=1&&strength<=10?strength:null,gauge=byId(prefix+'StrengthGauge');
     setText(prefix+'ActionStrength',value===null?'—':String(value));
@@ -409,7 +414,7 @@ if (globalThis.chrome?.storage) {
       const action=selectedIntent?.side===side?selectedIntent.action:options.some(p=>p.action==='HOLD')?'HOLD':'BUY';
       const p=options.find(value=>value.action===action)||options[0];
       renderStrengthGauge(prefix,p?.strength,p?.ratingLabel);
-      setText(prefix+'ActionName',p?.strength==null?'Current action estimate unavailable':`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'Jev entry strength':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
+      setText(prefix+'ActionName',p?.strength==null?'Current action estimate unavailable':`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
       if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
       const block=manualActionBlock(p);
@@ -417,12 +422,12 @@ if (globalThis.chrome?.storage) {
         :`${block?'Fill blocked · '+block.replaceAll('_',' '):'Fill eligible'} · ${actionRatingText(p)}.`);
       setText(prefix+'ActionReason',block?`${block.replaceAll('_',' ')}. ${actionRatingText(p)}. Ratings are not fill probabilities.`
         :p?.action==='CLOSE'?'Close uses verified available contracts and the current bid. Auto also requires current positive hold-versus-exit value; native fees must pass review.'
-          :p?`Eligible at your ${p.threshold}/10 entry strength threshold. ${p.quoteKind} quotes; hypothetical 2¢ fee and 3¢ margin. Actual fees unknown.`:'No fresh proposal.');
-      setText(prefix+'SignalMath',p?.strength==null?'Current recommendation strength and price edge unavailable.'
+          :p?`Eligible at your ${p.threshold}/10 entry EV threshold. ${p.quoteKind} quotes; actual fees must pass review.`:'No fresh proposal.');
+      setText(prefix+'SignalMath',['BUY','BUY_MORE'].includes(p?.action)?`${p.ratingLabel}. ${entryValueText(p)} Jev advisory strength ${p.recommendationStrength??'unavailable'}/10 is informational only; it does not gate entries. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Native fees must pass review.`:p?.strength==null?'Current recommendation strength and price edge unavailable.'
         :`${p.ratingLabel}. Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} ${['BUY','BUY_MORE'].includes(p.action)?'sets the entry score; a cheap quote cannot raise it':'does not set the exit-value score'}. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. Native fees must pass review.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
-        if(button){button.hidden=!proposal;button.disabled=manualActionBlock(proposal)!==null;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10`:actionName;}
+        if(button){button.hidden=!proposal;button.disabled=manualActionBlock(proposal)!==null;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10 ${['BUY','BUY_MORE'].includes(proposal.action)?'EV':''}`:actionName;}
       }
       if(state.liveSyncEnabled===true){
         const chosen=selectedIntent?.side===side&&selectedIntent.action===p?.action&&p?.eligible&&['ARMED','SYNCING'].includes(privateStatus.kind);
@@ -433,8 +438,8 @@ if (globalThis.chrome?.storage) {
         const label=p.action.replace('_',' ');
         setText('primarySignalLabel','Selected action');
         setText('recommendationTitle',p.action==='HOLD'?`HOLD ${side}`:p.eligible?`${label} ${side}`:`WAIT · ${label} ${side}`);
-        setText('signal',`${label} ${side} · ${p.mode==='CLOSE'?'sell limit':p.mode==='BUY'?'buy limit':'no order limit'} ${Number.isFinite(p.limits?.recommendedCents)?p.limits.recommendedCents+'¢':'—'} · ${p.mode==='BUY'?'Jev entry strength':p.mode==='CLOSE'?'exit value':'hold value'} ${p.strength??'unknown'}/10 · ${p.eligible?'fill eligible':'fill blocked; see action details'}`);
-        setText('strengthNumber',p.strength==null?'—':`${p.strength}/10`);
+        setText('signal',`${label} ${side} · ${p.mode==='CLOSE'?'sell limit':p.mode==='BUY'?'buy limit':'no order limit'} ${Number.isFinite(p.limits?.recommendedCents)?p.limits.recommendedCents+'¢':'—'} · ${p.mode==='BUY'?'entry EV heuristic':p.mode==='CLOSE'?'exit value':'hold value'} ${p.strength??'unknown'}/10 · ${p.eligible?'fill eligible':'fill blocked; see action details'}`);
+        setText('strengthNumber','Unrated');
       }
     }
     renderDecisionMath();
@@ -466,7 +471,7 @@ if (globalThis.chrome?.storage) {
       const detail=action==='BUY_MORE'?`Add ${q||'unverified'} contracts at ${money(limit)} each. Resulting exposure ${proposal?.resultingQuantity??'unknown'} contracts. Actual fees and total verified in review.`
         :action==='CLOSE'?`${q} available contracts. Gross proceeds ${money(Number.isFinite(limit)?q*limit:null)}. Estimated net profit/loss if filled: ${money(proposal?.netProfitCents)}. ${Number.isFinite(proposal?.netProfitCents)?'Verified cost basis and fees required.':'Entry basis or actual fees unavailable.'}`
         :`Estimated chance of this side winning: ${p===null?'unknown':(p*100).toFixed(1)+'%'}. Uncalibrated, as of ${providerStatus?.lastForecast?.inputAsOf||'unknown'}. Settlement payout if this side wins: ${money((position?.quantity||0)*100)}.`;
-      setText(id+'Values',detail);
+      setText(id+'Values',action==='BUY_MORE'?`${detail} ${entryValueText(proposal)}`:detail);
       const button=byId(id+'Select');if(button){button.disabled=block!==null;button.textContent=action==='HOLD'?'Hold':action==='CLOSE'?'Close & submit':'Buy more & submit';}
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
@@ -523,8 +528,9 @@ if (globalThis.chrome?.storage) {
     const rec = valid ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
     const researchEntryOpen=(!entryChange||entryChange.confirmed)&&PublicRecords.researchEntryAllowed(entryStatus,observation?.roundKey,{running:!!valid,now:Date.now()});
-    const entryCandidate=rec?.action?.startsWith('BUY ') && rec.strength>=7 && researchEntryOpen
-      && liveQuotes[proposedSide]?.askStatus==='fresh' ? proposedSide : null;
+    const entryProposal=valid?Object.values(actionProposals()?.sides||{}).flat().filter(p=>p.action==='BUY'&&p.eligible)
+      .sort((a,b)=>b.entryTradingNetCents/b.quantity-a.entryTradingNetCents/a.quantity)[0]:null;
+    const entryCandidate=entryProposal?.side||(!globalThis.Proposals&&rec?.action?.startsWith('BUY ')&&researchEntryOpen&&liveQuotes[proposedSide]?.askStatus==='fresh'?proposedSide:null);
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
     const side = issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
     const target = estimate?.targets?.[side];
@@ -546,8 +552,6 @@ if (globalThis.chrome?.storage) {
         else if (entryStatus?.state!=='none') states.push('entry state unknown');
         if (entryStatus?.hold!==false) states.push('entry held');
       }
-      if (estimate.strength===6) states.push('watch strength');
-      else if (estimate.strength<6) states.push('strength below watch');
       if (target?.observedAskCents==null) states.push('original ask missing');
       else if (target.freshAtInput===false) states.push('original side quote was stale');
       else if (target.maximumCents==null || target.observedAskCents>target.maximumCents) states.push('original ask above maximum');
@@ -598,7 +602,7 @@ if (globalThis.chrome?.storage) {
     const best=comparable.length===2 ? displayEstimate.targets.YES.scenarioNetEdgeCents===displayEstimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : displayEstimate.targets.YES.scenarioNetEdgeCents>displayEstimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
     setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(displayEstimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(displayEstimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
     setText('proposalLimit',entryCandidate?cents(estimate?.targets?.[entryCandidate]?.preferredCents):'—');
-    setText('strengthNumber', valid&&estimate ? `${estimate.strength}/10` : '—');
+    setText('strengthNumber','Unrated');
     const displayStates = issued ? states : ['historical only; not actionable',
       ...(displayEstimate?.roundKey!==observation?.roundKey?['previous round']:[]),
       ...(Date.now()>=Date.parse(displayEstimate?.expiresAt)?['expired']:[])];
@@ -638,7 +642,7 @@ if (globalThis.chrome?.storage) {
       :'No usable saved key reported. Forget can remove any saved copy. Remember is optional and off by default.');
     hydrateSettings();
     const recommendedSide = rec?.side || rec?.action?.split(' ')[1];
-    const recommendedTarget = estimate?.targets?.[recommendedSide]?.preferredCents;
+    const recommendedTarget = entryProposal?.limits?.recommendedCents??estimate?.targets?.[recommendedSide]?.preferredCents;
     const reasonLabels={ask_above_maximum:'the observed ask exceeds the maximum limit',better_scenario_other_side:'the other observed side has better estimated scenario value',
       missing_quotes:'a fresh observed quote is missing',model_wait:'Jev recommends waiting',no_positive_maximum:'no positive limit remains after the fee and margin scenario',
       incomplete:'current inputs are incomplete',strength_watch:'watch strength 6/10; entry requires at least 7/10',strength_below_watch:'strength is below the watch threshold',
@@ -652,7 +656,6 @@ if (globalThis.chrome?.storage) {
       :!status.usable?'current observations incomplete or stale'
       :rec?.action?.startsWith('BUY ')&&liveQuotes[proposedSide]?.askStatus!=='fresh'?'current observed quote exceeds 5s; waiting for a fresh reading'
       :!researchEntryOpen?'research entry is held or unknown'
-      :issued.strength<7?`strength ${issued.strength}/10; entry requires at least 7/10`
       :policyReasons.length?policyReasons.join('; ')
       :'Jev/policy recommends waiting; no eligible entry';
     setText('signal', pendingJevAction==='stop' ? 'Stopping Jev; no new requests from this panel.'
@@ -660,18 +663,18 @@ if (globalThis.chrome?.storage) {
       : stopRequested ? 'Stop not confirmed; new requests are blocked in this panel.'
       : findingMarket ? 'Finding current market; Jev is waiting for a verified current BTC window.'
       : entryCandidate
-      ? `${rec.action} · recommended target ${cents(recommendedTarget)} · ${rec.strength}/10`
+      ? `BUY ${entryCandidate} · recommended target ${cents(recommendedTarget)} · ${entryProposal?entryProposal.strength+'/10 entry EV heuristic':'Jev advisory only'}`
       : `WAIT · ${waitReason}`);
     setText('provider', providerStatus?.configured
       ? `Jev ~typesafe/jev-latest ${providerStatus.state} · key configured in companion RAM` : 'Provider not connected · no model prediction');
     const meter = document.getElementById('strengthMeter');
-    if (meter) { meter.hidden = !valid||!estimate; if (valid&&estimate) meter.value = estimate.strength; }
-    setText('strengthLabel',valid&&estimate ? `Current estimate strength ${estimate.strength}/10 · heuristic, not win probability` : 'Current strength unavailable; previous forecast details below.');
+    if (meter) meter.hidden = true;
+    setText('strengthLabel','Accuracy confidence: not established. Verified historical forecast accuracy is not integrated.');
     setText('entryGate',entryChange&&!entryChange.confirmed?'Research acknowledgement unconfirmed. Entry actions are blocked. Private position and order checks remain required.':entryStatus?.origin==='default'
       ?`Account state unknown. Research ${researchEntryOpen?'enabled for this running session':'waits for a current running session'}. Private position and order checks remain required.`
       :`Research acknowledgement: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Account position and orders still require private verification.`);
     setText('forecastDetails', displayForecast
-      ? `${!valid?'Historical only. ':''}Last issued uncalibrated pYES ${displayForecast.probabilityYes}; action confidence is separate. `
+      ? `${!valid?'Historical only. ':''}Jev advisory strength ${displayForecast.strength}/10 is informational only. Last issued uncalibrated pYES ${displayForecast.probabilityYes}; action confidence is separate. `
         + `Input asOf ${displayForecast.inputAsOf}; expires ${displayForecast.expiresAt}. `
         + `Forecast scenario: 2¢ fee + 3¢ margin. Actual order fees and your running-cost allowance are checked separately.` : 'No experimental outcome forecast issued.');
     setText('cadenceMode',companion?.observerConnection?.connected
@@ -815,8 +818,15 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action) {
+    if(action==='start'&&!workflowFresh()){
+      const runGeneration=workflowGeneration,providerToken=providerGeneration;await refreshWorkflow();
+      if(runGeneration!==workflowGeneration||providerToken!==providerGeneration)return;
+    }
     if(action==='start'&&(stopUnconfirmed||workflowStopUnconfirmed)){jevControlError='Stop is unconfirmed. Refresh status and retry the run Stop.';render();return;}
     if(action==='start'&&(sourceRecoveryWaiting()||workflowRecovering())){jevControlError='This run is recovering and resumes automatically.';render();return;}
+    if(action==='start'&&(!workflowFresh()||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain'
+      ||workflowStatus.automatic?.reason==='execution_uncertain')){jevControlError='Run status or native execution is unverified. Use Stop and reconcile before starting.';render();return;}
+    if(action==='start'&&workflowOwnsRun()&&workflowStatus.cycleLimit>0&&(workflowStatus.remainingCycles<=0||Date.now()>=Date.parse(workflowStatus.deadline))){jevControlError='Countdown complete. Stop the completed run before starting a new one.';render();return;}
     const incident=providerStatus?.safety?.state==='paused'?providerStatus.safety.incidentId:null;
     if(action==='start'&&incident&&!providerStatus.safety.resumeAvailable){jevControlError='Waiting for healthy inputs before Resume.';render();return;}
     if(action!=='start'&&globalThis.Proposals){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'jev_paused'};void privateRequest('PAUSE');}
@@ -837,6 +847,20 @@ if (globalThis.chrome?.storage) {
         if (generation!==providerGeneration) return;
         if (ready.enabled!==true) throw Error('observations did not start');
         state.enabled=true;
+      }
+      if(action==='start'&&!workflowOwnsRun()){
+        if(workflowBusy)return;
+        autoConfirmUntil=0;autoConfirmFingerprint=null;
+        await startWorkflow('manual',{...workflowPreferences(),mode:'manual',cycleLimit:5,countdownCycles:5});
+        if(generation===providerGeneration)await refreshCompanion();
+        return;
+      }
+      if(action==='stop'&&(workflowOwnsRun()||workflowBusy||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
+        await stopWorkflow();if(generation!==providerGeneration)return;
+        await refreshCompanion();if(generation!==providerGeneration)return;
+        stopUnconfirmed=workflowStopUnconfirmed||!providerOff(providerStatus);
+        if(stopUnconfirmed)jevControlError='Stop is unconfirmed. Refresh status and retry the run Stop.';
+        return;
       }
       const value = await providerPost('/provider/control',{action,commandId:commandId(),...(action==='start'&&incident?{acknowledgedIncidentId:incident}:{})});
       if (generation !== providerGeneration) return;
@@ -907,6 +931,16 @@ if (globalThis.chrome?.storage) {
     catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'status_unverified'};workflowCheckedAt=-Infinity;}}
     finally{workflowReadBusy=false;renderWorkflow();}
   }
+  const startupMessages={
+    private_state_unverified:'Matching account position and orders are unverified.',private_state_unknown:'Matching account position and orders are unknown.',
+    private_data_stale:'Private account verification is stale.',private_identity_unverified:'Private market identity is unverified.',
+    execution_uncertain:'Native order execution is uncertain. Reconcile the order before retrying.',order_pending:'An order is pending.',order_not_idle:'Native order state is not idle.',manual_edit:'The native form was edited.',
+    limits_required:'Automatic run limits are invalid or missing.',context_unavailable:'Automatic context transport is unavailable.',automatic_context_unavailable:'Automatic context transport is unavailable.',
+    context_read_stale:'Automatic context verification timed out.',live_inputs_unavailable:'Live inputs are unavailable.',forecast_unavailable_or_changed:'A current matching forecast is unavailable.',
+    fresh_observed_quotes_required:'Fresh actual executable quotes are required.',current_market_unverified:'The current market is unverified.',observation_session_changed:'The observation session changed.',
+    jev_or_safety_paused:'Jev or its source safety checks are paused.',analysis_session_inactive:'The analysis session is inactive.',session_unverified:'The analysis session is unverified.',
+    session_expired:'The analysis session expired.',round_expired:'The market round expired.',round_limit_unverified:'The cycle limit is unverified.',round_limit_reached:'The cycle limit was reached.',
+    previous_round_unresolved:'A previous market still requires reconciliation.',unknown_startup_blocker:'The startup blocker is unknown. No detailed receipt was retained.'};
   function renderWorkflow(){
     const known=workflowFresh(),preferences=workflowPreferences(),active=workflowOwnsRun(),recovering=workflowRecovering();
     const mode=workflowMode(),cycleLimit=active?workflowStatus.cycleLimit:preferences.cycleLimit;
@@ -919,14 +953,19 @@ if (globalThis.chrome?.storage) {
     hydrate('workflowCycles',active&&cycleLimit>0?cycleLimit:preferences.countdownCycles);
     if(byId('workflowCycleField'))byId('workflowCycleField').hidden=cycleLimit===0;
     if(byId('workflowCycles'))byId('workflowCycles').disabled=workflowBusy||active;
+    const rating=byId('autoSessionRating');
+    if(rating){rating.setAttribute('aria-label','Minimum entry EV score');for(const label of rating.labels||[])label.textContent='Minimum entry EV score';
+      const help=rating.closest?.('.field')?.querySelector?.('small');if(help)help.textContent='1 to 10. Entry EV heuristic at the current ask after assumed trading fees. 7 means at least 3¢ net per contract. Jev strength is informational. Auto closes use current positive exit value independently.';}
+    const blocker=known&&workflowStatus.state!=='running'&&(workflowStatus.startBlocker!=null||workflowStatus.reason==='automatic_not_ready')
+      ?Object.hasOwn(startupMessages,workflowStatus.startBlocker)?workflowStatus.startBlocker:'unknown_startup_blocker':null;
     const wait=workflowStatus.reason==='pending_next_cycle'||workflowStatus.automatic?.reason==='pending_next_cycle';
     const autoReason=mode==='auto'&&workflowStatus.automatic?.state==='armed'&&typeof workflowStatus.automatic.reason==='string'?workflowStatus.automatic.reason:null;
     const autoNote=autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
-    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
+    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
     setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
-    setText('workflowHelp',mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
+    setText('workflowHelp',blocker?recovering?'This run is recovering automatically; entry actions remain blocked.':workflowStatus.stopPending?'Stop confirmation is pending. Entry actions remain blocked.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.':mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
     setText('workflowStart',recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
     if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
@@ -957,7 +996,7 @@ if (globalThis.chrome?.storage) {
   }
   function describeLimits(limits,cycleLimit){
     return `spend up to $${(limits.maxSpendCents/100).toFixed(2)}, ${limits.maxContractsPerCycle} contract${limits.maxContractsPerCycle===1?'':'s'} per round, `
-      +`entry price at most ${limits.maxPriceCents}¢, minimum entry strength ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
+      +`entry price at most ${limits.maxPriceCents}¢, minimum entry EV score ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
   }
   function requestStart(){
     if(workflowBusy||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
@@ -971,9 +1010,9 @@ if (globalThis.chrome?.storage) {
     }
     autoConfirmUntil=0;autoConfirmFingerprint=null;return startWorkflow(mode);
   }
-  async function startWorkflow(mode=workflowMode()){
+  async function startWorkflow(mode=workflowMode(),requestedPreferences=null){
     if(workflowBusy||workflowRecovering()||!stateLoaded)return;
-    const preferences=workflowPreferences(),generation=++workflowGeneration;
+    const preferences=requestedPreferences||workflowPreferences(),generation=++workflowGeneration;
     workflowBusy=true;privateUiGeneration++;renderWorkflow();
     setText('workflowControlResult','Starting observations and Jev. Orders wait for verified current inputs.');
     try{
@@ -984,7 +1023,8 @@ if (globalThis.chrome?.storage) {
       if(value.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       await chrome.storage.local.set({workflowPreferences:{...preferences,mode},strengthThreshold:limits.minRating});
       for(const id of LIMIT_INPUTS)dirtyInputs.delete(id);
-      setText('workflowControlResult',value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
+      const startup=Object.hasOwn(startupMessages,value.startBlocker)?value.startBlocker:'unknown_startup_blocker';
+      setText('workflowControlResult',value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
     finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
   }
@@ -1245,7 +1285,7 @@ if (globalThis.chrome?.storage) {
     try{await chrome.storage.local.set({liveSyncEnabled:byId('liveSyncEnabled').checked===true,strengthThreshold:threshold});}
     catch(error){setText('liveSyncSettingsStatus',`Not saved: ${storageError(error)}.`);return;}
     dirtyInputs.delete('liveSyncEnabled');
-    setText('liveSyncSettingsStatus',`Saved. Live Sync uses minimum strength ${threshold}/10 from Run limits. Select a matching action to arm; prior selections are never restored.`);render();
+    setText('liveSyncSettingsStatus',`Saved. Live Sync uses minimum entry EV score ${threshold}/10 from Run limits. Select a matching action to arm; prior selections are never restored.`);render();
   });
   on('saveOrderSizing','click',async()=>{
     const mode=byId('sizingMode').value,manualContracts=Number(byId('manualContracts').value);

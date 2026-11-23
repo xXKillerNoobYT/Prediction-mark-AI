@@ -6,6 +6,10 @@
     'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
     'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain']);
+  const startBlockers=new Set(['limits_required','context_unavailable','automatic_context_unavailable','context_read_stale','live_inputs_unavailable',
+    'private_data_stale','private_identity_unverified','private_state_unknown','private_state_unverified','execution_uncertain','order_pending','order_not_idle','manual_edit',
+    'session_unverified','round_expired','session_expired','round_limit_unverified','round_limit_reached','observation_session_changed','current_market_unverified',
+    'jev_or_safety_paused','analysis_session_inactive','fresh_observed_quotes_required','forecast_unavailable_or_changed','previous_round_unresolved']);
   const transport=safety=>safety?.observerInstanceId?'instance:'+safety.observerInstanceId
     :safety?.observerGeneration?'generation:'+safety.observerGeneration:null;
   const providerOff=value=>value?.running===false&&value.requestInFlight===false
@@ -18,7 +22,7 @@
   function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
-    let acquisitionWaiting=false;
+    let acquisitionWaiting=false,startBlocker=null;
     let recoveryPending=false;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null;
     let planningCosts=null;
@@ -35,7 +39,7 @@
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
       if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
-    function status(){expire();return {state,mode,reason,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
+    function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
       deadline:deadline===null?null:new Date(deadline).toISOString(),limits:clone(limits),spentCents,automatic:automatic.status()};}
     function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
       recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline};}
@@ -55,6 +59,7 @@
       stopTask=task;task.finally(()=>{if(stopTask===task)stopTask=null;});return task;
     }
     function stop(next='stopped',why='user_stopped'){
+      if(why==='user_stopped')startBlocker=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
       const intent=stopIntent={next,why,attempts:0,actionsPaused:false};
@@ -96,7 +101,7 @@
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
-      state='starting';reason=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
+      state='starting';reason=null;startBlocker=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
       if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;transportProof=null;readRecovery=false;reservations.clear();}
       automatic.disarm('mode_changed');
       const valid=()=>token===generation;
@@ -126,7 +131,7 @@
                 if(mode!=='auto'||provider.estimateValidity?.forecastCurrent===true){
                   if(mode==='auto'){
                     const armed=await automatic.arm(limits);if(!valid()){automatic.disarm('start_superseded');return status();}
-                    if(armed.state!=='armed')return stop('paused','automatic_not_ready');
+                    if(armed.state!=='armed'){startBlocker=startBlockers.has(armed.reason)?armed.reason:'unknown_startup_blocker';return stop('paused','automatic_not_ready');}
                   }
                   if(!valid())return status();state='running';reason=null;return status();
                 }

@@ -50,9 +50,9 @@ test('shadow records a public would-prepare, never a real holding, and resting l
   const restart=f.reopen();assert.deepEqual(restart.status(T+1000),s);restart.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
   assert.equal(current(restart.status(T+1000)).entry.quantity,1);
 });
-test('no prospective backfill or actions while paused or with stale, missing or implied selected quotes, expired input or model WAIT',t=>{
+test('no prospective backfill or actions while paused or with stale, missing or implied selected quotes or expired input',t=>{
   const f=fixture(t);assert.equal(f.ledger.observe({...input(),jevRunning:false}).rounds.length,0);
-  const changes=[v=>v.forecast.modelAction='WAIT',v=>v.forecast.expiresAt=iso(T),v=>v.spot.lastSourceUpdateAt=iso(T-5000),
+  const changes=[v=>v.forecast.modelAction='INVALID',v=>v.forecast.expiresAt=iso(T),v=>v.spot.lastSourceUpdateAt=iso(T-5000),
     v=>{v.observation.pairs=v.observation.pairs.filter(q=>q.side!=='YES');},v=>quoteAt(v,'YES',T-5000),v=>quoteAt(v,'YES',T+1),
     v=>v.observation.pairs.find(q=>q.side==='YES').ask=null,v=>v.observation.pairs[0].provenance='implied'];
   for(const change of changes){const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-shadow-invalid-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
@@ -243,4 +243,25 @@ test('running cost freezes per round, changes prospectively, and missing quarter
   assert.equal(current(s).policy.runningCostPerRoundCents,5);assert.equal(current(s).policy.runningCostEstimate.source,'previous-three-completed-rounds');
   assert.equal(s.rounds[1].policy.runningCostPerRoundCents,2);assert.equal(s.rounds[1].policy.runningCostEstimate.source,'user-baseline-per-round');
   assert.equal(s.metrics.runningCostCents,4);assert.deepEqual(f.reopen().status(next),s);
+});
+
+
+test('VR2 compatibility reopens immutable v1 records and starts a distinct v2 cohort without replaying old selection',t=>{
+  const {execFileSync}=require('node:child_process'),{createRequire}=require('node:module');
+  const load=(file,overrides={})=>{const module={exports:{}},local=createRequire(path.resolve(__dirname,'..',file));
+    const source=execFileSync('git',['show','ac30fe7b2329db5a4e138777f11ddc8ecd6801f4:'+file],{cwd:path.resolve(__dirname,'..'),encoding:'utf8'});
+    new Function('require','module','exports',source)(name=>overrides[name]||local(name),module,module.exports);return module.exports;};
+  const legacyAuto=load('extension/auto-policy.js'),legacy=load('companion/shadow-ledger.cjs',{'../extension/auto-policy.js':legacyAuto});
+  const f=fixture(t),old=legacy.createShadowLedger({filePath:f.filePath,now:()=>T});
+  const before=old.observe(input()),saved=fs.readFileSync(f.filePath,'utf8');assert.equal(current(before).entry.strength,8);
+  const reopened=f.reopen();assert.equal(reopened.status(T).status,'recording');assert.deepEqual(reopened.status(T),before);
+  const pausedAt=T+Q,paused=reopened.observe({...input(pausedAt),jevRunning:false,observerRunning:false},pausedAt);
+  assert.equal(fs.readFileSync(f.filePath,'utf8'),saved);assert.equal(paused.policy.id,'price-aware-action-v1');
+  assert.deepEqual([...new Set(paused.rounds.map(r=>r.policy.id))],['price-aware-action-v1']);
+  const nextAt=pausedAt+1000,next=reopened.observe(input(nextAt),nextAt);assert.equal(next.status,'recording');assert.equal(next.policy.id,'ev-entry-action-v2');
+  assert.equal(next.policy.version,1);assert.notEqual(current(next).cohortId,current(before).cohortId);assert.equal(current(next).entry.strength,10);
+  assert.equal(fs.readFileSync(f.filePath,'utf8').startsWith(saved),true);assert.equal(current(before).policy.id,'price-aware-action-v1');
+  f.setNow(nextAt);assert.deepEqual(f.reopen().status(nextAt),next);
+  const future=path.join(path.dirname(f.filePath),'future.shadow.jsonl');fs.writeFileSync(future,saved.replaceAll('price-aware-action-v1','unknown-future-policy'));
+  assert.equal(createShadowLedger({filePath:future,now:()=>T}).status(T).reason,'archive_unavailable');
 });

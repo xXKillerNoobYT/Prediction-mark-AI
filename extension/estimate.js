@@ -112,7 +112,7 @@
       marginCents:MARGIN_CENTS,tickCents:1,policy:'passive-whole-cent-v1',
       conditionalMaximumCents:Object.freeze(conditionalMaximumCents),targets:Object.freeze(targets)});
   }
-  const api = {buildEstimate,sideMaximumCents,quoteScenarios};
+  const api = {buildEstimate,sideMaximumCents,quoteScenarios,probabilityRatio};
   if (typeof module !== 'undefined') module.exports = api;
   root.Estimates = api;
 })(globalThis);
