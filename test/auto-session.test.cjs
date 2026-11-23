@@ -622,3 +622,13 @@ test('the real order controller cancels a resting order, including a retry after
   assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'order_canceled');assert.deepEqual(f.issues,[]);
   assert.equal(f.engine.status().cycle.entryAttempted,false);
 });
+
+test('a native submitting row stops the run while an ordinary resting order only waits',async()=>{
+  const waiting=withClock(fixture());await waiting.engine.arm(LIMITS);
+  waiting.context.privateReply.snapshot.orders.pendingEntryQuantity=1;await waiting.engine.tick();
+  assert.equal(waiting.engine.status().state,'armed');assert.equal(waiting.engine.status().reason,'order_pending');assert.equal(waiting.prepares().length,0);
+  const submitting=withClock(fixture());await submitting.engine.arm(LIMITS);
+  submitting.context.privateReply.snapshot.orders.submissionPendingQuantity=1;await submitting.engine.tick();
+  assert.equal(submitting.engine.status().state,'paused');assert.equal(submitting.engine.status().reason,'execution_uncertain');
+  assert.equal(submitting.prepares().length,0);
+});
