@@ -99,7 +99,8 @@ test('pending entry is not ownership and pending or unknown orders block another
     assert.equal(p.position.state,'none');assert.equal(p.sides.YES[0].eligible,false);
   }
   const f=fixture();f.privateContext.orders.filledEntryQuantity=1;
-  assert.equal(Proposals.build(f,T).sides.YES[0].eligible,true);
+  const blocked=Proposals.build(f,T).sides.YES[0];
+  assert.equal(blocked.eligible,false);assert.ok(blocked.reasons.includes('order_exposure_unknown'));
 });
 test('held-side actions independently rate Buy more Hold Close; reservations limit close and never erase owned quantity',()=>{
   const f=fixture();f.forecast.probabilityYes=.1;
@@ -148,8 +149,39 @@ test('manual close remains available without Jev while actual and hypothetical p
 test('a confirmed holding permits one-contract Buy more without reusing a previous submit',()=>{
   const f=fixture();f.entry={state:'filled',hold:false};f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   f.privateContext.orders.filledEntryQuantity=2;
+  f.privateContext.orders.items=[{id:'held-entry',action:'BUY',side:'YES',roundKey:f.observation.roundKey,quantity:2,filledQuantity:2,status:'FILLED'}];
   const p=Proposals.build(f,T).sides.YES.find(p=>p.action==='BUY_MORE');
   assert.equal(p.eligible,true);assert.equal(p.quantity,1);assert.equal(p.resultingQuantity,3);
+});
+
+for(const side of ['YES','NO'])test(`${side} proposal blocks a confirmed opposite fill while the position panel is flat`,()=>{
+  const f=fixture(),opposite=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.8:.1;
+  Object.assign(f.privateContext.orders,{filledEntryQuantity:1,items:[{id:'opposite-fill',action:'BUY',side:opposite,
+    roundKey:f.observation.roundKey,quantity:1,filledQuantity:1,remainingQuantity:0,status:'FILLED'}]});
+  const model=Proposals.build(f,T),proposal=model.sides[side].find(p=>p.action==='BUY');
+  assert.equal(proposal.eligible,false);assert.ok(proposal.reasons.includes('opposite_entry_fill_unresolved'));
+  assert.equal(model.position.state,'none');
+});
+
+for(const side of ['YES','NO'])test(`${side} proposal permits a flat position only after matching confirmed close quantities`,()=>{
+  const f=fixture(),opposite=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.8:.1;
+  Object.assign(f.privateContext.orders,{filledEntryQuantity:2,filledCloseQuantity:2,items:[
+    {id:'prior-entry',action:'BUY',side:opposite,roundKey:f.observation.roundKey,quantity:2,filledQuantity:2,status:'FILLED'},
+    {id:'prior-close',action:'CLOSE',side:opposite,roundKey:f.observation.roundKey,quantity:3,filledQuantity:2,status:'CANCELED'}]});
+  const proposal=()=>Proposals.build(f,T).sides[side].find(p=>p.action==='BUY');
+  assert.equal(proposal().eligible,true);
+  f.privateContext.orders.items[1].filledQuantity=1;f.privateContext.orders.filledCloseQuantity=1;
+  assert.equal(proposal().eligible,false);assert.ok(proposal().reasons.includes('opposite_entry_fill_unresolved'));
+  f.privateContext.orders.items[1].filledQuantity=2;f.privateContext.orders.filledCloseQuantity=2;
+  f.privateContext.orders.items[1].roundKey='other';assert.equal(proposal().eligible,false);
+});
+
+test('unresolved opposite order evidence does not hide a verified held-side close',()=>{
+  const f=fixture();f.forecast=null;f.jevRunning=false;f.privateContext.binding.mode='CLOSE';
+  f.privateContext.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  Object.assign(f.privateContext.orders,{filledEntryQuantity:1,items:[{id:'other-fill',action:'BUY',side:'NO',roundKey:f.observation.roundKey,
+    quantity:1,filledQuantity:1,status:'FILLED'}]});
+  const close=Proposals.build(f,T).sides.YES.find(p=>p.action==='CLOSE');assert.equal(close.eligible,true);assert.equal(close.quantity,1);
 });
 test('Live Sync defaults off, fills initial zero only after explicit arm, and repeats identical updates without another write',()=>{
   const r=rig();assert.equal(r.machine.arm(r.proposal).kind,'OFF');assert.equal(r.writes(),0);

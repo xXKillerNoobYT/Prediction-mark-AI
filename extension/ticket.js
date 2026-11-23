@@ -9,7 +9,21 @@
   const all=(node,selector)=>Array.from(node.querySelectorAll(selector)).filter(visible);
   const count=value=>/^\d+$/.test(normalized(value))?Number(value):null;
   const contractTitle=value=>normalized(value).replace(/^BTC 15 min(?: ·)? /,'BTC 15 min · ');
-  function cents(value){const m=/^(\$)?(\d+(?:\.\d+)?)(¢)?$/.exec(normalized(value));return m&&(m[1]||m[3])?Number(m[2])*(m[1]?100:1):null;}
+  function decimalText(value,shift=0){
+    const [whole,fraction='']=value.split('.'),digits=whole+fraction,point=whole.length+shift;
+    const left=(point>0?digits.padEnd(point,'0').slice(0,point):'0').replace(/^0+(?=\d)/,'');
+    const right=(point<0?'0'.repeat(-point)+digits:digits.slice(Math.max(0,point))).replace(/0+$/,'');
+    return left+(right?'.'+right:'');
+  }
+  function cents(value,unit=null){
+    const m=/^(\$)?(\d+(?:\.\d+)?)(¢)?$/.exec(normalized(value));if(!m||m[1]&&m[3])return null;
+    const explicit=m[1]?'dollars':m[3]?'cents':null,currency=explicit||unit;
+    if(!['dollars','cents'].includes(currency)||explicit&&unit&&explicit!==unit)return null;
+    const canonical=decimalText(m[2],currency==='dollars'?2:0),amount=Number(canonical);
+    if(!Number.isFinite(amount)||amount>Number.MAX_SAFE_INTEGER)return null;
+    const [coefficient,exponent='0']=String(amount).split('e');
+    return decimalText(coefficient,Number(exponent))===canonical?amount:null;
+  }
   function create({document,location,documentId,readPublic,now=Date.now}) {
     let nodeId=0,writing=false,fields=null,reviewOwnership=null;const nodes=new WeakMap(),accountHistory=new Map();
     const id=node=>{if(!nodes.has(node))nodes.set(node,++nodeId);return nodes.get(node);};
@@ -225,7 +239,7 @@
       if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason}};
       const c=unique[0],q=normalized(c.quantity.value),priceValue=normalized(c.price.value);
       const ticket={verified:!c.reason,reason:c.reason,stage:c.stage,quantity:q===''?null:count(q),
-        limitCents:priceValue===''?null:/[¢$]/.test(priceValue)?cents(priceValue):Number(priceValue)*(c.unit==='dollars'?100:1),available:c.available,
+        limitCents:priceValue===''?null:cents(priceValue,c.unit),available:c.available,
         feesCents:cents(value(c.scope,['Fees','Estimated fees']))};
       const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
         side:c.side,mode:c.mode,threshold:env.strengthThreshold||7,contractFingerprint:empty.contractFingerprint,mappingId:[id(c.quantity),id(c.price),c.unit,selected(c.scope,'Buy in'),selected(c.scope,'Time in force')].join('|')};

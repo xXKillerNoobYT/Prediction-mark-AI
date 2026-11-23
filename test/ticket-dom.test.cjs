@@ -98,3 +98,88 @@ for(const shape of ['div-heading','generic-row','wrong-target','multiple-rows','
     else assert.equal(result.state,'unknown');
   }finally{await browser.close();}
 });
+
+async function decimalTicketScenario(mode){
+  const browser=await chromium.launch({headless:true});
+  try{
+    const page=await browser.newPage();await page.route('**/*',route=>route.abort());
+    await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
+    for(const file of ['market.js','public-records.js','order-sizing.js','ticket.js','order-controller.js'])
+      await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
+    return await page.evaluate(async mode=>{
+      const time=Date.parse('2026-11-14T23:34:00Z'),at=new Date(time).toISOString(),title=document.querySelector('h1').textContent;
+      const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+      const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
+      const observation=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:at,
+        sourceHealth:health,acquisition:{generation:'fixture',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+        pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:32,ask:33}]});
+      const env={enabled:true,observation,spot,collectorCommandId:1},form=document.querySelector('form'),price=document.querySelector('#limit');
+      const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'decimal-fixture',readPublic:()=>env,now:()=>time});
+      let finalClicks=0;
+      const addReview=()=>{
+        form.insertAdjacentHTML('beforeend','<h3>Review order</h3><dl><dt>Side</dt><dd>Yes</dd><dt>Action</dt><dd>Buy</dd><dt>Contracts</dt><dd>1</dd><dt>Limit price</dt><dd id="decimal-review-price">$0.29</dd><dt>Fees</dt><dd id="decimal-review-fees">$0.02</dd><dt>Time in force</dt><dd>Good till date</dd><dt>Expiration</dt><dd>November 14, 2026 6:45 PM EST</dd></dl><button type="button" id="decimal-submit">Submit order</button>');
+        document.querySelector('#decimal-submit').addEventListener('click',()=>finalClicks++);
+      };
+      if(mode==='native-preparation'){
+        price.value='$0.32';document.querySelector('#review').addEventListener('click',addReview);
+        const before=adapter.readAccount(1),controller=OrderController.create({adapter,now:()=>time});
+        const proposal={...before.binding,action:'BUY',mode:'BUY',side:'YES',quantity:1,eligible:true,expiresAt:new Date(time+30000).toISOString(),
+          limits:{minimumCents:20,recommendedCents:29,maximumCents:40}};
+        const result=await controller.prepare(proposal,1),review=adapter.readReview(1,'BUY'),written=price.value;
+        controller.pause();if(result.review)await controller.submit(result.review.id,1);
+        return {result,review,written,finalClicks,afterPause:controller.status()};
+      }
+      document.querySelector('#quantity').value='1';addReview();
+      document.querySelector('#positions').innerHTML=`<h2>Your positions</h2><article><a href="${observation.sourceUrl}">Position</a><div>$100.00 or above</div><dl><dt>Contract</dt><dd>${title}</dd><dt>Side</dt><dd>Yes</dd><dt>Contracts</dt><dd>1</dd><dt>Average price</dt><dd id="decimal-average">$0.29</dd><dt>Entry fees</dt><dd id="decimal-entry-fees">$0.02</dd></dl></article>`;
+      document.querySelector('#orders').innerHTML=`<h2>Your orders</h2><article><a href="${observation.sourceUrl}">Order</a><div>$100.00 or above</div><dl><dt>Contract</dt><dd>${title}</dd><dt>Order ID</dt><dd>decimal-order</dd><dt>Side</dt><dd>Yes</dd><dt>Action</dt><dd>Buy</dd><dt>Status</dt><dd>Filled</dd><dt>Contracts</dt><dd>1</dd><dt>Limit price</dt><dd id="decimal-order-price">$0.29</dd></dl></article>`;
+      const readValues=(input,explicit,unit)=>{
+        price.value=input;price.placeholder=unit==='dollars'?'$0.01':unit==='cents'?'1¢':'';
+        for(const id of ['decimal-review-price','decimal-review-fees','decimal-average','decimal-entry-fees','decimal-order-price'])document.getElementById(id).textContent=explicit;
+        const account=adapter.read(1),review=adapter.readReview(1,'BUY');
+        return {ticket:account.ticket.limitCents,review:review.limitCents,fees:review.feesCents,average:account.position.averageEntryCents,
+          entryFees:account.position.entryFeesCents,receipt:account.orders.items?.[0]?.limitCents,reviewVerified:review.verified,ticketVerified:account.ticket.verified};
+      };
+      if(mode==='integer-dollar-levels'){
+        const mismatches=[];let checked=0;
+        for(const bare of [false,true])for(let n=1;n<100;n++){
+          const dollars=(n/100).toFixed(2),actual=readValues(bare?dollars:'$'+dollars,'$'+dollars,bare?'dollars':null);checked++;
+          if(!actual.ticketVerified||!actual.reviewVerified||['ticket','review','fees','average','entryFees','receipt'].some(key=>actual[key]!==n))
+            mismatches.push({bare,expected:n,actual});
+        }
+        return {checked,mismatches,finalClicks};
+      }
+      const positives=[['$0.291','$0.291',null,29.1],['29.1¢','29.1¢',null,29.1],['29¢','29¢',null,29],['0.291','$0.291','dollars',29.1],
+        ['29.1','29.1¢','cents',29.1],['$0.000000001','$0.000000001',null,.0000001],['$000.2900','$000.2900',null,29]];
+      const positiveResults=positives.map(([input,explicit,unit,expected])=>({input,expected,actual:readValues(input,explicit,unit)}));
+      const invalid=['$0.29¢','$0.290000000000000001','29.0000000000000001¢','$90071992547409.93','$1e-2','1e-2','Infinity','NaN','0x10',
+        '29.','.29','-0.29','$-0.29','$0,29','29¢$','29 ¢','$ 0.29'];
+      const invalidResults=invalid.map(input=>({input,actual:readValues(input,input,'dollars')}));
+      price.value='$0.29';price.placeholder='29¢';const ambiguous=adapter.read(1).ticket;
+      price.value='0.29';price.placeholder='';const unitMissing=adapter.read(1).ticket;
+      return {positiveResults,invalidResults,ambiguous,unitMissing,finalClicks};
+    },mode);
+  }finally{await browser.close();}
+}
+
+test('all 99 dollar cent levels remain exact in native ticket review receipt and position parsing',{skip:!chromium},async()=>{
+  const result=await decimalTicketScenario('integer-dollar-levels');assert.equal(result.checked,198);assert.deepEqual(result.mismatches,[]);assert.equal(result.finalClicks,0);
+});
+test('fractional cents stay fractional and ambiguous malformed or lossy amounts remain unverified',{skip:!chromium},async()=>{
+  const result=await decimalTicketScenario('fractional-and-invalid');
+  for(const {input,expected,actual} of result.positiveResults){
+    assert.equal(actual.ticketVerified,true,input);
+    for(const key of ['ticket','review','fees','average','entryFees','receipt'])assert.equal(actual[key],expected,input+' '+key);
+    assert.equal(actual.reviewVerified,Number.isInteger(expected),input+' review');
+  }
+  for(const {input,actual} of result.invalidResults){
+    for(const key of ['ticket','review','fees','average','entryFees','receipt'])assert.equal(actual[key],null,input+' '+key);
+    assert.equal(actual.reviewVerified,false,input);
+  }
+  assert.equal(result.ambiguous.verified,false);assert.equal(result.ambiguous.reason,'limit_price_unit');assert.equal(result.finalClicks,0);
+  assert.equal(result.unitMissing.verified,false);assert.equal(result.unitMissing.reason,'limit_price_unit');assert.equal(result.unitMissing.limitCents,null);
+});
+test('native dollar preparation verifies exactly 29 cents and Stop prevents submission',{skip:!chromium},async()=>{
+  const result=await decimalTicketScenario('native-preparation');assert.equal(result.result.kind,'REVIEW_READY');
+  assert.equal(result.review.verified,true);assert.equal(result.review.limitCents,29);assert.equal(result.review.feesCents,2);
+  assert.equal(result.written,'$0.29');assert.equal(result.afterPause.kind,'PAUSED');assert.equal(result.finalClicks,0);
+});

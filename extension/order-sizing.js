@@ -45,7 +45,28 @@
     if(!Number.isFinite(total)||total<0)return 'actual_total_unverified';
     return policy.mode==='auto'&&total>policy.autoBudgetCents?'review_total_exceeds_budget':null;
   }
-  const api={normalize,fingerprint,resolve,validateProposal,reviewError};
+  function entryExposureProblem(orders,side,roundKey){
+    const unknown='order_exposure_unknown',filled={BUY:{YES:0,NO:0},CLOSE:{YES:0,NO:0}},ids=new Set();
+    if(orders?.state!=='known'||!['YES','NO'].includes(side)||typeof roundKey!=='string'||!roundKey
+      ||!['filledEntryQuantity','filledCloseQuantity'].every(key=>Number.isSafeInteger(orders[key])&&orders[key]>=0)
+      ||orders.items!==undefined&&!Array.isArray(orders.items))return unknown;
+    for(const item of orders.items||[]){
+      if(!item||!Number.isSafeInteger(item.quantity)||item.quantity<1||!Number.isSafeInteger(item.filledQuantity)
+        ||item.filledQuantity<0||item.filledQuantity>item.quantity
+        ||!['SUBMITTING','PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.status)
+        ||['FILLED','SETTLED'].includes(item.status)&&item.filledQuantity!==item.quantity)return unknown;
+      if(!item.filledQuantity)continue;
+      if(!['BUY','CLOSE'].includes(item.action)||!['YES','NO'].includes(item.side)||item.roundKey!==roundKey)return unknown;
+      if(item.id!==undefined&&item.id!==null){if(typeof item.id!=='string'||!item.id||ids.has(item.id))return unknown;ids.add(item.id);}
+      filled[item.action][item.side]+=item.filledQuantity;
+      if(!Number.isSafeInteger(filled[item.action][item.side]))return unknown;
+    }
+    if(filled.BUY.YES+filled.BUY.NO!==orders.filledEntryQuantity||filled.CLOSE.YES+filled.CLOSE.NO!==orders.filledCloseQuantity
+      ||['YES','NO'].some(value=>filled.CLOSE[value]>filled.BUY[value]))return unknown;
+    const opposite=side==='YES'?'NO':'YES';
+    return filled.BUY[opposite]>filled.CLOSE[opposite]?'opposite_entry_fill_unresolved':null;
+  }
+  const api={normalize,fingerprint,resolve,validateProposal,reviewError,entryExposureProblem};
   if(typeof module!=='undefined')module.exports=api;
   root.OrderSizing=api;
 })(globalThis);

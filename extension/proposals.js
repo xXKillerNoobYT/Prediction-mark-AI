@@ -2,6 +2,7 @@
   'use strict';
   const P=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
   const A=typeof module!=='undefined'?require('./auto-policy.js'):root.AutoPolicy;
+  const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
   function build(args,now=Date.now()){
     const {observation,privateContext,collectorCommandId,tabId,entry}=args;
     const contractFingerprint=P.contractFingerprint(observation),position=privateContext?.position,orders=privateContext?.orders;
@@ -24,6 +25,7 @@
       if(!knownPosition)reasons.push('position_state_unknown');
       if(action==='BUY'||action==='BUY_MORE'){
         if(knownOrders&&(orders.pendingEntryQuantity>0||orders.pendingCloseQuantity>0))reasons.push('order_pending');
+        if(knownOrders){const exposure=S.entryExposureProblem(orders,side,observation.roundKey);if(exposure)reasons.push(exposure);}
         if(!P.researchEntryAllowed(entry,observation?.roundKey,{running:args.running===true&&(args.jevRunning??args.running)===true,allowReported:true,now}))reasons.push('research_entry_held');
       }
       const fee=privateContext?.ticket?.verified&&privateContext.binding?.side===side&&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY')
