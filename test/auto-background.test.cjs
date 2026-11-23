@@ -6,6 +6,7 @@ const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
 function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
+  let tabReadHook=null,nativeReplyHook=null;
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
   const state={enabled:true,jevRunning:true,safetyState:'healthy',eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observationBinding:{...binding,eventTabId:1},
@@ -35,8 +36,9 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   }
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
   const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
-    tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl};},
+    tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
+      if(nativeReplyHook){const value=await nativeReplyHook(m);if(value!==undefined)return value;}
       if(respond?.(m,{account,setOrder:value=>order=value,now:()=>now}))return reply();
       if(m.event==='PREPARE')order={kind:'REVIEW_READY',review:{id:'review',verified:true,binding,action:p.action,side:p.side,quantity:1,
         limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff',preparedAt:iso(now)}};
@@ -90,8 +92,76 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       provider.analysisSession.elapsedWindows=2;provider.runningCostEstimate={status:'assumed',value:2,roundStart:iso(now),asOf:iso(now)};
       Object.assign(p,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(now),expiresAt:iso(now+15000)});},
     retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,fresh:()=>liveUsable=true,
-    tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context)};
+    tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context),tabRead:fn=>tabReadHook=fn,nativeReply:fn=>nativeReplyHook=fn,
+    invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context)};
 }
+
+const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
+const cancelAck=()=>({status:{kind:'OFF',reason:'request_timeout',generation:3},order:{kind:'PAUSED',reason:'request_timeout'}});
+const runOptions=r=>({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:{...r.limits,roundLimit:3},requireStopped:true});
+function autoThree(){const r=rig({workflowWrites:true});r.provider.running=false;r.provider.state='configured_stopped';r.provider.settings.intervalSeconds=30;
+  r.provider.analysisSession.limit=3;r.provider.analysisSession.deadline=iso(Date.parse(r.provider.analysisSession.anchorStart)+3*900000);return r;}
+
+test('owned prediction hub relays only nonfinancial PAUSE and OFF while every other private command stays event-only',async()=>{
+  for(const event of ['PAUSE','OFF','READ','ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT','CANCEL']){
+    const r=rig();r.tabRead(()=>({url:'https://robinhood.com/prediction-markets?source=fixture'}));
+    r.nativeReply(m=>m.event==='OFF'?{status:{kind:'OFF',reason:'disabled',generation:2},order:{kind:'PAUSED',reason:'user_pause'}}:undefined);
+    const reply=await r.invoke({type:'privateTicket',event,expiresAt:T+2000});
+    if(['PAUSE','OFF'].includes(event)){assert.equal(r.events.filter(m=>m.event===event).length,1);assert.equal(reply.status.kind,'OFF');}
+    else{assert.equal(reply.status.reason,'owned_event_tab_changed');assert.equal(r.events.length,0,event);}
+  }
+  for(const url of ['https://robinhood.com/crypto/BTC','https://robinhood.com/prediction-markets-other','https://example.com/prediction-markets']){
+    const r=rig();r.tabRead(()=>({url}));const reply=await r.invoke({type:'privateTicket',event:'PAUSE',expiresAt:T+2000});
+    assert.equal(reply.status.reason,'owned_event_tab_changed');assert.equal(r.events.length,0);
+  }
+});
+
+test('PAUSE uses the existing two-second caller budget at exact dispatch boundaries without widening READ',async()=>{
+  for(const delay of [0,999,1000,1999,2000]){
+    const r=rig();r.tabRead(()=>{r.advance(delay);});r.nativeReply(m=>m.event==='CANCEL'?cancelAck():undefined);
+    const result=await r.invoke({type:'privateTicket',event:'PAUSE',expiresAt:T+2000});
+    assert.equal(r.events.some(m=>m.event==='PAUSE'),delay<2000,String(delay));
+    assert.equal(result.status.reason,delay<2000?'user_pause':'request_timeout',String(delay));
+  }
+  for(const [event,delay,lifetime] of [['READ',1000,2000],['PAUSE',500,500]]){
+    const r=rig();r.tabRead(()=>{r.advance(delay);});r.nativeReply(m=>m.event==='CANCEL'?cancelAck():undefined);
+    const result=await r.invoke({type:'privateTicket',event,expiresAt:T+lifetime});
+    assert.equal(result.status.reason,'request_timeout');assert.equal(r.events.some(m=>m.event===event),false);
+  }
+});
+
+test('PAUSE receipt uses only the remaining caller budget and a late acknowledgment cannot replace timeout',async()=>{
+  const r=rig();let release;const gate=new Promise(resolve=>release=resolve);r.tabRead(()=>{r.advance(1999);});
+  r.nativeReply(async m=>{if(m.event==='PAUSE'){await gate;return pauseAck();}if(m.event==='CANCEL')return cancelAck();});
+  const result=await r.invoke({type:'privateTicket',event:'PAUSE',expiresAt:T+2000});
+  assert.equal(r.events.some(m=>m.event==='PAUSE'),true);assert.equal(result.status.reason,'request_timeout');
+  release();await new Promise(setImmediate);assert.equal(result.status.reason,'request_timeout');
+  assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('Stop and role changes revoke a pending native pause without starting Auto on its late acknowledgment',async()=>{
+  const r=autoThree();let release,reached;const gate=new Promise(resolve=>release=resolve),entered=new Promise(resolve=>reached=resolve);let pauses=0;
+  r.nativeReply(async m=>{if(m.event==='PAUSE'&&++pauses===1){reached();await gate;return pauseAck();}if(m.event==='CANCEL')return cancelAck();});
+  const starting=r.invoke(runOptions(r));await entered;const stopped=await r.invoke({type:'WORKFLOW_STOP'});assert.equal(stopped.state,'stopped');
+  release();assert.equal((await starting).state,'stopped');assert.equal(r.status().state,'disarmed');assert.equal(r.writes.some(v=>v.body.action==='start'),false);
+  const role=rig();let finish,ready;const held=new Promise(resolve=>finish=resolve),seen=new Promise(resolve=>ready=resolve);
+  role.nativeReply(async m=>{if(m.event==='PAUSE'){ready();await held;return pauseAck();}});
+  const pending=role.invoke({type:'privateTicket',event:'PAUSE',expiresAt:T+2000});await seen;
+  role.invalidateRole();finish();
+  assert.equal((await pending).status.reason,'observer_tab_changed');
+});
+
+test('ordinary Auto three starts after a slower affirmative pause but explicit uncertain orders still block',async()=>{
+  const r=autoThree();let first=true;r.tabRead(()=>{if(first){first=false;r.advance(1000);}});
+  const started=await r.invoke(runOptions(r));assert.equal(started.state,'running');assert.equal(started.cycleLimit,3);
+  assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);assert.equal(r.status().state,'armed');
+  assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  for(const kind of ['UNKNOWN','SUBMITTING']){
+    const blocked=autoThree();blocked.pauseReply({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind,reason:'user_pause',paused:true}});
+    const value=await blocked.invoke(runOptions(blocked));assert.equal(value.reason,'stop_unconfirmed');assert.equal(value.stopPending,true);
+    assert.equal(blocked.writes.some(v=>v.body.action==='start'),false);assert.equal(blocked.status().state,'disarmed');
+  }
+});
 test('trusted explicit arm reads separate current entry gate and background ticks use one verified commit',async()=>{
   const r=rig();const ready=await r.invoke({type:'AUTO_STATUS'});assert.equal(ready.canArm,true);
   assert.equal(r.events.filter(x=>x.event!=='READ').length,0);
