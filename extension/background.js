@@ -891,10 +891,10 @@ connectObserver();
 function requestPrivate(message){
   message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
   return new Promise(reply=>{
-    const preparing=['PREPARE','PREPARE_CANCEL'].includes(message.event),manual=['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event);
+    const preparing=['PREPARE','PREPARE_CANCEL'].includes(message.event),manual=['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event),pausing=['PAUSE','OFF'].includes(message.event);
     const record={commandId:message.commandId,tabId:null,entryAuthority:message.entryAuthority||message.proposal?.entryAuthority,
       entry:entryAction(message.proposal)&&['ARM','UPDATE','PREPARE'].includes(message.event)
-        ||['ARM','UPDATE'].includes(message.event)&&message.proposal?.mode==='BUY',expiresAt:Math.min(Date.now()+(preparing?8000:manual?2000:1000),Number.isFinite(message.expiresAt)?message.expiresAt:Infinity)};
+        ||['ARM','UPDATE'].includes(message.event)&&message.proposal?.mode==='BUY',expiresAt:Math.min(Date.now()+(preparing?8000:manual||pausing?2000:1000),Number.isFinite(message.expiresAt)?message.expiresAt:Infinity)};
     if(['PAUSE','OFF','ARM','PREPARE','PREPARE_CANCEL'].includes(message.event))for(const pending of privateRequests){
       if(pending.tabId!==null&&pending.commandId<record.commandId)
         void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
@@ -930,7 +930,8 @@ function requestPrivate(message){
         }
       }
       const tab=await chrome.tabs.get(state.eventTabId);
-      if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||''))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
+      if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||'')
+        &&!(pausing&&/^https:\/\/robinhood\.com\/prediction-markets(?:[/?#]|$)/.test(tab.url||'')))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
       if(Date.now()>=record.expiresAt)return cancel();
       if(message.event==='COMMIT'){
         const publicState=await chrome.storage.local.get('observation'),prior=privateRounds.get(publicState.observation?.roundKey);
@@ -949,9 +950,11 @@ function requestPrivate(message){
         prior.version++;prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
       }
       if(record.entry&&!entryCurrent(record.entryAuthority,record.roundKey||state.observation?.roundKey))return entryPaused();
+      const receiptTimeout=pausing?Math.max(0,record.expiresAt-Date.now()):preparing?8500:manual?2500:1500;
+      if(pausing&&receiptTimeout===0)return cancel();
       record.dispatched=true;
       return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
-        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),preparing?8500:manual?2500:1500);
+        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),receiptTimeout);
     }).catch(cancel).then(async value=>{
       if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
       const retained=retainPrivateReply(value,record.commandId,record.originalObservation);
