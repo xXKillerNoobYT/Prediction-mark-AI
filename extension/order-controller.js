@@ -50,6 +50,7 @@
         const sizingError=S.validateProposal(p,s.orderSizing);if(sizingError)return sizingError;
         if(s.position.state==='held'&&s.position.side!==p.side)return 'opposite_position_held';
         if(s.orders.pendingEntryQuantity>0||s.orders.pendingCloseQuantity>0)return 'order_pending';
+        const exposure=S.entryExposureProblem(s.orders,p.side,p.roundKey);if(exposure)return exposure;
       }
       return null;
     }

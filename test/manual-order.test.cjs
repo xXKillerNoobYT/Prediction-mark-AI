@@ -6,7 +6,7 @@ function rig(action='BUY'){
   const binding={tabId:1,documentId:'document-1',collectorCommandId:4,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'contract'};
   const account={binding,contractFingerprint:'contract',liveUsable:true,observedAt:new Date(T).toISOString(),quotes:{YES:{status:'fresh',bid:40,ask:42}},
     position:action==='CLOSE'?{state:'held',side:'YES',quantity:3,availableCloseQuantity:2}:{state:'none'},
-    orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:action==='CLOSE'?1:0,items:[]}};
+    orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:action==='CLOSE'?1:0,filledCloseQuantity:0,items:[]}};
   const proposal={...binding,action,mode:action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:action==='CLOSE'?2:1,eligible:true,
     expiresAt:new Date(T+30000).toISOString(),limits:{minimumCents:30,recommendedCents:40,maximumCents:50}};
   const review={verified:true,binding,action,side:'YES',quantity:proposal.quantity,limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'November 15, 2026 3:00 AM EST'};
@@ -27,15 +27,16 @@ test('manual preparation never submits, explicit submit clicks once, and a lost 
 });
 test('confirmed placed order remains pending until an explicit filled record arrives',async()=>{
   const r=rig(),ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
-  const item={id:'order-new',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'PENDING',filledQuantity:0,remainingQuantity:1};
+  const item={id:'order-new',action:'BUY',side:'YES',roundKey:'round',quantity:1,limitCents:40,status:'PENDING',filledQuantity:0,remainingQuantity:1};
   r.account.orders.items=[item];r.account.orders.pendingEntryQuantity=1;
   assert.equal(r.controller.reconcile(1).kind,'PENDING');assert.equal(r.account.position.state,'none');
-  item.status='FILLED';item.filledQuantity=1;item.remainingQuantity=0;r.account.orders.pendingEntryQuantity=0;
+  item.status='FILLED';item.filledQuantity=1;item.remainingQuantity=0;r.account.orders.pendingEntryQuantity=0;r.account.orders.filledEntryQuantity=1;
   assert.equal(r.controller.reconcile(1).kind,'FILLED');
   const next=await r.controller.prepare(r.proposal,1);assert.equal(next.kind,'REVIEW_READY');assert.notEqual(next.review.id,ready.review.id);
 });
 test('ambiguous receipts and unrelated existing order IDs do not establish a fill',async()=>{
-  const r=rig();r.account.orders.items=[{id:'existing',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'}];
+  const r=rig();r.account.orders.filledEntryQuantity=1;
+  r.account.orders.items=[{id:'existing',action:'BUY',side:'YES',roundKey:'round',quantity:1,filledQuantity:1,limitCents:40,status:'FILLED'}];
   const ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
   assert.equal(r.controller.reconcile(1).kind,'UNKNOWN');
   r.account.orders.items.push({id:'new1',action:'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'},
@@ -144,4 +145,37 @@ test('native close blocks missing zero or stale bid and unknown orders or fees',
   r=>r.account.orders.state='unknown',r=>r.account.position.state='unknown',r=>r.review.feesCents=null]){
   const r=rig('CLOSE');change(r);assert.equal((await r.controller.prepare(r.proposal,1)).kind,'PAUSED');assert.equal(r.clicks(),0);
  }
+});
+
+for(const side of ['YES','NO'])test(`native ${side} entry blocks an unresolved opposite fill before preparation`,async()=>{
+  const r=rig(),opposite=side==='YES'?'NO':'YES';r.proposal.side=side;r.review.side=side;
+  r.account.quotes={[side]:{status:'fresh',bid:40,ask:42}};
+  Object.assign(r.account.orders,{filledEntryQuantity:1,filledCloseQuantity:0,items:[{id:'opposite-fill',action:'BUY',side:opposite,
+    roundKey:'round',quantity:1,filledQuantity:1,remainingQuantity:0,status:'FILLED'}]});
+  const blocked=await r.controller.prepare(r.proposal,1);
+  assert.equal(blocked.kind,'PAUSED');assert.equal(blocked.reason,'opposite_entry_fill_unresolved');
+  assert.equal(r.prepares(),0);assert.equal(r.clicks(),0);assert.equal(r.account.position.state,'none');
+});
+
+test('native entry accepts matching confirmed close fills and rechecks exposure before submit',async()=>{
+  const r=rig();Object.assign(r.account.orders,{filledEntryQuantity:2,filledCloseQuantity:2,items:[
+    {id:'old-entry',action:'BUY',side:'NO',roundKey:'round',quantity:2,filledQuantity:2,status:'FILLED'},
+    {id:'old-close',action:'CLOSE',side:'NO',roundKey:'round',quantity:3,filledQuantity:2,status:'CANCELED'}]});
+  const ready=await r.controller.prepare(r.proposal,1);assert.equal(ready.kind,'REVIEW_READY');assert.equal(r.prepares(),1);
+  r.account.orders.items[1].filledQuantity=1;r.account.orders.filledCloseQuantity=1;
+  const result=await r.controller.submit(ready.review.id,1);
+  assert.equal(result.kind,'PAUSED');assert.equal(result.reason,'opposite_entry_fill_unresolved');assert.equal(r.clicks(),0);
+});
+
+test('an opposite fill discovered during native preparation cannot produce a ready review',async()=>{
+  const r=rig();r.onPrepare(()=>Object.assign(r.account.orders,{filledEntryQuantity:1,items:[
+    {id:'late-fill',action:'BUY',side:'NO',roundKey:'round',quantity:1,filledQuantity:1,status:'FILLED'}]}));
+  const result=await r.controller.prepare(r.proposal,1);
+  assert.equal(result.kind,'PAUSED');assert.equal(result.reason,'opposite_entry_fill_unresolved');assert.equal(r.prepares(),1);assert.equal(r.clicks(),0);
+});
+
+test('native close remains independent of unresolved opposite order evidence',async()=>{
+  const r=rig('CLOSE');r.account.orders.filledEntryQuantity=1;r.account.orders.items=[
+    {id:'other-fill',action:'BUY',side:'NO',roundKey:'round',quantity:1,filledQuantity:1,status:'FILLED'}];
+  assert.equal((await r.controller.prepare(r.proposal,1)).kind,'REVIEW_READY');assert.equal(r.clicks(),0);
 });
