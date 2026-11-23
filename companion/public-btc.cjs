@@ -4,17 +4,19 @@ const PAIR_ID='3d961844-d360-45fc-989b-f6fca761d511';
 const QUOTE_URL=`https://api.robinhood.com/marketdata/forex/quotes/?ids=${PAIR_ID}`;
 const MAX_BYTES=16384;
 
-async function readBody(response){
+function cancelBody(value){try{Promise.resolve(value?.cancel()).catch(()=>{});}catch{}}
+async function readBody(response,assertLive,retainReader){
+  assertLive();
   if(!response.body?.getReader)throw Error('body_unavailable');
-  const reader=response.body.getReader(),chunks=[];let bytes=0;
+  const reader=response.body.getReader(),chunks=[];let bytes=0;retainReader(reader);
   try{
     while(true){
-      const part=await reader.read();if(part.done)break;
+      assertLive();const part=await reader.read();assertLive();if(part.done)break;
       bytes+=part.value.byteLength;
-      if(bytes>MAX_BYTES){await reader.cancel();throw Error('body_too_large');}
+      if(bytes>MAX_BYTES){cancelBody(reader);throw Error('body_too_large');}
       chunks.push(Buffer.from(part.value));
     }
-  }finally{reader.releaseLock();}
+  }finally{retainReader(null);try{reader.releaseLock();}catch{}}
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
@@ -32,29 +34,42 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
         sourceUpdatedAt:cached.updatedAt,receivedAt:cached.receivedAt}}};
   }
   async function refresh(){
-    try{
+    const started=now(),deadline=started+2000,controller=new AbortController();
+    let live=true,timer,activeReader=null,responseBody=null;
+    const assertLive=()=>{if(!live||now()<started||now()>=deadline)throw Error('request_timeout');};
+    const work=(async()=>{
+      assertLive();
       const response=await fetchImpl(QUOTE_URL,{method:'GET',credentials:'omit',redirect:'error',
-        headers:{Accept:'application/json'},signal:AbortSignal.timeout(2000)});
+        headers:{Accept:'application/json'},signal:controller.signal});
+      responseBody=response.body;
+      try{assertLive();}catch(error){cancelBody(responseBody);throw error;}
       if(!response.ok||response.redirected||response.url&&response.url!==QUOTE_URL
         ||!/^application\/json(?:;|$)/i.test(response.headers.get('content-type')||''))throw Error('response_invalid');
-      const body=await readBody(response),quote=body?.results?.[0];
+      const body=await readBody(response,assertLive,reader=>{activeReader=reader;}),quote=body?.results?.[0];
+      assertLive();
       if(body?.results?.length!==1||quote?.id!==PAIR_ID||quote.symbol!=='BTCUSD'
         ||typeof quote.mark_price!=='string'||!/^\d{1,10}(?:\.\d{1,18})?$/.test(quote.mark_price))throw Error('identity_invalid');
       const price=Number(quote.mark_price),updated=Date.parse(quote.updated_at),received=now();
       if(!Number.isFinite(price)||price<=0||price>1e9||!Number.isFinite(updated)
         ||updated>received||received-updated>=5000)throw Error('source_stale');
       if(cached&&updated<Date.parse(cached.updatedAt))throw Error('source_regressed');
-      cached={price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
+      return {price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
         updatedAt:new Date(updated).toISOString(),receivedAt:new Date(received).toISOString()};
-      failures=0;lastError=null;nextAttemptAt=received+1000;
+    })();
+    try{
+      const quote=await Promise.race([work,new Promise((resolve,reject)=>{timer=setTimeout(()=>{
+        live=false;controller.abort();cancelBody(activeReader||responseBody);reject(Error('request_timeout'));
+      },2000);})]);
+      assertLive();cached=quote;
+      failures=0;lastError=null;nextAttemptAt=now()+1000;
     }catch(error){
       failures=Math.min(failures+1,5);nextAttemptAt=now()+Math.min(30000,1000*2**failures);
-      lastError=['response_invalid','identity_invalid','source_stale','source_regressed','body_too_large','body_unavailable'].includes(error?.message)
+      lastError=['response_invalid','identity_invalid','source_stale','source_regressed','body_too_large','body_unavailable','request_timeout'].includes(error?.message)
         ?error.message:'request_failed';
-    }
+    }finally{live=false;clearTimeout(timer);controller.abort();cancelBody(activeReader||responseBody);}
   }
   return {async read(){
-    if(!pending&&now()>=nextAttemptAt)pending=refresh().finally(()=>{pending=null;});
+    if(!pending&&now()>=nextAttemptAt){const task=refresh().finally(()=>{if(pending===task)pending=null;});pending=task;}
     if(pending)await pending;
     return result();
   }};
