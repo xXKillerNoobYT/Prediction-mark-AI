@@ -32,6 +32,10 @@ if (globalThis.chrome?.storage) {
   let stateLoaded = false;
   let dependencyStopping = false;
   let stopRequested = false;
+  let stopUnconfirmed = false;
+  let workflowStopUnconfirmed = false;
+  const providerOff=value=>value?.running===false&&value.requestInFlight===false
+    &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
   let panelBridgeWarning = '';
   let keyBusy = false;
   let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateBusy=false,privateUiGeneration=0,privateSequence=0;
@@ -58,6 +62,7 @@ if (globalThis.chrome?.storage) {
       privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'analysis_session_complete'};void privateRequest('PAUSE');
     }
     providerStatus=value;providerReachable=true;providerCheckedAt=Date.now();
+    if(stopUnconfirmed&&providerOff(value)){stopUnconfirmed=false;jevControlError='';}
   }
   async function reconcileDependency() {
     if (!stateLoaded || dependencyStopping || state.enabled===true || !providerStatus?.running || pendingJevAction) return;
@@ -558,7 +563,7 @@ if (globalThis.chrome?.storage) {
       : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : 'No prediction');
     const safety=providerStatus?.safety,latched=!!safety?.incidentId&&safety.state==='paused';
     const startLabel=latched?'Resume Jev after repair':'Start Jev recommendations';
-    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':recovering?'Recovering Jev…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
+    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':stopUnconfirmed?'Retry Jev pause':recovering?'Recovering Jev…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
     for(const id of ['toggleJev','startJev','settingsStartJev']){
       if(id!=='toggleJev')setText(id,recovering?'Recovering Jev…':latched?'Resume Jev after repair':'Start Jev');
       if(byId(id))byId(id).disabled=keyBusy||recovering||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable;
@@ -587,7 +592,7 @@ if (globalThis.chrome?.storage) {
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled===false
-      ? !pendingJevAction && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
+      ? !pendingJevAction && !stopUnconfirmed && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
         : 'Observations stopped locally. Jev stop is unconfirmed.'
       : 'Observations can collect history while Jev is stopped.');
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
@@ -765,6 +770,7 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action) {
+    if(action==='start'&&(stopUnconfirmed||workflowStopUnconfirmed)){jevControlError='Stop is unconfirmed. Refresh status and retry the run Stop.';render();return;}
     if(action==='start'&&(sourceRecoveryWaiting()||workflowRecovering())){jevControlError='This run is recovering and resumes automatically.';render();return;}
     const incident=providerStatus?.safety?.state==='paused'?providerStatus.safety.incidentId:null;
     if(action==='start'&&incident&&!providerStatus.safety.resumeAvailable){jevControlError='Waiting for healthy inputs before Resume.';render();return;}
@@ -772,6 +778,7 @@ if (globalThis.chrome?.storage) {
     const generation = ++providerGeneration;
     pendingJevAction=action;
     stopRequested=action!=='start';
+    stopUnconfirmed=action!=='start';
     jevControlError='';
     cancelCapture();
     if (action === 'disconnect' && byId('apiKey')) byId('apiKey').value = '';
@@ -789,6 +796,9 @@ if (globalThis.chrome?.storage) {
       const value = await providerPost('/provider/control',{action,commandId:commandId(),...(action==='start'&&incident?{acknowledgedIncidentId:incident}:{})});
       if (generation !== providerGeneration) return;
       acceptProviderStatus(value);
+      if(action!=='start'&&!providerOff(value)){
+        jevControlError='Stop is unconfirmed. Jev may still be running; refresh status and retry Stop.';
+      }
       render();
     } catch {
       providerReachable=false;jevControlError='Jev control unavailable; refresh connection status.';
@@ -835,6 +845,8 @@ if (globalThis.chrome?.storage) {
       ||value.recoveryPending!==undefined&&typeof value.recoveryPending!=='boolean'
       ||value.cycleLimit===0&&value.remainingCycles!==null||value.cycleLimit>0&&(!Number.isInteger(value.remainingCycles)||value.remainingCycles<0||value.remainingCycles>value.cycleLimit))throw Error('workflow_status_unverified');
     workflowStatus=value;workflowCheckedAt=Date.now();
+    if(value.stopPending===true)workflowStopUnconfirmed=true;
+    else if(value.stopPending===false&&['stopped','paused','completed'].includes(value.state)&&value.recoveryPending!==true)workflowStopUnconfirmed=false;
     if(value.automatic)acceptAutomation(value.automatic);
   }
   async function workflowRequest(type,extra={}){
@@ -922,7 +934,7 @@ if (globalThis.chrome?.storage) {
     finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
   }
   async function stopWorkflow(){
-    const generation=++workflowGeneration;workflowBusy=true;privateUiGeneration++;selectedIntent=null;renderWorkflow();
+    const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
     try{const value=await workflowRequest('WORKFLOW_STOP');if(generation!==workflowGeneration)return;acceptWorkflow(value);
       setText('workflowControlResult',['stopped','completed'].includes(value.state)&&value.reason!=='stop_unconfirmed'
@@ -1230,7 +1242,7 @@ if (globalThis.chrome?.storage) {
   });
   on('startJev','click',()=>providerControl('start'));
   on('stopJev','click',()=>providerControl('stop'));
-  on('toggleJev','click',()=>{if(pendingJevAction==='stop'||pendingJevAction==='disconnect')return;return providerControl(pendingJevAction==='start'||providerStatus?.running?'stop':'start');});
+  on('toggleJev','click',()=>{if(pendingJevAction==='stop'||pendingJevAction==='disconnect')return;return providerControl(stopUnconfirmed||pendingJevAction==='start'||providerStatus?.running?'stop':'start');});
   on('toggleObservations','click',()=>{if(observationAction)return;return state.enabled===true?stopObservations():startObservations();});
   on('settingsStartJev','click',()=>providerControl('start'));
   on('settingsStopJev','click',()=>providerControl('stop'));

@@ -96,7 +96,7 @@ test('capture diagnostics are public enums bound to the acknowledged cycle and r
   send(first,diagnostic);
   const receipt=JSON.parse(JSON.stringify(f.transport.status().lastReceipt));
   assert.deepEqual(receipt.diagnostics,{eventResult:'captured',spotResult:'timeout',eventSource:'missing',spotSource:'unknown',pairStatus:'incomplete',automaticState:null,
-    networkMs:null,refreshMs:null,eventCaptureMs:null,spotCaptureMs:null,eventAttempts:null,spotAttempts:null,retryRole:null,rereadRole:null});
+    networkMs:null,refreshMs:null,eventCaptureMs:null,spotCaptureMs:null,eventAttempts:null,spotAttempts:null,retryRole:null,rereadRole:null,workflow:null});
   assert.equal(receipt.cycleId,first.cycleId);
   assert.equal(JSON.stringify(receipt).includes('PRIVATE'),false);
   f.connect();assert.equal(f.transport.status().lastReceipt,null);
@@ -156,4 +156,20 @@ test('foreign origins cannot connect to observer transport',async t=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>server.close());
   const socket=new WebSocket(`ws://127.0.0.1:${server.address().port}/observer`,{origin:'https://example.com'});
   const error=await new Promise(resolve=>socket.once('error',resolve));assert.match(error.message,/403/);
+});
+
+test('workflow heartbeat health is strictly public and cannot turn missing or malformed fields into success',()=>{
+  const f=offlineTransport(),socket=f.connect(),cycle=socket.messages[0];
+  const health={state:'paused',mode:'manual',reason:'stop_unconfirmed',recoveryPending:false,stopPending:true,
+    cycleLimit:5,remainingCycles:4,deadline:'2026-11-22T22:45:00.000Z',positions:'PRIVATE_CANARY',orders:'PRIVATE_CANARY',spentCents:99};
+  socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received',diagnostics:{workflow:health}})));
+  const result=f.transport.status().lastReceipt.diagnostics.workflow;
+  assert.deepEqual(JSON.parse(JSON.stringify(result)),{state:'paused',mode:'manual',reason:'stop_unconfirmed',recoveryPending:false,
+    stopPending:true,cycleLimit:5,remainingCycles:4,deadline:'2026-11-22T22:45:00.000Z'});
+  assert.equal(JSON.stringify(result).includes('PRIVATE'),false);assert.equal(Object.hasOwn(result,'spentCents'),false);
+  const {workflowHealth}=require('../companion/observer-transport.cjs');
+  assert.equal(workflowHealth(undefined),null);
+  const unknown=workflowHealth({state:'PRIVATE_CANARY',mode:'PRIVATE_CANARY',reason:'PRIVATE_CANARY',cycleLimit:21,
+    remainingCycles:-1,recoveryPending:'yes',stopPending:'no',deadline:'PRIVATE_CANARY'});
+  assert.deepEqual(unknown,{state:null,mode:null,reason:'blocked',recoveryPending:null,stopPending:null,cycleLimit:null,remainingCycles:null,deadline:null});
 });

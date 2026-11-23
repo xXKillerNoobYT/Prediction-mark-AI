@@ -3,18 +3,24 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {create,defaults}=require('../extension/workflow-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00Z'),iso=value=>new Date(value).toISOString();
 function fixture(){
-  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null;const controls=[],events=[];
-  const provider={configured:true,running:true,state:'running',safety:{ready:true,resumeAvailable:true},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
+  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null;const controls=[],events=[];
+  const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
   const flow=create({now:()=>now,delay:async ms=>{if(delayHook)await delayHook(ms);now+=ms;},ensureObservations:async()=>events.push('observations'),
+    pauseActions:async()=>pauseHook?pauseHook():true,
     readProvider:async()=>{if(readHook)await readHook();return structuredClone(provider);},
     configureProvider:async settings=>{provider.settings=settings;provider.analysisSession.limit=settings.roundLimit;
       provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
-    controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();provider.running=body.action!=='stop';return structuredClone(provider);},
-    automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto={state:'armed'};return auto;},disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
+    controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();
+      if(body.action==='stop'&&stopHook)return stopHook();provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}return structuredClone(provider);},
+    automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto={state:'armed'};return auto;},
+      pauseRecovery:()=>{if(auto.state==='submitting'){auto={state:'paused',reason:'execution_uncertain',recoveryPending:false};}
+        else if(auto.state==='armed'||auto.recoveryPending)auto={...auto,state:'paused',reason:'source_recovery_wait',recoveryPending:true};},
+      disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
   const start=(mode='manual',cycleLimit=5,limits={...defaults})=>flow.start({mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit}});
   const review=(action='BUY',quantity=1,price=40)=>({verified:true,binding:{roundKey:'quarter'},action,quantity,limitCents:price,feesCents:2*quantity});
-  return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn};
+  return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,
+    stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn};
 }
 
 test('one Start waits for paired data, coalesces clicks and preserves a custom 30-second cadence',async()=>{
@@ -80,7 +86,7 @@ test('mode-change startup waiting preserves spent budget and the original countd
   f.provider.safety={ready:false,resumeAvailable:false};f.delayHook(()=>new Promise(resolve=>{release=resolve;}));
   const changing=f.start('auto',5);while(!release)await new Promise(setImmediate);
   assert.equal(f.flow.status().remainingCycles,before.remainingCycles);assert.equal(f.flow.status().spentCents,before.spentCents);
-  f.provider.safety={ready:true,resumeAvailable:true};release();assert.equal((await changing).state,'running');
+  f.provider.safety={ready:true,resumeAvailable:true,observerInstanceId:'worker-1'};release();assert.equal((await changing).state,'running');
   assert.equal(f.provider.analysisSession.deadline,deadline);assert.equal(f.controls.at(-1).newSession,false);
   assert.equal(f.flow.status().remainingCycles,before.remainingCycles);assert.equal(f.flow.status().spentCents,46);
 });
@@ -89,7 +95,7 @@ test('manual and auto share countdown while restart restores no activation',asyn
     const f=fixture();assert.equal(f.flow.status().state,'stopped');assert.equal(f.events.length,0);
     const value=await f.start(mode,1);assert.equal(value.state,'running');assert.equal(value.remainingCycles,1);
     assert.equal(value.mode,mode);assert.equal(f.events.includes('arm'),mode==='auto');assert.equal(f.controls[0].newSession,true);
-    f.advance(840000);assert.equal(f.flow.status().state,'completed');assert.equal(f.flow.status().remainingCycles,0);
+    f.advance(840000);assert.equal(f.flow.status().stopPending,true);await f.flow.refresh();assert.equal(f.flow.status().state,'completed');assert.equal(f.flow.status().remainingCycles,0);
     assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:30:00Z'),'countdown_complete');
     await Promise.resolve();assert.equal(f.controls.at(-1).action,'stop');
   }
@@ -98,12 +104,13 @@ test('manual and auto share countdown while restart restores no activation',asyn
 test('Manual and Auto preserve the countdown during acquisition recovery and refuse all action writes',async()=>{
   for(const mode of ['manual','auto']){
     const f=fixture();await f.start(mode,2);
-    f.provider.safety={state:'syncing',ready:false,acquisitionGrace:true,recoveryDeadline:'2026-11-16T01:01:05.000Z'};
+    f.provider.safety={state:'syncing',ready:false,observerInstanceId:'worker-1',acquisitionGrace:true,recoveryDeadline:'2026-11-16T01:01:05.000Z'};
     f.provider.state='waiting_for_current_data';const waiting=await f.flow.refresh();
     assert.equal(waiting.state,'paused');assert.equal(waiting.recoveryPending,true);assert.equal(waiting.reason,'source_recovery_wait');assert.equal(waiting.remainingCycles,2);
     assert.equal(f.flow.check({...f.review(),roundKey:'quarter',limits:{recommendedCents:40}}),'workflow_not_running');
     assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),'workflow_not_running');
-    f.provider.safety={state:'healthy',ready:true};f.provider.state='running';assert.equal((await f.flow.refresh()).state,'running');
+    f.provider.safety={state:'healthy',ready:true,observerInstanceId:'worker-1'};f.provider.state='running';
+    if(mode==='auto')f.auto({state:'armed'});assert.equal((await f.flow.refresh()).state,'running');
     assert.equal(f.flow.reserve(f.review(),'2026-11-16T01:15:00Z'),null);
     await f.flow.stop();f.provider.running=true;assert.equal((await f.flow.refresh()).state,'stopped');
   }
@@ -220,7 +227,7 @@ test('an independently confirmed holding consumes the cycle contract allowance b
 });
 test('clock reversal blocks both modes rather than extending the authorization window',async()=>{
   for(const mode of ['manual','auto']){const f=fixture();await f.start(mode);f.advance(-1000);
-    assert.equal(f.flow.status().state,'paused');assert.equal(f.flow.status().reason,'clock_changed');}
+    await f.flow.refresh();assert.equal(f.flow.status().state,'paused');assert.equal(f.flow.status().reason,'clock_changed');}
 });
 test('a late failed wait request cannot stop a newer explicit run',async()=>{
   const f=fixture();await f.start();f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');f.flow.reserve(f.review('CLOSE'),'2026-11-16T01:15:00Z');
@@ -271,4 +278,125 @@ test('the panel Start button cannot switch or restart an active run',async()=>{
   const value=await f.flow.start({mode:'auto',cycleLimit:5,limits:{...defaults,roundLimit:5},requireStopped:true});
   assert.equal(value.reason,'run_already_active');assert.equal(f.flow.status().mode,'manual');assert.equal(f.flow.status().state,'running');
   assert.equal(f.flow.status().spentCents,spent);assert.equal(f.events.includes('arm'),false);
+});
+
+test('a failed status read pauses locally and the same verified Manual run resumes with its original budget and deadline',async()=>{
+  const f=fixture();await f.start('manual',5);f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');
+  const before=f.flow.status(),starts=f.controls.length;
+  f.readHook(()=>{throw Error('PRIVATE_CANARY');});const paused=await f.flow.refresh();
+  assert.equal(paused.state,'paused');assert.equal(paused.reason,'workflow_status_unavailable');assert.equal(paused.recoveryPending,true);
+  assert.equal(f.controls.length,starts,'read failures issue no provider Stop or Start');
+  assert.equal(f.flow.check({...f.review(),roundKey:'quarter'}),'workflow_not_running');
+  f.advance(900000);f.readHook(null);const resumed=await f.flow.refresh();
+  assert.equal(resumed.state,'running');assert.equal(resumed.mode,'manual');assert.equal(resumed.remainingCycles,4);
+  assert.equal(resumed.deadline,before.deadline);assert.deepEqual(resumed.limits,before.limits);assert.equal(resumed.spentCents,before.spentCents);
+  assert.equal(f.flow.cycleStatus('quarter').entryAttempted,true);assert.equal(f.controls.length,starts);
+  assert.equal(JSON.stringify(f.flow.publicStatus()).includes('PRIVATE'),false);
+});
+
+test('read recovery rejects changed or missing observer provenance, changed deadline and hard incidents',async()=>{
+  for(const fault of ['worker','missing','deadline','incident','stopped']){
+    const f=fixture();await f.start();f.readHook(()=>{throw Error('read failed');});await f.flow.refresh();f.readHook(null);
+    if(fault==='worker')f.provider.safety.observerInstanceId='replacement';
+    if(fault==='missing')delete f.provider.safety.observerInstanceId;
+    if(fault==='deadline')f.provider.analysisSession.deadline=iso(BASE+10*900000);
+    if(fault==='incident')Object.assign(f.provider.safety,{incidentId:'hard',dataRecoveryEligible:false});
+    if(fault==='stopped')f.provider.running=false;
+    const result=await f.flow.refresh();await f.flow.refresh();
+    assert.equal(result.recoveryPending,false,fault);assert.equal(f.flow.status().state,'paused',fault);
+    assert.equal(f.controls.filter(v=>v.action==='start').length,1,fault);
+    assert.equal(f.flow.status().automatic.state,'disarmed',fault);
+  }
+});
+
+test('Auto read recovery preserves its original arm and waits for Auto private/order validation',async()=>{
+  const f=fixture();await f.start('auto');const before=f.flow.status();f.readHook(()=>{throw Error('read failed');});
+  assert.equal((await f.flow.refresh()).recoveryPending,true);assert.equal(f.flow.status().automatic.recoveryPending,true);
+  f.readHook(null);assert.equal((await f.flow.refresh()).state,'paused','public status alone cannot complete Auto recovery');
+  f.auto({state:'armed',recoveryPending:false});const resumed=await f.flow.refresh();
+  assert.equal(resumed.state,'running');assert.equal(resumed.mode,'auto');assert.equal(resumed.deadline,before.deadline);
+  assert.deepEqual(resumed.limits,before.limits);assert.equal(f.events.filter(v=>v==='arm').length,1);
+  assert.equal(f.controls.filter(v=>v.action==='start').length,1);
+});
+
+test('a submitting or uncertain Auto run never gains recovery authority from a failed read',async()=>{
+  for(const auto of [{state:'submitting'},{state:'paused',reason:'execution_uncertain',recoveryPending:false}]){
+    const f=fixture();await f.start('auto');f.auto(auto);f.readHook(()=>{throw Error('read failed');});
+    const result=await f.flow.refresh();assert.equal(result.recoveryPending,false);assert.equal(result.automatic.state,'disarmed');
+    f.readHook(null);assert.equal((await f.flow.refresh()).state,'paused');assert.equal(f.events.filter(v=>v==='arm').length,1);
+  }
+});
+
+test('Stop confirmation requires OFF without inflight or resume intent and retries at most once',async()=>{
+  for(const flag of ['running','requestInFlight','analysisResumePending','forecastRefreshPending']){
+    const f=fixture();await f.start();f.stopHook(()=>({...f.provider,running:false,[flag]:true}));
+    assert.equal((await f.flow.stop()).reason,'stop_unconfirmed',flag);
+    assert.equal((await f.flow.refresh()).stopPending,true,flag);
+    for(let n=0;n<3;n++)await f.flow.refresh();
+    assert.equal(f.controls.filter(v=>v.action==='stop').length,2,flag);
+    assert.equal(f.flow.status().automatic.state,'disarmed');
+    assert.equal((await f.start()).reason,'stop_unconfirmed','Start cannot overwrite uncertain Stop');
+    Object.assign(f.provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+    const done=await f.flow.refresh();assert.equal(done.state,'stopped');assert.equal(done.stopPending,false);assert.equal(done.recoveryPending,false);
+    f.provider.running=true;assert.equal((await f.flow.refresh()).state,'stopped','late backend health cannot resume a user Stop');
+  }
+});
+
+test('a lost Stop acknowledgment can reconcile OFF by read without another write or reset',async()=>{
+  const f=fixture();await f.start();const original=f.flow.status();
+  f.stopHook(()=>{Object.assign(f.provider,{running:false,analysisResumePending:false});throw Error('lost acknowledgment');});
+  assert.equal((await f.flow.stop()).reason,'stop_unconfirmed');
+  const result=await f.flow.refresh();assert.equal(result.state,'stopped');assert.equal(result.deadline,original.deadline);
+  assert.equal(f.controls.filter(v=>v.action==='stop').length,1);assert.equal(result.recoveryPending,false);
+});
+
+test('explicit Stop and countdown expiry win against late read recovery and never reset the timer',async()=>{
+  for(const end of ['stop','zero']){
+    const f=fixture();await f.start('manual',1);let release;f.readHook(()=>new Promise(resolve=>release=resolve));
+    const read=f.flow.refresh();while(!release)await new Promise(setImmediate);
+    if(end==='stop')await f.flow.stop();else{f.advance(840000);f.flow.status();}
+    release();await read;f.readHook(null);await f.flow.refresh();const result=f.flow.status();
+    assert.equal(result.state,end==='stop'?'stopped':'completed');assert.equal(result.recoveryPending,false);assert.equal(result.stopPending,false);
+    assert.equal(f.controls.filter(v=>v.action==='start').length,1);if(end==='zero')assert.equal(result.remainingCycles,0);
+  }
+});
+
+test('pending Stop remains closed across deadline and public health contains no limits or financial counters',async()=>{
+  const f=fixture();await f.start('manual',1);f.stopHook(()=>{throw Error('PRIVATE_CANARY');});
+  await f.flow.stop();f.advance(840000);assert.equal(f.flow.status().remainingCycles,0);
+  await f.flow.refresh();const health=f.flow.publicStatus();
+  assert.deepEqual(Object.keys(health).sort(),['cycleLimit','deadline','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
+  assert.equal(health.state,'paused');assert.equal(health.reason,'stop_unconfirmed');assert.equal(health.recoveryPending,false);
+  assert.equal(health.stopPending,true);assert.equal(JSON.stringify(health).includes('PRIVATE'),false);
+  for(let n=0;n<10;n++){f.flow.status();await f.flow.refresh();}
+  assert.equal(f.controls.filter(v=>v.action==='stop').length,2,'zero never replenishes the pending Stop retry budget');
+});
+
+test('Unlimited read recovery preserves both modes without resetting budgets or arming again',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture();await f.start(mode,0);f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');const before=f.flow.status();
+    f.readHook(()=>{throw Error('read failure');});await f.flow.refresh();f.advance(2*900000);f.readHook(null);
+    if(mode==='auto')f.auto({state:'armed',recoveryPending:false});const result=await f.flow.refresh();
+    assert.equal(result.state,'running');assert.equal(result.mode,mode);assert.equal(result.deadline,null);assert.equal(result.remainingCycles,null);
+    assert.equal(result.spentCents,before.spentCents);assert.deepEqual(result.limits,before.limits);
+    assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.controls.filter(v=>v.action==='stop').length,0);
+    assert.equal(f.events.filter(v=>v==='arm').length,mode==='auto'?1:0);
+  }
+});
+
+test('Unlimited rejects a non-null provider deadline instead of silently discarding it',async()=>{
+  const f=fixture();await f.start('manual',0);assert.equal(f.flow.status().deadline,null);
+  f.provider.analysisSession.deadline=iso(BASE+900000);await f.flow.refresh();await f.flow.refresh();
+  assert.equal(f.flow.status().state,'paused');assert.equal(f.flow.status().reason,'countdown_unverified');
+  assert.equal(f.flow.status().recoveryPending,false);assert.equal(f.flow.check({action:'BUY'}),'workflow_not_running');
+});
+
+test('a fulfilled but unattested preparation pause cannot confirm Stop or permit another Start',async()=>{
+  for(const reply of [undefined,false,{status:{kind:'UNKNOWN'}},{status:{kind:'OFF'}}]){
+    const f=fixture();await f.start();f.pauseHook(()=>reply);
+    const stopped=await f.flow.stop();assert.equal(stopped.stopPending,true);assert.equal(stopped.reason,'stop_unconfirmed');
+    const starts=f.controls.filter(v=>v.action==='start').length;await f.start();
+    assert.equal(f.controls.filter(v=>v.action==='start').length,starts);assert.equal(f.provider.running,false);
+    f.pauseHook(()=>true);assert.equal((await f.flow.stop()).state,'stopped');
+  }
 });

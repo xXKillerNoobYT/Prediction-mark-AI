@@ -18,7 +18,6 @@
     const held=position?.state==='held'&&['YES','NO'].includes(position.side)&&Number.isSafeInteger(position.quantity)&&position.quantity>0;
     const scenarios=observation?E.quoteScenarios(observation,now):{};
     const liveQuotes=P.quoteStatuses(observation,now,5000);
-    const publicInputsReady=current&&['YES','NO'].every(side=>(liveQuotes[side]?.bidStatus==='fresh'||liveQuotes[side]?.askStatus==='fresh')&&scenarios[side]&&!scenarios[side].implied);
     const quoteStateVerified=!observation?.pairs?.some(pair=>pair.quoteEvidence?.quoteState==='inactive');
     const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
@@ -36,19 +35,20 @@
       const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,
         inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,contractFingerprint,expiresAt:forecast?.expiresAt||null,
         quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
-        threshold,sessionDeadline,policy:POLICY,eligibilityScope:'public-scenario',publicInputsReady,quoteStateVerified,
+        threshold,sessionDeadline,policy:POLICY,eligibilityScope:'public-scenario',quoteStateVerified,
         automaticReasons:quoteStateVerified?[]:['quote_state_unverified'],bidCents:actual?q.bid:null,askCents:actual?q.ask:null,ratingLabel:'Price-aware heuristic capped by recommendation strength; not win probability',recommendationStrength:current?estimate?.strength:null,actionConfidence:current&&Number.isFinite(forecast?.actionConfidence)&&forecast.actionConfidence>=0&&forecast.actionConfidence<=1?forecast.actionConfidence:null,probability:current?p:null,forecastAgeMs:forecast?now-Date.parse(forecast.inputAsOf):null,
         feeCents:null,hypotheticalFeeCents:2,netProfitCents:null};
       const actions=held&&position.side===side?['BUY_MORE','HOLD','CLOSE']:['BUY'];
       for(const action of actions) {
         const edge=action==='CLOSE'?closeEdge:action==='HOLD'?holdEdge:buyEdge;
         const strength=current&&actual?rating(edge,estimate?.strength):null;
+        const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
         if((action==='BUY'||action==='BUY_MORE')&&forecast?.modelAction!==side)reasons.push(forecast?.modelAction==='WAIT'?'model_wait':!['YES','NO'].includes(forecast?.modelAction)?'model_action_unverified':'model_recommends_other_side');
         if(action!=='CLOSE'&&!current)reasons.push('forecast_unavailable_or_changed');
         if(action==='CLOSE'&&(!running||!s.usable))reasons.push('observation_unavailable');
-        if(!(action==='CLOSE'||action==='HOLD'?bidReady:askReady))reasons.push('fresh_observed_quote_required');
+        if(!quoteReady)reasons.push('fresh_observed_quote_required');
         if(action!=='CLOSE'&&(strength===null||strength<threshold))reasons.push('strength_below_entry_threshold');
         let available=0,quantity=1,limits=null;
         if(action==='CLOSE') {
@@ -72,7 +72,7 @@
         const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&askReady&&exitFeeReserveCents!==null
           ?quantity*(p*100-q.ask-2-exitFeeReserveCents):null;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const proposal={...common,publicInputsReady:action==='CLOSE'?current&&bidReady:publicInputsReady&&askReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
+        const proposal={...common,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
           estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,entryTradingNetCents,exitFeeReserveCents,
           netAfterTradingCostsCents:entryTradingNetCents,netAfterAllCostsCents:entryPlanningNetCents,jevExpenseCents:roundCost,

@@ -2,6 +2,7 @@
 // Public, read-only verification. Importing this module never starts a run.
 const fs=require('node:fs'),path=require('node:path');
 const Observer=require('./rollover-soak.cjs');
+const {workflowHealth}=require('../companion/observer-transport.cjs');
 const RUN_ID='PMAI-006-FIVE-ROUND-20261115',Q=Observer.QUARTER,GRACE=Observer.RECOVERY_MS;
 const TARGET_CYCLES=4; // User's revised acceptance; historical run identity is retained.
 const SAMPLE_MS=1000,MAX_GAP_MS=2500,READ_TIMEOUT_MS=3500,COMPLETION_MS=5000;
@@ -85,6 +86,7 @@ function createTracker(target){
   const rounds=target.rounds.map(r=>({...r,dataReadyAt:null,forecastAt:null,forecastInputs:new Set(),failures:new Set()}));
   const failures={},firstFailures=[],gaps={btc:0,dataOutsideRecovery:0,forecastStall:0,sampling:0},gapActive={};
   let priorAt=target.startAt,priorCalls=null,deadlineCalls=null,completionAt=null,validSamples=0,samples=0,last=null;
+  let workflowUnknown=false,workflowRecoveryAt=null;
   const fail=(code,at,index)=>{
     failures[code]=(failures[code]||0)+1;
     if(firstFailures.length<40&&!firstFailures.some(v=>v.code===code))firstFailures.push({code,at:iso(at)});
@@ -111,6 +113,25 @@ function createTracker(target){
     priorCalls=p?.calls;
     const receipt=s?.lastReceipt,automatic=receipt?.diagnostics?.automaticState;
     if(!fresh(receipt?.at,at)||!['disarmed','paused','completed'].includes(automatic))fail('automatic_not_verified_off',at,index);
+    const workflow=workflowHealth(receipt?.diagnostics?.workflow),workflowAt=time(receipt?.at);
+    const remaining=Math.max(0,target.expectedRoundLimit-Math.floor((workflowAt-target.anchorStart)/Q));
+    // Publishing the heartbeat just before a quarter can precede its ACK by a few milliseconds.
+    const countMatches=workflow?.remainingCycles===remaining||workflowAt%Q<Observer.FRESH_MS&&remaining<target.expectedRoundLimit
+      &&workflow?.remainingCycles===remaining+1;
+    const workflowKnown=fresh(receipt?.at,at)&&workflow?.mode==='manual'&&workflow.cycleLimit===target.expectedRoundLimit
+      &&time(workflow.deadline)===target.deadline&&countMatches
+      &&workflow.reason!=='blocked'
+      &&typeof workflow.recoveryPending==='boolean'&&typeof workflow.stopPending==='boolean'
+      &&['starting','running','paused','stopped','completed'].includes(workflow.state);
+    if(!workflowKnown){workflowUnknown=true;fail('workflow_unverified',at,index);}
+    else if(at<target.deadline){
+      const recovery=workflow.state==='paused'&&workflow.recoveryPending===true&&workflow.stopPending===false
+        &&['source_recovery_wait','workflow_status_unavailable'].includes(workflow.reason);
+      if(recovery){workflowRecoveryAt??=at;if(at-workflowRecoveryAt>=GRACE)fail('workflow_recovery_stall',at,index);}
+      else{workflowRecoveryAt=null;if(workflow.state!=='running'||![null,'pending_next_cycle'].includes(workflow.reason)
+        ||workflow.stopPending||workflow.recoveryPending)fail('unexpected_workflow_pause',at,index);}
+    }else if(at>=target.finishAt-SAMPLE_MS&&(workflow.state!=='completed'||workflow.reason!=='countdown_complete'
+      ||workflow.stopPending||workflow.recoveryPending))fail('workflow_completion_unconfirmed',at,index);
     const check=Observer.evaluate({...s,receivedAtAfter:iso(at)});
     if(!check.btcFresh)fail('btc_not_fresh',at,index);gap('btc',!check.btcFresh);
     if(!s?.connected)fail('observer_disconnected',at,index);
@@ -155,13 +176,16 @@ function createTracker(target){
     withinTwoMinutes:r.dataReadyAt!==null&&r.dataReadyAt<=r.start+GRACE&&r.forecastAt!==null&&r.forecastAt<=r.start+GRACE,
     distinctForecastInputs:r.forecastInputs.size,failures:[...r.failures],pass:endedAt>=r.end&&r.failures.size===0
       &&r.dataReadyAt!==null&&r.dataReadyAt<=r.start+GRACE&&r.forecastAt!==null&&r.forecastAt<=r.start+GRACE}));
+  const lastWorkflow=last?.snapshot?.lastReceipt?.diagnostics?.workflow;
   const complete=stopReason==='finished'&&endedAt>=target.finishAt&&completionAt!==null&&completionAt>=target.deadline
-    &&last?.provider?.requestInFlight===false&&time(last.receivedAtAfter)>=target.deadline;
+    &&last?.provider?.requestInFlight===false&&time(last.receivedAtAfter)>=target.deadline
+    &&lastWorkflow?.state==='completed'&&lastWorkflow.reason==='countdown_complete'&&lastWorkflow.remainingCycles===0
+    &&lastWorkflow.recoveryPending===false&&lastWorkflow.stopPending===false;
   return {runId:RUN_ID,startAt:iso(target.startAt),firstFullRoundAt:iso(target.first),deadline:iso(target.deadline),finishAt:iso(target.finishAt),
     endedAt:iso(endedAt),stopReason,samples,validSamples,openingPartialExcluded:true,
     completedFullRounds:publicRounds.filter(r=>r.completed).length,verifiedFullRounds:publicRounds.filter(r=>r.pass).length,
     rounds:publicRounds,gapCounts,failureCounts:counts,firstFailures:first,sourceUnchanged,
-    completionAt:completionAt===null?null:iso(completionAt),complete,
+    completionAt:completionAt===null?null:iso(completionAt),complete,workflowVerification:workflowUnknown||samples===0?'UNKNOWN':'VERIFIED',
     pass:complete&&sourceUnchanged&&samples>0&&publicRounds.every(r=>r.pass)&&Object.keys(counts).length===0};
   }
   return {add,summary};

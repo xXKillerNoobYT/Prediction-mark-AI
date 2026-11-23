@@ -18,7 +18,9 @@ function publicInput(now,target=TARGET){
       bid:side==='YES'?40:58,ask:side==='YES'?42:60,observedAt:at,status:'fresh',provenance:'companion-public-book',quoteEvidence:{...evidence}}])),
     acquisition:{status:'paired',generation:'synthetic',cycleId:Math.floor(now/1000),capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0},
     observerConnection:{connected:true,generation:'synthetic',lastReceipt:{at,cycleId:Math.floor(now/1000),status:'received',diagnostics:{
-      eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',automaticState:'disarmed'}}},
+      eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',automaticState:'disarmed',
+      workflow:{state:completed?'completed':'running',mode:'manual',reason:completed?'countdown_complete':null,recoveryPending:false,stopPending:false,
+        cycleLimit:target.expectedRoundLimit,remainingCycles:Math.max(0,target.expectedRoundLimit-Math.floor((now-10-target.anchorStart)/Q)),deadline:iso(target.deadline)}}}},
     liveUsable:true,status:'fresh',providerState:completed?'configured_stopped':'running',providerRunning:!completed,safety:{state:completed?'stopped':'healthy'}};
   const p={configured:true,running:!completed,requestInFlight:false,state:completed?'configured_stopped':'running',
     settings:{intervalSeconds:5,roundLimit:target.expectedRoundLimit},safety:{state:completed?'stopped':'healthy',ready:!completed,boundaryGrace:false},
@@ -207,4 +209,68 @@ test('the whole sample is bounded even when a read never resolves',async()=>{
   const started=Date.now(),value=await readSample(()=>new Promise(()=>{}));
   assert.equal(value.error,'sample_timeout');assert.equal(value.provider.error,'sample_timeout');
   assert.ok(Date.now()-started<5000);
+});
+
+test('healthy backend and prices cannot pass with absent, stopped or stop-unconfirmed workflow telemetry',()=>{
+  const missing=final(changeAt(180000,v=>{delete v.snapshot.observerConnection.lastReceipt.diagnostics.workflow;}));
+  assert.equal(missing.pass,false);assert.equal(missing.workflowVerification,'UNKNOWN');assert.ok(missing.failureCounts.workflow_unverified);
+  for(const edit of [
+    w=>Object.assign(w,{state:'paused',reason:'stop_unconfirmed',stopPending:true}),
+    w=>Object.assign(w,{state:'stopped',reason:'user_stopped'}),w=>{w.mode='auto';},w=>{w.deadline=iso(TARGET.deadline+Q);},
+    w=>{w.remainingCycles=1;},
+  ]){
+    const result=final(changeAt(180000,v=>edit(v.snapshot.observerConnection.lastReceipt.diagnostics.workflow)));
+    assert.equal(result.pass,false);assert.ok(result.failureCounts.unexpected_workflow_pause||result.failureCounts.workflow_unverified);
+  }
+  const completion=ROWS.map(value=>{
+    const at=Date.parse(value.receivedAtAfter);return at<TARGET.deadline?value:row(at,v=>{
+      Object.assign(v.snapshot.observerConnection.lastReceipt.diagnostics.workflow,{state:'paused',reason:'stop_unconfirmed',stopPending:true});
+    });
+  });
+  assert.equal(final(completion).complete,false);assert.ok(final(completion).failureCounts.workflow_completion_unconfirmed);
+});
+
+test('bounded local workflow recovery is permitted but a prolonged pause cannot pass',()=>{
+  const one=changeAt(180000,v=>Object.assign(v.snapshot.observerConnection.lastReceipt.diagnostics.workflow,
+    {state:'paused',reason:'workflow_status_unavailable',recoveryPending:true}));
+  assert.equal(final(one).pass,true);
+  const stalled=ROWS.map(value=>{
+    const at=Date.parse(value.receivedAtAfter);return at<TARGET.first+180000||at>TARGET.first+310000?value:row(at,v=>{
+      Object.assign(v.snapshot.observerConnection.lastReceipt.diagnostics.workflow,{state:'paused',reason:'source_recovery_wait',recoveryPending:true});
+    });
+  });
+  const result=final(stalled);assert.equal(result.pass,false);assert.ok(result.failureCounts.workflow_recovery_stall);
+});
+
+test('workflow quarter-ACK tolerance is bounded and cannot hide a frozen cycle counter',()=>{
+  const beforeAck=final(changeAt(0,v=>{v.snapshot.observerConnection.lastReceipt.diagnostics.workflow.remainingCycles++;}));
+  assert.equal(beforeAck.pass,true);
+  const frozen=final(changeAt(5001,v=>{v.snapshot.observerConnection.lastReceipt.diagnostics.workflow.remainingCycles++;}));
+  assert.equal(frozen.pass,false);assert.ok(frozen.failureCounts.workflow_unverified);
+  assert.equal(final([]).workflowVerification,'UNKNOWN');
+});
+
+test('missing and unknown workflow reasons remain UNKNOWN and contradictory running reasons cannot pass',()=>{
+  for(const reason of [undefined,'UNRECOGNIZED_SYNTHETIC_REASON','blocked']){
+    const result=final(changeAt(180000,v=>{
+      const workflow=v.snapshot.observerConnection.lastReceipt.diagnostics.workflow;
+      if(reason===undefined)delete workflow.reason;else workflow.reason=reason;
+    }));
+    assert.equal(result.pass,false);assert.equal(result.workflowVerification,'UNKNOWN');assert.ok(result.failureCounts.workflow_unverified);
+  }
+  for(const reason of ['stop_unconfirmed','session_changed','source_recovery_wait','workflow_status_unavailable','countdown_complete','user_stopped']){
+    const result=final(changeAt(180000,v=>{v.snapshot.observerConnection.lastReceipt.diagnostics.workflow.reason=reason;}));
+    assert.equal(result.pass,false,reason);assert.ok(result.failureCounts.unexpected_workflow_pause,reason);
+  }
+  for(const reason of [null,'pending_next_cycle'])assert.equal(final(changeAt(180000,v=>{
+    v.snapshot.observerConnection.lastReceipt.diagnostics.workflow.reason=reason;
+  })).pass,true);
+  for(const reason of [null,'pending_next_cycle','stop_unconfirmed']){
+    const rows=ROWS.map(value=>{
+      const at=Date.parse(value.receivedAtAfter);return at<TARGET.deadline?value:row(at,v=>{
+        v.snapshot.observerConnection.lastReceipt.diagnostics.workflow.reason=reason;
+      });
+    });
+    const result=final(rows);assert.equal(result.pass,false);assert.equal(result.complete,false);assert.ok(result.failureCounts.workflow_completion_unconfirmed);
+  }
 });
