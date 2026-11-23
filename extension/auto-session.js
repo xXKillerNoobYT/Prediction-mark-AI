@@ -60,7 +60,9 @@
       if(!['none','held'].includes(s.position?.state)||s.orders?.state!=='known'
         ||counts.some(key=>!Number.isSafeInteger(s.orders[key])||s.orders[key]<0))return 'private_state_unknown';
       if(s.position.state==='held'&&(!positive(s.position.quantity)||!['YES','NO'].includes(s.position.side)))return 'private_state_unknown';
-      if(!pendingReceipt&&(s.orders.submissionPendingQuantity||s.orders.pendingEntryQuantity||s.orders.pendingCloseQuantity))return 'order_pending';
+      // A native "submitting" row is an unconfirmed submission: never a routine wait (it stops the run).
+      if(!pendingReceipt&&s.orders.submissionPendingQuantity)return 'order_submission_pending';
+      if(!pendingReceipt&&(s.orders.pendingEntryQuantity||s.orders.pendingCloseQuantity))return 'order_pending';
       if(reply.order?.kind==='UNKNOWN'||reply.order?.kind==='SUBMITTING')return 'execution_uncertain';
       if(review?reply.order?.kind!=='REVIEW_READY':!kinds.has(reply.order?.kind)&&!(pendingReceipt&&['PENDING','PARTIALLY_FILLED'].includes(reply.order?.kind)))return 'order_not_idle';
       if(reply.order?.reason==='manual_edit'||reply.status?.reason==='manual_edit')return 'manual_edit';
