@@ -1,6 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
-const {marketFingerprint,quoteStatuses,sanitizeStrengthEvidence} = require('../extension/public-records.js');
+const {marketFingerprint,quoteStatuses,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
 
@@ -43,8 +43,9 @@ function forecastRequest(packet, image = null) {
     },
   };
   request.questions.settlement_yes.instructions+=' decisionMath gives sampled BTC context movement, target gap and time to cutoff. Its crossing proxy and movement bands are uncalibrated zero-drift scenarios, not the final-sixty-second CF BRTI settlement probability. Respect coverage gaps and basis uncertainty; do not convert them into certainty.';
-  request.questions.action.instructions+=' YES or NO supports new exposure on that side, including buying more of an existing position; WAIT blocks both new buys and buying more. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
+  request.questions.action.instructions+=' YES or NO identifies a supported hypothetical entry or additional-exposure scenario. WAIT means this recommendation does not support either scenario. These labels are analytical outputs, not execution permissions. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
   request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Jev development and operating expense does not lower trading strength; trading-fee and settlement uncertainty still matter. Never raise a score to meet an opportunity quota.';
+  for (const question of Object.values(request.questions)) question.instructions="Use the supplied numerical facts and scenario math to return research recommendations, strategic strength and uncertainty. Your outputs are advisory: they do not decide whether a transaction occurs, authorize transactions or place orders. A separate application controls any subsequent action. "+question.instructions;
   if (Buffer.byteLength(JSON.stringify(request)) > MAX_IMAGE_BODY + 49152) throw Error('request budget exceeded');
   return request;
 }
@@ -70,7 +71,7 @@ async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch
   } catch { throw Error('provider unavailable or invalid response'); }
 }
 
-function recommendation(result, packet, eligibility) {
+function recommendation(result, packet, eligibility, now=Date.now()) {
   eligibility = eligibility || {state:packet.current.entryState || 'unknown', hold:packet.current.entryHold !== false};
   const side = result.choice === 'YES' || result.choice === 'NO' ? result.choice : null;
   const perSide = quoteStatuses(packet.current.observation,Date.parse(packet.asOf));
@@ -86,7 +87,7 @@ function recommendation(result, packet, eligibility) {
   const base = {action:'WAIT', strength:result.strength, side:null, limitCents:null,
     method:'jev-noul-v1', uncalibrated:true, executionEnabled:false,
     reasons:['2¢ opening fee and 3¢ margin are hypothetical', 'Luna hold and execution restrictions unchanged'],reasonCodes:[]};
-  if (eligibility.state !== 'none' || eligibility.hold !== false) {
+  if (!researchEntryAllowed(eligibility,packet.current.observation?.roundKey,{running:eligibility.researchRunning===true,now})) {
     return {...base, reasons:['Round entry eligibility is held, filled, or unknown', ...base.reasons],
       reasonCodes:[eligibility.state === 'filled' ? 'entry_already' : eligibility.state !== 'none' ? 'entry_unknown' : 'entry_hold']};
   }

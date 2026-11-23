@@ -331,7 +331,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       && contractFingerprint(current.current.observation) === lastForecast.forecast.contractFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
     const eligibleRecommendation = valid ? recommendation(lastForecast.result,current,
-      getEligibility(current.current.observation.roundKey)) : null;
+      getEligibility(current.current.observation.roundKey),now()) : null;
     const estimate = buildEstimate(lastForecast?.forecast);
     const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
     const inputsMatch = !!(sameRound && fingerprint(current) === lastForecast.forecast.inputFingerprint);
@@ -419,7 +419,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         strengthEvidence:result.strengthEvidence,
         inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
         inputHash, inputFingerprint:signature,contractFingerprint:contractSignature,inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
-        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey)),
+        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey),now()),
         ...(attachedImage ? {image:{...attachedImage.metadata},researchOnly} : {})};
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
       const record = {type:'forecast', at, reference, forecast};

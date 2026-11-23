@@ -17,7 +17,7 @@ function replyFixture({documentId='document-a',roundKey=ROUND,order={kind:'IDLE'
 }
 
 function harness(t) {
-  let listener,sequence=0,reply=replyFixture(),transport=null;
+  let listener,sequence=0,reply=replyFixture(),transport=null,entryReads=0;
   const writes=[],requests=[],forwarded=[];
   const state={eventTabId:1,enabled:true,observation:{roundKey:ROUND}};
   class ClockDate extends Date {constructor(...args){super(...(args.length?args:[NOW]));}static now(){return NOW;}}
@@ -30,17 +30,29 @@ function harness(t) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
     chrome,Date:ClockDate,setTimeout,clearTimeout,
-    fetch:async(...args)=>{requests.push(args);throw Error('private bridge must not use HTTP');},
+    AbortSignal,fetch:async(url,options)=>{
+      requests.push([url,options]);assert.equal(url,'http://127.0.0.1:8765/entry');assert.equal(options.method,undefined);assert.equal(options.body,undefined);
+      return new Response(JSON.stringify({roundKey:state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(NOW).toISOString()}));},
   });
   t.after(()=>{
-    assert.deepEqual(writes,[],'private order and position state must remain in worker RAM');
-    assert.deepEqual(requests,[],'private retention must not post to logs, companion or provider');
+    assert.equal(writes.length,1);assert.deepEqual(Object.keys(writes[0]),['researchEntryAuthority']);
+    const value=writes[0].researchEntryAuthority;assert.deepEqual(Object.keys(value).sort(),['blocked','epoch','instance']);
+    assert.equal(typeof value.instance,'string');assert.ok(value.instance.length>0);assert.equal(value.epoch,0);assert.equal(value.blocked,false);
+    assert.doesNotMatch(JSON.stringify(writes),/synthetic-order|document-|position|orders|review|holdings/);
+    assert.equal(requests.length,entryReads,'private retention must not post or fetch account/provider data');
+    for(const [url,options]of requests){assert.equal(url,'http://127.0.0.1:8765/entry');assert.equal(options.method,undefined);assert.equal(options.body,undefined);}
   });
-  return {forwarded,setReply(value){reply=value;},setTransport(value){transport=value;},setRound(roundKey){state.observation={roundKey};},
+  const api={forwarded,setReply(value){reply=value;},setTransport(value){transport=value;},setRound(roundKey){state.observation={roundKey};},
     invoke(event,extra={}) {return new Promise(resolve=>{
       const message={type:'privateTicket',event,commandId:++sequence,expiresAt:NOW+8000,...extra};
       if(!listener(message,{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve))resolve({rejected:true});
     });}};
+  api.prepareEntry=async()=>{
+    entryReads++;
+    const view=await new Promise(resolve=>listener({type:'RESEARCH_ENTRY_STATUS',roundKey:state.observation.roundKey},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));
+    return api.invoke('PREPARE',{proposal:{action:'BUY',side:'YES',quantity:1,roundKey:state.observation.roundKey,limits:{recommendedCents:42},entryAuthority:view.authority}});
+  };
+  return api;
 }
 
 async function replaceUnresolvedDocument(f,{kind='PENDING',result={id:ORDER,status:'PENDING'}}={}) {
@@ -95,8 +107,8 @@ test('only a known terminal receipt for the same order releases a retained submi
     assert.equal(resolved.order.kind,terminal);assert.equal(resolved.order.reason,null);
     assert.deepEqual(clone(resolved.order.result),receipt);
     const before=manualMessages(f).length;
-    f.setReply(replyFixture({documentId:'document-b',order:{kind:'REVIEW_READY',review:{id:'new-synthetic-review'}}}));
-    await f.invoke('PREPARE');await f.invoke('COMMIT',{reviewId:'new-synthetic-review'});
+    f.setReply(replyFixture({documentId:'document-b',order:{kind:'REVIEW_READY',review:{id:'new-synthetic-review',action:'BUY',side:'YES',quantity:1,limitCents:42}}}));
+    await f.prepareEntry();await f.invoke('COMMIT',{reviewId:'new-synthetic-review'});
     assert.deepEqual(manualMessages(f).slice(before).map(message=>message.event),['PREPARE','COMMIT']);
   }
 });
@@ -174,7 +186,7 @@ test('a lost COMMIT response retains its reserved review across page replacement
   const matching={side:'YES',action:'BUY',quantity:1,limitCents:42,status:'FILLED'};
   const baseline={...matching,id:'synthetic-preexisting-order'};
   f.setReply(replyFixture({order:{kind:'REVIEW_READY',review},items:[baseline]}));
-  assert.equal((await f.invoke('PREPARE')).order.review.id,review.id);
+  assert.equal((await f.prepareEntry()).order.review.id,review.id);
   f.setTransport((message,value)=>{
     if(message.event==='COMMIT')throw Error('synthetic document replaced before response');
     return value;
@@ -211,7 +223,7 @@ test('simultaneous COMMIT requests reserve one review and forward only one submi
   const f=harness(t),reviewId='synthetic-review';let rejectCommit;
   const pending=new Promise((_,reject)=>{rejectCommit=reject;});
   f.setReply(replyFixture({order:{kind:'REVIEW_READY',review:{id:reviewId,action:'BUY',side:'YES',quantity:1,limitCents:42}}}));
-  await f.invoke('PREPARE');
+  await f.prepareEntry();
   f.setTransport((message,value)=>message.event==='COMMIT'?pending:value);
   const first=f.invoke('COMMIT',{reviewId}),second=f.invoke('COMMIT',{reviewId});
   const blocked=await second;
@@ -228,7 +240,7 @@ test('a delayed pre-submit READ cannot restore a review while its submission is 
   const f=harness(t),reviewId='synthetic-review';let releaseRead,rejectCommit;
   const delayedRead=new Promise(resolve=>{releaseRead=resolve;}),pendingCommit=new Promise((_,reject)=>{rejectCommit=reject;});
   const prepared=replyFixture({order:{kind:'REVIEW_READY',review:{id:reviewId,action:'BUY',side:'YES',quantity:1,limitCents:42}}});
-  f.setReply(prepared);await f.invoke('PREPARE');
+  f.setReply(prepared);await f.prepareEntry();
   f.setTransport((message,value)=>message.event==='READ'?delayedRead:message.event==='COMMIT'?pendingCommit:value);
   const reading=f.invoke('READ');await new Promise(resolve=>setImmediate(resolve));
   const submitting=f.invoke('COMMIT',{reviewId});await new Promise(resolve=>setImmediate(resolve));

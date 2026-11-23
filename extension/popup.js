@@ -17,6 +17,7 @@ if (globalThis.chrome?.storage) {
   let providerReachable = false;
   let providerCheckedAt = -Infinity;
   let entryStatus = null;
+  let entryGeneration=0,entryChange=null,entryAuthority=null;
   let providerGeneration = 0;
   let panelBusy = false;
   let providerBusy = false;
@@ -361,13 +362,14 @@ if (globalThis.chrome?.storage) {
   function actionProposals(){
     if(!globalThis.Proposals)return null;
     let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
-    return Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
+    const model=Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
       running:currentMarketReady()&&currentObservationBound(o)&&providerStatus?.safety?.state!=='paused',jevRunning:providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
-        &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryStatus,privateContext:privateSnapshot,
+        &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryChange&&!entryChange.confirmed?null:entryStatus,privateContext:privateSnapshot,
       tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:actionThreshold(),
       orderSizing:state.orderSizing,
       sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null,
       runningCostEstimate:providerStatus?.runningCostEstimate,settlementFeeCents:providerStatus?.settings?.decisionCosts?.settlementFeeCents},Date.now());
+    return {...model,sides:Object.fromEntries(Object.entries(model.sides).map(([side,values])=>[side,values.map(p=>['BUY','BUY_MORE'].includes(p.action)?{...p,entryAuthority}:p)]))};
   }
   function renderDecisionMath(){
     const math=providerStatus?.decisionMath,age=Date.now()-Date.parse(math?.asOf);
@@ -519,7 +521,8 @@ if (globalThis.chrome?.storage) {
       && providerStatus?.safety?.state!=='paused' && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
-    const entryCandidate=rec?.action?.startsWith('BUY ') && rec.strength>=7 && entryStatus?.state==='none' && entryStatus?.hold===false
+    const researchEntryOpen=(!entryChange||entryChange.confirmed)&&PublicRecords.researchEntryAllowed(entryStatus,observation?.roundKey,{running:!!valid,now:Date.now()});
+    const entryCandidate=rec?.action?.startsWith('BUY ') && rec.strength>=7 && researchEntryOpen
       && liveQuotes[proposedSide]?.askStatus==='fresh' ? proposedSide : null;
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
     const side = issued?.recommendation?.side || issued?.inputObservation?.pairs?.[0]?.side || 'YES';
@@ -537,9 +540,11 @@ if (globalThis.chrome?.storage) {
       if (Date.now()>=Date.parse(estimate.expiresAt)) states.push('expired');
       if (!status.liveUsable) states.push('live source evidence incomplete');
       if (issued?.researchOnly) states.push('image research only');
-      if (entryStatus?.state==='filled') states.push('entry already reported');
-      else if (entryStatus?.state!=='none') states.push('entry state unknown');
-      if (entryStatus?.hold!==false) states.push('entry held');
+      if(!researchEntryOpen){
+        if (entryStatus?.state==='filled') states.push('entry already reported');
+        else if (entryStatus?.state!=='none') states.push('entry state unknown');
+        if (entryStatus?.hold!==false) states.push('entry held');
+      }
       if (estimate.strength===6) states.push('watch strength');
       else if (estimate.strength<6) states.push('strength below watch');
       if (target?.observedAskCents==null) states.push('original ask missing');
@@ -645,7 +650,7 @@ if (globalThis.chrome?.storage) {
       :Date.now()>=Date.parse(issued.expiresAt)?'forecast expired; waiting for next forecast'
       :!status.usable?'current observations incomplete or stale'
       :rec?.action?.startsWith('BUY ')&&liveQuotes[proposedSide]?.askStatus!=='fresh'?'current observed quote exceeds 5s; waiting for a fresh reading'
-      :entryStatus?.state!=='none'||entryStatus?.hold!==false?'research entry is held or unknown'
+      :!researchEntryOpen?'research entry is held or unknown'
       :issued.strength<7?`strength ${issued.strength}/10; entry requires at least 7/10`
       :policyReasons.length?policyReasons.join('; ')
       :'Jev/policy recommends waiting; no eligible entry';
@@ -661,7 +666,9 @@ if (globalThis.chrome?.storage) {
     const meter = document.getElementById('strengthMeter');
     if (meter) { meter.hidden = !valid||!estimate; if (valid&&estimate) meter.value = estimate.strength; }
     setText('strengthLabel',valid&&estimate ? `Current estimate strength ${estimate.strength}/10 · heuristic, not win probability` : 'Current strength unavailable; previous forecast details below.');
-    setText('entryGate', `Research entry: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Existing experiment restrictions remain active.`);
+    setText('entryGate',entryChange&&!entryChange.confirmed?'Research acknowledgement unconfirmed. Entry actions are blocked. Private position and order checks remain required.':entryStatus?.origin==='default'
+      ?`Account state unknown. Research ${researchEntryOpen?'enabled for this running session':'waits for a current running session'}. Private position and order checks remain required.`
+      :`Research acknowledgement: ${entryStatus?.state || 'unknown'} · hold ${entryStatus?.hold !== false}. Account position and orders still require private verification.`);
     setText('forecastDetails', displayForecast
       ? `${!valid?'Historical only. ':''}Last issued uncalibrated pYES ${displayForecast.probabilityYes}; action confidence is separate. `
         + `Input asOf ${displayForecast.inputAsOf}; expires ${displayForecast.expiresAt}. `
@@ -736,10 +743,39 @@ if (globalThis.chrome?.storage) {
     setText('reason', rec?.reasons?.join('. ').replace(/Luna/gi,'existing experiment') || 'Outcome forecasts are experimental and uncalibrated. BTC context is not the settlement source.');
   }
 
+  function acceptEntry(value,generation){
+    if(generation!==entryGeneration)return;
+    const at=Date.parse(value?.asOf),current=Number.isFinite(at)&&Date.now()>=at&&Date.now()-at<5000
+      &&['default','user'].includes(value?.origin)&&typeof value?.researchRunning==='boolean';
+    if(entryChange&&value?.roundKey===state.observation?.roundKey&&value.roundKey!==entryChange.roundKey&&current){
+      entryGeneration++;entryChange=null;
+    }
+    if(entryChange){
+      entryChange.confirmed=entryChange.postConfirmed&&current&&value.origin==='user'&&value.roundKey===entryChange.roundKey
+        &&value.state===entryChange.state&&value.hold===entryChange.hold;
+      if(!entryChange.confirmed){entryStatus=null;return;}
+    }
+    entryStatus=value;
+  }
+  function invalidateEntryIntent(){
+    if(['BUY','BUY_MORE'].includes(selectedIntent?.action)||['BUY','BUY_MORE'].includes(manualStatus.review?.action)){
+      selectedIntent=null;
+      if(!['SUBMITTING','UNKNOWN'].includes(manualStatus.kind)){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'entry_acknowledgement_pending'};}
+    }
+  }
+  function acceptResearchEntry(view,generation){
+    const stamp=view?.authority,known=state.researchEntryAuthority||entryAuthority;
+    if(!stamp||typeof stamp.instance!=='string'||!Number.isSafeInteger(stamp.epoch)||stamp.epoch<0||typeof view.blocked!=='boolean')return;
+    if(known&&(known.instance!==stamp.instance||known.epoch>stamp.epoch))return;
+    if(generation!==entryGeneration)return;entryAuthority=stamp;
+    if(entryChange)entryChange.postConfirmed=view.confirmed===true;
+    acceptEntry(view.entry,generation);if(view.blocked)entryStatus=null;
+  }
   async function refreshCompanion() {
     if (refreshing) return;
     refreshing = true;
     const generation = providerGeneration;
+    const entryReadGeneration=entryGeneration;
     try {
       const response = await fetch('http://127.0.0.1:8765/snapshot', {
         cache:'no-store', signal:AbortSignal.timeout(3000),
@@ -755,8 +791,7 @@ if (globalThis.chrome?.storage) {
             acceptProviderStatus(value);
           }
         } else providerReachable = false;
-        const entryResponse = await fetch('http://127.0.0.1:8765/entry', {cache:'no-store',signal:AbortSignal.timeout(3000)});
-        if (entryResponse.ok) entryStatus = await entryResponse.json();
+        acceptResearchEntry(await chrome.runtime.sendMessage({type:'RESEARCH_ENTRY_STATUS',roundKey:state.observation?.roundKey}),entryReadGeneration);
       } catch { providerReachable = false; }
     } catch {
       companion = null;
@@ -1048,13 +1083,13 @@ if (globalThis.chrome?.storage) {
       const response=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(response);
       if(!sourceRecoveryWaiting()&&selectedIntent&&['ARMED','SYNCING'].includes(privateStatus.kind)){
         const p=actionProposals()?.sides[selectedIntent.side]?.find(value=>value.action===selectedIntent.action);
-        const update=await privateRequest('UPDATE',p);if(generation!==privateUiGeneration)return;acceptPrivate(update);
+        const update=await privateRequest('UPDATE',p?{...p,entryAuthority:selectedIntent.entryAuthority}:p);if(generation!==privateUiGeneration)return;acceptPrivate(update);
       }
     }finally{privateBusy=false;render();}
   }
   async function selectProposal(side,action){
     if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
-    const generation=++privateUiGeneration;selectedIntent={side,action};privateBusy=true;manualBusy=true;
+    const generation=++privateUiGeneration,authority=entryAuthority;selectedIntent={side,action,entryAuthority:authority};privateBusy=true;manualBusy=true;
     try{
       await privateRequest('PAUSE');if(generation!==privateUiGeneration)return;
       const value=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(value);
@@ -1063,7 +1098,7 @@ if (globalThis.chrome?.storage) {
       const proposal=actionProposals()?.sides[side]?.find(value=>value.action===action);
       if(!proposal?.eligible){manualStatus={kind:'PAUSED',reason:proposal?.reasons?.[0]||'proposal_unavailable'};return;}
       manualStatus={kind:'PREPARING'};render();
-      const result=await privateRequest('PREPARE',proposal);if(generation!==privateUiGeneration)return;acceptPrivate(result);
+      const result=await privateRequest('PREPARE',{...proposal,entryAuthority:authority});if(generation!==privateUiGeneration)return;acceptPrivate(result);
       if(manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;
       await refreshWorkflow();if(generation!==privateUiGeneration)return;
       if(!manualWorkflowReady()||sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:sourceRecoveryWaiting()?'waiting_for_fresh_data':'workflow_stopped'};await privateRequest('PAUSE');return;}
@@ -1076,6 +1111,7 @@ if (globalThis.chrome?.storage) {
   }
   async function submitManualOrder(){
     if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
+    if(['BUY','BUY_MORE'].includes(manualStatus.review.action)&&entryChange&&!entryChange.confirmed)return;
     const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualBusy=true;manualStatus={...manualStatus,kind:'SUBMITTING'};render();
     try {acceptPrivate(await privateRequest('COMMIT',undefined,{reviewId}));}
     finally {manualBusy=false;render();}
@@ -1127,7 +1163,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority']).then(value => {
     state = value;
     stateLoaded=true;
     const preferredStrength=workflowPreferences().limits.minRating;
@@ -1138,6 +1174,11 @@ if (globalThis.chrome?.storage) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const [key, value] of Object.entries(changes)) state[key] = value.newValue;
+    if(changes.researchEntryAuthority){
+      const next=changes.researchEntryAuthority.newValue;
+      if(!next||!entryAuthority||next.instance!==entryAuthority.instance||next.epoch!==entryAuthority.epoch||next.blocked){entryStatus=null;invalidateEntryIntent();}
+      entryAuthority=next;
+    }
     render();
     if (changes.enabled) void reconcileDependency();
     if (changes.logStatus) void refreshCompanion();
@@ -1293,11 +1334,17 @@ if (globalThis.chrome?.storage) {
     }
   });
   for (const [id,value] of [['allowResearchEntry',{state:'none',hold:false}],['reportEntry',{state:'filled',hold:true}],['holdResearchEntry',{state:'unknown',hold:true}]]) {
-    on(id,'click',async()=>{
-      try {
-        await providerPost('/entry',{...value,roundKey:companion?.roundKey});
-        await refreshCompanion();
-      } catch { setText('keyStatus','Current round acknowledgement unavailable.'); }
+    on(id,'click',()=>{
+      const change=entryChange={...value,roundKey:companion?.roundKey,generation:++entryGeneration,postConfirmed:false,confirmed:false};entryStatus=null;
+      invalidateEntryIntent();
+      render();
+      return (async()=>{
+        try{
+          const view=await chrome.runtime.sendMessage({type:'RESEARCH_ENTRY_SET',...value,roundKey:change.roundKey});
+          if(change!==entryChange)return;acceptResearchEntry(view,change.generation);
+        }catch{if(change===entryChange)setText('keyStatus','Current round acknowledgement unavailable. Entry actions remain blocked.');}
+        finally{render();}
+      })();
     });
   }
   on('openCompact','click',()=>{

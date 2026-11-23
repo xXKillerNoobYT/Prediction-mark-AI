@@ -1,6 +1,12 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const Market=require('../extension/market.js'),P=require('../extension/public-records.js'),Proposals=require('../extension/proposals.js');
 const {create}=require('../extension/live-sync.js'),Settings=require('../extension/settings.js');
+function assertStartupAuthorityOnly(writes){
+  assert.equal(writes.length,1);assert.deepEqual(Object.keys(writes[0]),['researchEntryAuthority']);
+  const value=writes[0].researchEntryAuthority;assert.deepEqual(Object.keys(value).sort(),['blocked','epoch','instance','roundKey']);
+  assert.equal(typeof value.instance,'string');assert.ok(value.instance.length>0);assert.equal(value.epoch,0);assert.equal(typeof value.blocked,'boolean');
+  assert.equal(value.roundKey,undefined);assert.doesNotMatch(JSON.stringify(writes),/synthetic-private-canary|synthetic-native-receipt|synthetic-native|position|orders|holdings/);
+}
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=t=>new Date(t).toISOString();
 function fixture(){
   const title='BTC 15 min · 6:30–6:45 PM EST';
@@ -15,6 +21,38 @@ function fixture(){
   const privateContext={observedAt:iso(T),binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl,collectorCommandId:2,contractFingerprint:P.contractFingerprint(o),side:'YES',mode:'BUY'},position:{state:'none'},orders,ticket:{verified:true}};
   return {forecast,observation:o,spot,running:true,entry:{state:'none',hold:false},privateContext,tabId:1,collectorCommandId:2,threshold:7};
 }
+test('default research permission is current, round-bound and separate from account acknowledgement',()=>{
+  const f=fixture(),roundKey=f.observation.roundKey;
+  const entry={roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:iso(T)};
+  const allowed=(value=entry,running=true,at=T)=>P.researchEntryAllowed(value,roundKey,{running,now:at});
+  assert.equal(allowed(),true);assert.equal(entry.state,'unknown');assert.equal(entry.hold,true);
+  for(const value of [null,undefined,{},'unknown',true,{...entry,asOf:undefined},{...entry,asOf:T}])assert.equal(P.researchEntryAllowed(value,roundKey,{running:true,now:T}),false);
+  for(const patch of [{origin:'user'},{origin:'forged'},{origin:undefined},{roundKey:'other'},{roundKey:null},
+    {state:'none'},{hold:false},{researchRunning:false},{researchRunning:'true'},{asOf:iso(T+1)},{asOf:iso(T-5000)},{asOf:'invalid'}]){
+    assert.equal(allowed({...entry,...patch}),false,JSON.stringify(patch));
+  }
+  assert.equal(allowed(entry,false),false);assert.equal(allowed(entry,true,T+4999),true);assert.equal(allowed(entry,true,T+5000),false);
+  const user={...entry,origin:'user',state:'none',hold:false};assert.equal(allowed(user),true);
+  assert.equal(allowed(user,false),false);assert.equal(allowed({...user,researchRunning:false}),false);
+  assert.equal(allowed({...user,hold:true}),false);assert.equal(allowed({...user,state:'unknown'}),false);
+  assert.equal(allowed({...user,state:'filled'}),false);
+  assert.equal(P.researchEntryAllowed({...user,state:'filled'},roundKey,{running:true,allowReported:true,now:T}),true);
+});
+
+test('default research permits an otherwise verified BUY without weakening private proof or CLOSE',()=>{
+  const f=fixture();f.entry={roundKey:f.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:iso(T)};
+  assert.equal(Proposals.build(f,T).sides.YES[0].eligible,true);
+  for(const change of [v=>v.privateContext.position={state:'unknown'},v=>v.privateContext.orders.state='unknown',
+    v=>v.privateContext.orders.submissionPendingQuantity=1,v=>v.privateContext.observedAt=iso(T-5000),
+    v=>v.observation.pairs.find(p=>p.side==='YES').ask=null]){
+    const v=structuredClone(f);change(v);assert.equal(Proposals.build(v,T).sides.YES[0].eligible,false);
+  }
+  for(const entry of [{...f.entry,origin:'user'},{...f.entry,asOf:iso(T-5000)},{...f.entry,roundKey:'other'}]){
+    const v=structuredClone(f);v.entry=entry;const buy=Proposals.build(v,T).sides.YES[0];assert.equal(buy.eligible,false);assert.ok(buy.reasons.includes('research_entry_held'));
+  }
+  f.entry.origin='user';f.privateContext.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};f.privateContext.binding.mode='CLOSE';
+  assert.equal(Proposals.build(f,T).sides.YES.find(p=>p.action==='CLOSE').eligible,true);
+});
 function rig(mode='BUY'){
   let now=T,writes=0;
   const binding={tabId:1,documentId:'synthetic-document',collectorCommandId:2,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic-ticket',side:'YES',mode,mappingId:'unique-fields',threshold:7};
@@ -209,14 +247,14 @@ test('Jev receives five-second live statuses and non-executable reciprocal estim
 test('private owned-tab bridge returns RAM snapshots without storage writes or localhost/provider requests',async()=>{
   let listener;const writes=[],requests=[],messages=[];
   const secret='synthetic-private-canary';
-  const chrome={storage:{local:{async get(keys){return Object.fromEntries(keys.map(k=>[k,k==='eventTabId'?1:true]));},async set(value){writes.push(value);}}},
+  const chrome={storage:{local:{async get(keys){if(keys==='researchEntryMutation')return {};return Object.fromEntries(keys.map(k=>[k,k==='eventTabId'?1:true]));},async set(value){writes.push(value);}}},
     tabs:{async get(){return {url:'https://robinhood.com/events/synthetic-ticket?source=event_contract_position'};},async sendMessage(id,message){messages.push(message);return {snapshot:{position:{synthetic:secret}},status:{kind:'OFF'}};}},
     runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,Date,setTimeout,clearTimeout,fetch:async(...args)=>{requests.push(args);return {};}});
   const invoke=sender=>new Promise(resolve=>{if(!listener({type:'privateTicket',event:'READ'},sender,resolve))resolve({rejected:true});});
   assert.equal((await invoke({id:'owned',url:'chrome-extension://owned/sidepanel.html'})).snapshot.position.synthetic,secret);
   assert.equal((await invoke({id:'other',url:'chrome-extension://owned/sidepanel.html'})).rejected,true);
-  assert.equal(writes.length,0);assert.equal(requests.length,0);assert.doesNotMatch(JSON.stringify(messages),/synthetic-private-canary/);
+  assertStartupAuthorityOnly(writes);assert.equal(requests.length,0);assert.doesNotMatch(JSON.stringify(messages),/synthetic-private-canary/);
 });
 
 test('native FILLED and UNKNOWN receipts never wait on or fail with optional post-reply public metadata',async()=>{
@@ -226,6 +264,7 @@ test('native FILLED and UNKNOWN receipts never wait on or fail with optional pos
       binding:{roundKey:'synthetic-round',documentId:'synthetic-native',sourceUrl:'https://robinhood.com/events/btc-native'},
       orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0,items:[]},position:{state:'held',side:'YES',quantity:1}}};
     const chrome={storage:{local:{async get(keys){
+      if(keys==='researchEntryMutation')return {};
       if(nativeReplied)return failure==='reject'?Promise.reject(Error('synthetic metadata unavailable')):new Promise(()=>{});
       assert.ok(Array.isArray(keys),'initial binding/metadata are one bounded existing array read');
       return {eventTabId:1,enabled:true,observation:undefined};
@@ -240,7 +279,7 @@ test('native FILLED and UNKNOWN receipts never wait on or fail with optional pos
     assert.equal(value.order.kind,kind);assert.equal(value.snapshot.position.state,'held');
     const retained=vm.runInContext('privateRounds.get("synthetic-round")',context);
     assert.equal(retained.order.kind,kind);assert.equal(retained.publicIdentity,undefined,'missing original public metadata cannot create settlement authority');
-    assert.deepEqual(writes,[]);assert.deepEqual(requests,[]);
+    assertStartupAuthorityOnly(writes);assert.deepEqual(requests,[]);
   }
 });
 

@@ -425,8 +425,18 @@ function contractFingerprint(observation) {
 }
 function canonicalTerms(value){if(!value)return value;const {displayThreshold,...terms}=value;return terms;}
 
+function researchEntryAllowed(entry,roundKey,{running=false,allowReported=false,now=Date.now()}={}) {
+  if(!entry||typeof roundKey!=='string'||!roundKey||typeof entry.hold!=='boolean'
+    ||!['unknown','none','filled'].includes(entry.state)||entry.roundKey!==undefined&&entry.roundKey!==roundKey)return false;
+  const acknowledged=entry.hold===false&&(entry.state==='none'||allowReported&&entry.state==='filled');
+  if(entry.origin===undefined)return !('asOf' in entry)&&!('researchRunning' in entry)&&acknowledged;
+  const at=typeof entry.asOf==='string'?Date.parse(entry.asOf):NaN;
+  if(!['default','user'].includes(entry.origin)||entry.roundKey!==roundKey||running!==true||entry.researchRunning!==true
+    ||!Number.isFinite(now)||!Number.isFinite(at)||now<at||now-at>=5000)return false;
+  return entry.origin==='default'?entry.state==='unknown'&&entry.hold===true:acknowledged;
+}
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

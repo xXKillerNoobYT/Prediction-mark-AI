@@ -24,7 +24,7 @@
       if(!knownPosition)reasons.push('position_state_unknown');
       if(action==='BUY'||action==='BUY_MORE'){
         if(knownOrders&&(orders.pendingEntryQuantity>0||orders.pendingCloseQuantity>0))reasons.push('order_pending');
-        if(!['none','filled'].includes(entry?.state)||entry?.hold!==false)reasons.push('research_entry_held');
+        if(!P.researchEntryAllowed(entry,observation?.roundKey,{running:args.running===true&&(args.jevRunning??args.running)===true,allowReported:true,now}))reasons.push('research_entry_held');
       }
       const fee=privateContext?.ticket?.verified&&privateContext.binding?.side===side&&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY')
         &&privateContext.ticket.quantity===quantity&&privateContext.ticket.limitCents===limits?.recommendedCents

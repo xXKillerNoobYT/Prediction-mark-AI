@@ -45,7 +45,7 @@ async function harness(options = {}) {
   }
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
-  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[],researchReads=[],researchWrites=[];
+  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[],researchReads=[],researchWrites=[],entryWrites=[];
   let budgetCalculations=0;
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
@@ -53,6 +53,9 @@ async function harness(options = {}) {
   let workflowStatus={state:options.privateSnapshot?'running':'stopped',mode:'manual',cycleLimit:0,remainingCycles:null,reason:null,stopPending:false,recoveryPending:false,...options.workflowStatus};
   let privatePhase='OFF';
   let privateOrder=options.privateOrder||{kind:'IDLE'};
+  let entryEpoch=0,entryPending=false,entryQueue=Promise.resolve();
+  const entryView=(epoch,entry,confirmed=true)=>({authority:{instance:'fixture-entry',epoch,roundKey:state.observation?.roundKey},
+    blocked:entryPending||epoch!==entryEpoch||entry?.origin==='user'&&entry.hold===true,confirmed,entry});
   const changes = [];
   const listeners = [];
   const tabs = new Map();
@@ -66,6 +69,21 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
+        if(message.type==='RESEARCH_ENTRY_STATUS'){
+          const epoch=entryEpoch,entry=structuredClone(options.entryStatus||{state:'none',hold:false});
+          if(options.entryGate)await options.entryGate.promise;return entryView(epoch,entry,!entryPending);
+        }
+        if(message.type==='RESEARCH_ENTRY_SET'){
+          const epoch=++entryEpoch;entryPending=true;
+          const task=entryQueue.catch(()=>{}).then(async()=>{
+            const body={roundKey:message.roundKey,state:message.state,hold:message.hold};entryWrites.push(body);
+            if(options.entryPostGate)await options.entryPostGate.promise;
+            if(options.entryPostFailure)throw Error('synthetic acknowledgement lost');
+            if(options.entryStatus?.state==='filled'&&body.state!=='filled')throw Error('synthetic409');
+            options.entryStatus={...body,origin:'user',researchRunning:true,asOf:new Date(now).toISOString()};
+            if(epoch===entryEpoch)entryPending=false;return entryView(epoch,structuredClone(options.entryStatus),epoch===entryEpoch);
+          });entryQueue=task;return task;
+        }
         if(message.type==='WORKFLOW_STATUS'){
           if(options.failedWorkflowStatus)throw Error('fixture workflow unavailable');
           return {...workflowStatus,automatic:automaticStatus};
@@ -157,7 +175,7 @@ async function harness(options = {}) {
       snapshotReads.push(now);
       if (options.offlineSnapshot) throw Error('offline');
       return new Response(JSON.stringify({
-      logDestination:'/original/Prediction-mark-AI/runtime/records.jsonl', logStatus:'recording',
+      roundKey:state.observation?.roundKey,logDestination:'/original/Prediction-mark-AI/runtime/records.jsonl', logStatus:'recording',
       capabilities:options.legacyCompanion?{}:{observerStopStopsJev:true},
       }));
     }
@@ -175,8 +193,17 @@ async function harness(options = {}) {
       return new Response(JSON.stringify(mockProvider));
     }
     if (url.endsWith('/entry')) {
+      if(config.method==='POST'){
+        const body=JSON.parse(config.body);entryWrites.push(body);
+        if(options.entryPostGate)await options.entryPostGate.promise;
+        if(options.entryPostFailure)throw Error('synthetic entry acknowledgement lost');
+        if(options.entryStatus?.state==='filled'&&body.state!=='filled')return new Response('{}',{status:409});
+        options.entryStatus={...body,origin:'user',researchRunning:true,asOf:new Date(now).toISOString()};
+        return new Response(JSON.stringify(options.entryStatus));
+      }
+      const response=JSON.stringify(options.entryStatus || {state:'none',hold:false});
       if(options.entryGate)await options.entryGate.promise;
-      return new Response(JSON.stringify(options.entryStatus || {state:'none',hold:false}));
+      return new Response(response);
     }
     if(url.endsWith('/safety/issue')){providerRequests.push({url,body:JSON.parse(config.body)});return new Response('{}');}
     if (url.includes('/provider/')) {
@@ -233,7 +260,7 @@ async function harness(options = {}) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,researchReads,researchWrites,
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,researchReads,researchWrites,entryWrites,
     budgetCalculations:()=>budgetCalculations,updateResearch(value){options.researchStatus=value;},
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
     updateAutomatic(value){automaticStatus={...automaticStatus,...value};},
@@ -1058,6 +1085,69 @@ test('real provider history survives data gaps without repopulating current card
     assert.equal(calls,2);assert.equal(f.modelTicks(),0);assert.equal(f.providerRequests.length,0);
     assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT'].includes(message.event)),false);
   }finally{session.stop();}
+});
+
+test('Manual default research enables BUY while its account acknowledgement remains unknown',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),roundKey=fixture.state.observation.roundKey;
+  const entryStatus={roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  assert.match(f.elements.get('entryGate').textContent,/account state.*unknown/i);
+  assert.doesNotMatch(f.elements.get('entryGate').textContent,/no matching position|no entry yet/i);
+  assert.match(f.elements.get('signal').textContent,/BUY YES/);
+  assert.deepEqual(f.entryWrites,[]);
+  assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT'].includes(message.event)),false);
+  for(const change of [{origin:'user'},{roundKey:'other'},{asOf:new Date(fixture.now-5000).toISOString()},{researchRunning:false}]){
+    const blocked=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus:{...entryStatus,...change}});
+    await blocked.click('checkTicket');assert.equal(blocked.elements.get('yesSelectBUY').disabled,true);
+    await blocked.click('yesSelectBUY');assert.equal(blocked.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('Pause and I entered block immediately and reject an older default response',async()=>{
+  for(const button of ['holdResearchEntry','reportEntry']){
+    const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+      entryStatus:{roundKey:fixture.state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()}};
+    const f=await harness(options);await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    const oldRead=deferred(),post=deferred();options.entryGate=oldRead;f.render();await f.flush();await f.flush();
+    options.entryPostGate=post;const pending=f.click(button);assert.equal(f.elements.get('yesSelectBUY').disabled,true,'local intent blocks before POST');
+    await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'),false);
+    post.resolve();await f.flush();oldRead.resolve();await pending;await f.flush();await f.flush();
+    assert.equal(options.entryStatus.origin,'user');assert.equal(options.entryStatus.hold,true);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('unconfirmed entry changes remain blocked and superseded writes cannot reopen a newer Pause',async()=>{
+  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    entryStatus:{roundKey:fixture.state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()}};
+  const f=await harness(options);await f.click('checkTicket');options.entryPostFailure=true;
+  await f.click('holdResearchEntry');f.render();await f.flush();await f.flush();assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  options.entryPostFailure=false;await f.click('allowResearchEntry');assert.equal(f.elements.get('yesSelectBUY').disabled,false,'fresh explicit recovery can reopen research');
+  const post=deferred();options.entryPostGate=post;const older=f.click('allowResearchEntry');await f.flush();const newer=f.click('holdResearchEntry');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);post.resolve();await Promise.all([older,newer]);await f.flush();
+  assert.equal(options.entryStatus.state,'unknown');assert.equal(options.entryStatus.hold,true);assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.deepEqual(f.entryWrites.slice(-2).map(e=>e.state),['none','unknown']);
+});
+
+test('entry acknowledgement invalidates a pending BUY intent while verified CLOSE remains available',async()=>{
+  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    entryStatus:{roundKey:fixture.state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()}};
+  const f=await harness(options);await f.click('checkTicket');const read=deferred();options.readGate=read;
+  const buy=f.click('yesSelectBUY');await f.flush();const hold=f.click('holdResearchEntry');read.resolve();await Promise.all([buy,hold]);
+  assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  const heldFixture=candidateFixture('YES'),snapshot=privateFixture(heldFixture);snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};snapshot.binding.mode='CLOSE';
+  const close=await harness({...heldFixture,panel:true,proposals:true,privateSnapshot:snapshot});await close.click('checkTicket');await close.click('holdResearchEntry');
+  assert.equal(close.elements.get('heldCLOSESelect').disabled,false);
+});
+test('another popup revokes a pending entry through shared authority metadata',async()=>{
+  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const f=await harness(options);await f.click('checkTicket');const read=deferred();options.readGate=read;
+  const buy=f.click('yesSelectBUY');await f.flush();
+  await f.setStorage({researchEntryAuthority:{instance:'fixture-entry',epoch:1,roundKey:fixture.state.observation.roundKey,blocked:true}});
+  read.resolve();await buy;f.render();await f.flush();
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
 });
 
 test('model WAIT disables buy preparation and displays score separately from confidence',async()=>{

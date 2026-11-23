@@ -76,6 +76,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   let logStatus = 'unknown';
   let activeLogFile=logFile;
   const entryEligibility = new Map();
+  let provider=null;
+  function entryForRound(roundKey){
+    const saved=entryEligibility.get(roundKey);
+    return {roundKey:roundKey||null,...(saved||{state:'unknown',hold:true}),origin:saved?'user':'default',
+      researchRunning:!!roundKey&&roundKey===latest?.roundKey&&provider?.isRunning()===true,asOf:new Date(now()).toISOString()};
+  }
   const history = createHistory();
   let archiveMetadata=null;
   let collectorDiagnostics=null;
@@ -123,12 +129,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
-  const provider = createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
+  provider = createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
     onAcceptedForecast:()=>advanceShadow(),
     getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
     getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),recoverSafetyData:value=>safety.recoverData(value),
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
-    getEligibility:roundKey=>entryEligibility.get(roundKey) || {state:'unknown',hold:true}, appendForecast(record) {
+    getEligibility:entryForRound, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');
     history.ingest(clean); remember(signals, clean.reference);
@@ -245,8 +251,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry','/safety'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
-      if (req.url === '/entry') return reply(200,{roundKey:latest?.roundKey || null,
-        ...(entryEligibility.get(latest?.roundKey) || {state:'unknown',hold:true})});
+      if (req.url === '/entry') {provider.runtimeState();return reply(200,entryForRound(latest?.roundKey));}
       if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status()});
       if(req.url==='/context'){
         try{return reply(200,context(provider.status().settings));}
