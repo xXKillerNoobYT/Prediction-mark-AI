@@ -3,7 +3,8 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
-const {safeComputerName,resolveLogFile,appendRecord,readArchive,LIMITS}=require('../companion/log-store.cjs');
+const crypto=require('node:crypto');
+const {safeComputerName,resolveLogFile,appendRecord,readArchive,LIMITS,WRITE_SEGMENT_MAX}=require('../companion/log-store.cjs');
 const {createServer,recordedExport}=require('../companion/server.cjs');
 const {createHistory}=require('../companion/market-context.cjs');
 const {forecastRequest}=require('../companion/forecast.cjs');
@@ -207,14 +208,70 @@ test('full machine logs rotate without changing existing bytes and restore newes
   assert.ok(archive.records.some(record=>record.at===iso(T)&&record.evidenceReceivedAt===iso(T)));
 });
 
-test('rotation refuses linked segments and stops at a bounded capacity without deleting files',t=>{
+test('rotation refuses linked segments and stops at the finite four-digit capacity without deleting files',t=>{
   const {root,runtime,dir}=directory(t),own=resolveLogFile(root,'host-a');
-  const segment=path.join(runtime,'records.host-a.part-0032.jsonl'),outside=path.join(dir,'outside');
+  assert.equal(WRITE_SEGMENT_MAX,9999);
+  const segment=path.join(runtime,'records.host-a.part-9999.jsonl'),outside=path.join(dir,'outside');
   fs.writeFileSync(outside,'unchanged');fs.linkSync(outside,segment);
   assert.throws(()=>appendRecord(own,spot(T)),/unsafe/);
   fs.unlinkSync(segment);fs.writeFileSync(segment,'');fs.truncateSync(segment,LIMITS.fileBytes);
   assert.throws(()=>appendRecord(own,spot(T)),/capacity/);
   assert.equal(fs.statSync(segment).size,LIMITS.fileBytes);assert.equal(fs.readFileSync(outside,'utf8'),'unchanged');
+  assert.equal(fs.existsSync(path.join(runtime,'records.host-a.part-10000.jsonl')),false);
+});
+
+test('part 0032 rotates to 0033 without rewriting history and a reopened writer restores the newest records',t=>{
+  const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a'),old=path.join(runtime,'records.host-a.part-0032.jsonl');
+  write(old,[spot(T-1000)]);fs.truncateSync(old,LIMITS.fileBytes);
+  const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),before=hash(old);
+  const destination=appendRecord(own,spot(T));assert.equal(path.basename(destination),'records.host-a.part-0033.jsonl');
+  assert.equal(appendRecord(resolveLogFile(root,'host-a'),spot(T+1)),destination);
+  assert.equal(hash(old),before);assert.equal(fs.statSync(old).size,LIMITS.fileBytes);
+  const archive=readArchive(own,T+2);assert.equal(archive.metadata.logSources[0].filename,'records.host-a.part-0033.jsonl');
+  assert.ok(archive.records.some(record=>record.at===iso(T)&&record.evidenceReceivedAt===iso(T)));
+  assert.ok(archive.records.some(record=>record.at===iso(T+1)));assert.equal(hash(old),before);
+});
+
+test('newer write segments leave all restore budgets and honest partial coverage unchanged',t=>{
+  const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a');
+  assert.deepEqual(LIMITS,{fileBytes:10485760,totalBytes:33554432,files:32,segments:32,directoryEntries:1024,
+    lines:50000,records:25000,recordBytes:65536,outputBytes:10485760});
+  write(own,[spot(T)]);
+  for(let index=1;index<=35;index++)write(path.join(runtime,`records.host-a.part-${String(index).padStart(4,'0')}.jsonl`),[spot(T+index)]);
+  const destination=appendRecord(own,spot(T+36));assert.equal(path.basename(destination),'records.host-a.part-0035.jsonl');
+  const archive=readArchive(own,T+1000);
+  assert.equal(archive.metadata.logSources.length,32);assert.equal(archive.metadata.logSources[0].filename,'records.host-a.part-0035.jsonl');
+  assert.equal(archive.metadata.excludedFileCount,4);assert.equal(archive.metadata.archivePartial,true);
+  assert.deepEqual(archive.records.map(record=>record.at),Array.from({length:33},(_,index)=>iso(T+index+4)));
+  assert.ok(archive.metadata.logSources.reduce((sum,source)=>sum+source.bytesRead,0)<=33554432);
+  assert.deepEqual(archive.metadata.archiveLimits,LIMITS);
+});
+
+test('exact file-byte capacity fits before immutable rotation and malformed later segments fail closed',t=>{
+  const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a'),record=spot(T);
+  const size=Buffer.byteLength(JSON.stringify(PublicRecords.sanitize(record))+'\n');
+  fs.writeFileSync(own,'');fs.truncateSync(own,LIMITS.fileBytes-size);
+  assert.equal(appendRecord(own,record),own);assert.equal(fs.statSync(own).size,LIMITS.fileBytes);
+  const before=crypto.createHash('sha256').update(fs.readFileSync(own)).digest('hex');
+  assert.equal(path.basename(appendRecord(own,spot(T+1))),'records.host-a.part-0001.jsonl');
+  assert.equal(crypto.createHash('sha256').update(fs.readFileSync(own)).digest('hex'),before);
+  const malformed=path.join(runtime,'records.host-a.part-0000.jsonl');fs.writeFileSync(malformed,'');
+  assert.throws(()=>appendRecord(own,spot(T+2)),/invalid log segment/);fs.unlinkSync(malformed);
+  const alias=path.join(runtime,'records.HOST-A.part-0033.jsonl');fs.writeFileSync(alias,'');
+  assert.throws(()=>appendRecord(own,spot(T+2)),/ambiguous log filename/);
+});
+
+test('the directory-entry budget forbids creating a 1025th log while safe existing files stay appendable',t=>{
+  const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a');write(own,[spot(T)]);
+  for(let index=0;index<LIMITS.directoryEntries-1;index++)fs.writeFileSync(path.join(runtime,'fixture-'+index),'');
+  assert.equal(fs.readdirSync(runtime).length,1024);
+  assert.equal(appendRecord(own,spot(T+1)),own);assert.equal(fs.readdirSync(runtime).length,1024);
+  fs.truncateSync(own,LIMITS.fileBytes);
+  assert.throws(()=>appendRecord(own,spot(T+2)),/log directory entry limit/);
+  assert.equal(fs.readdirSync(runtime).length,1024);assert.equal(fs.existsSync(path.join(runtime,'records.host-a.part-0001.jsonl')),false);
+  const extra=path.join(runtime,'fixture-over-limit');fs.writeFileSync(extra,'');
+  assert.throws(()=>appendRecord(own,spot(T+3)),/log directory entry limit/);
+  assert.throws(()=>readArchive(own,T+4),/log directory entry limit/);
 });
 
 test('context restores only at startup, leaves current live state empty and excludes machine/path provenance',async t=>{

@@ -43,6 +43,8 @@ Run `PMAI-006-READINESS-20261115` is the current source candidate. The older sec
 
 Use `npm ci`, install the pinned Playwright Chromium into `.test-browsers`, then `npm run check`. The check rejects skipped tests and verifies the generated page bridge. `npm start` runs the loopback companion using the existing extension-ID configuration. Keep keys out of shell commands and repository files. Reload the unpacked extension without removing it, then refresh its two owned source tabs; preserve existing storage, logs and protected saved credentials. Restored analysis stays stopped.
 
+Public JSONL history stays append-only. Writer rotation supports four-digit segments `part-0001` through `part-9999`, with a 10 MiB limit per file. Restore reads remain bounded to 32 files, 32 MiB, 50,000 nonempty lines, 25,000 records, and 10 MiB of output. Partial restore coverage remains explicit. The 1,024-entry directory limit and available disk space can stop recording before the numbering limit. Rotation never deletes or rewrites old segments; storage remains finite.
+
 ### Pull-request checks
 
 `.github/workflows/check.yml` defines `Windows full check` for pull requests to every base branch, pushes to `main`, and manual dispatch. It uses Windows 2025 and Node 22 LTS, installs the lockfile dependencies with `npm ci --include=dev`, then installs Chromium through the locked Playwright 1.65.1 CLI. Read-only checkout credentials are not retained. Superseded runs are canceled, and each job has a 20-minute limit.
