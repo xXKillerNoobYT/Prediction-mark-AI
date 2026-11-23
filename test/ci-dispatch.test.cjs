@@ -142,3 +142,49 @@ Assert-PmaiDenyOpen 'synthetic-canary' {
     {name:'readable canary',accepted:false,gitCalls:0},
   ]);
 });
+
+test('actual local workflow probe waits for closed socket refusal and preserves strict negative controls',()=>{
+  const isolation=step('Validate local worker isolation');
+  const encoded=Buffer.from(isolation).toString('base64');
+  const source=isolationFunctions()+`
+if($env:TEST_PROBE -eq 'refused'){
+  Assert-PmaiLoopbackRefused { throw [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::ConnectionRefused) }
+}elseif($env:TEST_PROBE -eq 'timeout'){
+  Assert-PmaiLoopbackRefused { throw [TimeoutException]::new('synthetic timeout') }
+}elseif($env:TEST_PROBE -eq 'non-socket'){
+  Assert-PmaiLoopbackRefused { throw [InvalidOperationException]::new('synthetic unavailable') }
+}elseif($env:TEST_PROBE -eq 'denied'){
+  Assert-PmaiLoopbackRefused { throw [Net.Sockets.SocketException]::new([int][Net.Sockets.SocketError]::AccessDenied) }
+}else{
+  $tokens=$null;$errors=$null
+  $ast=[Management.Automation.Language.Parser]::ParseInput([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')),[ref]$tokens,[ref]$errors)
+  if($errors.Count){throw 'Workflow probe cannot be parsed'}
+  $call=$ast.Find({param($node)$node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Assert-PmaiLoopbackRefused'},$true)
+  $body=$call.CommandElements[1].ScriptBlock.Extent.Text
+  if(-not $body.Contains("'127.0.0.1', 8765")){throw 'Workflow probe identity changed'}
+  $probe=[ScriptBlock]::Create($body.Substring(1,$body.Length-2).Replace("'127.0.0.1', 8765","'127.0.0.1', \`$testPort"))
+  $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0);$listener.Start()
+  $testPort=([Net.IPEndPoint]$listener.LocalEndpoint).Port
+  if($testPort -le 0 -or $testPort -eq 8765){$listener.Stop();throw 'Forbidden test port'}
+  try{
+    if($env:TEST_PROBE -eq 'closed'){$listener.Stop()}
+    $null=Assert-PmaiLoopbackRefused $probe
+  }finally{$listener.Stop()}
+}`;
+  assert.deepEqual(exercise(source,[
+    {name:'actual closed ephemeral socket',probe:'closed'},
+    {name:'actual reachable ephemeral socket',probe:'reachable'},
+    {name:'explicit connection refused',probe:'refused'},
+    {name:'timeout remains unknown',probe:'timeout'},
+    {name:'non-socket remains unknown',probe:'non-socket'},
+    {name:'denied remains unknown',probe:'denied'},
+  ]),[
+    {name:'actual closed ephemeral socket',accepted:true,gitCalls:0},
+    {name:'actual reachable ephemeral socket',accepted:false,gitCalls:0},
+    {name:'explicit connection refused',accepted:true,gitCalls:0},
+    {name:'timeout remains unknown',accepted:false,gitCalls:0},
+    {name:'non-socket remains unknown',accepted:false,gitCalls:0},
+    {name:'denied remains unknown',accepted:false,gitCalls:0},
+  ]);
+  assert.match(isolation,/ConnectAsync\('127\.0\.0\.1', 8765\)\.WaitAsync\(\[TimeSpan\]::FromSeconds\(8\)\)/);
+});
