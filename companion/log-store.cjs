@@ -7,6 +7,7 @@ const {sanitize}=require('../extension/public-records.js');
 
 const LIMITS=Object.freeze({fileBytes:10*1024*1024,totalBytes:32*1024*1024,files:32,segments:32,
   directoryEntries:1024,lines:50000,records:25000,recordBytes:64*1024,outputBytes:10*1024*1024});
+const WRITE_SEGMENT_MAX=9999;
 const LEGACY='records.jsonl';
 function safeComputerName(value) {
   if (typeof value!=='string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(value)
@@ -61,11 +62,12 @@ function sameFile(a,b) {
 function appendFile(logFile,record) {
   const directory=path.dirname(logFile),name=path.basename(logFile);
   safeDirectory(directory,true);
-  const aliases=entries(directory).filter(value=>value.toLowerCase()===name.toLowerCase());
+  const names=entries(directory),aliases=names.filter(value=>value.toLowerCase()===name.toLowerCase());
   if (aliases.some(value=>value!==name) || aliases.length>1) throw Error('ambiguous log filename');
   let before;
   try {before=fs.lstatSync(logFile,{bigint:true});}catch(error){if(error.code!=='ENOENT')throw error;}
   if (before && (!before.isFile() || before.isSymbolicLink() || before.nlink!==1n)) throw Error('unsafe log file');
+  if (!before && names.length>=LIMITS.directoryEntries) throw Error('log directory entry limit');
   const text=JSON.stringify(sanitize(record))+'\n';
   if (Buffer.byteLength(text)>LIMITS.recordBytes) throw Error('record too large');
   const flags=fs.constants.O_WRONLY|fs.constants.O_APPEND|(fs.constants.O_NOFOLLOW||0)
@@ -89,7 +91,7 @@ function appendRecord(logFile,record) {
   const candidates=names.filter(value=>value.toLowerCase()===name||value.toLowerCase().startsWith(prefix)&&/^\d{4}\.jsonl$/i.test(value.slice(prefix.length)));
   if(candidates.some(value=>value!==value.toLowerCase())||new Set(candidates.map(value=>value.toLowerCase())).size!==candidates.length)throw Error('ambiguous log filename');
   const index=value=>value===name?0:Number(value.slice(prefix.length,prefix.length+4));
-  if(candidates.some(value=>index(value)>LIMITS.segments||value!==name&&index(value)<1))throw Error('invalid log segment');
+  if(candidates.some(value=>index(value)>WRITE_SEGMENT_MAX||value!==name&&index(value)<1))throw Error('invalid log segment');
   candidates.sort((a,b)=>index(b)-index(a));
   let target=candidates[0]||name;
   const size=Buffer.byteLength(JSON.stringify(sanitize(record))+'\n');
@@ -99,7 +101,7 @@ function appendRecord(logFile,record) {
     if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1)throw Error('unsafe log file');
     if(stat.size+size>LIMITS.fileBytes){
       const next=index(target)+1;
-      if(next>LIMITS.segments)throw Error('log segment capacity reached');
+      if(next>WRITE_SEGMENT_MAX)throw Error('log segment capacity reached');
       target=`${prefix}${String(next).padStart(4,'0')}.jsonl`;
     }
   }
@@ -203,4 +205,4 @@ function readArchive(logFile,now) {
     referenceConflictCount:ambiguous.size,historyWithheldRecordCount,archiveLimits:{...LIMITS},
     archivePartial:skippedRecordCount>0 || excludedFileCount>0 || historyWithheldRecordCount>0}};
 }
-module.exports={LIMITS,safeComputerName,resolveLogFile,appendRecord,readArchive,payloadKey};
+module.exports={LIMITS,WRITE_SEGMENT_MAX,safeComputerName,resolveLogFile,appendRecord,readArchive,payloadKey};
