@@ -65,9 +65,9 @@ function rig(mode='BUY'){
   const machine=create({now:()=>now,read:()=>context,write(value,before,check){if(onWrite)onWrite();if(!check())return false;writes++;Object.assign(context.ticket,{quantity:value.quantity,limitCents:value.limitCents});return true;}});
   return {context,proposal,machine,writes:()=>writes,setNow:value=>{now=value;context.observedAt=iso(value);},onWrite:value=>{onWrite=value;}};
 }
-test('per-side price-aware strengths are independent, use asks, and do not rise with a low proposed limit',()=>{
+test('entry scores show Jev strength while side choice and price eligibility remain independent',()=>{
   const f=fixture(),p=Proposals.build(f,T);
-  assert.equal(p.sides.YES[0].strength,8);assert.equal(p.sides.NO[0].strength,1);
+  assert.equal(p.sides.YES[0].strength,8);assert.equal(p.sides.NO[0].strength,8);
   assert.equal(p.sides.YES[0].eligible,true);assert.equal(p.sides.NO[0].eligible,false);
   assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
   assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'price-aware-action-v1');
@@ -87,7 +87,7 @@ test('model WAIT or unknown action blocks buys and buying more while preserving 
   f.entry={state:'filled',hold:false};f.forecast.recommendation={action:'WAIT',reasonCodes:['entry_already']};
   assert.equal(Proposals.build(f,T).sides.YES.find(p=>p.action==='BUY_MORE').eligible,true,'raw model side supports new exposure despite policy entry-already status');
 });
-test('recommendation score caps the heuristic without being relabeled action confidence',()=>{
+test('entry recommendation strength remains separate from model action confidence',()=>{
   const f=fixture();f.forecast.strength=5;f.forecast.actionConfidence=.82;
   const p=Proposals.build(f,T).sides.YES[0];
   assert.equal(p.strength,5);assert.equal(p.recommendationStrength,5);assert.equal(p.actionConfidence,.82);

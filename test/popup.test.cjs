@@ -1157,14 +1157,14 @@ test('model WAIT disables buy preparation and displays score separately from con
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   assert.match(f.elements.get('yesFillState').textContent,/model wait/);
-  assert.match(f.elements.get('yesSignalMath').textContent,/recommendation strength 8\/10 caps/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/recommendation strength 8\/10 sets the entry score/);
   assert.match(f.elements.get('yesSignalMath').textContent,/action confidence 73\.0%/);
   assert.doesNotMatch(f.elements.get('yesSignalMath').textContent,/Model confidence 8/);
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(m=>m.type==='privateTicket'&&m.event==='PREPARE'),false);
 });
 test('Manual action threshold follows the active frozen limit instead of the legacy strength setting',async()=>{
   for(const [active,saved,disabled]of [[5,5,false],[7,5,true]]){
-    const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
+    const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;fixture.providerStatus.lastForecast.strength=5;
     fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:saved}};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:active}}});
     await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'5');
@@ -1176,7 +1176,7 @@ test('Manual action threshold follows the active frozen limit instead of the leg
 
 test('preview strength uses saved run settings while Manual locks still require a live verified run',async()=>{
   for(const workflowStatus of [{state:'stopped'},{state:'unknown',mode:null}]){
-    const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;
+    const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;fixture.providerStatus.lastForecast.strength=5;
     fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:5}};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus});
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
@@ -1193,7 +1193,7 @@ test('meeting the Manual threshold cannot override WAIT or paused inputs and hel
   const snapshot=privateFixture(fixture);snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:5}}});
   await f.click('checkTicket');assert.equal(f.elements.get('heldBUY_MORESelect').disabled,true);
-  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/model wait.*5\/10.*minimum 5\/10/);
+  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/model wait.*8\/10.*minimum 5\/10/);
   f.updateWorkflow({state:'paused',reason:'source_or_safety_paused'});f.render();await f.flush();
   for(const action of ['BUY_MORE','CLOSE','HOLD']){
     assert.equal(f.elements.get('held'+action+'Select').disabled,true);
@@ -1351,7 +1351,7 @@ test('selecting another ineligible side revokes a prior review before reading th
   const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
-  assert.equal(f.elements.get('yesActionStrength').textContent,'8');assert.equal(f.elements.get('noActionStrength').textContent,'1');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'8');assert.equal(f.elements.get('noActionStrength').textContent,'8');
   await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
   assert.equal(messages.at(-2).event,'PAUSE');assert.equal(messages.at(-1).event,'READ');
   assert.equal(messages.filter(m=>m.event==='PREPARE').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
@@ -1379,7 +1379,7 @@ test('a selected eligible CLOSE has its own sell limit and strength despite an e
   Object.assign(snapshot.orders,{filledEntryQuantity:2,pendingCloseQuantity:1});
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus:{state:'filled',hold:true}});
   await f.click('yesSelectCLOSE');assert.equal(f.elements.get('recommendationTitle').textContent,'CLOSE YES');
-  assert.match(f.elements.get('signal').textContent,/sell limit 40¢.*8\/10/);
+  assert.match(f.elements.get('signal').textContent,/sell limit 40¢.*exit value 10\/10/);
   assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').at(-1).proposal.mode,'CLOSE');
   await f.click('yesSelectHOLD');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket').at(-2).event,'PAUSE');
   assert.equal(f.elements.get('recommendationTitle').textContent,'HOLD YES');
@@ -1640,16 +1640,16 @@ test('held YES and NO positions show independent action meters and clear unavail
     snapshot.binding.side=side;snapshot.position={state:'held',side,quantity:3,availableCloseQuantity:2};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
     assert.equal(f.elements.get('positionChoices').hidden,false);
-    for(const [action,value]of Object.entries({BUY_MORE:5,CLOSE:1,HOLD:8})){
+    for(const [action,value]of Object.entries({BUY_MORE:8,CLOSE:1,HOLD:10})){
       const id='held'+action;
       assert.equal(f.elements.get(id+'ActionStrength').textContent,String(value));
       assert.equal(f.elements.get(id+'StrengthGauge').attributes['aria-valuenow'],String(value));
-      assert.match(f.elements.get(id+'StrengthGauge').attributes['aria-valuetext'],/heuristic, not win probability/);
+      assert.match(f.elements.get(id+'StrengthGauge').attributes['aria-valuetext'],action==='BUY_MORE'?/Jev recommendation strength/:/value heuristic; not Jev confidence/);
       assert.equal(f.elements.get(id+'StrengthArc').attributes['stroke-dasharray'],`${(value-1)/9*157} 157`);
     }
     f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,strength:7}});f.render();await f.flush();
-    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'7');
-    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'5');
+    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'10');assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'7');
+    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'7');
     assert.equal(f.elements.get('heldCLOSEActionStrength').textContent,'1');
     f.updatePrivate({...snapshot,position:{state:'unknown'}});await f.click('checkTicket');
     for(const action of ['BUY_MORE','CLOSE','HOLD']){
@@ -1667,7 +1667,7 @@ test('stale held-position and forecast data cannot retain current action meter r
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
-  assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'8');
+  assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'10');
   f.setNow(fixture.now+6000);f.render();await f.flush();
   for(const action of ['BUY_MORE','CLOSE','HOLD']){
     assert.equal(f.elements.get('held'+action+'ActionStrength').textContent,'—');
@@ -1755,7 +1755,7 @@ test('header modes persist preferences without starting from status or saved Aut
   assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
   await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'the first Start only asks for confirmation');
   assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
-  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, 1 contract per round, entry price at most 99¢, minimum strength 7\/10, 5 cycles/);
+  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, 1 contract per round, entry price at most 99¢, minimum entry strength 7\/10, 5 cycles/);
   await f.click('workflowStart');
   const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
   assert.equal(start.mode,'auto');assert.equal(start.cycleLimit,5);assert.equal(start.limits.maxSpendCents,300);assert.equal(start.limits.maxContractsPerCycle,1);
@@ -2320,4 +2320,20 @@ test('inline Jev Start cannot bypass an owned controller Stop awaiting confirmat
     await f.click('settingsStartJev');assert.equal(f.providerRequests.at(-1).body.action,'start','standalone analysis remains available after confirmed Stop');
     assert.equal(f.panelMessages.some(v=>v.type==='AUTO_ARM'||v.type==='WORKFLOW_START'),false);
   }
+});
+
+test('entry cards expose the gated Jev strength and close cards identify an independent exit-value score',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});
+  Object.assign(fixture.providerStatus.lastForecast,{strength:7,probabilityYes:.67});
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:7}}});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'7');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);assert.match(f.elements.get('yesActionName').textContent,/Jev entry strength/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/7\/10 sets the entry score/);
+  const closing=candidateFixture('YES'),held=privateFixture(closing);Object.assign(closing.state.observation.pairs[0],{bid:60,ask:61});
+  Object.assign(closing.providerStatus.lastForecast,{strength:4,probabilityYes:.3});held.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  const panel=await harness({...closing,panel:true,proposals:true,privateSnapshot:held,workflowStatus:{limits:{minRating:7}}});await panel.click('checkTicket');
+  assert.equal(panel.elements.get('heldCLOSEActionStrength').textContent,'10');assert.equal(panel.elements.get('heldCLOSESelect').disabled,false);
+  assert.match(panel.elements.get('heldCLOSERating').textContent,/exit-value score/);
+  assert.match(panel.elements.get('heldCLOSEStrengthGauge').attributes['aria-valuetext'],/not Jev confidence/);
 });

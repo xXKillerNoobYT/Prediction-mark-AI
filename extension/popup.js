@@ -357,7 +357,7 @@ if (globalThis.chrome?.storage) {
   }
   function actionRatingText(proposal){
     const score=proposal?.strength==null?'unavailable':proposal.strength+'/10';
-    return ['BUY','BUY_MORE'].includes(proposal?.action)?`${score}; minimum ${proposal.threshold}/10`:`${score} action strength`;
+    return ['BUY','BUY_MORE'].includes(proposal?.action)?`${score} Jev strength; entry minimum ${proposal.threshold}/10`:`${score} ${proposal?.action==='CLOSE'?'exit':'hold'}-value score`;
   }
   function actionProposals(){
     if(!globalThis.Proposals)return null;
@@ -390,11 +390,11 @@ if (globalThis.chrome?.storage) {
     const running=math.costs?.runningCostPerRoundCents,settlement=math.costs?.settlementFeeCents;
     setText('mathTenRounds',`Ten-window conditional net: ${totals.join(' · ')}. One contract per entered window at identical price/probability; not realized results. Running cost ${cash(running?.value)} per window (${running?.status||'unknown'}), charged in all ten windows including skips; settlement fee ${cash(settlement?.value)} per contract (${settlement?.status||'unknown'}). Ten skipped windows: ${cash(math.skippedWindowProjection?.netAfterAllCostsCents)}.`);
   }
-  function renderStrengthGauge(prefix,strength){
+  function renderStrengthGauge(prefix,strength,ratingLabel){
     const value=Number.isInteger(strength)&&strength>=1&&strength<=10?strength:null,gauge=byId(prefix+'StrengthGauge');
     setText(prefix+'ActionStrength',value===null?'—':String(value));
     if(value===null){gauge?.removeAttribute?.('aria-valuenow');gauge?.setAttribute('aria-valuetext','Unavailable');}
-    else{gauge?.setAttribute('aria-valuenow',String(value));gauge?.setAttribute('aria-valuetext',`${value} out of 10; price-aware heuristic, not win probability`);}
+    else{gauge?.setAttribute('aria-valuenow',String(value));gauge?.setAttribute('aria-valuetext',`${value} out of 10; ${ratingLabel||'Action score, not win probability'}`);}
     byId(prefix+'StrengthArc')?.setAttribute('stroke-dasharray',`${value===null?0:(value-1)/9*157} 157`);
   }
   function renderActions(){
@@ -408,17 +408,18 @@ if (globalThis.chrome?.storage) {
       const prefix=side.toLowerCase(),options=model?.sides[side]||[];
       const action=selectedIntent?.side===side?selectedIntent.action:options.some(p=>p.action==='HOLD')?'HOLD':'BUY';
       const p=options.find(value=>value.action===action)||options[0];
-      renderStrengthGauge(prefix,p?.strength);
-      setText(prefix+'ActionName',p?.strength==null?'Current action estimate unavailable':`${p.action.replace('_',' ')} · price-aware heuristic`);
+      renderStrengthGauge(prefix,p?.strength,p?.ratingLabel);
+      setText(prefix+'ActionName',p?.strength==null?'Current action estimate unavailable':`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'Jev entry strength':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
       if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
       const block=manualActionBlock(p);
       setText(prefix+'FillState',p?.action==='HOLD'?`Hold is not a form action.${block?' '+block.replaceAll('_',' ')+'.':''}`
         :`${block?'Fill blocked · '+block.replaceAll('_',' '):'Fill eligible'} · ${actionRatingText(p)}.`);
       setText(prefix+'ActionReason',block?`${block.replaceAll('_',' ')}. ${actionRatingText(p)}. Ratings are not fill probabilities.`
-        :p?`Eligible at your ${p.threshold}/10 threshold. ${p.quoteKind} quotes; hypothetical 2¢ fee and 3¢ margin. Actual fees unknown.`:'No fresh proposal.');
+        :p?.action==='CLOSE'?'Close uses verified available contracts and the current bid. Auto also requires current positive hold-versus-exit value; native fees must pass review.'
+          :p?`Eligible at your ${p.threshold}/10 entry strength threshold. ${p.quoteKind} quotes; hypothetical 2¢ fee and 3¢ margin. Actual fees unknown.`:'No fresh proposal.');
       setText(prefix+'SignalMath',p?.strength==null?'Current recommendation strength and price edge unavailable.'
-        :`Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} caps this action rating; a 5/10 score cannot become 7/10 from a cheap quote. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. This is not win probability.`);
+        :`${p.ratingLabel}. Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} ${['BUY','BUY_MORE'].includes(p.action)?'sets the entry score; a cheap quote cannot raise it':'does not set the exit-value score'}. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. Native fees must pass review.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
         if(button){button.hidden=!proposal;button.disabled=manualActionBlock(proposal)!==null;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10`:actionName;}
@@ -432,7 +433,7 @@ if (globalThis.chrome?.storage) {
         const label=p.action.replace('_',' ');
         setText('primarySignalLabel','Selected action');
         setText('recommendationTitle',p.action==='HOLD'?`HOLD ${side}`:p.eligible?`${label} ${side}`:`WAIT · ${label} ${side}`);
-        setText('signal',`${label} ${side} · ${p.mode==='CLOSE'?'sell limit':p.mode==='BUY'?'buy limit':'no order limit'} ${Number.isFinite(p.limits?.recommendedCents)?p.limits.recommendedCents+'¢':'—'} · price-aware ${p.strength??'unknown'}/10 · ${p.eligible?'fill eligible':'fill blocked; see action details'}`);
+        setText('signal',`${label} ${side} · ${p.mode==='CLOSE'?'sell limit':p.mode==='BUY'?'buy limit':'no order limit'} ${Number.isFinite(p.limits?.recommendedCents)?p.limits.recommendedCents+'¢':'—'} · ${p.mode==='BUY'?'Jev entry strength':p.mode==='CLOSE'?'exit value':'hold value'} ${p.strength??'unknown'}/10 · ${p.eligible?'fill eligible':'fill blocked; see action details'}`);
         setText('strengthNumber',p.strength==null?'—':`${p.strength}/10`);
       }
     }
@@ -457,8 +458,8 @@ if (globalThis.chrome?.storage) {
     for(const action of ['BUY_MORE','CLOSE','HOLD']){
       const proposal=options.find(p=>p.action===action),id='held'+action;
       const p=Number.isFinite(proposal?.probability)?proposal.probability:null;
-      setText(id+'Rating',proposal?.strength==null?'Rating unavailable':`${proposal.strength}/10 action strength`);
-      renderStrengthGauge(id,proposal?.strength);
+      setText(id+'Rating',proposal?.strength==null?'Rating unavailable':actionRatingText(proposal));
+      renderStrengthGauge(id,proposal?.strength,proposal?.ratingLabel);
       const block=manualActionBlock(proposal,freshHeld);
       setText(id+'Availability',`${block?'Action unavailable · '+block.replaceAll('_',' '):action==='HOLD'?'Hold is available; no order is submitted':'Fill eligible'} · ${actionRatingText(proposal)}.`);
       const q=proposal?.quantity||0,limit=proposal?.limits?.recommendedCents;
@@ -956,7 +957,7 @@ if (globalThis.chrome?.storage) {
   }
   function describeLimits(limits,cycleLimit){
     return `spend up to $${(limits.maxSpendCents/100).toFixed(2)}, ${limits.maxContractsPerCycle} contract${limits.maxContractsPerCycle===1?'':'s'} per round, `
-      +`entry price at most ${limits.maxPriceCents}¢, minimum strength ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
+      +`entry price at most ${limits.maxPriceCents}¢, minimum entry strength ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
   }
   function requestStart(){
     if(workflowBusy||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;

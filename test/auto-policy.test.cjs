@@ -28,6 +28,31 @@ test('public scenarios share live price math without manufacturing private order
   assert.equal(unknown.sides.YES[0].eligible,false);assert.ok(unknown.sides.YES[0].reasons.includes('position_state_unknown'));
   assert.equal('privateContext' in publicModel,false);assert.equal('filled' in publicModel.sides.YES[0],false);
 });
+
+test('current positive exit value is selectable independently of Jev entry confidence',()=>{
+  for(const strength of [4,10]){
+    const f=fixture();Object.assign(f.forecast,{strength,probabilityYes:.3});
+    f.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1,averageEntryCents:40};
+    Object.assign(f.observation.pairs[0],{bid:60,ask:61});
+    const close=A.buildScenarios(f,T).sides.YES.find(p=>p.action==='CLOSE');
+    assert.equal(close.scenarioEdgeCents,28);assert.equal(close.recommendationStrength,strength);
+    assert.equal(A.select([close],{minRating:7},T)?.action,'CLOSE');
+    assert.equal(close.strength,10);assert.match(close.ratingLabel,/exit.*not Jev confidence/i);
+    f.forecast.expiresAt=iso(T);const expired=A.buildScenarios(f,T).sides.YES.find(p=>p.action==='CLOSE');
+    assert.equal(expired.publicInputsReady,false);assert.equal(expired.probability,null);assert.equal(A.select([expired],{minRating:7},T),null);
+  }
+});
+
+test('entry confidence and positive after-trading-fee value are separate requirements',()=>{
+  const f=fixture();Object.assign(f.forecast,{strength:7,probabilityYes:.67});
+  const entry=A.buildScenarios(f,T).sides.YES.find(p=>p.action==='BUY');
+  assert.equal(entry.strength,7);assert.equal(entry.recommendationStrength,7);assert.equal(entry.entryTradingNetCents,3);
+  assert.equal(entry.eligible,true);assert.equal(A.select([entry],{minRating:7},T)?.action,'BUY');
+  assert.match(entry.ratingLabel,/Jev recommendation strength/);
+  f.forecast.strength=6;const weak=A.buildScenarios(f,T).sides.YES[0];assert.equal(weak.eligible,false);assert.equal(A.select([weak],{minRating:7},T),null);
+  f.forecast.strength=7;f.forecast.probabilityYes=.64;const unprofitable=A.buildScenarios(f,T).sides.YES[0];
+  assert.equal(unprofitable.entryTradingNetCents,0);assert.equal(A.select([unprofitable],{minRating:7},T),null);
+});
 test('entry defaults to a bid limit across a wide spread without assuming a fill',()=>{
   const f=fixture();f.observation.pairs[0].bid=40;f.observation.pairs[0].ask=60;
   const p=A.buildScenarios(f,T).sides.YES[0];
