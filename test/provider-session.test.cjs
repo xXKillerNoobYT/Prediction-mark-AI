@@ -213,6 +213,54 @@ test('acquisition recovery clears the forecast, makes no paid calls, resumes fre
   safety={state:'healthy',ready:true};assert.equal((await s.tick()).status,'not_started');assert.equal(calls,2);
 });
 
+test('successful display history is immutable while current forecasts clear across recovery and session boundaries',async()=>{
+  const f=fixture();let calls=0,blocked=false,safety={state:'healthy',ready:true,resumeAvailable:true};
+  const s=createProviderSession({getContext:settings=>{if(blocked)throw Error('context budget exceeded');return f.getContext(settings);},
+    now:f.now,getSafety:()=>safety,appendForecast:()=>{},fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  s.updateSettings({intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2});enable(s);
+  try{
+    assert.equal((await s.tick()).status,'forecast_recorded');
+    const original=structuredClone(s.status().lastForecast);
+    assert.deepEqual(s.status().lastSuccessfulForecast,original);
+    const exposed=s.status().lastSuccessfulForecast;
+    exposed.inputAsOf='mutated';exposed.inputObservation.pairs[0].ask=1;
+    assert.deepEqual(s.status().lastSuccessfulForecast,original,'returned history cannot mutate the accepted snapshot');
+
+    safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};s.reconcileContext();
+    assert.equal(s.status().lastForecast,null);
+    assert.deepEqual(s.status().lastSuccessfulForecast,original);
+    f.advance(1000);f.spot('$63,800.00');f.quoteTime();safety={state:'healthy',ready:true,resumeAvailable:true};
+    assert.equal((await s.tick()).status,'not_due');
+    assert.equal(s.status().estimateValidity.forecastCurrent,false);
+    assert.equal(s.status().estimate,null);assert.equal(s.status().recommendation,null);
+    assert.deepEqual(s.status().lastSuccessfulForecast,original);assert.equal(calls,1);
+
+    blocked=true;assert.equal((await s.tick()).status,'context_unavailable');blocked=false;
+    assert.equal((await s.tick()).status,'not_due');
+    assert.equal(s.status().lastForecast,null);assert.deepEqual(s.status().lastSuccessfulForecast,original);
+    f.advance(30000);f.spot('$63,810.00');f.quoteTime();
+    assert.equal((await s.tick()).status,'forecast_recorded');
+    const next=s.status().lastSuccessfulForecast;
+    assert.equal(next.inputAsOf,'2026-11-14T23:34:31.000Z');
+    assert.notEqual(next.expiresAt,original.expiresAt);assert.equal(calls,2);
+
+    f.advance(30001);f.spot('$63,810.00');f.quoteTime();
+    assert.equal(s.status().estimateValidity.expired,true);
+    assert.deepEqual(s.status().lastSuccessfulForecast,next,'fresh sources do not renew historical expiry');
+    s.control({action:'stop',commandId:3});
+    assert.equal((await s.tick()).status,'not_started');assert.equal(s.status().estimateValidity.forecastCurrent,false);
+    assert.deepEqual(s.status().lastSuccessfulForecast,next);
+    s.control({action:'start',newSession:true,commandId:4});
+    assert.equal(s.status().lastForecast,null);assert.equal(s.status().recommendation,null);
+    assert.equal(s.status().estimateValidity.forecastCurrent,false);
+    assert.deepEqual(s.status().lastSuccessfulForecast,next);
+    s.control({action:'disconnect',commandId:5});
+    s.configure({key:'replacement-offline-test-key',commandId:6});
+    assert.equal(s.status().running,false);assert.equal(s.status().lastForecast,null);
+    assert.deepEqual(s.status().lastSuccessfulForecast,next);assert.equal(calls,2);
+  }finally{s.stop();}
+});
+
 test('transport recovery uses the original RAM worker intent and never sends its identity to Jev',async()=>{
   const f=fixture(),instanceId='11111111-1111-4111-8111-111111111111';let calls=0,proof;
   let safety={state:'healthy',ready:true,resumeAvailable:true,observerInstanceId:instanceId,observerGeneration:'first'};
