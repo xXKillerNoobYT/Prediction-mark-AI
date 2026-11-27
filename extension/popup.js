@@ -637,7 +637,7 @@ if (globalThis.chrome?.storage) {
     const comparable=['YES','NO'].filter(value=>Number.isFinite(displayEstimate?.targets?.[value]?.scenarioNetEdgeCents));
     const best=comparable.length===2 ? displayEstimate.targets.YES.scenarioNetEdgeCents===displayEstimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : displayEstimate.targets.YES.scenarioNetEdgeCents>displayEstimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
     setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(displayEstimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(displayEstimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
-    setText('proposalLimit',entryCandidate?cents(estimate?.targets?.[entryCandidate]?.preferredCents):'—');
+    setText('proposalLimit',entryCandidate?cents(entryProposal?entryProposal.limits?.recommendedCents:estimate?.targets?.[entryCandidate]?.preferredCents):'—');
     setText('strengthNumber','Unrated');
     const displayStates = issued ? states : ['historical only; not actionable',
       ...(displayEstimate?.roundKey!==observation?.roundKey?['previous round']:[]),
