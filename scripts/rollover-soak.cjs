@@ -81,7 +81,7 @@ function frame(snapshot, before, after, httpDate = null) {
   const httpAt = typeof httpDate === 'string' && /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d\d (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d\d:\d\d:\d\d GMT$/.test(httpDate)
     && Number.isFinite(Date.parse(httpDate)) ? httpDate : null;
   const providerState = choice(s.providerState,
-    ['configured_stopped','unconfigured','not_connected','safety_paused','running','requesting','waiting_for_current_data','provider_unavailable']);
+    ['configured_stopped','unconfigured','not_connected','safety_paused','running','requesting','waiting_for_current_data','provider_unavailable','provider_blocked','provider_backoff']);
   return {receivedAtBefore:iso(before),receivedAtAfter:iso(after),httpDate:httpAt,
     httpClockOffsetMs:httpAt ? time(httpAt) - (before + after) / 2 : null,
     httpClockUncertaintyMs:httpAt ? 1000 + (after - before) / 2 : null,
