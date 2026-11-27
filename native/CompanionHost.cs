@@ -228,12 +228,15 @@ internal static class CompanionHost {
     }
     private static string Quote(string value) { return "\"" + value + "\""; }
     private static string IdentityTime(DateTime value) { return value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", CultureInfo.InvariantCulture); }
-    private static Dictionary<string, object> LaunchState(Configuration config) {
+    private static Dictionary<string, object> LaunchState(Configuration config, out byte[] raw) {
+        raw = null;
         string file = Path.Combine(config.Directory, "launch-state.json");
         if (!File.Exists(file)) return null;
         try {
+            Canonical(file);
             Secure(file, config.OwnerSid, false); if (new FileInfo(file).Length > FrameLimit) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
-            Dictionary<string, object> value = Parse(File.ReadAllText(file, Utf8)); Keys(value, "v", "state", "launchId", "sourceHash", "requestedAt", "pid", "createdAt", "instanceId");
+            raw = File.ReadAllBytes(file); if (raw.Length > FrameLimit) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+            Dictionary<string, object> value = Parse(Utf8.GetString(raw)); Keys(value, "v", "state", "launchId", "sourceHash", "requestedAt", "pid", "createdAt", "instanceId");
             Guid launchId; DateTime requested;
             if (Number(value, "v") != 1 || !Guid.TryParseExact(Text(value, "launchId"), "D", out launchId) || Text(value, "sourceHash") != config.SourceHash
                 || !DateTime.TryParse(Text(value, "requestedAt"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out requested) || requested > DateTime.UtcNow) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
@@ -246,6 +249,58 @@ internal static class CompanionHost {
                 if (state == "verified" && value["instanceId"] == null) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
             } else throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
             return value;
+        } catch { throw Failure("LAUNCH_RECONCILIATION_REQUIRED"); }
+    }
+    private static bool ExpiredUnboundLaunch(Dictionary<string, object> launch, DateTime now) {
+        DateTime requested, created;
+        return Text(launch, "state") == "created" && launch["instanceId"] == null
+            && DateTime.TryParse(Text(launch, "requestedAt"), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out requested)
+            && DateTime.TryParseExact(Text(launch, "createdAt"), "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out created)
+            && requested <= created && created <= now
+            && (now - requested).TotalMilliseconds > 20000;
+    }
+    private static bool OriginalPidAbsent(int pid) {
+        try {
+            using (ManagementObjectSearcher search = new ManagementObjectSearcher("SELECT ProcessId FROM Win32_Process WHERE ProcessId=" + pid.ToString(CultureInfo.InvariantCulture))) {
+                search.Options.EnsureLocatable = true;
+                using (ManagementObjectCollection rows = search.Get()) { return rows.Count == 0; }
+            }
+        } catch { throw Failure("LAUNCH_RECONCILIATION_REQUIRED"); }
+    }
+    private static void ConfirmDeadLaunch(Configuration config, Dictionary<string, object> launch, byte[] raw, Stopwatch clock, double budget, DateTime expires) {
+        Remaining(clock, budget, expires);
+        if (File.Exists(Path.Combine(config.Directory, "maintenance.json"))) throw Failure("MAINTENANCE_HOLD");
+        if (!ExpiredUnboundLaunch(launch, DateTime.UtcNow) || !OriginalPidAbsent(Number(launch, "pid"))
+            || Discover(config).Count != 0 || Listener(config) != 0) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+        byte[] current; LaunchState(config, out current);
+        if (current == null || !raw.SequenceEqual(current)) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+        Remaining(clock, budget, expires);
+    }
+    private static void SecureTombstone(string file, string sid) {
+        Canonical(file); Secure(file, sid, false);
+        FileSecurity acl = File.GetAccessControl(file);
+        if (!acl.AreAccessRulesProtected) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+        bool owned = false;
+        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) {
+            string who = rule.IdentityReference.Value;
+            if (rule.IsInherited || rule.AccessControlType != AccessControlType.Allow || rule.FileSystemRights != FileSystemRights.FullControl
+                || (who != sid && who != "S-1-5-18" && who != "S-1-5-32-544")) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+            if (who == sid) owned = true;
+        }
+        if (!owned) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+    }
+    private static void ArchiveDeadLaunch(Configuration config, Dictionary<string, object> launch, byte[] raw) {
+        string name = "launch-retired-" + Guid.Parse(Text(launch, "launchId")).ToString("D") + ".json";
+        string target = Canonical(Path.Combine(config.Directory, name));
+        try {
+            if (!File.Exists(target)) {
+                if (System.IO.Directory.EnumerateFileSystemEntries(config.Directory, "launch-retired-*.json").Take(32).Count() >= 32) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+                FileSecurity acl = new FileSecurity(); acl.SetAccessRuleProtection(true, false); acl.SetOwner(new SecurityIdentifier(config.OwnerSid));
+                foreach (string sid in new string[] { config.OwnerSid, "S-1-5-18", "S-1-5-32-544" }) acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid), FileSystemRights.FullControl, AccessControlType.Allow));
+                using (FileStream file = new FileStream(target, FileMode.CreateNew, FileSystemRights.Write, FileShare.None, 4096, FileOptions.WriteThrough, acl)) { file.Write(raw, 0, raw.Length); file.Flush(true); }
+            }
+            SecureTombstone(target, config.OwnerSid);
+            if (new FileInfo(target).Length > FrameLimit || !raw.SequenceEqual(File.ReadAllBytes(target))) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
         } catch { throw Failure("LAUNCH_RECONCILIATION_REQUIRED"); }
     }
     private static void SaveLaunchState(Configuration config, Dictionary<string, object> value) {
@@ -280,7 +335,7 @@ internal static class CompanionHost {
             try {
                 try { held = mutex.WaitOne((int)Math.Max(1, budget)); } catch (AbandonedMutexException) { held = true; }
                 if (!held) throw Failure("STARTUP_BUSY");
-                Dictionary<string, object> launch = LaunchState(config);
+                byte[] launchRaw; Dictionary<string, object> launch = LaunchState(config, out launchRaw);
                 if (launch != null && Text(launch, "state") == "pending") throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
                 Process launchedChild = null;
                 while (clock.ElapsedMilliseconds < budget && DateTime.UtcNow < expires) {
@@ -289,6 +344,13 @@ internal static class CompanionHost {
                     if (processes.Count > 1) throw Failure("MULTIPLE_COMPANIONS");
                     bool unverified = launch != null && Text(launch, "state") == "created";
                     if (unverified && processes.Count == 0 && launchedChild != null && !launchedChild.HasExited) { Thread.Sleep(100); continue; }
+                    if (unverified && processes.Count == 0 && listener == 0 && !started && launchedChild == null) {
+                        if (!ExpiredUnboundLaunch(launch, DateTime.UtcNow) || !OriginalPidAbsent(Number(launch, "pid"))) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
+                        ConfirmDeadLaunch(config, launch, launchRaw, clock, budget, expires);
+                        ArchiveDeadLaunch(config, launch, launchRaw);
+                        ConfirmDeadLaunch(config, launch, launchRaw, clock, budget, expires);
+                        launch = null; unverified = false;
+                    }
                     if (unverified && (processes.Count != 1 || processes[0].Id != Number(launch, "pid") || IdentityTime(processes[0].Created) != Text(launch, "createdAt"))) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
                     if (listener != 0) {
                         if (processes.Count != 1 || processes[0].Id != listener) throw Failure("PORT_OWNER_UNVERIFIED");
