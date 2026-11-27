@@ -1,0 +1,128 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),Module=require('node:module'),crypto=require('node:crypto');
+const Startup=require('../extension/companion-startup.js');
+const T=Date.parse('2026-11-27T04:00:00Z'),ID='11111111-1111-4111-8111-111111111111',SOURCE='a'.repeat(64);
+function listeners(){const list=[];return {addListener:fn=>list.push(fn),emit:value=>{for(const fn of list)fn(value);}};}
+function fixture(respond,store={}){
+  let at=T,sequence=1;const ports=[],sent=[],timers=new Map(),changes=[],ready=[],unavailable=[],writes=[];
+  const session={async get(key){return {[key]:structuredClone(store[key])};},async set(value){writes.push(structuredClone(value));Object.assign(store,structuredClone(value));}};
+  const chrome={storage:{session},runtime:{connectNative(name){assert.equal(name,Startup.HOST);const p={onMessage:listeners(),onDisconnect:listeners(),
+    disconnect(){p.closed=true;},postMessage(value){sent.push(structuredClone(value));queueMicrotask(()=>respond?.(value,p,chrome));},closed:false};ports.push(p);return p;}}};
+  const make=()=>Startup.create({chrome,now:()=>at,randomId:()=>`11111111-1111-4111-8111-${String(sequence++).padStart(12,'0')}`,
+    delay:async ms=>{at+=ms;},setTimer:(fn,ms)=>{const id=sequence++;timers.set(id,{fn,ms});return id;},clearTimer:id=>timers.delete(id),
+    onChange:value=>changes.push(value),onReady:value=>ready.push(value),onUnavailable:value=>unavailable.push(value)});
+  const client=make();
+  return {client,make,chrome,ports,sent,timers,store,writes,changes,ready,unavailable,advance:ms=>{at+=ms;},setNow:value=>{at=value;},now:()=>at};
+}
+const reply=(m,overrides={})=>({v:1,requestId:m.requestId,state:'ready_started',code:'COMPANION_READY',instanceId:ID,sourceHash:SOURCE,...overrides});
+const flush=()=>new Promise(setImmediate);
+
+test('S1 startup coalesces concurrent ensures and sends only the fixed native operation',async t=>{
+  let held;const f=fixture((m,p)=>{held=()=>p.onMessage.emit(reply(m));});t.after(()=>f.client.dispose());
+  const first=f.client.ensure(),second=f.client.ensure();assert.equal(first,second);await flush();
+  assert.equal(f.sent.length,1);assert.equal(f.writes[0][Startup.KEY].attempts,1);assert.equal(f.client.status().state,'starting');held();
+  assert.equal((await first).state,'ready_started');assert.equal(f.ready.length,1);assert.deepEqual(Object.keys(f.sent[0]),['v','op','requestId','expiresAt']);
+  assert.equal(f.sent[0].op,'ENSURE_STATUS');assert.equal(Date.parse(f.sent[0].expiresAt),T+Startup.REQUEST_MS);
+  assert.equal((await f.client.ensure()).state,'ready_started');assert.equal(f.sent.length,1);assert.equal(f.ports[0].closed,false);
+});
+
+test('S1 missing host is explicit and worker wakes do not reset its failure budget',async t=>{
+  const f=fixture((m,p,c)=>{c.runtime.lastError={message:'Specified native messaging host not found.'};p.onDisconnect.emit();delete c.runtime.lastError;});t.after(()=>f.client.dispose());
+  assert.equal((await f.client.ensure()).code,'HOST_NOT_INSTALLED');assert.equal(f.sent.length,1);
+  const next=f.make();t.after(()=>next.dispose());assert.equal((await next.ensure()).code,'HOST_NOT_INSTALLED');assert.equal(f.sent.length,1);
+  assert.equal((await next.ensure({retry:true})).code,'HOST_NOT_INSTALLED');assert.equal(f.sent.length,2);
+});
+
+test('S1 transient failures have three total attempts across repeated ensures and replacement workers',async t=>{
+  const f=fixture((m,p)=>p.onDisconnect.emit());t.after(()=>f.client.dispose());
+  const result=await f.client.ensure();assert.equal(result.code,'STARTUP_BUDGET_EXHAUSTED');assert.equal(f.sent.length,3);
+  assert.equal(f.store[Startup.KEY].attempts,3);assert.equal(f.now(),T+4000);
+  for(let i=0;i<3;i++){const next=f.make();assert.equal((await next.ensure()).code,'STARTUP_BUDGET_EXHAUSTED');next.dispose();}
+  assert.equal(f.sent.length,3);
+});
+
+test('S1 clock reversal and malformed durable startup records cannot call the host',async t=>{
+  for(const changed of ['attempts','deadlineAt','openedAt']){
+    const record={v:1,incidentId:ID,attempts:1,openedAt:T,deadlineAt:T+30000,state:'starting',code:'STARTUP_BUSY',readyAt:null};
+    record[changed]=changed==='attempts'?'1':changed==='deadlineAt'?T+30001:T+1;
+    const f=fixture(()=>assert.fail('host called'),{[Startup.KEY]:record});t.after(()=>f.client.dispose());assert.equal((await f.client.ensure()).code,'HOST_STATE_UNAVAILABLE');assert.equal(f.sent.length,0);
+  }
+});
+
+test('S1 deadline closes pending startup and ignores late success without financial side effects',async t=>{
+  let late;const f=fixture((m,p)=>{late=()=>p.onMessage.emit(reply(m));});t.after(()=>f.client.dispose());
+  const started=f.client.ensure();await flush();assert.equal(f.timers.size,1);f.advance(20001);[...f.timers.values()][0].fn();
+  assert.equal((await started).code,'STARTUP_TIMEOUT');late();assert.equal(f.ready.length,0);assert.equal(f.client.status().state,'blocked');assert.equal(f.ports[0].closed,true);
+});
+
+test('S1 native replies reject added data contradictions unknown codes and mismatched correlations',async t=>{
+  const mutations=[v=>({...v,path:'private-canary'}),v=>({...v,requestId:'other'}),v=>({...v,sourceHash:'short'}),v=>({...v,code:'UNKNOWN_PRIVATE_CANARY'}),
+    v=>({...v,state:'blocked'}),v=>({...v,state:'starting',code:'COMPANION_READY'})];
+  for(const change of mutations){const f=fixture((m,p)=>p.onMessage.emit(change(reply(m))));t.after(()=>f.client.dispose());assert.equal((await f.client.ensure()).code,'HOST_RESPONSE_UNVERIFIED');assert.equal(f.ready.length,0);assert.doesNotMatch(JSON.stringify(f.client.status()),/private-canary|PRIVATE_CANARY/);}
+});
+
+test('S1 an old native port cannot restore readiness after a newer failed attempt',async t=>{
+  let old;const f=fixture((m,p)=>{if(!old){old={m,p};p.onMessage.emit(reply(m));}else p.onMessage.emit({v:1,requestId:m.requestId,state:'blocked',code:'SOURCE_MISMATCH'});});t.after(()=>f.client.dispose());
+  assert.equal((await f.client.ensure()).state,'ready_started');old.p.onDisconnect.emit();assert.equal(f.unavailable.length,1);
+  assert.equal((await f.client.ensure()).code,'SOURCE_MISMATCH');old.p.onMessage.emit(reply(old.m));assert.equal(f.client.status().code,'SOURCE_MISMATCH');assert.equal(f.ready.length,1);
+});
+
+function fixtureModule(file,edit,exports){
+  const filename=path.join(__dirname,file),m=new Module(filename,module);m.filename=filename;m.paths=Module._nodeModulePaths(__dirname);const original=m.require.bind(m);
+  m.require=id=>id==='node:test'?()=>{}:original(id);m._compile(edit(fs.readFileSync(filename,'utf8').replace(/\r\n/g,'\n'))+'\nmodule.exports='+exports+';',filename);return m.exports;
+}
+function background(probe){
+  const {rig}=fixtureModule('auto-background.test.cjs',text=>{
+    const change=(from,to)=>{assert.equal(text.split(from).length,2,from);text=text.replace(from,to);};
+    change('function rig({workflowWrites=false','function rig({startupProbe,workflowWrites=false');
+    change('  const context=vm.createContext({chrome,',"  chrome.storage.session=startupProbe.store;chrome.runtime.connectNative=startupProbe.connectNative;\n  const CompanionStartup=require('../extension/companion-startup.js');\n  const context=vm.createContext({chrome,CompanionStartup,");return text;
+  },'{rig}');
+  return rig({workflowWrites:true,startupProbe:probe});
+}
+
+test('S1 actual background rejects early workflow and Auto starts while the host is pending',async()=>{
+  let accept;const store={};const probe={store:{async get(k){return {[k]:store[k]};},async set(v){Object.assign(store,v);}},connectNative(){return {onMessage:{addListener(fn){accept=fn;}},onDisconnect:{addListener(){}},postMessage(m){probe.message=m;},disconnect(){}};}};
+  const r=background(probe);await flush();assert.equal(probe.message.op,'ENSURE_STATUS');
+  const start=await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:r.limits});assert.equal(start.status,'companion_not_ready');
+  assert.equal((await r.invoke({type:'AUTO_ARM',limits:r.limits})).reason,'companion_not_ready');
+  assert.equal(r.writes.some(w=>w.body?.action==='start'),false);assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+  await r.invoke({type:'WORKFLOW_STOP'});accept(reply(probe.message));await flush();await flush();
+  assert.equal(r.writes.some(w=>w.body?.action==='start'),false);assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+  assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'stopped');
+  const portsBefore=probe.message.requestId;assert.equal(await r.invoke({type:'COMPANION_ENSURE',retry:true},{id:'foreign',url:'https://robinhood.com/events/synthetic'}),null);assert.equal(probe.message.requestId,portsBefore);
+});
+
+const popup=()=>fixtureModule('popup.test.cjs',text=>{
+  const old='        panelMessages.push(message);';assert.equal(text.split(old).length,2);
+  return text.replace(old,old+"\n        if(message.type==='COMPANION_ENSURE'){if(options.startupGate)await options.startupGate.promise;return options.startupReply||{state:'ready_preserved',code:'COMPANION_READY'};}");
+},'{harness,deferred}');
+
+test('S1 actual popup clears Auto consent while retrying dependencies and never replays it on late readiness',async()=>{
+  const {harness,deferred}=popup(),gate=deferred(),at=T;
+  const f=await harness({panel:true,now:at,startupGate:gate,state:{companionStartup:{state:'blocked',code:'HOST_NOT_INSTALLED'},workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3}}});
+  await f.click('workflowStart');await f.flush();assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+  await f.click('workflowStop');f.setNow(at+11000);gate.resolve();await f.flush();await f.flush();
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);assert.equal(f.providerRequests.some(r=>r.body?.action==='start'),false);
+  await f.click('workflowStart');assert.match(f.elements.get('workflowControlResult').textContent,/Confirm Start Auto/);assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+});
+
+test('S1 startup status uses whitelisted codes without exposing unknown native data',async()=>{
+  const {harness}=popup();const f=await harness({settings:true,offlineSnapshot:true,state:{companionStartup:{state:'blocked',code:'HOST_NOT_INSTALLED'}}});
+  assert.match(f.elements.get('companionState').textContent,/HOST_NOT_INSTALLED/);assert.equal(f.elements.get('refreshSettings').textContent,'Retry companion startup');
+  await f.setStorage({companionStartup:{state:'blocked',code:'PRIVATE_DATA_CANARY',path:'secret-path'}});f.render();await f.flush();assert.doesNotMatch(f.elements.get('companionState').textContent,/PRIVATE_DATA_CANARY|secret-path/);
+});
+
+test('S1 actual companion bootstrap status identifies its stopped instance without a model request',async t=>{
+  const {createServer,BOOTSTRAP_SOURCE_FILES,BOOTSTRAP_SOURCE_HASH}=require('../companion/server.cjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-startup-status-'));let modelCalls=0;
+  const server=createServer({extensionId:'a'.repeat(32),logFile:path.join(dir,'records.jsonl'),credentialStore:{supported:true,load:()=> 'synthetic-startup-key'},
+    fetchImpl:async()=>{modelCalls++;throw Error('unexpected synthetic model call');},publicFetchImpl:async()=>{throw Error('unexpected public call');}});
+  t.after(()=>new Promise(resolve=>server.close(resolve)));await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const url=`http://127.0.0.1:${server.address().port}/bootstrap/status`,response=await fetch(url),value=await response.json();assert.equal(response.status,200);
+  assert.deepEqual(Object.keys(value),['version','instanceId','pid','sourceHash','buildVersion','ready','provider']);assert.equal(value.version,1);assert.equal(value.pid,process.pid);assert.equal(value.ready,true);
+  assert.match(value.instanceId,/^[a-f0-9-]{36}$/);assert.equal(value.sourceHash,BOOTSTRAP_SOURCE_HASH);assert.ok(BOOTSTRAP_SOURCE_FILES.includes('extension/companion-startup.js'));
+  assert.deepEqual(value.provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});assert.equal(modelCalls,0);assert.doesNotMatch(JSON.stringify(value),/synthetic-startup-key/);
+  assert.equal((await fetch(url,{headers:{Origin:'https://untrusted.example'}})).status,403);
+  const sources=BOOTSTRAP_SOURCE_FILES.map(file=>file+' '+crypto.createHash('sha256').update(fs.readFileSync(path.join(__dirname,'..',file))).digest('hex')+'\n').join('');
+  assert.equal(crypto.createHash('sha256').update(sources,'utf8').digest('hex'),BOOTSTRAP_SOURCE_HASH);
+});

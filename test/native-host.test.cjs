@@ -1,0 +1,141 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http'),net=require('node:net'),crypto=require('node:crypto'),{spawn,spawnSync,execFileSync}=require('node:child_process');
+const ROOT=path.resolve(__dirname,'..'),ID='a'.repeat(32),ORIGIN=`chrome-extension://${ID}/`,HASH=value=>crypto.createHash('sha256').update(value).digest('hex');
+const SOURCE=require('../companion/server.cjs').BOOTSTRAP_SOURCE_FILES;
+const BUILD=path.join(ROOT,'.test-artifacts/native-host-build'),BINARY=path.join(BUILD,'CompanionHost.exe');
+const artifacts=path.join(ROOT,'.test-artifacts/S1-native-host-tests');
+const PWSH=execFileSync('where.exe',['pwsh'],{encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/).find(file=>fs.existsSync(file));
+const psQuote=value=>"'"+value.replaceAll("'","''")+"'";
+function powershell(script){return execFileSync(PWSH,['-NoProfile','-NonInteractive','-Command',script],{encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024}).trim();}
+let temp,tempParent,sid,nodeBinary,serial=0;const clients=new Set(),fixtures=new Set();
+function ownedTree(target){const absolute=path.resolve(target),real=fs.realpathSync(target);assert.equal(path.dirname(temp),tempParent);assert.ok(path.basename(temp).startsWith('pmai-native-host-'));assert.equal(fs.realpathSync(temp),temp);assert.equal(fs.lstatSync(temp).isSymbolicLink(),false);assert.ok(absolute===temp||absolute.startsWith(temp+path.sep));assert.equal(real,absolute);assert.equal(fs.lstatSync(target).isSymbolicLink(),false);return absolute;}
+function safeRemove(){const base=ownedTree(temp);const visit=folder=>{for(const entry of fs.readdirSync(folder,{withFileTypes:true})){const file=path.join(folder,entry.name);ownedTree(file);const stat=fs.lstatSync(file);assert.equal(stat.isSymbolicLink(),false);if(stat.isDirectory())visit(file);else assert.equal(stat.nlink,1);}};visit(base);fs.rmSync(base,{recursive:true,force:false,maxRetries:5,retryDelay:100});}
+function secure(folder){powershell(`
+$ErrorActionPreference='Stop';$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User;$folder=${psQuote(folder)}
+function Protect-FixtureItem([string]$Target,[bool]$Directory){
+  if($Directory){$acl=[Security.AccessControl.DirectorySecurity]::new();$inheritance=[Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'}else{$acl=[Security.AccessControl.FileSecurity]::new();$inheritance=[Security.AccessControl.InheritanceFlags]::None}
+  $acl.SetAccessRuleProtection($true,$false);$acl.SetOwner($sid)
+  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,[Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+  # Fresh Owner/Access-only descriptor: Audit and Group remain unmodified.
+  $sections=[Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Access
+  if($Directory){$item=[IO.DirectoryInfo]::new($Target);[IO.FileSystemAclExtensions]::SetAccessControl($item,[Security.AccessControl.DirectorySecurity]$acl);$actual=[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)}else{$item=[IO.FileInfo]::new($Target);[IO.FileSystemAclExtensions]::SetAccessControl($item,[Security.AccessControl.FileSecurity]$acl);$actual=[IO.FileSystemAclExtensions]::GetAccessControl($item,$sections)}
+  $rules=@($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+  if($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $sid.Value -or -not $actual.AreAccessRulesProtected -or $rules.Count -ne 1){throw 'FIXTURE_ACL_UNCONFIRMED'}
+  $rule=$rules[0];if($rule.IdentityReference.Value -cne $sid.Value -or $rule.IsInherited -or $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or $rule.InheritanceFlags -ne $inheritance -or $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None){throw 'FIXTURE_ACL_UNCONFIRMED'}
+}
+Protect-FixtureItem $folder $true
+foreach($file in [IO.Directory]::GetFiles($folder)){Protect-FixtureItem $file $false}
+`);}
+async function port(){const s=net.createServer();await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve));const value=s.address().port;await new Promise(resolve=>s.close(resolve));assert.notEqual(value,8765);return value;}
+function frame(value){const body=Buffer.isBuffer(value)?value:Buffer.from(typeof value==='string'?value:JSON.stringify(value)),head=Buffer.alloc(4);head.writeUInt32LE(body.length);return Buffer.concat([head,body]);}
+function client(folder,origin=ORIGIN){
+  const child=spawn(path.join(folder,'CompanionHost.exe'),[origin],{windowsHide:true,stdio:['pipe','pipe','pipe']}),queue=[],waiters=[];let data=Buffer.alloc(0),error='';
+  clients.add(child);child.once('exit',()=>clients.delete(child));child.stdin.on('error',()=>{});
+  child.stderr.on('data',d=>error+=d);child.stdout.on('data',chunk=>{data=Buffer.concat([data,chunk]);while(data.length>=4&&data.length>=4+data.readUInt32LE(0)){const size=data.readUInt32LE(0);assert.ok(size>0&&size<=4096);const reply=JSON.parse(data.subarray(4,4+size));data=data.subarray(4+size);const owner=[...fixtures].find(f=>f.host===folder);if(owner&&(['ready_started','ready_preserved'].includes(reply.state)||['STARTUP_TIMEOUT','NEW_COMPANION_NOT_STOPPED'].includes(reply.code)))owner.expectExit=true;if(waiters.length)waiters.shift()(reply);else queue.push(reply);}});
+  return {child,raw(bytes){child.stdin.write(bytes);},async next(){if(queue.length)return queue.shift();return Promise.race([new Promise(resolve=>waiters.push(resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('synthetic host response timeout')),25000).unref())]);},async request(edit={},fragmented=false){const bytes=frame({v:1,op:'ENSURE_STATUS',requestId:crypto.randomUUID(),expiresAt:new Date(Date.now()+19000).toISOString(),...edit});if(fragmented){for(const chunk of [bytes.subarray(0,1),bytes.subarray(1,3),bytes.subarray(3,11),bytes.subarray(11)]){child.stdin.write(chunk);await new Promise(setImmediate);}}else child.stdin.write(bytes);return this.next();},async close(){if(!child.stdin.writableEnded)child.stdin.end();if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('synthetic host EOF timeout')),5000).unref())]);assert.equal(error,'');}};
+}
+const fixtureProgram="'use strict';const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');const root=process.argv[3],config=JSON.parse(fs.readFileSync(path.join(root,'fixture.json'),'utf8'));const flags={running:config.active===true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};if(config.badBoolean)flags.requestInFlight='false';const instanceId=crypto.randomUUID();let server,stopping=false;process.on('exit',()=>fs.writeFileSync(path.join(root,'stopped'),config.stopNonce));const stop=setInterval(()=>{if(fs.existsSync(path.join(root,'SET_OFF')))flags.running=false;else if(fs.existsSync(path.join(root,'SET_ACTIVE')))flags.running=true;if(!fs.existsSync(path.join(root,'STOP'))||fs.readFileSync(path.join(root,'STOP'),'utf8')!==config.stopNonce||stopping)return;stopping=true;clearInterval(stop);if(server&&server.listening)server.close(()=>process.exit(0));else process.exit(0);},25);function beginListening(){if(stopping)return;if(config.holdListen&&!fs.existsSync(path.join(root,'ALLOW_LISTEN'))){setTimeout(beginListening,25);return;}server=http.createServer((req,res)=>{if(req.url!=='/bootstrap/status'){res.writeHead(404);res.end();return;}res.setHeader('Content-Type','application/json');const body=JSON.stringify({version:1,instanceId,pid:process.pid,sourceHash:config.sourceHash,buildVersion:'0.0.6',ready:true,provider:flags});if(config.trickle){let i=0;const timer=setInterval(()=>{if(i<body.length)res.write(body[i++]);else{clearInterval(timer);res.end();}},200);res.once('close',()=>clearInterval(timer));}else res.end(body);});server.listen(config.port,'127.0.0.1',()=>fs.appendFileSync(path.join(root,'started.jsonl'),JSON.stringify({pid:process.pid})+String.fromCharCode(10)));}setTimeout(beginListening,config.delay||0);";
+async function fixture(options={}){
+  const base=path.join(temp,'fixture-'+(++serial)),repo=path.join(base,'repo'),host=path.join(base,'host');fs.mkdirSync(repo,{recursive:true});fs.mkdirSync(host,{recursive:true});secure(host);fs.copyFileSync(BINARY,path.join(host,'CompanionHost.exe'));
+  for(const file of SOURCE){const target=path.join(repo,file);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,file==='companion/server.cjs'?fixtureProgram:file==='package.json'?'{"name":"synthetic-native-host","private":true,"type":"commonjs"}':'synthetic source '+file+'\n');}
+  const sourceFiles=SOURCE.map(file=>({path:file,sha256:HASH(fs.readFileSync(path.join(repo,file)))})),sourceHash=HASH(sourceFiles.map(row=>row.path+' '+row.sha256+'\n').join('')),listenPort=await port();
+  const config={v:1,extensionId:ID,ownerSid:sid,repoRoot:repo,nodePath:nodeBinary,nodeSha256:HASH(fs.readFileSync(nodeBinary)),port:listenPort,sourceHash,sourceFiles};
+  const stopNonce=crypto.randomUUID();
+  fs.writeFileSync(path.join(host,'host-config.json'),JSON.stringify(config));fs.writeFileSync(path.join(repo,'fixture.json'),JSON.stringify({port:listenPort,sourceHash,stopNonce,...options}));
+  secure(host);
+  let cleaned=false;
+  const result={repo,host,config,port:listenPort,expectExit:false,save(){fs.writeFileSync(path.join(host,'host-config.json'),JSON.stringify(config));},start(){this.expectExit=true;return spawn(nodeBinary,[path.join(repo,'companion/server.cjs'),'--repo-root',repo],{windowsHide:true,stdio:'ignore'});},async ready(){for(let i=0;i<100;i++){try{return await get(listenPort);}catch{}await new Promise(resolve=>setTimeout(resolve,50));}throw Error('synthetic companion not ready');},starts(){const file=path.join(repo,'started.jsonl');return fs.existsSync(file)?fs.readFileSync(file,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)):[];},async cleanup(){if(cleaned)return;assert.equal([...clients].some(c=>c.spawnfile===path.join(host,'CompanionHost.exe')),false,'synthetic host client still active');ownedTree(repo);fs.writeFileSync(path.join(repo,'STOP'),stopNonce);const required=this.expectExit||this.starts().length>0;for(let i=0;i<(required?100:6)&&!fs.existsSync(path.join(repo,'stopped'));i++)await new Promise(resolve=>setTimeout(resolve,50));if(required)assert.equal(fs.readFileSync(path.join(repo,'stopped'),'utf8'),stopNonce,'synthetic child exit not confirmed');cleaned=true;}};
+  fixtures.add(result);return result;
+}
+async function get(port){return new Promise((resolve,reject)=>{const req=http.get({hostname:'127.0.0.1',port,path:'/bootstrap/status',timeout:400},res=>{let body='';res.on('data',d=>body+=d);res.on('end',()=>{try{resolve(JSON.parse(body));}catch(e){reject(e);}});});req.on('error',reject);req.on('timeout',()=>req.destroy(Error('synthetic HTTP timeout')));});}
+test.before(()=>{
+  assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
+  tempParent=fs.realpathSync(os.tmpdir());temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
+  nodeBinary=path.join(temp,'PMAIStartupFixtureNode.exe');fs.copyFileSync(process.execPath,nodeBinary);assert.equal(HASH(fs.readFileSync(nodeBinary)),HASH(fs.readFileSync(process.execPath)));
+  sid=powershell('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value');assert.match(sid,/^S-1-/);
+  assert.ok(PWSH);assert.ok(Number(powershell('$PSVersionTable.PSVersion.Major'))>=7);
+  const built=spawnSync(PWSH,['-NoProfile','-NonInteractive','-File',path.join(ROOT,'scripts/build-companion-host.ps1'),'-RepoRoot',ROOT],{encoding:'utf8',windowsHide:true,maxBuffer:1024*1024});
+  fs.writeFileSync(path.join(artifacts,'compiled-host.txt'),(built.stdout||'')+(built.stderr||''));assert.equal(built.status,0);assert.match(built.stdout,/HOST_BUILD_READY/);
+});
+test.after(async()=>{for(const child of [...clients]){child.stdin.end();if(child.exitCode===null)child.kill();if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('owned synthetic host did not exit')),5000).unref())]);}assert.equal(clients.size,0);for(const f of fixtures)await f.cleanup();await new Promise(resolve=>setTimeout(resolve,200));if(temp){try{safeRemove();}catch{throw Error('synthetic native fixture cleanup failed');}}});
+test('native host exact source allowlist matches actual companion bootstrap identity',()=>{
+  const text=fs.readFileSync(path.join(ROOT,'native/CompanionHost.cs'),'utf8'),block=/string\[\] SourceFiles = \{([\s\S]*?)\};/.exec(text)[1];
+  const declared=[...block.matchAll(/"([a-zA-Z0-9_./-]+)"/g)].map(m=>m[1]).sort();assert.deepEqual(declared,SOURCE);assert.ok(SOURCE.includes('extension/companion-startup.js'));
+});
+test('compiled native framing rejects oversized truncated invalid UTF8 and duplicate fields without launching',async()=>{
+  const f=await fixture();
+  const truncated=[Buffer.from([5,0]),Buffer.from([5,0,0,0,123,34])];
+  for(const bad of [Buffer.from([1,16,0,0]),...truncated,frame(Buffer.from([0xff])),frame('{"v":1,"v":1,"op":"ENSURE_STATUS","requestId":"'+crypto.randomUUID()+'","expiresAt":"'+new Date(Date.now()+19000).toISOString()+'"}')]){
+    const c=client(f.host);c.raw(bad);if(bad.length===4||truncated.includes(bad))c.child.stdin.end();const reply=await c.next();assert.equal(reply.state,'blocked');assert.equal(reply.code,'HOST_PROTOCOL_REJECTED');await c.close();
+  }
+  assert.deepEqual(f.starts(),[]);await f.cleanup();
+});
+test('compiled native protocol rejects origin extra fields and stale or overlong deadlines',async()=>{
+  const f=await fixture();
+  for(const [origin,edit,code]of [[ORIGIN,{command:'anything'},'HOST_PROTOCOL_REJECTED'],[ORIGIN,{expiresAt:new Date(Date.now()-100).toISOString()},'HOST_REQUEST_EXPIRED'],[ORIGIN,{expiresAt:new Date(Date.now()+60000).toISOString()},'HOST_REQUEST_EXPIRED'],['chrome-extension://'+'b'.repeat(32)+'/',{},'HOST_ORIGIN_REJECTED']]){
+    const c=client(f.host,origin),reply=await c.request(edit);assert.equal(reply.state,'blocked');assert.equal(reply.code,code);assert.equal(JSON.stringify(reply).includes(f.repo),false);assert.equal(JSON.stringify(reply).includes(sid),false);await c.close();
+  }
+  assert.deepEqual(f.starts(),[]);await f.cleanup();
+});
+test('compiled production adapter coalesces concurrent clients and accepts fragmented frames with stopped startup',async()=>{
+  const f=await fixture(),one=client(f.host),two=client(f.host);
+  try{const replies=await Promise.all([one.request({},true),two.request()]);assert.deepEqual(replies.map(r=>r.state).sort(),['ready_preserved','ready_started']);assert.equal(replies[0].instanceId,replies[1].instanceId);assert.equal(f.starts().length,1);const current=await f.ready();assert.deepEqual(Object.values(current.provider),[false,false,false,false]);assert.equal((await one.request()).state,'ready_preserved');}
+  finally{await one.close();await two.close();await f.cleanup();}
+});
+test('compiled production adapter preserves existing active and loading processes including host EOF',async()=>{
+  for(const options of [{active:true},{delay:1200}]){
+    const f=await fixture(options),process=f.start(),c=client(f.host);try{const reply=await c.request();assert.equal(reply.state,'ready_preserved');const before=await f.ready();assert.equal(before.pid,process.pid);await c.close();const after=await get(f.port);assert.equal(after.pid,before.pid);assert.equal(after.instanceId,before.instanceId);assert.equal(after.provider.running,options.active===true);assert.equal(f.starts().length,1);}finally{if(!c.child.stdin.writableEnded)await c.close();await f.cleanup();}
+  }
+});
+test('compiled production adapter blocks a foreign listener without touching it',async()=>{
+  const f=await fixture(),server=http.createServer((q,r)=>r.end('{}'));await new Promise(resolve=>server.listen(f.port,'127.0.0.1',resolve));const c=client(f.host);
+  try{const reply=await c.request();assert.equal(reply.state,'blocked');assert.equal(reply.code,'PORT_OWNER_UNVERIFIED');assert.equal(server.listening,true);assert.deepEqual(f.starts(),[]);}finally{await c.close();await new Promise(resolve=>server.close(resolve));await f.cleanup();}
+});
+test('compiled host rejects changed source node identity ownership and maintenance without a child',async()=>{
+  for(const change of ['source','node','owner','maintenance']){
+    const f=await fixture();if(change==='source')fs.appendFileSync(path.join(f.repo,'companion/server.cjs'),'\n');if(change==='node'){f.config.nodeSha256='0'.repeat(64);f.save();}if(change==='owner'){f.config.ownerSid='S-1-5-21-1-2-3-4';f.save();}if(change==='maintenance')fs.writeFileSync(path.join(f.host,'maintenance.json'),'{}');const c=client(f.host);
+    try{const reply=await c.request();assert.equal(reply.state,'blocked');assert.equal(reply.code,{source:'SOURCE_MISMATCH',node:'NODE_MISMATCH',owner:'WINDOWS_USER_MISMATCH',maintenance:'MAINTENANCE_HOLD'}[change]);assert.deepEqual(f.starts(),[]);}finally{await c.close();await f.cleanup();}
+  }
+});
+test('compiled host keeps unready or incorrectly typed new children blocked and never duplicates on timeout',async()=>{
+  for(const options of [{active:true},{badBoolean:true},{holdListen:true},{trickle:true}]){
+    const f=await fixture(options),c=client(f.host);
+    try{
+      const reply=await c.request();assert.equal(reply.state,'blocked');
+      assert.ok(['NEW_COMPANION_NOT_STOPPED','HOST_PROTOCOL_REJECTED','STARTUP_TIMEOUT','HOST_REQUEST_EXPIRED','HOST_UNAVAILABLE'].includes(reply.code),reply.code);
+      const launch=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));
+      if(launch.state==='created')f.expectExit=true;
+      assert.equal(launch.state,'created');assert.ok(Number.isInteger(launch.pid)&&launch.pid>0);
+      if(options.holdListen){
+        // Start the short deadline only after a normal-budget request proves the child exists.
+        assert.equal(f.starts().length,0);
+        const pending=await c.request({expiresAt:new Date(Date.now()+1500).toISOString()});
+        assert.equal(pending.state,'blocked');assert.ok(['STARTUP_TIMEOUT','HOST_REQUEST_EXPIRED'].includes(pending.code),pending.code);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8')).pid,launch.pid);
+        fs.writeFileSync(path.join(f.repo,'ALLOW_LISTEN'),'');await f.ready();
+        assert.equal((await c.request()).state,'ready_started');assert.equal((await c.request()).state,'ready_preserved');
+      }
+      assert.equal(f.starts().length,1,JSON.stringify({options,code:reply.code}));
+    }finally{await c.close();await f.cleanup();}
+  }
+});
+test('created launch requires proven stopped state across same and replacement native hosts',async()=>{
+  const f=await fixture({active:true});let c=client(f.host);
+  try{
+    assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');
+    const pending=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));assert.equal(pending.state,'created');assert.ok(Number.isInteger(pending.pid));assert.equal(Object.hasOwn(pending,'provider'),false);
+    await c.close();c=client(f.host);assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');
+    fs.writeFileSync(path.join(f.repo,'SET_OFF'),'');await new Promise(resolve=>setTimeout(resolve,100));assert.equal((await c.request()).state,'ready_started');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8')).state,'verified');
+    fs.unlinkSync(path.join(f.repo,'SET_OFF'));fs.writeFileSync(path.join(f.repo,'SET_ACTIVE'),'');await new Promise(resolve=>setTimeout(resolve,100));assert.equal((await c.request()).state,'ready_preserved');assert.equal(f.starts().length,1);
+  }finally{await c.close();await f.cleanup();}
+});
+test('partial durable launch intent blocks restart without inventing ownership or a second child',async()=>{
+  const f=await fixture(),intent={v:1,state:'pending',launchId:crypto.randomUUID(),sourceHash:f.config.sourceHash,requestedAt:new Date().toISOString(),pid:null,createdAt:null,instanceId:null};
+  fs.writeFileSync(path.join(f.host,'launch-state.json'),JSON.stringify(intent));secure(f.host);const c=client(f.host);
+  try{assert.equal((await c.request()).code,'LAUNCH_RECONCILIATION_REQUIRED');assert.equal((await c.request()).code,'LAUNCH_RECONCILIATION_REQUIRED');assert.deepEqual(f.starts(),[]);assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8')),intent);}finally{await c.close();await f.cleanup();}
+});
+test('installer NoApply precedes every mutation and grants only the fixed Edge per-user host',()=>{
+  const script=fs.readFileSync(path.join(ROOT,'scripts/install-companion-host.ps1'),'utf8').replace(/\r\n/g,'\n'),guard=script.indexOf('if (-not $Apply)'),firstWrite=script.indexOf('[IO.Directory]::CreateDirectory'),registrationCheck=script.search(/^Confirm-HostRegistration$/m);assert.ok(guard>0&&firstWrite>guard);assert.match(script.slice(guard,firstWrite),/return/);assert.match(script,/RegistryHive\]::CurrentUser/);assert.match(script,/RegistryView\]::Registry32, \[Microsoft\.Win32\.RegistryView\]::Registry64/);assert.match(script,/\$registryBase\.CreateSubKey\(\$registryPath\)/);assert.ok(registrationCheck>0&&registrationCheck<guard);assert.doesNotMatch(script,/LocalMachine|HKEY_LOCAL_MACHINE|Start-Process|Invoke-Expression|RunAs|schtasks|Register-ScheduledTask/);assert.match(script,/SetAccessRuleProtection\(\$true, \$false\)/);assert.match(script,/allowed_origins = @\("chrome-extension:\/\/\$ExtensionId\/"\)/);assert.match(script,/port = 8765/);
+  for(const helper of [script,secure.toString()]){assert.doesNotMatch(helper,/\bSet-Acl\b|SetAuditRule|SetGroup|SetSecurityDescriptor|AccessControlSections\]::(?:All|Audit|Group)/);assert.match(helper,/\[IO\.FileSystemAclExtensions\]::SetAccessControl/);assert.match(helper,/AccessControlSections\]::Owner -bor \[Security\.AccessControl\.AccessControlSections\]::Access/);assert.match(helper,/\[IO\.FileSystemAclExtensions\]::GetAccessControl\(\$item,\s*\$sections\)/);assert.match(helper,/GetOwner/);assert.match(helper,/AreAccessRulesProtected/);}
+});

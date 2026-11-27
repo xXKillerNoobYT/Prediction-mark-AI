@@ -32,7 +32,9 @@ test('failed and discarded calls and returned cost survive restart',async()=>{
  const db=fake(initial),f=fixture();let resolve;const s=make(db,f,()=>new Promise(done=>resolve=done));start(s);
  const pending=s.tick();s.control({action:'stop',commandId:3});resolve(new Response(JSON.stringify(response())));
  assert.equal((await pending).status,'discarded');let v=make(db,f).status();assert.equal(v.calls,4);assert.equal(v.discarded,2);assert.equal(v.reportedCost,.251);
- f.advance(16000);const bad=make(db,f,async()=>{throw Error('failure');});start(bad);assert.equal((await bad.tick()).status,'provider_unavailable');
+ f.advance(16000);const bad=make(db,f,async()=>{throw Error('failure');});start(bad);const failure=await bad.tick();
+ assert.equal(failure.status,'provider_backoff');assert.equal(failure.code,'provider_network_unavailable');
+ assert.equal(Date.parse(failure.retryAt),f.now()+30000);assert.equal(bad.status().lastError.recovery,'retry');
  v=make(db,f).status();assert.equal(v.calls,5);assert.equal(v.discarded,2);
 });
 test('invalid or future state is not overwritten',()=>{

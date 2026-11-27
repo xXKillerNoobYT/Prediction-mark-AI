@@ -181,6 +181,25 @@ test('safety paused requires explicit running false; active or unknown provider 
   assert.equal(paused(row(now,s=>{s.providerRunning=true;})),false);
   assert.equal(paused(row(now,s=>{delete s.providerRunning;})),true,'legacy explicit stopped state');
 });
+
+test('provider failure states survive public sampling without proving Jev stopped',()=>{
+  const now=BASE+10000;
+  for(const state of ['provider_blocked','provider_backoff'])for(const running of [true,false,undefined]){
+    const value=row(now,s=>{s.providerState=state;if(running===undefined)delete s.providerRunning;else s.providerRunning=running;});
+    assert.equal(value.providerState,state);
+    assert.equal(paused(value),false);
+  }
+  for(const state of [undefined,'PRIVATE_STATE_CANARY']){
+    const value=row(now,s=>{if(state===undefined)delete s.providerState;else s.providerState=state;});
+    assert.equal(value.providerState,null);assert.equal(paused(value),false);
+  }
+  const rows=Array.from({length:150},(_,i)=>row(BASE+500+i*1000)),options={finishAt:BASE+150000,stopReason:'finished'};
+  assert.equal(summarize(rows,[BASE],BASE,BASE+150000,options).pass,true);
+  for(const state of ['provider_blocked','provider_backoff']){
+    const result=summarize(rows.map(value=>({...value,providerState:state})),[BASE],BASE,BASE+150000,options);
+    assert.equal(result.pass,false);assert.equal(result.jevPausedThroughout,false);assert.equal(result.providerUnknownSamples,150);
+  }
+});
 test('BTC remains mandatory during recovery; later regression is outside recovery',()=>{
   const incomplete=row(BASE+1000,s=>{s.quoteStatus.NO.bid=null;});
   const ready=row(BASE+2000), regression=row(BASE+3000,s=>{s.quoteStatus.YES.ask=null;});

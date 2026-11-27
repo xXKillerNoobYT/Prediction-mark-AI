@@ -410,7 +410,7 @@ test('bounded replay reaches a late isolated receiver without refreshing origina
   assert.equal(receiver.read(observation(),now).status,'unavailable');receiver.stop();guard.stop();
 });
 
-test('cache capacity and manifest keep the passive observer bounded without new permissions',()=>{
+test('cache capacity and manifest preserve the bounded observer and fixed native startup permission',()=>{
   const cache=Feed.createCache({now:()=>T,market:Market});
   for(let i=1;i<=12;i++){
     const id=String(i).padStart(8,'0')+'-1111-4111-8111-111111111111',m=metadata();
@@ -419,7 +419,7 @@ test('cache capacity and manifest keep the passive observer bounded without new 
   }
   assert.equal(cache.records().length,8);
   const manifest=JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'),'utf8'));
-  assert.deepEqual(manifest.permissions,['storage','sidePanel','activeTab','alarms']);
+  assert.deepEqual(manifest.permissions,['storage','sidePanel','activeTab','alarms','nativeMessaging']);
   assert.deepEqual(manifest.host_permissions,['https://robinhood.com/*','http://127.0.0.1:8765/*']);
   const main=manifest.content_scripts.find(value=>value.world==='MAIN');
   assert.equal(main.run_at,'document_start');assert.deepEqual(main.js,['public-quote-main.js']);

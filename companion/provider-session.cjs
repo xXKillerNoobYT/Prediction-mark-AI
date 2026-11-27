@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const {validState,validSettings,UNKNOWN_DECISION_COSTS} = require('./provider-state-store.cjs');
-const {requestForecast, recommendation, fingerprint} = require('./forecast.cjs');
+const {requestForecast, recommendation, fingerprint,ForecastFailure} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
@@ -58,6 +58,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   let controller = null;
   let lastCommand = 0;
   let state = 'not_connected';
+  let lastError=null,episodeFailures=0,providerNotBefore=null;
   let lastStartedAt = -Infinity;
   let lastStartedRound = null;
   let savedKey = {supported:!!credentialStore?.supported, saved:false, reason:credentialStore?.supported ? 'not_saved' : 'unsupported'};
@@ -134,6 +135,28 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   let captureGrant = null;
 
   function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  function clearFailure(){lastError=null;episodeFailures=0;}
+  function failureState(){
+    if(providerNotBefore&&now()>=providerNotBefore.until)providerNotBefore=null;
+    if(running&&!lastError&&providerNotBefore)lastError={...providerNotBefore.failure};
+    if(running&&lastError&&!busy)state=lastError.recovery==='manual'?'provider_blocked':'provider_backoff';
+  }
+  function recordFailure(error){
+    const code=error instanceof ForecastFailure?error.code:'forecast_processing_failed';
+    const transient=['provider_rate_limited','provider_server_unavailable','provider_network_unavailable','provider_timeout','provider_response_invalid'].includes(code);
+    const at=now(),consecutiveFailures=(lastError?.consecutiveFailures||0)+1;
+    episodeFailures++;
+    const cooldown=transient&&episodeFailures>=5;
+    const delay=cooldown?300000:Math.min(300000,30000*2**Math.min(episodeFailures-1,4));
+    const retry=transient?Math.max(at+delay,error.retryAfterAt||0):null;
+    lastError={code,firstAt:lastError?.firstAt||new Date(at).toISOString(),at:new Date(at).toISOString(),consecutiveFailures,
+      recovery:transient?cooldown?'cooldown':'retry':'manual',retryAt:retry===null?null:new Date(retry).toISOString()};
+    // A server not-before is provider-wide in this process, not a resettable run or key allowance.
+    if(transient&&error.retryAfterAt>at&&(!providerNotBefore||error.retryAfterAt>providerNotBefore.until)){
+      providerNotBefore={until:error.retryAfterAt,failure:{...lastError,recovery:'retry',retryAt:new Date(error.retryAfterAt).toISOString()}};
+    }
+    lastForecast=null;forecastRefreshPending=false;state=lastError.recovery==='manual'?'provider_blocked':'provider_backoff';
+  }
   const ownsAnalysisTransport=safety=>analysisIntent&&(analysisIntent.instanceId
     ?safety?.observerInstanceId===analysisIntent.instanceId:safety?.observerGeneration===analysisIntent.generation);
   function enforceSafety() {
@@ -148,7 +171,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         }
       }else {analysisIntent=null;state='safety_paused';}
     }
-    if(!safety||safety.ready){lastSafetyBlock=null;return safety;}
+    if(!safety||safety.ready){lastSafetyBlock=null;failureState();return safety;}
     const block=JSON.stringify([safety.state,safety.incidentId,safety.reasons]);
     if(block!==lastSafetyBlock&&(running||lastForecast||controller)){cancel();lastSafetyBlock=block;}
     lastForecast=null;
@@ -176,6 +199,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       forecastRefreshPending=false;
       waitUntil=null;
       state=key ? 'configured_stopped' : 'not_connected'; persist();
+      clearFailure();
       void captureCostBoundary('end');
     }
     if(waitUntil!==null&&currentTime>=waitUntil){
@@ -260,7 +284,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
       catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
     }
-    cancel();analysisIntent=null;forecastRefreshPending=false;keyEpoch++;keyCosts.invalidate(); key = body.key; running = false; state = 'configured_stopped';
+    cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false;keyEpoch++;keyCosts.invalidate(); key = body.key; running = false; state = 'configured_stopped';
     return status();
   }
   function forget(body) {
@@ -274,13 +298,14 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if (!command(body)) return status();
-    if(body.action==='stop'||body.action==='disconnect'){analysisIntent=null;forecastRefreshPending=false;}
+    if(body.action==='stop'||body.action==='disconnect'){clearFailure();analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){
       const safety=enforceSafety();
       if(safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
       if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null};
+      if(lastError){clearFailure();lastStartedAt=-Infinity;lastForecast=null;state=running?'running':state;}
     }
     reconcileSession(null);
     if(body.action==='wait_next_cycle'){
@@ -302,7 +327,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(body.action==='stop')void captureCostBoundary('end');
     return status();
   }
-  function stop() { cancel();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
+  function stop() { cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
@@ -339,12 +364,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const expired = !!(estimate && now() >= Date.parse(estimate.expiresAt));
     const reasonCodes = [
       ...(!estimate ? ['no_estimate'] : []),...(!running || !key ? ['provider_stopped'] : []),
-      ...(!current || state === 'provider_unavailable' ? ['provider_unavailable'] : []),
+      ...(!current || lastError ? ['provider_unavailable'] : []),...(lastError?[lastError.code]:[]),
       ...(estimate && !sameRound ? ['round_changed'] : []),...(sameRound && !termsMatch ? ['terms_changed'] : []),
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
     ];
     return {configured:!!key, running, requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
+      lastError:lastError?{...lastError}:null,retryAt:lastError?.retryAt??null,
       decisionMath:current?.decisionMath || null,
       calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),costStudy:keyCosts.status(),
       persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
@@ -363,6 +389,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if (!running || !key) return {status:'not_started'};
     if(safety&&safety.ready!==true)return {status:'waiting_for_current_data'};
     if (busy) return {status:'busy'};
+    if(lastError&&(lastError.recovery==='manual'||now()<Date.parse(lastError.retryAt))){failureState();return {status:state,code:lastError.code,retryAt:lastError.retryAt};}
     let packet;
     try{packet=readContext(settings);contextFailure=null;}
     catch(error){
@@ -396,12 +423,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const contractSignature=contractFingerprint(observation);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
+    if(lastError?.recovery==='cooldown')episodeFailures=0;
     busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
     const usageId=crypto.randomUUID();let costReceived=false;usage('request',usageId);
     try {
-      const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage);
+      const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage,now);
       costReceived=true;usage('complete',usageId,result.cost);
       cost += result.cost;
       enforceSafety();
@@ -423,18 +451,19 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         ...(attachedImage ? {image:{...attachedImage.metadata},researchOnly} : {})};
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
       const record = {type:'forecast', at, reference, forecast};
-      await appendForecast(record);
+      try{await appendForecast(record);}catch{throw new ForecastFailure('archive_append_failed');}
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
-      lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
+      clearFailure();lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
       lastSuccessfulForecast = structuredClone(forecast);
       try{onAcceptedForecast(simulationState());}catch{}
       if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
       return {status:'forecast_recorded'};
-    } catch {
+    } catch(error) {
+      if(!costReceived&&error instanceof ForecastFailure&&error.reportedCost!==null){costReceived=true;cost+=error.reportedCost;usage('complete',usageId,error.reportedCost);}
       if(!costReceived)usage('unknown',usageId);
-      if (token === generation) state = 'provider_unavailable';
+      if (token === generation) recordFailure(error);
       else discarded++;
-      return {status:token === generation ? 'provider_unavailable' : 'discarded'};
+      return {status:token === generation ? state : 'discarded',...(token===generation?{code:lastError.code,retryAt:lastError.retryAt}:{})};
     } finally {
       clearTimeout(timeout); if (controller === active) controller = null; busy = false; persist();
     }

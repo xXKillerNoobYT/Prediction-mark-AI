@@ -287,6 +287,40 @@ async function harness(options = {}) {
 // #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
 
+test('Jev failure UI shows safe codes, failure time, retry deadline and count instead of Running',async()=>{
+  for(const [code,recovery]of [['provider_authentication_required','manual'],['provider_payment_required','manual'],['archive_append_failed','manual'],
+    ['provider_rate_limited','retry'],['provider_network_unavailable','cooldown'],['provider_response_invalid','retry']]){
+    const fixture=candidateFixture('YES'),at=new Date(fixture.now).toISOString(),retryAt=recovery==='manual'?null:new Date(fixture.now+60000).toISOString();
+    const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,lastForecast:null,recommendation:null,
+      lastError:{code,recovery,firstAt:at,at,consecutiveFailures:3,retryAt}}});
+    assert.match(f.elements.get('jevStatus').textContent,new RegExp(`${recovery==='manual'?'Needs attention':'Waiting'}.*${code}`));
+    assert.doesNotMatch(f.elements.get('jevStatus').textContent,/Running/);assert.match(f.elements.get('jevControlStatus').textContent,/3 consecutive/);
+    assert.ok(f.elements.get('jevControlStatus').textContent.includes(at));assert.ok(f.elements.get('recommendationTitle').textContent.includes(code));
+    if(retryAt)assert.ok(f.elements.get('jevControlStatus').textContent.includes(retryAt));
+    else assert.equal(f.elements.get('toggleJev').textContent,'Retry Jev recommendations');
+    assertPassivePanel(f);
+  }
+});
+test('manual provider retry is an explicit Start in the existing workflow and cannot arm Auto',async()=>{
+  const fixture=candidateFixture('YES'),at=new Date(fixture.now).toISOString();
+  const f=await harness({...fixture,panel:true,workflowStatus:{state:'running',mode:'manual',cycleLimit:5,remainingCycles:4,deadline:new Date(fixture.now+300000).toISOString()},
+    providerStatus:{...fixture.providerStatus,lastForecast:null,lastError:{code:'archive_append_failed',firstAt:at,at,consecutiveFailures:1,recovery:'manual',retryAt:null}}});
+  await f.click('toggleJev');assert.deepEqual(f.providerRequests.filter(r=>r.url.endsWith('/control')).map(r=>r.body.action),['start']);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'||m.event==='COMMIT'),false);
+});
+test('unverified failure content is not rendered and a retry request shows Retrying',async()=>{
+  const fixture=candidateFixture('YES'),at=new Date(fixture.now).toISOString();
+  for(const lastError of [{code:'secret-canary-provider-message',recovery:'manual',at,firstAt:at,consecutiveFailures:1,retryAt:null},
+    {code:'provider_rate_limited',recovery:'retry',at:'private-invalid-time',firstAt:at,consecutiveFailures:1,retryAt:at}]){
+    const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,lastError}});
+    assert.match(f.elements.get('jevStatus').textContent,/Provider failure unverified/);
+    assert.doesNotMatch(f.elements.get('jevControlStatus').textContent,/secret-canary|private-invalid/);assertPassivePanel(f);
+  }
+  const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,requestInFlight:true,
+    lastError:{code:'provider_rate_limited',recovery:'retry',at,firstAt:at,consecutiveFailures:2,retryAt:new Date(fixture.now+30000).toISOString()}}});
+  assert.match(f.elements.get('jevStatus').textContent,/Retrying.*provider_rate_limited/);assertPassivePanel(f);
+});
+
 test('actual popup activation handler coalesces overlapping clicks and reuses owned tabs', async () => {
   const f = await harness();
   await Promise.all([f.click('toggleObservations'), f.click('toggleObservations')]);
@@ -354,7 +388,7 @@ test('actual popup fallback download labels last twenty snapshots only', async (
   assert.equal(metadata.snapshotLimit, 20);
   assert.match(f.elements.get('exportStatus').textContent, /not a full session/);
   const manifest = JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab', 'alarms', 'nativeMessaging']);
 });
 
 test('saved Recording is a last-write report when current companion fetch fails', async () => {
@@ -1449,6 +1483,66 @@ test('both companion book quotes display their verified source and retain observ
     assert.notEqual(f.elements.get(side+'Recommended').textContent,'—');
   }
   assert.match(f.elements.get('comparisonStatus').textContent,/estimated original scenario value/);
+});
+
+test('current candidate limit follows eligible YES and NO quotes while original forecast targets stay historical',async()=>{
+  for(const [side,original,initial,moves]of [['YES',42,40,[36,48]],['NO',57,55,[50,65]]]){
+    const fixture=candidateFixture(side),commitGate=deferred(),prefix=side.toLowerCase();
+    const forecast=JSON.stringify(fixture.providerStatus.lastForecast);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate,
+      workflowStatus:{limits:{minRating:1}}});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
+    assert.equal(f.elements.get(prefix+'Recommended').textContent,initial+'¢');
+    assert.equal(f.elements.get('proposalLimit').textContent,initial+'¢');
+    const historical=f.elements.get(prefix+'HistoricalLimits').textContent;
+    assert.match(historical,new RegExp('preferred '+original+'¢'));
+    for(const [index,bid]of moves.entries()){
+      const now=fixture.now+(index+1)*1000,at=new Date(now).toISOString();
+      const current=PublicRecords.sanitizeObservation(pairedObservation({...fixture.state.observation,observedAt:at,
+        pairs:fixture.state.observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side===side?{bid,ask:bid+2}:{})}))}));
+      f.setNow(now);f.updatePrivate(privateFixture({now,state:{observation:current}}));
+      await f.setStorage({observation:current,spot:spotObservation(at)});f.render();await f.flush();await f.click('checkTicket');
+      assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
+      assert.equal(f.elements.get('proposalLimit').textContent,bid+'¢');
+      assert.equal(f.elements.get(prefix+'Recommended').textContent,bid+'¢');
+      assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+      assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
+    }
+    const chosen=f.click(prefix+'SelectBUY');await f.flush();
+    const prepared=f.panelMessages.filter(message=>message.type==='privateTicket'&&message.event==='PREPARE');
+    assert.equal(prepared.length,1);assert.equal(prepared[0].proposal.side,side);
+    const final=moves.at(-1);
+    assert.equal(prepared[0].proposal.limits.recommendedCents,final);assert.equal(prepared[0].proposal.quantity,1);
+    assert.equal(f.elements.get('proposalLimit').textContent,final+'¢');
+    assert.equal(f.elements.get(prefix+'Recommended').textContent,final+'¢');
+    assert.match(f.elements.get('manualReviewTerms').textContent,new RegExp('BUY '+side+' · 1 contracts'));
+    assert.match(f.elements.get('manualReviewTerms').textContent,new RegExp('Limit \\$0\\.'+final+' · Fees \\$0\\.02'));
+    assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
+    assert.equal(JSON.stringify(fixture.providerStatus.lastForecast),forecast);
+    commitGate.resolve();await chosen;
+    assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
+    assert.equal(f.panelMessages.filter(message=>message.event==='COMMIT').length,1);
+  }
+});
+
+test('current candidate limit clears when no entry is eligible and stale or unknown private data cannot prepare',async()=>{
+  for(const reason of ['unaffordable','stale','private-unknown']){
+    const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('proposalLimit').textContent,'40¢');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    if(reason==='unaffordable')await f.setStorage({observation:{...fixture.state.observation,
+      pairs:fixture.state.observation.pairs.map(pair=>({...pair,bid:98,ask:99}))}});
+    if(reason==='stale')f.setNow(fixture.now+5000);
+    if(reason==='private-unknown'){f.updatePrivate({...snapshot,position:{state:'unknown'},orders:{state:'unknown'}});await f.click('checkTicket');}
+    f.render();await f.flush();
+    assert.equal(f.elements.get('proposalLimit').textContent,'—',reason);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true,reason);
+    await f.click('yesSelectBUY');
+    assert.equal(f.panelMessages.some(message=>['PREPARE','COMMIT'].includes(message.event)),false,reason);
+  }
 });
 
 test('manual card choice prepares and submits exactly once, never from render or refresh',async()=>{

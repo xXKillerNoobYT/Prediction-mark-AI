@@ -413,3 +413,162 @@ test('VR2 startup preserves only a safe arm blocker across internal Stop and cle
     await f.flow.stop();assert.equal(f.flow.status().startBlocker,null);
   }
 });
+
+const settlePauseProbe=()=>new Promise(setImmediate);
+async function exhaustedNativePause(mode='manual',cycleLimit=3){
+  const f=fixture();f.provider.settings.intervalSeconds=30;f.pauseHook(()=>false);
+  assert.equal((await f.start(mode,cycleLimit)).stopPending,true);
+  await f.flow.refresh();assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+  assert.equal(f.flow.status().deadline,null);return f;
+}
+
+test('native pause reconciliation repairs failed startup without restarting either mode',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=await exhaustedNativePause(mode),before=f.flow.status();let acknowledgements=0;
+    f.pauseHook(()=>{acknowledgements++;return true;});
+    await f.flow.refresh();await settlePauseProbe();const repaired=f.flow.status();
+    assert.equal(repaired.stopPending,false,mode);assert.equal(repaired.state,'paused');assert.equal(repaired.reason,'workflow_start_failed');
+    assert.equal(acknowledgements,1);assert.equal(repaired.mode,mode);assert.equal(repaired.remainingCycles,3);assert.equal(repaired.deadline,null);
+    assert.equal(repaired.spentCents,before.spentCents);assert.deepEqual(repaired.limits,before.limits);assert.equal(f.provider.settings.intervalSeconds,30);
+    assert.equal(f.controls.filter(v=>v.action==='stop').length,2);assert.equal(f.controls.filter(v=>v.action==='start').length,0);assert.equal(f.events.includes('arm'),false);
+    const fresh=await f.start(mode,3);assert.equal(fresh.state,'running');assert.equal(fresh.mode,mode);assert.equal(fresh.cycleLimit,3);
+    assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.events.filter(v=>v==='arm').length,mode==='auto'?1:0);
+  }
+});
+
+test('native acknowledgement retries are rate limited, capped and start after the outage',async()=>{
+  const f=await exhaustedNativePause();let probes=0;f.pauseHook(()=>{probes++;return false;});
+  f.provider.running=true;f.advance(45000);await f.flow.refresh();assert.equal(probes,0);
+  f.provider.running=false;await f.flow.refresh();await settlePauseProbe();assert.equal(probes,1);
+  for(let n=0;n<5;n++)await f.flow.refresh();assert.equal(probes,1);
+  f.advance(999);await f.flow.refresh();assert.equal(probes,1);
+  f.advance(1);await f.flow.refresh();await settlePauseProbe();assert.equal(probes,2);
+  f.advance(1000);await f.flow.refresh();await settlePauseProbe();assert.equal(probes,3);
+  f.pauseHook(()=>{probes++;return true;});f.advance(1000);await f.flow.refresh();await settlePauseProbe();
+  assert.equal(probes,3);assert.equal(f.flow.status().stopPending,true);assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+  assert.equal(f.controls.filter(v=>v.action==='start').length,0);
+});
+
+test('the native reconciliation incident expires at thirty seconds',async()=>{
+  for(const elapsed of [29999,30000]){
+    const f=await exhaustedNativePause();let probes=0;
+    f.pauseHook(()=>{probes++;return probes===2;});await f.flow.refresh();await settlePauseProbe();f.advance(elapsed);
+    await f.flow.refresh();await settlePauseProbe();const value=f.flow.status();
+    assert.equal(probes,elapsed===29999?2:1);assert.equal(value.stopPending,elapsed===30000);
+    assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+  }
+});
+
+test('native reconciliation requires typed four-OFF proof before requesting any acknowledgement',async()=>{
+  for(const field of ['running','requestInFlight','analysisResumePending','forecastRefreshPending']){
+    for(const value of [true,undefined,0,'false']){
+      const f=await exhaustedNativePause();let probes=0;f.pauseHook(()=>{probes++;return true;});f.provider[field]=value;
+      await f.flow.refresh();await settlePauseProbe();assert.equal(probes,0,field+' '+String(value));assert.equal(f.flow.status().stopPending,true);
+      f.advance(45000);f.provider[field]=false;await f.flow.refresh();await settlePauseProbe();
+      assert.equal(probes,1);assert.equal(f.flow.status().stopPending,false,'invalid proof must not consume the later incident window');
+    }
+  }
+});
+
+test('native reconciliation rejects stale pre-read and permanently closes a reversed-clock intent',async()=>{
+  for(const fault of ['stale','reversed']){
+    const f=await exhaustedNativePause();let probes=0;f.pauseHook(()=>{probes++;return true;});
+    f.readHook(()=>f.advance(fault==='stale'?3000:-1));await f.flow.refresh();await settlePauseProbe();
+    assert.equal(probes,0);assert.equal(f.flow.status().stopPending,true);f.readHook(null);
+    f.advance(fault==='reversed'?1:1000);await f.flow.refresh();await settlePauseProbe();
+    assert.equal(probes,fault==='stale'?1:0);assert.equal(f.flow.status().stopPending,fault==='reversed');
+  }
+});
+
+test('positive native acknowledgement needs a fresh four-OFF recheck and is not latched early',async()=>{
+  for(const fault of ['running','requestInFlight','analysisResumePending','forecastRefreshPending','malformed','stale','reversed']){
+    const f=await exhaustedNativePause();let probes=0,reads=0;f.pauseHook(()=>{probes++;return true;});
+    f.readHook(()=>{if(++reads===2){
+      if(fault==='stale')f.advance(3000);else if(fault==='reversed')f.advance(-1);
+      else f.provider[fault==='malformed'?'running':fault]=fault==='malformed'?'false':true;
+    }});
+    await f.flow.refresh();await settlePauseProbe();assert.equal(probes,1);assert.equal(f.flow.status().stopPending,true,fault);
+    f.readHook(null);Object.assign(f.provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+    if(fault!=='stale'&&fault!=='reversed'){await f.flow.refresh();assert.equal(f.flow.status().stopPending,true,'old acknowledgement cannot confirm later provider proof');}
+    f.advance(1000);await f.flow.refresh();await settlePauseProbe();
+    assert.equal(probes,fault==='reversed'?1:2);assert.equal(f.flow.status().stopPending,fault==='reversed');
+    assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+  }
+});
+
+test('native acknowledgement replies respect the existing two-second budget',async()=>{
+  for(const elapsed of [1999,2000]){
+    const f=await exhaustedNativePause();let probes=0,reads=0;f.readHook(()=>{reads++;});
+    f.pauseHook(()=>{probes++;f.advance(elapsed);return true;});await f.flow.refresh();await settlePauseProbe();
+    assert.equal(probes,1);assert.equal(f.flow.status().stopPending,elapsed===2000);assert.equal(reads,elapsed===1999?2:1);
+  }
+});
+
+test('a deferred native acknowledgement is single flight and does not block status refresh', {timeout:1000},async()=>{
+  const f=await exhaustedNativePause();let release,probes=0;
+  f.pauseHook(()=>{probes++;return new Promise(resolve=>{release=resolve;});});
+  await f.flow.refresh();await settlePauseProbe();assert.equal(typeof release,'function');
+  f.advance(1000);for(let n=0;n<5;n++)assert.equal((await f.flow.refresh()).stopPending,true);
+  assert.equal(probes,1);assert.equal(f.flow.status().automatic.state,'disarmed');release(true);await settlePauseProbe();
+  assert.equal(f.flow.status().stopPending,false);assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+});
+
+test('late acknowledgement after expiry cannot clear Stop or start a new run',async()=>{
+  const f=await exhaustedNativePause('auto');let release;
+  f.pauseHook(()=>new Promise(resolve=>{release=resolve;}));await f.flow.refresh();await settlePauseProbe();
+  f.advance(30000);assert.equal((await f.flow.refresh()).stopPending,true);release(true);await settlePauseProbe();
+  assert.equal(f.flow.status().stopPending,true);assert.equal(f.controls.filter(v=>v.action==='start').length,0);assert.equal(f.events.includes('arm'),false);
+});
+
+test('a clock reversal observed by status invalidates a pending native acknowledgement',async()=>{
+  const f=await exhaustedNativePause();let release;
+  f.pauseHook(()=>new Promise(resolve=>{release=resolve;}));await f.flow.refresh();await settlePauseProbe();
+  f.advance(-1);assert.equal(f.flow.status().stopPending,true);f.advance(1);release(true);await settlePauseProbe();
+  assert.equal(f.flow.status().stopPending,true);assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+});
+
+test('a newer Stop owns confirmation across deferred acknowledgement and provider reads',async()=>{
+  for(const deferred of ['acknowledgement','provider']){
+    const f=await exhaustedNativePause('auto');let release,reads=0;
+    if(deferred==='acknowledgement')f.pauseHook(()=>new Promise(resolve=>{release=resolve;}));
+    else {f.pauseHook(()=>true);f.readHook(()=>{if(++reads===2)return new Promise(resolve=>{release=resolve;});});}
+    await f.flow.refresh();await settlePauseProbe();assert.equal(typeof release,'function');
+    f.pauseHook(()=>false);const next=await f.flow.stop();assert.equal(next.stopPending,true);f.readHook(null);release(true);await settlePauseProbe();
+    assert.equal(f.flow.status().stopPending,true);assert.equal(f.flow.status().reason,'stop_unconfirmed');
+    f.pauseHook(()=>true);const result=await f.flow.refresh();assert.equal(result.state,'stopped');assert.equal(result.reason,'user_stopped');
+    assert.equal(f.controls.filter(v=>v.action==='start').length,0);assert.equal(f.events.includes('arm'),false);
+  }
+});
+
+test('a newer native incident starts at fresh OFF even while an older probe is pending',async()=>{
+  const f=await exhaustedNativePause();let release,probes=0;
+  f.pauseHook(()=>new Promise(resolve=>{release=resolve;}));await f.flow.refresh();await settlePauseProbe();
+  f.pauseHook(()=>false);await f.flow.stop();await f.flow.refresh();await f.flow.refresh();
+  f.advance(30000);release(true);await settlePauseProbe();f.pauseHook(()=>{probes++;return true;});
+  await f.flow.refresh();await settlePauseProbe();assert.equal(probes,0);assert.equal(f.flow.status().stopPending,true);
+});
+
+test('uncertain or unattested native replies never gain Stop confirmation',async()=>{
+  for(const reply of [undefined,false,1,'true',{}, {status:{kind:'UNKNOWN'}}, {order:{kind:'SUBMITTING'}},'reject']){
+    const f=await exhaustedNativePause();let probes=0;
+    f.pauseHook(()=>{probes++;if(reply==='reject')throw Error('synthetic_pause_failed');return reply;});
+    for(let n=0;n<4;n++){await f.flow.refresh();await settlePauseProbe();f.advance(1000);}
+    assert.equal(probes,3);assert.equal(f.flow.status().stopPending,true);assert.equal(f.flow.status().automatic.state,'disarmed');
+    assert.equal(f.controls.filter(v=>v.action==='stop').length,2);assert.equal(f.controls.filter(v=>v.action==='start').length,0);
+  }
+});
+
+test('native Stop reconciliation preserves user Stop, cycle reservations and completed zero',async()=>{
+  for(const mode of ['manual','auto'])for(const completed of [false,true]){
+    const f=fixture();await f.start(mode,3);const review={...f.review(),id:'retained-entry'};
+    f.flow.reserve(review,'2026-11-16T01:15:00Z');const before=f.flow.status(),slot=f.flow.cycleStatus('quarter');f.pauseHook(()=>false);
+    if(completed){f.advance(3*900000);f.flow.status();}else await f.flow.stop();
+    await f.flow.refresh();assert.equal(f.controls.filter(v=>v.action==='stop').length,2);
+    f.pauseHook(()=>true);await f.flow.refresh();await settlePauseProbe();const result=f.flow.status();
+    assert.equal(result.state,completed?'completed':'stopped');assert.equal(result.reason,completed?'countdown_complete':'user_stopped');
+    assert.equal(result.remainingCycles,completed?0:3);assert.equal(result.deadline,before.deadline);assert.equal(result.mode,mode);
+    assert.equal(result.spentCents,before.spentCents);assert.deepEqual(result.limits,before.limits);assert.deepEqual(f.flow.cycleStatus('quarter'),slot);
+    assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.events.filter(v=>v==='arm').length,mode==='auto'?1:0);
+    f.provider.running=true;assert.equal((await f.flow.refresh()).state,result.state);
+  }
+});

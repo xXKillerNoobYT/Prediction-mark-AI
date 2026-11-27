@@ -5,6 +5,26 @@ if (globalThis.chrome?.storage) {
   let companion = null;
   let companionReachability = 'checking';
   let companionCheckedAt = null;
+  const companionStartupMessages={HOST_NOT_INSTALLED:'Install the reviewed companion launcher.',HOST_PERMISSION_REQUIRED:'The companion launcher permission is required.',
+    HOST_ORIGIN_REJECTED:'The launcher does not match this extension.',HOST_PROTOCOL_REJECTED:'The launcher request was rejected.',HOST_CONFIG_UNVERIFIED:'The launcher configuration is unverified.',
+    SOURCE_MISMATCH:'The installed app source changed. Update the launcher installation.',NODE_MISMATCH:'The configured Node runtime changed.',WINDOWS_USER_MISMATCH:'The launcher belongs to another Windows profile.',
+    PORT_OWNER_UNVERIFIED:'Another or unverified process owns the companion port.',MULTIPLE_COMPANIONS:'Multiple companion processes need reconciliation.',STARTUP_BUSY:'Companion startup is in progress.',
+    STARTUP_TIMEOUT:'Companion startup was not confirmed.',STARTUP_BUDGET_EXHAUSTED:'Automatic startup retries are exhausted. Use Retry companion startup in Settings.',
+    MAINTENANCE_HOLD:'Companion startup is held for maintenance.',HOST_DISCONNECTED:'The companion launcher disconnected.',HOST_RESPONSE_UNVERIFIED:'The launcher response is unverified.',
+    HOST_STATE_UNAVAILABLE:'Companion startup state is unavailable.',HOST_TRANSPORT_UNAVAILABLE:'The companion launcher is unavailable.',COMPANION_READY:'The companion launcher is ready.',
+    HOST_REQUEST_EXPIRED:'The launcher request expired.',HOST_UNAVAILABLE:'The native launcher could not verify readiness.',COMPANION_IDENTITY_UNVERIFIED:'The companion identity is unverified.',
+    NEW_COMPANION_NOT_STOPPED:'The new companion did not start in its required stopped state.',STARTUP_FAILED:'The companion process did not start.',
+    LAUNCH_RECONCILIATION_REQUIRED:'A prior launch has not been verified. Reconcile the companion before retrying.'};
+  function companionStartupView(){const value=state.companionStartup;return value&&['unavailable','starting','blocked','ready_preserved','ready_started'].includes(value.state)
+    &&Object.hasOwn(companionStartupMessages,value.code)?value:null;}
+  function companionStartupMessage(){const value=companionStartupView();return value&&!['ready_preserved','ready_started'].includes(value.state)
+    ?`Companion ${value.state} · ${value.code}. ${companionStartupMessages[value.code]}`:null;}
+  async function retryCompanionStartup(){
+    autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult','Checking the companion launcher. This does not start Jev or Auto.');
+    try{const value=await chrome.runtime.sendMessage({type:'COMPANION_ENSURE',retry:true});if(value)state.companionStartup=value;}
+    catch{state.companionStartup={state:'blocked',code:'HOST_TRANSPORT_UNAVAILABLE'};}
+    render();await refreshCompanion();
+  }
   let shadowStatus=null,shadowCheckedAt=-Infinity,shadowBusy=false;
   let researchStatus=null,researchCheckedAt=-Infinity,researchBusy=false,researchFreezeBusy=false;
   let researchBudgetCache=null,researchBudgetKey=null,researchBudgetHistoryAt=-Infinity,researchTableKey=null;
@@ -16,6 +36,21 @@ if (globalThis.chrome?.storage) {
   let providerStatus = null;
   let providerReachable = false;
   let providerCheckedAt = -Infinity;
+  const providerFailureLabels={provider_authentication_required:'Provider authentication needs review',provider_payment_required:'Provider payment or budget needs review',
+    provider_access_denied:'Provider access was denied',provider_request_rejected:'Provider rejected the request',provider_rate_limited:'Provider rate limit',
+    provider_server_unavailable:'Provider temporarily unavailable',provider_network_unavailable:'Provider connection unavailable',provider_timeout:'Provider request timed out',
+    provider_response_invalid:'Provider response could not be verified',archive_append_failed:'Forecast archive write failed',forecast_processing_failed:'Forecast processing failed'};
+  function providerFailureView(){
+    if(!providerStatus?.lastError||providerStatus.running!==true)return null;
+    const value=providerStatus.lastError,known=Object.hasOwn(providerFailureLabels,value.code),manual=value.recovery==='manual';
+    const valid=known&&['manual','retry','cooldown'].includes(value.recovery)&&Number.isSafeInteger(value.consecutiveFailures)&&value.consecutiveFailures>0
+      &&Number.isFinite(Date.parse(value.at))&&Number.isFinite(Date.parse(value.firstAt))
+      &&(manual?value.retryAt===null:Number.isFinite(Date.parse(value.retryAt)));
+    if(!valid)return {manual:false,title:'Provider failure unverified',detail:'Provider failure details are unverified. Refresh the companion status.'};
+    const title=`${providerStatus.requestInFlight===true?'Retrying':manual?'Needs attention':'Waiting'} · ${value.code}`;
+    return {manual,title,detail:`${providerFailureLabels[value.code]} · ${value.code}. Last failure ${new Date(value.at).toISOString()} · ${value.consecutiveFailures} consecutive.`
+      +(manual?' Requests are held. Review the cause, then explicitly retry Jev.':` Retry no earlier than ${new Date(value.retryAt).toISOString()}, while this run and fresh inputs remain valid.`)};
+  }
   let entryStatus = null;
   let entryGeneration=0,entryChange=null,entryAuthority=null;
   let providerGeneration = 0;
@@ -558,6 +593,7 @@ if (globalThis.chrome?.storage) {
       if (!rec?.action?.startsWith('BUY') && issued?.recommendation?.action==='WAIT') states.push('model/policy WAIT');
     }
     const currentProvider = providerReachable && (isSettings || Date.now()-providerCheckedAt < 3000);
+    const providerFailure=currentProvider?providerFailureView():null;
     const contextWaiting = currentProvider && providerStatus?.running===true && providerStatus.contextStatus?.status==='unavailable';
     const observationAge=Date.now()-Date.parse(observation?.observedAt);
     const headerReady=currentMarketReady()&&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
@@ -575,10 +611,10 @@ if (globalThis.chrome?.storage) {
     const pendingLabel=pendingJevAction==='stop'?'Stopping Jev…':pendingJevAction==='disconnect'?'Disconnecting Jev…'
       :pendingJevAction==='start'?'Starting Jev…':null;
     setText('recommendationTitle', pendingLabel ? pendingLabel
-      : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : displayForecast ? 'Waiting for next forecast' : 'No prediction');
+      : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : providerFailure ? providerFailure.title : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : displayForecast ? 'Waiting for next forecast' : 'No prediction');
     const safety=providerStatus?.safety,latched=!!safety?.incidentId&&safety.state==='paused';
-    const startLabel=latched?'Resume Jev after repair':'Start Jev recommendations';
-    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':stopUnconfirmed?'Retry Jev pause':recovering?'Recovering Jev…':pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
+    const startLabel=latched?'Resume Jev after repair':providerFailure?.manual?'Retry Jev recommendations':'Start Jev recommendations';
+    setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':stopUnconfirmed?'Retry Jev pause':recovering?'Recovering Jev…':providerFailure?.manual?startLabel:pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
     for(const id of ['toggleJev','startJev','settingsStartJev']){
       if(id!=='toggleJev')setText(id,recovering?'Recovering Jev…':latched?'Resume Jev after repair':'Start Jev');
       if(byId(id))byId(id).disabled=keyBusy||recovering||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable;
@@ -601,7 +637,7 @@ if (globalThis.chrome?.storage) {
     const comparable=['YES','NO'].filter(value=>Number.isFinite(displayEstimate?.targets?.[value]?.scenarioNetEdgeCents));
     const best=comparable.length===2 ? displayEstimate.targets.YES.scenarioNetEdgeCents===displayEstimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : displayEstimate.targets.YES.scenarioNetEdgeCents>displayEstimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
     setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(displayEstimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(displayEstimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
-    setText('proposalLimit',entryCandidate?cents(estimate?.targets?.[entryCandidate]?.preferredCents):'—');
+    setText('proposalLimit',entryCandidate?cents(entryProposal?entryProposal.limits?.recommendedCents:estimate?.targets?.[entryCandidate]?.preferredCents):'—');
     setText('strengthNumber','Unrated');
     const displayStates = issued ? states : ['historical only; not actionable',
       ...(displayEstimate?.roundKey!==observation?.roundKey?['previous round']:[]),
@@ -609,7 +645,7 @@ if (globalThis.chrome?.storage) {
     setText('estimateState', displayEstimate ? `Last estimate · ${displayStates.length?displayStates.join(' · '):'current inputs match'} · forecast strength ${displayEstimate.strength}/10 · ${displayEstimate.inputAsOf} · expires ${displayEstimate.expiresAt}` : 'No original estimate available');
     setText('estimateQuote', displayEstimate ? `${displaySide} ${displayTarget?.quoteKind || 'unknown'} original quote ${displayTarget?.observedAt || 'time unknown'}: bid ${cents(displayTarget?.quoteBidCents)}, ask ${cents(displayTarget?.quoteAskCents)}; ${displayTarget?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(displayTarget?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
-    setText('jevControlStatus', jevControlError || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
+    setText('jevControlStatus', jevControlError || (!currentProvider&&companionStartupMessage()) || providerFailure?.detail || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled===false
       ? !pendingJevAction && !stopUnconfirmed && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
         : 'Observations stopped locally. Jev stop is unconfirmed.'
@@ -617,7 +653,7 @@ if (globalThis.chrome?.storage) {
     setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
       ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
-      : `${recovering&&!contextWaiting?'Paused — recovering':latched?'Auto-paused':contextWaiting?'Waiting for usable input':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
+      : `${recovering&&!contextWaiting?'Paused — recovering':latched?'Auto-paused':providerFailure?providerFailure.title:contextWaiting?'Waiting for usable input':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', displayForecast ? `Last forecast ${displayForecast.inputAsOf} · ${ageLabel(displayForecast.inputAsOf)}${!valid?' · historical only':''}` : 'No successful forecast yet');
     setText('providerChecked', Number.isFinite(providerCheckedAt)
       ? `Session last checked ${new Date(providerCheckedAt).toISOString()}` : 'Session has not been verified');
@@ -738,8 +774,9 @@ if (globalThis.chrome?.storage) {
     setText('collector', state.enabled === false ? 'Collector stopped'
       : `Collector ${state.enabled ? findingMarket ? `Finding current market · ${state.collectorStatus || 'waiting'}` : state.collectorStatus || 'waiting' : 'not activated'}`);
     setText('log', `Last write report: ${state.logStatus || companion?.logStatus || 'unknown'}`);
-    setText('companionState', `Companion ${companionReachability}`
+    setText('companionState', companionReachability!=='reachable'&&companionStartupMessage() || `Companion ${companionReachability}`
       + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''));
+    setText('refreshSettings',companionReachability!=='reachable'&&companionStartupView()?'Retry companion startup':'Refresh status');
     setText('logDestination', companion?.logDestination
       ? `Repository log: ${companion.logDestination}`
       : `Expected repository log: ${ExportData.LOG_HINT} · resolved destination unverified`);
@@ -818,6 +855,7 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action) {
+    if(action==='start'&&companionStartupMessage()){await retryCompanionStartup();return;}
     if(action==='start'&&!workflowFresh()){
       const runGeneration=workflowGeneration,providerToken=providerGeneration;await refreshWorkflow();
       if(runGeneration!==workflowGeneration||providerToken!==providerGeneration)return;
@@ -1000,6 +1038,7 @@ if (globalThis.chrome?.storage) {
   }
   function requestStart(){
     if(workflowBusy||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
+    if(companionStartupMessage()){void retryCompanionStartup();return;}
     if(countdownEditsPending()){setText('workflowControlResult','Save a valid countdown before starting.');return;}
     if(limitEditsPending()){setText('workflowControlResult','You have unsaved limit edits. Save limits (or reload to discard them) before starting, so the run uses what you see.');return;}
     const mode=workflowMode(),preferences=workflowPreferences();
@@ -1018,6 +1057,10 @@ if (globalThis.chrome?.storage) {
     try{
       const limits={...preferences.limits,roundLimit:preferences.cycleLimit};
       const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration)return;
+      if(value?.status==='companion_not_ready'){
+        if(value.dependency)state.companionStartup=value.dependency;
+        autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
+      }
       acceptWorkflow(value);
       if(value.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
       if(value.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
@@ -1204,7 +1247,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority','companionStartup']).then(value => {
     state = value;
     stateLoaded=true;
     const preferredStrength=workflowPreferences().limits.minRating;
@@ -1242,7 +1285,7 @@ if (globalThis.chrome?.storage) {
   }
   on('openSettings','click',()=>showTab('settings'));
   on('openOptionsShortcut','click',()=>chrome.runtime.openOptionsPage());
-  on('refreshSettings','click',()=>refreshCompanion());
+  on('refreshSettings','click',()=>companionReachability!=='reachable'&&companionStartupView()?retryCompanionStartup():refreshCompanion());
   on('workflowManual','click',()=>selectWorkflowMode('manual'));
   on('workflowAuto','click',()=>selectWorkflowMode('auto'));
   on('workflowStart','click',()=>requestStart());
@@ -1344,7 +1387,7 @@ if (globalThis.chrome?.storage) {
   });
   on('startJev','click',()=>providerControl('start'));
   on('stopJev','click',()=>providerControl('stop'));
-  on('toggleJev','click',()=>{if(pendingJevAction==='stop'||pendingJevAction==='disconnect')return;return providerControl(stopUnconfirmed||pendingJevAction==='start'||providerStatus?.running?'stop':'start');});
+  on('toggleJev','click',()=>{if(pendingJevAction==='stop'||pendingJevAction==='disconnect')return;return providerControl(stopUnconfirmed||pendingJevAction==='start'||providerStatus?.running&&!providerFailureView()?.manual?'stop':'start');});
   on('toggleObservations','click',()=>{if(observationAction)return;return state.enabled===true?stopObservations():startObservations();});
   on('settingsStartJev','click',()=>providerControl('start'));
   on('settingsStopJev','click',()=>providerControl('stop'));

@@ -50,25 +50,64 @@ function forecastRequest(packet, image = null) {
   return request;
 }
 
-async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch, image = null) {
+const FAILURE_CODES=new Set(['provider_authentication_required','provider_payment_required','provider_access_denied','provider_request_rejected',
+  'provider_rate_limited','provider_server_unavailable','provider_network_unavailable','provider_timeout','provider_response_invalid',
+  'archive_append_failed','forecast_processing_failed']);
+class ForecastFailure extends Error {
+  constructor(code, {retryAfterAt=null,reportedCost=null}={}) {
+    const safeCode=FAILURE_CODES.has(code)?code:'forecast_processing_failed';
+    super(safeCode); this.name='ForecastFailure'; this.code=safeCode;
+    this.retryAfterAt=Number.isFinite(retryAfterAt)&&retryAfterAt>=0&&retryAfterAt<=8640000000000000?retryAfterAt:null;
+    this.reportedCost=Number.isFinite(reportedCost)&&reportedCost>=0?reportedCost:null;
+  }
+}
+function responseFailure(status,retryAfterAt=null,reportedCost=null) {
+  const code=status===401?'provider_authentication_required':status===402?'provider_payment_required'
+    :status===403?'provider_access_denied':status===429?'provider_rate_limited'
+    :status===408?'provider_timeout':status>=500?'provider_server_unavailable':'provider_request_rejected';
+  return new ForecastFailure(code,{retryAfterAt,reportedCost});
+}
+function retryAfter(response,at) {
+  const value=response.headers?.get?.('retry-after');
+  if(typeof value!=='string'||value.length>128)return null;
+  const seconds=/^\d+(?:\.\d+)?$/.test(value.trim())?Number(value):null;
+  const deadline=seconds===null?Date.parse(value):at+seconds*1000;
+  return Number.isFinite(deadline)&&deadline>at&&deadline<=8640000000000000?deadline:null;
+}
+function releaseResponse(response) {try{Promise.resolve(response.body?.cancel?.()).catch(()=>{});}catch{}}
+async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch, image = null, now=Date.now) {
+  let body;
+  try{body=JSON.stringify(forecastRequest(packet,image));}
+  catch{throw new ForecastFailure('provider_request_rejected');}
+  let response;
   try {
-    const response = await fetchImpl('https://openrouter.ai/api/alpha/decisions', {
+    response = await fetchImpl('https://openrouter.ai/api/alpha/decisions', {
       method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer ' + key},
-      body:JSON.stringify(forecastRequest(packet, image)), signal,
+      body, signal,
     });
-    if (!response.ok) throw Error('unavailable');
-    const reader = response.body.getReader();
-    const chunks = []; let total = 0;
+  }catch{throw new ForecastFailure(signal?.aborted?'provider_timeout':'provider_network_unavailable');}
+  const retryAt=retryAfter(response,now());
+  if (!response.ok) {releaseResponse(response);throw responseFailure(response.status,retryAt);}
+  let reader;
+  try{reader=response.body.getReader();}catch{throw new ForecastFailure('provider_response_invalid');}
+  const chunks = []; let total = 0;
+  try {
     while (true) {
       const part = await reader.read(); if (part.done) break;
       total += part.value.length;
-      if (total > 32768) { await reader.cancel(); throw Error('too large'); }
+      if (total > 32768) {try{Promise.resolve(reader.cancel()).catch(()=>{});}catch{}throw new ForecastFailure('provider_response_invalid');}
       chunks.push(part.value);
     }
-    const bytes = new Uint8Array(total); let offset = 0;
-    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-    return parseForecast(JSON.parse(new TextDecoder().decode(bytes)));
-  } catch { throw Error('provider unavailable or invalid response'); }
+  }catch(error){throw error instanceof ForecastFailure?error:new ForecastFailure(signal?.aborted?'provider_timeout':'provider_network_unavailable');}
+  finally{try{reader.releaseLock();}catch{}}
+  const bytes = new Uint8Array(total); let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  let data;
+  try{data=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));}
+  catch{throw new ForecastFailure('provider_response_invalid');}
+  const reportedCost=Number.isFinite(data?.usage?.cost)&&data.usage.cost>=0?data.usage.cost:null;
+  if(Number.isInteger(data?.error?.code)&&data.error.code>=400&&data.error.code<=599)throw responseFailure(data.error.code,retryAt,reportedCost);
+  try{return parseForecast(data);}catch{throw new ForecastFailure('provider_response_invalid',{reportedCost});}
 }
 
 function recommendation(result, packet, eligibility, now=Date.now()) {
@@ -112,4 +151,4 @@ function fingerprint(packet) {
   const o = packet.current.observation;
   return marketFingerprint(o, packet.current.spotContext);
 }
-module.exports = {parseForecast, forecastRequest, requestForecast, recommendation, fingerprint};
+module.exports = {parseForecast, forecastRequest, requestForecast, recommendation, fingerprint,ForecastFailure};

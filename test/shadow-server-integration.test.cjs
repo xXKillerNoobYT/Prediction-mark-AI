@@ -163,9 +163,18 @@ test('research protocol fingerprints cover price, sizing, fill and input/cost ad
     'provider-session.cjs','market-context.cjs','running-cost.cjs','../extension/public-records.js','../extension/content.js','../package-lock.json']){
     const changed=virtualResearchServer(file);
     for(const role of ['rule','input','cost','regime'])assert.notEqual(changed.testFingerprints[role],original.testFingerprints[role],`${file}:${role}`);
+    assert.notEqual(changed.BOOTSTRAP_SOURCE_HASH,original.BOOTSTRAP_SOURCE_HASH,`${file}:bootstrap`);
     assert.equal(changed.reads.get(path.resolve(path.dirname(require.resolve('../companion/server.cjs')),file)),1,file);
   }
   assert.ok([...original.reads.values()].every(count=>count===1),'source hashing is performed once, without repeated role reads');
+});
+
+test('bootstrap fingerprint keeps the exact sorted raw-byte identity of the public implementation',()=>{
+  const crypto=require('node:crypto'),server=require('../companion/server.cjs'),root=path.resolve(__dirname,'..');
+  const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
+  const files=[...server.BOOTSTRAP_SOURCE_FILES];assert.deepEqual(files,[...files].sort());
+  const expected=hash(files.map(file=>file+' '+hash(fs.readFileSync(path.join(root,file)))+'\n').join(''));
+  assert.equal(server.BOOTSTRAP_SOURCE_HASH,expected);
 });
 
 test('a changed public runtime preserves the frozen study and reports protocol_changed without refreezing',async t=>{

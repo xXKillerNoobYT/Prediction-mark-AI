@@ -1,11 +1,49 @@
 (function (root) {
   'use strict';
 
+  const commandId=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+  function retryDiscovery(next,input,normalMs){
+    const now=input.now,stored=next.discoveryRecovery||{};
+    const attempts=Number.isSafeInteger(stored.attempts)&&stored.attempts>=0?Math.min(32,stored.attempts):0;
+    const recovery={attempts,remaining:Number.isInteger(stored.remaining)&&stored.remaining>=0&&stored.remaining<=3?stored.remaining:0,
+      retryAt:Number.isFinite(stored.retryAt)?stored.retryAt:Math.max(next.lastProgressAt,
+        Number.isFinite(next.lastReloadAt)?next.lastReloadAt:-Infinity)+60000,
+      lastActionAt:Number.isFinite(stored.lastActionAt)?stored.lastActionAt:null,
+      expiresAt:Number.isFinite(stored.expiresAt)?stored.expiresAt:null};
+    next.discoveryRecovery=recovery;
+    const cooldown=()=>Math.min(300000,60000*Math.pow(2,Math.max(0,recovery.attempts-1)));
+    const wait=(status,delayMs)=>({action:'WAIT',status,delayMs,state:next,navigationAllowed:false});
+    if(recovery.remaining>0&&(recovery.expiresAt===null||now>=recovery.expiresAt)){
+      recovery.remaining=0;recovery.retryAt=Math.max(recovery.retryAt,(recovery.expiresAt??now)+cooldown());
+    }
+    if(recovery.remaining===0){
+      if(now<recovery.retryAt)return wait('recovery_failed',Math.max(normalMs,Math.min(60000,recovery.retryAt-now)));
+      recovery.attempts=Math.min(32,recovery.attempts+1);recovery.remaining=3;recovery.lastActionAt=null;
+      recovery.retryAt=now+cooldown();recovery.expiresAt=now+30000;next.hubCategoryAttempted=false;
+      return {...wait('catching_up',1000),resetDiscovery:true};
+    }
+    if(recovery.lastActionAt!==null&&now-recovery.lastActionAt<5000)
+      return wait('verifying',Math.min(1000,5000-(now-recovery.lastActionAt)));
+    if(input.discoveryObserved===true||input.atHub!==true){
+      recovery.remaining--;recovery.lastActionAt=now;
+      if(recovery.remaining===0)recovery.retryAt=Math.max(recovery.retryAt,now+cooldown());
+      return {action:input.discoveryObserved===true?'WAIT':'FIND_CURRENT',status:'catching_up',delayMs:1000,
+        state:next,navigationAllowed:true};
+    }
+    return wait('catching_up',normalMs);
+  }
+
   function nextStep(state, input) {
     const now = input.now;
     const normalMs = (Number.isInteger(input.intervalSeconds) && input.intervalSeconds >= 1
       && input.intervalSeconds <= 60 ? input.intervalSeconds : 1) * 1000;
     if (!input.enabled) return {action:'STOP', status:'stopped', delayMs:null, state};
+    if(Number.isFinite(state?.lastNow)&&now<state.lastNow)return {action:'WAIT',status:'clock_uncertain',delayMs:1000,state:{...state,lastNow:now}};
+    const currentCommand=commandId(input.collectorCommandId),priorCommand=commandId(state?.collectorCommandId)??commandId(state?.controlCommandId);
+    if(priorCommand!==null&&(currentCommand===null||currentCommand<priorCommand))
+      return {action:'WAIT',status:'command_uncertain',delayMs:1000,state:{...state,lastNow:now}};
+    const newCommand=currentCommand!==null&&priorCommand!==null&&currentCommand>priorCommand;
+    if(newCommand)state=null;
     const start = Date.parse(input.window?.start);
     const end = Date.parse(input.window?.end);
     const verified = Number.isFinite(start) && end - start === 900000 && start % 900000 === 0;
@@ -16,10 +54,12 @@
       || (Number.isFinite(oldCutoff) && start>=oldCutoff));
     const destinationVerified = current && (!oldCutoff || start >= oldCutoff);
     const initial={startedAt:now,lastProgressAt:now,lastReloadAt:null,reloads:0,cutoff:null,controlAttempted:false,
-      hubAttempted:false,windowEnd:verified?end:null,lastNow:now};
-    if(Number.isFinite(state?.lastNow)&&now<state.lastNow)return {action:'WAIT',status:'clock_uncertain',delayMs:1000,state:{...state,lastNow:now}};
+      hubAttempted:false,windowEnd:verified?end:null,lastNow:now,collectorCommandId:currentCommand};
     if (destinationVerified && input.usableQuote) {
-      const observed={...(transitioned?initial:state||initial),lastProgressAt:now,windowEnd:end,lastNow:now};
+      const recovered=state?.reloads>=3;
+      const observed={...(transitioned||recovered?initial:state||initial),lastProgressAt:now,windowEnd:end,lastNow:now,
+        collectorCommandId:currentCommand};
+      if(recovered&&!transitioned)observed.lastReloadAt=state.lastReloadAt;
       return {
         action:'OBSERVE', status:end - now <= 60000 ? 'burst' : 'observing',
         delayMs:end - now <= 60000 ? 1000 : normalMs,
@@ -27,7 +67,7 @@
       };
     }
     const next = {...(transitioned?initial:state||initial)};
-    next.lastNow=now;
+    next.lastNow=now;next.collectorCommandId=currentCommand;
     if(verified&&!Number.isFinite(next.windowEnd))next.windowEnd=end;
     const boundary=expired?end:!verified&&Number.isFinite(next.windowEnd)&&now>=next.windowEnd?next.windowEnd:null;
     if (boundary!==null && !next.cutoff) {
@@ -60,7 +100,7 @@
       return {action:'FIND_CURRENT',status:'catching_up',delayMs:1000,state:next};
     }
     if (next.reloads >= 3) {
-      return {action:'WAIT', status:'recovery_failed', delayMs:Math.max(normalMs, 60000), state:next};
+      return retryDiscovery(next,input,normalMs);
     }
     if (input.progress) next.lastProgressAt = now;
     const cooldownFrom = Math.max(next.lastProgressAt,
