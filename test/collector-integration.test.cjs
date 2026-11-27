@@ -457,12 +457,14 @@ test('pause during rollover discovery prevents the current-event click and leave
   assert.equal(f.timers.size,0);
 });
 
-test('explicit resume preserves the attempted control and exhausted reload budget',async()=>{
+test('a newer collector command resumes an expired page with a fresh bounded public recovery',async()=>{
   const f=await fixture({now:Date.parse('2026-11-14T23:45:01Z'),currentControl:true,state:{collectorRecovery:{
     startedAt:0,lastProgressAt:0,reloads:3,lastReloadAt:1,controlAttempted:true,controlCommandId:6,cutoff:Date.parse('2026-11-14T23:45:00Z')}}});
-  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,3);
+  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,0);
   f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
-  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,3);
+  assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,0);
+  f.setNow(Date.parse('2026-11-14T23:45:05Z'));await f.collectNow();
+  assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.collectorCommandId,7);
 });
 
 test('midnight rollover accepts exact About dates with either verified boundary date and rejects a conflicting date',async()=>{
@@ -737,6 +739,71 @@ test('an exhausted recovery budget does not start category navigation',async()=>
   f.setNow(now+5000);await f.capturePair();
   assert.equal(f.state.collectorStatus,'recovery_failed');assert.equal(f.navigations.length,0);
   assert.equal(f.state.collectorRecovery.reloads,3);assert.notEqual(f.state.collectorRecovery.hubCategoryAttempted,true);
+});
+
+test('exhausted recovery retries an observed event and accepts a verified destination without another reload',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),event='https://robinhood.com/events/fixture-current';
+  const f=await fixture({now,url:'https://robinhood.com/prediction-markets',hubLinks:[hubLink(event,'BTC 15 min · 6:30–6:45 PM EST')],
+    state:{collectorRecovery:{startedAt:now-450000,lastProgressAt:now-450000,lastNow:now,reloads:3,lastReloadAt:now,
+      collectorCommandId:7,hubAttempted:true,windowEnd:Date.parse('2026-11-14T23:30:00Z')}}});
+  f.setNow(now+5000);await f.fireTimer(false);
+  assert.equal(f.state.collectorStatus,'recovery_failed');assert.equal(f.navigations.length,0);
+  f.setNow(now+60000);await f.capturePair(1);
+  assert.equal(f.state.collectorStatus,'catching_up');assert.equal(f.navigations.length,0);
+  f.setNow(now+61000);await f.capturePair(2);
+  assert.deepEqual(f.navigations,[event]);assert.equal(f.state.collectorRecovery.reloads,3);
+  f.route('/events/fixture-current');f.setNow(now+62000);const ready=await f.capturePair(3);
+  assert.equal(ready.status,'captured');assert.equal(ready.observation.pairs[0].ask,33);
+  assert.equal(f.state.collectorStatus,'observing');assert.equal(f.state.collectorRecovery.reloads,0);
+  assert.equal(ready.observation.sourceHealth.lastSourceUpdateAt,null);
+  f.setNow(now+63000);const held=await f.capturePair(4);
+  assert.equal(held.observation.pairs[0].ask,33);assert.equal(held.observation.sourceHealth.lastSourceUpdateAt,null);
+  assert.equal(f.navigations.length,1);
+});
+
+test('ineffective category discovery releases its latch only after the bounded episode and cooldown',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),category='https://robinhood.com/prediction-markets?category=synthetic-btc';
+  const f=await fixture({now,url:'https://robinhood.com/prediction-markets',hubLinks:[hubLink(category)],
+    state:{collectorRecovery:{startedAt:now-450000,lastProgressAt:now-450000,lastNow:now,reloads:3,lastReloadAt:now,collectorCommandId:7}}});
+  f.setNow(now+60000);await f.capturePair(1);f.setNow(now+61000);await f.capturePair(2);
+  assert.deepEqual(f.navigations,[category]);assert.equal(f.state.collectorRecovery.hubCategoryAttempted,true);
+  for(const offset of [62000,66000,89000,90000,149999]){f.setNow(now+offset);await f.capturePair(offset);assert.equal(f.navigations.length,1);}
+  f.setNow(now+150000);await f.capturePair(3);assert.equal(f.navigations.length,1);
+  f.setNow(now+151000);await f.capturePair(4);
+  assert.deepEqual(f.navigations,[category,category]);assert.equal(f.state.collectorRecovery.reloads,3);
+  await f.chrome.storage.local.set({enabled:false});f.setNow(now+500000);await f.capturePair(5);
+  assert.equal(f.navigations.length,2);assert.equal(f.timers.size,0);
+});
+
+test('a command change interrupts a sixty-second failed-recovery timer and preserves Stop',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),event='https://robinhood.com/events/fixture-current';
+  const f=await fixture({now,url:'https://robinhood.com/prediction-markets',hubLinks:[hubLink(event,'BTC 15 min · 6:30–6:45 PM EST')],
+    state:{intervalSeconds:60,collectorRecovery:{startedAt:now,lastProgressAt:now,lastNow:now,reloads:3,lastReloadAt:now,collectorCommandId:7}}});
+  f.setNow(now+5000);await f.fireTimer(false);
+  assert.equal(f.state.collectorStatus,'recovery_failed');assert.equal([...f.timers.values()][0].delay,60000);
+  f.setNow(now+6000);await f.chrome.storage.local.set({collectorCommandId:8});await f.flush();
+  assert.equal(f.state.collectorRecovery.collectorCommandId,8);assert.equal(f.state.collectorRecovery.reloads,0);
+  assert.ok([...f.timers.values()][0].delay<=1000);
+  f.setNow(now+10000);await f.capturePair(1);assert.deepEqual(f.navigations,[event]);
+  await f.chrome.storage.local.set({enabled:false,collectorCommandId:9});await f.flush();
+  assert.equal(f.timers.size,0);assert.equal(f.navigations.length,1);
+});
+
+test('an old capture cannot publish or navigate after a command change and the new command proceeds',async()=>{
+  const f=await fixture(),get=f.chrome.storage.local.get,begin=f.messages.length;
+  let first=true,release;
+  f.chrome.storage.local.get=keys=>{
+    const value=get(keys);
+    if(first&&keys.includes('collectorRecovery')){first=false;return value.then(snapshot=>new Promise(resolve=>{release=()=>resolve(snapshot);}));}
+    return value;
+  };
+  const pending=f.capturePair(1);await f.flush();assert.equal(typeof release,'function');
+  await f.chrome.storage.local.set({collectorCommandId:8});release();
+  assert.equal((await pending).status,'expired');assert.equal(f.navigations.length,0);
+  await f.fireTimer(false);
+  const observations=f.messages.slice(begin).filter(message=>message.type==='observation');
+  assert.equal(observations.length,1);assert.equal(observations[0].collectorCommandId,8);
+  assert.equal(f.state.collectorRecovery.collectorCommandId,8);
 });
 
 test('a backward system clock cannot start category navigation',async()=>{

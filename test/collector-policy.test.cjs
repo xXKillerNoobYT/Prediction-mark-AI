@@ -7,6 +7,49 @@ const start = Date.parse('2026-11-14T23:30:00Z');
 const window = {start:new Date(start).toISOString(), end:new Date(start + 900000).toISOString()};
 const input = {enabled:true, intervalSeconds:60, window, usableQuote:true};
 
+function exhausted(at=start+900000,command=7){
+  return {startedAt:at-450000,lastProgressAt:at-450000,lastReloadAt:at,reloads:3,
+    cutoff:at,windowEnd:at,lastNow:at,collectorCommandId:command,controlAttempted:true,hubAttempted:true};
+}
+
+test('a new command resets exhausted public recovery while the same command retains its reload cap',()=>{
+  const cutoff=start+900000,state=exhausted(cutoff);
+  const prior={...input,window,usableQuote:false,currentControlObserved:true,collectorCommandId:7,now:cutoff+6000};
+  const held=nextStep(state,prior);assert.equal(held.status,'recovery_failed');assert.equal(held.state.reloads,3);
+  const stopped=nextStep(held.state,{...prior,enabled:false});assert.equal(stopped.action,'STOP');
+  const resumed=nextStep(stopped.state,{...prior,collectorCommandId:8,now:cutoff+7000});
+  assert.equal(resumed.action,'CLICK_CURRENT');assert.equal(resumed.state.reloads,0);
+  assert.equal(resumed.state.collectorCommandId,8);
+  const repeated=nextStep(resumed.state,{...prior,collectorCommandId:8,now:cutoff+8000});
+  assert.equal(repeated.action,'WAIT');assert.equal(repeated.state.reloads,0);
+  for(const command of [undefined,null,'8',8.5,6]){
+    const invalid=nextStep(state,{...prior,collectorCommandId:command,now:cutoff+9000});
+    assert.equal(invalid.action,'WAIT');assert.equal(invalid.status,'command_uncertain');assert.equal(invalid.state.reloads,3);
+  }
+});
+
+test('recovery discovery episodes retry after capped backoff without granting a fourth reload',()=>{
+  const cutoff=start+900000,state=exhausted(cutoff),at=now=>({...input,window,usableQuote:false,atHub:true,
+    collectorCommandId:7,now,discoveryObserved:true});
+  let result=nextStep(state,at(cutoff+59999));assert.equal(result.status,'recovery_failed');
+  let time=cutoff+60000;
+  for(const cooldown of [60000,120000,240000,300000,300000]){
+    result=nextStep(result.state,at(time));
+    assert.equal(result.resetDiscovery,true);assert.equal(result.state.reloads,3);
+    for(let hop=0;hop<3;hop++){
+      time+=5000;result=nextStep(result.state,at(time));
+      assert.equal(result.navigationAllowed,true);assert.equal(result.action,'WAIT');assert.equal(result.state.reloads,3);
+      const early=nextStep(result.state,at(time+1));assert.equal(early.navigationAllowed,false);
+    }
+    const waiting=nextStep(result.state,at(time+cooldown-1));
+    assert.equal(waiting.status,'recovery_failed');assert.equal(waiting.navigationAllowed,false);assert.equal(waiting.state.reloads,3);
+    time+=cooldown;result=waiting;
+  }
+  const fresh={start:new Date(cutoff+1800000).toISOString(),end:new Date(cutoff+2700000).toISOString()};
+  const recovered=nextStep(result.state,{...input,window:fresh,collectorCommandId:7,now:cutoff+1800001});
+  assert.equal(recovered.action,'OBSERVE');assert.equal(recovered.state.reloads,0);
+});
+
 test('ineffective current-event navigation falls back once with time left before the recovery deadline',()=>{
   const cutoff=start+900000;
   const at=offset=>({...input,usableQuote:false,currentControlObserved:true,now:cutoff+offset});
@@ -105,13 +148,30 @@ test('an observed current-event control remains eligible once after reloads exha
   assert.equal(verified.action,'OBSERVE');assert.equal(verified.state.reloads,0);
 });
 
-test('explicit resume preserves attempted navigation and exhausted reloads',()=>{
+test('a validated newer command replaces the old attempted navigation and exhausted reloads',()=>{
   const state={startedAt:start,lastProgressAt:start,lastReloadAt:start+420000,reloads:3,cutoff:start+900000,
     controlAttempted:true,controlCommandId:6,hubAttempted:true,windowEnd:start+900000};
   const resume={...input,usableQuote:false,currentControlObserved:true,now:start+1000000,collectorCommandId:7};
-  const first=nextStep(state,resume);assert.equal(first.action,'WAIT');assert.equal(first.state.reloads,3);
+  const first=nextStep(state,resume);assert.equal(first.action,'CLICK_CURRENT');assert.equal(first.state.reloads,0);
   const repeated=nextStep(first.state,{...resume,now:resume.now+1000});
-  assert.equal(repeated.action,'WAIT');assert.equal(repeated.status,'recovery_failed');assert.equal(repeated.state.reloads,3);
+  const navigating=nextStep(first.state,{...resume,now:resume.now+1000,navigationStartedAt:resume.now,navigationPending:true});
+  assert.equal(navigating.action,'WAIT');assert.equal(navigating.status,'verifying');assert.equal(navigating.state.reloads,0);
+  assert.equal(repeated.action,'FIND_CURRENT');assert.equal(repeated.state.reloads,0);assert.equal(repeated.state.collectorCommandId,7);
+});
+
+test('an ineffective discovery episode expires and retries without renewing reload authority',()=>{
+  const cutoff=start+900000,at=now=>({...input,window,usableQuote:false,atHub:true,collectorCommandId:7,now});
+  const first=nextStep(exhausted(cutoff),at(cutoff+60000));assert.equal(first.resetDiscovery,true);
+  const empty=nextStep(first.state,at(cutoff+61000));assert.equal(empty.navigationAllowed,false);
+  const expired=nextStep(empty.state,at(cutoff+90000));
+  assert.equal(expired.status,'recovery_failed');assert.equal(expired.state.reloads,3);
+  assert.equal(expired.state.discoveryRecovery.remaining,0);
+  const early=nextStep(expired.state,at(cutoff+149999));assert.equal(early.status,'recovery_failed');
+  const retry=nextStep(early.state,at(cutoff+150000));
+  assert.equal(retry.resetDiscovery,true);assert.equal(retry.state.discoveryRecovery.attempts,2);
+  assert.equal(retry.state.reloads,3);
+  const stop=nextStep(retry.state,{...at(cutoff+150001),enabled:false});assert.equal(stop.action,'STOP');
+  const backward=nextStep(retry.state,at(cutoff+149000));assert.equal(backward.status,'clock_uncertain');
 });
 
 test('boundary grace and early fallback leave room for discovery before the two-minute deadline',()=>{
