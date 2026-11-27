@@ -18,13 +18,14 @@
     &&typeof value.contractFingerprint==='string'&&value.contractFingerprint&&Number.isSafeInteger(value.collectorCommandId)
     ?JSON.stringify(['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].map(key=>value[key])):null;
   const MAX_FAILED_ATTEMPTS_PER_CYCLE=3;
+  const nativePausePolicy={attempts:3,intervalMs:1000,windowMs:30000,replyMs:2000,statusMs:3000};
   const defaults={maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
   function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false,startBlocker=null;
     let recoveryPending=false;
-    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null;
+    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null;
     let planningCosts=null;
     const cycles=new Map(),reservations=new Map();
     function cycle(key){if(!cycles.has(key)){cycles.set(key,{entry:false,entryContracts:0,close:false,exitReserveCents:0,runningCostCharged:false,entryRetries:0,closeRetries:0});if(cycles.size>32)cycles.delete(cycles.keys().next().value);}return cycles.get(key);}
@@ -35,7 +36,7 @@
       return exit!==null&&cost!==null&&limits.maxSpendCents-spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
     }
     function expire(){const at=now(),tracking=active(state)||recoveryPending||stopIntent!==null;
-      if(tracking&&lastClock!==null&&at<lastClock&&!stopIntent)void stop('paused','clock_changed');
+      if(tracking&&lastClock!==null&&at<lastClock){if(stopIntent)stopIntent.nativePause.clockInvalid=true;else void stop('paused','clock_changed');}
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
       if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
@@ -44,8 +45,32 @@
     function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
       recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline};}
     function confirmStop(intent,provider){
-      if(stopIntent!==intent||!intent.actionsPaused||!providerOff(provider))return false;
+      if(stopIntent!==intent||intent.nativePause.clockInvalid||now()<intent.createdAt||!intent.actionsPaused||!providerOff(provider))return false;
       stopIntent=null;state=intent.next;reason=intent.why;return true;
+    }
+    function pauseClockCurrent(intent,at){
+      const probe=intent.nativePause;
+      if(probe.clockInvalid||!Number.isFinite(at)||at<intent.createdAt||probe.lastObservedAt!==null&&at<probe.lastObservedAt){probe.clockInvalid=true;return false;}
+      probe.lastObservedAt=at;
+      return probe.firstEligibleAt===null||at-probe.firstEligibleAt<nativePausePolicy.windowMs;
+    }
+    function reconcileNativePause(intent,at){
+      const budget=intent.nativePause;
+      if(stopIntent!==intent||!pauseClockCurrent(intent,at))return;
+      if(budget.firstEligibleAt===null)budget.firstEligibleAt=at;
+      if(nativePauseTask||budget.attempts>=nativePausePolicy.attempts
+        ||budget.lastAttemptAt!==null&&at-budget.lastAttemptAt<nativePausePolicy.intervalMs)return;
+      budget.attempts++;budget.lastAttemptAt=at;
+      const task={intent,generation};nativePauseTask=task;
+      const current=()=>stopIntent===intent&&generation===task.generation&&pauseClockCurrent(intent,now());
+      Promise.resolve().then(async()=>{
+        if(!current())return;
+        const requestedAt=now(),paused=await pauseActions(),acknowledgedAt=now();
+        if(!current()||paused!==true||acknowledgedAt<requestedAt||acknowledgedAt-requestedAt>=nativePausePolicy.replyMs)return;
+        const readAt=now(),provider=await readProvider(),receivedAt=now();
+        if(!current()||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs||!providerOff(provider))return;
+        intent.actionsPaused=true;confirmStop(intent,provider);
+      }).catch(()=>{}).finally(()=>{if(nativePauseTask===task)nativePauseTask=null;});
     }
     function attemptStop(intent){
       if(stopTask)return stopTask;
@@ -62,14 +87,20 @@
       if(why==='user_stopped')startBlocker=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
-      const intent=stopIntent={next,why,attempts:0,actionsPaused:false};
+      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),
+        nativePause:{firstEligibleAt:null,lastAttemptAt:null,lastObservedAt:null,attempts:0,clockInvalid:false}};
       // A newer Stop owns its own confirmation, even if an older request is still resolving.
       return stopTask?stopTask.then(()=>stopIntent===intent?attemptStop(intent):status()):attemptStop(intent);
     }
     async function reconcileStop(){
       if(stopTask)await stopTask;
       const intent=stopIntent;if(!intent)return status();
-      try{const provider=await readProvider();if(confirmStop(intent,provider))return status();}catch{}
+      if(!pauseClockCurrent(intent,now())||nativePauseTask?.intent===intent)return status();
+      try{const readAt=now(),provider=await readProvider(),receivedAt=now();
+        if(!pauseClockCurrent(intent,receivedAt)||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs)return status();
+        if(confirmStop(intent,provider))return status();
+        if(stopIntent===intent&&intent.attempts>=2&&providerOff(provider))reconcileNativePause(intent,receivedAt);
+      }catch{}
       if(stopIntent===intent&&intent.attempts<2)return attemptStop(intent);
       return status();
     }
