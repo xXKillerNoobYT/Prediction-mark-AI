@@ -2,6 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),http=require('node:http'),net=require('node:net'),crypto=require('node:crypto'),{spawn,spawnSync,execFileSync}=require('node:child_process');
 const ROOT=path.resolve(__dirname,'..'),ID='a'.repeat(32),ORIGIN=`chrome-extension://${ID}/`,HASH=value=>crypto.createHash('sha256').update(value).digest('hex');
 const SOURCE=require('../companion/server.cjs').BOOTSTRAP_SOURCE_FILES;
+const Startup=require('../extension/companion-startup.js');
 const BUILD=path.join(ROOT,'.test-artifacts/native-host-build'),BINARY=path.join(BUILD,'CompanionHost.exe');
 const artifacts=path.join(ROOT,'.test-artifacts/S1-native-host-tests');
 const PWSH=execFileSync('where.exe',['pwsh'],{encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/).find(file=>fs.existsSync(file));
@@ -28,10 +29,11 @@ foreach($file in [IO.Directory]::GetFiles($folder)){Protect-FixtureItem $file $f
 `);}
 async function port(){const s=net.createServer();await new Promise(resolve=>s.listen(0,'127.0.0.1',resolve));const value=s.address().port;await new Promise(resolve=>s.close(resolve));assert.notEqual(value,8765);return value;}
 function frame(value){const body=Buffer.isBuffer(value)?value:Buffer.from(typeof value==='string'?value:JSON.stringify(value)),head=Buffer.alloc(4);head.writeUInt32LE(body.length);return Buffer.concat([head,body]);}
+function assertStarting(reply){assert.equal(reply.state,'starting',JSON.stringify(reply));assert.equal(reply.code,'STARTUP_BUSY');assert.equal(Object.hasOwn(reply,'instanceId'),false);assert.equal(Object.hasOwn(reply,'sourceHash'),false);}
 function client(folder,origin=ORIGIN){
   const child=spawn(path.join(folder,'CompanionHost.exe'),[origin],{windowsHide:true,stdio:['pipe','pipe','pipe']}),queue=[],waiters=[];let data=Buffer.alloc(0),error='';
   clients.add(child);child.once('exit',()=>clients.delete(child));child.stdin.on('error',()=>{});
-  child.stderr.on('data',d=>error+=d);child.stdout.on('data',chunk=>{data=Buffer.concat([data,chunk]);while(data.length>=4&&data.length>=4+data.readUInt32LE(0)){const size=data.readUInt32LE(0);assert.ok(size>0&&size<=4096);const reply=JSON.parse(data.subarray(4,4+size));data=data.subarray(4+size);const owner=[...fixtures].find(f=>f.host===folder);if(owner&&(['ready_started','ready_preserved'].includes(reply.state)||['STARTUP_TIMEOUT','NEW_COMPANION_NOT_STOPPED'].includes(reply.code)))owner.expectExit=true;if(waiters.length)waiters.shift()(reply);else queue.push(reply);}});
+  child.stderr.on('data',d=>error+=d);child.stdout.on('data',chunk=>{data=Buffer.concat([data,chunk]);while(data.length>=4&&data.length>=4+data.readUInt32LE(0)){const size=data.readUInt32LE(0);assert.ok(size>0&&size<=4096);const reply=JSON.parse(data.subarray(4,4+size));data=data.subarray(4+size);const owner=[...fixtures].find(f=>f.host===folder);if(owner&&(['starting','ready_started','ready_preserved'].includes(reply.state)||['STARTUP_TIMEOUT','NEW_COMPANION_NOT_STOPPED'].includes(reply.code)))owner.expectExit=true;if(waiters.length)waiters.shift()(reply);else queue.push(reply);}});
   return {child,raw(bytes){child.stdin.write(bytes);},async next(){if(queue.length)return queue.shift();return Promise.race([new Promise(resolve=>waiters.push(resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('synthetic host response timeout')),25000).unref())]);},async request(edit={},fragmented=false){const bytes=frame({v:1,op:'ENSURE_STATUS',requestId:crypto.randomUUID(),expiresAt:new Date(Date.now()+19000).toISOString(),...edit});if(fragmented){for(const chunk of [bytes.subarray(0,1),bytes.subarray(1,3),bytes.subarray(3,11),bytes.subarray(11)]){child.stdin.write(chunk);await new Promise(setImmediate);}}else child.stdin.write(bytes);return this.next();},async close(){if(!child.stdin.writableEnded)child.stdin.end();if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('synthetic host EOF timeout')),5000).unref())]);assert.equal(error,'');}};
 }
 const fixtureProgram="'use strict';const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');const root=process.argv[3],config=JSON.parse(fs.readFileSync(path.join(root,'fixture.json'),'utf8'));const flags={running:config.active===true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};if(config.badBoolean)flags.requestInFlight='false';const instanceId=crypto.randomUUID();let server,stopping=false;process.on('exit',()=>fs.writeFileSync(path.join(root,'stopped'),config.stopNonce));const stop=setInterval(()=>{if(fs.existsSync(path.join(root,'SET_OFF')))flags.running=false;else if(fs.existsSync(path.join(root,'SET_ACTIVE')))flags.running=true;if(!fs.existsSync(path.join(root,'STOP'))||fs.readFileSync(path.join(root,'STOP'),'utf8')!==config.stopNonce||stopping)return;stopping=true;clearInterval(stop);if(server&&server.listening)server.close(()=>process.exit(0));else process.exit(0);},25);function beginListening(){if(stopping)return;if(config.holdListen&&!fs.existsSync(path.join(root,'ALLOW_LISTEN'))){setTimeout(beginListening,25);return;}server=http.createServer((req,res)=>{if(req.url!=='/bootstrap/status'){res.writeHead(404);res.end();return;}res.setHeader('Content-Type','application/json');const body=JSON.stringify({version:1,instanceId,pid:process.pid,sourceHash:config.sourceHash,buildVersion:'0.0.6',ready:true,provider:flags});if(config.trickle){let i=0;const timer=setInterval(()=>{if(i<body.length)res.write(body[i++]);else{clearInterval(timer);res.end();}},200);res.once('close',()=>clearInterval(timer));}else res.end(body);});server.listen(config.port,'127.0.0.1',()=>fs.appendFileSync(path.join(root,'started.jsonl'),JSON.stringify({pid:process.pid})+String.fromCharCode(10)));}setTimeout(beginListening,config.delay||0);";
@@ -55,6 +57,24 @@ async function deadLaunch(f,edit={}){
   const raw=Buffer.from(JSON.stringify(value,null,2)+'\r\n');fs.writeFileSync(path.join(f.host,'launch-state.json'),raw);secure(f.host);
   return {value,raw,tombstone:path.join(f.host,`launch-retired-${value.launchId}.json`)};
 }
+function startupBridge(f,{stored={},beforePost=()=>{},afterReply=()=>{}}={}){
+  const sent=[],replies=[],writes=[],ready=[],transportErrors=[],closing=[],ports=[];
+  const events=()=>{const callbacks=[];return {addListener(fn){callbacks.push(fn);},emit(value){for(const fn of callbacks)fn(value);}};};
+  const chrome={storage:{session:{async get(key){return {[key]:structuredClone(stored[key])};},async set(value){writes.push(structuredClone(value));Object.assign(stored,structuredClone(value));}}},runtime:{connectNative(name){
+    assert.equal(name,Startup.HOST);const c=client(f.host);let closed=false;
+    const p={onMessage:events(),onDisconnect:events(),postMessage(message){
+      sent.push({at:Date.now(),message:structuredClone(message)});beforePost(sent.length,message);
+      c.raw(frame(message));void c.next().then(reply=>{
+        const file=path.join(f.host,'launch-state.json'),launch=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):null;
+        replies.push({at:Date.now(),reply,launch});afterReply(reply,launch);
+        if(!closed)p.onMessage.emit(reply);
+      }).catch(error=>{transportErrors.push(error.message);if(!closed)p.onDisconnect.emit();});
+    },disconnect(){if(closed)return;closed=true;closing.push(c.close());}};
+    c.child.once('exit',()=>{if(!closed)p.onDisconnect.emit();});ports.push(p);return p;
+  }}};
+  const controller=Startup.create({chrome,randomId:()=>crypto.randomUUID(),onReady:value=>ready.push(value)});
+  return {controller,sent,replies,writes,stored,ready,ports,transportErrors,async close(){controller.dispose();await Promise.all(closing);}};
+}
 test.before(()=>{
   assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
   tempParent=fs.realpathSync(os.tmpdir());temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
@@ -68,6 +88,56 @@ test.after(async()=>{for(const child of [...clients]){child.stdin.end();if(child
 test('native host exact source allowlist matches actual companion bootstrap identity',()=>{
   const text=fs.readFileSync(path.join(ROOT,'native/CompanionHost.cs'),'utf8'),block=/string\[\] SourceFiles = \{([\s\S]*?)\};/.exec(text)[1];
   const declared=[...block.matchAll(/"([a-zA-Z0-9_./-]+)"/g)].map(m=>m[1]).sort();assert.deepEqual(declared,SOURCE);assert.ok(SOURCE.includes('extension/companion-startup.js'));
+});
+test('compiled cold handoff reports creation before a replacement host verifies the same stopped child',async()=>{
+  const f=await fixture({delay:1500});let c=client(f.host);
+  try{
+    const first=await c.request();assert.equal(first.state,'starting',JSON.stringify(first));assert.equal(first.code,'STARTUP_BUSY');
+    assert.equal(Object.hasOwn(first,'instanceId'),false);assert.equal(Object.hasOwn(first,'sourceHash'),false);
+    const created=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));f.expectExit=true;
+    assert.equal(created.state,'created');assert.equal(created.instanceId,null);assert.ok(Number.isInteger(created.pid));
+    await c.close();c=client(f.host);const second=await c.request();assert.equal(second.state,'ready_started',JSON.stringify(second));
+    const actual=await f.ready(),verified=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));
+    assert.equal(actual.pid,created.pid);assert.equal(second.instanceId,actual.instanceId);assert.equal(verified.pid,created.pid);assert.equal(verified.instanceId,actual.instanceId);
+    assert.deepEqual(Object.values(actual.provider),[false,false,false,false]);assert.equal(f.starts().length,1);
+  }finally{await c.close();await f.cleanup();}
+});
+test('production startup bridges compiled creation and readiness within one original incident',async()=>{
+  const f=await fixture({holdListen:true});
+  const bridge=startupBridge(f,{beforePost(count){if(count===2)fs.writeFileSync(path.join(f.repo,'ALLOW_LISTEN'),'');},afterReply(reply,launch){if(reply.state==='starting'){assertStarting(reply);assert.equal(launch.state,'created');assert.equal(launch.instanceId,null);assert.equal(f.starts().length,0);}}});
+  try{
+    const status=await bridge.controller.ensure();assert.equal(status.state,'ready_started',JSON.stringify({status,replies:bridge.replies.map(v=>v.reply)}));
+    assert.equal(bridge.sent.length,2);assert.deepEqual(bridge.replies.map(v=>v.reply.state),['starting','ready_started']);assert.equal(bridge.ready.length,1);assert.deepEqual(bridge.transportErrors,[]);
+    const record=bridge.stored[Startup.KEY],actual=await f.ready(),created=bridge.replies[0].launch,verified=bridge.replies[1].launch;
+    assert.equal(record.deadlineAt-record.openedAt,30000);assert.equal(record.attempts,2);assert.ok(record.attempts<=Startup.MAX_ATTEMPTS);assert.ok(record.readyAt<record.deadlineAt);
+    for(const write of bridge.writes){const value=write[Startup.KEY];assert.equal(value.incidentId,record.incidentId);assert.equal(value.openedAt,record.openedAt);assert.equal(value.deadlineAt,record.deadlineAt);}
+    for(const request of bridge.sent){assert.equal(request.message.op,'ENSURE_STATUS');assert.ok(Date.parse(request.message.expiresAt)<=record.deadlineAt);assert.ok(Date.parse(request.message.expiresAt)<=request.at+20000);}
+    assert.equal(created.pid,verified.pid);assert.equal(created.pid,actual.pid);assert.equal(verified.instanceId,actual.instanceId);assert.equal(bridge.replies[1].reply.instanceId,actual.instanceId);
+    assert.deepEqual(Object.values(actual.provider),[false,false,false,false]);assert.equal(f.starts().length,1);
+    assert.equal((await bridge.controller.ensure()).state,'ready_started');assert.equal(bridge.sent.length,2);
+  }finally{await bridge.close();await f.cleanup();}
+});
+test('production startup compiled handoff preserves active typed source and pending rejection gates',async()=>{
+  for(const kind of ['active','string-flag','source','pending']){
+    const f=await fixture(kind==='active'?{active:true}:kind==='string-flag'?{badBoolean:true}:{});
+    if(kind==='pending'){fs.writeFileSync(path.join(f.host,'launch-state.json'),JSON.stringify({v:1,state:'pending',launchId:crypto.randomUUID(),sourceHash:f.config.sourceHash,requestedAt:new Date().toISOString(),pid:null,createdAt:null,instanceId:null}));secure(f.host);}
+    const bridge=startupBridge(f,{afterReply(reply){if(kind==='source'&&reply.state==='starting')fs.appendFileSync(path.join(f.repo,'companion/server.cjs'),'\n');}});
+    try{
+      const result=await bridge.controller.ensure();assert.equal(result.state,'blocked');assert.equal(result.code,{active:'NEW_COMPANION_NOT_STOPPED','string-flag':'HOST_PROTOCOL_REJECTED',source:'SOURCE_MISMATCH',pending:'LAUNCH_RECONCILIATION_REQUIRED'}[kind],JSON.stringify(result));
+      assert.equal(bridge.ready.length,0);assert.equal(bridge.sent.length,kind==='pending'?1:2);assert.deepEqual(bridge.transportErrors,[]);
+      if(kind!=='pending')assertStarting(bridge.replies[0].reply);
+      assert.equal((await bridge.controller.ensure()).code,result.code);assert.equal(bridge.sent.length,kind==='pending'?1:2);
+    }finally{await bridge.close();await f.cleanup();}
+  }
+});
+test('production startup dispose after creation and expired incident never continue the compiled handoff',async()=>{
+  const f=await fixture({holdListen:true});let bridge;
+  bridge=startupBridge(f,{afterReply(reply){if(reply.state==='starting')bridge.controller.dispose();}});
+  try{assert.equal((await bridge.controller.ensure()).state,'blocked');assert.equal(bridge.sent.length,1);assert.equal(bridge.ready.length,0);assertStarting(bridge.replies[0].reply);assert.equal(bridge.replies[0].launch.state,'created');assert.equal(f.starts().length,0);assert.equal((await bridge.controller.ensure()).state,'blocked');assert.equal(bridge.sent.length,1);}
+  finally{await bridge.close();await f.cleanup();}
+  const empty=await fixture(),openedAt=Date.now()-31000,stored={[Startup.KEY]:{v:1,incidentId:crypto.randomUUID(),attempts:1,openedAt,deadlineAt:openedAt+30000,state:'starting',code:'STARTUP_BUSY',readyAt:null}},expired=startupBridge(empty,{stored});
+  try{assert.equal((await expired.controller.ensure()).code,'STARTUP_BUDGET_EXHAUSTED');assert.equal(expired.sent.length,0);assert.equal(expired.ready.length,0);assert.equal(stored[Startup.KEY].openedAt,openedAt);assert.equal(stored[Startup.KEY].deadlineAt,openedAt+30000);assert.deepEqual(empty.starts(),[]);}
+  finally{await expired.close();await empty.cleanup();}
 });
 test('compiled native framing rejects oversized truncated invalid UTF8 and duplicate fields without launching',async()=>{
   const f=await fixture();
@@ -86,7 +156,7 @@ test('compiled native protocol rejects origin extra fields and stale or overlong
 });
 test('compiled production adapter coalesces concurrent clients and accepts fragmented frames with stopped startup',async()=>{
   const f=await fixture(),one=client(f.host),two=client(f.host);
-  try{const replies=await Promise.all([one.request({},true),two.request()]);assert.deepEqual(replies.map(r=>r.state).sort(),['ready_preserved','ready_started']);assert.equal(replies[0].instanceId,replies[1].instanceId);assert.equal(f.starts().length,1);const current=await f.ready();assert.deepEqual(Object.values(current.provider),[false,false,false,false]);assert.equal((await one.request()).state,'ready_preserved');}
+  try{const replies=await Promise.all([one.request({},true),two.request()]);assert.deepEqual(replies.map(r=>r.state).sort(),['ready_started','starting']);assertStarting(replies.find(r=>r.state==='starting'));assert.equal(f.starts().length,1);const current=await f.ready();assert.equal(replies.find(r=>r.state==='ready_started').instanceId,current.instanceId);assert.deepEqual(Object.values(current.provider),[false,false,false,false]);assert.equal((await one.request()).state,'ready_preserved');}
   finally{await one.close();await two.close();await f.cleanup();}
 });
 test('compiled production adapter preserves existing active and loading processes including host EOF',async()=>{
@@ -108,6 +178,7 @@ test('compiled host keeps unready or incorrectly typed new children blocked and 
   for(const options of [{active:true},{badBoolean:true},{holdListen:true},{trickle:true}]){
     const f=await fixture(options),c=client(f.host);
     try{
+      assertStarting(await c.request());
       const reply=await c.request();assert.equal(reply.state,'blocked');
       assert.ok(['NEW_COMPANION_NOT_STOPPED','HOST_PROTOCOL_REJECTED','STARTUP_TIMEOUT','HOST_REQUEST_EXPIRED','HOST_UNAVAILABLE'].includes(reply.code),reply.code);
       const launch=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));
@@ -129,6 +200,7 @@ test('compiled host keeps unready or incorrectly typed new children blocked and 
 test('created launch requires proven stopped state across same and replacement native hosts',async()=>{
   const f=await fixture({active:true});let c=client(f.host);
   try{
+    assertStarting(await c.request());
     assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');
     const pending=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));assert.equal(pending.state,'created');assert.ok(Number.isInteger(pending.pid));assert.equal(Object.hasOwn(pending,'provider'),false);
     await c.close();c=client(f.host);assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');
@@ -145,6 +217,7 @@ test('partial durable launch intent blocks restart without inventing ownership o
 test('compiled host retires only the expired dead unbound launch and preserves exact bytes before one stopped replacement',async()=>{
   const f=await fixture(),old=await deadLaunch(f),c=client(f.host);
   try{
+    assertStarting(await c.request());
     assert.equal((await c.request()).state,'ready_started');assert.equal(f.starts().length,1);
     assert.deepEqual(Object.values((await f.ready()).provider),[false,false,false,false]);
     assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);assert.equal(HASH(fs.readFileSync(old.tombstone)),HASH(old.raw));
@@ -157,7 +230,7 @@ test('compiled host retires only the expired dead unbound launch and preserves e
 });
 test('compiled host resumes after a complete archive-only crash without changing the existing tombstone',async()=>{
   const f=await fixture(),old=await deadLaunch(f);fs.writeFileSync(old.tombstone,old.raw);for(let i=0;i<31;i++)fs.writeFileSync(path.join(f.host,`launch-retired-${crypto.randomUUID()}.json`),'{}');secure(f.host);const before=fs.statSync(old.tombstone),c=client(f.host);
-  try{assert.equal((await c.request()).state,'ready_started');assert.equal(f.starts().length,1);assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);assert.equal(fs.statSync(old.tombstone).mtimeMs,before.mtimeMs);assert.equal(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).length,32);}
+  try{assertStarting(await c.request());assert.equal((await c.request()).state,'ready_started');assert.equal(f.starts().length,1);assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);assert.equal(fs.statSync(old.tombstone).mtimeMs,before.mtimeMs);assert.equal(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).length,32);}
   finally{await c.close();await f.cleanup();}
 });
 test('compiled host keeps mismatched or full retirement history blocked without replacing the launch record',async()=>{
@@ -191,7 +264,7 @@ test('compiled host dead launch cannot retire through a foreign listener',async(
 });
 test('compiled recovered launch still requires all four stopped flags and never duplicates the replacement',async()=>{
   const f=await fixture({active:true}),old=await deadLaunch(f),c=client(f.host);
-  try{assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal(f.starts().length,1);assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);const current=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));assert.equal(current.state,'created');assert.equal(typeof current.instanceId,'string');assert.equal(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).length,1);}
+  try{assertStarting(await c.request());assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal(f.starts().length,1);assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);const current=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));assert.equal(current.state,'created');assert.equal(typeof current.instanceId,'string');assert.equal(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).length,1);}
   finally{await c.close();await f.cleanup();}
 });
 test('installer NoApply precedes every mutation and grants only the fixed Edge per-user host',()=>{
