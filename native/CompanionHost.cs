@@ -374,6 +374,7 @@ internal static class CompanionHost {
                         SaveLaunchState(config, launch); Remaining(clock, budget, expires);
                         launchedChild = Start(config); started = true;
                         launch["state"] = "created"; launch["pid"] = launchedChild.Id; launch["createdAt"] = IdentityTime(launchedChild.StartTime); SaveLaunchState(config, launch);
+                        Remaining(clock, budget, expires); throw Failure("STARTUP_BUSY");
                     }
                     Thread.Sleep(100);
                 }
@@ -398,7 +399,7 @@ internal static class CompanionHost {
                 double ahead = (expires - DateTime.UtcNow).TotalMilliseconds; if (ahead <= 0 || ahead > 20000) throw Failure("HOST_REQUEST_EXPIRED");
                 Configuration config = LoadConfiguration(arguments); bool started; Dictionary<string, object> proof = Ensure(config, expires, out started);
                 Reply(output, id, started ? "ready_started" : "ready_preserved", "COMPANION_READY", proof);
-            } catch (HostFailure error) { try { Reply(output, id, "blocked", error.Code, null); if (id == null) return 1; } catch { return 1; } }
+            } catch (HostFailure error) { try { Reply(output, id, error.Code == "STARTUP_BUSY" ? "starting" : "blocked", error.Code, null); if (id == null) return 1; } catch { return 1; } }
             catch (Exception) { try { Reply(output, id, "blocked", "HOST_UNAVAILABLE", null); } catch { return 1; } }
         }
     }
