@@ -328,6 +328,7 @@ async function tick(request=null) {
     current();
     const state = await read(chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId']));
     if (state.enabled !== true) return {status:'inactive'};
+    if(!Number.isSafeInteger(state.collectorCommandId)||state.collectorCommandId<0)return {status:'inactive'};
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await read(chrome.runtime.sendMessage({type:'checkTab'}));
     if (!allowed) return;
@@ -354,10 +355,11 @@ async function tick(request=null) {
       now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
       currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
+      discoveryObserved:!!(info.discoveryControl||info.discoveryUrl),
       navigationStartedAt,navigationPending,
     });
-    const navigationAllowed=['waiting','burst','catching_up','recovering'].includes(decision.status);
-    const categoryDiscovery=info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
+    const navigationAllowed=decision.navigationAllowed===undefined?['waiting','burst','catching_up','recovering'].includes(decision.status):decision.navigationAllowed===true;
+    const categoryDiscovery=navigationAllowed&&info.discoveryCategory&&['waiting','burst','catching_up'].includes(decision.status);
     const discovery=navigationAllowed&&!!(info.discoveryControl||info.discoveryUrl&&(!info.discoveryCategory||categoryDiscovery));
     const plannedAction=discovery?'FIND_CURRENT':decision.action;
     current();reportDiagnostics(info.diagnostics,plannedAction);
@@ -366,6 +368,7 @@ async function tick(request=null) {
     lastPolicyStatus = decision.status;
     if(categoryDiscovery)decision.state.hubCategoryAttempted=true;
     current();
+    if(decision.resetDiscovery){hubTabClicked=false;attemptedDiscoveryKey=null;}
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
     current();
     if (!await read(chrome.runtime.sendMessage({type:'checkTab'}))) return;
@@ -382,7 +385,7 @@ async function tick(request=null) {
         beginCollectorNavigation();location.assign(info.discoveryUrl);attemptedAction='FIND_CURRENT';
       }
       if (decision.action === 'CLICK_CURRENT') {beginCollectorNavigation();info.currentControl.click();attemptedAction='CLICK_CURRENT';}
-      if (decision.action === 'FIND_CURRENT') {beginCollectorNavigation();location.assign('https://robinhood.com/prediction-markets');attemptedAction='FIND_CURRENT';}
+      if (decision.action === 'FIND_CURRENT'&&!discovery&&location.pathname!=='/prediction-markets') {beginCollectorNavigation();location.assign('https://robinhood.com/prediction-markets');attemptedAction='FIND_CURRENT';}
       if (decision.action === 'RELOAD') {beginCollectorNavigation();location.reload();attemptedAction='RELOAD';}
     }
     recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));
@@ -395,6 +398,7 @@ async function tick(request=null) {
   } finally {
     if(activeCapture===operation)activeCapture=null;
     busy = false;
+    if(lastCycleAt===-Infinity&&enabled&&contextAlive&&!running)schedule();
   }
 }
 let timer = null;
@@ -426,11 +430,12 @@ function replySafely(sendResponse,value) {
 }
 function schedule() {
   if (timer !== null) clearTimeout(timer);
-  timer = enabled && contextAlive ? setTimeout(cycle,Math.max(policyDelayMs||interval*1000,coordinatedUntil-Date.now())) : null;
+  timer = enabled && contextAlive ? setTimeout(cycle,lastCycleAt===-Infinity?0:Math.max(policyDelayMs||interval*1000,coordinatedUntil-Date.now())) : null;
 }
 async function cycle(external = false) {
   if (!contextAlive) return {status:'context_invalidated'};
   if (running) return;
+  if(busy)return {status:'coalesced'};
   const remaining = (policyDelayMs || interval*1000) - (Date.now()-lastCycleAt);
   if (remaining > 0) {
     if (!external) {
@@ -480,6 +485,13 @@ chrome.storage.onChanged.addListener((changes, area) => {
         if (timer !== null) clearTimeout(timer);
         timer = enabled ? setTimeout(cycle,Math.max(0,policyDelayMs-(Date.now()-lastCycleAt))) : null;
       }
+    }
+  }
+  if(changes.collectorCommandId&&changes.collectorCommandId.newValue!==changes.collectorCommandId.oldValue){
+    if(activeCapture)activeCapture.cancelled=true;
+    if(Number.isSafeInteger(changes.collectorCommandId.newValue)&&changes.collectorCommandId.newValue>=0){
+      hubTabClicked=false;attemptedDiscoveryKey=null;lastPolicyStatus=null;policyDelayMs=null;lastCycleAt=-Infinity;
+      if(!changes.enabled){if(enabled&&!running&&!busy)void cycle(true);else schedule();}
     }
   }
   if (changes.enabled) {
