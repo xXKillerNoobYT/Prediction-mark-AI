@@ -7,8 +7,8 @@ const PublicRecords = require('../extension/public-records.js');
 const Market = require('../extension/market.js');
 
 const BASE = Date.parse('2026-11-14T23:34:00Z');
-function fixture() {
-  let now = BASE;
+function fixture(start = BASE) {
+  let now = start;
   const title = 'BTC 15 min · 6:30–6:45 PM EST';
   const about = "Will the price of Bitcoin be at or above the $63,713.28 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";
   const terms = Market.parseAbout(about,title,null);
@@ -458,4 +458,153 @@ test('changing costs invalidates prior forecasts and a pending response without 
     decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}});
   resolve(new Response(JSON.stringify(response())));assert.equal((await pending).status,'discarded');
   assert.equal(s.status().lastForecast,null);assert.equal(calls,2);
+});
+
+// J1: every provider is a synthetic double; no credential or state store is opened.
+const freshFailureInput=f=>{f.spot('$63,800.00');f.quoteTime();};
+function failureSettings(s,roundLimit=0){s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit});}
+test('rejected authentication, access, payment and request responses hold until explicit Start without replacing the key',async()=>{
+  for(const [http,code]of [[400,'provider_request_rejected'],[401,'provider_authentication_required'],[402,'provider_payment_required'],[403,'provider_access_denied'],[404,'provider_request_rejected'],[422,'provider_request_rejected']]){
+    const f=fixture();let calls=0,healthy=false;const s=session(f,async()=>{calls++;return healthy?new Response(JSON.stringify(response())):new Response('sensitive raw provider failure',{status:http});});
+    try{
+      failureSettings(s,2);enable(s);const original=s.status().analysisSession;
+      const first=await s.tick();assert.equal(first.code,code);assert.equal(first.status,'provider_blocked');
+      for(let i=0;i<3;i++){f.advance(15000);freshFailureInput(f);await s.tick();}
+      const blocked=s.status();assert.equal(calls,1);assert.equal(blocked.running,true);assert.equal(blocked.configured,true);
+      assert.deepEqual(blocked.lastError,{code,firstAt:new Date(BASE).toISOString(),at:new Date(BASE).toISOString(),consecutiveFailures:1,recovery:'manual',retryAt:null});
+      assert.equal(blocked.lastForecast,null);assert.equal(blocked.retryAt,null);assert.equal(blocked.analysisSession.deadline,original.deadline);
+      assert.doesNotMatch(JSON.stringify(blocked),/sensitive raw|fake-test-key-only/);
+      healthy=true;s.control({action:'start',commandId:3});assert.equal((await s.tick()).status,'forecast_recorded');
+      assert.equal(calls,2);assert.equal(s.status().lastError,null);assert.equal(s.status().analysisSession.anchorStart,original.anchorStart);
+      assert.equal(s.status().analysisSession.deadline,original.deadline);
+    }finally{s.stop();}
+  }
+});
+test('transient episode backoff enters cooldown then probes automatically in the same Unlimited intent',async()=>{
+  const f=fixture(BASE-240000);let calls=0,healthy=false;
+  const s=session(f,async()=>{calls++;return healthy?new Response(JSON.stringify(response())):new Response('',{status:429});});
+  try{
+    enable(s);const original=s.status().analysisSession;
+    for(const [index,delay]of [30000,60000,120000,240000,300000].entries()){
+      const issued=f.now();assert.equal((await s.tick()).code,'provider_rate_limited');
+      const failure=s.status().lastError;assert.equal(failure.consecutiveFailures,index+1);assert.equal(Date.parse(failure.retryAt)-issued,delay);
+      assert.equal(failure.recovery,index===4?'cooldown':'retry');assert.equal(s.status().state,'provider_backoff');
+      f.advance(delay-1);freshFailureInput(f);await s.tick();assert.equal(calls,index+1);
+      f.advance(1);freshFailureInput(f);
+    }
+    healthy=true;assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,6);
+    assert.equal(s.status().lastError,null);assert.equal(s.status().analysisSession.anchorStart,original.anchorStart);assert.equal(s.status().analysisSession.deadline,null);
+  }finally{s.stop();}
+});
+test('Retry-After seconds and HTTP dates are honored without shortening longer waits or renewing countdown',async()=>{
+  for(const header of ['180',new Date(BASE+180000).toUTCString(),'nonsense']){
+    const f=fixture();let calls=0;
+    const s=session(f,async()=>{calls++;return new Response('',{status:503,headers:{'Retry-After':header}});});
+    try{failureSettings(s,1);enable(s);const deadline=s.status().analysisSession.deadline;await s.tick();
+      const delay=header==='nonsense'?30000:180000;assert.equal(Date.parse(s.status().retryAt),BASE+delay);
+      f.advance(delay-1);freshFailureInput(f);await s.tick();assert.equal(calls,1);
+      f.advance(1);freshFailureInput(f);await s.tick();assert.equal(calls,2);assert.equal(s.status().analysisSession.deadline,deadline);
+    }finally{s.stop();}
+  }
+  const f=fixture();let calls=0;const s=session(f,async()=>{calls++;return new Response('',{status:429,headers:{'Retry-After':'999999'}});});
+  try{failureSettings(s,1);enable(s);const deadline=s.status().analysisSession.deadline;await s.tick();
+    assert.equal(Date.parse(s.status().retryAt),BASE+999999000);f.advance(Date.parse(deadline)-f.now());freshFailureInput(f);
+    assert.equal((await s.tick()).status,'not_started');assert.equal(calls,1);assert.equal(s.status().running,false);assert.equal(s.status().retryAt,null);
+    assert.equal(s.status().analysisSession.deadline,deadline);
+  }finally{s.stop();}
+});
+test('network, server, malformed JSON and semantic failures expose only safe transient codes and retain known billing',async()=>{
+  const cases=[['provider_network_unavailable',()=>{throw Error('private provider text');},0],
+    ['provider_server_unavailable',()=>new Response('',{status:500}),0],
+    ['provider_response_invalid',()=>new Response('{private invalid json'),0],
+    ['provider_response_invalid',()=>new Response(JSON.stringify({usage:{cost:.007},answers:{private:'do not log'}})),.007],
+    ['provider_rate_limited',()=>new Response(JSON.stringify({error:{code:429,message:'private provider text'},usage:{cost:.003}})),.003],
+    ['provider_authentication_required',()=>new Response(JSON.stringify({error:{code:401,message:'private provider text'}})),0]];
+  for(const [code,result,cost]of cases){const f=fixture(),events=[];let calls=0;
+    const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>assert.fail('invalid response cannot append'),onUsage:kind=>events.push(kind),fetchImpl:async()=>{calls++;return result();}});
+    try{enable(s);assert.equal((await s.tick()).code,code);assert.equal(s.status().lastError.code,code);assert.equal(s.status().reportedCost,cost);
+      assert.deepEqual(events,['request',cost?'complete':'unknown']);assert.equal(s.status().lastForecast,null);
+      f.advance(15000);freshFailureInput(f);await s.tick();assert.equal(calls,1);assert.doesNotMatch(JSON.stringify(s.status()),/private provider text|do not log/);
+    }finally{s.stop();}
+  }
+});
+test('archive append failure preserves paid cost and prior display history but holds new requests until explicit retry',async()=>{
+  const f=fixture();let rejectAppend=false,calls=0;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{if(rejectAppend)throw Error('private archive path');},fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  try{enable(s);assert.equal((await s.tick()).status,'forecast_recorded');const history=s.status().lastSuccessfulForecast;
+    rejectAppend=true;f.advance(15000);freshFailureInput(f);assert.equal((await s.tick()).code,'archive_append_failed');
+    assert.equal(s.status().reportedCost,.002);assert.equal(s.status().lastForecast,null);assert.deepEqual(s.status().lastSuccessfulForecast,history);
+    for(let i=0;i<3;i++){f.advance(15000);freshFailureInput(f);await s.tick();}assert.equal(calls,2);
+    rejectAppend=false;s.control({action:'start',commandId:3});assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,3);assert.equal(s.status().lastError,null);
+  }finally{s.stop();}
+});
+test('late 401, 429 and append rejection after Stop or key change cannot mutate newer intent or failure state',async()=>{
+  for(const kind of ['401','429','append'])for(const transition of ['stop','key']){
+    const f=fixture(),events=[];let finish,enteredAppend,appendReady=new Promise(resolve=>enteredAppend=resolve),calls=0;
+    const s=createProviderSession({getContext:f.getContext,now:f.now,onUsage:kind=>events.push(kind),
+      fetchImpl:async()=>{calls++;return kind==='append'?new Response(JSON.stringify(response())):new Promise(resolve=>finish=()=>resolve(new Response('',{status:Number(kind)})));},
+      appendForecast:()=>{enteredAppend();return new Promise((_resolve,reject)=>finish=()=>reject(Error('private archive failure')));}});
+    try{enable(s);const old=s.tick();if(kind==='append')await appendReady;
+      if(transition==='key'){s.configure({key:'other-synthetic-key',commandId:3});s.control({action:'start',commandId:4});}else s.control({action:'stop',commandId:3});
+      const before=s.status();finish();assert.equal((await old).status,'discarded');const after=s.status();
+      assert.equal(after.lastError,null);assert.equal(after.retryAt,null);assert.equal(after.running,transition==='key');assert.equal(after.state,transition==='key'?'running':'configured_stopped');
+      assert.equal(typeof before.analysisResumePending,'boolean');assert.equal(after.analysisResumePending,before.analysisResumePending);assert.equal(calls,1);
+      assert.deepEqual(events,['request',kind==='append'?'complete':'unknown']);assert.equal(after.reportedCost,kind==='append'?.001:0);
+    }finally{s.stop();}
+  }
+});
+test('backoff cannot bypass fresh input checks and Stop cancels its future probe',async()=>{
+  const f=fixture();let calls=0;const s=session(f,async()=>{calls++;return new Response('',{status:429});});
+  try{enable(s);await s.tick();f.advance(30000);assert.equal((await s.tick()).status,'waiting_for_current_data');assert.equal(calls,1);
+    freshFailureInput(f);assert.equal((await s.tick()).code,'provider_rate_limited');assert.equal(calls,2);
+    s.control({action:'stop',commandId:3});f.advance(120000);freshFailureInput(f);assert.equal((await s.tick()).status,'not_started');
+    assert.equal(calls,2);assert.equal(s.status().lastError,null);assert.equal(s.status().analysisResumePending,false);
+  }finally{s.stop();}
+});
+
+test('server Retry-After survives Start, Stop-Start, identical-key save and genuine key replacement',async()=>{
+  for(const transition of ['none','start','stop_start','same_key','new_key']){
+    const f=fixture();let calls=0;const s=session(f,async()=>{calls++;return calls===1
+      ?new Response('',{status:429,headers:{'Retry-After':'600'}}):new Response(JSON.stringify(response()));});
+    try{failureSettings(s,2);enable(s);const original=s.status().analysisSession;await s.tick();const until=s.status().retryAt;
+      assert.equal(Date.parse(until),BASE+600000);f.advance(15000);freshFailureInput(f);
+      if(transition==='start')s.control({action:'start',commandId:3});
+      if(transition==='stop_start'){s.control({action:'stop',commandId:3});assert.equal(s.status().lastError,null);s.control({action:'start',commandId:4});}
+      if(transition==='same_key'||transition==='new_key'){
+        s.configure({key:transition==='same_key'?'fake-test-key-only':'different-synthetic-key',commandId:3});
+        assert.equal(s.status().running,false);s.control({action:'start',commandId:4});
+      }
+      assert.equal((await s.tick()).status,'provider_backoff');assert.equal(calls,1,transition);assert.equal(s.status().retryAt,until);
+      assert.equal(s.status().lastError.code,'provider_rate_limited');assert.equal(s.status().analysisSession.anchorStart,original.anchorStart);
+      assert.equal(s.status().analysisSession.deadline,original.deadline);assert.doesNotMatch(JSON.stringify(s.status()),/fake-test-key-only|different-synthetic-key/);
+      f.advance(584999);freshFailureInput(f);await s.tick();assert.equal(calls,1,`${transition} remains blocked one millisecond before the floor`);
+      f.advance(1);freshFailureInput(f);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);
+      assert.equal(s.status().retryAt,null);assert.equal(s.status().lastError,null);
+    }finally{s.stop();}
+  }
+});
+test('Stop never schedules a floor probe and manual authentication retry ignores an irrelevant Retry-After header',async()=>{
+  for(const action of ['stop','authentication']){
+    const f=fixture();let calls=0;const s=session(f,async()=>{calls++;return calls===1
+      ?new Response('',{status:action==='stop'?429:401,headers:{'Retry-After':'600'}}):new Response(JSON.stringify(response()));});
+    try{enable(s);await s.tick();
+      if(action==='stop'){
+        s.control({action:'stop',commandId:3});f.advance(600000);freshFailureInput(f);
+        assert.equal((await s.tick()).status,'not_started');assert.equal(calls,1);assert.equal(s.status().running,false);
+      }else{
+        f.advance(15000);freshFailureInput(f);s.control({action:'start',commandId:3});assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);
+      }
+    }finally{s.stop();}
+  }
+});
+test('a late old-generation Retry-After cannot inhibit a newer explicitly started key session',async()=>{
+  for(const transition of ['stop_start','new_key']){
+    const f=fixture();let finish,calls=0;const s=session(f,async()=>{calls++;return calls===1?new Promise(resolve=>finish=()=>resolve(new Response('',{status:429,headers:{'Retry-After':'600'}})))
+      :new Response(JSON.stringify(response()));});
+    try{enable(s);const old=s.tick();
+      if(transition==='new_key')s.configure({key:'new-synthetic-key-only',commandId:3});else s.control({action:'stop',commandId:3});
+      s.control({action:'start',commandId:4});finish();assert.equal((await old).status,'discarded');assert.equal(s.status().lastError,null);
+      f.advance(15000);freshFailureInput(f);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);assert.equal(s.status().retryAt,null);
+    }finally{s.stop();}
+  }
 });

@@ -287,6 +287,40 @@ async function harness(options = {}) {
 // #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
 
+test('Jev failure UI shows safe codes, failure time, retry deadline and count instead of Running',async()=>{
+  for(const [code,recovery]of [['provider_authentication_required','manual'],['provider_payment_required','manual'],['archive_append_failed','manual'],
+    ['provider_rate_limited','retry'],['provider_network_unavailable','cooldown'],['provider_response_invalid','retry']]){
+    const fixture=candidateFixture('YES'),at=new Date(fixture.now).toISOString(),retryAt=recovery==='manual'?null:new Date(fixture.now+60000).toISOString();
+    const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,lastForecast:null,recommendation:null,
+      lastError:{code,recovery,firstAt:at,at,consecutiveFailures:3,retryAt}}});
+    assert.match(f.elements.get('jevStatus').textContent,new RegExp(`${recovery==='manual'?'Needs attention':'Waiting'}.*${code}`));
+    assert.doesNotMatch(f.elements.get('jevStatus').textContent,/Running/);assert.match(f.elements.get('jevControlStatus').textContent,/3 consecutive/);
+    assert.ok(f.elements.get('jevControlStatus').textContent.includes(at));assert.ok(f.elements.get('recommendationTitle').textContent.includes(code));
+    if(retryAt)assert.ok(f.elements.get('jevControlStatus').textContent.includes(retryAt));
+    else assert.equal(f.elements.get('toggleJev').textContent,'Retry Jev recommendations');
+    assertPassivePanel(f);
+  }
+});
+test('manual provider retry is an explicit Start in the existing workflow and cannot arm Auto',async()=>{
+  const fixture=candidateFixture('YES'),at=new Date(fixture.now).toISOString();
+  const f=await harness({...fixture,panel:true,workflowStatus:{state:'running',mode:'manual',cycleLimit:5,remainingCycles:4,deadline:new Date(fixture.now+300000).toISOString()},
+    providerStatus:{...fixture.providerStatus,lastForecast:null,lastError:{code:'archive_append_failed',firstAt:at,at,consecutiveFailures:1,recovery:'manual',retryAt:null}}});
+  await f.click('toggleJev');assert.deepEqual(f.providerRequests.filter(r=>r.url.endsWith('/control')).map(r=>r.body.action),['start']);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'||m.event==='COMMIT'),false);
+});
+test('unverified failure content is not rendered and a retry request shows Retrying',async()=>{
+  const fixture=candidateFixture('YES'),at=new Date(fixture.now).toISOString();
+  for(const lastError of [{code:'secret-canary-provider-message',recovery:'manual',at,firstAt:at,consecutiveFailures:1,retryAt:null},
+    {code:'provider_rate_limited',recovery:'retry',at:'private-invalid-time',firstAt:at,consecutiveFailures:1,retryAt:at}]){
+    const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,lastError}});
+    assert.match(f.elements.get('jevStatus').textContent,/Provider failure unverified/);
+    assert.doesNotMatch(f.elements.get('jevControlStatus').textContent,/secret-canary|private-invalid/);assertPassivePanel(f);
+  }
+  const f=await harness({...fixture,panel:true,providerStatus:{...fixture.providerStatus,requestInFlight:true,
+    lastError:{code:'provider_rate_limited',recovery:'retry',at,firstAt:at,consecutiveFailures:2,retryAt:new Date(fixture.now+30000).toISOString()}}});
+  assert.match(f.elements.get('jevStatus').textContent,/Retrying.*provider_rate_limited/);assertPassivePanel(f);
+});
+
 test('actual popup activation handler coalesces overlapping clicks and reuses owned tabs', async () => {
   const f = await harness();
   await Promise.all([f.click('toggleObservations'), f.click('toggleObservations')]);
