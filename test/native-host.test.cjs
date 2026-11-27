@@ -48,6 +48,13 @@ async function fixture(options={}){
   fixtures.add(result);return result;
 }
 async function get(port){return new Promise((resolve,reject)=>{const req=http.get({hostname:'127.0.0.1',port,path:'/bootstrap/status',timeout:400},res=>{let body='';res.on('data',d=>body+=d);res.on('end',()=>{try{resolve(JSON.parse(body));}catch(e){reject(e);}});});req.on('error',reject);req.on('timeout',()=>req.destroy(Error('synthetic HTTP timeout')));});}
+async function deadLaunch(f,edit={}){
+  const child=spawn(nodeBinary,['-e','process.exit(0)'],{windowsHide:true,stdio:'ignore'}),pid=child.pid;
+  await new Promise((resolve,reject)=>{child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(Error('synthetic identity child failed')));});
+  const value={v:1,state:'created',launchId:crypto.randomUUID(),sourceHash:f.config.sourceHash,requestedAt:new Date(Date.now()-60000).toISOString(),pid,createdAt:new Date(Date.now()-59000).toISOString().replace('Z','000Z'),instanceId:null,...edit};
+  const raw=Buffer.from(JSON.stringify(value,null,2)+'\r\n');fs.writeFileSync(path.join(f.host,'launch-state.json'),raw);secure(f.host);
+  return {value,raw,tombstone:path.join(f.host,`launch-retired-${value.launchId}.json`)};
+}
 test.before(()=>{
   assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
   tempParent=fs.realpathSync(os.tmpdir());temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
@@ -127,13 +134,65 @@ test('created launch requires proven stopped state across same and replacement n
     await c.close();c=client(f.host);assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');
     fs.writeFileSync(path.join(f.repo,'SET_OFF'),'');await new Promise(resolve=>setTimeout(resolve,100));assert.equal((await c.request()).state,'ready_started');
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8')).state,'verified');
-    fs.unlinkSync(path.join(f.repo,'SET_OFF'));fs.writeFileSync(path.join(f.repo,'SET_ACTIVE'),'');await new Promise(resolve=>setTimeout(resolve,100));assert.equal((await c.request()).state,'ready_preserved');assert.equal(f.starts().length,1);
+    fs.unlinkSync(path.join(f.repo,'SET_OFF'));fs.writeFileSync(path.join(f.repo,'SET_ACTIVE'),'');await new Promise(resolve=>setTimeout(resolve,100));const activeReply=await c.request();assert.equal(activeReply.state,'ready_preserved',JSON.stringify(activeReply));assert.equal(f.starts().length,1);
   }finally{await c.close();await f.cleanup();}
 });
 test('partial durable launch intent blocks restart without inventing ownership or a second child',async()=>{
   const f=await fixture(),intent={v:1,state:'pending',launchId:crypto.randomUUID(),sourceHash:f.config.sourceHash,requestedAt:new Date().toISOString(),pid:null,createdAt:null,instanceId:null};
   fs.writeFileSync(path.join(f.host,'launch-state.json'),JSON.stringify(intent));secure(f.host);const c=client(f.host);
   try{assert.equal((await c.request()).code,'LAUNCH_RECONCILIATION_REQUIRED');assert.equal((await c.request()).code,'LAUNCH_RECONCILIATION_REQUIRED');assert.deepEqual(f.starts(),[]);assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8')),intent);}finally{await c.close();await f.cleanup();}
+});
+test('compiled host retires only the expired dead unbound launch and preserves exact bytes before one stopped replacement',async()=>{
+  const f=await fixture(),old=await deadLaunch(f),c=client(f.host);
+  try{
+    assert.equal((await c.request()).state,'ready_started');assert.equal(f.starts().length,1);
+    assert.deepEqual(Object.values((await f.ready()).provider),[false,false,false,false]);
+    assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);assert.equal(HASH(fs.readFileSync(old.tombstone)),HASH(old.raw));
+    const current=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));
+    assert.equal(current.state,'verified');assert.notEqual(current.launchId,old.value.launchId);assert.notEqual(current.pid,old.value.pid);
+    assert.equal((await c.request()).state,'ready_preserved');assert.equal(f.starts().length,1);
+    const protectedArchive=powershell(`$a=Get-Acl -LiteralPath ${psQuote(old.tombstone)};$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$rules=@($a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]));[bool]($a.AreAccessRulesProtected -and $a.GetOwner([Security.Principal.SecurityIdentifier]).Value -ceq $sid -and $rules.Count -eq 3 -and @($rules|Where-Object{$_.IsInherited -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or $_.IdentityReference.Value -notin @($sid,'S-1-5-18','S-1-5-32-544')}).Count -eq 0)`);
+    assert.equal(protectedArchive,'True');
+  }finally{await c.close();await f.cleanup();}
+});
+test('compiled host resumes after a complete archive-only crash without changing the existing tombstone',async()=>{
+  const f=await fixture(),old=await deadLaunch(f);fs.writeFileSync(old.tombstone,old.raw);for(let i=0;i<31;i++)fs.writeFileSync(path.join(f.host,`launch-retired-${crypto.randomUUID()}.json`),'{}');secure(f.host);const before=fs.statSync(old.tombstone),c=client(f.host);
+  try{assert.equal((await c.request()).state,'ready_started');assert.equal(f.starts().length,1);assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);assert.equal(fs.statSync(old.tombstone).mtimeMs,before.mtimeMs);assert.equal(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).length,32);}
+  finally{await c.close();await f.cleanup();}
+});
+test('compiled host keeps mismatched or full retirement history blocked without replacing the launch record',async()=>{
+  for(const mode of ['mismatch','partial','full']){
+    const f=await fixture(),old=await deadLaunch(f);
+    if(mode==='mismatch')fs.writeFileSync(old.tombstone,JSON.stringify({...old.value,pid:old.value.pid+1}));
+    if(mode==='partial')fs.writeFileSync(old.tombstone,old.raw.subarray(0,12));
+    if(mode==='full')for(let i=0;i<32;i++)fs.writeFileSync(path.join(f.host,`launch-retired-${crypto.randomUUID()}.json`),'{}');
+    secure(f.host);const files=fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).sort(),c=client(f.host);
+    try{assert.equal((await c.request()).code,'LAUNCH_RECONCILIATION_REQUIRED');assert.deepEqual(f.starts(),[]);assert.deepEqual(fs.readFileSync(path.join(f.host,'launch-state.json')),old.raw);assert.deepEqual(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).sort(),files);}
+    finally{await c.close();await f.cleanup();}
+  }
+});
+test('compiled host refuses recent, future-created, reversed, instance-bound, pending and present original PID identities',async()=>{
+  for(const edit of [{requestedAt:new Date(Date.now()-1000).toISOString(),createdAt:new Date(Date.now()-500).toISOString().replace('Z','000Z')},
+    {createdAt:new Date(Date.now()+3600000).toISOString().replace('Z','000Z')},{createdAt:new Date(Date.now()-120000).toISOString().replace('Z','000Z')},
+    {instanceId:crypto.randomUUID()},{state:'pending',pid:null,createdAt:null},{pid:process.pid},{pid:'UNKNOWN'}]){
+    const f=await fixture(),old=await deadLaunch(f,edit),c=client(f.host);
+    try{assert.equal((await c.request()).code,'LAUNCH_RECONCILIATION_REQUIRED');assert.deepEqual(f.starts(),[]);assert.deepEqual(fs.readFileSync(path.join(f.host,'launch-state.json')),old.raw);assert.equal(fs.existsSync(old.tombstone),false);}
+    finally{await c.close();await f.cleanup();}
+  }
+});
+test('compiled host recovery age excludes the exact 20000 millisecond boundary',()=>{
+  const result=powershell(`$assembly=[Reflection.Assembly]::LoadFile(${psQuote(BINARY)});$method=$assembly.GetType('CompanionHost').GetMethod('ExpiredUnboundLaunch',[Reflection.BindingFlags]'NonPublic,Static');$launch=[Collections.Generic.Dictionary[string,object]]::new();$launch.Add('state','created');$launch.Add('instanceId',$null);$launch.Add('requestedAt','2026-11-27T09:00:00.000Z');$launch.Add('createdAt','2026-11-27T09:00:00.001000Z');$at=[DateTime]::Parse('2026-11-27T09:00:00.000Z').ToUniversalTime();$values=@(19999,20000,20001|ForEach-Object{$method.Invoke($null,@($launch,$at.AddMilliseconds($_)))});ConvertTo-Json -Compress -InputObject $values`);
+  assert.deepEqual(JSON.parse(result),[false,false,true]);
+});
+test('compiled host dead launch cannot retire through a foreign listener',async()=>{
+  const f=await fixture(),old=await deadLaunch(f),server=http.createServer((q,r)=>r.end('{}'));await new Promise(resolve=>server.listen(f.port,'127.0.0.1',resolve));const c=client(f.host);
+  try{const reply=await c.request();assert.equal(reply.state,'blocked');assert.ok(['LAUNCH_RECONCILIATION_REQUIRED','PORT_OWNER_UNVERIFIED'].includes(reply.code));assert.equal(server.listening,true);assert.deepEqual(f.starts(),[]);assert.deepEqual(fs.readFileSync(path.join(f.host,'launch-state.json')),old.raw);assert.equal(fs.existsSync(old.tombstone),false);}
+  finally{await c.close();await new Promise(resolve=>server.close(resolve));await f.cleanup();}
+});
+test('compiled recovered launch still requires all four stopped flags and never duplicates the replacement',async()=>{
+  const f=await fixture({active:true}),old=await deadLaunch(f),c=client(f.host);
+  try{assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal((await c.request()).code,'NEW_COMPANION_NOT_STOPPED');assert.equal(f.starts().length,1);assert.deepEqual(fs.readFileSync(old.tombstone),old.raw);const current=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));assert.equal(current.state,'created');assert.equal(typeof current.instanceId,'string');assert.equal(fs.readdirSync(f.host).filter(n=>n.startsWith('launch-retired-')).length,1);}
+  finally{await c.close();await f.cleanup();}
 });
 test('installer NoApply precedes every mutation and grants only the fixed Edge per-user host',()=>{
   const script=fs.readFileSync(path.join(ROOT,'scripts/install-companion-host.ps1'),'utf8').replace(/\r\n/g,'\n'),guard=script.indexOf('if (-not $Apply)'),firstWrite=script.indexOf('[IO.Directory]::CreateDirectory'),registrationCheck=script.search(/^Confirm-HostRegistration$/m);assert.ok(guard>0&&firstWrite>guard);assert.match(script.slice(guard,firstWrite),/return/);assert.match(script,/RegistryHive\]::CurrentUser/);assert.match(script,/RegistryView\]::Registry32, \[Microsoft\.Win32\.RegistryView\]::Registry64/);assert.match(script,/\$registryBase\.CreateSubKey\(\$registryPath\)/);assert.ok(registrationCheck>0&&registrationCheck<guard);assert.doesNotMatch(script,/LocalMachine|HKEY_LOCAL_MACHINE|Start-Process|Invoke-Expression|RunAs|schtasks|Register-ScheduledTask/);assert.match(script,/SetAccessRuleProtection\(\$true, \$false\)/);assert.match(script,/allowed_origins = @\("chrome-extension:\/\/\$ExtensionId\/"\)/);assert.match(script,/port = 8765/);
