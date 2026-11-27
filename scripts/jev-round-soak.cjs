@@ -12,6 +12,9 @@ const date=value=>typeof value==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.
 const integer=value=>Number.isSafeInteger(value)&&value>=0?value:null;
 const choice=(value,values)=>values.includes(value)?value:null;
 const bool=value=>typeof value==='boolean'?value:null;
+const FAILURE_CODES=['provider_authentication_required','provider_payment_required','provider_access_denied','provider_request_rejected',
+  'provider_rate_limited','provider_server_unavailable','provider_network_unavailable','provider_timeout','provider_response_invalid',
+  'archive_append_failed','forecast_processing_failed'];
 const roundKey=value=>typeof value==='string'&&value.length<400&&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+\|[\d:T.Z-]+\|[\d:T.Z-]+\|[\d,.]+$/.test(value)?value:null;
 const fresh=(value,now)=>Number.isFinite(time(value))&&now>=time(value)&&now-time(value)<Observer.FRESH_MS;
 
@@ -26,11 +29,14 @@ function plan(startAt,intervalSeconds=5,anchorStart=Math.floor(startAt/Q)*Q){
     rounds:Array.from({length:TARGET_CYCLES},(_,index)=>({start:first+index*Q,end:first+(index+1)*Q}))};
 }
 function providerFrame(value,before,after,error=null){
-  const p=value||{},s=p.analysisSession,f=p.lastForecast;
+  const p=value||{},s=p.analysisSession,f=p.lastForecast,e=p.lastError;
   return {receivedAtBefore:iso(before),receivedAtAfter:iso(after),error:choice(error,
     ['http_error','request_failed','invalid_json','response_too_large','clock_reversed','sample_timeout']),
     configured:bool(p.configured),running:bool(p.running),requestInFlight:bool(p.requestInFlight),
-    state:choice(p.state,['running','requesting','waiting_for_current_data','configured_stopped','not_connected','safety_paused','provider_unavailable']),
+    state:choice(p.state,['running','requesting','waiting_for_current_data','configured_stopped','not_connected','safety_paused','provider_unavailable','provider_blocked','provider_backoff']),
+    lastError:e&&typeof e==='object'&&!Array.isArray(e)?{code:choice(e.code,FAILURE_CODES),firstAt:date(e.firstAt),at:date(e.at),
+      consecutiveFailures:integer(e.consecutiveFailures)>0?e.consecutiveFailures:null,
+      recovery:choice(e.recovery,['manual','retry','cooldown']),retryAt:date(e.retryAt)}:null,retryAt:date(p.retryAt),
     intervalSeconds:integer(p.settings?.intervalSeconds),roundLimit:integer(p.settings?.roundLimit),
     safety:{state:choice(p.safety?.state,['healthy','syncing','paused','stopped']),ready:bool(p.safety?.ready),boundaryGrace:bool(p.safety?.boundaryGrace)},
     analysisSession:s?{phase:choice(s.phase,['idle','waiting','active','completed']),anchorStart:date(s.anchorStart),

@@ -170,6 +170,49 @@ test('unexpected provider stop, safety pause, disconnect and stale forecasts fai
     ['forecast_stall',v=>{v.provider.lastForecast=null;}],
   ]){const result=final(changeAt(180000,edit));assert.equal(result.pass,false);assert.ok(result.failureCounts[code],code);}
 });
+
+test('provider failure states preserve only supported public failure diagnostics',()=>{
+  const now=TARGET.first+180000,marker='PRIVATE_FAILURE_CANARY';
+  for(const [state,recovery,code]of [
+    ['provider_blocked','manual','provider_authentication_required'],
+    ['provider_backoff','retry','provider_rate_limited'],
+    ['provider_backoff','cooldown','provider_timeout'],
+  ]){
+    const input=publicInput(now).provider,retryAt=recovery==='manual'?null:iso(now+30000);
+    const expected={code,firstAt:iso(now-30000),at:iso(now-1000),consecutiveFailures:2,recovery,retryAt};
+    Object.assign(input,{state,lastError:{...expected,message:marker,response:marker,headers:marker,key:marker,positions:marker},retryAt,extra:marker});
+    const value=providerFrame(input,now-5,now);
+    assert.equal(value.state,state);assert.deepEqual(value.lastError,expected);assert.equal(value.retryAt,retryAt);
+    assert.equal(JSON.stringify(value).includes(marker),false);
+    assert.deepEqual(Object.keys(value.lastError).sort(),['at','code','consecutiveFailures','firstAt','recovery','retryAt']);
+  }
+  const input=publicInput(now).provider;
+  input.state=marker;input.retryAt=marker;input.lastError={code:marker,firstAt:marker,at:marker,consecutiveFailures:marker,recovery:marker,retryAt:marker};
+  const value=providerFrame(input,now-5,now);
+  assert.equal(value.state,null);assert.equal(value.retryAt,null);
+  assert.deepEqual(value.lastError,{code:null,firstAt:null,at:null,consecutiveFailures:null,recovery:null,retryAt:null});
+  assert.equal(JSON.stringify(value).includes(marker),false);
+  assert.equal(providerFrame({},now-5,now).lastError,null);
+  assert.equal(providerFrame({},now-5,now).state,null);
+});
+
+test('provider failure states cannot verify an active round or countdown completion',()=>{
+  for(const state of ['provider_blocked','provider_backoff']){
+    const active=final(changeAt(180000,v=>{v.provider.state=state;v.snapshot.providerState=state;}));
+    assert.equal(active.pass,false);assert.ok(active.failureCounts.unexpected_provider_stop);assert.equal(active.rounds[0].pass,false);
+    const completion=ROWS.map(value=>{
+      const at=Date.parse(value.receivedAtAfter);return at<TARGET.deadline?value:row(at,v=>{
+        v.provider.state=state;v.snapshot.providerState=state;
+      });
+    });
+    const result=final(completion);
+    assert.equal(result.pass,false);assert.equal(result.complete,false);assert.ok(result.failureCounts.completion_not_confirmed);
+  }
+  for(const state of [undefined,'UNKNOWN_PROVIDER_STATE']){
+    const result=final(changeAt(180000,v=>{if(state===undefined)delete v.provider.state;else v.provider.state=state;}));
+    assert.equal(result.pass,false);assert.ok(result.failureCounts.unexpected_provider_stop);
+  }
+});
 test('completion only accepts deadline stop and no call-count increase across or after that deadline',()=>{
   const rows=ROWS.map(value=>{
     const at=Date.parse(value.receivedAtAfter);return at<TARGET.deadline?value:row(at,v=>{v.provider.calls++;});
