@@ -1485,6 +1485,66 @@ test('both companion book quotes display their verified source and retain observ
   assert.match(f.elements.get('comparisonStatus').textContent,/estimated original scenario value/);
 });
 
+test('current candidate limit follows eligible YES and NO quotes while original forecast targets stay historical',async()=>{
+  for(const [side,original,initial,moves]of [['YES',42,40,[36,48]],['NO',57,55,[50,65]]]){
+    const fixture=candidateFixture(side),commitGate=deferred(),prefix=side.toLowerCase();
+    const forecast=JSON.stringify(fixture.providerStatus.lastForecast);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate,
+      workflowStatus:{limits:{minRating:1}}});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
+    assert.equal(f.elements.get(prefix+'Recommended').textContent,initial+'¢');
+    assert.equal(f.elements.get('proposalLimit').textContent,initial+'¢');
+    const historical=f.elements.get(prefix+'HistoricalLimits').textContent;
+    assert.match(historical,new RegExp('preferred '+original+'¢'));
+    for(const [index,bid]of moves.entries()){
+      const now=fixture.now+(index+1)*1000,at=new Date(now).toISOString();
+      const current=PublicRecords.sanitizeObservation(pairedObservation({...fixture.state.observation,observedAt:at,
+        pairs:fixture.state.observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side===side?{bid,ask:bid+2}:{})}))}));
+      f.setNow(now);f.updatePrivate(privateFixture({now,state:{observation:current}}));
+      await f.setStorage({observation:current,spot:spotObservation(at)});f.render();await f.flush();await f.click('checkTicket');
+      assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
+      assert.equal(f.elements.get('proposalLimit').textContent,bid+'¢');
+      assert.equal(f.elements.get(prefix+'Recommended').textContent,bid+'¢');
+      assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+      assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
+    }
+    const chosen=f.click(prefix+'SelectBUY');await f.flush();
+    const prepared=f.panelMessages.filter(message=>message.type==='privateTicket'&&message.event==='PREPARE');
+    assert.equal(prepared.length,1);assert.equal(prepared[0].proposal.side,side);
+    const final=moves.at(-1);
+    assert.equal(prepared[0].proposal.limits.recommendedCents,final);assert.equal(prepared[0].proposal.quantity,1);
+    assert.equal(f.elements.get('proposalLimit').textContent,final+'¢');
+    assert.equal(f.elements.get(prefix+'Recommended').textContent,final+'¢');
+    assert.match(f.elements.get('manualReviewTerms').textContent,new RegExp('BUY '+side+' · 1 contracts'));
+    assert.match(f.elements.get('manualReviewTerms').textContent,new RegExp('Limit \\$0\\.'+final+' · Fees \\$0\\.02'));
+    assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
+    assert.equal(JSON.stringify(fixture.providerStatus.lastForecast),forecast);
+    commitGate.resolve();await chosen;
+    assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
+    assert.equal(f.panelMessages.filter(message=>message.event==='COMMIT').length,1);
+  }
+});
+
+test('current candidate limit clears when no entry is eligible and stale or unknown private data cannot prepare',async()=>{
+  for(const reason of ['unaffordable','stale','private-unknown']){
+    const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('proposalLimit').textContent,'40¢');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    if(reason==='unaffordable')await f.setStorage({observation:{...fixture.state.observation,
+      pairs:fixture.state.observation.pairs.map(pair=>({...pair,bid:98,ask:99}))}});
+    if(reason==='stale')f.setNow(fixture.now+5000);
+    if(reason==='private-unknown'){f.updatePrivate({...snapshot,position:{state:'unknown'},orders:{state:'unknown'}});await f.click('checkTicket');}
+    f.render();await f.flush();
+    assert.equal(f.elements.get('proposalLimit').textContent,'—',reason);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true,reason);
+    await f.click('yesSelectBUY');
+    assert.equal(f.panelMessages.some(message=>['PREPARE','COMMIT'].includes(message.event)),false,reason);
+  }
+});
+
 test('manual card choice prepares and submits exactly once, never from render or refresh',async()=>{
   const fixture=candidateFixture('YES'),commitGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate});
