@@ -30,23 +30,29 @@ const PORT = 8765;
 const MAX_BODY = 8192;
 const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book','/public-settlement','/research/study'];
 const researchHash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const sourceHash=files=>researchHash(files.map(file=>[file,fs.readFileSync(path.resolve(__dirname,file),'utf8')]));
+const sourceBytes=new Map();
+const readSource=file=>{const absolute=path.resolve(__dirname,file);if(!sourceBytes.has(absolute))sourceBytes.set(absolute,fs.readFileSync(absolute));return sourceBytes.get(absolute);};
+const sourceHash=files=>researchHash(files.map(file=>[file,readSource(file).toString('utf8')]));
 // Deliberately conservative public implementation identity, captured once at load.
 // These are repository code/dependency files, never credential backing stores,
 // environment files, runtime state, logs or agent instructions.
-const RESEARCH_RUNTIME=sourceHash([
+const RUNTIME_FILES=[
   'server.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
   'forecast.cjs','market-context.cjs','context-budget.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
   'public-settlement.cjs','public-book.cjs','public-btc.cjs','legend-public.cjs','observer-transport.cjs','safety-supervisor.cjs',
   'screenshot.cjs','log-store.cjs','incident-store.cjs','repair-dispatcher.cjs','credential-store.cjs','codex-usage.cjs','jev.cjs',
-  '../extension/acquisition.js','../extension/auto-policy.js','../extension/auto-session.js','../extension/background.js',
+  '../extension/acquisition.js','../extension/auto-policy.js','../extension/auto-session.js','../extension/background.js','../extension/companion-startup.js',
   '../extension/capture-background.js','../extension/capture-region.js','../extension/collector-policy.js','../extension/content.js',
   '../extension/estimate.js','../extension/export-data.js','../extension/live-sync.js','../extension/market.js','../extension/order-controller.js',
   '../extension/order-sizing.js','../extension/popup.js','../extension/proposals.js','../extension/public-quote-bridge.js',
   '../extension/public-quote-feed.js','../extension/public-quote-main.js','../extension/public-records.js','../extension/research-review.js',
   '../extension/public-settlement-proof.js',
   '../extension/settings.js','../extension/ticket.js','../extension/workflow-session.js','../package.json','../package-lock.json',
-]);
+];
+const RESEARCH_RUNTIME=sourceHash(RUNTIME_FILES);
+const BOOTSTRAP_SOURCE_FILES=Object.freeze(RUNTIME_FILES.map(file=>path.relative(path.dirname(__dirname),path.resolve(__dirname,file)).replace(/\\/g,'/')).sort());
+const BOOTSTRAP_SOURCE_HASH=crypto.createHash('sha256').update(BOOTSTRAP_SOURCE_FILES.map(file=>file+' '+crypto.createHash('sha256')
+  .update(readSource(path.resolve(__dirname,'..',file))).digest('hex')+'\n').join(''),'utf8').digest('hex');
 const RESEARCH_CODE=Object.freeze(Object.fromEntries(['rule','input','cost','regime'].map(role=>[role,researchHash([role,RESEARCH_RUNTIME])])));
 
 function recordedExport(logFile, now) {
@@ -64,6 +70,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
   shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
+  const bootstrapInstanceId=crypto.randomUUID();
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
   const signals = new Set();
@@ -228,6 +235,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       res.end(JSON.stringify(body));
     };
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.method==='GET'&&req.url==='/bootstrap/status'&&(!req.headers.origin||req.headers.origin===origin)){
+      const value=provider.status();
+      return reply(200,{version:1,instanceId:bootstrapInstanceId,pid:process.pid,sourceHash:BOOTSTRAP_SOURCE_HASH,buildVersion:BUILD_VERSION,ready:true,
+        provider:Object.fromEntries(['running','requestInFlight','analysisResumePending','forecastRefreshPending'].map(key=>[key,typeof value[key]==='boolean'?value[key]:null]))});
+    }
     if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
       &&(!req.headers.origin||req.headers.origin===origin)){
       try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,
@@ -444,4 +456,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = {sanitize, parseDecision, createServer, snapshot, resolveLogFile, recordedExport};
+module.exports = {sanitize, parseDecision, createServer, snapshot, resolveLogFile, recordedExport,BOOTSTRAP_SOURCE_FILES,BOOTSTRAP_SOURCE_HASH};

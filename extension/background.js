@@ -1,5 +1,10 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js','companion-startup.js');
+const companionStartup=globalThis.CompanionStartup?.create({chrome,onChange:()=>publishCompanionStartup(),onReady:()=>connectObserver(),onUnavailable:()=>{void ensureCompanion({refresh:true});}});
+function publishCompanionStartup(){if(companionStartup)void chrome.storage.local.set({companionStartup:companionStartup.status()}).catch(()=>{});}
+async function ensureCompanion(options={}){if(!companionStartup)return null;const task=companionStartup.ensure(options);publishCompanionStartup();const value=await task;publishCompanionStartup();return value;}
+const companionReady=()=>!companionStartup||['ready_started','ready_preserved'].includes(companionStartup.status().state);
+chrome.runtime.onStartup?.addListener(()=>{void ensureCompanion();});
 chrome.runtime.onInstalled?.addListener(()=>{
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
@@ -843,6 +848,7 @@ async function collectPairedTask(request,epoch){
   }
 }
 function connectObserver(){
+  if(!companionReady()){void ensureCompanion();return;}
   if(typeof WebSocket==='undefined'||!observerInstanceId||observerSocket&&observerSocket.readyState<2)return;
   const socket=new WebSocket('ws://127.0.0.1:8765/observer',['pmai-observer-v1','instance-'+observerInstanceId]);observerSocket=socket;
   const epoch=++connectionEpoch;connectionGeneration=null;lastSocketCycle=-1;
@@ -881,6 +887,7 @@ function connectObserver(){
       if(observerRunCanRecover)autoSession.pauseRecovery();else autoSession.disarm('observer_disconnected');
     }
     void chrome.storage.local.set({collectorReadyCommandId:null,jevRunning:false,observerConnection:{status:'disconnected',at:new Date().toISOString()}}).catch(()=>{});
+    void ensureCompanion({refresh:true});
   };
   socket.onerror=()=>socket.close();
 }
@@ -975,6 +982,14 @@ function requestPrivate(message){
 
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&['COMPANION_STATUS','COMPANION_ENSURE'].includes(message.type)){
+    if(Object.keys(message).some(key=>!['type','retry'].includes(key))||message.retry!==undefined&&typeof message.retry!=='boolean'){
+      reply({state:'blocked',code:'HOST_PROTOCOL_REJECTED'});return false;
+    }
+    if(message.type==='COMPANION_STATUS'){reply(companionStartup?.status()||{state:'unavailable',code:'HOST_TRANSPORT_UNAVAILABLE'});return false;}
+    ensureCompanion({retry:message.retry===true}).then(reply,()=>reply({state:'blocked',code:'HOST_TRANSPORT_UNAVAILABLE'}));return true;
+  }
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['RESEARCH_ENTRY_STATUS','RESEARCH_ENTRY_SET'].includes(message.type)){
     if(message.type==='RESEARCH_ENTRY_SET'){
       if(typeof message.roundKey!=='string'||!message.roundKey||!['none','filled','unknown'].includes(message.state)||typeof message.hold!=='boolean'){
@@ -986,6 +1001,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
+    if(message.type==='WORKFLOW_START'&&!companionReady()){
+      void ensureCompanion();reply({status:'companion_not_ready',dependency:companionStartup.status()});return false;
+    }
     if(message.type==='WORKFLOW_STOP'||message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
     const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?workflow.start(message)
       :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
@@ -1002,6 +1020,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if(message.type==='AUTO_DISARM'){revokeSettlementAuthority();autoSession?.disarm('user_disarmed');reply(automaticStatus());return false;}
     (async()=>{
       if(!autoSession)return automaticStatus();
+      if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
       if(message.type==='AUTO_ARM'){revokeSettlementAuthority();await autoSession.arm(message.limits);}
       else if(!['armed','submitting'].includes(autoSession.status().state)
         &&(Date.now()-automaticReadAt>=1000||Date.now()<automaticReadAt))await automaticContext(true);

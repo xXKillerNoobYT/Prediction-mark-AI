@@ -3,7 +3,7 @@
   "name": "BTC Market Observer",
   "version": "0.0.6",
   "description": "BTC observations, position actions, quantity presets and explicitly armed automatic sessions with issue pauses.",
-  "permissions": ["storage", "sidePanel", "activeTab", "alarms"],
+  "permissions": ["storage", "sidePanel", "activeTab", "alarms", "nativeMessaging"],
   "minimum_chrome_version": "120",
   "host_permissions": ["https://robinhood.com/*", "http://127.0.0.1:8765/*"],
   "background": {"service_worker": "background.js"},

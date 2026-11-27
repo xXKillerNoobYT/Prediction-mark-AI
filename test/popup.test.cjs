@@ -354,7 +354,7 @@ test('actual popup fallback download labels last twenty snapshots only', async (
   assert.equal(metadata.snapshotLimit, 20);
   assert.match(f.elements.get('exportStatus').textContent, /not a full session/);
   const manifest = JSON.parse(fs.readFileSync(require.resolve('../extension/manifest.json'), 'utf8'));
-  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab', 'alarms']);
+  assert.deepEqual(manifest.permissions, ['storage', 'sidePanel', 'activeTab', 'alarms', 'nativeMessaging']);
 });
 
 test('saved Recording is a last-write report when current companion fetch fails', async () => {
