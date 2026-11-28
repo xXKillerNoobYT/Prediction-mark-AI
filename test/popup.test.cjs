@@ -73,6 +73,9 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
+        if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
+          return message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh();
+        }
         if(message.type==='RESEARCH_ENTRY_STATUS'){
           const epoch=entryEpoch,entry=structuredClone(options.entryStatus||{state:'none',hold:false});
           if(options.entryGate)await options.entryGate.promise;return entryView(epoch,entry,!entryPending);
@@ -2841,4 +2844,82 @@ test('P1-R1 contradictory or malformed running acknowledgements cannot become St
   assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);await f.click('yesSelectBUY');
   assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+});
+
+test('S3 a real pending Stop reply preserves prior Auto identity and the selected Manual countdown',async()=>{
+  const {create,defaults}=require('../extension/workflow-session.js');
+  const fixture=candidateFixture('YES'),controls=[];let pauseReady=false;
+  const provider={configured:true,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,
+    state:'configured_stopped',settings:{intervalSeconds:30},safety:{ready:true},
+    analysisSession:{phase:'active',anchorStart:'2026-11-14T23:30:00.000Z',deadline:'2026-11-15T00:45:00.000Z',limit:5}};
+  const workflow=create({now:()=>fixture.now,ensureObservations:async()=>{},pauseActions:async()=>pauseReady,
+    readProvider:async()=>structuredClone(provider),configureProvider:async settings=>{provider.settings=settings;},
+    controlProvider:async command=>{controls.push(command);provider.running=command.action==='start';return structuredClone(provider);},
+    automatic:{status:()=>({state:'disarmed',recoveryPending:false}),disarm:()=>{}}});
+  assert.equal((await workflow.start({mode:'auto',cycleLimit:5,limits:{...defaults}})).stopPending,true);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowSession:workflow,
+    state:{...fixture.state,workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}}});
+  await f.click('workflowManual');await f.click('workflowCountdown');
+  const preferences=JSON.stringify(f.state.workflowPreferences),before=f.changes.length;
+  assert.equal(f.elements.get('workflowStart').textContent,'Start Manual');await f.click('workflowStart');
+  assert.equal(f.elements.get('workflowControlResult').textContent,'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]');
+  assert.equal(f.elements.get('workflowStatus').textContent,'paused · stop unconfirmed');
+  assert.equal(workflow.status().mode,'auto');assert.equal(workflow.status().stopPending,true);assert.equal(workflow.status().deadline,null);
+  assert.equal(JSON.stringify(f.state.workflowPreferences),preferences);assert.equal(f.changes.slice(before).some(v=>v.workflowPreferences),false);
+  const request=f.panelMessages.find(v=>v.type==='WORKFLOW_START');assert.equal(request.mode,'manual');assert.equal(request.cycleLimit,5);
+  assert.equal(f.elements.get('workflowStart').textContent,'Start Manual');assert.equal(f.elements.get('workflowStop').disabled,false);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
+  assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
+  assert.equal(controls.filter(v=>v.action==='start').length,0);
+  pauseReady=true;await f.click('workflowStop');
+  assert.equal(f.elements.get('workflowControlResult').textContent,'Run stopped. Already submitted orders still need reconciliation.');
+  assert.equal(controls.filter(v=>v.action==='start').length,0);await f.click('workflowStart');
+  assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');assert.equal(workflow.status().mode,'manual');
+  assert.equal(controls.filter(v=>v.action==='start').length,1);assert.equal(workflow.status().automatic.state,'disarmed');
+});
+
+test('S3 a same-mode pending Stop retains prior countdown without saving or granting entry authority',async()=>{
+  const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    workflowStatus:{state:'stopped'},state:{...fixture.state,workflowPreferences:{mode:'manual',cycleLimit:5,countdownCycles:5}},
+    workflowStartResult:{state:'paused',mode:'manual',reason:'stop_unconfirmed',stopPending:true,recoveryPending:false,cycleLimit:2,remainingCycles:1}});
+  const preferences=JSON.stringify(f.state.workflowPreferences),before=f.changes.length;await f.click('workflowStart');
+  assert.equal(f.elements.get('workflowControlResult').textContent,'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]');
+  assert.equal(f.elements.get('workflowStatus').textContent,'paused · stop unconfirmed');assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');
+  assert.equal(JSON.stringify(f.state.workflowPreferences),preferences);assert.equal(f.changes.slice(before).some(v=>v.workflowPreferences),false);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
+  assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
+});
+
+test('S3 malformed or contradictory pending Stop receipts stay unconfirmed and cannot enable actions',async()=>{
+  const invalid=[{state:'running'},{state:'stopped'},...[undefined,null,'false',false].map(stopPending=>({stopPending})),
+    ...[undefined,null,'false',true].map(recoveryPending=>({recoveryPending})),
+    ...[undefined,null,'workflow_start_failed'].map(reason=>({reason})),{mode:null},{mode:'AUTO'},
+    {cycleLimit:'5'},{cycleLimit:21},{cycleLimit:-1},{cycleLimit:0,remainingCycles:0},{remainingCycles:'1'},{remainingCycles:6},{remainingCycles:-1}];
+  for(const acknowledgement of invalid){
+    const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{state:'stopped'},
+      state:{...fixture.state,workflowPreferences:{mode:'manual',cycleLimit:5,countdownCycles:5}},
+      workflowStartResult:{state:'paused',mode:'manual',cycleLimit:5,remainingCycles:5,reason:'stop_unconfirmed',stopPending:true,recoveryPending:false,...acknowledgement}});
+    const before=f.changes.length;await f.click('workflowStart');
+    assert.equal(f.elements.get('workflowControlResult').textContent,'Start outcome unconfirmed. Use Stop and refresh before trying again.',JSON.stringify(acknowledgement));
+    assert.equal(f.elements.get('workflowStatus').textContent,'Run status unverified');assert.equal(f.changes.slice(before).some(v=>v.workflowPreferences),false);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
+    assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
+  }
+  for(const automaticStatus of [{state:'armed'},{state:'submitting'},{state:undefined},{state:'disarmed',recoveryPending:true},{state:'disarmed',recoveryPending:'false'}]){
+    const f=await harness({panel:true,automaticStatus,workflowStartResult:{state:'paused',reason:'stop_unconfirmed',stopPending:true,recoveryPending:false}});
+    await f.click('workflowStart');assert.equal(f.elements.get('workflowControlResult').textContent,'Start outcome unconfirmed. Use Stop and refresh before trying again.');
+    assert.equal(f.elements.get('workflowStatus').textContent,'Run status unverified');assert.equal(f.changes.some(v=>v.workflowPreferences),false);
+  }
+});
+
+test('S3 a newer Stop or disconnect wins over a late pending Stop Start reply',async()=>{
+  for(const control of ['workflowStop','disconnectJev']){
+    const fixture=candidateFixture('YES'),gate=deferred(),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{state:'stopped'},
+      workflowStartGate:gate,workflowStartResult:{state:'paused',mode:'auto',reason:'stop_unconfirmed',stopPending:true,recoveryPending:false}});
+    const starting=f.click('workflowStart');await f.flush();await f.click(control);
+    const result=f.elements.get('workflowControlResult').textContent;gate.resolve();await starting;
+    assert.equal(f.elements.get('workflowControlResult').textContent,result);assert.doesNotMatch(result,/Stop acknowledgement pending/);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(v=>v.type==='WORKFLOW_START').length,1);
+    assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
+  }
 });
