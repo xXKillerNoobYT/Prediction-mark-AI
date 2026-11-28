@@ -1612,6 +1612,55 @@ function ownedBookFixture(f,snapshot){return {schema:'app-owned-entry/v1',scope:
   activeRun:{closedAt:null,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:require('../extension/order-sizing.js').fingerprint(f.state.orderSizing)},
   currentRound:{roundKey:snapshot.binding.roundKey,contractFingerprint:snapshot.binding.contractFingerprint,initialBuyBlockedReason:null,ownPosition:{state:'none'},
     ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0,items:[]}},priorOwnedRounds:[]};}
+test('P1 null-context rejects incomplete matching identities without manufacturing an app context',()=>{
+  const Proposals=require('../extension/proposals.js'),f=candidateFixture('YES'),snapshot=privateFixture(f),book=ownedBookFixture(f,snapshot);
+  assert.equal(Proposals.appContext({snapshot,executionBook:book},f.now).scope,'app-owned-entry');
+  const cases=[
+    [null,{}],[undefined,{}],[[],{}],[{},{}],[{roundKey:'round'},{roundKey:'round'}],
+    [{contractFingerprint:'contract'},{contractFingerprint:'contract'}],
+    [{roundKey:'',contractFingerprint:''},{roundKey:'',contractFingerprint:''}],
+    [{roundKey:'  ',contractFingerprint:'  '},{roundKey:'  ',contractFingerprint:'  '}],
+    [{roundKey:2,contractFingerprint:3},{roundKey:2,contractFingerprint:3}],
+    [Object.assign([],{...book.currentRound}),snapshot.binding],[book.currentRound,Object.assign([],{...snapshot.binding})],
+  ];
+  for(const [currentRound,binding]of cases)assert.equal(Proposals.appContext({snapshot:{...snapshot,binding},executionBook:{...book,currentRound}},f.now),null);
+  for(const change of [{validatedAt:f.now-5000},{validatedAt:f.now+1},{currentRound:{...book.currentRound,roundKey:'other'}},
+    {currentRound:{...book.currentRound,contractFingerprint:'other'}}])assert.equal(Proposals.appContext({snapshot,executionBook:{...book,...change}},f.now),null);
+});
+
+test('P1 null-context actual panel storage refresh stays responsive and recovers only on a complete fresh context',async()=>{
+  for(const side of ['YES','NO']){
+    const fixture=candidateFixture(side),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw),prefix=side.toLowerCase();
+    raw.position={state:'unknown'};raw.orders={state:'unknown'};
+    const fullBinding={...raw.binding},fullRound=structuredClone(book.currentRound);
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook:book},f=await harness(options);
+    await f.click('checkTicket');assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+    for(const fault of ['null','missing','array','partial','blank','stale','round','fingerprint']){
+      raw.binding={...fullBinding};book.currentRound=structuredClone(fullRound);book.validatedAt=fixture.now;
+      if(fault==='null'||fault==='missing'){book.currentRound=fault==='null'?null:undefined;delete raw.binding.roundKey;delete raw.binding.contractFingerprint;}
+      if(fault==='array')book.currentRound=Object.assign([],{...fullRound});
+      if(fault==='partial'){delete book.currentRound.contractFingerprint;delete raw.binding.contractFingerprint;}
+      if(fault==='blank'){book.currentRound.roundKey=raw.binding.roundKey=' ';book.currentRound.contractFingerprint=raw.binding.contractFingerprint=' ';}
+      if(fault==='stale')book.validatedAt=fixture.now-5000;
+      if(fault==='round')book.currentRound.roundKey='other';
+      if(fault==='fingerprint')book.currentRound.contractFingerprint='other';
+      await assert.doesNotReject(f.setStorage({spot:structuredClone(fixture.state.spot)}),fault);
+      assert.equal(f.elements.get('yesSelectBUY').disabled,true,fault);assert.equal(f.elements.get('noSelectBUY').disabled,true,fault);
+      await f.click(prefix+'SelectBUY');await f.flush();
+      assert.equal(f.panelMessages.some(message=>message.event==='PREPARE'||message.event==='COMMIT'),false,fault);
+      assert.match(f.elements.get(prefix+'FillState').textContent,/Fill blocked/);
+      f.render();await f.flush();assert.match(f.elements.get('provider').textContent,/Jev ~typesafe\/jev-latest running · key configured in companion RAM/);
+    }
+    raw.binding={...fullBinding};book.currentRound=structuredClone(fullRound);book.validatedAt=fixture.now;
+    await f.click('checkTicket');await f.setStorage({spot:structuredClone(fixture.state.spot)});f.render();await f.flush();
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);assert.match(f.elements.get(prefix+'FillState').textContent,/Fill eligible/);
+    assert.match(f.elements.get('provider').textContent,/Jev ~typesafe\/jev-latest running · key configured in companion RAM/);
+    assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'||message.type==='AUTO_ARM'),false);
+    await f.click(prefix+'SelectBUY');assert.equal(f.panelMessages.filter(message=>message.event==='PREPARE').length,1);
+    assert.equal(f.panelMessages.filter(message=>message.event==='COMMIT').length,1);
+    assert.equal(raw.position.state,'unknown');assert.equal(raw.orders.state,'unknown');
+  }
+});
 test('app entry uses separate own book and keeps a still-valid forecast actionable while its next request is in flight',async()=>{
   for(const side of ['YES','NO']){
     const fixture=candidateFixture(side),raw=privateFixture(fixture),executionBook=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
