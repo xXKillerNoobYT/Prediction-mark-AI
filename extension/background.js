@@ -896,10 +896,12 @@ if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnec
 connectObserver();
 
 function requestPrivate(message){
+  if(message.event==='READ'&&[...privateRequests].some(record=>['PAUSE','OFF'].includes(record.event)))
+    return Promise.resolve({status:{kind:'PAUSED',reason:'native_pause_pending'}});
   message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
   return new Promise(reply=>{
     const preparing=['PREPARE','PREPARE_CANCEL'].includes(message.event),manual=['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event),pausing=['PAUSE','OFF'].includes(message.event);
-    const record={commandId:message.commandId,tabId:null,entryAuthority:message.entryAuthority||message.proposal?.entryAuthority,
+    const record={event:message.event,commandId:message.commandId,tabId:null,terminal:false,entryAuthority:message.entryAuthority||message.proposal?.entryAuthority,
       entry:entryAction(message.proposal)&&['ARM','UPDATE','PREPARE'].includes(message.event)
         ||['ARM','UPDATE'].includes(message.event)&&message.proposal?.mode==='BUY',expiresAt:Math.min(Date.now()+(preparing?8000:manual||pausing?2000:1000),Number.isFinite(message.expiresAt)?message.expiresAt:Infinity)};
     if(['PAUSE','OFF','ARM','PREPARE','PREPARE_CANCEL'].includes(message.event))for(const pending of privateRequests){
@@ -907,6 +909,7 @@ function requestPrivate(message){
         void chrome.tabs.sendMessage(pending.tabId,{type:'privateTicket',event:'CANCEL',commandId:pending.commandId}).catch(()=>{});
     }
     privateRequests.add(record);
+    const publish=value=>{privateRequests.delete(record);reply(value);};
     async function cancel(){
       if(record.submissionReserved){
         const previous=privateRounds.get(record.roundKey);
@@ -919,8 +922,9 @@ function requestPrivate(message){
         return result?.status&&typeof result.status==='object'?{status:result.status,...(result.order?{order:result.order}:{})}:{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
       }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
     }
-    Promise.resolve().then(async()=>{
+    const routing=Promise.resolve().then(async()=>{
       const state=await chrome.storage.local.get(['eventTabId','enabled','observation']);
+      if(pausing&&record.terminal)return;
       const p=message.proposal;
       if(['ARM','UPDATE','PREPARE'].includes(message.event)&&p&&(p.mode==='BUY'&&['CLOSE','HOLD','CANCEL'].includes(p.action)||p.mode==='CLOSE'&&['BUY','BUY_MORE'].includes(p.action)))return entryPaused();
       if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
@@ -937,9 +941,10 @@ function requestPrivate(message){
         }
       }
       const tab=await chrome.tabs.get(state.eventTabId);
+      if(pausing&&record.terminal)return;
       if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||'')
         &&!(pausing&&/^https:\/\/robinhood\.com\/prediction-markets(?:[/?#]|$)/.test(tab.url||'')))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
-      if(Date.now()>=record.expiresAt)return cancel();
+      if(Date.now()>=record.expiresAt){if(pausing)throw Error('content_timeout');return cancel();}
       if(message.event==='COMMIT'){
         const publicState=await chrome.storage.local.get('observation'),prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.kind!=='REVIEW_READY'||prior.order.review?.id!==message.reviewId)return {order:unresolvedOrder(prior?.order)?prior.order:{kind:'PAUSED',reason:'review_not_current'}};
@@ -958,12 +963,16 @@ function requestPrivate(message){
       }
       if(record.entry&&!entryCurrent(record.entryAuthority,record.roundKey||state.observation?.roundKey))return entryPaused();
       const receiptTimeout=pausing?Math.max(0,record.expiresAt-Date.now()):preparing?8500:manual?2500:1500;
-      if(pausing&&receiptTimeout===0)return cancel();
+      if(pausing&&receiptTimeout===0)throw Error('content_timeout');
       record.dispatched=true;
-      return messageDeadline(chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
-        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt}),receiptTimeout);
-    }).catch(cancel).then(async value=>{
-      if(record.roleInvalidated)return reply(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
+      const response=chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
+        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt});
+      return pausing?response:messageDeadline(response,receiptTimeout);
+    });
+    const outcome=pausing?messageDeadline(routing,Math.max(0,record.expiresAt-Date.now())):routing;
+    outcome.catch(()=>{if(pausing)record.terminal=true;return cancel();}).then(async value=>{
+      if(pausing)record.terminal=true;
+      if(record.roleInvalidated)return publish(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
       const retained=retainPrivateReply(value,record.commandId,record.originalObservation);
       if(message.event==='PREPARE'&&record.entry&&record.dispatched&&retained?.order?.kind==='REVIEW_READY'){
         const prior=privateRounds.get(retained.snapshot?.binding?.roundKey);
@@ -975,7 +984,7 @@ function requestPrivate(message){
         void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
         void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});
       }
-      reply(retained);
+      publish(retained);
     }).finally(()=>privateRequests.delete(record));
   });
 }

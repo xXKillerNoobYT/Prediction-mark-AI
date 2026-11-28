@@ -4,9 +4,9 @@ const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
-  let tabReadHook=null,nativeReplyHook=null;
+  let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
   const state={enabled:true,jevRunning:true,safetyState:'healthy',eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observationBinding:{...binding,eventTabId:1},
@@ -35,7 +35,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     assert.ok(Proof.captureIdentity(state.observation,binding,T),'the fixture must supply real public original identity');
   }
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
-  const chrome={storage:{local:{async get(){return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
+  const chrome={storage:{local:{async get(keys){if(storageReadHook)await storageReadHook(keys);return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
     tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
       if(nativeReplyHook){const value=await nativeReplyHook(m);if(value!==undefined)return value;}
@@ -56,7 +56,8 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
   const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
-    verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,setTimeout,clearTimeout,console,
+    verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
+    setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
     Proposals:{build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
     fetch:async(url,options)=>{
@@ -93,12 +94,168 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       Object.assign(p,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(now),expiresAt:iso(now+15000)});},
     retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,fresh:()=>liveUsable=true,
     tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context),tabRead:fn=>tabReadHook=fn,nativeReply:fn=>nativeReplyHook=fn,
-    invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context)};
+    invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context),privateRequest:message=>context.requestPrivate(message),storageRead:fn=>storageReadHook=fn};
 }
 
 const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
 const cancelAck=()=>({status:{kind:'OFF',reason:'request_timeout',generation:3},order:{kind:'PAUSED',reason:'request_timeout'}});
 const runOptions=r=>({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:{...r.limits,roundLimit:3},requireStopped:true});
+
+const relayFlush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
+const relayGate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
+async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush();assert.ok(check(),'relay reached the controlled boundary');}
+async function pauseReadRig(){
+  let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];
+  const clock={setTimeout(fn,ms){const id=++serial;timers.set(id,{fn,at:elapsed+Math.max(0,ms)});return id;},clearTimeout:id=>timers.delete(id)};
+  const r=autoThree({timers:clock}),env={enabled:true,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
+    strengthThreshold:7,jevRunning:false,orderSizing:{},safetyState:'healthy'};
+  const snapshot={...r.account,ticket:{verified:false,stage:'ENTRY',quantity:null,limitCents:null}};
+  class Clock extends Date{constructor(...args){super(...(args.length?args:[T+elapsed]));}static now(){return T+elapsed;}}
+  const adapter={read:()=>structuredClone(snapshot),readAccount:()=>structuredClone(snapshot),write(){throw Error('unexpected native write');},isWriting:()=>false,owns:()=>false};
+  const chrome={storage:{local:{get(keys){if(keys.length===2)return Promise.resolve({enabled:false,intervalSeconds:1});
+    return holdReads?new Promise(resolve=>readGates.push(resolve)):Promise.resolve(structuredClone(env));}},onChanged:{addListener(){}}},
+    runtime:{id:'owned',onMessage:{addListener(fn){listener=fn;}},sendMessage(){throw Error('unexpected content request');}}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'),'utf8'),{chrome,Ticket:{create:()=>adapter},
+    LiveSync:{create:options=>require('../extension/live-sync.js').create({...options,now:Clock.now})},
+    OrderController:{create:options=>require('../extension/order-controller.js').create({...options,now:Clock.now})},Market,Date:Clock,URL,
+    document:{addEventListener(){},documentElement:{}},location:{origin:'https://robinhood.com',pathname:'/events/synthetic',search:''},
+    setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,fetch(){throw Error('network forbidden');}});
+  r.tabRead(async()=>{const gate=lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
+  r.storageRead(async keys=>{if(Array.isArray(keys)&&keys.join(',')==='eventTabId,enabled,observation'){const gate=storageGates.shift();if(gate){blockedStorage++;await gate.promise;}}});
+  r.nativeReply(async message=>{
+    if(message.event==='CANCEL'&&cancelReply)return cancelReply(message);
+    const value=await new Promise(resolve=>listener(message,{id:'owned'},reply=>{trace.push({event:message.event,sequence:message.commandId,at:elapsed,status:structuredClone(reply.status)});resolve(reply);}));
+    if(['PAUSE','OFF'].includes(message.event)){const gate=ackGates.shift();if(gate)await gate.promise;}
+    return value;
+  });
+  await relayFlush();
+  return {r,trace,get blockedLookups(){return blockedLookups;},get blockedStorage(){return blockedStorage;},holdLookup:gate=>lookupGates.push(gate),holdStorage:gate=>storageGates.push(gate),
+    holdAck:gate=>ackGates.push(gate),holdReads:value=>holdReads=value,cancelReply:value=>cancelReply=value,
+    releaseReads(){holdReads=false;for(const resolve of readGates.splice(0))resolve(structuredClone(env));},
+    async advance(ms){elapsed+=ms;r.advance(ms);for(const [id,timer]of [...timers])if(timer.at<=elapsed){timers.delete(id);timer.fn();}await relayFlush();},
+    request:event=>r.privateRequest({event,expiresAt:T+elapsed+2000}),start:mode=>r.invoke({...runOptions(r),mode})};
+}
+
+test('S3 relay later passive READ cannot overtake startup PAUSE at the actual tab lookup',async()=>{
+  for(const mode of ['manual','auto']){
+    const x=await pauseReadRig(),gate=relayGate();x.holdLookup(gate);const start=x.start(mode);await relayUntil(()=>x.blockedLookups===1);
+    x.holdReads(true);const before=x.r.events.length,retained=x.r.retained().length;let reply;const read=x.request('READ').then(value=>reply=value);await relayFlush();
+    assert.equal(reply?.status?.reason,'native_pause_pending');assert.equal(reply.status.kind,'PAUSED');assert.deepEqual(Object.keys(reply),['status']);
+    assert.equal(x.r.events.length,before);assert.equal(x.r.retained().length,retained);assert.equal(x.r.writes.length,0);
+    await x.advance(1500);assert.equal(x.r.events.some(value=>value.event==='CANCEL'),false);x.releaseReads();gate.resolve();await read;
+    const started=await start;assert.equal(started.state,'running');assert.equal(started.mode,mode);assert.equal(started.cycleLimit,3);assert.equal(started.remainingCycles,3);
+    assert.equal(x.r.writes.filter(value=>value.body.action==='start').length,1);assert.equal(x.r.events.some(value=>['PREPARE','COMMIT'].includes(value.event)),false);
+  }
+});
+
+test('S3 relay releases PAUSE and OFF before an immediate follow-up READ is published',async()=>{
+  for(const event of ['PAUSE','OFF']){
+    const x=await pauseReadRig(),paused=await x.request(event),read=await x.request('READ');
+    assert.ok(['OFF','PAUSED'].includes(paused.status.kind));assert.equal(read.snapshot.position.state,'none');assert.equal(read.snapshot.orders.state,'known');
+    assert.deepEqual(x.r.events.map(value=>value.event),[event,'READ']);assert.equal(x.r.events[1].commandId,x.r.events[0].commandId+1);
+  }
+});
+
+test('S3 relay all overlapping PAUSE and OFF records retain the read barrier independently',async()=>{
+  const x=await pauseReadRig(),first=relayGate(),second=relayGate();x.holdAck(first);const pause=x.request('PAUSE');await relayUntil(()=>x.trace.some(v=>v.event==='PAUSE'));
+  x.holdAck(second);const off=x.request('OFF');await relayUntil(()=>x.trace.some(v=>v.event==='OFF'));
+  let blocked;const read=x.request('READ').then(value=>blocked=value);await relayFlush();assert.equal(blocked?.status?.reason,'native_pause_pending');
+  first.resolve();await pause;assert.equal((await x.request('READ')).status.reason,'native_pause_pending');assert.equal(x.r.events.some(v=>v.event==='READ'),false);
+  second.resolve();await off;await read;const fresh=await x.request('READ');assert.equal(fresh.snapshot.orders.state,'known');assert.equal(x.r.events.filter(v=>v.event==='READ').length,1);
+});
+
+test('S3 relay older READ timeout cancellation remains below the accepted PAUSE sequence',async()=>{
+  const x=await pauseReadRig();x.holdReads(true);const read=x.request('READ');await relayUntil(()=>x.r.events.some(v=>v.event==='READ'));
+  const paused=await x.request('PAUSE');assert.equal(paused.status.reason,'user_pause');await x.advance(1500);const timedOut=await read;
+  assert.equal(timedOut.status.reason,'user_pause');const pause=x.r.events.find(v=>v.event==='PAUSE');assert.ok(x.r.events.filter(v=>v.event==='CANCEL').every(v=>v.commandId<pause.commandId));
+  x.releaseReads();await relayFlush();const current=await x.request('READ');assert.equal(current.snapshot.position.state,'none');
+});
+
+test('S3 relay role invalidation releases the barrier before its terminal response',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();x.holdAck(gate);const pause=x.request('PAUSE');await relayUntil(()=>x.trace.some(v=>v.event==='PAUSE'));
+  x.r.invalidateRole();gate.resolve();const invalidated=await pause;assert.equal(invalidated.status.reason,'observer_tab_changed');
+  const fresh=await x.request('READ');assert.equal(fresh.snapshot.orders.state,'known');assert.equal(x.r.events.filter(v=>v.event==='READ').length,1);
+});
+
+test('S3 relay failed and expired PAUSE records do not leave passive READs blocked',async()=>{
+  for(const failure of ['lookup','expired','unknown']){
+    const x=await pauseReadRig();let first=true;x.r.tabRead(async()=>{if(first){first=false;if(failure==='lookup')throw Error('synthetic lookup failure');if(failure==='expired')await x.advance(2000);}});
+    if(failure==='unknown')x.r.nativeReply(m=>m.event==='PAUSE'?{status:{kind:'UNKNOWN',reason:'synthetic_unconfirmed'}}:undefined);
+    const paused=await x.request('PAUSE');assert.notEqual(paused.status.reason,'user_pause');const fresh=await x.request('READ');
+    assert.notEqual(fresh.status.reason,'native_pause_pending');assert.equal(fresh.snapshot.orders.state,'known');
+  }
+});
+
+test('S3 relay explicit Stop supersedes a pending startup without a late restart',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();x.holdLookup(gate);const start=x.start('manual');await relayUntil(()=>x.blockedLookups===1);
+  const stopped=await x.r.invoke({type:'WORKFLOW_STOP'});assert.equal(stopped.state,'stopped');assert.equal(stopped.reason,'user_stopped');gate.resolve();
+  assert.equal((await start).state,'stopped');assert.equal(x.r.writes.some(v=>v.body.action==='start'),false);assert.equal(x.r.status().state,'disarmed');
+  assert.equal((await x.request('READ')).snapshot.orders.state,'known');
+});
+
+test('S3 relay temporary read blocking never confirms UNKNOWN or SUBMITTING native state',async()=>{
+  for(const kind of ['UNKNOWN','SUBMITTING']){
+    const r=autoThree(),gate=relayGate();r.pauseReply({status:{kind:'OFF',reason:'user_pause',generation:1},order:{kind,reason:'user_pause',paused:true}});
+    let first=true;r.tabRead(async()=>{if(first){first=false;await gate.promise;}});const start=r.invoke({...runOptions(r),mode:'manual'});await relayFlush();
+    let blocked;const read=r.privateRequest({event:'READ',expiresAt:T+2000}).then(v=>blocked=v);await relayFlush();assert.equal(blocked?.status?.reason,'native_pause_pending');gate.resolve();await read;
+    const failed=await start;assert.equal(failed.reason,'stop_unconfirmed');assert.equal(failed.stopPending,true);assert.equal(r.writes.some(v=>v.body.action==='start'),false);
+    assert.equal(r.status().state,'disarmed');
+  }
+});
+
+test('S3 relay late uncertain PAUSE cannot be hidden by a pending read barrier or rearm on clean reads',async()=>{
+  for(const kind of ['UNKNOWN','SUBMITTING']){
+    const r=autoThree();assert.equal((await r.invoke(runOptions(r))).state,'running');const gate=relayGate();let held=false;
+    r.nativeReply(async message=>{if(message.event==='PAUSE'){held=true;await gate.promise;return {status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind,reason:'synthetic_uncertainty'}};}});
+    r.readHook(()=>{throw Error('synthetic provider read');});assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).recoveryPending,true);r.readHook(null);await relayUntil(()=>held);
+    await r.tick();assert.equal(r.events.filter(v=>v.event==='COMMIT').length,0);gate.resolve();await relayFlush();
+    assert.equal(r.status().state,'paused');assert.equal(r.status().reason,'execution_uncertain');r.nativeReply(null);await r.tick();await r.invoke({type:'WORKFLOW_STATUS'});await r.tick();
+    assert.equal(r.status().state,'disarmed');assert.equal(r.events.filter(v=>v.event==='COMMIT').length,0);assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
+  }
+});
+
+test('S3 R1 expired PAUSE and OFF settle despite hung lookup or storage and cannot retain the read barrier',async()=>{
+  for(const event of ['PAUSE','OFF'])for(const boundary of ['lookup','storage']){
+    const x=await pauseReadRig(),gate=relayGate();let done=false;x[boundary==='lookup'?'holdLookup':'holdStorage'](gate);
+    const old=x.request(event).then(value=>{done=true;return value;});await relayUntil(()=>x[boundary==='lookup'?'blockedLookups':'blockedStorage']===1);
+    await x.advance(3000);assert.equal(done,true,event+' '+boundary+' must settle independently of lookup completion');await old;
+    const newer=await x.request('PAUSE');assert.equal(newer.status.reason,'user_pause');assert.equal((await x.request('READ')).snapshot.orders.state,'known');
+    await x.advance(30000);assert.equal((await x.request('READ')).snapshot.orders.state,'known');
+    const stopped=await x.r.invoke({type:'WORKFLOW_STOP'});assert.equal(stopped.state,'stopped');assert.equal(stopped.reason,'user_stopped');
+    const events=JSON.stringify(x.r.events),retained=JSON.stringify(x.r.retained());gate.resolve();await relayFlush();assert.equal(JSON.stringify(x.r.events),events);assert.equal(JSON.stringify(x.r.retained()),retained);
+    assert.equal(x.r.events.filter(v=>v.event===event).length,event==='PAUSE'?2:0);assert.equal(x.r.writes.some(v=>v.body.action==='start'),false);
+  }
+});
+
+test('S3 R1 complete PAUSE lifetime expires at its original exact deadline before dispatch',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();let done=false;x.holdLookup(gate);const old=x.request('PAUSE').then(value=>{done=true;return value;});await relayUntil(()=>x.blockedLookups===1);
+  await x.advance(1999);assert.equal(done,false);await x.advance(1);assert.equal(done,true);assert.equal((await old).status.reason,'request_timeout');
+  assert.equal(x.r.events.some(v=>v.event==='PAUSE'),false);assert.equal(x.r.events.filter(v=>v.event==='CANCEL').length,1);
+  const fresh=await x.request('READ');assert.equal(fresh.snapshot.position.state,'none');const count=x.r.events.length;gate.resolve();await relayFlush();assert.equal(x.r.events.length,count);
+});
+
+test('S3 R1 unconfirmed timeout cancellation stays bounded and cannot become affirmative Pause',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();let done=false;x.holdLookup(gate);x.cancelReply(()=>new Promise(()=>{}));
+  const old=x.request('PAUSE').then(value=>{done=true;return value;});await relayUntil(()=>x.blockedLookups===1);await x.advance(2000);
+  assert.equal(done,false);assert.equal((await x.request('READ')).status.reason,'native_pause_pending');await x.advance(499);assert.equal(done,false);await x.advance(1);assert.equal(done,true);
+  assert.equal((await old).status.kind,'UNKNOWN');assert.equal((await x.request('READ')).snapshot.orders.state,'known');const count=x.r.events.length;gate.resolve();await relayFlush();assert.equal(x.r.events.length,count);
+  assert.equal(x.r.events.some(v=>v.event==='PAUSE'),false);assert.equal(x.r.events.filter(v=>v.event==='CANCEL').length,1);
+});
+
+test('S3 R1 a late native acknowledgement cannot republish or restore expired Pause authority',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();let done=false;x.holdAck(gate);const old=x.request('PAUSE').then(value=>{done=true;return value;});await relayUntil(()=>x.trace.some(v=>v.event==='PAUSE'));
+  await x.advance(2000);assert.equal(done,true);assert.equal((await old).status.reason,'request_timeout');assert.equal((await x.request('PAUSE')).status.reason,'user_pause');
+  assert.equal((await x.request('READ')).snapshot.orders.state,'known');const events=JSON.stringify(x.r.events),retained=JSON.stringify(x.r.retained());gate.resolve();await relayFlush();
+  assert.equal(JSON.stringify(x.r.events),events);assert.equal(JSON.stringify(x.r.retained()),retained);assert.equal(x.r.writes.some(v=>v.body.action==='start'),false);
+});
+
+test('S3 R1 obsolete lookup cannot cancel or replace a newer prepared review',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();x.holdLookup(gate);const old=x.request('PAUSE');await relayUntil(()=>x.blockedLookups===1);await x.advance(2000);assert.equal((await old).status.reason,'request_timeout');
+  x.r.nativeReply(null);const authority=(await x.r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:'round'})).authority;
+  const prepared=await x.r.invoke({type:'privateTicket',event:'PREPARE',proposal:{...x.r.proposal,entryAuthority:authority},expiresAt:T+10000});
+  assert.equal(prepared.order.kind,'REVIEW_READY');const retained=JSON.stringify(x.r.retained()),events=JSON.stringify(x.r.events);gate.resolve();await relayFlush();
+  assert.equal(JSON.stringify(x.r.retained()),retained);assert.equal(JSON.stringify(x.r.events),events);assert.equal(x.r.events.filter(v=>v.event==='PREPARE').length,1);assert.equal(x.r.events.some(v=>v.event==='COMMIT'),false);
+});
 
 test('M4 production Auto holds to settlement despite saved or request managed-policy injection',async()=>{
   for(const side of ['YES','NO']){
@@ -123,7 +280,7 @@ test('M4 production Auto refuses an externally held position but Manual CLOSE re
   const submitted=await manual.invoke({type:'privateTicket',event:'COMMIT',reviewId:prepared.order.review.id});assert.equal(submitted.order.kind,'FILLED');assert.equal(manual.account.position.state,'none');
   assert.equal(manual.status().state,'disarmed');
 });
-function autoThree(){const r=rig({workflowWrites:true});r.provider.running=false;r.provider.state='configured_stopped';r.provider.settings.intervalSeconds=30;
+function autoThree(options={}){const r=rig({workflowWrites:true,...options});r.provider.running=false;r.provider.state='configured_stopped';r.provider.settings.intervalSeconds=30;
   r.provider.analysisSession.limit=3;r.provider.analysisSession.deadline=iso(Date.parse(r.provider.analysisSession.anchorStart)+3*900000);return r;}
 
 test('owned prediction hub relays only nonfinancial PAUSE and OFF while every other private command stays event-only',async()=>{
@@ -295,6 +452,8 @@ test('real background Auto recovers a status-read pause only through its existin
     r.readHook(()=>{throw Error('PRIVATE_CANARY');});assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).recoveryPending,true);
     assert.equal(r.writes.length,writes,'a failed read does not Stop the companion');
     r.readHook(null);if(uncertain)r.account.orders.submissionPendingQuantity=1;
+    await r.tick();const recovering=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(recovering.deadline,before.deadline);assert.deepEqual(recovering.limits,before.limits);
     await r.tick();const after=await r.invoke({type:'WORKFLOW_STATUS'});
     assert.equal(after.recoveryPending,false);assert.equal(after.deadline,before.deadline);assert.deepEqual(after.limits,before.limits);
     assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
