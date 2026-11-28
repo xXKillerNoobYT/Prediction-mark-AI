@@ -53,6 +53,83 @@ function verifiedWorkerInput(now,quarter=0,generation='first'){
     snapshot:Public.snapshot(observation,spot,false,'recording',now)};
 }
 
+test('R1 adjacent incomplete BTC successor retains only bounded analysis recovery',()=>{
+  for(const crosses of [false,true]){
+    let now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
+    if(crosses){now=start+899000;const old=verifiedWorkerInput(now);old.snapshot.liveUsable=false;
+      assert.equal(s.observe(old).acquisitionGrace,true);}
+    now=start+920000;const next=verifiedWorkerInput(now,1);next.snapshot.liveUsable=false;next.snapshot.liveMissing=['event source freshness unverified'];
+    const waiting=s.observe(next);assert.equal(waiting.dataRecoveryEligible,true);assert.equal(waiting.ready,false);assert.equal(waiting.boundaryGrace,false);
+    assert.equal(waiting.recoveryDeadline,new Date(start+1020000).toISOString());
+    now=start+932000;s.observe(verifiedWorkerInput(now,1));
+    assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),true);assert.equal(s.status().ready,true);
+  }
+});
+test('R1 rollover candidate deadline never slides and expires even without another observation',()=>{
+  let now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
+  const bad=()=>{const value=verifiedWorkerInput(now,1);value.snapshot.liveUsable=false;return value;};
+  now=start+920000;const deadline=s.observe(bad()).recoveryDeadline;assert.equal(s.status().dataRecoveryEligible,true);
+  for(const at of [950000,1019999]){now=start+at;assert.equal(s.observe(bad()).dataRecoveryEligible,true);assert.equal(s.status().recoveryDeadline,deadline);}
+  now=start+1020000;assert.equal(s.status().dataRecoveryEligible,false);s.observe(verifiedWorkerInput(now,1));
+  assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),false);
+});
+test('R1 rollover candidate rejects hard faults, identity hopping and invalid completion proof',()=>{
+  const faults={worker:p=>p.connection.instanceId='22222222-2222-4222-8222-222222222222',hardDisconnect:p=>p.connection.hardDisconnectSequence=1,
+    unknownHardProof:p=>delete p.connection.hardDisconnectSequence,execution:p=>p.executionUncertain=true,archive:p=>p.snapshot.logStatus='unavailable',
+    conflict:p=>p.snapshot.quoteStatus.NO.status='conflicting',stop:p=>p.collectorStopped=true,
+    wrongWindow:p=>p.snapshot.window=verifiedWorkerInput(now,2).snapshot.window,source:p=>p.snapshot.terms.source='another source',
+    identity:p=>{p.snapshot.eventUrl='https://robinhood.com/events/another';p.snapshot.roundKey=Market.roundKey(p.snapshot.window,p.snapshot.threshold,p.snapshot.eventUrl);},clock:p=>{}};
+  let now;
+  for(const [fault,change]of Object.entries(faults)){
+    now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
+    now=start+920000;const bad=verifiedWorkerInput(now,1);bad.snapshot.liveUsable=false;assert.equal(s.observe(bad).dataRecoveryEligible,true);
+    now=start+(fault==='clock'?919999:921000);const changed=verifiedWorkerInput(now,1);changed.snapshot.liveUsable=false;change(changed);s.observe(changed);
+    now=start+932000;s.observe(verifiedWorkerInput(now,1));assert.equal(s.status().dataRecoveryEligible,false,fault);
+    assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),false,fault);
+  }
+  for(const field of ['prior_terms','prior_pair','prior_hard_proof','current_pair','current_source','current_future','current_skew']){
+    now=start+894000;const s=createSafetySupervisor({now:()=>now}),prior=verifiedWorkerInput(now);
+    if(field==='prior_terms')prior.snapshot.terms.source='unverified';if(field==='prior_pair')prior.snapshot.acquisition.status='unpaired';
+    if(field==='prior_hard_proof')delete prior.connection.hardDisconnectSequence;s.observe(prior);
+    now=start+920000;const bad=verifiedWorkerInput(now,1);bad.snapshot.liveUsable=false;const waiting=s.observe(bad);
+    if(field.startsWith('prior'))assert.equal(waiting.dataRecoveryEligible,false,field);else assert.equal(waiting.dataRecoveryEligible,true,field);
+    now=start+932000;const fresh=verifiedWorkerInput(now,1);
+    if(field==='current_pair')fresh.snapshot.acquisition.status='unpaired';if(field==='current_source')fresh.snapshot.sourceHealth.lastSourceUpdateAt=new Date(now-5000).toISOString();
+    if(field==='current_future')fresh.snapshot.acquisition.capturedAt=new Date(now+1).toISOString();if(field==='current_skew')fresh.snapshot.acquisition.pairSkewMs=2001;
+    const before=structuredClone(fresh);
+    s.observe(fresh);assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),false,field);
+    assert.deepEqual(fresh,before,'source evidence is never renewed');
+  }
+});
+test('R1 new-first candidate admits valid proof only before the original cutoff budget',()=>{
+  for(const offset of [119999,120000]){
+    let now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
+    now=start+920000;const first=verifiedWorkerInput(now,1);first.snapshot.liveUsable=false;const waiting=s.observe(first);assert.equal(waiting.dataRecoveryEligible,true);
+    const deadline=waiting.recoveryDeadline;now=start+950000;const next=verifiedWorkerInput(now,1);next.snapshot.liveUsable=false;
+    assert.equal(s.observe(next).dataRecoveryEligible,true);assert.equal(s.status().recoveryDeadline,deadline);
+    now=start+900000+offset;s.observe(verifiedWorkerInput(now,1));
+    assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),offset<120000);
+  }
+});
+test('R2 existing OLD-first incidents retain verified later-quarter recovery after cutoff plus 901 seconds',()=>{
+  let now=start+894000;const s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(verifiedWorkerInput(now)).ready,true);
+  now=start+920000;const old=verifiedWorkerInput(now);old.snapshot.liveUsable=false;const waiting=s.observe(old);
+  assert.equal(waiting.dataRecoveryEligible,true);
+  now=start+1801000;s.observe(verifiedWorkerInput(now,2));
+  assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),true);
+  assert.equal(waiting.recoveryDeadline,null);assert.equal(s.status().ready,true);
+});
+test('R1 rollover candidate cannot resume through a store failure or restored RAM boundary',()=>{
+  let now=start+894000,fail=false,saved={version:1,activeId:null,incidents:[]};
+  const store={supported:true,load:()=>structuredClone(saved),save:value=>{if(fail)throw Error('synthetic failure');saved=structuredClone(value);}};
+  const s=createSafetySupervisor({now:()=>now,store});s.observe(verifiedWorkerInput(now));now=start+920000;
+  const bad=verifiedWorkerInput(now,1);bad.snapshot.liveUsable=false;const waiting=s.observe(bad);assert.equal(waiting.dataRecoveryEligible,true);
+  const restored=createSafetySupervisor({now:()=>now,store});now=start+932000;restored.observe(verifiedWorkerInput(now,1));
+  assert.equal(restored.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),false);
+  fail=true;assert.equal(s.acknowledge(waiting.incidentId),false);s.observe(verifiedWorkerInput(now,1));
+  assert.equal(s.status().dataRecoveryEligible,false);assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),false);
+});
+
 test('a later clock-current quarter can recover only the same RAM worker and parser-verified BTC settlement family',()=>{
   let now=start+10000;const s=createSafetySupervisor({now:()=>now});assert.equal(s.observe(verifiedWorkerInput(now)).ready,true);
   now+=1000;const gap=verifiedWorkerInput(now);gap.connection.connected=false;gap.connection.generation=null;gap.connection.lastDisconnectReason='socket_closed';

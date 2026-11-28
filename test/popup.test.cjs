@@ -93,7 +93,8 @@ async function harness(options = {}) {
         }
         if(message.type==='WORKFLOW_START'){
           const command=++workflowCommand;
-          const value={state:'running',mode:message.mode,cycleLimit:message.cycleLimit,remainingCycles:message.cycleLimit||null,reason:null,limits:message.limits,...options.workflowStartResult};
+          if(options.failedWorkflowStart)throw Error('fixture start unavailable');
+          const value={state:'running',mode:message.mode,cycleLimit:message.cycleLimit,remainingCycles:message.cycleLimit||null,reason:null,startBlocker:null,stopPending:false,recoveryPending:false,limits:message.limits,...options.workflowStartResult};
           if(options.workflowStartGate)await options.workflowStartGate.promise;
           if(command!==workflowCommand)return {...workflowStatus,automatic:automaticStatus};
           workflowStatus=value;
@@ -143,6 +144,8 @@ async function harness(options = {}) {
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
       async set(values) {
+        if(values.workflowPreferences&&options.workflowSaveGate)await options.workflowSaveGate.promise;
+        if(values.workflowPreferences&&options.failedWorkflowSave)throw Error('fixture preferences unavailable');
         if(values.workflowPreferences?.cycleLimit===1){
           if(options.delayCyclesStorage)await options.delayCyclesStorage.promise;
           if(options.failCyclesStorage)throw Error('fixture countdown storage unavailable');
@@ -2516,4 +2519,120 @@ test('SM2 Stop wins over an in-flight standalone Manual five start without autom
   await f.click('workflowStop');gate.resolve();await starting;assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
   assert.equal(f.elements.get('workflowStatus').textContent,'stopped · user stopped');assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'),false);
   assert.equal(f.providerRequests.some(r=>r.body.action==='start'),false);
+});
+
+test('P1 acknowledged explicit header Start supersedes an earlier Jev Stop for Manual and Auto',async()=>{
+  for(const mode of ['manual','auto']){
+    const fixture=candidateFixture('YES');fixture.state.workflowPreferences={mode,cycleLimit:5,countdownCycles:5};
+    Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.8});
+    Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});Object.assign(fixture.state.observation.pairs[1],{bid:29,ask:30});
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{mode}});
+    await f.click('toggleJev');assert.match(f.elements.get('workflowStatus').textContent,/stopped/);
+    assert.equal(f.elements.get('yesActionStrength').textContent,'—');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    await f.click('workflowStart');if(mode==='auto')await f.click('workflowStart');f.render();await f.flush();
+    assert.match(f.elements.get('workflowStatus').textContent,new RegExp(mode==='auto'?'Auto running':'Manual running'));
+    assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');
+    assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
+    assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00¢ per contract.*Jev advisory strength 1\/10/);
+    assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,mode==='auto');
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+    assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('P1 provider and workflow status alone cannot supersede local Stop intent',async()=>{
+  const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  await f.click('toggleJev');
+  f.updateProvider({running:true,state:'running'});f.updateWorkflow({state:'running',stopPending:false,recoveryPending:false});f.render();await f.flush();
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed');assert.equal(f.elements.get('yesActionStrength').textContent,'—');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  f.setNow(fixture.now+3000);f.render();await f.flush();
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('P1 failed malformed pending and already-active Start acknowledgements preserve Stop intent',async()=>{
+  const cases=[{failedWorkflowStart:true},{failedWorkflowSave:true},{failedWorkflowStop:true},
+    {workflowStartResult:{status:'companion_not_ready'}},{workflowStartResult:{mode:null}},{workflowStartResult:{mode:'auto'}},{workflowStartResult:{cycleLimit:1}},
+    {workflowStartResult:{limits:{minRating:1}}},{workflowStartResult:{state:'starting'}},{workflowStartResult:{state:'paused'}},
+    {workflowStartResult:{reason:'run_already_active'}},{workflowStartResult:{stopPending:true}},{workflowStartResult:{recoveryPending:true}},
+    {workflowStartResult:{stopPending:undefined}},{workflowStartResult:{recoveryPending:undefined}},{workflowStartResult:{stopPending:'false'}}];
+  for(const variant of cases){
+    const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),...variant});
+    await f.click('toggleJev');await f.click('workflowStart');
+    f.updateProvider({running:true,state:'running'});f.render();await f.flush();
+    assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed',JSON.stringify(variant));
+    assert.equal(f.elements.get('yesActionStrength').textContent,'—');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('P1 pending explicit Start does not supersede Stop before its acknowledged response',async()=>{
+  const fixture=candidateFixture('YES'),gate=deferred(),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStartGate:gate});
+  await f.click('toggleJev');const starting=f.click('workflowStart');await f.flush();
+  f.updateProvider({running:true,state:'running'});f.render();await f.flush();
+  assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed');assert.equal(f.elements.get('yesActionStrength').textContent,'—');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+  gate.resolve();await starting;f.render();await f.flush();
+  assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+});
+
+test('P1 new Stop or disconnect during either Start await wins over the late acknowledgement',async()=>{
+  for(const wait of ['acknowledgement','preferences'])for(const stop of ['workflowStop','settingsStopJev','disconnectJev']){
+    const fixture=candidateFixture('YES'),gate=deferred(),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+    const f=await harness(options);await f.click('toggleJev');
+    options[wait==='acknowledgement'?'workflowStartGate':'workflowSaveGate']=gate;
+    const starting=f.click('workflowStart');await f.flush();
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+    await f.click(stop);gate.resolve();await starting;
+    f.updateProvider({configured:true,running:true,state:'running'});f.render();await f.flush();
+    assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed',wait+' '+stop);
+    assert.equal(f.elements.get('yesActionStrength').textContent,'—');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('P1 successful header Start preserves private unknown stale source and pending order guards',async()=>{
+  for(const kind of ['private','source','native']){
+    const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot};
+    const f=await harness(options);await f.click('toggleJev');
+    if(kind==='private')f.updatePrivate({...snapshot,position:{state:'unknown'},orders:{state:'unknown'}});
+    if(kind==='source')await f.setStorage({spot:{...fixture.state.spot,sourceStatus:'stale'}});
+    if(kind==='native')f.updatePrivate({...snapshot,orders:{...snapshot.orders,submissionPendingQuantity:1,pendingEntryQuantity:1}});
+    await f.click('workflowStart');f.render();await f.flush();await f.click('checkTicket');
+    assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+    if(kind==='private')assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+  }
+});
+
+test('P1-R1 contradictory or malformed running acknowledgements cannot become Start authority',async()=>{
+  const cases=[{reason:'stop_unconfirmed'},{reason:'execution_uncertain'},{startBlocker:'execution_uncertain'},
+    ...[undefined,'',false,0,{}].map(reason=>({reason})),...[undefined,'',false,0,{}].map(startBlocker=>({startBlocker})),
+    ...[undefined,null,'false',0,true].map(stopPending=>({stopPending})),...[undefined,null,'false',0,true].map(recoveryPending=>({recoveryPending}))];
+  for(const acknowledgement of cases){
+    const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStartResult:acknowledgement});
+    await f.click('toggleJev');const previousPreferences=JSON.stringify(f.state.workflowPreferences),before=f.changes.length;
+    await f.click('workflowStart');
+    assert.equal(f.elements.get('workflowStatus').textContent,'Run status unverified',JSON.stringify(acknowledgement));
+    assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+    assert.equal(JSON.stringify(f.state.workflowPreferences),previousPreferences);
+    assert.equal(f.changes.slice(before).some(change=>Object.hasOwn(change,'workflowPreferences')),false);
+    f.render();await f.flush();
+    assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed');assert.equal(f.elements.get('yesActionStrength').textContent,'—');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+  const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  await f.click('toggleJev');await f.click('workflowStart');f.render();await f.flush();
+  assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);await f.click('yesSelectBUY');
+  assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
 });
