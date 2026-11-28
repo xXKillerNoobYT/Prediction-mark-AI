@@ -73,6 +73,8 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
+        if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
+        if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
           return message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh();
         }
@@ -98,6 +100,7 @@ async function harness(options = {}) {
         if(message.type==='WORKFLOW_START'){
           const command=++workflowCommand;
           if(options.failedWorkflowStart)throw Error('fixture start unavailable');
+          if(options.workflowStartPreflight)return options.workflowStartPreflight;
           const value={state:'running',mode:message.mode,cycleLimit:message.cycleLimit,remainingCycles:message.cycleLimit||null,reason:null,startBlocker:null,stopPending:false,recoveryPending:false,limits:message.limits,...options.workflowStartResult};
           if(options.workflowStartGate)await options.workflowStartGate.promise;
           if(command!==workflowCommand)return {...workflowStatus,automatic:automaticStatus};
@@ -145,7 +148,7 @@ async function harness(options = {}) {
             if(options.commitGate)await options.commitGate.promise;
             privateOrder=options.commitOutcome||{kind:'SUBMITTED',reason:'order_pending'};
           }
-          return readReply||eventReply||{snapshot:readSnapshot||options.privateSnapshot,status:{kind:privatePhase},order:privateOrder};
+          return readReply||eventReply||{snapshot:readSnapshot||options.privateSnapshot,status:{kind:privatePhase},order:privateOrder,...(options.executionBook?{executionBook:options.executionBook}:{})};
         }
         return {status:'requested'};
       }},
@@ -1604,6 +1607,44 @@ function privateFixture(f){
   return {observedAt:new Date(f.now).toISOString(),binding:{tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint:PublicRecords.contractFingerprint(o),side:'YES',mode:'BUY'},
     position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0},ticket:{verified:true,stage:'ENTRY'}};
 }
+function ownedBookFixture(f,snapshot){return {schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'ready',reason:null,ledgerId:'ui-ledger',revision:1,profileScope:'ui-pool',validatedAt:f.now,
+  budget:{kind:'user-declared',declaredCapCents:500,reservedCents:0,debitedCents:0,availableDeclaredCents:500},
+  activeRun:{closedAt:null,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:require('../extension/order-sizing.js').fingerprint(f.state.orderSizing)},
+  currentRound:{roundKey:snapshot.binding.roundKey,contractFingerprint:snapshot.binding.contractFingerprint,initialBuyBlockedReason:null,ownPosition:{state:'none'},
+    ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0,items:[]}},priorOwnedRounds:[]};}
+test('app entry uses separate own book and keeps a still-valid forecast actionable while its next request is in flight',async()=>{
+  for(const side of ['YES','NO']){
+    const fixture=candidateFixture(side),raw=privateFixture(fixture),executionBook=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook,providerStatus:{...fixture.providerStatus,requestInFlight:true,state:'requesting'}};
+    const f=await harness(options);await f.click('checkTicket');const prefix=side.toLowerCase();
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);assert.match(f.elements.get('positionStatus').textContent,/This app.*External positions remain unknown/);
+    const values=['Minimum','Recommended','Maximum','ActionStrength'].map(k=>f.elements.get(prefix+k).textContent);f.render();await f.flush();
+    assert.deepEqual(['Minimum','Recommended','Maximum','ActionStrength'].map(k=>f.elements.get(prefix+k).textContent),values);
+    await f.click(prefix+'SelectBUY');assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+    assert.equal(raw.position.state,'unknown');assert.equal(raw.orders.state,'unknown');
+  }
+});
+test('in-flight forecast does not bypass expired, changed-market or durable own-UNKNOWN entry holds',async()=>{
+  for(const fault of ['expired','market','unknown']){
+    const fixture=candidateFixture('YES'),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
+    if(fault==='expired')fixture.providerStatus.lastForecast.expiresAt=new Date(fixture.now).toISOString();
+    if(fault==='market')fixture.providerStatus.lastForecast.contractFingerprint='different-contract';
+    if(fault==='unknown'){book.state='blocked';book.reason='own_submission_unresolved';book.currentRound.ownOrders.submissionPendingQuantity=1;}
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook:book,providerStatus:{...fixture.providerStatus,requestInFlight:true}});
+    await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true,fault);await f.click('yesSelectBUY');
+    assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,fault);
+  }
+});
+test('budget enrollment is explicit and missing enrolled history has distinct repair guidance',async()=>{
+  const f=await harness({settings:true,executionBook:{scope:'app-owned-entry',state:'blocked',reason:'declared_pool_required'}});
+  assert.match(f.elements.get('ownPoolStatus').textContent,/Set the app working budget in Settings/);await f.click('ownPoolEnroll');
+  assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'),false);
+  f.edit('ownPoolBudget','5.25');f.edit('ownPoolConfirm',true,true);await f.click('ownPoolEnroll');
+  const sent=f.panelMessages.find(m=>m.type==='OWN_POOL_ENROLL');assert.equal(sent.declaredCapCents,525);assert.equal(sent.declared,true);assert.equal(sent.noUnconfirmedAppOrders,true);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+  const broken=await harness({settings:true,executionBook:{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'}});
+  assert.match(broken.elements.get('ownPoolStatus').textContent,/App order history needs repair/);assert.doesNotMatch(broken.elements.get('ownPoolStatus').textContent,/Set the app working budget/);
+});
 test('selecting another ineligible side revokes a prior review before reading the new proposal',async()=>{
   const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
@@ -1878,7 +1919,7 @@ test('manual pause label identifies manual actions without implying observations
   const fixture=candidateFixture('YES');
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),privateOrder:{kind:'PAUSED',reason:'observation_or_session_changed'}});
   await f.click('checkTicket');
-  assert.equal(f.elements.get('manualOrderStatus').textContent,'Manual actions: PAUSED · observation or session changed');
+  assert.equal(f.elements.get('manualOrderStatus').textContent,'Order preparation: PAUSED · observation or session changed');
   assert.equal(f.elements.get('observationStatus').textContent,'Sources fresh · 1s');assert.equal(f.state.enabled,true);
 });
 
@@ -2681,10 +2722,21 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   assert.equal(f.elements.get('noActionStrength').textContent,'—');assert.equal(f.elements.get('noSelectBUY').disabled,true);
 });
 test('VR2 startup blockers show safe concrete reasons and never promise automatic recovery for a stopped attempt',async()=>{
-  for(const [code,phrase]of [['private_state_unverified','position and orders'],['execution_uncertain','uncertain'],['forecast_unavailable_or_changed','forecast'],['automatic_context_unavailable','transport'],['limits_required','limits'],['PRIVATE_CANARY','unknown']]){
+  for(const [code,phrase]of [['private_state_unverified','position and orders'],['execution_uncertain','uncertain'],['forecast_unavailable_or_changed','forecast'],['automatic_context_unavailable','transport'],['limits_required','limits'],
+    ['declared_pool_required','Settings'],['own_ledger_unavailable','repair'],['own_fees_unknown','fees'],['own_contract_conflict','identity'],['own_opposite_positions','opposing'],['declared_cap_exceeded','working budget'],['run_cap_exceeded','spend limit'],['PRIVATE_CANARY','unknown']]){
     const f=await harness({panel:true,workflowStatus:{state:'paused',mode:'auto',reason:'automatic_not_ready',startBlocker:code,recoveryPending:false,stopPending:false}});
     assert.match(f.elements.get('workflowStatus').textContent,new RegExp(phrase,'i'));assert.match(f.elements.get('workflowHelp').textContent,/Start Auto again/);
     assert.doesNotMatch(f.elements.get('workflowStatus').textContent,/PRIVATE_CANARY|resumes automatically/);
+  }
+});
+test('typed app-entry preflight rejection gives an actionable reason without accepting Start or overwriting mode preferences',async()=>{
+  for(const [code,phrase]of [['declared_pool_required','Settings'],['own_ledger_unavailable','repair'],['own_fees_unknown','fees'],['own_contract_conflict','identity'],
+    ['own_opposite_positions','opposing'],['declared_cap_exceeded','working budget'],['run_cap_exceeded','spend limit'],['execution_uncertain','Reconcile'],['PRIVATE_CANARY','unknown']]){
+    const f=await harness({settings:true,state:{enabled:true,workflowPreferences:{mode:'auto',cycleLimit:0}},providerStatus:{configured:true,running:false},
+      workflowStartPreflight:{status:'app_entry_blocked',reason:code}});
+    await f.click('startJev');assert.match(f.elements.get('workflowControlResult').textContent,new RegExp(phrase,'i'));
+    assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/PRIVATE_CANARY|started:/);assert.equal(f.state.workflowPreferences.mode,'auto');
+    assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||m.event==='PREPARE'||m.event==='COMMIT'),false);assert.equal(f.providerRequests.length,0);
   }
 });
 

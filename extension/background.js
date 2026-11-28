@@ -1,5 +1,5 @@
 'use strict';
-if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js','companion-startup.js');
+if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','own-orders.js','own-order-receipt.js','own-execution.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js','companion-startup.js');
 const companionStartup=globalThis.CompanionStartup?.create({chrome,onChange:()=>publishCompanionStartup(),onReady:()=>connectObserver(),onUnavailable:()=>{void ensureCompanion({refresh:true});}});
 function publishCompanionStartup(){if(companionStartup)void chrome.storage.local.set({companionStartup:companionStartup.status()}).catch(()=>{});}
 async function ensureCompanion(options={}){if(!companionStartup)return null;const task=companionStartup.ensure(options);publishCompanionStartup();const value=await task;publishCompanionStartup();return value;}
@@ -41,6 +41,101 @@ let lastPanelCollection = -Infinity;
 const privateRequests=new Set();
 let privateRelaySequence=0;
 const privateRounds=new Map();
+let ownEpoch=0;
+const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
+const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
+  noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
+    &&['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(value.order?.kind)),
+  storage:{async read(){
+    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
+    if(marker!==undefined){
+      if(marker?.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value?.ledger?.ledgerId||marker.profileScope!==value?.ledger?.accountScope)throw Error('own_ledger_unavailable');
+    }
+    return value??null;
+  },async write(value){await chrome.storage.local.set({[ownStoreKey]:value,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',ledgerId:value.ledger.ledgerId,profileScope:value.ledger.accountScope}});}}});
+function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
+const ownUnavailable=()=>({schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'blocked',reason:'own_ledger_unavailable',validatedAt:Date.now(),currentRound:null});
+async function ownBook(observation){
+  if(!ownExecution)return ownUnavailable();
+  return ownExecution.readBook(observation?{roundKey:observation.roundKey,contractFingerprint:PublicRecords.contractFingerprint(observation)}:null);
+}
+const ownStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']);
+async function startOwnedWorkflow(message){
+  const status=workflow.status();
+  if(!ownExecution||['starting','running'].includes(status.state)||status.stopPending||status.recoveryPending)return workflow.start(message);
+  if(!['manual','auto'].includes(message.mode)||!AutoSession.validLimits(message.limits))return workflow.start(message);
+  revokeOwnExecution();const epoch=ownEpoch,current=()=>epoch===ownEpoch;
+  try{
+    const book=await ownBook(null);if(!current())return workflow.status();
+    if(message.mode==='manual'&&book.reason==='declared_pool_required')return workflow.start(message);
+    if(book.state!=='ready')throw Error(book.reason||'own_ledger_unavailable');
+    const state=await chrome.storage.local.get('orderSizing');
+    if(!current())return workflow.status();
+    if(book.activeRun)await ownExecution.stopRun({runId:book.activeRun.runId});
+    if(!current())return workflow.status();
+    await ownExecution.beginRun({runId:'run-'+crypto.randomUUID(),mode:message.mode,maxSpendCents:message.limits.maxSpendCents,
+      maxContractsPerCycle:message.limits.maxContractsPerCycle,maxPriceCents:message.limits.maxPriceCents,quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing)});
+    if(!current())return workflow.status();
+    return workflow.start(message);
+  }catch(error){const reason=['own_submission_unresolved','legacy_own_submission_unresolved'].includes(error.message)?'execution_uncertain'
+    :ownStartReasons.has(error.message)?error.message:'own_ledger_unavailable';
+    return {status:'app_entry_blocked',reason};}
+}
+async function ownPrivateResponse(value,record){
+  let result=value||{},book;
+  if(record.ownReadTargets){
+    const b=result.snapshot?.binding,rows=Array.isArray(result.ownedReads)?result.ownedReads:[];
+    const matched=b?.tabId===record.tabId&&b.collectorCommandId===record.collectorCommandId
+      &&b.roundKey===record.originalObservation?.roundKey&&b.sourceUrl===record.originalObservation?.sourceUrl
+      &&b.contractFingerprint===PublicRecords.contractFingerprint(record.originalObservation)&&typeof b.documentId==='string';
+    for(const target of record.ownReadTargets){
+      const found=rows.filter(row=>row.attemptId===target.attemptId);
+      if(!matched||!found.length||found.length===1&&found[0].kind==='unobserved')continue;
+      const r=found.length===1&&found[0].kind==='receipt'?found[0].receipt:null;
+      let outcome={kind:'unknown'};
+      if(r?.brokerOrderId===target.brokerOrderId&&r.side===target.side&&r.quantity===target.quantity&&r.limitCents===target.limitCents){
+        const binding={documentId:b.documentId,collectorCommandId:b.collectorCommandId,generation:record.commandId};
+        outcome={kind:'read',currentBinding:binding,receipt:{attemptId:target.attemptId,brokerOrderId:r.brokerOrderId,accountScope:target.accountScope,
+          contractFingerprint:target.contractFingerprint,reviewFingerprint:target.reviewFingerprint,receiptSequence:target.lastReceipt.receiptSequence+1,
+          status:r.status,filledQuantity:r.filledQuantity,remainingQuantity:r.remainingQuantity,ownership:'native-submit-correlated',
+          observedAt:r.observedAt,receivedAt:r.receivedAt,sourceUpdatedAt:r.sourceUpdatedAt,feeCents:r.feeCents,feeUnit:r.feeUnit},
+          proof:{adapterId:target.adapterId,requestId:record.ownReadRequest,kind:'own_order_read',binding,requestStartedAt:record.ownStartedAt,observedAt:r.observedAt,receivedAt:r.receivedAt}};
+      }
+      await ownExecution.recordNativeOutcome(target.attemptId,outcome).catch(()=>{});
+    }
+    const {ownedReads,...safe}=result;result=safe;
+  }
+  if(record.ownPermit){
+    const native=result.order?.nativeOutcome,review=record.ownReview,permit=record.ownPermit;
+    const currentBinding={documentId:permit.binding.documentId,collectorCommandId:permit.binding.collectorCommandId,generation:permit.binding.generation};
+    let outcome={kind:'unknown'};
+    if(native?.clicked===false&&Number.isFinite(native.observedAt)&&Number.isFinite(native.receivedAt))outcome={kind:'no-click',permit,
+      proof:{kind:'affirmed-no-click',clicked:false,dispatched:record.dispatched===true,accountScope:record.ownPool,
+        contractFingerprint:review.binding.contractFingerprint,reviewFingerprint:review.fingerprint,observedAt:native.observedAt,receivedAt:native.receivedAt}};
+    const r=native?.receipt;
+    if(native?.clicked===true&&r&&r.side===review.side&&r.quantity===review.quantity&&r.limitCents===review.limitCents)outcome={kind:'receipt',permit,currentBinding,
+      receipt:{attemptId:permit.attemptId,brokerOrderId:r.brokerOrderId,accountScope:record.ownPool,contractFingerprint:review.binding.contractFingerprint,
+        reviewFingerprint:review.fingerprint,receiptSequence:1,status:r.status,filledQuantity:r.filledQuantity,remainingQuantity:r.remainingQuantity,
+        ownership:'native-submit-correlated',observedAt:r.observedAt,receivedAt:r.receivedAt,sourceUpdatedAt:r.sourceUpdatedAt,feeCents:r.feeCents,feeUnit:r.feeUnit},
+      proof:{adapterId:'native-ticket-v1',requestId:permit.submitRequestId,kind:'submit_ack',binding:currentBinding,requestStartedAt:record.ownStartedAt,
+        observedAt:r.observedAt,receivedAt:r.receivedAt}};
+    try{book=await ownExecution.recordNativeOutcome(permit.attemptId,outcome);}catch{book=ownUnavailable();}
+    if(result.order){const {nativeOutcome,...order}=result.order;result={...result,order};}
+  }
+  book??=await ownBook(record.originalObservation).catch(ownUnavailable);
+  if(['own_submission_unresolved','own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))result={...result,order:{kind:'UNKNOWN',reason:book.reason,scope:'app-owned-entry'}};
+  else if(record.ownPermit||result.order?.review?.eligibilityScope==='app-owned-entry'||result.snapshot&&book.currentRound?.ownOrders?.items?.length){
+    const items=book.currentRound?.ownOrders?.items||[],matched=record.ownPermit?items.filter(item=>item.id===value?.order?.nativeOutcome?.receipt?.brokerOrderId):items;
+    if(matched.length===1&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(matched[0].status))
+      result={...result,order:{kind:matched[0].status,reason:null,review:record.ownReview||result.order?.review,result:matched[0],scope:'app-owned-entry'}};
+    else if(record.ownPermit&&book.state==='ready'&&value?.order?.nativeOutcome?.clicked===false)
+      result={...result,order:{kind:'PAUSED',reason:'submission_not_started',review:record.ownReview,noClickConfirmed:true,scope:'app-owned-entry'}};
+    else if(book.state==='ready'&&book.readTargets?.some(target=>target.reviewFingerprint===result.order?.review?.fingerprint
+      &&target.roundKey!==book.currentRound?.roundKey&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state)))
+      result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};
+  }
+  return {...result,executionBook:book};
+}
 const terminalPrivateAudit=[];
 let privateOverflow=null,privateCapacityBlocked=false,settlementAuthority=0,settlementFlight=null;
 function revokeSettlementAuthority(){settlementAuthority++;settlementFlight?.controller.abort();}
@@ -71,6 +166,7 @@ async function readResearchEntry(roundKey,stamp=entryStamp(roundKey)){
   entryCached={entry,authority:stamp};return entryView(roundKey,entry);
 }
 function mutateResearchEntry(message){
+  revokeOwnExecution();
   const change={roundKey:message.roundKey,state:message.state,hold:message.hold,epoch:++entryEpoch,confirmed:false};
   const authority=entryStamp(change.roundKey);
   entryMutation=change;entryCached=null;publishEntry(change.roundKey);
@@ -98,19 +194,23 @@ function mutateResearchEntry(message){
 }
 const automaticRequest=(event,proposal,extra={})=>requestPrivate({type:'privateTicket',event,proposal,...extra,
   commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)});
+async function automaticUnavailable(reason,observation=null){
+  const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
+  automaticRead={ready:false,reason,...(executionBook?{privateReply:{executionBook}}:{})};automaticReadAt=Date.now();return automaticRead;
+}
 async function automaticContext(statusOnly=false){
   const readEpoch=entryEpoch;
   const started=Date.now(),keys=['enabled','eventTabId','observation','observationBinding','spot','collectorCommandId','collectorReadyCommandId','orderSizing','jevRunning','safetyState'];
   try{
     const state=await chrome.storage.local.get(keys);
     if(statusOnly&&(state.enabled!==true||state.jevRunning!==true||state.safetyState!=='healthy')){
-      automaticRead={ready:false,reason:'jev_or_safety_paused'};automaticReadAt=Date.now();return automaticRead;
+      return automaticUnavailable('jev_or_safety_paused',state.observation);
     }
     if(statusOnly){
       const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
       if(!response.ok)throw Error('provider_unavailable');
       const provider=await response.json();
-      if(provider.running!==true||provider.safety?.ready!==true){automaticRead={ready:false,reason:'jev_or_safety_paused'};automaticReadAt=Date.now();return automaticRead;}
+      if(provider.running!==true||provider.safety?.ready!==true)return automaticUnavailable('jev_or_safety_paused',state.observation);
     }
     const privateReply=await automaticRequest('READ');
     const latest=await chrome.storage.local.get(keys);
@@ -121,12 +221,13 @@ async function automaticContext(statusOnly=false){
     const entryState=await readResearchEntry(latest.observation?.roundKey,{instance:entryInstance,epoch:readEpoch,roundKey:latest.observation?.roundKey});
     const entry=entryState.blocked?null:entryState.entry;
     if(statusOnly&&(provider.running!==true||provider.safety?.ready!==true)){
-      automaticRead={ready:false,reason:'jev_or_safety_paused'};automaticReadAt=Date.now();return automaticRead;
+      return automaticUnavailable('jev_or_safety_paused',latest.observation);
     }
     const at=Date.now(),o=latest.observation;
     const snapshot=PublicRecords.snapshot(o,latest.spot,!latest.enabled,'unknown',at);
     const quotes=PublicRecords.quoteStatuses(o,at,5000),binding=latest.observationBinding,session=provider.analysisSession;
     const privateContext=privateReply?.snapshot,held=privateContext?.position;
+    const appContext=globalThis.Proposals?.appContext?.(privateReply,at);
     const entrySourcesReady=['YES','NO'].some(side=>quotes[side]?.askStatus==='fresh');
     const heldBid=quotes[held?.side],closeSourceReady=held?.state==='held'&&privateContext?.orders?.state==='known'
       &&heldBid?.bidStatus==='fresh'&&Number.isFinite(heldBid.bid)&&Math.floor(heldBid.bid)>=1;
@@ -142,7 +243,7 @@ async function automaticContext(statusOnly=false){
     const cost=provider.runningCostEstimate,runningCostEstimate=cost?{status:cost.status,value:cost.value,roundStart:cost.roundStart,asOf:cost.asOf}:null;
     const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
     const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
-      jevRunning:provider.running,entry:entry?.roundKey===o?.roundKey?entry:null,privateContext,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
+      jevRunning:provider.running,entry:entry?.roundKey===o?.roundKey?entry:null,privateContext,executionBook:privateReply?.executionBook,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
       orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline,runningCostEstimate,settlementFeeCents},at);
     const waitingForNextCycle=!reason&&workflow?.waitingForNextCycle(provider,o,privateContext)===true;
     const settlementContextReady=!reason&&privateContext?.position?.state==='none'&&knownOrdersClear(privateContext?.orders)
@@ -153,7 +254,7 @@ async function automaticContext(statusOnly=false){
     if(settlementWait)reason='settlement_pending';
     if(!reason&&!proposals.current&&!waitingForNextCycle)reason='forecast_unavailable_or_changed';
     if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
-    if(!reason&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
+    if(!reason&&!appContext&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
     const value={ready:!reason,reason,boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
       acquisitionGrace:provider.running===true&&provider.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId,
@@ -166,7 +267,7 @@ async function automaticContext(statusOnly=false){
       workflowCycle:workflow?.cycleStatus(o?.roundKey),settlementContextReady,settlementWait};
     if(settlementWait)queueSettlementProof(value,latest);
     automaticRead=value;automaticReadAt=at;return value;
-  }catch{automaticRead={ready:false,reason:'automatic_context_unavailable'};automaticReadAt=Date.now();return automaticRead;}
+  }catch{return automaticUnavailable('automatic_context_unavailable');}
 }
 const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,executionPolicy:'buy_hold',
   onComplete:async()=>{
@@ -233,6 +334,8 @@ const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:wor
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
+  if(changes.enabled?.newValue===false||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
+    ||changes.collectorCommandId||changes.eventTabId||changes.observation&&changes.observation.oldValue?.roundKey!==changes.observation.newValue?.roundKey)revokeOwnExecution();
     if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId
     ||changes.jevRunning?.newValue===false&&['armed','submitting'].includes(autoSession?.status().state)){
     revokeSettlementAuthority();autoSession?.disarm('settings_or_session_changed');
@@ -262,7 +365,7 @@ function retainPrivateReply(value,commandId,observation){
   if(!key)return value;
   const previous=privateRounds.get(key)||(privateOverflow?.roundKey===key?privateOverflow:null);
   if(previous&&commandId<previous.commandId)return {order:previous.order,status:value.status};
-  if(previous&&unresolvedOrder(previous.order)&&(previous.documentId!==snapshot.binding.documentId||previous.order.reason==='previous_document_submission_unresolved')){
+  if(previous&&previous.order?.review?.eligibilityScope!=='app-owned-entry'&&previous.order?.scope!=='app-owned-entry'&&unresolvedOrder(previous.order)&&(previous.documentId!==snapshot.binding.documentId||previous.order.reason==='previous_document_submission_unresolved')){
     const knownId=previous.order.result?.id,review=previous.order.review;
     const candidates=snapshot.orders?.state==='known'?(snapshot.orders.items||[]).filter(item=>knownId?item.id===knownId
       :review?.action==='CANCEL'?item.id===review.orderId:item.id&&!previous.orderIds?.includes(item.id)&&item.side===review?.side
@@ -899,6 +1002,7 @@ function requestPrivate(message){
   if(message.event==='READ'&&[...privateRequests].some(record=>['PAUSE','OFF'].includes(record.event)))
     return Promise.resolve({status:{kind:'PAUSED',reason:'native_pause_pending'}});
   message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
+  if(['PAUSE','OFF','CANCEL'].includes(message.event))revokeOwnExecution();
   return new Promise(reply=>{
     const preparing=['PREPARE','PREPARE_CANCEL'].includes(message.event),manual=['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event),pausing=['PAUSE','OFF'].includes(message.event);
     const record={event:message.event,commandId:message.commandId,tabId:null,terminal:false,entryAuthority:message.entryAuthority||message.proposal?.entryAuthority,
@@ -923,21 +1027,25 @@ function requestPrivate(message){
       }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
     }
     const routing=Promise.resolve().then(async()=>{
-      const state=await chrome.storage.local.get(['eventTabId','enabled','observation']);
+      const state=await chrome.storage.local.get(['eventTabId','enabled','observation','orderSizing','collectorCommandId']);
       if(pausing&&record.terminal)return;
       const p=message.proposal;
       if(['ARM','UPDATE','PREPARE'].includes(message.event)&&p&&(p.mode==='BUY'&&['CLOSE','HOLD','CANCEL'].includes(p.action)||p.mode==='CLOSE'&&['BUY','BUY_MORE'].includes(p.action)))return entryPaused();
       if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
       record.tabId=state.eventTabId;record.originalObservation=state.observation;
+      record.collectorCommandId=state.collectorCommandId;
+      let executionBook=pausing?null:await ownBook(state.observation).catch(ownUnavailable);
       if(['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event)){
         await workflow?.refresh();
-        if(privateCapacityBlocked)return {order:{kind:'PAUSED',reason:'private_history_capacity'},status:{kind:'PAUSED',reason:'private_history_capacity'}};
         const publicState=await chrome.storage.local.get('observation');
         const prior=privateRounds.get(publicState.observation?.roundKey);
+        if(privateCapacityBlocked&&message.proposal?.eligibilityScope!=='app-owned-entry'
+          &&!(message.event==='COMMIT'&&prior?.order?.review?.eligibilityScope==='app-owned-entry'))return {order:{kind:'PAUSED',reason:'private_history_capacity'},status:{kind:'PAUSED',reason:'private_history_capacity'}};
         if(prior?.order?.reason==='previous_document_submission_unresolved')return {order:prior.order,status:{kind:'UNKNOWN',reason:prior.order.reason}};
         if(message.event==='PREPARE'){
           await workflow?.refresh();
           const failure=workflow?.check(message.proposal);if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
+          if(message.proposal?.action==='BUY'&&ownExecution&&message.proposal.eligibilityScope!=='app-owned-entry')return {order:{kind:'PAUSED',reason:'app_entry_scope_required'}};
         }
       }
       const tab=await chrome.tabs.get(state.eventTabId);
@@ -958,6 +1066,26 @@ function requestPrivate(message){
         if(record.entry&&!entryCurrent(record.entryAuthority,publicState.observation.roundKey)){
           workflow?.releaseReview(message.reviewId);return entryPaused();
         }
+        if(prior.order.review.action==='BUY'&&ownExecution){
+          const review=prior.order.review,epoch=ownEpoch,nav=tabNavigationVersions.get(state.eventTabId)||0,issuedAt=Date.now();
+          if(review.eligibilityScope!=='app-owned-entry'||executionBook.state!=='ready'||!executionBook.activeRun)throw Error('own_entry_unverified');
+          const isCurrent=()=>epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt&&Date.now()<record.expiresAt
+            &&entryCurrent(record.entryAuthority,publicState.observation.roundKey)&&workflow?.status().state==='running'
+            &&workflow.status().stopPending===false&&workflow.status().recoveryPending===false&&!record.roleInvalidated;
+          const binding={...review.binding,generation:record.commandId};
+          record.ownPool=executionBook.profileScope;record.ownReview=review;
+          record.ownPermit=await ownExecution.reserveForCommit(review,{runId:executionBook.activeRun.runId,attemptId:'attempt-'+crypto.randomUUID(),
+            adapterId:'native-ticket-v1',submitRequestId:'submit-'+crypto.randomUUID(),quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing),binding,
+            marketWindow:publicState.observation.window,expiresAt:record.expiresAt,isCurrent});
+          const latest=await chrome.storage.local.get(['eventTabId','collectorCommandId','observation','enabled','jevRunning','safetyState']);
+          if(!isCurrent()||latest.eventTabId!==state.eventTabId||latest.collectorCommandId!==state.collectorCommandId||latest.enabled!==true||latest.jevRunning!==true
+            ||latest.safetyState!=='healthy'||PublicRecords.contractFingerprint(latest.observation)!==review.binding.contractFingerprint)throw Error('own_execution_revoked');
+          executionBook=await ownBook(latest.observation);
+          if(!isCurrent()||!ownExecution.claimPermit(record.ownPermit))throw Error('own_execution_revoked');
+          record.ownStartedAt=Date.now();
+          record.ownTransport={...record.ownPermit,reviewFingerprint:review.fingerprint,action:review.action,side:review.side,quantity:review.quantity,
+            limitCents:review.limitCents,feesCents:review.feesCents,issuedAt:record.ownStartedAt};
+        }
         record.roundKey=publicState.observation.roundKey;record.submissionReserved=true;
         prior.version++;prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
       }
@@ -965,21 +1093,28 @@ function requestPrivate(message){
       const receiptTimeout=pausing?Math.max(0,record.expiresAt-Date.now()):preparing?8500:manual?2500:1500;
       if(pausing&&receiptTimeout===0)throw Error('content_timeout');
       record.dispatched=true;
+      if(message.event==='READ'&&ownExecution){record.ownReadTargets=(executionBook.readTargets||[]).filter(target=>target.roundKey===state.observation?.roundKey
+        &&target.contractFingerprint===PublicRecords.contractFingerprint(state.observation)&&target.sourceUrl===state.observation?.sourceUrl);
+        record.ownReadRequest='read-'+crypto.randomUUID();record.ownStartedAt=Date.now();}
       const response=chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
-        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt});
+        commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt,
+        ...(ownExecution?{executionBook,ownPermit:record.ownTransport,...(record.ownReadTargets?{ownReadTargets:record.ownReadTargets}: {})}: {})});
       return pausing?response:messageDeadline(response,receiptTimeout);
     });
     const outcome=pausing?messageDeadline(routing,Math.max(0,record.expiresAt-Date.now())):routing;
     outcome.catch(()=>{if(pausing)record.terminal=true;return cancel();}).then(async value=>{
       if(pausing)record.terminal=true;
-      if(record.roleInvalidated)return publish(record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}});
-      const retained=retainPrivateReply(value,record.commandId,record.originalObservation);
+      if(record.roleInvalidated){const stopped=record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}};
+        return publish(record.ownPermit?await ownPrivateResponse(stopped,record):stopped);}
+      const owned=ownExecution&&!pausing?await ownPrivateResponse(value,record):value;
+      const retained=retainPrivateReply(owned,record.commandId,record.originalObservation);
       if(message.event==='PREPARE'&&record.entry&&record.dispatched&&retained?.order?.kind==='REVIEW_READY'){
         const prior=privateRounds.get(retained.snapshot?.binding?.roundKey);
         if(prior?.commandId===record.commandId&&prior.order.review?.id===retained.order.review.id)prior.entryAuthority={reviewId:retained.order.review.id,stamp:record.entryAuthority};
       }
-      // A COMMIT that came back PAUSED never clicked the native submit, so its reservation is returned (#17).
-      if(message.event==='COMMIT'&&record.submissionReserved&&retained?.order?.kind==='PAUSED')workflow?.releaseReview(message.reviewId);
+      // App entry reservations require affirmative no-click evidence; PAUSED alone is not a receipt.
+      if(message.event==='COMMIT'&&record.submissionReserved&&retained?.order?.kind==='PAUSED'
+        &&(!record.ownPermit||retained.order.noClickConfirmed===true))workflow?.releaseReview(message.reviewId);
       if(retained?.snapshot){
         void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
         void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});
@@ -1009,12 +1144,27 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     readResearchEntry(message.roundKey).then(reply,()=>reply({...entryView(message.roundKey),blocked:true,entry:null}));return true;
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&['OWN_POOL_STATUS','OWN_POOL_ENROLL'].includes(message.type)){
+    (async()=>{
+      const state=await chrome.storage.local.get('observation');
+      if(message.type==='OWN_POOL_ENROLL'){
+        if(!ownExecution||message.declared!==true||message.noUnconfirmedAppOrders!==true||!Number.isSafeInteger(message.declaredCapCents)||message.declaredCapCents<1
+          ||!['stopped','completed'].includes(workflow?.status().state)||workflow.status().stopPending||workflow.status().recoveryPending)throw Error('declaration_not_verified');
+        await ownExecution.enrollDeclaredPool({declared:true,ledgerId:'ledger-'+crypto.randomUUID(),accountScope:'pool-'+crypto.randomUUID(),declaredCapCents:message.declaredCapCents});
+      }
+      return ownBook(state.observation);
+    })().then(reply,()=>reply(ownUnavailable()));return true;
+  }
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
     if(message.type==='WORKFLOW_START'&&!companionReady()){
       void ensureCompanion();reply({status:'companion_not_ready',dependency:companionStartup.status()});return false;
     }
     if(message.type==='WORKFLOW_STOP'||message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
-    const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?workflow.start(message)
+    if(message.type==='WORKFLOW_STOP'){
+      revokeOwnExecution();void ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId})).catch(()=>{});
+    }
+    const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?startOwnedWorkflow(message)
       :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
     task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
   }
