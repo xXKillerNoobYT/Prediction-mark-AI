@@ -63,6 +63,63 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('R2 actual safety provider and workflow preserve bounded and legacy rollover intent in both modes',async()=>{
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),Workflow=require('../extension/workflow-session.js');
+  const boundary=Date.parse('2026-11-14T23:45:00Z'),worker='11111111-1111-4111-8111-111111111111';
+  const originalFetch=globalThis.fetch;globalThis.fetch=async()=>{assert.fail('live network is forbidden');};
+  try{for(const mode of ['manual','auto'])for(const kind of ['next_first','crosses','user_stop','expired','old_later']){
+    let now=boundary-60000,current,command=1,calls=0,arms=0,auto={state:'disarmed',recoveryPending:false};const commands=[],history=createHistory();
+    function input(quarter,bad=false){
+      const at=new Date(now).toISOString(),clocks=['6:30','6:45','7:00','7:15'],from=clocks[quarter],to=clocks[quarter+1];
+      const title=`BTC 15 min · ${from}–${to} PM EST`;
+      const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${to} PM EST on November 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${from} PM EST on November 14, 2026, then the market resolves to Yes.`,title,null);
+      const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
+      const observation=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-continuity-'+quarter,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
+        acquisition:{generation:'same',cycleId:quarter+1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+        pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:40,ask:42,observedAt:at}))});
+      const snapshot=PublicRecords.snapshot(observation,spot,false,'recording',now);
+      if(bad){snapshot.liveUsable=false;snapshot.liveMissing=['event source freshness unverified'];}
+      current={observation,spot};history.ingest({type:'observation',at,evidenceReceivedAt:at,observation});
+      return {connection:{connected:true,generation:'same',instanceId:worker,disconnectSequence:0,hardDisconnectSequence:0},collectorStopped:false,snapshot};
+    }
+    const safety=createSafetySupervisor({now:()=>now});assert.equal(safety.observe(input(0)).ready,true);
+    const provider=createProviderSession({now:()=>now,getContext:settings=>history.packet(current.observation,current.spot,now,settings),
+      getSafety:()=>safety.status(),resumeSafety:id=>safety.resume(id),recoverSafetyData:proof=>safety.recoverData(proof),appendForecast:()=>{},
+      schedule:()=>({unref(){}}),cancelSchedule:()=>{},fetchImpl:async()=>{calls++;const data=response();data.usage.cost=0;return new Response(JSON.stringify(data));}});
+    provider.configure({key:'synthetic-offline-key',commandId:command++});
+    const flow=Workflow.create({now:()=>now,delay:async ms=>{now+=ms;},ensureObservations:async()=>{},pauseActions:async()=>true,
+      readProvider:async()=>provider.status(),configureProvider:async settings=>provider.updateSettings(settings),
+      controlProvider:async body=>{commands.push(body.action);provider.control({...body,commandId:command++});if(body.action==='start')await provider.tick();return provider.status();},
+      automatic:{status:()=>({...auto}),arm:async()=>{arms++;auto={state:'armed',recoveryPending:false};return auto;},disarm:reason=>{auto={state:'disarmed',reason,recoveryPending:false};},
+        pauseRecovery:()=>{if(auto.state==='armed'||auto.recoveryPending)auto={state:'paused',recoveryPending:true,reason:'source_recovery_wait'};}}});
+    const limit=kind==='expired'?1:5;
+    try{
+      assert.equal((await flow.start({mode,cycleLimit:limit,limits:{...Workflow.defaults,roundLimit:limit}})).state,'running');
+      const deadline=flow.status().deadline;
+      now=boundary-6000;safety.observe(input(0));provider.reconcileContext();await provider.tick();
+      if(kind==='crosses'){now=boundary-1000;safety.observe(input(0,true));provider.reconcileContext();await flow.refresh();}
+      now=boundary+20000;const waiting=safety.observe(input(kind==='old_later'?0:1,true));assert.equal(waiting.dataRecoveryEligible,true);
+      provider.reconcileContext();await flow.refresh();
+      if(kind==='user_stop')await flow.stop();
+      const before=calls;
+      now=boundary+(kind==='old_later'?901000:32000);safety.observe(input(kind==='old_later'?2:1));provider.reconcileContext();await flow.refresh();
+      if(kind==='user_stop'||kind==='expired'){
+        assert.equal((await provider.tick()).status,'not_started');assert.equal(calls,before);assert.equal(provider.status().running,false);
+        await flow.refresh();assert.equal(flow.status().state,kind==='user_stop'?'stopped':'completed');
+        assert.equal(flow.status().remainingCycles,kind==='expired'?0:4);assert.equal(flow.status().recoveryPending,false);
+      }else{
+        assert.equal(provider.status().running,true);assert.equal(provider.status().forecastRefreshPending,true);
+        assert.equal(flow.status().recoveryPending,true);assert.equal(flow.check({action:'BUY'}),'workflow_not_running');
+        assert.equal((await provider.tick()).status,'forecast_recorded');await flow.refresh();
+        if(mode==='auto'){assert.equal(flow.status().state,'paused','independent Auto validation is still required');auto={state:'armed',recoveryPending:false};}
+        await flow.refresh();assert.equal(flow.status().state,'running');assert.equal(flow.status().mode,mode);assert.equal(flow.status().remainingCycles,kind==='old_later'?3:4);
+        assert.equal(flow.status().deadline,deadline);assert.deepEqual(commands,['start']);assert.equal(arms,mode==='auto'?1:0);assert.equal(calls,before+1);
+      }
+      assert.equal(commands.filter(action=>action==='start').length,1);assert.equal(arms,mode==='auto'?1:0,'public recovery never re-arms Auto');
+    }finally{provider.stop();}
+  }}finally{globalThis.fetch=originalFetch;}
+});
+
 test('a current running default permits research after model latency without declaring an account state',async()=>{
   const f=fixture(),records=[];let running=false,ack=null,s;
   const entry=()=>({roundKey:f.current().roundKey,state:ack?.state??'unknown',hold:ack?.hold??true,
