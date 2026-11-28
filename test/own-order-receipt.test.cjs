@@ -445,3 +445,54 @@ test('static browser export exposes the same pure API without CommonJS or any tr
   assert.deepEqual(Object.keys(context.OwnOrderReceipt).sort(),['accept','begin','observePage','resumeKnown','revoke']);
   assert.equal(context.OwnOrderReceipt.begin(attempt(),BASE+10).status,'UNKNOWN');assert.deepEqual(calls,[]);
 });
+
+function acknowledgedAtOne(){
+  const initial=begin(attempt(),BASE),row=receipt({receiptSequence:1,status:'ACKNOWLEDGED',observedAt:BASE+1,receivedAt:BASE+1,sourceUpdatedAt:BASE+1});
+  const state=accept(initial,row,provenance(row,{kind:'submit_ack',requestId:'submit-one',requestStartedAt:BASE}),BINDING,BASE+1);
+  assert.equal(state.status,'UNKNOWN');assert.equal(state.reason,'submission_acknowledged');assert.equal(state.brokerOrderId,'order-one');
+  return {state,row};
+}
+function pendingAtTwo(){return receipt({receiptSequence:2,status:'PENDING',observedAt:BASE+2,receivedAt:BASE+2,sourceUpdatedAt:BASE+1});}
+function readAtTwo(row){return provenance(row,{requestId:'fresh-owned-read',requestStartedAt:BASE+2});}
+
+test('a fresh owned read resolves acknowledgement to pending without renewing identical source facts',()=>{
+  const {state}=acknowledgedAtOne(),row=pendingAtTwo(),pending=accept(state,row,readAtTwo(row),BINDING,BASE+2);
+  assert.equal(pending.status,'PENDING');assert.equal(pending.receiptSequence,2);assert.equal(pending.filledQuantity,0);assert.equal(pending.remainingQuantity,3);
+  assert.equal(pending.sourceUpdatedAt,BASE+1);assert.equal(pending.observedAt,BASE+2);assert.equal(pending.receivedAt,BASE+2);assert.equal(pending.feeCents,null);
+  assert.equal(state.sourceUpdatedAt,BASE+1);assert.equal(state.receiptSequence,1);assert.equal(state.status,'UNKNOWN');
+});
+
+test('same-source acknowledgement resolution keeps ownership request freshness and economic guards',()=>{
+  const {state}=acknowledgedAtOne(),row=pendingAtTwo();assert.equal(accept(state,row,readAtTwo(row),BINDING,BASE+2).status,'PENDING');
+  for(const change of [{brokerOrderId:'different-order'},{sourceUpdatedAt:BASE},{feeCents:2,feeUnit:'cents'},
+    {status:'PARTIALLY_FILLED',filledQuantity:1,remainingQuantity:2},{status:'FILLED',filledQuantity:3,remainingQuantity:0},
+    {status:'CANCELED',filledQuantity:0,remainingQuantity:0},{status:'REJECTED',filledQuantity:0,remainingQuantity:0},
+    {status:'EXPIRED',filledQuantity:0,remainingQuantity:0},{status:'SETTLED',filledQuantity:3,remainingQuantity:0}]){
+    const changed={...row,...change};retained(state,accept(state,changed,readAtTwo(changed),BINDING,BASE+2));
+  }
+  for(const change of [{binding:{...BINDING,documentId:'wrong-document'}},{binding:{...BINDING,generation:4}},
+    {kind:'submit_ack',requestId:'wrong-submit'},{requestStartedAt:BASE+3}])
+    retained(state,accept(state,row,{...readAtTwo(row),...change},BINDING,BASE+2));
+  retained(state,accept(state,row,readAtTwo(row),BINDING,BASE+5002));
+  const advanced={...row,receiptSequence:2,status:'PARTIALLY_FILLED',filledQuantity:1,remainingQuantity:2,sourceUpdatedAt:BASE+3,observedAt:BASE+3,receivedAt:BASE+3};
+  const partial=accept(state,advanced,provenance(advanced,{requestStartedAt:BASE+2}),BINDING,BASE+3);assert.equal(partial.status,'PARTIALLY_FILLED');assert.equal(partial.filledQuantity,1);
+});
+
+test('known journal acknowledgement resumes pending in a new document while retaining original source time',()=>{
+  const {row:ack}=acknowledgedAtOne(),value=anchor({receipt:ack}),row=receipt({receiptSequence:2,status:'PENDING',sourceUpdatedAt:BASE+1},BASE+60000);
+  const pending=resumed(value,row);assert.equal(pending.status,'PENDING');assert.equal(pending.reconcileOnly,true);assert.equal(pending.sourceUpdatedAt,BASE+1);
+  assert.equal(pending.observedAt,BASE+59980);assert.equal(pending.receivedAt,BASE+59990);assert.equal(pending.attempt.expiresAt,BASE+30000);
+  assert.equal(resumed(value,{...row,brokerOrderId:'wrong-owned-id'}).status,'UNKNOWN');
+  assert.equal(resumed(value,row,BASE+60000,{}, {binding:{...NEW_BINDING,documentId:'wrong'}}).status,'UNKNOWN');
+  assert.equal(resumed(value,row,BASE+64980).status,'UNKNOWN');
+});
+
+test('known broker pending and filled states still reject same-source changes after ACK correction',()=>{
+  const {state}=acknowledgedAtOne(),row=pendingAtTwo(),pending=accept(state,row,readAtTwo(row),BINDING,BASE+2);assert.equal(pending.status,'PENDING');
+  for(const patch of [{status:'PARTIALLY_FILLED',filledQuantity:1,remainingQuantity:2},{feeCents:2,feeUnit:'cents'},
+    {status:'CANCELED',filledQuantity:0,remainingQuantity:0}]){
+    const changed={...row,...patch,receiptSequence:3,observedAt:BASE+3,receivedAt:BASE+3};retained(pending,accept(pending,changed,provenance(changed,{requestStartedAt:BASE+2}),BINDING,BASE+3));
+  }
+  const filled=read(acknowledged(),{status:'FILLED',filledQuantity:3,remainingQuantity:0}),settled=receipt({receiptSequence:3,status:'SETTLED',filledQuantity:3,remainingQuantity:0,sourceUpdatedAt:filled.sourceUpdatedAt},BASE+2000);
+  assert.equal(filled.status,'FILLED');retained(filled,accept(filled,settled,provenance(settled),BINDING,BASE+2000));
+});
