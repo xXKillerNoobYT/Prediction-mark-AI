@@ -1062,6 +1062,12 @@ if (globalThis.chrome?.storage) {
         autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
       }
       if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
+      if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){
+        if(value.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false
+          ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==undefined&&value.automatic.recoveryPending!==false)throw Error('workflow_stop_unverified');
+        acceptWorkflow(value);
+        setText('workflowControlResult','Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]');return;
+      }
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
       acceptWorkflow(value);
