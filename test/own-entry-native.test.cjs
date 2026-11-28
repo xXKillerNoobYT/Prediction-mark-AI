@@ -2,7 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
 const fixture=fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8');
-const sources=['market.js','public-records.js','order-sizing.js','ticket.js','order-controller.js'].map(file=>fs.readFileSync(path.join(__dirname,'../extension',file),'utf8'));
+const sources=['market.js','public-records.js','estimate.js','order-sizing.js','auto-policy.js','ticket.js','order-controller.js'].map(file=>fs.readFileSync(path.join(__dirname,'../extension',file),'utf8'));
 
 async function scenario(browser,mode='PENDING'){
   const page=await browser.newPage();
@@ -11,6 +11,7 @@ async function scenario(browser,mode='PENDING'){
     for(const content of sources)await page.addScriptTag({content});
     return await page.evaluate(async mode=>{
       const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,clicks=0,reviewClicks=0,controller;
+      const reviewFees=mode==='FEE_ZERO'?162:mode==='FEE_NEGATIVE'?163:2;
       Date.now=()=>tick;
       const at=new Date(tick).toISOString(),url='https://robinhood.com/events/synthetic-ticket',title=document.querySelector('h1').textContent;
       const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
@@ -41,7 +42,7 @@ async function scenario(browser,mode='PENDING'){
       document.querySelector('#review').addEventListener('click',()=>{
         reviewClicks++;
         form.innerHTML=`<h2>${sideLabel} · $100.00 or above</h2><h3>Review order</h3>`+fields([
-          ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees','2¢'],['Time in force','Good till date'],['Expiration','November 14, 2026 6:45 PM EST']
+          ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees',reviewFees+'¢'],['Time in force','Good till date'],['Expiration','November 14, 2026 6:45 PM EST']
         ])+'<button type="button" id="owned-submit">Submit order</button>';
         document.querySelector('#owned-submit').addEventListener('click',()=>{
           clicks++;tick=base+1;
@@ -56,7 +57,13 @@ async function scenario(browser,mode='PENDING'){
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'owned-document',readPublic:()=>env,now:()=>tick});
       const before=adapter.readAccount(1);
       const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:3,eligible:true,expiresAt:new Date(base+30000).toISOString(),
-        limits:{minimumCents:20,recommendedCents:29,maximumCents:50},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+        probability:.85,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:50},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+      if(mode==='PROBABILITY_MISSING')delete proposal.probability;
+      if(mode==='PROBABILITY_NONFINITE')proposal.probability=NaN;
+      if(mode==='PROBABILITY_INVALID')proposal.probability=1.1;
+      if(mode==='RESERVE_MISSING')delete proposal.exitFeeReserveCents;
+      if(mode==='RESERVE_NONFINITE')proposal.exitFeeReserveCents=Infinity;
+      if(mode==='RESERVE_BELOW_FLOOR')proposal.exitFeeReserveCents=1;
       if(mode!=='LEGACY_UNKNOWN'&&mode!=='LEGACY_KNOWN')proposal.eligibilityScope='app-owned-entry';
       let book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'synthetic-ledger',revision:1,state:'ready',reason:null,validatedAt:base,
         activeRun:{closedAt:null,quantitySettingsFingerprint:OrderSizing.fingerprint(policy),maxContractsPerCycle:3,maxPriceCents:50},budget:{availableDeclaredCents:300},
@@ -69,6 +76,7 @@ async function scenario(browser,mode='PENDING'){
       if(mode==='PREEXISTING_IN_REVIEW')form.insertAdjacentHTML('beforeend',fields([['Order ID','owned-result-one']]));
       const changeReview=(name,value)=>{[...form.querySelectorAll('dt')].find(node=>node.textContent===name).nextElementSibling.textContent=value;};
       if(mode==='REVIEW_FEES_CHANGED')changeReview('Fees','3¢');
+      if(mode==='FEE_NEGATIVE_BEFORE_SUBMIT')changeReview('Fees','163¢');
       if(mode==='REVIEW_PRICE_CHANGED')changeReview('Limit price','30¢');
       if(mode==='STOP_BEFORE')controller.pause('user_pause');
       book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:3}}};
@@ -159,4 +167,20 @@ test('known-ID native reads preserve original update time; absence is unobserved
     for(const mode of ['READ_ABSENT','READ_WRONG_ROUND']){const r=await scenario(browser,mode);assert.equal(r.ownedRead.kind,'unobserved',mode);assert.equal(r.clicks,1);}
     for(const mode of ['READ_DUPLICATE','READ_CONFLICT']){const r=await scenario(browser,mode);assert.equal(r.ownedRead.kind,'conflict',mode);assert.equal(r.clicks,1);}
   }finally{await browser.close();}
+});
+test('actual native initial BUY never submits zero/negative reviewed value or missing analysis',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const mode of ['PENDING','NO_PENDING']){const r=await scenario(browser,mode);assert.equal(r.prepared.kind,'REVIEW_READY');assert.equal(r.clicks,1);}
+    for(const mode of ['FEE_ZERO','FEE_NEGATIVE','PROBABILITY_MISSING','PROBABILITY_NONFINITE','PROBABILITY_INVALID','RESERVE_MISSING','RESERVE_NONFINITE','RESERVE_BELOW_FLOOR']){
+      const r=await scenario(browser,mode);assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
+      assert.equal(r.prepared.reason,mode.startsWith('FEE_')?'reviewed_edge_not_positive':'reviewed_edge_unverified',mode);
+    }
+    const changed=await scenario(browser,'FEE_NEGATIVE_BEFORE_SUBMIT');assert.equal(changed.prepared.kind,'REVIEW_READY');assert.equal(changed.submitted.kind,'PAUSED');assert.equal(changed.clicks,0);
+  }finally{await browser.close();}
+});
+test('the declared content loader provides the actual policy and its dependencies before the native controller',()=>{
+  const manifest=JSON.parse(fs.readFileSync(path.join(__dirname,'../extension/manifest.json'),'utf8'));
+  const js=manifest.content_scripts.find(script=>script.js.includes('order-controller.js')).js;
+  for(const dep of ['estimate.js','public-records.js','order-sizing.js'])assert.ok(js.indexOf(dep)<js.indexOf('auto-policy.js'));
+  assert.ok(js.indexOf('auto-policy.js')<js.indexOf('order-controller.js'));
 });
