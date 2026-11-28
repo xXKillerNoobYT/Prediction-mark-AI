@@ -99,6 +99,30 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
 const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
 const cancelAck=()=>({status:{kind:'OFF',reason:'request_timeout',generation:3},order:{kind:'PAUSED',reason:'request_timeout'}});
 const runOptions=r=>({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:{...r.limits,roundLimit:3},requireStopped:true});
+
+test('M4 production Auto holds to settlement despite saved or request managed-policy injection',async()=>{
+  for(const side of ['YES','NO']){
+    const r=autoThree();r.state.executionPolicy='managed';r.state.autoExecutionPolicy='managed';
+    const start=await r.invoke({...runOptions(r),executionPolicy:'managed'});assert.equal(start.state,'running');assert.equal(start.cycleLimit,3);
+    await r.tick();assert.equal(r.events.filter(m=>m.event==='COMMIT').length,1);
+    r.account.position={state:'held',side,quantity:1,availableCloseQuantity:1};
+    Object.assign(r.proposal,{id:'close-after-fill',action:'CLOSE',side,probability:.1});
+    await r.tick();await r.tick();assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'holding_to_settlement');
+    assert.equal(r.events.filter(m=>m.event==='PREPARE').length,1);assert.equal(r.events.filter(m=>m.event==='COMMIT').length,1);
+    assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).remainingCycles,3);assert.equal(r.provider.running,true);
+  }
+});
+
+test('M4 production Auto refuses an externally held position but Manual CLOSE remains user controlled',async()=>{
+  const auto=rig();auto.account.position={state:'held',side:'NO',quantity:1,availableCloseQuantity:1};Object.assign(auto.proposal,{action:'CLOSE',side:'NO',probability:.1});
+  assert.equal((await auto.invoke({type:'AUTO_ARM',limits:auto.limits,executionPolicy:'managed'})).state,'armed');await auto.tick();
+  assert.equal(auto.status().reason,'holding_to_settlement');assert.equal(auto.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  const manual=rig({workflowWrites:true});manual.account.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  Object.assign(manual.proposal,{action:'CLOSE',probability:.1});assert.equal((await manual.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:manual.limits})).state,'running');
+  const prepared=await manual.invoke({type:'privateTicket',event:'PREPARE',proposal:manual.proposal});assert.equal(prepared.order.kind,'REVIEW_READY');assert.equal(prepared.order.review.action,'CLOSE');
+  const submitted=await manual.invoke({type:'privateTicket',event:'COMMIT',reviewId:prepared.order.review.id});assert.equal(submitted.order.kind,'FILLED');assert.equal(manual.account.position.state,'none');
+  assert.equal(manual.status().state,'disarmed');
+});
 function autoThree(){const r=rig({workflowWrites:true});r.provider.running=false;r.provider.state='configured_stopped';r.provider.settings.intervalSeconds=30;
   r.provider.analysisSession.limit=3;r.provider.analysisSession.deadline=iso(Date.parse(r.provider.analysisSession.anchorStart)+3*900000);return r;}
 
@@ -398,46 +422,41 @@ test('a manual workflow submit consumes one cycle entry and stopped workflow rej
   await r.invoke({type:'WORKFLOW_STOP'});
   assert.equal((await prepare()).order.reason,'workflow_not_running');assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
 });
-async function completedAutoCycle(){
+async function heldAutoCycle(){
   const r=rig({workflowWrites:true});
   assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:{...r.limits,maxOrders:4}})).state,'running');
   await r.tick();assert.equal(r.account.position.state,'held');
   Object.assign(r.proposal,{id:'close-decision',action:'CLOSE',probability:.1});
   await r.tick();await new Promise(setImmediate);
-  assert.equal(r.account.position.state,'none');assert.equal(r.provider.state,'waiting_for_next_cycle');assert.equal(r.provider.lastForecast,null);
+  assert.equal(r.account.position.state,'held');assert.equal(r.provider.running,true);assert.notEqual(r.provider.lastForecast,null);
+  assert.equal(r.status().reason,'holding_to_settlement');assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
   return r;
 }
-test('confirmed flat auto cycle stays armed while intentional waiting has no forecast or further mutations',async()=>{
-  const r=await completedAutoCycle(),mutations=r.events.filter(event=>event.event!=='READ').length;
+test('confirmed held auto cycle stays armed with its original forecast and no automatic sale',async()=>{
+  const r=await heldAutoCycle(),mutations=r.events.filter(event=>event.event!=='READ').length;
   await r.tick();const status=await r.invoke({type:'WORKFLOW_STATUS'});
-  assert.equal(status.state,'running');assert.equal(status.reason,'pending_next_cycle');assert.equal(r.status().state,'armed');
-  assert.equal(r.status().reason,'pending_next_cycle');assert.equal(r.provider.running,true);
+  assert.equal(status.state,'running');assert.equal(status.reason,null);assert.equal(r.status().state,'armed');
+  assert.equal(r.status().reason,'holding_to_settlement');assert.equal(r.provider.running,true);assert.equal(status.remainingCycles,4);
   assert.equal(r.events.filter(event=>event.event!=='READ').length,mutations);
   assert.equal(r.writes.some(write=>write.body.action==='stop'),false);
-  r.advance(840000);Object.assign(r.account.binding,{roundKey:'next-round'});r.account.observedAt=iso(T+840000);
-  Object.assign(r.state.observation,{roundKey:'next-round',window:{start:iso(T+840000),end:iso(T+1740000)}});
-  r.state.observationBinding.roundKey='next-round';r.provider.state='running';r.provider.lastForecast={};r.provider.analysisSession.elapsedWindows=2;
-  r.provider.runningCostEstimate={status:'assumed',value:2,roundStart:iso(T+840000),asOf:iso(T+840000)};
-  Object.assign(r.proposal,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(T+840000),expiresAt:iso(T+850000)});
-  await r.tick();assert.equal(r.status().state,'armed');assert.notEqual(r.status().reason,'pending_next_cycle');
-  assert.equal(r.events.filter(event=>event.event==='COMMIT').length,3,'a fresh next quarter can start the next entry episode');
+  assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
 });
 
-test('an exhausted Unlimited dollar limit ends the shared run once after its close receipt is retained',async()=>{
+test('an exhausted Unlimited dollar limit cannot force an automatic sale of a held position',async()=>{
   for(const cap of [46,47]){
   const r=rig({workflowWrites:true});r.provider.analysisSession.deadline=null;
   const limits={...r.limits,maxSpendCents:cap,maxOrders:4,roundLimit:0,maxContractsPerCycle:1,runningCostCentsPerOrder:2};
   assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:0,limits})).state,'running');
   await r.tick();assert.equal(r.account.position.state,'held');assert.equal(r.provider.running,true);
   Object.assign(r.proposal,{id:'budget-close',action:'CLOSE',probability:.1});
-  await r.tick();assert.equal(r.account.position.state,'none');
+  await r.tick();assert.equal(r.account.position.state,'held');
   await r.tick();await new Promise(setImmediate);
   const status=await r.invoke({type:'WORKFLOW_STATUS'});
-  assert.equal(status.state,'completed');assert.equal(status.reason,'spending_limit_reached');assert.equal(status.remainingCycles,null);
-  assert.equal(status.spentCents,46);assert.equal(r.provider.running,false);
-  assert.equal(r.writes.filter(item=>item.body.action==='stop').length,1);
+  assert.equal(status.state,'running');assert.equal(status.remainingCycles,null);assert.equal(r.status().reason,'holding_to_settlement');
+  assert.equal(status.spentCents,46);assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(item=>item.body.action==='stop').length,0);
   assert.equal(r.writes.filter(item=>item.body.action==='wait_next_cycle').length,0);
-  assert.equal(r.events.filter(item=>item.event==='COMMIT').length,2);
+  assert.equal(r.events.filter(item=>item.event==='COMMIT').length,1);
   }
 });
 test('waiting without completed-cycle proof or with stale sources holds actions while the run stays armed',async()=>{
@@ -446,7 +465,7 @@ test('waiting without completed-cycle proof or with stale sources holds actions 
   missing.provider.state='waiting_for_next_cycle';missing.provider.lastForecast=null;await missing.tick();
   assert.equal(missing.status().state,'armed');assert.equal(missing.status().reason,'forecast_unavailable_or_changed');
   assert.equal(missing.events.filter(event=>event.event==='COMMIT').length,missingCommits,'no action while the forecast is missing');
-  const stale=await completedAutoCycle(),staleCommits=stale.events.filter(event=>event.event==='COMMIT').length;
+  const stale=await heldAutoCycle(),staleCommits=stale.events.filter(event=>event.event==='COMMIT').length;
   stale.stale();await stale.tick();assert.equal(stale.status().state,'armed');
   assert.equal(stale.status().reason,'fresh_observed_quotes_required');
   assert.equal(stale.events.filter(event=>event.event==='COMMIT').length,staleCommits,'no action on stale quotes');
