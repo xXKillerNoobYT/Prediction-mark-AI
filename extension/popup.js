@@ -1051,20 +1051,24 @@ if (globalThis.chrome?.storage) {
   }
   async function startWorkflow(mode=workflowMode(),requestedPreferences=null){
     if(workflowBusy||workflowRecovering()||!stateLoaded)return;
-    const preferences=requestedPreferences||workflowPreferences(),generation=++workflowGeneration;
+    const preferences=requestedPreferences||workflowPreferences(),generation=++workflowGeneration,providerToken=providerGeneration;
     workflowBusy=true;privateUiGeneration++;renderWorkflow();
     setText('workflowControlResult','Starting observations and Jev. Orders wait for verified current inputs.');
     try{
       const limits={...preferences.limits,roundLimit:preferences.cycleLimit};
-      const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration)return;
+      const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
       if(value?.status==='companion_not_ready'){
         if(value.dependency)state.companionStartup=value.dependency;
         autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
       }
+      if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
+      if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
+      if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
       acceptWorkflow(value);
-      if(value.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
-      if(value.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       await chrome.storage.local.set({workflowPreferences:{...preferences,mode},strengthThreshold:limits.minRating});
+      if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
+      if(value.state==='running'&&value.stopPending===false&&value.recoveryPending===false
+        &&!stopUnconfirmed&&!workflowStopUnconfirmed&&!['stop','disconnect'].includes(pendingJevAction))stopRequested=false;
       for(const id of LIMIT_INPUTS)dirtyInputs.delete(id);
       const startup=Object.hasOwn(startupMessages,value.startBlocker)?value.startBlocker:'unknown_startup_blocker';
       setText('workflowControlResult',value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
