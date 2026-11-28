@@ -3,11 +3,11 @@ const {createProviderSession}=require('../companion/provider-session.cjs');
 const {fixture,response}=require('./provider-session.test.cjs');
 function storage(seed=null){let value=seed;return {supported:true,load:()=>value,save:v=>{value=structuredClone(v);},value:()=>value};}
 function setup(db=storage()) {
- const f=fixture();let callback=null,calls=0,resolve;
- const s=createProviderSession({stateStore:db,getContext:f.getContext,now:f.now,appendForecast:()=>{},
+ const f=fixture(),usage=[],records=[];let callback=null,calls=0,resolve;
+ const s=createProviderSession({stateStore:db,getContext:f.getContext,now:f.now,appendForecast:record=>records.push(record),onUsage:(kind,event)=>usage.push({kind,...event}),
    schedule:fn=>{callback=fn;return {unref(){}};},cancelSchedule:()=>{callback=null;},
    fetchImpl:()=>{calls++;return new Promise(done=>{resolve=done;});}});
- return {s,f,db,fire:()=>callback?.(),calls:()=>calls,resolve:()=>resolve(new Response(JSON.stringify(response())))};
+ return {s,f,db,usage,records,fire:()=>callback?.(),calls:()=>calls,resolve:()=>resolve(new Response(JSON.stringify(response())))};
 }
 function start(s){s.configure({key:'synthetic-key-only',commandId:1});s.control({action:'start',commandId:2});}
 function nextCycle(f){
@@ -65,7 +65,10 @@ test('first partial window anchors once and deadline stops idle and in-flight wo
  const pending=a.s.tick();assert.equal(a.calls(),1);assert.equal((await a.s.tick()).status,'busy');
  a.f.advance(71*60000);a.fire();st=a.s.status();assert.equal(st.running,false);assert.equal(st.analysisSession.phase,'completed');
  assert.equal(st.analysisSession.elapsedWindows,5);assert.ok(st.analysisSession.deadline);a.resolve();assert.equal((await pending).status,'discarded');
- assert.equal(a.s.status().reportedCost,.001);assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),1);
+ assert.equal(a.s.status().reportedCost,0);assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),1);
+ assert.deepEqual(a.usage.map(event=>event.kind),['request','unknown']);assert.equal(a.usage[0].id,a.usage[1].id);
+ assert.equal(a.usage[1].reportedCostDollars,undefined);assert.equal(a.records.length,0);assert.equal(a.s.status().lastForecast,null);
+ assert.equal(a.s.status().requestInFlight,false);
 });
 test('paused and restored sessions remain stopped and expire without new observations',()=>{
  const a=setup();a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5});start(a.s);a.s.control({action:'stop',commandId:3});let old=a.s.status().analysisSession.anchorStart;

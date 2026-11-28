@@ -28,10 +28,15 @@ test('version-three settings migrate to unknown costs and version-four assumptio
  const restored=make(db);assert.deepEqual(restored.status().settings.decisionCosts,{runningCostPerRoundCents:2.5,settlementFeeCents:0});
  assert.equal(restored.status().running,false);assert.equal(restored.status().lastForecast,null);
 });
-test('failed and discarded calls and returned cost survive restart',async()=>{
- const db=fake(initial),f=fixture();let resolve;const s=make(db,f,()=>new Promise(done=>resolve=done));start(s);
+test('failed and discarded calls preserve known cost across restart while unread late cost stays unknown',async()=>{
+ const db=fake(initial),f=fixture(),usage=[],records=[];let resolve;
+ const s=createProviderSession({stateStore:db,getContext:f.getContext,now:f.now,fetchImpl:()=>new Promise(done=>resolve=done),
+   appendForecast:record=>records.push(record),onUsage:(kind,event)=>usage.push({kind,...event})});start(s);
  const pending=s.tick();s.control({action:'stop',commandId:3});resolve(new Response(JSON.stringify(response())));
- assert.equal((await pending).status,'discarded');let v=make(db,f).status();assert.equal(v.calls,4);assert.equal(v.discarded,2);assert.equal(v.reportedCost,.251);
+ assert.equal((await pending).status,'discarded');let v=make(db,f).status();assert.equal(v.calls,4);assert.equal(v.discarded,2);assert.equal(v.reportedCost,.25);
+ assert.deepEqual(usage.map(event=>event.kind),['request','unknown']);assert.equal(usage[0].id,usage[1].id);
+ assert.equal(usage[1].reportedCostDollars,undefined);assert.equal(records.length,0);assert.equal(s.status().lastForecast,null);
+ assert.equal(s.status().requestInFlight,false);assert.equal(v.lastForecast,null);
  f.advance(16000);const bad=make(db,f,async()=>{throw Error('failure');});start(bad);const failure=await bad.tick();
  assert.equal(failure.status,'provider_backoff');assert.equal(failure.code,'provider_network_unavailable');
  assert.equal(Date.parse(failure.retryAt),f.now()+30000);assert.equal(bad.status().lastError.recovery,'retry');
