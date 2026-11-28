@@ -168,7 +168,7 @@ async function automaticContext(statusOnly=false){
     automaticRead=value;automaticReadAt=at;return value;
   }catch{automaticRead={ready:false,reason:'automatic_context_unavailable'};automaticReadAt=Date.now();return automaticRead;}
 }
-const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,
+const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,executionPolicy:'buy_hold',
   onComplete:async()=>{
     if(autoSession?.status().reason==='spending_limit_reached'&&workflow?.status().state!=='stopped'){
       if(workflow.status().state!=='completed')await workflow.stop('completed','spending_limit_reached');

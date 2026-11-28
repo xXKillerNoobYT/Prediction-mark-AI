@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const {create}=require('../extension/auto-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00.000Z');
 const LIMITS={maxSpendCents:1000,maxContracts:10,maxOrders:10,minRating:7,roundLimit:10,runningCostCentsPerOrder:1};
-function fixture(replyTransform=reply=>reply){
+function engineFixture(executionOptions={},replyTransform=reply=>reply){
   let now=BASE,prepareHook=null,commitHook=null,readHook=null,cancelHook=null,pauseHook=null,completed=0,reviewFees=2;const events=[],issues=[];
   const binding={tabId:1,documentId:'document',collectorCommandId:1,roundKey:'round-1',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const proposal={...binding,id:'decision-1',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryTradingNetCents:72,entryPlanningNetCents:70,quantity:2,limits:{recommendedCents:40},probability:.8,
@@ -16,7 +16,7 @@ function fixture(replyTransform=reply=>reply){
       pendingEntryQuantity:0,pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}},order:{kind:'IDLE'},status:{kind:'OFF'}}};
   const review=()=>({id:'review-1',verified:true,binding:structuredClone(binding),action:proposal.action,side:proposal.side,quantity:proposal.quantity,
     limitCents:proposal.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'End of event',preparedAt:new Date(now).toISOString()});
-  const engine=create({now:()=>now,onComplete:()=>completed++,read:async()=>{if(readHook)await readHook();return structuredClone(context);},reportIssue:value=>issues.push(value),
+  const engine=create({...executionOptions,now:()=>now,onComplete:()=>completed++,read:async()=>{if(readHook)await readHook();return structuredClone(context);},reportIssue:value=>issues.push(value),
     request:async(event,p,extra)=>{events.push({event,p,extra});
       if(event==='PREPARE'){if(prepareHook)await prepareHook();context.privateReply.order={kind:'REVIEW_READY',review:review()};return replyTransform(structuredClone(context.privateReply),event,extra);}
       if(event==='PREPARE_CANCEL'&&cancelHook)return replyTransform(await cancelHook(extra),event,extra);
@@ -28,8 +28,91 @@ function fixture(replyTransform=reply=>reply){
     prepare:fn=>prepareHook=fn,commit:fn=>commitHook=fn,read:fn=>readHook=fn,cancel:fn=>cancelHook=fn,pause:fn=>pauseHook=fn,fees:value=>reviewFees=value,
     commits:()=>events.filter(e=>e.event==='COMMIT'),prepares:()=>events.filter(e=>e.event==='PREPARE')};
 }
+function managedFixture(replyTransform){return engineFixture({executionPolicy:'managed'},replyTransform);}
+
+test('M4 raw default enters one BUY and holds the confirmed position through its original countdown',async()=>{
+  const f=engineFixture();f.proposal.quantity=1;f.context.roundLimit=3;
+  const deadline=f.context.sessionDeadline;
+  await f.engine.arm({...LIMITS,roundLimit:3,maxContractsPerCycle:1});await f.engine.tick();
+  assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);assert.equal(f.commits()[0].p.action,'BUY');assert.equal(f.commits()[0].p.quantity,1);
+  f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+  Object.assign(f.proposal,{id:'profitable-close',action:'CLOSE',probability:.1,strength:10});
+  await f.engine.tick();await f.engine.tick();
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'holding_to_settlement');
+  assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
+  assert.equal(f.context.sessionDeadline,deadline);assert.equal(f.engine.status().limits.roundLimit,3);assert.equal(f.engine.status().progress.contracts,1);
+});
+
+test('M4 buy-hold never sells or adds to either side of a user-held position',async()=>{
+  for(const executionOptions of [{},{executionPolicy:'buy_hold'}])for(const side of ['YES','NO'])for(const action of ['CLOSE','BUY_MORE']){
+    const f=engineFixture(executionOptions);Object.assign(f.proposal,{action,side,strength:10,probability:action==='CLOSE'?.1:.9});
+    f.context.privateReply.snapshot.position={state:'held',side,quantity:2,availableCloseQuantity:2};
+    await f.engine.arm(LIMITS);await f.engine.tick();
+    assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'holding_to_settlement');
+    assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);assert.equal(f.engine.status().progress.spentCents,0);
+  }
+  const managed=managedFixture();Object.assign(managed.proposal,{action:'CLOSE',probability:.1});
+  managed.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  await managed.engine.arm(LIMITS);await managed.engine.tick();assert.equal(managed.commits().length,1);
+});
+
+test('M4 invalid constructor policy cannot arm and a later options mutation cannot enable management',async()=>{
+  for(const executionPolicy of [null,'',true,'other',{},[]]){
+    const f=engineFixture({executionPolicy});await f.engine.arm(LIMITS);await f.engine.tick();
+    assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'automatic_policy_invalid');assert.equal(f.engine.status(f.context).canArm,false);assert.equal(f.events.length,0);
+  }
+  const options={executionPolicy:'buy_hold'},f=engineFixture(options);options.executionPolicy='managed';
+  Object.assign(f.proposal,{action:'CLOSE',probability:.1});f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
+  f.context.executionPolicy='managed';await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.engine.status().reason,'holding_to_settlement');assert.equal(f.events.length,0);
+});
+
+test('M4 a cached CLOSE review cannot arm and a delayed changed review cannot commit',async()=>{
+  const cached=engineFixture();cached.context.privateReply.order={kind:'REVIEW_READY',review:{id:'old-close',action:'CLOSE'}};
+  await cached.engine.arm(LIMITS);await cached.engine.tick();assert.equal(cached.engine.status().reason,'order_not_idle');assert.equal(cached.events.length,0);
+  const f=engineFixture();let afterPrepare=false;f.prepare(()=>{afterPrepare=true;});
+  f.read(()=>{if(afterPrepare)f.context.proposals=[{...f.proposal,action:'CLOSE',probability:.1}];});
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,'proposal_changed');
+  const held=engineFixture();let readAfterPrepare=false;held.prepare(()=>{readAfterPrepare=true;});held.read(()=>{
+    if(readAfterPrepare)held.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};});
+  await held.engine.arm(LIMITS);await held.engine.tick();assert.equal(held.prepares().length,1);assert.equal(held.commits().length,0);
+  assert.equal(held.engine.status().reason,'holding_to_settlement');
+});
+
+test('M4 holding status never masks private uncertainty stale data Stop or an expired session',async()=>{
+  for(const [change,expected]of [[f=>{f.context.privateReply.order={kind:'UNKNOWN'};},'execution_uncertain'],
+    [f=>{f.context.privateReply.snapshot.observedAt=new Date(BASE-5000).toISOString();},'private_data_stale'],
+    [f=>{f.context.privateReply.snapshot.binding.documentId='';},'private_identity_unverified'],
+    [f=>{f.context.sessionId='other-session';},'session_changed'],
+    [f=>{f.context.ready=false;f.context.reason='fresh_observed_quotes_required';},'fresh_observed_quotes_required'],
+    [f=>{f.context.sessionDeadline=new Date(BASE).toISOString();},'session_expired']]){
+    const f=engineFixture();await f.engine.arm(LIMITS);f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};change(f);
+    await f.engine.tick();assert.equal(f.engine.status().reason,expected);assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
+  }
+  const stopped=engineFixture();let release;stopped.prepare(()=>new Promise(resolve=>release=resolve));
+  await stopped.engine.arm(LIMITS);const pending=stopped.engine.tick();await new Promise(setImmediate);stopped.engine.disarm('user_stopped');release();await pending;
+  assert.equal(stopped.engine.status().state,'disarmed');assert.equal(stopped.commits().length,0);
+});
+
+test('M4 default buy-hold preserves recovery identity countdown and the one-entry cycle cap',async()=>{
+  const f=engineFixture();f.proposal.quantity=1;f.context.roundLimit=3;
+  const deadline=f.context.sessionDeadline;await f.engine.arm({...LIMITS,roundLimit:3,maxContractsPerCycle:1});
+  f.context.ready=false;f.context.reason='fresh_observed_quotes_required';f.context.dataRecoveryPending=true;
+  await f.engine.tick();assert.equal(f.engine.status().recoveryPending,true);assert.equal(f.prepares().length,0);
+  f.context.ready=true;f.context.reason=null;f.context.dataRecoveryPending=false;await f.engine.tick();
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().recoveryPending,false);assert.equal(f.commits().length,1);
+  f.proposal.id='second-buy-same-cycle';await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().cycle.entryAttempted,true);
+  assert.equal(f.engine.status().progress.contracts,1);assert.equal(f.engine.status().limits.roundLimit,3);assert.equal(f.context.sessionDeadline,deadline);
+});
+
+test('M4 buy-hold still cancels only its own resting unfilled BUY',async()=>{
+  const f=withClock(restingFixture(undefined,{}));await f.engine.arm({...LIMITS,roundLimit:0});await f.engine.tick();
+  assert.equal(f.engine.status().reason,'order_pending');f.advance(120000);await f.engine.tick();
+  assert.equal(f.events.find(e=>e.event==='PREPARE_CANCEL').extra.orderId,'native');assert.equal(f.commits().at(-1).extra.reviewId,'cancel-review');
+  f.settle('CANCELED',0);f.advance(1000);await f.engine.tick();assert.equal(f.engine.status().reason,'order_canceled');assert.equal(f.engine.status().cycle.entryAttempted,false);
+});
+
 test('restart is disarmed, explicit limits and fresh known private state are required',async()=>{
-  const f=fixture();assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status(f.context).canArm,true);
+  const f=managedFixture();assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status(f.context).canArm,true);
   await f.engine.tick();assert.equal(f.events.length,0);
   await f.engine.arm({...LIMITS,runningCostCentsPerOrder:undefined});assert.equal(f.engine.status().reason,'limits_required');
   f.context.privateReply.snapshot.position={state:'unknown'};await f.engine.arm(LIMITS);assert.equal(f.engine.status().state,'paused');
@@ -37,26 +120,26 @@ test('restart is disarmed, explicit limits and fresh known private state are req
 });
 
 test('a current positive close below the entry rating threshold still reaches verified commit',async()=>{
-  const f=fixture();Object.assign(f.proposal,{action:'CLOSE',strength:2,probability:.3,scenarioEdgeCents:4,limits:{recommendedCents:36}});
+  const f=managedFixture();Object.assign(f.proposal,{action:'CLOSE',strength:2,probability:.3,scenarioEdgeCents:4,limits:{recommendedCents:36}});
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.commits()[0].p.action,'CLOSE');
   assert.equal(f.commits()[0].p.limits.recommendedCents,36);assert.deepEqual(f.issues,[]);
-  const blocked=fixture();Object.assign(blocked.proposal,{action:'CLOSE',strength:2,probability:null,scenarioEdgeCents:4,limits:{recommendedCents:36}});
+  const blocked=managedFixture();Object.assign(blocked.proposal,{action:'CLOSE',strength:2,probability:null,scenarioEdgeCents:4,limits:{recommendedCents:36}});
   blocked.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   await blocked.engine.arm(LIMITS);await blocked.engine.tick();assert.equal(blocked.commits().length,0);
-  const expensive=fixture();Object.assign(expensive.proposal,{action:'CLOSE',strength:2,probability:.3,scenarioEdgeCents:4,limits:{recommendedCents:36}});
+  const expensive=managedFixture();Object.assign(expensive.proposal,{action:'CLOSE',strength:2,probability:.3,scenarioEdgeCents:4,limits:{recommendedCents:36}});
   expensive.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};expensive.fees(12);
   await expensive.engine.arm(LIMITS);await expensive.engine.tick();assert.equal(expensive.commits().length,0);
   assert.equal(expensive.engine.status().reason,'reviewed_edge_not_positive');
 });
 test('an entry cap leaves analysis active for management instead of stopping before a close',async()=>{
-  const f=fixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();
+  const f=managedFixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();
   await Promise.resolve();assert.equal(f.engine.status().state,'armed');assert.equal(f.completed(),0);
   await f.engine.tick();assert.equal(f.commits().length,1);f.engine.disarm();await Promise.resolve();assert.equal(f.completed(),0);
 });
 
 test('an exhausted Unlimited budget completes once only after a fresh known-flat read',async()=>{
-  const f=fixture();f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
+  const f=managedFixture();f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
   await f.engine.arm({...LIMITS,roundLimit:0,maxSpendCents:46});await f.engine.tick();
   assert.equal(f.engine.status().progress.spentCents,46);
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
@@ -72,7 +155,7 @@ test('an exhausted Unlimited budget completes once only after a fresh known-flat
 
 test('residual budgets stop only below the minimum future entry and still allow its exact floor',async()=>{
   for(const cap of [47,52,53]){
-    const f=fixture();f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
+    const f=managedFixture();f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
     await f.engine.arm({...LIMITS,roundLimit:0,maxSpendCents:cap,runningCostCentsPerOrder:2});await f.engine.tick();
     f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
     Object.assign(f.proposal,{id:'close',action:'CLOSE',probability:.1,limits:{recommendedCents:60}});
@@ -95,7 +178,7 @@ test('residual budgets stop only below the minimum future entry and still allow 
 
 test('unknown exit costs stay unresolved while missing Jev billing cannot keep an exhausted declared budget running',async()=>{
   for(const fault of ['running','exit']){
-    const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:47,runningCostCentsPerOrder:2});await f.engine.tick();
+    const f=managedFixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:47,runningCostCentsPerOrder:2});await f.engine.tick();
     f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
     Object.assign(f.proposal,{id:'close',action:'CLOSE',probability:.1,limits:{recommendedCents:60}});await f.engine.tick();
     f.context.privateReply.snapshot.position={state:'none'};
@@ -105,7 +188,7 @@ test('unknown exit costs stay unresolved while missing Jev billing cannot keep a
 });
 
 test('same-session acquisition recovery preserves arming but cannot prepare or commit until fresh proposals return',async()=>{
-  const f=fixture();await f.engine.arm(LIMITS);
+  const f=managedFixture();await f.engine.arm(LIMITS);
   Object.assign(f.context,{ready:false,reason:'fresh_observed_quotes_required',acquisitionGrace:true,recoveryDeadline:new Date(BASE+5000).toISOString()});
   await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().recoveryPending,true);assert.equal(f.engine.status().reason,'source_recovery_wait');assert.equal(f.prepares().length,0);
   f.advance(226);Object.assign(f.context,{ready:true,reason:null,acquisitionGrace:false,proposals:[]});
@@ -114,7 +197,7 @@ test('same-session acquisition recovery preserves arming but cannot prepare or c
 });
 
 test('confirmed old holdings wait for terminal proof and a new forecast without resetting Auto intent or expenses',async()=>{
-  const f=fixture();f.proposal.quantity=1;await f.engine.arm(LIMITS);await f.engine.tick();const before=f.engine.status();
+  const f=managedFixture();f.proposal.quantity=1;await f.engine.arm(LIMITS);await f.engine.tick();const before=f.engine.status();
   f.advance(840000);const at=new Date(BASE+840000).toISOString();
   Object.assign(f.context,{roundKey:'round-2',roundEnd:'2026-11-16T01:30:00.000Z',elapsedRounds:2,ready:false,reason:'settlement_pending',
     settlementWait:true,settlementContextReady:true,proposals:[],runningCostEstimate:{status:'assumed',value:2,roundStart:at,asOf:at}});
@@ -132,7 +215,7 @@ test('confirmed old holdings wait for terminal proof and a new forecast without 
 
 test('settlement waiting never absorbs uncertain orders, changed sessions, Stop or an expired deadline',async()=>{
   for(const fault of ['unknown','pending','partial','submitting','native_unknown','session','stop','deadline']){
-    const f=fixture();await f.engine.arm(LIMITS);Object.assign(f.context,{ready:false,reason:'settlement_pending',settlementWait:true,settlementContextReady:true});
+    const f=managedFixture();await f.engine.arm(LIMITS);Object.assign(f.context,{ready:false,reason:'settlement_pending',settlementWait:true,settlementContextReady:true});
     f.context.privateReply.snapshot.previousRounds=[{roundKey:'previous',status:'settlement_pending',orderKind:'FILLED',identityVerified:true}];
     if(['unknown','pending','partial','submitting'].includes(fault))f.context.privateReply.snapshot.previousRounds[0].orderKind={unknown:'UNKNOWN',pending:'PENDING',partial:'PARTIALLY_FILLED',submitting:'SUBMITTING'}[fault];
     if(fault==='native_unknown')f.context.privateReply.snapshot.orders.state='unknown';
@@ -144,7 +227,7 @@ test('settlement waiting never absorbs uncertain orders, changed sessions, Stop 
 
 test('acquisition recovery cannot revive Stop or a new document and it expires at the session deadline',async()=>{
   for(const failure of ['stopped','document','expired']){
-    const f=fixture();await f.engine.arm({...LIMITS,roundLimit:1});
+    const f=managedFixture();await f.engine.arm({...LIMITS,roundLimit:1});
     Object.assign(f.context,{ready:false,acquisitionGrace:true,recoveryDeadline:new Date(BASE+5000).toISOString()});
     if(failure==='stopped')f.engine.disarm();
     if(failure==='document')f.context.privateReply.snapshot.binding.documentId='other';
@@ -154,13 +237,13 @@ test('acquisition recovery cannot revive Stop or a new document and it expires a
 });
 
 test('source recovery invalidates an in-flight review even when freshness returns before PREPARE resolves',async()=>{
-  const f=fixture();let finish;f.prepare(()=>new Promise(resolve=>{finish=resolve;}));await f.engine.arm(LIMITS);
+  const f=managedFixture();let finish;f.prepare(()=>new Promise(resolve=>{finish=resolve;}));await f.engine.arm(LIMITS);
   const pending=f.engine.tick();for(let i=0;i<8&&!finish;i++)await Promise.resolve();assert.ok(finish);
   f.engine.pauseRecovery();assert.equal(f.engine.status().recoveryPending,true);finish();await pending;
   assert.equal(f.commits().length,0);assert.equal(f.engine.status().recoveryPending,true);
 });
 test('entry budget includes the close reserve and entry caps never obstruct that one close',async()=>{
-  const f=fixture();await f.engine.arm({...LIMITS,maxSpendCents:90,maxContracts:2,maxOrders:1,maxPriceCents:40,maxContractsPerCycle:2});
+  const f=managedFixture();await f.engine.arm({...LIMITS,maxSpendCents:90,maxContracts:2,maxOrders:1,maxPriceCents:40,maxContractsPerCycle:2});
   await f.engine.tick();assert.equal(f.engine.status().progress.spentCents,90);
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   Object.assign(f.proposal,{id:'close-decision',action:'CLOSE',probability:.1,scenarioEdgeCents:38,limits:{recommendedCents:50}});
@@ -172,7 +255,7 @@ test('entry budget includes the close reserve and entry caps never obstruct that
   await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().state,'completed');assert.equal(f.engine.status().reason,'spending_limit_reached');
 });
 test('only the next matching quarter permits another entry and rearming does not reset the cycle cap',async()=>{
-  const f=fixture();await f.engine.arm(LIMITS);await f.engine.tick();
+  const f=managedFixture();await f.engine.arm(LIMITS);await f.engine.tick();
   f.engine.disarm();await f.engine.arm(LIMITS);f.proposal.id='second-entry';await f.engine.tick();assert.equal(f.commits().length,1);
   f.advance(840000);const at=new Date(BASE+840000).toISOString();
   Object.assign(f.context,{roundKey:'round-2',roundEnd:'2026-11-16T01:30:00.000Z',elapsedRounds:2,
@@ -182,13 +265,13 @@ test('only the next matching quarter permits another entry and rearming does not
   await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().progress.elapsedRounds,2);
 });
 test('Buy more increases an existing episode only within the per-cycle contract cap',async()=>{
-  const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:2});await f.engine.tick();
+  const f=managedFixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:2});await f.engine.tick();
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   Object.assign(f.proposal,{id:'add-one',action:'BUY_MORE'});await f.engine.tick();assert.equal(f.commits().length,2);
   assert.equal(f.engine.status().progress.spentCents,90);f.proposal.id='add-excess';await f.engine.tick();assert.equal(f.commits().length,2);
 });
 test('an unaffordable addition preserves held management and a later close',async()=>{
-  const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:100,maxContractsPerCycle:2});await f.engine.tick();
+  const f=managedFixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxSpendCents:100,maxContractsPerCycle:2});await f.engine.tick();
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   Object.assign(f.proposal,{id:'expensive-addition',action:'BUY_MORE',probability:.95,limits:{recommendedCents:60}});
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'spending_limit_reached');
@@ -197,13 +280,13 @@ test('an unaffordable addition preserves held management and a later close',asyn
   await f.engine.tick();assert.equal(f.commits().length,2);assert.equal(f.engine.status().progress.spentCents,46);assert.equal(f.completed(),0);
 });
 test('duplicate ticks and a consumed proposal produce exactly one commit with conservative spending',async()=>{
-  const f=fixture();await f.engine.arm(LIMITS);await Promise.all([f.engine.tick(),f.engine.tick()]);
+  const f=managedFixture();await f.engine.arm(LIMITS);await Promise.all([f.engine.tick(),f.engine.tick()]);
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().state,'armed');
   assert.deepEqual(f.engine.status().progress,{spentCents:90,reservedCents:0,contracts:2,submittedOrders:1,elapsedRounds:1});
   await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'pending_next_cycle');
 });
 test('bounded normal rollover waits without revoking an armed session and resumes only on fresh next-round context',async()=>{
-  const f=fixture();f.context.proposals=[];await f.engine.arm(LIMITS);
+  const f=managedFixture();f.context.proposals=[];await f.engine.arm(LIMITS);
   f.advance(14*60000);f.context.ready=false;f.context.boundaryGrace=true;
   f.context.recoveryDeadline='2026-11-16T01:17:00.000Z';
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'rollover_wait');
@@ -214,26 +297,26 @@ test('bounded normal rollover waits without revoking an armed session and resume
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().progress.elapsedRounds,2);
 });
 test('disarm during preparation cancels authority before any commit and late completion stays disarmed',async()=>{
-  const f=fixture();let release;f.prepare(()=>new Promise(resolve=>release=resolve));await f.engine.arm(LIMITS);
+  const f=managedFixture();let release;f.prepare(()=>new Promise(resolve=>release=resolve));await f.engine.arm(LIMITS);
   const tick=f.engine.tick();while(!release)await Promise.resolve();f.engine.disarm('user_disarmed');release();await tick;
   assert.equal(f.commits().length,0);assert.equal(f.engine.status().state,'disarmed');assert.ok(f.events.some(e=>e.event==='PAUSE'));
 });
 test('disarm during submission retains its cost and never rearms on a late fill',async()=>{
-  const f=fixture();let release;f.commit(()=>new Promise(resolve=>release=resolve));await f.engine.arm(LIMITS);
+  const f=managedFixture();let release;f.commit(()=>new Promise(resolve=>release=resolve));await f.engine.arm(LIMITS);
   const tick=f.engine.tick();while(!release)await Promise.resolve();assert.equal(f.engine.status().progress.reservedCents,90);
   f.engine.disarm('user_disarmed');release({order:{kind:'FILLED'}});await tick;
   assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status().progress.spentCents,90);assert.equal(f.commits().length,1);
 });
 test('unknown or lost commit outcome pauses, reports only round identity, and cannot retry',async()=>{
   for(const outcome of [()=>({order:{kind:'UNKNOWN'}}),()=>{throw Error('PRIVATE_CANARY');}]){
-    const f=fixture();f.commit(outcome);await f.engine.arm(LIMITS);await f.engine.tick();await f.engine.tick();
+    const f=managedFixture();f.commit(outcome);await f.engine.arm(LIMITS);await f.engine.tick();await f.engine.tick();
     assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.commits().length,1);
     assert.deepEqual(f.issues,[{roundKey:'round-1'}]);assert.equal(f.engine.status().progress.spentCents,90);
     assert.doesNotMatch(JSON.stringify(f.engine.status())+JSON.stringify(f.issues),/PRIVATE_CANARY/);
   }
 });
 test('verified pending receipt waits without another commit and exact filled receipt continues the same session',async()=>{
-  const f=fixture();const result={id:'native-order',status:'PENDING',side:'YES',action:'BUY',quantity:2,limitCents:40};
+  const f=managedFixture();const result={id:'native-order',status:'PENDING',side:'YES',action:'BUY',quantity:2,limitCents:40};
   f.commit(()=>{f.context.privateReply.order={kind:'PENDING',result};return structuredClone(f.context.privateReply);});
   await f.engine.arm(LIMITS);await f.engine.tick();
   assert.equal(f.engine.status().reason,'order_pending');assert.equal(f.engine.status().state,'armed');assert.equal(f.issues.length,0);
@@ -244,20 +327,20 @@ test('verified pending receipt waits without another commit and exact filled rec
 });
 test('unverified or changed pending receipts never retry and report uncertainty',async()=>{
   for(const mutate of [f=>f.context.privateReply.order.result.id='other',f=>f.context.privateReply.order={kind:'UNKNOWN'}]){
-    const f=fixture();f.commit(()=>{f.context.privateReply.order={kind:'PENDING',result:{id:'native',status:'PENDING',side:'YES',action:'BUY',quantity:2,limitCents:40}};return structuredClone(f.context.privateReply);});
+    const f=managedFixture();f.commit(()=>{f.context.privateReply.order={kind:'PENDING',result:{id:'native',status:'PENDING',side:'YES',action:'BUY',quantity:2,limitCents:40}};return structuredClone(f.context.privateReply);});
     await f.engine.arm(LIMITS);await f.engine.tick();mutate(f);await f.engine.tick();
     assert.equal(f.engine.status().state,'paused');assert.equal(f.commits().length,1);assert.deepEqual(f.issues,[{roundKey:'round-1'}]);
   }
-  const missing=fixture();missing.commit(()=>({order:{kind:'PENDING'}}));await missing.engine.arm(LIMITS);await missing.engine.tick();
+  const missing=managedFixture();missing.commit(()=>({order:{kind:'PENDING'}}));await missing.engine.arm(LIMITS);await missing.engine.tick();
   assert.equal(missing.engine.status().reason,'execution_uncertain');assert.equal(missing.issues.length,1);
 });
 test('inactive disarm never pauses a manual native ticket',async()=>{
-  const f=fixture();f.engine.disarm('jev_paused');f.engine.disarm('observer_disconnected');await Promise.resolve();assert.equal(f.events.length,0);
+  const f=managedFixture();f.engine.disarm('jev_paused');f.engine.disarm('observer_disconnected');await Promise.resolve();assert.equal(f.events.length,0);
   await f.engine.arm(LIMITS);f.engine.disarm('user_disarmed');f.engine.disarm('jev_paused');await Promise.resolve();
   assert.equal(f.events.filter(e=>e.event==='PAUSE').length,1);
 });
 test('zero unlimited rounds keeps finite spend, order and contract caps',async()=>{
-  const f=fixture();f.context.elapsedRounds=50;f.context.roundLimit=0;f.context.sessionDeadline=null;
+  const f=managedFixture();f.context.elapsedRounds=50;f.context.roundLimit=0;f.context.sessionDeadline=null;
   await f.engine.arm({...LIMITS,roundLimit:0,maxOrders:1});assert.equal(f.engine.status().state,'armed');
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
 });
@@ -269,72 +352,72 @@ test('post-review manual edit, identity, proposal and native fee changes block c
     [c=>c.privateReply.order.review.limitCents++,'armed','review_changed'],[c=>c.sizingFingerprint='changed','paused','sizing_changed'],
     [c=>c.sessionId='changed','paused','session_changed'],[c=>c.ready=false,'paused','live_inputs_unavailable'],
   ]){
-    const f=fixture();let reads=0;f.read(()=>{if(++reads===3)change(f.context);});await f.engine.arm(LIMITS);await f.engine.tick();
+    const f=managedFixture();let reads=0;f.read(()=>{if(++reads===3)change(f.context);});await f.engine.arm(LIMITS);await f.engine.tick();
     assert.equal(f.commits().length,0,why);assert.equal(f.engine.status().state,expected,why);assert.equal(f.engine.status().reason,why);
     if(expected==='armed')assert.ok(f.events.some(e=>e.event==='PAUSE'&&e.extra?.reason===why),'the stale review is discarded: '+why);
   }
 });
 test('a large declared Jev allowance is reserved without becoming a trading profitability veto',async()=>{
-  const f=fixture();await f.engine.arm({...LIMITS,runningCostCentsPerOrder:80});await f.engine.tick();
+  const f=managedFixture();await f.engine.arm({...LIMITS,runningCostCentsPerOrder:80});await f.engine.tick();
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,168);
 });
 test('gross spend, contract and order ceilings count every attempted submission without recycling credits',async()=>{
   for(const [changes,reason]of [[{maxSpendCents:82},'spending_limit_reached'],[{maxContracts:1},'entry_limit_reached']]){
-    const f=fixture();await f.engine.arm({...LIMITS,...changes});await f.engine.tick();assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,reason);
+    const f=managedFixture();await f.engine.arm({...LIMITS,...changes});await f.engine.tick();assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,reason);
   }
-  const f=fixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
+  const f=managedFixture();await f.engine.arm({...LIMITS,maxOrders:1});await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
 });
 test('close uses incremental hold-versus-exit value and charges expenses without credit recycling',async()=>{
-  const f=fixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});
+  const f=managedFixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,4);
 });
 test('round count is one based and expiry during preparation prevents submission',async()=>{
-  const f=fixture();await f.engine.arm({...LIMITS,roundLimit:1});await f.engine.tick();assert.equal(f.commits().length,1);
-  const expired=fixture();expired.prepare(()=>expired.advance(840000));await expired.engine.arm(LIMITS);await expired.engine.tick();
+  const f=managedFixture();await f.engine.arm({...LIMITS,roundLimit:1});await f.engine.tick();assert.equal(f.commits().length,1);
+  const expired=managedFixture();expired.prepare(()=>expired.advance(840000));await expired.engine.arm(LIMITS);await expired.engine.tick();
   assert.equal(expired.commits().length,0);assert.equal(expired.engine.status().state,'paused');
-  const exceeded=fixture();exceeded.context.elapsedRounds=2;await exceeded.engine.arm({...LIMITS,roundLimit:1});assert.equal(exceeded.engine.status().state,'completed');
+  const exceeded=managedFixture();exceeded.context.elapsedRounds=2;await exceeded.engine.arm({...LIMITS,roundLimit:1});assert.equal(exceeded.engine.status().state,'completed');
 });
 test('stale private data and unavailable probabilities cannot submit',async()=>{
-  const f=fixture();await f.engine.arm(LIMITS);f.advance(5000);await f.engine.tick();assert.equal(f.engine.status().reason,'private_data_stale');assert.equal(f.prepares().length,0);
-  const p=fixture();p.proposal.probability=null;await p.engine.arm(LIMITS);await p.engine.tick();assert.equal(p.prepares().length,0);
+  const f=managedFixture();await f.engine.arm(LIMITS);f.advance(5000);await f.engine.tick();assert.equal(f.engine.status().reason,'private_data_stale');assert.equal(f.prepares().length,0);
+  const p=managedFixture();p.proposal.probability=null;await p.engine.arm(LIMITS);await p.engine.tick();assert.equal(p.prepares().length,0);
 });
 test('unknown, mismatched or changed Jev expense does not veto a profitable trading edge inside the reserved budget',async()=>{
   for(const cost of [null,{status:'unknown',value:2,roundStart:'2026-11-16T01:00:00Z',asOf:'2026-11-16T01:00:00Z'},
     {status:'assumed',value:2,roundStart:'2026-11-16T00:45:00Z',asOf:'2026-11-16T00:45:00Z'}]){
-    const f=fixture();f.context.runningCostEstimate=cost;await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
+    const f=managedFixture();f.context.runningCostEstimate=cost;await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
   }
   for(const change of [c=>c.runningCostEstimate=null,c=>c.runningCostEstimate.value=100]){
-    const f=fixture();let reads=0;f.read(()=>{if(++reads===3)change(f.context);});
+    const f=managedFixture();let reads=0;f.read(()=>{if(++reads===3)change(f.context);});
     await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
   }
 });
 test('a positive after-trading-fees edge may enter when Jev makes its all-in projection negative',async()=>{
-  const f=fixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryTradingNetCents:1,entryPlanningNetCents:-1});
+  const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryTradingNetCents:1,entryPlanningNetCents:-1});
   await f.engine.arm({...LIMITS,runningCostCentsPerOrder:0});await f.engine.tick();
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,81);
 });
 
 test('native fee changes veto negative trading net and verified zero fees remain zero for profitability',async()=>{
   for(const fees of [0,2,3,4]){
-    const f=fixture();Object.assign(f.proposal,{quantity:1,probability:.9,limits:{recommendedCents:85},entryTradingNetCents:1});f.fees(fees);
+    const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.9,limits:{recommendedCents:85},entryTradingNetCents:1});f.fees(fees);
     await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,fees>=3?0:1);
     if(fees>=3)assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
   }
 });
 test('loss-reducing close uses incremental exit cost without charging sunk round cost again',async()=>{
-  const f=fixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});
+  const f=managedFixture();Object.assign(f.proposal,{action:'CLOSE',probability:.1,scenarioEdgeCents:28});
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2,averageEntryCents:80};
   f.context.runningCostEstimate=null;
   await f.engine.arm({...LIMITS,runningCostCentsPerOrder:1000});await f.engine.tick();
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,4);
 });
 test('inactive public quote state is explicit and never prepares an automatic order',async()=>{
-  const f=fixture();f.proposal.quoteStateVerified=false;await f.engine.arm(LIMITS);await f.engine.tick();
+  const f=managedFixture();f.proposal.quoteStateVerified=false;await f.engine.arm(LIMITS);await f.engine.tick();
   assert.equal(f.engine.status().reason,'quote_state_unverified');assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
 });
 test('post-review settlement fee reserve uses the newest declared per-contract amount',async()=>{
-  const f=fixture();let reads=0;
+  const f=managedFixture();let reads=0;
   f.read(()=>{if(++reads===3)f.context.settlementFeeCents=40;});
   await f.engine.arm(LIMITS);await f.engine.tick();
   assert.equal(f.prepares().length,1);assert.equal(f.commits().length,0);assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
@@ -342,8 +425,8 @@ test('post-review settlement fee reserve uses the newest declared per-contract a
 
 // #16: routine outcomes keep an Unlimited run armed; #15: resting bids are cancelled; #17: unfilled slots are released.
 const nativeOrder=(f,kind,filledQuantity=0)=>({id:'native',status:kind,side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity,remainingQuantity:2-filledQuantity});
-function restingFixture(replyTransform){
-  const f=fixture(replyTransform);f.context.roundLimit=0;f.context.sessionDeadline=null;
+function restingFixture(replyTransform,executionOptions={executionPolicy:'managed'}){
+  const f=engineFixture(executionOptions,replyTransform);f.context.roundLimit=0;f.context.sessionDeadline=null;
   f.commit(extra=>{
     if(extra?.reviewId==='cancel-review'){f.context.privateReply.order={kind:'PENDING',review:{id:'cancel-review',action:'CANCEL'},result:nativeOrder(f,'PENDING')};return structuredClone(f.context.privateReply);}
     f.context.privateReply.order={kind:'PENDING',result:nativeOrder(f,'PENDING')};f.context.privateReply.snapshot.orders.pendingEntryQuantity=2;return structuredClone(f.context.privateReply);
@@ -357,13 +440,13 @@ function withClock(f){let at=BASE;const advance=f.advance;f.advance=ms=>{at+=ms;
 
 test('routine order waits never absorb an uncertain submission or unknown receipt',async()=>{
   for(const [kind,field] of [['IDLE','submissionPendingQuantity'],['UNKNOWN','pendingEntryQuantity'],['SUBMITTING','pendingCloseQuantity']]){
-    const f=fixture();await f.engine.arm(LIMITS);
+    const f=managedFixture();await f.engine.arm(LIMITS);
     f.context.privateReply.order={kind};f.context.privateReply.snapshot.orders[field]=1;
     await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
     f.context.privateReply.order={kind:'IDLE'};f.context.privateReply.snapshot.orders[field]=0;
     await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.commits().length,0);
   }
-  const known=fixture();await known.engine.arm(LIMITS);known.context.privateReply.snapshot.orders.pendingEntryQuantity=1;
+  const known=managedFixture();await known.engine.arm(LIMITS);known.context.privateReply.snapshot.orders.pendingEntryQuantity=1;
   await known.engine.tick();assert.equal(known.engine.status().state,'armed');assert.equal(known.engine.status().reason,'order_pending');
   known.context.privateReply.snapshot.orders.pendingEntryQuantity=0;await known.engine.tick();assert.equal(known.commits().length,1);
 });
@@ -371,7 +454,7 @@ test('routine order waits never absorb an uncertain submission or unknown receip
 test('explicit execution uncertainty dominates public readiness private freshness and recovery intent',async()=>{
   for(const reason of [null,'fresh_observed_quotes_required','forecast_unavailable_or_changed','automatic_context_unavailable'])
     for(const kind of ['UNKNOWN','SUBMITTING','IDLE'])for(const stale of [false,true]){
-      const f=fixture();await f.engine.arm(LIMITS);f.context.ready=reason===null;f.context.reason=reason;
+      const f=managedFixture();await f.engine.arm(LIMITS);f.context.ready=reason===null;f.context.reason=reason;
       f.context.privateReply.order={kind};if(kind==='IDLE')f.context.privateReply.snapshot.orders.submissionPendingQuantity=1;
       if(stale)f.context.privateReply.snapshot.observedAt=new Date(BASE-6000).toISOString();
       await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
@@ -381,7 +464,7 @@ test('explicit execution uncertainty dominates public readiness private freshnes
       await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.commits().length,0);
       await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1,'only an explicit fresh arm restores authority');
     }
-  const recovering=fixture();await recovering.engine.arm(LIMITS);recovering.context.dataRecoveryPending=true;
+  const recovering=managedFixture();await recovering.engine.arm(LIMITS);recovering.context.dataRecoveryPending=true;
   recovering.context.privateReply.order={kind:'UNKNOWN'};await recovering.engine.tick();
   assert.equal(recovering.engine.status().reason,'execution_uncertain');assert.equal(recovering.engine.status().recoveryPending,false);
 });
@@ -406,14 +489,14 @@ function uncertainReply(reply,evidence){return evidence==='submission quantity'
 test('uncertain PREPARE replies latch an incident while an ordinary preparation miss can recover',async()=>{
   for(const evidence of ['UNKNOWN','SUBMITTING','submission quantity']){
     let injected=false;
-    const f=withClock(fixture((reply,event)=>event==='PREPARE'&&!injected?(injected=true,uncertainReply(reply,evidence)):reply));
+    const f=withClock(managedFixture((reply,event)=>event==='PREPARE'&&!injected?(injected=true,uncertainReply(reply,evidence)):reply));
     f.pause(()=>{f.context.privateReply.order={kind:'PAUSED'};});await f.engine.arm(LIMITS);await f.engine.tick();
     assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.issues.length,1);
     f.advance(10000);await f.engine.tick();assert.equal(f.commits().length,0,'a clean later read cannot restore authority');
     f.context.privateReply.order={kind:'IDLE'};await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);
   }
   let missed=false;
-  const ordinary=withClock(fixture((reply,event)=>event==='PREPARE'&&!missed?(missed=true,{order:{kind:'PAUSED'}}):reply));
+  const ordinary=withClock(managedFixture((reply,event)=>event==='PREPARE'&&!missed?(missed=true,{order:{kind:'PAUSED'}}):reply));
   ordinary.pause(()=>{ordinary.context.privateReply.order={kind:'PAUSED'};});await ordinary.engine.arm(LIMITS);await ordinary.engine.tick();
   assert.equal(ordinary.engine.status().state,'armed');assert.equal(ordinary.engine.status().reason,'review_unverified');assert.equal(ordinary.issues.length,0);
   ordinary.advance(10000);await ordinary.engine.tick();assert.equal(ordinary.commits().length,1);
@@ -427,7 +510,7 @@ test('uncertain cancellation preparation and commit replies latch without refund
       const selected=event===boundary||event==='COMMIT'&&(boundary==='entry COMMIT'&&!cancelPrepared||boundary==='cancel COMMIT'&&cancelPrepared);
       return selected&&!injected?(injected=true,uncertainReply(reply,evidence)):reply;
     };
-    const f=withClock(boundary==='entry COMMIT'?fixture(transform):restingFixture(transform));
+    const f=withClock(boundary==='entry COMMIT'?managedFixture(transform):restingFixture(transform));
     await f.engine.arm({...LIMITS,roundLimit:boundary==='entry COMMIT'?LIMITS.roundLimit:0});await f.engine.tick();
     if(boundary!=='entry COMMIT'){f.advance(120000);await f.engine.tick();}
     assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.issues.length,1);
@@ -439,14 +522,14 @@ test('uncertain cancellation preparation and commit replies latch without refund
 
 test('post-PREPARE reads and cleanup replies report uncertainty before recovery or retry',async()=>{
   for(const recoveryRead of [false,true]){
-    const f=fixture((reply,event)=>recoveryRead&&event==='PREPARE'?{order:{kind:'PAUSED',reason:'source_recovery_wait'}}:reply);
+    const f=managedFixture((reply,event)=>recoveryRead&&event==='PREPARE'?{order:{kind:'PAUSED',reason:'source_recovery_wait'}}:reply);
     await f.engine.arm(LIMITS);let reads=0;f.read(()=>{if(++reads===2){f.context.privateReply.order={kind:'UNKNOWN'};
       Object.assign(f.context,{ready:false,reason:'forecast_unavailable_or_changed',dataRecoveryPending:true});}});
     await f.engine.tick();assert.equal(f.engine.status().state,'paused');assert.equal(f.engine.status().reason,'execution_uncertain');
     assert.equal(f.engine.status().recoveryPending,false);assert.equal(f.issues.length,1);assert.equal(f.commits().length,0);
   }
   for(const boundary of ['skip','recovery','budget','source pause']){
-    const f=fixture((reply,event)=>event==='PAUSE'?uncertainReply(reply,'UNKNOWN'):boundary==='skip'&&event==='PREPARE'?{order:{kind:'PAUSED'}}:reply);
+    const f=managedFixture((reply,event)=>event==='PAUSE'?uncertainReply(reply,'UNKNOWN'):boundary==='skip'&&event==='PREPARE'?{order:{kind:'PAUSED'}}:reply);
     if(boundary==='budget')f.fees(20);
     await f.engine.arm({...LIMITS,maxSpendCents:boundary==='budget'?100:LIMITS.maxSpendCents});
     if(boundary==='recovery'){let reads=0;f.read(()=>{if(++reads===2)f.context.dataRecoveryPending=true;});}
@@ -457,7 +540,7 @@ test('post-PREPARE reads and cleanup replies report uncertainty before recovery 
 });
 
 test('a late uncertain preparation reply cannot overwrite Stop or restore authority',async()=>{
-  const f=fixture((reply,event)=>event==='PREPARE'?uncertainReply(reply,'UNKNOWN'):reply);let release;
+  const f=managedFixture((reply,event)=>event==='PREPARE'?uncertainReply(reply,'UNKNOWN'):reply);let release;
   f.prepare(()=>new Promise(done=>{release=done;}));await f.engine.arm(LIMITS);const tick=f.engine.tick();
   while(!release)await Promise.resolve();f.engine.disarm('user_disarmed');release();await tick;
   assert.equal(f.engine.status().state,'disarmed');assert.equal(f.engine.status().reason,'user_disarmed');
@@ -465,7 +548,7 @@ test('a late uncertain preparation reply cannot overwrite Stop or restore author
 });
 
 test('an expired zero-fill entry keeps Unlimited Auto armed, refunds unspent money and frees the slot for a new entry',async()=>{
-  const f=withClock(fixture());f.context.roundLimit=0;f.context.sessionDeadline=null;
+  const f=withClock(managedFixture());f.context.roundLimit=0;f.context.sessionDeadline=null;
   f.commit(()=>{f.context.privateReply.order={kind:'EXPIRED',result:{id:'native',status:'EXPIRED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
   await f.engine.arm({...LIMITS,roundLimit:0});await f.engine.tick();
   assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'order_expired');assert.deepEqual(f.issues,[]);
@@ -475,13 +558,13 @@ test('an expired zero-fill entry keeps Unlimited Auto armed, refunds unspent mon
   assert.equal(f.commits().length,2);assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().progress.spentCents,90);
 });
 test('a stale private read waits without ending the run and trades once fresh evidence returns',async()=>{
-  const f=withClock(fixture());await f.engine.arm(LIMITS);
+  const f=withClock(managedFixture());await f.engine.arm(LIMITS);
   f.context.privateReply.snapshot.observedAt=new Date(BASE-6000).toISOString();await f.engine.tick();
   assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'private_data_stale');assert.equal(f.prepares().length,0);
   f.advance(1000);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().state,'armed');
 });
 test('a changed proposal after review discards the review, cools down and gives up for the quarter after three tries',async()=>{
-  const f=withClock(fixture());let changeNext=false;f.prepare(()=>{changeNext=true;});
+  const f=withClock(managedFixture());let changeNext=false;f.prepare(()=>{changeNext=true;});
   f.read(()=>{if(changeNext){changeNext=false;f.context.proposals[0].quantity++;}});
   f.pause(()=>{f.context.privateReply.order={kind:'PAUSED',reason:'proposal_changed'};});await f.engine.arm(LIMITS);
   await f.engine.tick();assert.equal(f.engine.status().reason,'proposal_changed');assert.equal(f.prepares().length,1);
@@ -529,7 +612,7 @@ test('a cancel that is still unconfirmed after its window reports uncertainty in
   f.advance(30000);await f.engine.tick();assert.equal(f.engine.status().reason,'execution_uncertain');assert.equal(f.issues.length,1);
 });
 test('a close that is not submitted or expires unfilled can be retried in the same quarter',async()=>{
-  const f=withClock(fixture());f.proposal.quantity=1;await f.engine.arm(LIMITS);await f.engine.tick();
+  const f=withClock(managedFixture());f.proposal.quantity=1;await f.engine.arm(LIMITS);await f.engine.tick();
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   Object.assign(f.proposal,{id:'close-1',action:'CLOSE',probability:.1,scenarioEdgeCents:48,limits:{recommendedCents:60}});
   f.pause(()=>{f.context.privateReply.order={kind:'PAUSED'};});
@@ -546,7 +629,7 @@ test('a close that is not submitted or expires unfilled can be retried in the sa
 });
 test('unknown close fills retain charges and retries require fresh scoped capacity without a second entry episode',async()=>{
   for(const fault of ['unknown orders','unknown submission','stale read','excess quantity','changed binding','none']){
-    const f=withClock(fixture());f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:1});await f.engine.tick();
+    const f=withClock(managedFixture());f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:1});await f.engine.tick();
     f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
     Object.assign(f.proposal,{id:'close-1',action:'CLOSE',probability:.1,scenarioEdgeCents:48,limits:{recommendedCents:60}});f.fees(5);
     f.commit(()=>{f.context.privateReply.order={kind:'CANCELED',result:{id:'close-order',status:'CANCELED',side:'YES',action:'CLOSE',quantity:1,limitCents:60}};return structuredClone(f.context.privateReply);});
@@ -569,14 +652,14 @@ test('unknown close fills retain charges and retries require fresh scoped capaci
 });
 
 test('successful Buy more entries are not limited by the failed-attempt cap',async()=>{
-  const f=fixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:5});await f.engine.tick();
+  const f=managedFixture();f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:5});await f.engine.tick();
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   for(let i=2;i<=5;i++){f.proposal.id='add-'+i;f.proposal.action='BUY_MORE';await f.engine.tick();}
   assert.equal(f.commits().length,5);assert.equal(f.engine.status().cycle.entryContracts,5);
 });
 
 test('entry review misses never delay an exit: a close still commits after three Buy more misses',async()=>{
-  const f=withClock(fixture());f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:5});await f.engine.tick();
+  const f=withClock(managedFixture());f.proposal.quantity=1;await f.engine.arm({...LIMITS,maxContractsPerCycle:5});await f.engine.tick();
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   f.pause(()=>{f.context.privateReply.order={kind:'PAUSED'};});
   let changeNext=false;f.prepare(()=>{changeNext=true;});f.read(()=>{if(changeNext){changeNext=false;f.context.proposals[0].strength=8;}});
@@ -587,7 +670,7 @@ test('entry review misses never delay an exit: a close still commits after three
   await f.engine.tick();assert.equal(f.commits().length,2,'the close is not blocked by the entry lockout');
 });
 test('a rejected order waits for the cooldown before its retry',async()=>{
-  const f=withClock(fixture());
+  const f=withClock(managedFixture());
   f.commit(()=>{f.context.privateReply.order={kind:'REJECTED',result:{id:'r',status:'REJECTED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
   await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.engine.status().reason,'order_rejected');
   f.context.privateReply.order={kind:'IDLE'};f.proposal.id='retry';await f.engine.tick();
@@ -595,7 +678,7 @@ test('a rejected order waits for the cooldown before its retry',async()=>{
   f.advance(10000);await f.engine.tick();assert.equal(f.commits().length,2);
 });
 test('#16 acceptance: an Unlimited run survives an expired order in Q1 and a stale read in Q2, then trades in Q3 and Q4',async()=>{
-  const f=withClock(fixture());f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
+  const f=withClock(managedFixture());f.proposal.quantity=1;f.context.roundLimit=0;f.context.sessionDeadline=null;
   const quarter=n=>{const start=BASE-60000+n*900000,at=start+60000;f.advance(at-f.now());
     Object.assign(f.context,{roundKey:'q'+n,roundEnd:new Date(start+900000).toISOString(),elapsedRounds:n+1,
       runningCostEstimate:{status:'assumed',value:2,roundStart:new Date(start).toISOString(),asOf:new Date(start).toISOString()}});
@@ -638,10 +721,10 @@ test('the real order controller cancels a resting order, including a retry after
 });
 
 test('a native submitting row stops the run while an ordinary resting order only waits',async()=>{
-  const waiting=withClock(fixture());await waiting.engine.arm(LIMITS);
+  const waiting=withClock(managedFixture());await waiting.engine.arm(LIMITS);
   waiting.context.privateReply.snapshot.orders.pendingEntryQuantity=1;await waiting.engine.tick();
   assert.equal(waiting.engine.status().state,'armed');assert.equal(waiting.engine.status().reason,'order_pending');assert.equal(waiting.prepares().length,0);
-  const submitting=withClock(fixture());await submitting.engine.arm(LIMITS);
+  const submitting=withClock(managedFixture());await submitting.engine.arm(LIMITS);
   submitting.context.privateReply.snapshot.orders.submissionPendingQuantity=1;await submitting.engine.tick();
   assert.equal(submitting.engine.status().state,'paused');assert.equal(submitting.engine.status().reason,'execution_uncertain');
   assert.equal(submitting.prepares().length,0);
@@ -649,8 +732,8 @@ test('a native submitting row stops the run while an ordinary resting order only
 
 
 test('VR2 an EV-qualified opposite-side entry ignores weak advisory metadata but retains native unknown-state gates',async()=>{
-  const f=fixture();Object.assign(f.proposal,{side:'NO',strength:7,recommendationStrength:1,modelAction:'WAIT'});
+  const f=managedFixture();Object.assign(f.proposal,{side:'NO',strength:7,recommendationStrength:1,modelAction:'WAIT'});
   await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.commits()[0].p.side,'NO');
-  const blocked=fixture();Object.assign(blocked.proposal,{strength:10,recommendationStrength:2});blocked.context.privateReply.snapshot.position={state:'unknown'};
+  const blocked=managedFixture();Object.assign(blocked.proposal,{strength:10,recommendationStrength:2});blocked.context.privateReply.snapshot.position={state:'unknown'};
   assert.equal((await blocked.engine.arm(LIMITS)).reason,'private_state_unknown');await blocked.engine.tick();assert.equal(blocked.commits().length,0);
 });
