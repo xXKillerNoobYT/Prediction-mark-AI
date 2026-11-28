@@ -74,8 +74,8 @@ if (globalThis.chrome?.storage) {
     &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
   let panelBridgeWarning = '';
   let keyBusy = false;
-  let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateBusy=false,privateUiGeneration=0,privateSequence=0;
-  let manualStatus={kind:'IDLE'},manualBusy=false;
+  let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
+  let manualStatus={kind:'IDLE'};
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
@@ -376,7 +376,7 @@ if (globalThis.chrome?.storage) {
   }
   function sourceRecoveryWaiting(){return providerStatus?.safety?.acquisitionGrace===true||providerStatus?.analysisResumePending===true||providerStatus?.forecastRefreshPending===true;}
   function manualActionBlock(proposal,freshPosition=true){
-    if(privateBusy||manualBusy)return 'order_action_in_progress';
+    if(privateMutation)return 'order_action_in_progress';
     if(pendingJevAction)return 'jev_control_pending';
     if(state.enabled!==true)return 'observations_stopped';
     if(!workflowFresh())return 'run_status_unverified';
@@ -518,7 +518,7 @@ if (globalThis.chrome?.storage) {
     const sizingReview=review?.sizing?`\n${review.sizing.policy.mode==='auto'?'Auto quantity · budget '+money(review.sizing.budgetCents):'Manual quantity'} · ${review.action==='CLOSE'?'Net proceeds':'Total cost'} ${money(reviewTotal)}`:'';
     setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}${sizingReview}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
     setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
-    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||manualBusy||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady();submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
+    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||!!privateMutation||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady();submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
     const orders=privateSnapshot?.orders?.items||[],orderList=byId('openOrderList');
     if(orderList?.replaceChildren){
       orderList.replaceChildren();
@@ -527,7 +527,7 @@ if (globalThis.chrome?.storage) {
         label.textContent=`${order.side||''} ${order.action||''} · ${order.status} · ${order.quantity??'unknown'} contracts`;
         row.appendChild(label);
         if(['PENDING','PARTIALLY_FILLED'].includes(order.status)&&order.id){
-          const button=document.createElement('button');button.textContent='Review cancellation';button.disabled=manualBusy;
+          const button=document.createElement('button');button.textContent='Review cancellation';button.disabled=!!privateMutation;
           button.addEventListener('click',()=>prepareCancellation(order.id));row.appendChild(button);
         }
         orderList.appendChild(row);
@@ -1139,6 +1139,12 @@ if (globalThis.chrome?.storage) {
     const o=state.observation;
     return o?.roundKey&&o?.sourceUrl?JSON.stringify([o.roundKey,o.sourceUrl,PublicRecords.contractFingerprint(o)]):null;
   }
+  function privateContextKey(){return JSON.stringify([state.enabled,state.eventTabId,state.collectorCommandId,positionIdentity()]);}
+  function privateOperationCurrent(operation){return operation.generation===privateUiGeneration&&operation.context===privateContextKey();}
+  function beginPrivateMutation(){
+    if(privateMutation)return null;
+    privateMutation={generation:++privateUiGeneration,context:privateContextKey()};return privateMutation;
+  }
   function acceptPrivate(value){
     if(value?.snapshot)privateSnapshot=value.snapshot;
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
@@ -1165,50 +1171,64 @@ if (globalThis.chrome?.storage) {
     catch{if(executionSafetyReported===key)executionSafetyReported=null;}
   }
   async function refreshPrivateTicket(){
-    if(!globalThis.Proposals||privateBusy||manualBusy||isSettings)return;
-    privateBusy=true;const generation=privateUiGeneration;
+    if(!globalThis.Proposals||privateRead||privateMutation||isSettings)return;
+    const read={generation:privateUiGeneration,context:privateContextKey()};privateRead=read;
+    let mutation=null;
     try{
-      const response=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(response);
-      if(!sourceRecoveryWaiting()&&selectedIntent&&['ARMED','SYNCING'].includes(privateStatus.kind)){
+      const response=await privateRequest('READ');if(!privateOperationCurrent(read)||privateMutation)return;acceptPrivate(response);
+      if(!sourceRecoveryWaiting()&&providerReachable&&!pendingJevAction&&manualWorkflowReady()&&selectedIntent&&['ARMED','SYNCING'].includes(privateStatus.kind)){
         const p=actionProposals()?.sides[selectedIntent.side]?.find(value=>value.action===selectedIntent.action);
-        const update=await privateRequest('UPDATE',p?{...p,entryAuthority:selectedIntent.entryAuthority}:p);if(generation!==privateUiGeneration)return;acceptPrivate(update);
+        if(stopRequested||manualActionBlock(p)!==null)return;
+        mutation=beginPrivateMutation();if(!mutation)return;render();
+        const update=await privateRequest('UPDATE',p?{...p,entryAuthority:selectedIntent.entryAuthority}:p);if(!privateOperationCurrent(mutation))return;acceptPrivate(update);
       }
-    }finally{privateBusy=false;render();}
+    }finally{if(privateRead===read)privateRead=null;if(mutation&&privateMutation===mutation)privateMutation=null;render();}
   }
   async function selectProposal(side,action){
-    if(privateBusy||manualBusy||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
-    const generation=++privateUiGeneration,authority=entryAuthority;selectedIntent={side,action,entryAuthority:authority};privateBusy=true;manualBusy=true;
+    if(privateMutation||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
+    if(privateRead&&manualActionBlock(actionProposals()?.sides[side]?.find(value=>value.action===action))!==null)return;
+    const mutation=beginPrivateMutation();if(!mutation)return;
+    const authority=entryAuthority;selectedIntent={side,action,entryAuthority:authority};render();
     try{
-      await privateRequest('PAUSE');if(generation!==privateUiGeneration)return;
-      const value=await privateRequest('READ');if(generation!==privateUiGeneration)return;acceptPrivate(value);
+      await privateRequest('PAUSE');if(!privateOperationCurrent(mutation))return;
+      const value=await privateRequest('READ');if(!privateOperationCurrent(mutation))return;
+      const unverified=!value?.snapshot||value.status?.kind==='UNKNOWN'||['UNKNOWN','SUBMITTING'].includes(value.order?.kind);
+      privateSnapshot=unverified?null:value.snapshot;acceptPrivate(unverified?{...value,snapshot:null}:value);
+      if(unverified){if(!['UNKNOWN','SUBMITTING'].includes(manualStatus.kind))manualStatus={kind:'UNKNOWN',reason:'private_read_unverified'};return;}
       if(action==='HOLD'){manualStatus={kind:'IDLE',reason:'holding_confirmed_position'};return;}
       if(sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:'waiting_for_fresh_data'};return;}
       const proposal=actionProposals()?.sides[side]?.find(value=>value.action===action);
       if(!proposal?.eligible){manualStatus={kind:'PAUSED',reason:proposal?.reasons?.[0]||'proposal_unavailable'};return;}
       manualStatus={kind:'PREPARING'};render();
-      const result=await privateRequest('PREPARE',{...proposal,entryAuthority:authority});if(generation!==privateUiGeneration)return;acceptPrivate(result);
+      const result=await privateRequest('PREPARE',{...proposal,entryAuthority:authority});if(!privateOperationCurrent(mutation))return;acceptPrivate(result);
       if(manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;
-      await refreshWorkflow();if(generation!==privateUiGeneration)return;
+      await refreshWorkflow();if(!privateOperationCurrent(mutation))return;
       if(!manualWorkflowReady()||sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:sourceRecoveryWaiting()?'waiting_for_fresh_data':'workflow_stopped'};await privateRequest('PAUSE');return;}
       const current=actionProposals()?.sides[side]?.find(value=>value.action===action),review=manualStatus.review;
       if(!current?.eligible||current.id!==proposal.id||review.action!==action||review.side!==side||review.quantity!==proposal.quantity
         ||review.limitCents!==proposal.limits.recommendedCents||review.binding?.roundKey!==proposal.roundKey){manualStatus={kind:'PAUSED',reason:'review_or_proposal_changed'};await privateRequest('PAUSE');return;}
       executionAttempt={roundKey:review.binding.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
-      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(generation!==privateUiGeneration)return;acceptPrivate(receipt);
-    }finally{privateBusy=false;manualBusy=false;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
+      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt);
+    }finally{if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
   async function submitManualOrder(){
-    if(manualBusy||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
+    if(privateMutation||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
     if(['BUY','BUY_MORE'].includes(manualStatus.review.action)&&entryChange&&!entryChange.confirmed)return;
-    const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualBusy=true;manualStatus={...manualStatus,kind:'SUBMITTING'};render();
-    try {acceptPrivate(await privateRequest('COMMIT',undefined,{reviewId}));}
-    finally {manualBusy=false;render();}
+    const mutation=beginPrivateMutation();if(!mutation)return;
+    const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
+    try {const response=await privateRequest('COMMIT',undefined,{reviewId});if(privateOperationCurrent(mutation))acceptPrivate(response);}
+    finally {if(privateMutation===mutation)privateMutation=null;render();}
   }
   async function prepareCancellation(orderId){
-    if(manualBusy||privateBusy)return;
-    manualBusy=true;manualStatus={kind:'PREPARING'};render();
-    try {acceptPrivate(await privateRequest('PREPARE_CANCEL',undefined,{orderId}));}
-    finally {manualBusy=false;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
+    const mutation=beginPrivateMutation();if(!mutation)return;
+    manualStatus={kind:'PREPARING'};render();
+    try {const response=await privateRequest('PREPARE_CANCEL',undefined,{orderId});if(privateOperationCurrent(mutation))acceptPrivate(response);}
+    finally {if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
+  }
+  async function pausePrivate(){
+    const mutation={generation:++privateUiGeneration,context:privateContextKey()};privateMutation=mutation;render();
+    try {const response=await privateRequest('PAUSE');if(privateOperationCurrent(mutation))acceptPrivate(response);}
+    finally {if(privateMutation===mutation)privateMutation=null;render();}
   }
 
   async function notifyCollector(active, id) {
@@ -1322,10 +1342,10 @@ if (globalThis.chrome?.storage) {
   for(const side of ['YES','NO'])for(const action of ['BUY','BUY_MORE','HOLD','CLOSE'])on(side.toLowerCase()+'Select'+action,'click',()=>selectProposal(side,action));
   on('checkTicket','click',()=>refreshPrivateTicket());
   on('submitManualOrder','click',submitManualOrder);
-  on('cancelManualReview','click',async()=>{privateUiGeneration++;acceptPrivate(await privateRequest('PAUSE'));render();});
+  on('cancelManualReview','click',()=>pausePrivate());
   on('catchUp','click',async()=>{const value=await chrome.runtime.sendMessage({type:'catchUp'});setText('catchUpStatus',value?.status||'Catch-up requested');});
   for(const action of ['BUY_MORE','CLOSE','HOLD'])on('held'+action+'Select','click',()=>{const side=privateSnapshot?.position?.side;if(side)void selectProposal(side,action);});
-  on('pauseLiveSync','click',async()=>{privateUiGeneration++;acceptPrivate(await privateRequest('PAUSE'));render();});
+  on('pauseLiveSync','click',()=>pausePrivate());
   on('saveLiveSync','click',async()=>{
     // Live Sync uses the run's minimum strength; there is no separate threshold (#29).
     const threshold=actionThreshold();privateUiGeneration++;
