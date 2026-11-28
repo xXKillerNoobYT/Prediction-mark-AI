@@ -31,17 +31,31 @@ function btcSettlementSemantics(s){
   // Only dates, cutoff times and the target vary across this parser-verified BTC contract family.
   return JSON.stringify(['BTC',900000,parsed.source,parsed.averaging,parsed.provenance,'terminal_average_at_least_opening_average']);
 }
-function verifiedLaterQuarter(origin,s,connection,now){
-  const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end),pair=s.acquisition;
+function freshPair(s,now){
+  const pair=s.acquisition;
   const sourceFresh=source=>source?.sourceStatus==='fresh'&&['lastReadAt','lastSourceUpdateAt'].every(key=>fresh(source[key],now));
-  return !!origin.instanceId&&origin.hardDisconnectProofKnown===true
-    &&Number.isSafeInteger(connection?.hardDisconnectSequence)&&connection.hardDisconnectSequence>=0
-    &&start>origin.end&&start%900000===0&&end===start+900000&&start===Math.floor(now/900000)*900000
-    &&origin.settlementSemantics!==null&&origin.settlementSemantics===btcSettlementSemantics(s)
-    &&sourceFresh(s.sourceHealth)&&sourceFresh(s.spotContext)
+  return sourceFresh(s.sourceHealth)&&sourceFresh(s.spotContext)
     &&pair?.status==='paired'&&Number.isFinite(pair.pairSkewMs)&&pair.pairSkewMs>=0&&pair.pairSkewMs<=2000
     &&['eventReadAt','spotReadAt','capturedAt'].every(key=>fresh(pair[key],now))
     &&pair.eventReadAt===s.sourceHealth.lastReadAt&&pair.spotReadAt===s.spotContext.lastReadAt;
+}
+function rolloverPosition(origin,s,connection,now){
+  if(!origin?.instanceId||origin.pairedProofKnown!==true||origin.hardDisconnectProofKnown!==true
+    ||!Number.isSafeInteger(connection?.hardDisconnectSequence)||connection.hardDisconnectSequence<0
+    ||connection.connected!==true||!ownsTransport(origin,connection)||origin.start%900000!==0||origin.end!==origin.start+900000
+    ||now<origin.end||now>=origin.end+120000||origin.settlementSemantics===null)return null;
+  const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end);
+  if(start===origin.start&&end===origin.end&&identity(s)===origin.identity)return 'old';
+  return start===origin.end&&end===start+900000&&start===Math.floor(now/900000)*900000
+    &&!!identity(s)&&origin.settlementSemantics===btcSettlementSemantics(s)?'next':null;
+}
+function verifiedLaterQuarter(origin,s,connection,now,allowAdjacent=false){
+  const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end);
+  return !!origin.instanceId&&origin.hardDisconnectProofKnown===true
+    &&Number.isSafeInteger(connection?.hardDisconnectSequence)&&connection.hardDisconnectSequence>=0
+    &&(start>origin.end||allowAdjacent&&start===origin.end)&&start%900000===0&&end===start+900000&&start===Math.floor(now/900000)*900000
+    &&origin.settlementSemantics!==null&&origin.settlementSemantics===btcSettlementSemantics(s)
+    &&freshPair(s,now);
 }
 function assess({snapshot={},connection={},collectorStopped=false,executionUncertain=false},now){
   const s=snapshot,reasons=[];
@@ -84,11 +98,12 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       delivery:{state:'pending',attempts:0,lastAttemptAt:null,nextAttemptAt:null,jobId:null,threadId:null,reason:null}};
       state.incidents=state.incidents.slice(-19);
       state.incidents.push(i);state.activeId=i.id;
-      const s=lastInput?.snapshot||{},prior=lastHealthyWindow;
+      const s=lastInput?.snapshot||{},prior=lastHealthyWindow,position=rolloverPosition(prior,s,lastInput?.connection,now());
       recoveryOrigins.set(i.id,{generation:prior?.generation,instanceId:prior?.instanceId,disconnectSequence:prior?.disconnectSequence,hardDisconnectSequence:prior?.hardDisconnectSequence,
         start:prior?.start,end:prior?.end,identity:prior?.identity,settlementSemantics:prior?.settlementSemantics,
-        hardDisconnectProofKnown:prior?.hardDisconnectProofKnown===true,
-        allowed:!a.recoveryBlocked&&!!prior?.identity&&identity(s)===prior.identity&&ownsTransport(prior,lastInput?.connection)
+        hardDisconnectProofKnown:prior?.hardDisconnectProofKnown===true,pairedProofKnown:prior?.pairedProofKnown===true,
+        rollover:position==='next'?{deadline:prior.end+120000,successorIdentity:position==='next'?identity(s):null}:null,
+        allowed:!a.recoveryBlocked&&!!prior?.identity&&(identity(s)===prior.identity||position==='next')&&ownsTransport(prior,lastInput?.connection)
           &&a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))});
       if(recoveryOrigins.size>20)recoveryOrigins.delete(recoveryOrigins.keys().next().value);persist();
     }else{const codes=[...new Set([...i.reasonCodes,...a.reasons])];
@@ -133,7 +148,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       &&!['YES','NO'].some(side=>s.quoteStatus?.[side]?.status==='conflicting')
       &&a.reasons.every(reason=>ACQUISITION_REASONS.has(reason));
     if(acquisitionRecovery&&!a.boundaryGrace&&(time>=acquisitionRecovery.deadline||!acquisitionSafe)){
-      if(!sameIdentity||!ownsTransport(prior,input.connection)||clockReversed)a.recoveryBlocked=true;
+      if(!sameIdentity&&!rolloverPosition(prior,s,input.connection,time)||!ownsTransport(prior,input.connection)||clockReversed)a.recoveryBlocked=true;
       a.ready=false;a.reasons=[...new Set([...a.reasons,'source_unverified'])];acquisitionRecovery=null;
       trip(a);
     }
@@ -157,6 +172,13 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     if(active()&&(a.stopped||a.recoveryBlocked||!ownsTransport(recoveryOrigins.get(active().id),input.connection))){
       const origin=recoveryOrigins.get(active().id);if(origin)origin.allowed=false;
     }
+    const origin=active()&&recoveryOrigins.get(active().id);
+    if(origin?.rollover){
+      const position=rolloverPosition(origin,s,input.connection,time),currentIdentity=identity(s);
+      if(!position||origin.rollover.successorIdentity!==null&&currentIdentity!==origin.rollover.successorIdentity
+        ||!a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason)))origin.allowed=false;
+      else if(position==='next'&&origin.rollover.successorIdentity===null)origin.rollover.successorIdentity=currentIdentity;
+    }
     if(a.stopped){acquisitionRecovery=null;lastHealthyWindow=null;}
     return status();
   }
@@ -164,13 +186,18 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     lastHealthyWindow={start:Date.parse(a.window.start),end:Date.parse(a.window.end),at:now(),generation:lastInput?.connection?.generation,
       instanceId:lastInput?.connection?.instanceId||null,disconnectSequence:lastInput?.connection?.disconnectSequence||0,
       hardDisconnectSequence:lastInput?.connection?.hardDisconnectSequence||0,identity:identity(s),settlementSemantics:btcSettlementSemantics(s),
+      pairedProofKnown:freshPair(s,now()),
       hardDisconnectProofKnown:Number.isSafeInteger(lastInput?.connection?.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0};
   }
-  function status(){const a=lastAssessment||{ready:false,reasons:['event_missing','btc_missing'],stopped:false,boundaryGrace:false},i=active();
+  function status(){const a=lastAssessment||{ready:false,reasons:['event_missing','btc_missing'],stopped:false,boundaryGrace:false},i=active(),origin=i&&recoveryOrigins.get(i.id);
+    if(origin?.rollover&&now()>=origin.rollover.deadline)origin.allowed=false;
+    const proofRequired=origin?.rollover&&origin.allowed;
+    const resumeProof=!proofRequired||identity(lastInput?.snapshot||{})===origin.rollover.successorIdentity
+      &&verifiedLaterQuarter(origin,lastInput?.snapshot||{},lastInput?.connection,now(),true);
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,
       reasons:i?[...new Set([...i.reasonCodes,...a.reasons])]:a.reasons,incidentId:i?.id||null,
-      firstSeenAt:i?.firstSeenAt||null,lastHealthyAt,resumeAvailable:a.ready&&!storeFailed,
-      acknowledged:i?.acknowledged||false,boundaryGrace:a.boundaryGrace,acquisitionGrace:a.acquisitionGrace===true,recoveryDeadline:a.recoveryDeadline||null,
+      firstSeenAt:i?.firstSeenAt||null,lastHealthyAt,resumeAvailable:a.ready&&!storeFailed&&resumeProof,
+      acknowledged:i?.acknowledged||false,boundaryGrace:a.boundaryGrace,acquisitionGrace:a.acquisitionGrace===true,recoveryDeadline:a.recoveryDeadline||(origin?.rollover?new Date(origin.rollover.deadline).toISOString():null),
       observerGeneration:lastInput?.connection?.generation||null,observerInstanceId:lastInput?.connection?.instanceId||null,
       dataRecoveryEligible:!!(i&&recoveryOrigins.get(i.id)?.allowed),
       incidentDelivery:i?clone(i.delivery):null,persistence:storeFailed?'unavailable':store?.supported?'durable':'memory'};
@@ -190,6 +217,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       ||(origin.instanceId?instanceId!==origin.instanceId:generation!==origin.generation)
       ||!ownsTransport(origin,lastInput?.connection)||lastInput.connection.connected!==true
       ||storeFailed||!a?.ready||!identity(s)||!i.reasonCodes.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))
+      ||origin.rollover&&(now()>=origin.rollover.deadline||identity(s)!==origin.rollover.successorIdentity
+        ||!verifiedLaterQuarter(origin,s,lastInput?.connection,now(),true))
       ||!(start===origin.start&&end===origin.end&&identity(s)===origin.identity||start===origin.end&&end===origin.end+900000
         ||verifiedLaterQuarter(origin,s,lastInput?.connection,now())))return false;
     i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';
