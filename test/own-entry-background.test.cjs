@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,realWorkflow=false,nativeStatus='FILLED',initialState={},offset=0}={}){
+function fixture({writeFault=false,lostReply=false,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,realWorkflow=false,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0}={}){
   let now=T+offset,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],title=offset?'BTC 15 min · 6:45–7:00 PM EST':'BTC 15 min · 6:30–6:45 PM EST';
   const start=offset?'6:45':'6:30',end=offset?'7:00':'6:45';
@@ -26,13 +26,13 @@ function fixture({writeFault=false,lostReply=false,beforeWrite=null,beforeJourna
   const account=()=>({binding,contractFingerprint:binding.contractFingerprint,observedAt:iso(now),liveUsable:true,orderSizing:state.orderSizing,
     quotes:P.quoteStatuses(observation,now,5000),position:{state:'unknown'},orders:{state:'unknown'},ticket:{verified:false},previousRounds:[]});
   const adapter={readAccount:account,readReview:()=>review,async prepare(p,tab,check){review={verified:true,binding,action:'BUY',side:p.side,quantity:p.quantity,
-    limitCents:p.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff'};return check()?review:{verified:false};},
+    limitCents:p.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'Synthetic cutoff'};return check()?review:{verified:false};},
     async submitOwned(r,tab,permit,check){assert.equal(check(),true);const attempts=state.appOwnedEntryJournal?.ledger.attempts;
       const attempt=attempts.at(-1);assert.equal(attempt.state,'DISPATCHED');assert.equal(attempt.reviewId,r.id);
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
       clicks++;if(lostReply)throw Error('synthetic response lost');
       return {clicked:true,receipt:{brokerOrderId:offset?'own-broker-next':'own-broker-1',status:nativeStatus,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
-        filledQuantity:nativeStatus==='FILLED'?r.quantity:0,remainingQuantity:nativeStatus==='FILLED'?0:r.quantity,feeCents:2,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
+        filledQuantity:nativeStatus==='FILLED'?r.quantity:0,remainingQuantity:nativeStatus==='FILLED'?0:r.quantity,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
   const controller=Controller.create({adapter,readExecutionBook:()=>book,now:()=>now});
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
@@ -71,12 +71,13 @@ function fixture({writeFault=false,lostReply=false,beforeWrite=null,beforeJourna
     const enrolled=await call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});assert.equal(enrolled.state,'ready');
     const started=await call({type:'WORKFLOW_START',mode:runMode,cycleLimit:5,limits});assert.equal(started.state,'running');
   }
-  async function prepare(){const response=await call({type:'privateTicket',event:'READ'});assert.equal(response.snapshot.position.state,'unknown');assert.equal(response.snapshot.orders.state,'unknown');
+  async function prepare({expectReady=true}={}){const response=await call({type:'privateTicket',event:'READ'});assert.equal(response.snapshot.position.state,'unknown');assert.equal(response.snapshot.orders.state,'unknown');
     const model=Proposals.build({forecast,observation,spot,running:true,jevRunning:true,privateContext:response.snapshot,executionBook:response.executionBook,
       collectorCommandId:1,tabId:1,orderSizing:state.orderSizing,entry:{state:'none',hold:false},threshold:7,runningCostEstimate:provider.runningCostEstimate,settlementFeeCents:0},now);
     const proposal=model.sides.YES.find(p=>p.action==='BUY');assert.equal(proposal.eligible,true,JSON.stringify(proposal.reasons));
     const authority=await call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
-    const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
+    const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
+    assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
   return {state,provider,events,writes,publicRequests,call,ready,prepare,controller,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 }
 
@@ -212,4 +213,18 @@ test('journal-independent Stop still rejects an UNKNOWN native pause receipt',as
     assert.notEqual(result,null);assert.equal(result.state,'paused');assert.equal(result.reason,'stop_unconfirmed');assert.equal(result.stopPending,true);
     assert.equal(f.provider.running,false);assert.equal(f.events.some(e=>e.event==='COMMIT'||e.event==='CANCEL'),false);
   }finally{release();await pending;}
+});
+test('actual native opening fees enforce the same positive reviewed trading value for Manual and Auto initial BUY',async()=>{
+  const A=require('../extension/auto-policy.js');
+  for(const [reviewFees,expectedNet]of [[2,42],[44,0],[45,-1]])for(const mode of ['manual','auto']){
+    const net=A.marginalValue({action:'BUY',quantity:1,priceCents:39,probability:.85,feesCents:reviewFees+A.planningExitFeeCents(0)});assert.equal(net,expectedNet);
+    const f=fixture({reviewFees});await f.ready(mode);
+    if(mode==='manual'){
+      const result=await f.prepare({expectReady:false});
+      if(net>0){assert.equal(result.order.kind,'REVIEW_READY');await f.call({type:'privateTicket',event:'COMMIT',reviewId:result.order.review.id});}
+      else{assert.equal(result.order.kind,'PAUSED',mode+' opening fee '+reviewFees);assert.equal(result.order.reason,'reviewed_edge_not_positive');}
+    }else await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(f.clicks(),net>0?1:0,mode+' opening fee '+reviewFees);assert.equal(f.events.filter(e=>e.event==='COMMIT').length,net>0?1:0);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,net>0?1:0,'rejected Review cannot reserve or submit');
+  }
 });

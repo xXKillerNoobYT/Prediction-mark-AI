@@ -1,6 +1,7 @@
 (function(root){
   'use strict';
   const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
+  const A=typeof module!=='undefined'?require('./auto-policy.js'):root.AutoPolicy;
   const active=new Set(['SUBMITTING','PENDING','PARTIALLY_FILLED','UNKNOWN']);
   const terminal=new Set(['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']);
   const identity=value=>JSON.stringify([value?.tabId,value?.documentId,value?.collectorCommandId,value?.roundKey,value?.sourceUrl,value?.contractFingerprint]);
@@ -8,6 +9,15 @@
     (key,value)=>key==='observedAt'?undefined:value);
   function reviewFingerprint(r){
     return JSON.stringify([identity(r?.binding),r?.action,r?.side,r?.quantity,r?.limitCents,r?.feesCents,r?.timeInForce,r?.expiration,r?.orderId]);
+  }
+  function reviewedEntryProblem(proposal,review){
+    if(proposal?.action!=='BUY'||proposal.eligibilityScope!=='app-owned-entry')return null;
+    const reserve=proposal.exitFeeReserveCents;
+    if(typeof A?.marginalValue!=='function'||typeof A?.planningExitFeeCents!=='function'
+      ||!Number.isFinite(proposal.probability)||!Number.isFinite(reserve)||A.planningExitFeeCents(reserve)!==reserve)return 'reviewed_edge_unverified';
+    const value=A.marginalValue({action:'BUY',quantity:review?.quantity,priceCents:review?.limitCents,probability:proposal.probability,
+      feesCents:review?.feesCents+review?.quantity*reserve});
+    return !Number.isFinite(value)?'reviewed_edge_unverified':value>0?null:'reviewed_edge_not_positive';
   }
   function appEntryProblem(book,s,p,now,permit=null){
     if(book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
@@ -99,7 +109,7 @@
         const review=p.action==='CANCEL'?await adapter.prepareCancel(p.orderId,tabId,canContinue):await adapter.prepare(p,tabId,canContinue);
         if(token!==generation)return status();
         const after=adapter.readAccount(tabId);
-        const mismatch=validate(p,after)||S.reviewError(p,after.orderSizing,review)||!review?.verified||identity(review.binding)!==identity(before.binding)
+        const mismatch=validate(p,after)||S.reviewError(p,after.orderSizing,review)||reviewedEntryProblem(p,review)||!review?.verified||identity(review.binding)!==identity(before.binding)
           ||review.action!==p.action||p.action!=='CANCEL'&&(review.side!==p.side||review.quantity!==p.quantity||review.limitCents!==p.limits.recommendedCents
             ||!Number.isFinite(review.feesCents)||review.feesCents<0||review.timeInForce!=='Good till date')
           ||p.action==='CANCEL'&&review.orderId!==p.orderId;
@@ -122,7 +132,7 @@
         &&['action','side','quantity','limitCents','feesCents'].every(key=>permit[key]===review[key])
         &&Number.isSafeInteger(executionGeneration)&&permit.binding?.generation===executionGeneration
         &&Number.isFinite(permit.issuedAt)&&permit.issuedAt<=now()&&permit.issuedAt<permit.expiresAt&&typeof adapter.submitOwned==='function';
-      const error=validate(intent,s,permit)||S.reviewError(intent,s.orderSizing,current)||!permitVerified&&'own_permit_unverified';
+      const error=validate(intent,s,permit)||S.reviewError(intent,s.orderSizing,current)||reviewedEntryProblem(intent,current)||!permitVerified&&'own_permit_unverified';
       if(error||identity(s.binding)!==identity(review.binding)||!current?.verified||reviewFingerprint(current)!==review.fingerprint||!app&&capacity(s)!==reviewCapacity){
         abandonReview(error||'review_changed');return status();
       }
@@ -144,7 +154,7 @@
             status:target.state,filledQuantity:target.lastReceipt.filledQuantity,remainingQuantity:target.lastReceipt.remainingQuantity},scope:'app-owned-entry'};
       }
       if(state.kind==='REVIEW_READY'){
-        const actual=adapter.readReview(tabId,intent.action),reason=validate(intent,snapshot);
+        const actual=adapter.readReview(tabId,intent.action),reason=validate(intent,snapshot)||reviewedEntryProblem(intent,actual);
         if(reason||identity(snapshot.binding)!==identity(state.review.binding)||!actual?.verified||reviewFingerprint(actual)!==state.review.fingerprint||intent.eligibilityScope!=='app-owned-entry'&&capacity(snapshot)!==reviewCapacity){
           abandonReview(reason||'review_changed');
         }

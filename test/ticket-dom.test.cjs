@@ -104,7 +104,7 @@ async function decimalTicketScenario(mode){
   try{
     const page=await browser.newPage();await page.route('**/*',route=>route.abort());
     await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
-    for(const file of ['market.js','public-records.js','order-sizing.js','ticket.js','order-controller.js'])
+    for(const file of ['market.js','public-records.js','estimate.js','order-sizing.js','auto-policy.js','ticket.js','order-controller.js'])
       await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
     return await page.evaluate(async mode=>{
       const time=Date.parse('2026-11-14T23:34:00Z'),at=new Date(time).toISOString(),title=document.querySelector('h1').textContent;
