@@ -376,12 +376,66 @@
       if(!button)return {clicked:false,reason:'submit_control_unavailable'};
       return {clicked:click(button,()=>true)};
     }
+    function ownedFacts(scope,review,startedAt){
+      const env=readPublic(),o=env.observation;
+      if(!scope?.isConnected||!visible(scope)||!o||o.roundKey!==review.binding.roundKey||o.sourceUrl!==review.binding.sourceUrl
+        ||!targetMatches(scope,scope,o))return null;
+      const orderId=value(scope,['Order ID','Order number']),nativeStatus=value(scope,['Status']);
+      const status=({Pending:'PENDING','Partially filled':'PARTIALLY_FILLED',Filled:'FILLED',Canceled:'CANCELED',Rejected:'REJECTED',Expired:'EXPIRED',Settled:'SETTLED'})[nativeStatus];
+      const side=value(scope,['Side'])?.toUpperCase(),quantity=count(value(scope,['Contracts','Quantity']));
+      const filledQuantity=count(value(scope,['Filled contracts'])),remainingQuantity=count(value(scope,['Remaining contracts']));
+      const limitCents=cents(value(scope,['Limit price','Limit Price'])),feeText=value(scope,['Total fees','Fees paid']);
+      const feeCents=feeText===null?null:cents(feeText),sourceUpdatedAt=Date.parse(value(scope,['Updated at']));
+      const observedAt=now();
+      const quantitiesValid=status==='PENDING'?filledQuantity===0&&remainingQuantity===quantity
+        :status==='PARTIALLY_FILLED'?filledQuantity>0&&filledQuantity<quantity&&remainingQuantity===quantity-filledQuantity
+        :['FILLED','SETTLED'].includes(status)?filledQuantity===quantity&&remainingQuantity===0
+        :status==='REJECTED'?filledQuantity===0&&remainingQuantity===0
+        :['CANCELED','EXPIRED'].includes(status)&&filledQuantity<quantity&&remainingQuantity===0;
+      if(!/^[A-Za-z0-9_:-]{1,120}$/.test(orderId||'')||!status||side!==review.side||value(scope,['Action'])!=='Buy'
+        ||quantity!==review.quantity||limitCents!==review.limitCents||!Number.isSafeInteger(filledQuantity)||!Number.isSafeInteger(remainingQuantity)
+        ||!quantitiesValid
+        ||feeText!==null&&(!Number.isSafeInteger(feeCents)||feeCents<0)
+        ||!Number.isFinite(sourceUpdatedAt)||sourceUpdatedAt<startedAt||sourceUpdatedAt>observedAt)return null;
+      return {brokerOrderId:orderId,status,side,quantity,limitCents,filledQuantity,remainingQuantity,feeCents,feeUnit:feeCents===null?null:'cents',
+        observedAt,receivedAt:observedAt,sourceUpdatedAt};
+    }
+    async function submitOwned(review,tabId,permit,check=()=>false){
+      const startedAt=now(),noClick=reason=>({clicked:false,reason,observedAt:now(),receivedAt:now()});
+      const actual=readReview(tabId,review.action),scope=reviewOwnership?.scope;
+      const key=r=>JSON.stringify([r.binding,r.action,r.side,r.quantity,r.limitCents,r.feesCents,r.timeInForce,r.expiration]);
+      if(review.action!=='BUY'||!actual.verified||key(actual)!==key(review)||!scope||!check())return noClick('review_changed');
+      if(value(scope,['Order ID','Order number'])!==null)return noClick('owned_review_lineage_unverified');
+      const existingIds=new Set(all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))).map(node=>text(node.nextElementSibling)).filter(Boolean));
+      const button=uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
+      if(!button||!click(button,check))return noClick('submission_not_started');
+      // Only this exact owned Review component may establish the first result; global history is never scanned.
+      const receipt=await waitFor(()=>{
+        if(now()>=permit.expiresAt)return null;
+        const stillReview=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)));
+        const facts=stillReview?null:ownedFacts(scope,review,startedAt);return facts&&!existingIds.has(facts.brokerOrderId)?facts:null;
+      },()=>check()&&now()<permit.expiresAt);
+      return {clicked:true,...(receipt?{receipt}:{}),observedAt:now(),receivedAt:now()};
+    }
+    function readOwned(target){
+      const o=readPublic().observation;
+      if(!o||target?.roundKey!==o.roundKey||target.sourceUrl!==o.sourceUrl||target.contractFingerprint!==P.contractFingerprint(o)
+        ||!Number.isFinite(target.lastReceipt?.sourceUpdatedAt))return {kind:'unobserved'};
+      // The durable owner supplies this exact ID. Absence is not proof of cancellation or settlement.
+      const ids=all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))&&text(node.nextElementSibling)===target.brokerOrderId);
+      if(!ids.length)return {kind:'unobserved'};
+      if(ids.length!==1)return {kind:'conflict'};
+      const scope=ids[0].closest('article, li, [role="row"], form');
+      if(!scope)return {kind:'unobserved'};
+      const receipt=ownedFacts(scope,{binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl},side:target.side,quantity:target.quantity,limitCents:target.limitCents},target.lastReceipt?.sourceUpdatedAt);
+      return receipt?.brokerOrderId===target.brokerOrderId?{kind:'receipt',receipt}:{kind:'conflict'};
+    }
     function owns(node){
       if(fields?.scope?.isConnected&&fields.scope.contains(node))return true;
       if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
       return !!(reviewOwnership?.scope?.isConnected&&reviewOwnership.scope.contains(node));
     }
-    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,isWriting:()=>writing,owns};
+    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,readOwned,isWriting:()=>writing,owns};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.Ticket=api;
 })(globalThis);

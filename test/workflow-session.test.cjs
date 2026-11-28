@@ -403,7 +403,8 @@ test('a fulfilled but unattested preparation pause cannot confirm Stop or permit
 
 
 test('VR2 startup preserves only a safe arm blocker across internal Stop and clears it for fresh intent',async()=>{
-  for(const code of ['private_state_unverified','execution_uncertain','forecast_unavailable_or_changed','automatic_context_unavailable','limits_required','PRIVATE_CANARY']){
+  for(const code of ['private_state_unverified','execution_uncertain','forecast_unavailable_or_changed','automatic_context_unavailable','limits_required',
+    'declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','PRIVATE_CANARY']){
     const f=fixture();f.armHook(()=>({state:'paused',reason:code,private:'PRIVATE_CANARY'}));const blocked=await f.start('auto',2);
     assert.equal(blocked.reason,'automatic_not_ready');assert.equal(blocked.startBlocker,code==='PRIVATE_CANARY'?'unknown_startup_blocker':code);
     assert.equal(blocked.automatic.reason,'automatic_not_ready');assert.equal(blocked.recoveryPending,false);

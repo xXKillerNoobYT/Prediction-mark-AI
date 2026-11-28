@@ -121,7 +121,7 @@ async function pauseReadRig(){
     document:{addEventListener(){},documentElement:{}},location:{origin:'https://robinhood.com',pathname:'/events/synthetic',search:''},
     setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,fetch(){throw Error('network forbidden');}});
   r.tabRead(async()=>{const gate=lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
-  r.storageRead(async keys=>{if(Array.isArray(keys)&&keys.join(',')==='eventTabId,enabled,observation'){const gate=storageGates.shift();if(gate){blockedStorage++;await gate.promise;}}});
+  r.storageRead(async keys=>{if(Array.isArray(keys)&&['eventTabId','enabled','observation'].every(key=>keys.includes(key))){const gate=storageGates.shift();if(gate){blockedStorage++;await gate.promise;}}});
   r.nativeReply(async message=>{
     if(message.event==='CANCEL'&&cancelReply)return cancelReply(message);
     const value=await new Promise(resolve=>listener(message,{id:'owned'},reply=>{trace.push({event:message.event,sequence:message.commandId,at:elapsed,status:structuredClone(reply.status)});resolve(reply);}));
