@@ -75,31 +75,53 @@ function retryAfter(response,at) {
   return Number.isFinite(deadline)&&deadline>at&&deadline<=8640000000000000?deadline:null;
 }
 function releaseResponse(response) {try{Promise.resolve(response.body?.cancel?.()).catch(()=>{});}catch{}}
+function forecastIo(operation,signal,discard=()=>{}) {
+  return new Promise((resolve,reject)=>{
+    let settled=false;
+    const detach=()=>signal?.removeEventListener('abort',abort);
+    const abandon=value=>{try{discard(value);}catch{}};
+    const abort=()=>{if(settled)return;settled=true;detach();abandon();reject(new ForecastFailure('provider_timeout'));};
+    if(signal?.aborted){abort();return;}
+    signal?.addEventListener('abort',abort,{once:true});
+    let pending;
+    try{pending=operation();}catch(error){settled=true;detach();reject(error);return;}
+    Promise.resolve(pending).then(value=>{
+      if(settled||signal?.aborted){abort();abandon(value);return;}
+      settled=true;detach();resolve(value);
+    },error=>{if(settled)return;settled=true;detach();reject(error);});
+  });
+}
 async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch, image = null, now=Date.now) {
   let body;
   try{body=JSON.stringify(forecastRequest(packet,image));}
   catch{throw new ForecastFailure('provider_request_rejected');}
   let response;
   try {
-    response = await fetchImpl('https://openrouter.ai/api/alpha/decisions', {
+    response = await forecastIo(()=>fetchImpl('https://openrouter.ai/api/alpha/decisions', {
       method:'POST', headers:{'Content-Type':'application/json', Authorization:'Bearer ' + key},
       body, signal,
-    });
+    }),signal,releaseResponse);
   }catch{throw new ForecastFailure(signal?.aborted?'provider_timeout':'provider_network_unavailable');}
+  if(signal?.aborted){releaseResponse(response);throw new ForecastFailure('provider_timeout');}
   const retryAt=retryAfter(response,now());
   if (!response.ok) {releaseResponse(response);throw responseFailure(response.status,retryAt);}
   let reader;
   try{reader=response.body.getReader();}catch{throw new ForecastFailure('provider_response_invalid');}
+  let canceled=false;
+  const cancelReader=()=>{if(canceled)return;canceled=true;try{Promise.resolve(reader.cancel()).catch(()=>{});}catch{}};
   const chunks = []; let total = 0;
   try {
     while (true) {
-      const part = await reader.read(); if (part.done) break;
+      const part = await forecastIo(()=>reader.read(),signal,cancelReader);
+      if(signal?.aborted){cancelReader();throw new ForecastFailure('provider_timeout');}
+      if (part.done) break;
       total += part.value.length;
-      if (total > 32768) {try{Promise.resolve(reader.cancel()).catch(()=>{});}catch{}throw new ForecastFailure('provider_response_invalid');}
+      if (total > 32768) {cancelReader();throw new ForecastFailure('provider_response_invalid');}
       chunks.push(part.value);
     }
   }catch(error){throw error instanceof ForecastFailure?error:new ForecastFailure(signal?.aborted?'provider_timeout':'provider_network_unavailable');}
   finally{try{reader.releaseLock();}catch{}}
+  if(signal?.aborted)throw new ForecastFailure('provider_timeout');
   const bytes = new Uint8Array(total); let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   let data;

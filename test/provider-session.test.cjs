@@ -1,12 +1,91 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createProviderSession} = require('../companion/provider-session.cjs');
-const {parseForecast, recommendation,forecastRequest} = require('../companion/forecast.cjs');
+const {parseForecast, recommendation,forecastRequest,requestForecast} = require('../companion/forecast.cjs');
 const {createHistory} = require('../companion/market-context.cjs');
 const PublicRecords = require('../extension/public-records.js');
 const Market = require('../extension/market.js');
 
 const BASE = Date.parse('2026-11-14T23:34:00Z');
+function pendingForecastIo(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return {promise,resolve,reject};}
+async function flushForecastIo(){for(let i=0;i<12;i++)await Promise.resolve();await new Promise(setImmediate);}
+function hangingForecastBody(gate){
+  let reads=0,cancels=0,releases=0;
+  const reader={read(){return ++reads===1?gate.promise:Promise.resolve({done:true});},cancel(){cancels++;return new Promise(()=>{});},releaseLock(){releases++;}};
+  return {response:{ok:true,headers:new Headers(),body:{getReader:()=>reader,cancel:()=>reader.cancel()}},counts:()=>({reads,cancels,releases})};
+}
+
+for(const kind of ['fetch','body'])for(const trigger of ['stop','timeout','countdown'])for(const late of ['resolve','reject'])
+test('H2 provider settles abort-ignoring '+kind+' on '+trigger+' and fences late '+late,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture(),gate=pendingForecastIo(),stream=hangingForecastBody(gate),events=[],records=[];let calls=0,signal,result;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,onUsage:kind=>events.push(kind),appendForecast:r=>records.push(r),
+    fetchImpl:(_url,options)=>{calls++;signal=options.signal;return kind==='fetch'?gate.promise:Promise.resolve(stream.response);}});
+  enable(s);if(trigger==='countdown')s.updateSettings({...s.status().settings,roundLimit:1});
+  const pending=s.tick().then(value=>{result=value;return value;});await flushForecastIo();
+  const finish=()=>late==='reject'?gate.reject(Error('PRIVATE_LATE_FAILURE')):gate.resolve(kind==='fetch'?stream.response:{done:false,value:Buffer.from(JSON.stringify(response()))});
+  try{
+    assert.equal(s.status().requestInFlight,true);assert.equal(calls,1);
+    if(trigger==='stop')s.control({action:'stop',commandId:3});
+    else if(trigger==='countdown'){f.advance(660000);s.status();}
+    else{f.advance(4999);t.mock.timers.tick(4999);await flushForecastIo();assert.equal(result,undefined);f.advance(1);t.mock.timers.tick(1);}
+    await flushForecastIo();
+    assert.equal(signal.aborted,true);assert.equal(s.status().requestInFlight,false,'aborted I/O must settle before the ignored upstream promise');
+    assert.equal(result.status,trigger==='timeout'?'provider_backoff':'discarded');
+    if(trigger==='timeout')assert.equal(result.code,'provider_timeout');
+    assert.deepEqual(events,['request','unknown']);assert.equal(s.status().reportedCost,0);assert.equal(records.length,0);
+    if(kind==='body')assert.equal(stream.counts().cancels,1);
+    finish();await pending;await flushForecastIo();
+    assert.deepEqual(events,['request','unknown']);assert.equal(records.length,0);assert.equal(s.status().lastForecast,null);
+    assert.equal(s.status().requestInFlight,false);assert.equal(s.status().running,trigger==='timeout');
+    assert.equal((await s.tick()).status,trigger==='timeout'?'provider_backoff':'not_started');assert.equal(calls,1);
+    if(kind==='fetch'&&late==='resolve'){assert.equal(stream.counts().cancels,1);assert.equal(stream.counts().reads,0);}
+    assert.doesNotMatch(JSON.stringify(s.status()),/PRIVATE_LATE_FAILURE|fake-test-key-only/);
+  }finally{finish();await pending;s.stop();}
+});
+
+test('H2 original five-second deadline spans delayed headers and body, then ordinary fresh recovery succeeds',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f=fixture(),headers=pendingForecastIo(),body=pendingForecastIo(),stream=hangingForecastBody(body),records=[],events=[];let calls=0,result;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,onUsage:kind=>events.push(kind),appendForecast:r=>records.push(r),
+    fetchImpl:()=>++calls===1?headers.promise:Promise.resolve(new Response(JSON.stringify(response())))});
+  enable(s);const pending=s.tick().then(value=>{result=value;return value;});
+  try{
+    f.advance(4000);t.mock.timers.tick(4000);headers.resolve(stream.response);await flushForecastIo();
+    f.advance(999);t.mock.timers.tick(999);await flushForecastIo();assert.equal(result,undefined);
+    f.advance(1);t.mock.timers.tick(1);await flushForecastIo();
+    assert.equal(result?.code,'provider_timeout');assert.equal(stream.counts().cancels,1);assert.equal(s.status().requestInFlight,false);
+    f.advance(30000);freshFailureInput(f);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);
+    assert.equal(records.length,1);assert.equal(records[0].forecast.inputAsOf,new Date(f.now()).toISOString());
+    assert.deepEqual(events,['request','unknown','request','complete']);assert.equal(s.status().reportedCost,.001);
+    body.reject(Error('PRIVATE_OLD_BODY'));await flushForecastIo();assert.equal(records.length,1);assert.equal(s.status().requestInFlight,false);
+  }finally{headers.resolve(stream.response);body.resolve({done:true});await pending;s.stop();}
+});
+
+test('H2 caller abort fences pre-aborted and just-resolved responses without parsing or publishing',async()=>{
+  const packet=fixture().getContext({}),pre=new AbortController();let calls=0;
+  pre.abort();await assert.rejects(requestForecast(packet,'synthetic-only',pre.signal,async()=>{calls++;return new Response(JSON.stringify(response()));}),{code:'provider_timeout'});
+  assert.equal(calls,0);
+  for(const kind of ['fetch','body']){
+    const controller=new AbortController(),gate=pendingForecastIo(),stream=hangingForecastBody(gate);let result;
+    const pending=requestForecast(packet,'synthetic-only',controller.signal,()=>kind==='fetch'?gate.promise:Promise.resolve(stream.response))
+      .then(value=>{result={value};},error=>{result={code:error.code};});
+    await flushForecastIo();gate.resolve(kind==='fetch'?stream.response:{done:false,value:Buffer.from(JSON.stringify(response()))});controller.abort();
+    await flushForecastIo();assert.deepEqual(result,{code:'provider_timeout'});await pending;assert.equal(stream.counts().cancels,1);
+  }
+});
+
+test('H2 Stop retains the append barrier until the actual archive callback settles',async()=>{
+  const f=fixture(),gate=pendingForecastIo(),events=[];let appended=0,result;
+  const s=createProviderSession({getContext:f.getContext,now:f.now,onUsage:kind=>events.push(kind),
+    fetchImpl:async()=>new Response(JSON.stringify(response())),appendForecast:()=>{appended++;return gate.promise;}});
+  enable(s);const pending=s.tick().then(value=>{result=value;return value;});await flushForecastIo();
+  try{
+    assert.equal(appended,1);s.stop();await flushForecastIo();assert.equal(result,undefined);assert.equal(s.status().requestInFlight,true);
+    gate.resolve();assert.equal((await pending).status,'discarded');assert.equal(s.status().requestInFlight,false);
+    assert.deepEqual(events,['request','complete']);assert.equal(s.status().reportedCost,.001);assert.equal(s.status().lastForecast,null);
+  }finally{gate.resolve();await pending;s.stop();}
+});
 function fixture(start = BASE) {
   let now = start;
   const title = 'BTC 15 min · 6:30–6:45 PM EST';
@@ -46,15 +125,15 @@ test('running cost estimate reaches decision math and shadow without changing sa
   assert.doesNotMatch(JSON.stringify(events),/fake-test-key-only|Authorization|answers|holdings/);s.stop();
 });
 
-test('discarded replies retain reported costs and request failures record unknown billing',async()=>{
+test('responses first delivered after Stop remain unread and record unknown billing once',async()=>{
   for(const fail of [false,true]){
-    const f=fixture(),events=[];let finish;
-    const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:()=>{},onUsage:(kind,event)=>events.push({kind,...event}),
+    const f=fixture(),events=[],records=[];let finish;
+    const s=createProviderSession({getContext:f.getContext,now:f.now,appendForecast:record=>records.push(record),onUsage:(kind,event)=>events.push({kind,...event}),
       fetchImpl:()=>new Promise((resolve,reject)=>{finish=()=>fail?reject(Error('request failed')):resolve(new Response(JSON.stringify(response())));})});
     enable(s);const pending=s.tick();s.stop();finish();assert.equal((await pending).status,'discarded');
-    assert.deepEqual(events.map(x=>x.kind),['request',fail?'unknown':'complete']);
+    assert.deepEqual(events.map(x=>x.kind),['request','unknown']);
     assert.equal(events[0].id,events[1].id);
-    if(!fail)assert.equal(events[1].reportedCostDollars,.001);
+    assert.equal(events[1].reportedCostDollars,undefined);assert.equal(s.status().reportedCost,0);assert.equal(records.length,0);
   }
 });
 function session(f, fetchImpl, records=[]) {
