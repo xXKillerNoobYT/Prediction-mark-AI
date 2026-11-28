@@ -76,7 +76,10 @@ function quantitiesValid(row,quantity){
     default:return false;
   }
 }
-function sameFacts(a,b){return FACTS.every(key=>key==='status'&&a.status==='UNKNOWN'||a[key]===b[key]);}
+function sameFacts(a,b){
+  const statusUncertain=a.status==='UNKNOWN'||a.status==='ACKNOWLEDGED'&&b.status==='PENDING';
+  return FACTS.every(key=>key==='status'&&statusUncertain||a[key]===b[key]);
+}
 function sameReceipt(a,b){return [...RECEIPT,'feeCents','feeUnit'].every(key=>a[key]===b[key]);}
 function advances(last,row){
   if(row.observedAt<last.observedAt||row.receivedAt<last.receivedAt||row.sourceUpdatedAt<last.sourceUpdatedAt||row.filledQuantity<last.filledQuantity)return false;
