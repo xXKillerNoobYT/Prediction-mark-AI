@@ -13,10 +13,10 @@ const discoveryKey=href=>[observerDocumentId,collectorRoute(),new URL(href,locat
 let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorRoute=collectorRoute();
 function beginCollectorNavigation(){navigationStartedAt=Date.now();navigationPending=true;}
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
-let liveEnvironment={},liveTabId=null,liveSequence=0;
+let liveEnvironment={},liveTabId=null,liveSequence=0,liveExecutionBook=null;
 const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),readPublic:()=>liveEnvironment});
 const liveSync=ticketAdapter&&globalThis.LiveSync?.create({read:()=>ticketAdapter.read(liveTabId),write:ticketAdapter.write});
-const orderController=ticketAdapter&&globalThis.OrderController?.create({adapter:ticketAdapter});
+const orderController=ticketAdapter&&globalThis.OrderController?.create({adapter:ticketAdapter,readExecutionBook:()=>liveExecutionBook});
 function privateReply(){
   const reconciled=orderController?.reconcile(liveTabId),snapshot=ticketAdapter.read(liveTabId);
   if(!reconciled)return {snapshot,status:liveSync.status()};
@@ -545,7 +545,7 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold','jevRunning','orderSizing','safetyState'])).then(async env=>{
       if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&event!=='READ')return {status:liveSync.status()};
       if(!Number.isFinite(message.expiresAt)||Date.now()>=message.expiresAt)return {status:liveSync.pause('request_expired')};
-      liveEnvironment=env;liveTabId=message.tabId;liveSync.setEnabled(env.liveSyncEnabled===true);
+      liveEnvironment=env;liveTabId=message.tabId;liveExecutionBook=message.executionBook||null;liveSync.setEnabled(env.liveSyncEnabled===true);
       if(['PREPARE','COMMIT','PREPARE_CANCEL'].includes(event)){
         if(env.safetyState==='paused'){orderController?.pause('safety_paused');return {status:liveSync.pause('safety_paused'),order:orderController?.status()};}
         if(!orderController||env.enabled!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'observer_or_controller_unavailable'}};
@@ -555,14 +555,17 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
         try{
           if(event==='PREPARE')await orderController.prepare(message.proposal,liveTabId);
           else if(event==='PREPARE_CANCEL')await orderController.prepareCancel(message.orderId,liveTabId);
-          else await orderController.submit(message.reviewId,liveTabId);
+          else await orderController.submit(message.reviewId,liveTabId,message.ownPermit||null,message.commandId);
           return privateReply();
         }finally{clearTimeout(deadline);}
       }
       if(event==='ARM')liveSync.arm(message.proposal,message.expiresAt);
       else if(event==='UPDATE')liveSync.update(message.proposal,message.expiresAt);
       else liveSync.inspect();
-      return privateReply();
+      const result=privateReply();
+      if(event==='READ'&&Array.isArray(message.ownReadTargets)&&message.ownReadTargets.length<=1000&&ticketAdapter.readOwned)
+        result.ownedReads=message.ownReadTargets.map(target=>({attemptId:target.attemptId,...ticketAdapter.readOwned(target)}));
+      return result;
     }).then(reply,async error=>{
       await handleCollectionError(error);
       orderController?.pause('context_unavailable');

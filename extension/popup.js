@@ -74,7 +74,7 @@ if (globalThis.chrome?.storage) {
     &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
   let panelBridgeWarning = '';
   let keyBusy = false;
-  let privateSnapshot=null,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
+  let privateSnapshot=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'};
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
@@ -375,6 +375,8 @@ if (globalThis.chrome?.storage) {
     return Number.isInteger(value)&&value>=1&&value<=10?value:7;
   }
   function sourceRecoveryWaiting(){return providerStatus?.safety?.acquisitionGrace===true||providerStatus?.analysisResumePending===true||providerStatus?.forecastRefreshPending===true;}
+  function actionBlockText(reason){return reason==='declared_pool_required'?'Set the app working budget in Settings'
+    :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
   function manualActionBlock(proposal,freshPosition=true){
     if(privateMutation)return 'order_action_in_progress';
     if(pendingJevAction)return 'jev_control_pending';
@@ -399,7 +401,7 @@ if (globalThis.chrome?.storage) {
     let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
     const model=Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
       running:currentMarketReady()&&currentObservationBound(o)&&providerStatus?.safety?.state!=='paused',jevRunning:providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
-        &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryChange&&!entryChange.confirmed?null:entryStatus,privateContext:privateSnapshot,
+        &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryChange&&!entryChange.confirmed?null:entryStatus,privateContext:privateSnapshot,executionBook,
       tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:actionThreshold(),
       orderSizing:state.orderSizing,
       sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null,
@@ -442,7 +444,9 @@ if (globalThis.chrome?.storage) {
     setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. In Manual, choosing an eligible card fills and submits its verified limit order.`);
     setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
     const position=model?.position;
-    setText('positionStatus',position?.state==='held'?`Matching ${position.side} position · ${position.quantity} contracts · available to close ${position.availableCloseQuantity??'unknown'} · actual fees/net profit unknown.`
+    setText('positionStatus',model?.positionScope==='app-owned-entry'?(position?.state==='held'?`This app: ${position.side} · ${position.quantity} confirmed contracts. External positions remain unknown.`
+      :position?.state==='none'?'This app has no confirmed position for this market. External positions remain unknown.':'This app’s order state is unconfirmed; entries are held.')
+      :position?.state==='held'?`Matching ${position.side} position · ${position.quantity} contracts · available to close ${position.availableCloseQuantity??'unknown'} · actual fees/net profit unknown.`
       :position?.state==='none'?'No matching position reported by the scoped position section.':'Matching position or relevant order state unknown; syncing is blocked.');
     for(const side of ['YES','NO']){
       const prefix=side.toLowerCase(),options=model?.sides[side]||[];
@@ -453,9 +457,9 @@ if (globalThis.chrome?.storage) {
       if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
       const block=manualActionBlock(p);
-      setText(prefix+'FillState',p?.action==='HOLD'?`Hold is not a form action.${block?' '+block.replaceAll('_',' ')+'.':''}`
-        :`${block?'Fill blocked · '+block.replaceAll('_',' '):'Fill eligible'} · ${actionRatingText(p)}.`);
-      setText(prefix+'ActionReason',block?`${block.replaceAll('_',' ')}. ${actionRatingText(p)}. Ratings are not fill probabilities.`
+      setText(prefix+'FillState',p?.action==='HOLD'?`Hold is not a form action.${block?' '+actionBlockText(block)+'.':''}`
+        :`${block?'Fill blocked · '+actionBlockText(block):'Fill eligible'} · ${actionRatingText(p)}.`);
+      setText(prefix+'ActionReason',block?`${actionBlockText(block)}. ${actionRatingText(p)}. Ratings are not fill probabilities.`
         :p?.action==='CLOSE'?'Close uses verified available contracts and the current bid. Auto also requires current positive hold-versus-exit value; native fees must pass review.'
           :p?`Eligible at your ${p.threshold}/10 entry EV threshold. ${p.quoteKind} quotes; actual fees must pass review.`:'No fresh proposal.');
       setText(prefix+'SignalMath',['BUY','BUY_MORE'].includes(p?.action)?`${p.ratingLabel}. ${entryValueText(p)} Jev advisory strength ${p.recommendationStrength??'unavailable'}/10 is informational only; it does not gate entries. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Native fees must pass review.`:p?.strength==null?'Current recommendation strength and price edge unavailable.'
@@ -511,7 +515,7 @@ if (globalThis.chrome?.storage) {
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
     if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
-    setText('manualOrderStatus',`Manual actions: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
+    setText('manualOrderStatus',`Order preparation: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
     const reviewedMarket=review&&state.observation&&review.binding?.roundKey===state.observation.roundKey?`${state.observation.title} · Target $${state.observation.threshold}`:'Previously reviewed market';
     const reviewTotal=review&&Number.isFinite(review.quantity)&&Number.isFinite(review.limitCents)&&Number.isFinite(review.feesCents)
       ?review.quantity*review.limitCents+(review.action==='CLOSE'?-review.feesCents:review.feesCents):null;
@@ -536,6 +540,11 @@ if (globalThis.chrome?.storage) {
   }
 
   function render() {
+    const pool=executionBook?.budget;
+    setText('ownPoolStatus',ownPoolBusy?'Checking the declared app pool…':pool?.kind==='user-declared'
+      ?`App working pool $${(pool.declaredCapCents/100).toFixed(2)} · committed $${((pool.reservedCents+pool.debitedCents)/100).toFixed(2)} · available $${(pool.availableDeclaredCents/100).toFixed(2)}${executionBook.reason?' · '+executionBook.reason.replaceAll('_',' '):''}. This is not a broker balance.`
+      :executionBook?.reason==='declared_pool_required'?'Set the app working budget in Settings. This does not verify broker funds.':executionBook?.reason==='own_ledger_unavailable'?'App order history needs repair. Re-enrollment cannot clear existing commitments.':executionBook?.reason?`App orders held: ${executionBook.reason.replaceAll('_',' ')}.`:'App working pool has not been checked.');
+    if(byId('ownPoolEnroll'))byId('ownPoolEnroll').disabled=ownPoolBusy||!!pool||workflowOwnsRun();
     renderAutomation();
     renderShadow();
     renderResearch();
@@ -970,6 +979,10 @@ if (globalThis.chrome?.storage) {
     finally{workflowReadBusy=false;renderWorkflow();}
   }
   const startupMessages={
+    declared_pool_required:'Set the app working budget in Settings.',own_ledger_unavailable:'App order history needs repair; re-enrollment cannot clear existing commitments.',
+    own_fees_unknown:'Actual fees for an app order are unconfirmed. Reconcile that order before starting.',
+    own_contract_conflict:'App order history conflicts with the current contract. Reconcile the market identity.',own_opposite_positions:'The app has opposing positions in this market. Reconcile them before starting.',
+    declared_cap_exceeded:'Existing app commitments exceed the declared working budget.',run_cap_exceeded:'Existing app commitments exceed the run spend limit.',
     private_state_unverified:'Matching account position and orders are unverified.',private_state_unknown:'Matching account position and orders are unknown.',
     private_data_stale:'Private account verification is stale.',private_identity_unverified:'Private market identity is unverified.',
     execution_uncertain:'Native order execution is uncertain. Reconcile the order before retrying.',order_pending:'An order is pending.',order_not_idle:'Native order state is not idle.',manual_edit:'The native form was edited.',
@@ -1060,6 +1073,11 @@ if (globalThis.chrome?.storage) {
       if(value?.status==='companion_not_ready'){
         if(value.dependency)state.companionStartup=value.dependency;
         autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
+      }
+      if(value?.status==='app_entry_blocked'){
+        const allowed=['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','execution_uncertain'];
+        const code=allowed.includes(value.reason)?value.reason:'unknown_startup_blocker';
+        setText('workflowControlResult',`Start blocked · ${code}. ${startupMessages[code]}`);return;
       }
       if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
       if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){
@@ -1152,7 +1170,7 @@ if (globalThis.chrome?.storage) {
     privateMutation={generation:++privateUiGeneration,context:privateContextKey()};return privateMutation;
   }
   function acceptPrivate(value){
-    if(value?.snapshot)privateSnapshot=value.snapshot;
+    if(value?.snapshot){privateSnapshot=value.snapshot;executionBook=value.executionBook||null;}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
     const matched=b?.roundKey===o?.roundKey&&b?.sourceUrl===o?.sourceUrl&&b?.collectorCommandId===state.collectorCommandId
@@ -1166,7 +1184,7 @@ if (globalThis.chrome?.storage) {
     if(executionAttempt){
       const uncertain=['UNKNOWN','SUBMITTING'].includes(manualStatus.kind);
       const reconciled=['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(manualStatus.kind)
-        &&privateSnapshot?.orders?.state==='known'&&privateSnapshot?.binding?.roundKey===executionAttempt.roundKey;
+        &&(executionBook?.currentRound?.ownOrders?.state==='known'||privateSnapshot?.orders?.state==='known')&&privateSnapshot?.binding?.roundKey===executionAttempt.roundKey;
       if(uncertain||reconciled)void reportExecutionSafety(uncertain,executionAttempt.roundKey);
     }
   }
@@ -1175,6 +1193,23 @@ if (globalThis.chrome?.storage) {
     executionSafetyReported=key;
     try{await providerPost('/safety/issue',{reason:'execution_uncertain',active,roundKey});}
     catch{if(executionSafetyReported===key)executionSafetyReported=null;}
+  }
+  async function refreshOwnPool(){
+    if(ownPoolBusy)return;ownPoolBusy=true;
+    try{const value=await chrome.runtime.sendMessage({type:'OWN_POOL_STATUS'});if(value?.scope==='app-owned-entry')executionBook=value;}
+    catch{executionBook={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};}
+    finally{ownPoolBusy=false;render();}
+  }
+  async function enrollOwnPool(){
+    if(ownPoolBusy||workflowOwnsRun())return;
+    const raw=byId('ownPoolBudget')?.value?.trim();
+    if(!/^\d+(?:\.\d{1,2})?$/.test(raw||'')||byId('ownPoolConfirm')?.checked!==true){setText('ownPoolStatus','Enter a declared amount and confirm there is no earlier unconfirmed app submission.');return;}
+    const [whole,fraction='']=raw.split('.'),declaredCapCents=Number(whole)*100+Number(fraction.padEnd(2,'0'));
+    if(!Number.isSafeInteger(declaredCapCents)||declaredCapCents<1||declaredCapCents>2000000000){setText('ownPoolStatus','Enter a positive amount in whole cents.');return;}
+    ownPoolBusy=true;render();
+    try{executionBook=await chrome.runtime.sendMessage({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents});}
+    catch{executionBook={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};}
+    finally{ownPoolBusy=false;if(byId('ownPoolConfirm'))byId('ownPoolConfirm').checked=false;render();}
   }
   async function refreshPrivateTicket(){
     if(!globalThis.Proposals||privateRead||privateMutation||isSettings)return;
@@ -1301,6 +1336,7 @@ if (globalThis.chrome?.storage) {
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
   void refreshWorkflow();
+  void refreshOwnPool();
   void refreshShadow();
 
   for(const id of ['researchFeeMode','researchScenarioSide','researchOpenFee','researchCloseFee','researchSettlementFee','researchTarget','researchStop']){
@@ -1325,6 +1361,7 @@ if (globalThis.chrome?.storage) {
   on('workflowCycles','change',()=>chooseCountdown(true));
   on('saveWorkflowLimits','click',saveWorkflowLimits);
   on('refreshAutomatic','click',()=>refreshWorkflow());
+  on('ownPoolEnroll','click',enrollOwnPool);
   function showTab(selected) {
     for (const [tab,pane,button] of [['predictions','overview','overviewTab'],['observations','observationsPane','observationsTab'],
       ['executions','executionsPane','executionsTab'],['settings','settingsPane','openSettings'],['activity','activity','activityTab']]) {

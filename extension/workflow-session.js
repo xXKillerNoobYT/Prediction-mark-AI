@@ -7,6 +7,7 @@
     'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain']);
   const startBlockers=new Set(['limits_required','context_unavailable','automatic_context_unavailable','context_read_stale','live_inputs_unavailable',
+    'declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded',
     'private_data_stale','private_identity_unverified','private_state_unknown','private_state_unverified','execution_uncertain','order_pending','order_not_idle','manual_edit',
     'session_unverified','round_expired','session_expired','round_limit_unverified','round_limit_reached','observation_session_changed','current_market_unverified',
     'jev_or_safety_paused','analysis_session_inactive','fresh_observed_quotes_required','forecast_unavailable_or_changed','previous_round_unresolved']);
