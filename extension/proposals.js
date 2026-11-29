@@ -4,11 +4,13 @@
   const A=typeof module!=='undefined'?require('./auto-policy.js'):root.AutoPolicy;
   const S=typeof module!=='undefined'?require('./order-sizing.js'):root.OrderSizing;
   function appContext(reply,now=Date.now()){
-    const book=reply?.executionBook,s=reply?.snapshot,b=s?.binding;
+    const book=reply?.executionBook,s=reply?.snapshot,b=s?.binding,round=book?.currentRound;
     if(book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
-      ||!b||book.currentRound?.roundKey!==b.roundKey||book.currentRound.contractFingerprint!==b.contractFingerprint
+      ||!b||typeof b!=='object'||Array.isArray(b)||!round||typeof round!=='object'||Array.isArray(round)
+      ||!['roundKey','contractFingerprint'].every(key=>typeof b[key]==='string'&&b[key].trim().length>0
+        &&typeof round[key]==='string'&&round[key].trim().length>0&&round[key]===b[key])
       ||!Number.isFinite(book.validatedAt)||now<book.validatedAt||now-book.validatedAt>=5000)return null;
-    return {scope:'app-owned-entry',binding:b,observedAt:s.observedAt,position:book.currentRound.ownPosition,orders:book.currentRound.ownOrders,
+    return {scope:'app-owned-entry',binding:b,observedAt:s.observedAt,position:round.ownPosition,orders:round.ownOrders,
       previousRounds:book.priorOwnedRounds,book};
   }
   function build(args,now=Date.now()){
