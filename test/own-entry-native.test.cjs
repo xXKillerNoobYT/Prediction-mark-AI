@@ -66,6 +66,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
           if(mode==='MISSING_PRIMARY')exact('29¢').textContent='Unavailable';
           if(mode==='UNKNOWN_AUXILIARY')exact('Ask 14¢').textContent='Fee 14¢';
           if(mode==='MISSING_REVIEW_FEE')exact(`$${fee} commissions and fees`).textContent='Fees included';
+          if(mode==='OUTSIDE_REVIEW_FEE')resultScope.after(exact(`$${fee} commissions and fees`));
           if(mode==='DUPLICATE_REVIEW_FEE')exact(`$${fee} commissions and fees`).parentElement.insertAdjacentHTML('beforeend',`<span>$${fee} commissions and fees</span>`);
           if(mode==='WRONG_COST')exact(`$${cost}`).textContent='$0.90';
           if(mode==='WRONG_SUMMARY_QUANTITY')summary().textContent=summary().textContent.replace('buy 3','buy 2');
@@ -139,6 +140,9 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
         if(mode==='CLONED_INNER')inner.replaceWith(inner.cloneNode(true));
         if(mode==='CLONED_FINAL'){const b=inner.querySelector('#owned-submit');b.replaceWith(b.cloneNode(true));}
         if(mode==='REPLACED_FORM_AFTER_PREPARE')form.replaceWith(form.cloneNode(true));
+        if(mode==='GENERIC_REPLACEMENT')form.innerHTML=`<h2>${sideLabel} · $100.00 or above</h2><h3>Review order</h3>`+fields([
+          ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees','2¢'],['Time in force','Good till date'],['Expiration','tomorrow at 6:45 PM']
+        ])+'<button type="button">Submit order</button>';
       }
       if(mode==='STOP_BEFORE')controller.pause('user_pause');
       book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:3}}};
@@ -267,7 +271,7 @@ test('M6 ambiguous or inconsistent summary Review facts never reach a native fin
   const browser=await chromium.launch({headless:true});try{
     assert.equal((await scenario(browser,'PENDING',true)).clicks,1);
     for(const mode of ['DUPLICATE_REVIEW','DUPLICATE_ROW','DUPLICATE_PRIMARY','MISSING_PRIMARY','UNKNOWN_AUXILIARY','MISSING_REVIEW_FEE',
-      'DUPLICATE_REVIEW_FEE','WRONG_COST','WRONG_SUMMARY_QUANTITY','WRONG_SUMMARY_SIDE','WRONG_SUMMARY_TARGET','WRONG_SUMMARY_CONDITION',
+      'DUPLICATE_REVIEW_FEE','OUTSIDE_REVIEW_FEE','WRONG_COST','WRONG_SUMMARY_QUANTITY','WRONG_SUMMARY_SIDE','WRONG_SUMMARY_TARGET','WRONG_SUMMARY_CONDITION',
       'BAD_EXPIRY','DISABLED_BUY','ARIA_DISABLED_BUY','DUPLICATE_BUY','FOREIGN_FORM','REPLACED_ENTRY_FORM','STOP_PREPARING','CHANGED_COMMAND_PREPARING','FEE_ZERO','FEE_NEGATIVE']){
       const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
     }
@@ -277,7 +281,7 @@ test('M6 ambiguous or inconsistent summary Review facts never reach a native fin
 test('M6 prepared summary requires the same Review and final button, unchanged economics, current permit and authority',async()=>{
   const browser=await chromium.launch({headless:true});try{
     assert.equal((await scenario(browser,'PENDING',true)).clicks,1);
-    for(const mode of ['CLONED_INNER','CLONED_FINAL','REPLACED_FORM_AFTER_PREPARE','REVIEW_FEES_CHANGED','REVIEW_PRICE_CHANGED','REVIEW_QUANTITY_CHANGED',
+    for(const mode of ['CLONED_INNER','CLONED_FINAL','REPLACED_FORM_AFTER_PREPARE','GENERIC_REPLACEMENT','REVIEW_FEES_CHANGED','REVIEW_PRICE_CHANGED','REVIEW_QUANTITY_CHANGED',
       'REVIEW_TARGET_CHANGED','REVIEW_EXPIRY_CHANGED','STOP_BEFORE','MISSING_PERMIT','BAD_GENERATION','BAD_PERMIT_DOCUMENT','BAD_PERMIT_COMMAND',
       'BAD_PERMIT_CONTRACT','EXPIRED_PERMIT','FUTURE_PERMIT','PREEXISTING_IN_REVIEW','PRIOR_UNKNOWN']){
       const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,0,mode);assert.equal(r.submitted.kind,'PAUSED',mode);
