@@ -4,7 +4,7 @@ const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
@@ -61,6 +61,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
     Proposals:{build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
     fetch:async(url,options)=>{
+      if(workflowFetch){const intercepted=await workflowFetch(url,options);if(intercepted!==undefined)return intercepted;}
       if(url.endsWith('/public-settlement')){const body=JSON.parse(options.body);proofRequests.push(body);return new Response(JSON.stringify(await proofReply(body)));}
       if(options.method){
         assert.equal(workflowWrites,true,'automatic inspection never writes to companion');
@@ -85,7 +86,9 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     if(!listener(message,sender,resolve))resolve(null);
   });
   return {invoke,limits,events,writes,provider,account,state,quotes,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
-    health:()=>vm.runInContext('workflow.publicStatus()',context),sockets,automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
+    health:()=>vm.runInContext('workflow.publicStatus()',context),sockets,
+    captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
+    automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
       observedAt:iso(now),resolutionTime:identity.window.end,settlementTime:identity.window.end,value:'100.00',winner:'YES',source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'}};},
     nextCycle:()=>{now=T+840000;Object.assign(binding,{roundKey:'next-round'});account.observedAt=iso(now);account.position={state:'none'};
@@ -100,6 +103,61 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
 const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
 const cancelAck=()=>({status:{kind:'OFF',reason:'request_timeout',generation:3},order:{kind:'PAUSED',reason:'request_timeout'}});
 const runOptions=r=>({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:{...r.limits,roundLimit:3},requireStopped:true});
+
+test('workflow diagnostics classify actual native adapter acknowledgements without public private payloads',async()=>{
+  const cases=[
+    [{status:{kind:'OFF',reason:'owned_event_tab_unavailable'}},'owned_event_tab_unavailable'],
+    [{status:{kind:'PAUSED',reason:'owned_event_tab_changed'}},'owned_event_tab_changed'],
+    [{status:{kind:'OFF',reason:'request_timeout',generation:1}},'request_timeout'],
+    [{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}},'ticket_timeout_stop_unconfirmed'],
+    [{status:{kind:'OFF',reason:'PRIVATE_CANARY',generation:1},snapshot:{position:'PRIVATE_CANARY'}},'invalid_pause_ack'],
+    [{status:{kind:'OFF',reason:'user_pause',generation:1},order:{kind:'UNKNOWN',id:'PRIVATE_CANARY'}},'order_pause_unconfirmed']];
+  for(const [reply,code] of cases){
+    const r=rig({workflowWrites:true});r.pauseReply(reply);
+    const result=await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
+    assert.equal(result.reason,'stop_unconfirmed');assert.equal(result.diagnostic.stage,'native_pause');assert.equal(result.diagnostic.code,code);
+    assert.equal(result.diagnostic.providerStop,'off');assert.equal(result.diagnostic.nativePause,code);
+    assert.doesNotMatch(JSON.stringify(r.health()),/PRIVATE_CANARY|snapshot|orderId|budget|position/);
+    assert.deepEqual(r.writes.filter(v=>v.url.endsWith('/provider/control')).map(v=>v.body.action),['stop']);
+  }
+  const good=rig({workflowWrites:true});assert.equal((await good.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:good.limits})).state,'running');
+  assert.equal(good.health().diagnostic,undefined);
+});
+
+test('workflow diagnostics distinguish provider HTTP, abort, malformed JSON and unknown errors',async()=>{
+  for(const [kind,code] of [['http','http_error'],['abort','timeout'],['json','malformed_reply'],['private','unavailable']]){
+    const r=rig({workflowWrites:true,workflowFetch:async url=>{
+      if(!url.endsWith('/provider/settings'))return;
+      if(kind==='http')return new Response('PRIVATE_CANARY',{status:503});
+      if(kind==='abort')throw Object.assign(Error('PRIVATE_CANARY'),{name:'TimeoutError'});
+      if(kind==='json')return new Response('{');
+      throw Object.assign(Error('PRIVATE_CANARY'),{workflowCode:'PRIVATE_CANARY'});
+    }});
+    const result=await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
+    assert.equal(result.reason,'workflow_start_failed');assert.equal(result.stopPending,false);
+    assert.equal(result.diagnostic.stage,'provider_configure');assert.equal(result.diagnostic.code,code);
+    assert.equal(result.diagnostic.providerStop,'off');assert.equal(result.diagnostic.nativePause,'acknowledged');
+    assert.doesNotMatch(JSON.stringify(r.health()),/PRIVATE_CANARY/);assert.equal(r.writes.some(v=>v.body.action==='start'),false);
+  }
+});
+
+test('workflow diagnostics actual heartbeat sender stays within the unchanged payload limit',async()=>{
+  const r=rig({workflowWrites:true,heartbeat:true});r.pauseReply({status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}});
+  await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:20,limits:{...r.limits,roundLimit:20}});
+  r.captureDiagnostics({eventResult:'document_changed',spotResult:'context_invalidated',eventSource:'unknown',spotSource:'unknown',pairStatus:'unavailable',
+    networkMs:60000,refreshMs:60000,eventCaptureMs:60000,spotCaptureMs:60000,eventAttempts:3,spotAttempts:3,retryRole:'event',rereadRole:'event'});
+  const socket=r.sockets[0];socket.onmessage({data:JSON.stringify({type:'collect',generation:'ffffffff-ffff-4fff-8fff-ffffffffffff',cycleId:Number.MAX_SAFE_INTEGER,at:iso(T),jevRunning:false,safety:r.provider.safety})});
+  for(let n=0;n<20&&!socket.sent.length;n++)await new Promise(setImmediate);
+  assert.equal(socket.sent.length,1);const frame=socket.sent[0];assert.equal(frame.diagnostics.workflow.diagnostic.code,'ticket_timeout_stop_unconfirmed');
+  const {workflowHealth}=require('../companion/observer-transport.cjs');assert.deepEqual(workflowHealth(frame.diagnostics.workflow).diagnostic,frame.diagnostics.workflow.diagnostic);
+  const worst=structuredClone(frame);Object.assign(worst.diagnostics.workflow.diagnostic,{sequence:Number.MAX_SAFE_INTEGER,elapsedMs:60000,pauseElapsedMs:60000,
+    stage:'session_validation',providerStop:'malformed_reply',clock:'reversed'});
+  Object.assign(worst.diagnostics.workflow,{state:'completed',reason:'startup_forecast_unavailable',deadline:'2026-11-30T00:15:00.000Z'});
+  Object.assign(worst.diagnostics,{eventResult:'context_invalidated',automaticState:'submitting'});worst.status='x'.repeat(40);
+  assert.ok(Buffer.byteLength(JSON.stringify(worst))<=1024);assert.ok(Buffer.byteLength(JSON.stringify(frame))<=1024);
+  assert.doesNotMatch(JSON.stringify(frame),/snapshot|broker|orderId|accountScope|declaredCap/);
+  assert.ok(r.writes.every(v=>!Object.hasOwn(v.body,'diagnostic')&&!Object.hasOwn(v.body,'workflow')));
+});
 
 const relayFlush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
 const relayGate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};

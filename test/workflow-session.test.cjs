@@ -2,6 +2,106 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {create,defaults}=require('../extension/workflow-session.js');
 const BASE=Date.parse('2026-11-16T01:01:00Z'),iso=value=>new Date(value).toISOString();
+
+async function diagnosticClockReplay(kind,reverse){
+  let guards=0,pauses=0,controls=0;const samples=[];
+  const now=()=>{if(new RegExp('\\bat '+(kind==='confirm'?'confirmStop':'current')+'\\b').test(new Error().stack)){
+    const call=++guards,at=reverse==='always'||call===reverse?BASE-1:BASE;samples.push(at);return at;}return BASE;};
+  const off={running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};
+  const flow=create({now,readProvider:async()=>({...off}),configureProvider:async()=>{},controlProvider:async()=>{controls++;return {...off};},
+    ensureObservations:async()=>{},pauseActions:async()=>++pauses>=(kind==='confirm'?1:3),
+    automatic:{status:()=>({state:'disarmed'}),disarm(){}}});
+  let value=await flow.stop();
+  if(kind==='reconcile'){await flow.refresh();await flow.refresh();for(let n=0;n<8;n++)await new Promise(setImmediate);value=flow.status();}
+  return {state:value.state,reason:value.reason,stopPending:value.stopPending,pauses,controls,samples,diagnostic:value.diagnostic};
+}
+
+test('diagnostic clock parity preserves the original three native reconciliation guard samples',async()=>{
+  const actualRows=[],expectedRows=[];
+  for(const [reverse,expected] of [[0,{state:'stopped',reason:'user_stopped',stopPending:false,samples:[BASE,BASE,BASE]}],
+    [3,{state:'paused',reason:'stop_unconfirmed',stopPending:true,samples:[BASE,BASE,BASE-1]}],
+    [4,{state:'stopped',reason:'user_stopped',stopPending:false,samples:[BASE,BASE,BASE]}]]){
+    const {diagnostic,...actual}=await diagnosticClockReplay('reconcile',reverse);
+    if(reverse===0)assert.equal(diagnostic.pauseElapsedMs,0,'original requested/acknowledged samples remain available');
+    actualRows.push(actual);expectedRows.push({...expected,pauses:3,controls:2});
+  }
+  assert.deepEqual(actualRows,expectedRows);
+});
+
+test('diagnostic clock parity cannot consume a reversed Stop confirmation sample before its control guard',async()=>{
+  const actualRows=[],expectedRows=[];
+  for(const [reverse,expected] of [[0,{state:'stopped',reason:'user_stopped',stopPending:false,samples:[BASE]}],
+    ['always',{state:'paused',reason:'stop_unconfirmed',stopPending:true,samples:[BASE-1]}],
+    [1,{state:'paused',reason:'stop_unconfirmed',stopPending:true,samples:[BASE-1]}]]){
+    const {diagnostic,...actual}=await diagnosticClockReplay('confirm',reverse);
+    if(reverse!==0)assert.equal(diagnostic.clock,'reversed');
+    actualRows.push(actual);expectedRows.push({...expected,pauses:1,controls:1});
+  }
+  assert.deepEqual(actualRows,expectedRows);
+});
+
+test('workflow diagnostics preserve the first startup failure through compensating Stop',async()=>{
+  const f=fixture();f.pauseHook(()=>{f.advance(7);throw Object.assign(Error('PRIVATE_CANARY'),{workflowCode:'owned_event_tab_unavailable'});});
+  const failed=await f.start('manual',5);
+  assert.equal(failed.reason,'stop_unconfirmed');assert.equal(failed.stopPending,true);
+  assert.deepEqual(failed.diagnostic,{operation:'start',sequence:1,stage:'native_pause',code:'owned_event_tab_unavailable',elapsedMs:null,
+    providerStop:'off',nativePause:'owned_event_tab_unavailable',pauseElapsedMs:null,clock:'valid'});
+  assert.equal(f.controls.filter(v=>v.action==='start').length,0);
+  assert.doesNotMatch(JSON.stringify(f.flow.publicStatus()),/PRIVATE_CANARY/);
+  assert.deepEqual(f.flow.publicStatus().diagnostic,failed.diagnostic);
+});
+
+test('workflow diagnostics retain prior failure while a new Start is pending and clear it only on accepted success',async()=>{
+  const f=fixture();f.readHook(()=>{throw Error('PRIVATE_CANARY');});const first=await f.start();
+  assert.equal(first.reason,'workflow_start_failed');assert.equal(first.diagnostic.stage,'provider_read');assert.equal(first.diagnostic.code,'unavailable');
+  let release;f.readHook(()=>new Promise(resolve=>{release=resolve;}));const pending=f.start();
+  while(!release)await new Promise(setImmediate);
+  assert.deepEqual(f.flow.status().diagnostic,first.diagnostic);
+  f.readHook(null);release();assert.equal((await pending).state,'running');assert.equal(f.flow.status().diagnostic,undefined);
+});
+
+test('workflow diagnostics never let a superseded Start replace a newer explicit Stop',async()=>{
+  const f=fixture();let reject;f.pauseHook(()=>new Promise((resolve,fail)=>{reject=fail;}));const starting=f.start();
+  while(!reject)await new Promise(setImmediate);
+  f.pauseHook(()=>true);const stopped=await f.flow.stop();assert.equal(stopped.reason,'user_stopped');
+  const diagnostic=stopped.diagnostic;assert.equal(diagnostic.operation,'stop');assert.equal(diagnostic.sequence,2);
+  reject(Object.assign(Error('PRIVATE_CANARY'),{workflowCode:'owned_event_tab_changed'}));await starting;
+  assert.deepEqual(f.flow.status().diagnostic,diagnostic);assert.equal(f.controls.filter(v=>v.action==='start').length,0);
+});
+
+test('workflow diagnostics distinguish failed provider Stop from acknowledged native pause without exposing errors',async()=>{
+  const f=fixture();f.readHook(()=>{throw Object.assign(Error('PRIVATE_CANARY'),{workflowCode:'PRIVATE_CANARY'});});
+  f.stopHook(()=>{throw Object.assign(Error('PRIVATE_CANARY'),{workflowCode:'http_error'});});
+  const failed=await f.start();assert.equal(failed.stopPending,true);assert.equal(failed.diagnostic.stage,'provider_read');
+  assert.equal(failed.diagnostic.code,'unavailable');assert.equal(failed.diagnostic.providerStop,'http_error');assert.equal(failed.diagnostic.nativePause,'acknowledged');
+  assert.doesNotMatch(JSON.stringify(f.flow.publicStatus()),/PRIVATE_CANARY/);
+  f.readHook(null);f.provider.running=false;const fixed=await f.flow.refresh();
+  assert.equal(fixed.stopPending,false);assert.equal(fixed.reason,'workflow_start_failed');assert.equal(fixed.diagnostic.code,'unavailable');assert.equal(fixed.diagnostic.providerStop,'off');
+});
+
+test('workflow diagnostics leave unsampled pause duration unknown rather than measuring the other Stop actor',async()=>{
+  const f=fixture();let release;f.stopHook(()=>new Promise(resolve=>{release=resolve;}));f.pauseHook(()=>{f.advance(5);return true;});
+  const stop=f.flow.stop();while(!release)await new Promise(setImmediate);await new Promise(setImmediate);
+  f.advance(500);release({...f.provider,running:false});const value=await stop;
+  assert.equal(value.state,'stopped');assert.equal(value.diagnostic.pauseElapsedMs,null);assert.equal(value.diagnostic.nativePause,'acknowledged');
+});
+
+test('workflow diagnostics transfer only their compensating Stop and reject late old Stop receipts',async()=>{
+  const f=fixture();let reject,pauses=0;f.pauseHook(()=>++pauses===1?false:new Promise((resolve,fail)=>{reject=fail;}));
+  const start=f.start();while(!reject)await new Promise(setImmediate);
+  const first=f.flow.status().diagnostic;assert.equal(first.operation,'start');assert.equal(first.code,'native_pause_unconfirmed');
+  f.pauseHook(()=>true);const stopped=f.flow.stop();assert.equal(f.flow.status().diagnostic.operation,'stop');assert.equal(f.flow.status().diagnostic.sequence,2);
+  reject(Object.assign(Error('PRIVATE_CANARY'),{workflowCode:'owned_event_tab_changed'}));await start;
+  const result=await stopped;assert.equal(result.state,'stopped');assert.equal(result.diagnostic.sequence,2);assert.equal(result.diagnostic.code,null);
+  assert.equal(result.diagnostic.nativePause,'acknowledged');assert.equal(f.controls.filter(x=>x.action==='start').length,0);
+});
+
+test('workflow diagnostics attribute an Auto arm rejection to its own stage and retain the policy blocker',async()=>{
+  const f=fixture();f.armHook(()=>({state:'paused',reason:'private_state_unknown'}));const value=await f.start('auto');
+  assert.equal(value.reason,'automatic_not_ready');assert.equal(value.startBlocker,'private_state_unknown');
+  assert.equal(value.diagnostic.stage,'automatic_arm');assert.equal(value.diagnostic.code,'unavailable');assert.equal(value.stopPending,false);
+  assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.controls.filter(v=>v.action==='stop').length,1);
+});
 function fixture(){
   let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null;const controls=[],events=[];
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
@@ -365,7 +465,7 @@ test('pending Stop remains closed across deadline and public health contains no 
   const f=fixture();await f.start('manual',1);f.stopHook(()=>{throw Error('PRIVATE_CANARY');});
   await f.flow.stop();f.advance(840000);assert.equal(f.flow.status().remainingCycles,0);
   await f.flow.refresh();const health=f.flow.publicStatus();
-  assert.deepEqual(Object.keys(health).sort(),['cycleLimit','deadline','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
+  assert.deepEqual(Object.keys(health).sort(),['cycleLimit','deadline','diagnostic','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
   assert.equal(health.state,'paused');assert.equal(health.reason,'stop_unconfirmed');assert.equal(health.recoveryPending,false);
   assert.equal(health.stopPending,true);assert.equal(JSON.stringify(health).includes('PRIVATE'),false);
   for(let n=0;n<10;n++){f.flow.status();await f.flow.refresh();}
@@ -408,7 +508,7 @@ test('VR2 startup preserves only a safe arm blocker across internal Stop and cle
     const f=fixture();f.armHook(()=>({state:'paused',reason:code,private:'PRIVATE_CANARY'}));const blocked=await f.start('auto',2);
     assert.equal(blocked.reason,'automatic_not_ready');assert.equal(blocked.startBlocker,code==='PRIVATE_CANARY'?'unknown_startup_blocker':code);
     assert.equal(blocked.automatic.reason,'automatic_not_ready');assert.equal(blocked.recoveryPending,false);
-    const receipt=f.flow.publicStatus();assert.deepEqual(Object.keys(receipt).sort(),['cycleLimit','deadline','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
+    const receipt=f.flow.publicStatus();assert.deepEqual(Object.keys(receipt).sort(),['cycleLimit','deadline','diagnostic','mode','reason','recoveryPending','remainingCycles','state','stopPending']);
     assert.doesNotMatch(JSON.stringify(receipt),/PRIVATE|startBlocker/);assert.doesNotMatch(JSON.stringify(blocked),/PRIVATE/);
     f.armHook(null);assert.equal((await f.start('auto',2)).startBlocker,null);assert.equal(f.flow.status().state,'running');
     await f.flow.stop();assert.equal(f.flow.status().startBlocker,null);

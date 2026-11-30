@@ -290,14 +290,21 @@ function automaticStatus(){
   return {...status,canArm:status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
 let workflowCommandId=0;
+function workflowError(error){
+  const code=['http_error','malformed_reply','timeout'].includes(error?.workflowCode)?error.workflowCode
+    :['AbortError','TimeoutError'].includes(error?.name)?'timeout':error?.name==='SyntaxError'?'malformed_reply':'unavailable';
+  return Object.assign(Error('workflow_unavailable'),{workflowCode:code});
+}
 async function workflowPost(path,value){
-  const response=await fetch('http://127.0.0.1:8765'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+  try{const response=await fetch('http://127.0.0.1:8765'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
     credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2500),body:JSON.stringify(value)});
-  if(!response.ok)throw Error('workflow_unavailable');return response.json();
+    if(!response.ok)throw Object.assign(Error('workflow_unavailable'),{workflowCode:'http_error'});return await response.json();
+  }catch(error){throw workflowError(error);}
 }
 async function workflowProvider(){
-  const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
-  if(!response.ok)throw Error('provider_unavailable');return response.json();
+  try{const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+    if(!response.ok)throw Object.assign(Error('provider_unavailable'),{workflowCode:'http_error'});return await response.json();
+  }catch(error){throw workflowError(error);}
 }
 async function pauseWorkflowActions(){
   const value=await automaticRequest('PAUSE'),status=value?.status,order=value?.order;
@@ -305,7 +312,12 @@ async function pauseWorkflowActions(){
   if(!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
     ||!Number.isSafeInteger(status.generation)||status.generation<0
     ||order&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
-      ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true)))throw Error('workflow_pause_unconfirmed');
+      ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true))){
+    const reasons=['owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
+    const code=reasons.includes(status?.reason)?status.reason:!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
+      ||!Number.isSafeInteger(status.generation)||status.generation<0?'invalid_pause_ack':'order_pause_unconfirmed';
+    throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:code});
+  }
   return true;
 }
 async function ensureWorkflowObservations(valid){

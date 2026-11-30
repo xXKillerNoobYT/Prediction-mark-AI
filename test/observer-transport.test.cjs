@@ -4,6 +4,23 @@ const {WebSocket}=require('ws');
 const {attachObserver}=require('../companion/observer-transport.cjs');
 const next=socket=>new Promise((resolve,reject)=>{socket.once('message',data=>resolve(JSON.parse(data)));socket.once('error',reject);});
 
+test('workflow diagnostics public receipt retains only typed enums and original elapsed values',()=>{
+  const {workflowHealth}=require('../companion/observer-transport.cjs');
+  const diagnostic={operation:'start',sequence:7,stage:'native_pause',code:'owned_event_tab_unavailable',elapsedMs:31,
+    providerStop:'off',nativePause:'owned_event_tab_unavailable',pauseElapsedMs:20,clock:'valid'};
+  const health={state:'paused',mode:'manual',reason:'stop_unconfirmed',recoveryPending:false,stopPending:true,cycleLimit:5,remainingCycles:5,deadline:null};
+  const clean=workflowHealth({...health,diagnostic:{...diagnostic,orderId:'PRIVATE_CANARY',snapshot:'PRIVATE_CANARY'}});
+  assert.deepEqual(clean,{...health,diagnostic});assert.doesNotMatch(JSON.stringify(clean),/PRIVATE_CANARY/);
+  for(const change of [{code:'PRIVATE_CANARY'},{stage:'PRIVATE_CANARY'},{nativePause:'PRIVATE_CANARY'},{providerStop:'PRIVATE_CANARY'},
+    {operation:'auto'},{sequence:0},{sequence:'1'},{elapsedMs:-1},{elapsedMs:60001},{pauseElapsedMs:NaN},{clock:'PRIVATE_CANARY'}]){
+    assert.deepEqual(workflowHealth({...health,diagnostic:{...diagnostic,...change}}),health);
+  }
+  for(const invalid of [[],null,'PRIVATE_CANARY'])assert.deepEqual(workflowHealth({...health,diagnostic:invalid}),health);
+  const f=offlineTransport(),socket=f.connect(),cycle=socket.messages[0];
+  socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received',diagnostics:{workflow:{...health,diagnostic}}})));
+  assert.deepEqual(JSON.parse(JSON.stringify(f.transport.status().lastReceipt.diagnostics.workflow)),{...health,diagnostic});
+});
+
 function offlineTransport(){
   const vm=require('node:vm'),fs=require('node:fs'),{EventEmitter}=require('node:events');
   let now=Date.parse('2026-11-14T23:34:00Z'),sockets,advanceCycle;
