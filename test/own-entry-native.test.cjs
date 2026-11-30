@@ -24,7 +24,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
       if(mode!=='LEGACY_KNOWN'){document.querySelector('#positions').remove();document.querySelector('#orders').remove();}
       const form=document.querySelector('form');document.querySelector('#quantity').max='3';
       if(mode==='PREEXISTING_ELSEWHERE')document.body.insertAdjacentHTML('beforeend','<section><h2>History</h2><dl><dt>Order ID</dt><dd>owned-result-one</dd></dl></section>');
-      const side=mode==='NO_PENDING'?'NO':'YES',sideLabel=side==='YES'?'Yes':'No';
+      const side=['NO_PENDING','NESTED_SPAN_AUX_NO'].includes(mode)?'NO':'YES',sideLabel=side==='YES'?'Yes':'No';
       form.querySelector('h2').textContent=`${sideLabel} · $100.00 or above`;form.querySelector('[role=tab]').textContent='Buy '+sideLabel;
       const fields=(pairs)=>'<dl>'+pairs.map(([name,value])=>`<dt>${name}</dt><dd>${value}</dd>`).join('')+'</dl>';
       function resultMarkup(){
@@ -55,6 +55,10 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
           ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees',reviewFees+'¢'],['Time in force','Good till date'],['Expiration','November 14, 2026 6:45 PM EST']
         ])+'<button type="button" id="owned-submit">Submit order</button>';
         const resultScope=summaryLayout?form.querySelector('#summary-review'):form;
+        if(mode.startsWith('NESTED_SPAN_AUX')){
+          const label=[...resultScope.querySelectorAll('span')].find(n=>n.textContent==='Limit Price'),aux=label.parentElement.children[1],span=document.createElement('span');
+          span.textContent=aux.textContent;aux.replaceWith(span);
+        }
         if(summaryLayout==='sibling'){
           const card=resultScope.parentElement,header=document.createElement('header');header.id='identity-header';card.id='review-card';
           const target=[...resultScope.querySelectorAll('span')].find(n=>!n.children.length&&n.textContent===sideLabel+' · $100.00 or above');
@@ -86,6 +90,8 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
           if(mode==='AUX_DESC_ROLE')aux.querySelector('span').setAttribute('role','button');
           if(mode==='AUX_DESC_EDITABLE')aux.querySelector('span').setAttribute('contenteditable','true');
           if(mode==='AUX_RENDERED_TEXT')aux.innerHTML='<span style="display:block">Bid 13¢ ·</span><span>Ask 14¢</span>';
+          if(mode==='PRIMARY_WITHOUT_UNIT')exact('29¢').textContent='29';
+          if(mode==='QUOTE_AS_PRIMARY')exact('29¢').textContent='Bid 13¢ · Ask 14¢';
         }
         if(summaryLayout){
           document.querySelector('#summary-edit').addEventListener('click',()=>{editClicks++;form.innerHTML=entryHTML;bindEntry();});
@@ -377,6 +383,18 @@ test('M7 sibling identity never broadens first-result ownership beyond the exact
     for(const mode of ['SIBLING_AFTER_BODY_CLEAR','REPLACED_INNER_RESULT','UNRELATED_RESULT','PREEXISTING_ELSEWHERE','MISSING_ID','DUPLICATE_ID','BAD_FILLED_COUNTS','STOP_DURING']){
       const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);assert.equal(r.submitted.kind,'UNKNOWN',mode);
       assert.equal(Object.hasOwn(r.submitted.nativeOutcome,'receipt'),false,mode);assert.equal(r.book.reason,'own_submission_unresolved');assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,3);
+    }
+  }finally{await browser.close();}
+});
+
+test('M7 legacy nested auxiliary SPAN remains supported without malformed direct-primary fallback',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const mode of ['NESTED_SPAN_AUX','NESTED_SPAN_AUX_NO']){
+      const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);
+      assert.equal(r.prepared.review.limitCents,29);assert.equal(r.submitted.nativeOutcome.receipt.side,mode.endsWith('_NO')?'NO':'YES');
+    }
+    for(const mode of ['PRIMARY_WITHOUT_UNIT','QUOTE_AS_PRIMARY','DUPLICATE_PRIMARY']){
+      const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
     }
   }finally{await browser.close();}
 });

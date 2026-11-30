@@ -303,6 +303,16 @@
         const labels=leaves(scope,name);if(labels.length!==1)return null;
         const label=labels[0],wrapper=label.parentElement,next=wrapper.nextElementSibling;
         if(name==='Limit Price'){
+          if(label.tagName==='SPAN'&&wrapper.children.length===2&&wrapper.firstElementChild===label&&label.nextElementSibling?.tagName==='SPAN'&&!label.nextElementSibling.children.length){
+            const primaryText=text(label.nextElementSibling),primaryCents=cents(primaryText.replace(/^(\d+) cents?$/,'$1¢'));
+            if(Number.isSafeInteger(primaryCents)&&primaryCents>=1&&primaryCents<=99){
+              if(!visible(label.nextElementSibling)||next?.tagName!=='SPAN'||!visible(next)||next.nextElementSibling?.tagName==='SPAN'
+                ||next.matches('[role],[contenteditable],[tabindex]')||next.querySelector('input,button,select,textarea,a,[role],[contenteditable],[tabindex]')
+                ||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(next)))return null;
+              return primaryText;
+            }
+            if(!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(primaryText))return null;
+          }
           const aux=wrapper.children[1];
           if(wrapper.firstElementChild!==label||!next||wrapper.parentElement.children.length!==2||next.tagName!=='SPAN'||next.children.length)return null;
           if(wrapper.children.length!==1&&(wrapper.children.length!==2||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(aux))||all(aux,'input,button,select,textarea').length))return null;
@@ -321,7 +331,19 @@
         if(!final||!edit||!summary||summary.length>2000)return null;
         const match=/^You['’]re placing a limit order to buy (\d+) contracts? of (Yes|No) [·•] \$([\d,.]+) (or above|or below) that expires (.+?)\. You agree\b/.exec(summary);
         if(!match||!/^tomorrow at (?:[1-9]|1[0-2]):[0-5]\d (?:AM|PM)$/.test(match[5]))return null;
-        const target=ticketIdentity(scope,o),quantity=count(paired(scope,'Contracts')),limitText=paired(scope,'Limit Price');
+        const targetLeaves=container=>{
+          const found=all(container,'*').filter(node=>/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.test(text(node)));
+          return found.filter(node=>!found.some(other=>other!==node&&node.contains(other)));
+        };
+        const identityCard=targetLeaves(scope).length?scope:scope.parentElement;
+        const identityScope=identityCard===scope?scope:scope.previousElementSibling;
+        if(identityCard!==scope&&(identityCard?.tagName!=='DIV'||identityCard.parentElement!==form||identityScope?.tagName!=='HEADER'
+          ||Array.from(identityCard.children).some(node=>node!==scope&&node!==identityScope&&node.tagName!=='FOOTER')
+          ||all(identityCard,'button,input,select,textarea').some(node=>!scope.contains(node))||targetLeaves(identityCard).length!==1))return null;
+        const identityLeaves=targetLeaves(identityScope);
+        if(identityLeaves.length!==1||identityScope!==scope&&scope.contains(identityLeaves[0]))return null;
+        const identityNode=identityLeaves[0];
+        const target=ticketIdentity(identityScope,o),quantity=count(paired(scope,'Contracts')),limitText=paired(scope,'Limit Price');
         const limitCents=cents(normalized(limitText).replace(/^(\d+) cents?$/,'$1¢'));
         const timeInForce=paired(scope,'Time in Force'),costCents=cents(paired(scope,'Est. Cost'));
         const fees=all(scope,'span').filter(node=>!node.children.length&&/^\$\d+(?:\.\d{1,2})? commissions and fees$/.test(text(node)));
@@ -332,7 +354,7 @@
           ||!Number.isSafeInteger(limitCents)||limitCents<1||limitCents>99||timeInForce!=='Good till date'
           ||!Number.isSafeInteger(feesCents)||feesCents<0||!Number.isSafeInteger(costCents)
           ||!Number.isSafeInteger(quantity*limitCents+feesCents)||quantity*limitCents+feesCents!==costCents)return null;
-        return {scope,final,edit,facts:{side:match[2].toUpperCase(),action:'BUY',quantity,limitCents,feesCents,timeInForce,expiration:match[5]}};
+        return {scope,identityCard,identityScope,identityNode,final,edit,facts:{side:match[2].toUpperCase(),action:'BUY',quantity,limitCents,feesCents,timeInForce,expiration:match[5]}};
       }
       return null;
     }
@@ -344,8 +366,10 @@
       if(matching.length!==1||action==='BUY'&&summaryOrigin?.scope){
         const origin=summaryOrigin;
         const candidate=matching.length===0&&action==='BUY'&&origin&&JSON.stringify(origin.binding)===JSON.stringify(account.binding)?summaryReview(origin.form,o):null;
-        if(!candidate||origin.scope&&origin.scope!==candidate.scope||origin.final&&origin.final!==candidate.final)return {verified:false,reason:'review_mapping_unavailable'};
-        origin.scope=candidate.scope;origin.final=candidate.final;
+        if(!candidate||origin.scope&&origin.scope!==candidate.scope||origin.final&&origin.final!==candidate.final
+          ||origin.identityCard&&origin.identityCard!==candidate.identityCard||origin.identityScope&&origin.identityScope!==candidate.identityScope
+          ||origin.identityNode&&origin.identityNode!==candidate.identityNode)return {verified:false,reason:'review_mapping_unavailable'};
+        origin.scope=candidate.scope;origin.final=candidate.final;origin.identityCard=candidate.identityCard;origin.identityScope=candidate.identityScope;origin.identityNode=candidate.identityNode;
         reviewOwnership={scope:candidate.scope,final:candidate.final,summary:true,tabId,action};
         return {verified:true,reason:null,binding:account.binding,...candidate.facts};
       }
