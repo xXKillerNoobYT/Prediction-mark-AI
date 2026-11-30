@@ -244,22 +244,33 @@ const manualUiBlockers=new Set(['unrecognized_blocker','order_action_in_progress
   'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','price_cap_exceeded','entry_limit_reached','order_state_unknown',
   'order_submission_pending','position_state_unknown','order_pending','order_exposure_unknown','opposite_entry_exposure','research_entry_held']);
 function manualUiBlocker(value){return value===null?null:manualUiBlockers.has(value)?value:'unrecognized_blocker';}
+const manualUiTicketReasons=new Set(['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity',
+  'ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force','unknown']);
+function manualUiTicketReason(value){return manualUiTicketReasons.has(value)?value:'unknown';}
 function sanitizeManualUiDiagnostic(value){
   const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===keys.slice().sort().join(',');
-  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus'])||value.version!==1
+  const v2=value?.version===2,contextKeys=['bookPresent','bookTagged','bookReady','activeRun','nativeBindingPresent'];
+  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus',...(v2?['ticket']:[])])||![1,2].includes(value.version)
     ||typeof value.view!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.view)
     ||!Number.isSafeInteger(value.sequence)||value.sequence<1||!Number.isSafeInteger(value.capturedAt)||value.capturedAt<0
     ||!['panel','legacy-popup'].includes(value.surface)||!['OFF','ARMED','SYNCING','PAUSED','unknown'].includes(value.privateStatus)
-    ||!exact(value.buy,['YES','NO'])||!exact(value.context,['bookPresent','bookTagged','bookReady','activeRun','nativeBindingPresent'])
-    ||Object.values(value.context).some(v=>typeof v!=='boolean'))throw Error('invalid manual UI diagnostic');
+    ||!exact(value.buy,['YES','NO'])||!exact(value.context,[...contextKeys,...(v2?['verification']:[])])
+    ||contextKeys.some(key=>typeof value.context[key]!=='boolean'))throw Error('invalid manual UI diagnostic');
+  if(v2){
+    const verification=value.context.verification,ticket=value.ticket;
+    if(!exact(verification,['nativeFresh','bookFresh','bookSchema','bookRoundComplete','nativeMatchesPublic','bookMatchesNative'])
+      ||Object.values(verification).some(v=>typeof v!=='boolean')||!exact(ticket,['state','reason'])
+      ||!(ticket.state==='verified'&&ticket.reason==='none'||ticket.state==='unverified'&&manualUiTicketReasons.has(ticket.reason)
+        ||ticket.state==='unknown'&&ticket.reason==='unknown'))throw Error('invalid manual UI diagnostic');
+  }
   const buy={};for(const side of ['YES','NO']){
     const v=value.buy[side];
     if(v!==null&&(!exact(v,['hidden','disabled','blocker'])||typeof v.hidden!=='boolean'||typeof v.disabled!=='boolean'
       ||v.blocker!==null&&!manualUiBlockers.has(v.blocker)||v.disabled!==(v.blocker!==null)))throw Error('invalid manual UI diagnostic');
     buy[side]=v===null?null:{hidden:v.hidden,disabled:v.disabled,blocker:v.blocker};
   }
-  return {version:1,view:value.view,sequence:value.sequence,capturedAt:value.capturedAt,surface:value.surface,buy,
-    context:{...value.context},privateStatus:value.privateStatus};
+  return {version:value.version,view:value.view,sequence:value.sequence,capturedAt:value.capturedAt,surface:value.surface,buy,
+    context:{...value.context,...(v2?{verification:{...value.context.verification}}:{})},privateStatus:value.privateStatus,...(v2?{ticket:{...value.ticket}}:{})};
 }
 
 function sanitizeCollectorDiagnostics(value) {
@@ -467,7 +478,7 @@ function researchEntryAllowed(entry,roundKey,{running=false,allowReported=false,
   return entry.origin==='default'?entry.state==='unknown'&&entry.hold===true:acknowledged;
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

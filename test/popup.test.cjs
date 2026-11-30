@@ -395,6 +395,9 @@ test('B2 context verification distinguishes cached binding and age failures with
     ['book future','YES',(s,b,f)=>{b.validatedAt=f.now+1;},{bookFresh:false},'own_ledger_unavailable'],
     ['book malformed','YES',(s,b)=>{b.validatedAt='unverified';},{bookFresh:false},'own_ledger_unavailable'],
     ['empty native binding','YES',s=>{s.binding={};},{nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['array native binding','YES',s=>{s.binding=[];},{nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['both identities absent','YES',(s,b)=>{s.binding={};b.currentRound={};},{bookRoundComplete:false,nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['blank native source','YES',s=>{s.binding.sourceUrl=' ';},{nativeMatchesPublic:false},'own_ledger_unavailable'],
     ['null round','YES',(s,b)=>{b.currentRound=null;},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
     ['array round','YES',(s,b)=>{b.currentRound=[];},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
     ['partial round','YES',(s,b)=>{b.currentRound={roundKey:s.binding.roundKey};},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
@@ -432,6 +435,21 @@ test('B2 context ticket facts are finite and fresh matching READ recovery remain
   for(let i=0;i<2;i++){f.render();await f.flush();}assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy.YES.blocker,'own_ledger_unavailable');
   options.readReply={snapshot,executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
   for(let i=0;i<2;i++){f.render();await f.flush();}assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy.YES.blocker,null);assertPassivePanel(f);
+});
+
+test('B2 context actual sender shape remains below the unchanged collector body bound at maximum field sizes',async t=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
+  for(let i=0;i<2;i++){f.render();await f.flush();}
+  const wrapper=structuredClone(f.diagnosticRequests.at(-1)),report=wrapper.manualUiDiagnostic;
+  assert.deepEqual(Object.keys(wrapper),['manualUiDiagnostic']);assert.equal(report.version,2);
+  report.sequence=Number.MAX_SAFE_INTEGER;report.capturedAt=Number.MAX_SAFE_INTEGER;report.surface='legacy-popup';report.privateStatus='unknown';
+  for(const side of ['YES','NO'])report.buy[side]={hidden:false,disabled:true,blocker:'forecast_unavailable_or_changed'};
+  for(const key of Object.keys(report.context))if(key!=='verification')report.context[key]=false;
+  for(const key of Object.keys(report.context.verification))report.context.verification[key]=false;
+  report.ticket={state:'unverified',reason:'contracts_or_limit_price_label'};
+  assert.deepEqual(PublicRecords.sanitizeManualUiDiagnostic(report),report);
+  const bodyBytes=Buffer.byteLength(JSON.stringify(wrapper));assert.ok(bodyBytes<=1024);t.diagnostic(JSON.stringify({bodyBytes,bodyLimit:1024}));assertPassivePanel(f);
 });
 
 for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{

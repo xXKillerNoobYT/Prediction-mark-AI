@@ -440,15 +440,27 @@ if (globalThis.chrome?.storage) {
     else{gauge?.setAttribute('aria-valuenow',String(value));gauge?.setAttribute('aria-valuetext',`${value} out of 10; ${ratingLabel||'Action score, not win probability'}`);}
     byId(prefix+'StrengthArc')?.setAttribute('stroke-dasharray',`${value===null?0:(value-1)/9*157} 157`);
   }
-  function captureManualUi(capturedAt,buy){
+  function captureManualUi(capturedAt,buy,model){
     try{
       if(isSettings)return;
       manualUiView ||= globalThis.crypto.randomUUID();
       const object=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
-      manualUiReport=PublicRecords.sanitizeManualUiDiagnostic({version:1,view:manualUiView,sequence:++manualUiSequence,capturedAt,
+      const complete=(value,keys)=>object(value)&&keys.every(key=>typeof value[key]==='string'&&value[key].trim().length>0);
+      const fresh=value=>Number.isFinite(value)&&capturedAt>=value&&capturedAt-value<5000;
+      const binding=privateSnapshot?.binding,round=executionBook?.currentRound,current=model?.sides?.YES?.[0]||model?.sides?.NO?.[0];
+      const roundKeys=['roundKey','contractFingerprint'],publicKeys=[...roundKeys,'sourceUrl'];
+      const ticket=privateSnapshot?.ticket,ticketState=object(ticket)&&ticket.verified===true?'verified':object(ticket)&&ticket.verified===false?'unverified':'unknown';
+      manualUiReport=PublicRecords.sanitizeManualUiDiagnostic({version:2,view:manualUiView,sequence:++manualUiSequence,capturedAt,
         surface:isPanel?'panel':'legacy-popup',buy:Object.fromEntries(Object.entries(buy).map(([side,value])=>[side,value&&{...value,blocker:PublicRecords.manualUiBlocker(value.blocker)}])),
         context:{bookPresent:executionBook!=null,bookTagged:executionBook?.scope==='app-owned-entry',bookReady:executionBook?.state==='ready'&&executionBook.reason===null,
-          activeRun:object(executionBook?.activeRun)&&executionBook.activeRun.closedAt===null,nativeBindingPresent:object(privateSnapshot?.binding)},
+          activeRun:object(executionBook?.activeRun)&&executionBook.activeRun.closedAt===null,nativeBindingPresent:object(binding),
+          verification:{nativeFresh:fresh(typeof privateSnapshot?.observedAt==='string'?Date.parse(privateSnapshot.observedAt):NaN),bookFresh:fresh(executionBook?.validatedAt),
+            bookSchema:object(executionBook)&&executionBook.schema==='app-owned-entry/v1'&&executionBook.scope==='app-owned-entry'&&executionBook.authority==='projection-only',
+            bookRoundComplete:complete(round,roundKeys),
+            nativeMatchesPublic:complete(binding,publicKeys)&&complete(current,publicKeys)&&publicKeys.every(key=>binding[key]===current[key])
+              &&Number.isSafeInteger(state.collectorCommandId)&&state.collectorCommandId>0&&binding.collectorCommandId===state.collectorCommandId,
+            bookMatchesNative:complete(round,roundKeys)&&complete(binding,roundKeys)&&roundKeys.every(key=>round[key]===binding[key])}},
+        ticket:{state:ticketState,reason:ticketState==='verified'?'none':ticketState==='unverified'?PublicRecords.manualUiTicketReason(ticket.reason):'unknown'},
         privateStatus:['OFF','ARMED','SYNCING','PAUSED'].includes(privateStatus.kind)?privateStatus.kind:'unknown'});
     }catch{manualUiReport=null;}
   }
@@ -505,7 +517,7 @@ if (globalThis.chrome?.storage) {
     }
     renderDecisionMath();
     renderManualOrder(model);
-    captureManualUi(renderAt,buy);
+    captureManualUi(renderAt,buy,model);
   }
 
   function renderManualOrder(model){
