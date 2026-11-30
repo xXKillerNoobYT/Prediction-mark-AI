@@ -4,13 +4,13 @@ const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
 const fixture=fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8');
 const sources=['market.js','public-records.js','estimate.js','order-sizing.js','auto-policy.js','ticket.js','order-controller.js'].map(file=>fs.readFileSync(path.join(__dirname,'../extension',file),'utf8'));
 
-async function scenario(browser,mode='PENDING'){
+async function scenario(browser,mode='PENDING',summaryLayout=false){
   const page=await browser.newPage();
   try{
     await page.route('**/*',route=>route.abort());await page.setContent(fixture);
     for(const content of sources)await page.addScriptTag({content});
-    return await page.evaluate(async mode=>{
-      const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,clicks=0,reviewClicks=0,controller;
+    return await page.evaluate(async ({mode,summaryLayout})=>{
+      const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,clicks=0,reviewClicks=0,editClicks=0,controller;
       const reviewFees=mode==='FEE_ZERO'?162:mode==='FEE_NEGATIVE'?163:2;
       Date.now=()=>tick;
       const at=new Date(tick).toISOString(),url='https://robinhood.com/events/synthetic-ticket',title=document.querySelector('h1').textContent;
@@ -39,21 +39,64 @@ async function scenario(browser,mode='PENDING'){
         if(mode==='DUPLICATE_ID')pairs.push(['Order ID','another-id']);
         return `<h2>${sideLabel} · $${mode==='WRONG_TARGET'?'99.00':'100.00'} or above</h2><h3>Order submitted</h3>`+fields(pairs);
       }
-      document.querySelector('#review').addEventListener('click',()=>{
-        reviewClicks++;
-        form.innerHTML=`<h2>${sideLabel} · $100.00 or above</h2><h3>Review order</h3>`+fields([
+      const entryHTML=form.innerHTML;
+      function renderReview(countClick=true){
+        if(countClick)reviewClicks++;
+        const cost=((3*29+reviewFees)/100).toFixed(2),fee=(reviewFees/100).toFixed(2);
+        form.innerHTML=summaryLayout?`<div><span>${sideLabel} · $100.00 or above</span></div><div><div id="summary-review"><div><div><div>
+          <div><span>Contracts</span><span>3</span></div>
+          <div><div><span>Limit Price</span><div><span>Bid 13¢ · </span><span>Ask 14¢</span></div></div><span>29¢</span></div>
+          <div><span>Time in Force</span><span>Good till date</span></div>
+          <div><div><span>Est. Cost</span><span>$${cost}</span></div><div><span>$${fee} commissions and fees</span></div></div>
+          <div><span>${sideLabel} · $100.00 or above</span></div>
+          <div><div><span>Order Summary</span></div><div><span>You're placing a limit order to buy 3 contracts of ${sideLabel} · $100.00 or above that expires tomorrow at 6:45 PM. You agree to synthetic terms.</span></div></div>
+          </div></div></div><div><button type="button" id="owned-submit"><span><span><span>Buy</span></span></span></button><button type="button" id="summary-edit"><span><span><span>Edit</span></span></span></button></div></div></div>`
+          :`<h2>${sideLabel} · $100.00 or above</h2><h3>Review order</h3>`+fields([
           ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees',reviewFees+'¢'],['Time in force','Good till date'],['Expiration','November 14, 2026 6:45 PM EST']
         ])+'<button type="button" id="owned-submit">Submit order</button>';
-        document.querySelector('#owned-submit').addEventListener('click',()=>{
+        const resultScope=summaryLayout?form.querySelector('#summary-review'):form;
+        const leaves=()=>[...resultScope.querySelectorAll('span')].filter(n=>!n.children.length),exact=s=>leaves().find(n=>n.textContent===s);
+        const summary=()=>leaves().find(n=>n.textContent.startsWith("You're placing"));
+        if(summaryLayout){
+          document.querySelector('#summary-edit').addEventListener('click',()=>{editClicks++;form.innerHTML=entryHTML;bindEntry();});
+          if(mode==='AUXILIARY_CHANGES'){exact('Bid 13¢ · ').textContent='Bid 77¢ · ';exact('Ask 14¢').textContent='Ask 88¢';}
+          if(mode==='DUPLICATE_REVIEW')resultScope.insertAdjacentHTML('afterend',resultScope.outerHTML);
+          if(mode==='DUPLICATE_ROW')exact('Contracts').parentElement.insertAdjacentHTML('afterend',exact('Contracts').parentElement.outerHTML);
+          if(mode==='DUPLICATE_PRIMARY')exact('29¢').innerHTML='<span>29¢</span><span>29¢</span>';
+          if(mode==='MISSING_PRIMARY')exact('29¢').textContent='Unavailable';
+          if(mode==='UNKNOWN_AUXILIARY')exact('Ask 14¢').textContent='Fee 14¢';
+          if(mode==='MISSING_REVIEW_FEE')exact(`$${fee} commissions and fees`).textContent='Fees included';
+          if(mode==='OUTSIDE_REVIEW_FEE')resultScope.after(exact(`$${fee} commissions and fees`));
+          if(mode==='DUPLICATE_REVIEW_FEE')exact(`$${fee} commissions and fees`).parentElement.insertAdjacentHTML('beforeend',`<span>$${fee} commissions and fees</span>`);
+          if(mode==='WRONG_COST')exact(`$${cost}`).textContent='$0.90';
+          if(mode==='WRONG_SUMMARY_QUANTITY')summary().textContent=summary().textContent.replace('buy 3','buy 2');
+          if(mode==='WRONG_SUMMARY_SIDE')summary().textContent=summary().textContent.replace('of Yes','of No');
+          if(mode==='WRONG_SUMMARY_TARGET')summary().textContent=summary().textContent.replace('$100.00','$99.00');
+          if(mode==='WRONG_SUMMARY_CONDITION')summary().textContent=summary().textContent.replace('or above','or below');
+          if(mode==='BAD_EXPIRY')summary().textContent=summary().textContent.replace('tomorrow at 6:45 PM','soon');
+          if(mode==='DISABLED_BUY')resultScope.querySelector('#owned-submit').disabled=true;
+          if(mode==='ARIA_DISABLED_BUY')resultScope.querySelector('#owned-submit').setAttribute('aria-disabled','true');
+          if(mode==='DUPLICATE_BUY')resultScope.insertAdjacentHTML('beforeend','<button type="button">Buy</button>');
+          if(mode==='GLOBAL_BUY')document.body.insertAdjacentHTML('beforeend','<button type="button">Buy</button>');
+          if(mode==='FOREIGN_FORM'){const foreign=document.createElement('form');foreign.append(resultScope);document.body.append(foreign);}
+          if(mode==='REPLACED_ENTRY_FORM')form.replaceWith(form.cloneNode(true));
+          if(mode==='STOP_PREPARING')controller.pause('user_pause');
+          if(mode==='CHANGED_COMMAND_PREPARING')env.collectorCommandId=5;
+        }
+        resultScope.querySelector('#owned-submit').addEventListener('click',()=>{
           clicks++;tick=base+1;
           if(mode==='STOP_DURING')controller.pause('user_pause');
           if(mode==='WRONG_COMMAND_AFTER_CLICK')env.collectorCommandId=5;
           if(mode==='OUTSIDE_ROOT'){const replacement=document.createElement('form');replacement.innerHTML=resultMarkup();form.replaceWith(replacement);}
           else if(mode==='UNRELATED_RESULT'){document.body.insertAdjacentHTML('beforeend','<section>'+resultMarkup()+'</section>');}
-          else form.innerHTML=resultMarkup();
+          else if(mode==='REPLACED_INNER_RESULT')resultScope.replaceWith(Object.assign(document.createElement('div'),{innerHTML:resultMarkup()}));
+          else if(mode==='SIBLING_RESULT')resultScope.insertAdjacentHTML('afterend','<div>'+resultMarkup()+'</div>');
+          else resultScope.innerHTML=resultMarkup();
           setTimeout(()=>{tick=base+200;},0);
         });
-      });
+      }
+      function bindEntry(){form.querySelector('#review').addEventListener('click',()=>renderReview());}
+      bindEntry();
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'owned-document',readPublic:()=>env,now:()=>tick});
       const before=adapter.readAccount(1);
       const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:3,eligible:true,expiresAt:new Date(base+30000).toISOString(),
@@ -71,13 +114,36 @@ async function scenario(browser,mode='PENDING'){
           ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0}},priorOwnedRounds:[]};
       if(mode==='UNKNOWN_APP_BOOK'){book.state='blocked';book.reason='own_submission_unresolved';}
       controller=OrderController.create({adapter,readExecutionBook:()=>book,now:()=>tick});
-      const prepared=await controller.prepare(proposal,1),review=prepared.review;
+      if(summaryLayout&&['PREEXISTING_REVIEW','UNOWNED_REVIEW'].includes(mode))renderReview(false);
+      if(mode==='UNOWNED_REVIEW')return {unowned:adapter.readReview(1,'BUY'),clicks,reviewClicks};
+      let prepared=await controller.prepare(proposal,1);
+      if(mode==='REPEAT_EDIT'&&prepared.kind==='REVIEW_READY')prepared=await controller.prepare(proposal,1);
+      const review=prepared.review;
       if(!review)return {prepared,clicks,reviewClicks,rawPosition:before.position.state,rawOrders:before.orders.state};
-      if(mode==='PREEXISTING_IN_REVIEW')form.insertAdjacentHTML('beforeend',fields([['Order ID','owned-result-one']]));
-      const changeReview=(name,value)=>{[...form.querySelectorAll('dt')].find(node=>node.textContent===name).nextElementSibling.textContent=value;};
+      if(mode==='PREEXISTING_IN_REVIEW')(summaryLayout?form.querySelector('#summary-review'):form).insertAdjacentHTML('beforeend',fields([['Order ID','owned-result-one']]));
+      const changeReview=(name,value)=>{
+        if(summaryLayout){
+          const spans=[...form.querySelectorAll('#summary-review span')].filter(n=>!n.children.length);
+          if(name==='Fees'){spans.find(n=>n.textContent.endsWith(' commissions and fees')).textContent='$'+(Number(value.replace('¢',''))/100).toFixed(2)+' commissions and fees';return;}
+          spans.find(n=>n.textContent==='29¢').textContent=value;return;
+        }
+        [...form.querySelectorAll('dt')].find(node=>node.textContent===name).nextElementSibling.textContent=value;
+      };
       if(mode==='REVIEW_FEES_CHANGED')changeReview('Fees','3¢');
       if(mode==='FEE_NEGATIVE_BEFORE_SUBMIT')changeReview('Fees','163¢');
       if(mode==='REVIEW_PRICE_CHANGED')changeReview('Limit price','30¢');
+      if(summaryLayout){
+        const inner=form.querySelector('#summary-review'),spans=[...inner.querySelectorAll('span')].filter(n=>!n.children.length);
+        if(mode==='REVIEW_QUANTITY_CHANGED')spans.find(n=>n.textContent==='3').textContent='2';
+        if(mode==='REVIEW_EXPIRY_CHANGED'){const s=spans.find(n=>n.textContent.startsWith("You're placing"));s.textContent=s.textContent.replace('6:45 PM','6:46 PM');}
+        if(mode==='REVIEW_TARGET_CHANGED')spans.find(n=>n.textContent===sideLabel+' · $100.00 or above').textContent=sideLabel+' · $99.00 or above';
+        if(mode==='CLONED_INNER')inner.replaceWith(inner.cloneNode(true));
+        if(mode==='CLONED_FINAL'){const b=inner.querySelector('#owned-submit');b.replaceWith(b.cloneNode(true));}
+        if(mode==='REPLACED_FORM_AFTER_PREPARE')form.replaceWith(form.cloneNode(true));
+        if(mode==='GENERIC_REPLACEMENT')form.innerHTML=`<h2>${sideLabel} · $100.00 or above</h2><h3>Review order</h3>`+fields([
+          ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees','2¢'],['Time in force','Good till date'],['Expiration','tomorrow at 6:45 PM']
+        ])+'<button type="button">Submit order</button>';
+      }
       if(mode==='STOP_BEFORE')controller.pause('user_pause');
       book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:3}}};
       if(mode==='PRIOR_UNKNOWN')book.priorOwnedRounds=[{state:'UNKNOWN'}];
@@ -101,8 +167,8 @@ async function scenario(browser,mode='PENDING'){
         if(mode==='READ_CONFLICT')changeReview('Limit price','30¢');
         ownedRead=adapter.readOwned(target);
       }
-      return {prepared,submitted,final:controller.status(),clicks,reviewClicks,ownedRead,rawPosition:before.position.state,rawOrders:before.orders.state};
-    },mode);
+      return {prepared,submitted,final:controller.status(),clicks,reviewClicks,editClicks,ownedRead,book,rawPosition:before.position.state,rawOrders:before.orders.state};
+    },{mode,summaryLayout});
   }finally{await page.close();}
 }
 
@@ -183,4 +249,56 @@ test('the declared content loader provides the actual policy and its dependencie
   const js=manifest.content_scripts.find(script=>script.js.includes('order-controller.js')).js;
   for(const dep of ['estimate.js','public-records.js','order-sizing.js'])assert.ok(js.indexOf(dep)<js.indexOf('auto-policy.js'));
   assert.ok(js.indexOf('auto-policy.js')<js.indexOf('order-controller.js'));
+});
+
+test('M6 native summary BUY uses actual rows and fees for both sides, scoped Edit and one owned submit',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const mode of ['PENDING','NO_PENDING','AUXILIARY_CHANGES','GLOBAL_BUY','REPEAT_EDIT','PREEXISTING_REVIEW']){
+      const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);
+      assert.equal(r.prepared.review.quantity,3);assert.equal(r.prepared.review.limitCents,29);assert.equal(r.prepared.review.feesCents,2);
+      assert.equal(r.prepared.review.expiration,'tomorrow at 6:45 PM');assert.equal(r.prepared.review.timeInForce,'Good till date');
+      assert.equal(r.submitted.kind,'UNKNOWN');assert.equal(r.submitted.nativeOutcome.receipt.status,'PENDING');
+      assert.equal(r.submitted.nativeOutcome.receipt.side,mode==='NO_PENDING'?'NO':'YES');assert.equal(r.submitted.nativeOutcome.receipt.feeCents,2);
+      assert.equal(r.rawOrders,'unknown');assert.equal(r.book.reason,'own_submission_unresolved');
+      assert.equal(r.editClicks,['REPEAT_EDIT','PREEXISTING_REVIEW'].includes(mode)?1:0,mode);
+      assert.equal(r.reviewClicks,mode==='REPEAT_EDIT'?2:1,mode);
+    }
+    const unowned=await scenario(browser,'UNOWNED_REVIEW',true);assert.equal(unowned.unowned.verified,false);assert.equal(unowned.clicks,0);
+  }finally{await browser.close();}
+});
+
+test('M6 ambiguous or inconsistent summary Review facts never reach a native final click',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assert.equal((await scenario(browser,'PENDING',true)).clicks,1);
+    for(const mode of ['DUPLICATE_REVIEW','DUPLICATE_ROW','DUPLICATE_PRIMARY','MISSING_PRIMARY','UNKNOWN_AUXILIARY','MISSING_REVIEW_FEE',
+      'DUPLICATE_REVIEW_FEE','OUTSIDE_REVIEW_FEE','WRONG_COST','WRONG_SUMMARY_QUANTITY','WRONG_SUMMARY_SIDE','WRONG_SUMMARY_TARGET','WRONG_SUMMARY_CONDITION',
+      'BAD_EXPIRY','DISABLED_BUY','ARIA_DISABLED_BUY','DUPLICATE_BUY','FOREIGN_FORM','REPLACED_ENTRY_FORM','STOP_PREPARING','CHANGED_COMMAND_PREPARING','FEE_ZERO','FEE_NEGATIVE']){
+      const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
+    }
+  }finally{await browser.close();}
+});
+
+test('M6 prepared summary requires the same Review and final button, unchanged economics, current permit and authority',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assert.equal((await scenario(browser,'PENDING',true)).clicks,1);
+    for(const mode of ['CLONED_INNER','CLONED_FINAL','REPLACED_FORM_AFTER_PREPARE','GENERIC_REPLACEMENT','REVIEW_FEES_CHANGED','REVIEW_PRICE_CHANGED','REVIEW_QUANTITY_CHANGED',
+      'REVIEW_TARGET_CHANGED','REVIEW_EXPIRY_CHANGED','STOP_BEFORE','MISSING_PERMIT','BAD_GENERATION','BAD_PERMIT_DOCUMENT','BAD_PERMIT_COMMAND',
+      'BAD_PERMIT_CONTRACT','EXPIRED_PERMIT','FUTURE_PERMIT','PREEXISTING_IN_REVIEW','PRIOR_UNKNOWN']){
+      const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,0,mode);assert.equal(r.submitted.kind,'PAUSED',mode);
+      assert.equal(r.book.reason,'own_submission_unresolved');assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,3);
+    }
+  }finally{await browser.close();}
+});
+
+test('M6 first result remains bound to exact inner Review without whole-form or history adoption',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    const filled=await scenario(browser,'FILLED',true);assert.equal(filled.clicks,1);assert.equal(filled.submitted.nativeOutcome.receipt.status,'FILLED');
+    assert.equal(filled.submitted.nativeOutcome.receipt.filledQuantity,3);
+    for(const mode of ['REPLACED_INNER_RESULT','SIBLING_RESULT','OUTSIDE_ROOT','UNRELATED_RESULT','PREEXISTING_ELSEWHERE','MISSING_ID','DUPLICATE_ID',
+      'UNKNOWN_STATUS','BAD_FILLED_COUNTS','BAD_FEE_UNITS','OLD_UPDATE','FUTURE_UPDATE','STOP_DURING','WRONG_COMMAND_AFTER_CLICK']){
+      const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);
+      assert.equal(r.submitted.kind,'UNKNOWN',mode);assert.equal(r.submitted.nativeOutcome.clicked,true);assert.equal(Object.hasOwn(r.submitted.nativeOutcome,'receipt'),false,mode);
+      assert.equal(r.book.reason,'own_submission_unresolved');assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,3);
+    }
+  }finally{await browser.close();}
 });

@@ -25,7 +25,7 @@
     return decimalText(coefficient,Number(exponent))===canonical?amount:null;
   }
   function create({document,location,documentId,readPublic,now=Date.now}) {
-    let nodeId=0,writing=false,fields=null,reviewOwnership=null;const nodes=new WeakMap(),accountHistory=new Map();
+    let nodeId=0,writing=false,fields=null,reviewOwnership=null,summaryOrigin=null;const nodes=new WeakMap(),accountHistory=new Map();
     const id=node=>{if(!nodes.has(node))nodes.set(node,++nodeId);return nodes.get(node);};
     function fieldName(value){
       const name=normalized(value);
@@ -295,12 +295,60 @@
       if(!click(choice,check))return false;
       return !!await waitFor(()=>selected(scope,name)===option,check);
     }
+    function summaryReview(form,o){
+      if(form?.tagName!=='FORM'||!form.isConnected||!visible(form))return null;
+      const leaves=(scope,name)=>all(scope,'span').filter(node=>!node.children.length&&text(node)===name);
+      const summaries=leaves(form,'Order Summary');if(summaries.length!==1)return null;
+      const paired=(scope,name)=>{
+        const labels=leaves(scope,name);if(labels.length!==1)return null;
+        const label=labels[0],wrapper=label.parentElement,next=wrapper.nextElementSibling;
+        if(name==='Limit Price'){
+          const aux=wrapper.children[1];
+          if(wrapper.firstElementChild!==label||!next||wrapper.parentElement.children.length!==2||next.tagName!=='SPAN'||next.children.length)return null;
+          if(wrapper.children.length!==1&&(wrapper.children.length!==2||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(aux))||all(aux,'input,button,select,textarea').length))return null;
+          return text(next);
+        }
+        if(label.nextElementSibling&&wrapper.children.length===2)return text(label.nextElementSibling);
+        return next&&text(wrapper)===name&&wrapper.parentElement.children.length===2?text(next):null;
+      };
+      const button=(scope,name)=>{const found=all(scope,'button').filter(node=>text(node)===name);return found.length===1&&!found[0].disabled&&found[0].getAttribute('aria-disabled')!=='true'?found[0]:null;};
+      for(let scope=summaries[0].parentElement;scope&&scope!==form;scope=scope.parentElement){
+        if(scope.tagName!=='DIV')continue;
+        const controls=all(scope,'button').map(text);
+        if(!controls.includes('Buy')||!controls.includes('Edit'))continue;
+        if(all(scope,'input,select,textarea,dt').length)return null;
+        const final=button(scope,'Buy'),edit=button(scope,'Edit'),summary=paired(scope,'Order Summary');
+        if(!final||!edit||!summary||summary.length>2000)return null;
+        const match=/^You['’]re placing a limit order to buy (\d+) contracts? of (Yes|No) [·•] \$([\d,.]+) (or above|or below) that expires (.+?)\. You agree\b/.exec(summary);
+        if(!match||!/^tomorrow at (?:[1-9]|1[0-2]):[0-5]\d (?:AM|PM)$/.test(match[5]))return null;
+        const target=ticketIdentity(scope,o),quantity=count(paired(scope,'Contracts')),limitText=paired(scope,'Limit Price');
+        const limitCents=cents(normalized(limitText).replace(/^(\d+) cents?$/,'$1¢'));
+        const timeInForce=paired(scope,'Time in Force'),costCents=cents(paired(scope,'Est. Cost'));
+        const fees=all(scope,'span').filter(node=>!node.children.length&&/^\$\d+(?:\.\d{1,2})? commissions and fees$/.test(text(node)));
+        if(fees.length!==1)return null;
+        const feesCents=cents(text(fees[0]).replace(/ commissions and fees$/,''));
+        if(!target||target[1]!==match[2]||target[3]!==match[4]||M.normalizeThreshold(match[3])!==o.terms.threshold
+          ||!Number.isSafeInteger(quantity)||quantity<1||quantity!==Number(match[1])
+          ||!Number.isSafeInteger(limitCents)||limitCents<1||limitCents>99||timeInForce!=='Good till date'
+          ||!Number.isSafeInteger(feesCents)||feesCents<0||!Number.isSafeInteger(costCents)
+          ||!Number.isSafeInteger(quantity*limitCents+feesCents)||quantity*limitCents+feesCents!==costCents)return null;
+        return {scope,final,edit,facts:{side:match[2].toUpperCase(),action:'BUY',quantity,limitCents,feesCents,timeInForce,expiration:match[5]}};
+      }
+      return null;
+    }
     function readReview(tabId,action){
       reviewOwnership=null;
       const account=readAccount(tabId),o=readPublic().observation;
       if(!account.binding)return {verified:false,reason:'current_market_not_verified'};
       const matching=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/.test(text(node)):/^(Review order|Confirm order)$/.test(text(node))));
-      if(matching.length!==1)return {verified:false,reason:'review_mapping_unavailable'};
+      if(matching.length!==1||action==='BUY'&&summaryOrigin?.scope){
+        const origin=summaryOrigin;
+        const candidate=matching.length===0&&action==='BUY'&&origin&&JSON.stringify(origin.binding)===JSON.stringify(account.binding)?summaryReview(origin.form,o):null;
+        if(!candidate||origin.scope&&origin.scope!==candidate.scope||origin.final&&origin.final!==candidate.final)return {verified:false,reason:'review_mapping_unavailable'};
+        origin.scope=candidate.scope;origin.final=candidate.final;
+        reviewOwnership={scope:candidate.scope,final:candidate.final,summary:true,tabId,action};
+        return {verified:true,reason:null,binding:account.binding,...candidate.facts};
+      }
       const scope=matching[0];
       if(action==='CANCEL'){
         const orderId=value(scope,['Order ID','Order number']),item=account.orders.items?.find(item=>item.id===orderId);
@@ -330,12 +378,21 @@
     async function prepare(proposal,tabId,check=()=>true){
       const account=readAccount(tabId);
       if(!account.binding||account.binding.roundKey!==proposal.roundKey||!check())return {verified:false,reason:'contract_changed'};
+      summaryOrigin=null;
       const reviews=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node))));
       if(reviews.length){
         const edit=reviews.length===1?uniqueButton(reviews[0],/^Edit order$/):null;
         if(!click(edit,check)||!await waitFor(()=>read(tabId).ticket?.stage==='ENTRY',check))return {verified:false,reason:'edit_review_control_unavailable'};
       }
       let snapshot=read(tabId),scope=fields?.scope;
+      if(proposal.action==='BUY'&&!snapshot.ticket?.verified){
+        const summaries=scopes().map(form=>({form,review:summaryReview(form,readPublic().observation)})).filter(item=>item.review);
+        if(summaries.length){
+          const item=summaries.length===1?summaries[0]:null;
+          if(!item||!click(item.review.edit,check)||!await waitFor(()=>{const v=read(tabId);return v.ticket?.verified&&v.ticket.stage==='ENTRY'&&fields?.scope===item.form;},check))return {verified:false,reason:'edit_review_control_unavailable'};
+          snapshot=read(tabId);scope=fields?.scope;
+        }
+      }
       if(!scope){const found=scopes();if(found.length!==1)return {verified:false,reason:'ticket_mapping_unavailable'};scope=found[0];}
       if(snapshot.binding?.side!==proposal.side||snapshot.binding?.mode!==proposal.mode){
         const label=proposal.side==='YES'?'Yes':'No';
@@ -357,6 +414,7 @@
       const after=read(tabId);
       if(after.ticket.quantity!==proposal.quantity||after.ticket.limitCents!==proposal.limits.recommendedCents)return {verified:false,reason:'ticket_write_unverified'};
       const review=uniqueButton(fields.scope,/^Review order$/);
+      if(proposal.action==='BUY')summaryOrigin={form:fields.scope,binding:account.binding,scope:null,final:null};
       if(!click(review,check))return {verified:false,reason:'review_control_unavailable'};
       return await waitFor(()=>{const value=readReview(tabId,proposal.action);return value.verified?value:null;},check)||{verified:false,reason:'review_fields_unverified'};
     }
@@ -372,7 +430,7 @@
       const actual=readReview(tabId,review.action),fingerprint=r=>JSON.stringify([r.binding,r.action,r.side,r.quantity,r.limitCents,r.feesCents,r.timeInForce,r.expiration,r.orderId]);
       if(!actual.verified||fingerprint(actual)!==fingerprint(review))return {clicked:false,reason:'review_changed'};
       const found=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>review.action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/.test(text(node)):/^(Review order|Confirm order)$/.test(text(node))));
-      const button=found.length===1?uniqueButton(found[0],review.action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/:/^(Submit|Submit order|Place order|Confirm order)$/):null;
+      const button=reviewOwnership?.summary?reviewOwnership.final:found.length===1?uniqueButton(found[0],review.action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/:/^(Submit|Submit order|Place order|Confirm order)$/):null;
       if(!button)return {clicked:false,reason:'submit_control_unavailable'};
       return {clicked:click(button,()=>true)};
     }
@@ -402,17 +460,18 @@
     }
     async function submitOwned(review,tabId,permit,check=()=>false){
       const startedAt=now(),noClick=reason=>({clicked:false,reason,observedAt:now(),receivedAt:now()});
-      const actual=readReview(tabId,review.action),scope=reviewOwnership?.scope;
+      const actual=readReview(tabId,review.action),scope=reviewOwnership?.scope,summary=reviewOwnership?.summary;
       const key=r=>JSON.stringify([r.binding,r.action,r.side,r.quantity,r.limitCents,r.feesCents,r.timeInForce,r.expiration]);
       if(review.action!=='BUY'||!actual.verified||key(actual)!==key(review)||!scope||!check())return noClick('review_changed');
       if(value(scope,['Order ID','Order number'])!==null)return noClick('owned_review_lineage_unverified');
       const existingIds=new Set(all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))).map(node=>text(node.nextElementSibling)).filter(Boolean));
-      const button=uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
+      const button=reviewOwnership.summary?reviewOwnership.final:uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
       if(!button||!click(button,check))return noClick('submission_not_started');
       // Only this exact owned Review component may establish the first result; global history is never scanned.
       const receipt=await waitFor(()=>{
         if(now()>=permit.expiresAt)return null;
-        const stillReview=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)));
+        const stillReview=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)))
+          ||summary&&all(scope,'span').some(node=>!node.children.length&&text(node)==='Order Summary');
         const facts=stillReview?null:ownedFacts(scope,review,startedAt);return facts&&!existingIds.has(facts.brokerOrderId)?facts:null;
       },()=>check()&&now()<permit.expiresAt);
       return {clicked:true,...(receipt?{receipt}:{}),observedAt:now(),receivedAt:now()};

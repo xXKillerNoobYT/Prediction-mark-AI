@@ -1,5 +1,8 @@
 'use strict';
 
+// OS and Node/V8 work before JavaScript entry is outside this measurement.
+const cliStartupTiming=require.main===module?createStartupTiming():null;
+cliStartupTiming?.mark('dependencies','begin','pending');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic} = require('../extension/public-records.js');
@@ -25,6 +28,7 @@ const {planRecord}=require('./research-store.cjs');
 const fs=require('node:fs');
 const path=require('node:path');
 const BUILD_VERSION=require('../package.json').version;
+cliStartupTiming?.mark('dependencies','end','returned');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
@@ -49,11 +53,60 @@ const RUNTIME_FILES=[
   '../extension/public-settlement-proof.js',
   '../extension/settings.js','../extension/ticket.js','../extension/workflow-session.js','../package.json','../package-lock.json',
 ];
+cliStartupTiming?.mark('source_identity','begin','pending');
 const RESEARCH_RUNTIME=sourceHash(RUNTIME_FILES);
 const BOOTSTRAP_SOURCE_FILES=Object.freeze(RUNTIME_FILES.map(file=>path.relative(path.dirname(__dirname),path.resolve(__dirname,file)).replace(/\\/g,'/')).sort());
 const BOOTSTRAP_SOURCE_HASH=crypto.createHash('sha256').update(BOOTSTRAP_SOURCE_FILES.map(file=>file+' '+crypto.createHash('sha256')
   .update(readSource(path.resolve(__dirname,'..',file))).digest('hex')+'\n').join(''),'utf8').digest('hex');
 const RESEARCH_CODE=Object.freeze(Object.fromEntries(['rule','input','cost','regime'].map(role=>[role,researchHash([role,RESEARCH_RUNTIME])])));
+cliStartupTiming?.mark('source_identity','end','returned');
+
+function createStartupTiming({now=Date.now,monotonic=()=>process.hrtime.bigint(),disabled=false}={}) {
+  const phases=new Set(['dependencies','source_identity','cli_stores','create_server','shadow_restore','archive_read','history_replay','provider_create','listen','first_bootstrap']);
+  const entries=[];let start=null,entered=null,lastAt=null,droppedCount=0,expired=false,clockRegressed=false,frozen=disabled,unavailable=disabled;
+  function fail(){unavailable=true;frozen=true;}
+  function clock(){
+    try{
+      const at=now(),ns=monotonic();
+      if(!Number.isSafeInteger(at)||typeof ns!=='bigint'||ns<0n)throw Error();
+      const stamp=new Date(at).toISOString();if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(stamp))throw Error();
+      if(start===null){start=ns;entered=stamp;}
+      const elapsed=ns-start;if(elapsed<0n)throw Error();
+      if(lastAt!==null&&at<lastAt)clockRegressed=true;lastAt=at;
+      if(elapsed>=120000000000n){expired=true;frozen=true;return null;}
+      return {at:stamp,elapsedUs:Number(elapsed/1000n)};
+    }catch{fail();return null;}
+  }
+  if(!disabled)clock();
+  function mark(phase,edge,result){
+    if(frozen)return;
+    try{
+      if(!phases.has(phase)||!['begin','end'].includes(edge)||!(edge==='begin'?result==='pending':['returned','threw','finished'].includes(result))
+        ||result==='finished'&&phase!=='first_bootstrap')return fail();
+      const time=clock();if(!time)return;
+      if(entries.length>=32){droppedCount=Math.min(Number.MAX_SAFE_INTEGER,droppedCount+1);if(phase==='first_bootstrap'&&edge==='end'&&result==='finished')frozen=true;return;}
+      entries.push({sequence:entries.length+1,phase,edge,at:time.at,elapsedUs:time.elapsedUs,result});
+      if(phase==='first_bootstrap'&&edge==='end'&&result==='finished')frozen=true;
+    }catch{fail();}
+  }
+  function snapshot(identity){
+    if(!frozen)clock();
+    let pid=null,instanceId=null,sourceHash=null,invalid=false;
+    try{
+      const d=Object.getOwnPropertyDescriptors(identity);
+      if(Object.keys(d).length!==3||!['pid','instanceId','sourceHash'].every(k=>d[k]&&Object.hasOwn(d[k],'value')))throw Error();
+      if(!Number.isSafeInteger(d.pid.value)||d.pid.value<=0||typeof d.instanceId.value!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(d.instanceId.value)
+        ||typeof d.sourceHash.value!=='string'||!/^[a-f0-9]{64}$/.test(d.sourceHash.value))throw Error();
+      pid=d.pid.value;instanceId=d.instanceId.value;sourceHash=d.sourceHash.value;
+    }catch{invalid=true;}
+    const value={schema:'companion-startup-timing/v1',pid,instanceId,sourceHash,moduleEnteredAt:entered,
+      entries:invalid?[]:entries.map(e=>({...e})),droppedCount,expired,clockRegressed,frozen:frozen||invalid,unavailable:unavailable||invalid};
+    try{if(Buffer.byteLength(JSON.stringify(value),'utf8')<=8192)return value;}catch{}
+    return {...value,entries:[],frozen:true,unavailable:true};
+  }
+  function measure(phase,work){mark(phase,'begin','pending');try{const value=work();mark(phase,'end','returned');return value;}catch(error){mark(phase,'end','threw');throw error;}}
+  return Object.freeze({mark,measure,snapshot});
+}
 
 function recordedExport(logFile, now) {
   const archive=readArchive(logFile,now);
@@ -68,8 +121,9 @@ function remember(set, value) {
 
 function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl,usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null,
   incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
-  shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader}) {
+  shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader,startupTiming=null}) {
   if (!/^[a-p]{32}$/.test(extensionId || '')) throw Error('invalid extension ID');
+  const timing=startupTiming||createStartupTiming({disabled:true});timing.mark('create_server','begin','pending');
   const bootstrapInstanceId=crypto.randomUUID();
   const origin = `chrome-extension://${extensionId}`;
   const seen = new Set();
@@ -100,7 +154,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
-  const shadow=shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader});
+  const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader}));
   const runningCosts=createRunningCostEstimator({now});
   let shadowError=false;
   const researchMarks=[];let trimmedMarks=0,researchAt=-Infinity,researchCache=null,researchError=false;
@@ -114,13 +168,13 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
   try {
-    const archive=readArchive(logFile,now());archiveMetadata=archive.metadata;
+    const archive=timing.measure('archive_read',()=>readArchive(logFile,now()));archiveMetadata=archive.metadata;
     if (archive.metadata.archivePartial) logStatus='restore_partial';
-    for (const record of archive.restoreRecords) {
+    timing.measure('history_replay',()=>{for (const record of archive.restoreRecords) {
       history.ingest(record, new Date(now()).toISOString());
       rememberResearchMark(record);
       if ((record.type === 'signal' || record.type === 'forecast') && record.reference) remember(signals, record.reference);
-    }
+    }});
   } catch { logStatus = 'restore_unavailable'; }
   function context(settings = {}) {
     const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
@@ -137,7 +191,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       logStatus = 'recording'; return true;
     } catch { logStatus = 'unavailable'; return false; }
   }
-  provider = createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
+  provider = timing.measure('provider_create',()=>createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
     onAcceptedForecast:()=>advanceShadow(),
     getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
     getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),recoverSafetyData:value=>safety.recoverData(value),
@@ -151,7 +205,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       const plan=Review.buildPublicPlan({observation:o,spot:o.spotContext,forecast:clean.forecast,assumptions:researchAssumptions(view)},Date.parse(clean.at));
       if(shadow.recordResearch&&!shadow.recordResearch('research_plan',planRecord(clean.reference,plan)))researchError=true;
     }catch{researchError=true;}
-  }});
+  }}));
   function researchAssumptions(view){
     const costs=view.decisionCosts||view.settings?.decisionCosts||{},declared=costs.settlementFeeCents;
     const estimate=view.runningCostEstimate,expense=['assumed','calculated'].includes(estimate?.status)&&Number.isFinite(estimate.value)&&estimate.value>=0?estimate.value:null;
@@ -226,6 +280,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       shadowError=false;
     }catch{shadowError=true;}
   }
+  let firstBootstrap=false;
   const server = http.createServer(async (req, res) => {
     const reply = (code, body) => {
       res.writeHead(code, {
@@ -236,7 +291,13 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       res.end(JSON.stringify(body));
     };
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.url==='/diagnostics/startup-timing'){
+      if(req.method!=='GET'||req.headers.origin&&req.headers.origin!==origin||req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')return reply(403,{error:'forbidden'});
+      return reply(200,timing.snapshot({pid:process.pid,instanceId:bootstrapInstanceId,sourceHash:BOOTSTRAP_SOURCE_HASH}));
+    }
     if(req.method==='GET'&&req.url==='/bootstrap/status'&&(!req.headers.origin||req.headers.origin===origin)){
+      // This GET has no native request ID. HTTP finish does not prove a native ACK.
+      if(startupTiming&&!firstBootstrap){firstBootstrap=true;timing.mark('first_bootstrap','begin','pending');res.once('finish',()=>timing.mark('first_bootstrap','end','finished'));}
       const value=provider.status();
       return reply(200,{version:1,instanceId:bootstrapInstanceId,pid:process.pid,sourceHash:BOOTSTRAP_SOURCE_HASH,buildVersion:BUILD_VERSION,ready:true,
         provider:Object.fromEntries(['running','requestInFlight','analysisResumePending','forecastRefreshPending'].map(key=>[key,typeof value[key]==='boolean'?value[key]:null]))});
@@ -447,31 +508,33 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   });
   observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
     getSafety:()=>{provider.reconcileContext();return safety.status();}});
-  server.on('listening',()=>{healthTimer=setInterval(()=>{
+  server.on('listening',()=>{timing.mark('listen','end','returned');healthTimer=setInterval(()=>{
     runningCosts.heartbeat(now());provider.reconcileContext();advanceShadow();
     void shadow.resolvePending().catch(()=>{shadowError=true;});
     void repair.drain().catch(()=>{});
   },healthIntervalMs);healthTimer.unref?.();});
   server.on('close',()=>{clearInterval(healthTimer);repair.close();shadow.close();settlementReader.close();});
-  return server;
+  timing.mark('create_server','end','returned');return server;
 }
 
 if (require.main === module) {
   try {
     const args = process.argv.slice(2);
     if (args.length && (args.length !== 2 || args[0] !== '--repo-root')) throw Error('invalid option');
-    createServer({
+    const options=cliStartupTiming.measure('cli_stores',()=>({
       extensionId:process.env.EXTENSION_ID,
       usageFetchImpl:globalThis.fetch,
       credentialStore:require('./credential-store.cjs').createCredentialStore(),
       stateStore:require('./provider-state-store.cjs').createStateStore(),
       incidentStore:createIncidentStore(),repairControlStore:createRepairControl(),repoRoot:args[1]||path.dirname(__dirname),
-      logFile:resolveLogFile(args[1]),
-    }).listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
+      logFile:resolveLogFile(args[1]),startupTiming:cliStartupTiming,
+    }));
+    const server=createServer(options);cliStartupTiming.mark('listen','begin','pending');
+    server.listen(PORT, '127.0.0.1', () => console.log('Collector companion on 127.0.0.1:8765; provider disabled'));
   } catch {
     console.error('Invalid companion configuration');
     process.exitCode = 1;
   }
 }
 
-module.exports = {sanitize, parseDecision, createServer, snapshot, resolveLogFile, recordedExport,BOOTSTRAP_SOURCE_FILES,BOOTSTRAP_SOURCE_HASH};
+module.exports = {sanitize, parseDecision, createServer, snapshot, resolveLogFile, recordedExport,BOOTSTRAP_SOURCE_FILES,BOOTSTRAP_SOURCE_HASH,createStartupTiming};
