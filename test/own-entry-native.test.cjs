@@ -24,7 +24,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
       if(mode!=='LEGACY_KNOWN'){document.querySelector('#positions').remove();document.querySelector('#orders').remove();}
       const form=document.querySelector('form');document.querySelector('#quantity').max='3';
       if(mode==='PREEXISTING_ELSEWHERE')document.body.insertAdjacentHTML('beforeend','<section><h2>History</h2><dl><dt>Order ID</dt><dd>owned-result-one</dd></dl></section>');
-      const side=mode==='NO_PENDING'?'NO':'YES',sideLabel=side==='YES'?'Yes':'No';
+      const side=['NO_PENDING','NESTED_SPAN_AUX_NO'].includes(mode)?'NO':'YES',sideLabel=side==='YES'?'Yes':'No';
       form.querySelector('h2').textContent=`${sideLabel} · $100.00 or above`;form.querySelector('[role=tab]').textContent='Buy '+sideLabel;
       const fields=(pairs)=>'<dl>'+pairs.map(([name,value])=>`<dt>${name}</dt><dd>${value}</dd>`).join('')+'</dl>';
       function resultMarkup(){
@@ -55,8 +55,44 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
           ['Side',sideLabel],['Action','Buy'],['Contracts','3'],['Limit price','29¢'],['Fees',reviewFees+'¢'],['Time in force','Good till date'],['Expiration','November 14, 2026 6:45 PM EST']
         ])+'<button type="button" id="owned-submit">Submit order</button>';
         const resultScope=summaryLayout?form.querySelector('#summary-review'):form;
+        if(mode.startsWith('NESTED_SPAN_AUX')){
+          const label=[...resultScope.querySelectorAll('span')].find(n=>n.textContent==='Limit Price'),aux=label.parentElement.children[1],span=document.createElement('span');
+          span.textContent=aux.textContent;aux.replaceWith(span);
+        }
+        if(summaryLayout==='sibling'){
+          const card=resultScope.parentElement,header=document.createElement('header');header.id='identity-header';card.id='review-card';
+          const target=[...resultScope.querySelectorAll('span')].find(n=>!n.children.length&&n.textContent===sideLabel+' · $100.00 or above');
+          header.append(target.parentElement);form.firstElementChild.remove();card.prepend(header);card.append(document.createElement('footer'),document.createElement('footer'));
+          const label=[...resultScope.querySelectorAll('span')].find(n=>n.textContent==='Limit Price'),left=label.parentElement,row=left.parentElement,primary=left.nextElementSibling;
+          const auxiliary=document.createElement('span');auxiliary.id='review-auxiliary';auxiliary.innerHTML=left.children[1].innerHTML;row.replaceChildren(label,primary);row.after(auxiliary);
+          const summaryLabel=[...resultScope.querySelectorAll('span')].find(n=>n.textContent==='Order Summary'),value=summaryLabel.parentElement.nextElementSibling,p=document.createElement('p');p.innerHTML=value.innerHTML;value.replaceWith(p);
+        }
         const leaves=()=>[...resultScope.querySelectorAll('span')].filter(n=>!n.children.length),exact=s=>leaves().find(n=>n.textContent===s);
         const summary=()=>leaves().find(n=>n.textContent.startsWith("You're placing"));
+        if(summaryLayout==='sibling'){
+          const header=form.querySelector('#identity-header'),card=form.querySelector('#review-card'),aux=form.querySelector('#review-auxiliary');
+          if(mode==='HEADER_WRONG_TARGET')header.querySelector('span').textContent=sideLabel+' · $99.00 or above';
+          if(mode==='HEADER_WRONG_SIDE')header.querySelector('span').textContent='No · $100.00 or above';
+          if(mode==='HEADER_WRONG_CONDITION')header.querySelector('span').textContent=sideLabel+' · $100.00 or below';
+          if(mode==='HEADER_DUPLICATE')header.append(header.querySelector('span').cloneNode(true));
+          if(mode==='HEADER_GLOBAL')document.body.append(header);
+          if(mode==='HEADER_WHOLE_FORM')form.append(header);
+          if(mode==='BODY_WRONG_HEADER')resultScope.insertAdjacentHTML('afterbegin','<span>Yes · $99.00 or above</span>');
+          if(mode==='EXTRA_CARD_CONTROL')card.insertAdjacentHTML('beforeend','<button type="button">Edit</button>');
+          if(mode==='AUX_MISSING')aux.remove();
+          if(mode==='AUX_MALFORMED')aux.textContent='Bid 13¢ Ask 14¢';
+          if(mode==='AUX_DUPLICATE')aux.after(aux.cloneNode(true));
+          if(mode==='AUX_HIDDEN')aux.hidden=true;
+          if(mode==='AUX_SELF_ROLE')aux.setAttribute('role','button');
+          if(mode==='AUX_SELF_EDITABLE')aux.setAttribute('contenteditable','true');
+          if(mode==='AUX_SELF_TABINDEX')aux.setAttribute('tabindex','0');
+          if(mode==='AUX_DESC_CONTROL')aux.append(document.createElement('button'));
+          if(mode==='AUX_DESC_ROLE')aux.querySelector('span').setAttribute('role','button');
+          if(mode==='AUX_DESC_EDITABLE')aux.querySelector('span').setAttribute('contenteditable','true');
+          if(mode==='AUX_RENDERED_TEXT')aux.innerHTML='<span style="display:block">Bid 13¢ ·</span><span>Ask 14¢</span>';
+          if(mode==='PRIMARY_WITHOUT_UNIT')exact('29¢').textContent='29';
+          if(mode==='QUOTE_AS_PRIMARY')exact('29¢').textContent='Bid 13¢ · Ask 14¢';
+        }
         if(summaryLayout){
           document.querySelector('#summary-edit').addEventListener('click',()=>{editClicks++;form.innerHTML=entryHTML;bindEntry();});
           if(mode==='AUXILIARY_CHANGES'){exact('Bid 13¢ · ').textContent='Bid 77¢ · ';exact('Ask 14¢').textContent='Ask 88¢';}
@@ -91,6 +127,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
           else if(mode==='UNRELATED_RESULT'){document.body.insertAdjacentHTML('beforeend','<section>'+resultMarkup()+'</section>');}
           else if(mode==='REPLACED_INNER_RESULT')resultScope.replaceWith(Object.assign(document.createElement('div'),{innerHTML:resultMarkup()}));
           else if(mode==='SIBLING_RESULT')resultScope.insertAdjacentHTML('afterend','<div>'+resultMarkup()+'</div>');
+          else if(mode==='SIBLING_AFTER_BODY_CLEAR'){resultScope.innerHTML='<p>Submitted</p>';resultScope.insertAdjacentHTML('afterend','<div>'+resultMarkup()+'</div>');}
           else resultScope.innerHTML=resultMarkup();
           setTimeout(()=>{tick=base+200;},0);
         });
@@ -136,7 +173,10 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
         const inner=form.querySelector('#summary-review'),spans=[...inner.querySelectorAll('span')].filter(n=>!n.children.length);
         if(mode==='REVIEW_QUANTITY_CHANGED')spans.find(n=>n.textContent==='3').textContent='2';
         if(mode==='REVIEW_EXPIRY_CHANGED'){const s=spans.find(n=>n.textContent.startsWith("You're placing"));s.textContent=s.textContent.replace('6:45 PM','6:46 PM');}
-        if(mode==='REVIEW_TARGET_CHANGED')spans.find(n=>n.textContent===sideLabel+' · $100.00 or above').textContent=sideLabel+' · $99.00 or above';
+        if(mode==='REVIEW_TARGET_CHANGED')(summaryLayout==='sibling'?form.querySelector('#identity-header span'):spans.find(n=>n.textContent===sideLabel+' · $100.00 or above')).textContent=sideLabel+' · $99.00 or above';
+        if(mode==='CLONED_HEADER'){const h=form.querySelector('#identity-header');h.replaceWith(h.cloneNode(true));}
+        if(mode==='CLONED_HEADER_LEAF'){const h=form.querySelector('#identity-header span');h.replaceWith(h.cloneNode(true));}
+        if(mode==='CLONED_CARD'){const c=form.querySelector('#review-card');c.replaceWith(c.cloneNode(true));}
         if(mode==='CLONED_INNER')inner.replaceWith(inner.cloneNode(true));
         if(mode==='CLONED_FINAL'){const b=inner.querySelector('#owned-submit');b.replaceWith(b.cloneNode(true));}
         if(mode==='REPLACED_FORM_AFTER_PREPARE')form.replaceWith(form.cloneNode(true));
@@ -299,6 +339,62 @@ test('M6 first result remains bound to exact inner Review without whole-form or 
       const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);
       assert.equal(r.submitted.kind,'UNKNOWN',mode);assert.equal(r.submitted.nativeOutcome.clicked,true);assert.equal(Object.hasOwn(r.submitted.nativeOutcome,'receipt'),false,mode);
       assert.equal(r.book.reason,'own_submission_unresolved');assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,3);
+    }
+  }finally{await browser.close();}
+});
+
+test('M7 sibling-header Review and direct primary row support both sides and scoped repeated Edit',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const mode of ['PENDING','NO_PENDING','REPEAT_EDIT','PREEXISTING_REVIEW','AUXILIARY_CHANGES','AUX_RENDERED_TEXT']){
+      const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);
+      assert.equal(r.prepared.review.limitCents,29);assert.equal(r.prepared.review.feesCents,2);assert.equal(r.prepared.review.expiration,'tomorrow at 6:45 PM');
+      assert.equal(r.submitted.nativeOutcome.receipt.status,'PENDING');assert.equal(r.submitted.nativeOutcome.receipt.side,mode==='NO_PENDING'?'NO':'YES');
+      assert.equal(r.editClicks,['REPEAT_EDIT','PREEXISTING_REVIEW'].includes(mode)?1:0);assert.equal(r.book.reason,'own_submission_unresolved');
+    }
+    const unowned=await scenario(browser,'UNOWNED_REVIEW','sibling');assert.equal(unowned.unowned.verified,false);assert.equal(unowned.clicks,0);
+  }finally{await browser.close();}
+});
+
+test('M7 identity and direct auxiliary ambiguity fail without borrowing header, primary or fee evidence',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assert.equal((await scenario(browser,'PENDING','sibling')).clicks,1);
+    for(const mode of ['HEADER_WRONG_TARGET','HEADER_WRONG_SIDE','HEADER_WRONG_CONDITION','HEADER_DUPLICATE','HEADER_GLOBAL','HEADER_WHOLE_FORM','BODY_WRONG_HEADER',
+      'EXTRA_CARD_CONTROL','AUX_MISSING','AUX_MALFORMED','AUX_DUPLICATE','AUX_HIDDEN','AUX_SELF_ROLE','AUX_SELF_EDITABLE','AUX_SELF_TABINDEX',
+      'AUX_DESC_CONTROL','AUX_DESC_ROLE','AUX_DESC_EDITABLE','DUPLICATE_PRIMARY','MISSING_PRIMARY','OUTSIDE_REVIEW_FEE','WRONG_COST','FEE_ZERO','FEE_NEGATIVE','STOP_PREPARING']){
+      const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
+    }
+  }finally{await browser.close();}
+});
+
+test('M7 pins card, header, target leaf, body and final button and preserves existing final revalidation',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assert.equal((await scenario(browser,'PENDING','sibling')).clicks,1);
+    for(const mode of ['CLONED_CARD','CLONED_HEADER','CLONED_HEADER_LEAF','CLONED_INNER','CLONED_FINAL','REPLACED_FORM_AFTER_PREPARE','REVIEW_TARGET_CHANGED',
+      'REVIEW_FEES_CHANGED','REVIEW_PRICE_CHANGED','REVIEW_EXPIRY_CHANGED','STOP_BEFORE','EXPIRED_PERMIT','BAD_PERMIT_COMMAND','BAD_PERMIT_DOCUMENT']){
+      const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.submitted.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
+      assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,3);
+    }
+  }finally{await browser.close();}
+});
+
+test('M7 sibling identity never broadens first-result ownership beyond the exact original body',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    const positive=await scenario(browser,'FILLED','sibling');assert.equal(positive.clicks,1);assert.equal(positive.submitted.nativeOutcome.receipt.status,'FILLED');
+    for(const mode of ['SIBLING_AFTER_BODY_CLEAR','REPLACED_INNER_RESULT','UNRELATED_RESULT','PREEXISTING_ELSEWHERE','MISSING_ID','DUPLICATE_ID','BAD_FILLED_COUNTS','STOP_DURING']){
+      const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);assert.equal(r.submitted.kind,'UNKNOWN',mode);
+      assert.equal(Object.hasOwn(r.submitted.nativeOutcome,'receipt'),false,mode);assert.equal(r.book.reason,'own_submission_unresolved');assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,3);
+    }
+  }finally{await browser.close();}
+});
+
+test('M7 legacy nested auxiliary SPAN remains supported without malformed direct-primary fallback',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const mode of ['NESTED_SPAN_AUX','NESTED_SPAN_AUX_NO']){
+      const r=await scenario(browser,mode,true);assert.equal(r.prepared.kind,'REVIEW_READY',mode);assert.equal(r.clicks,1,mode);
+      assert.equal(r.prepared.review.limitCents,29);assert.equal(r.submitted.nativeOutcome.receipt.side,mode.endsWith('_NO')?'NO':'YES');
+    }
+    for(const mode of ['PRIMARY_WITHOUT_UNIT','QUOTE_AS_PRIMARY','DUPLICATE_PRIMARY']){
+      const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
     }
   }finally{await browser.close();}
 });
