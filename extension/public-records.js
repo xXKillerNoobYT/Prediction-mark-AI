@@ -231,6 +231,37 @@ function inputExpiryMs(observation, spot, asOf, image = null) {
     image ? Date.parse(image.capturedAt)+15000 : Infinity);
 }
 
+const manualUiBlockers=new Set(['unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
+  'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',
+  'manual_run_unknown','manual_run_stopped','manual_run_paused','manual_run_starting','manual_run_completed',
+  'not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete','pending_next_cycle','user_stopped',
+  'clock_changed','session_changed','spending_limit_reached','source_or_safety_paused','automatic_paused','jev_paused','jev_not_connected',
+  'countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast','startup_data_unavailable','startup_forecast_unavailable',
+  'workflow_start_failed','automatic_not_ready','execution_uncertain','live_inputs_unavailable','model_action_unverified','forecast_unavailable_or_changed',
+  'fresh_observed_quote_required','strength_below_entry_threshold','opposite_position_held','ask_above_maximum','limit_unavailable',
+  'sizing_settings_invalid','sizing_quote_unavailable','auto_sizing_not_configured','quantity_outside_budget','own_ledger_unavailable',
+  'declared_pool_required','own_run_unavailable','own_submission_unresolved','own_order_pending','own_fees_unknown','own_contract_conflict',
+  'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','price_cap_exceeded','entry_limit_reached','order_state_unknown',
+  'order_submission_pending','position_state_unknown','order_pending','order_exposure_unknown','opposite_entry_exposure','research_entry_held']);
+function manualUiBlocker(value){return value===null?null:manualUiBlockers.has(value)?value:'unrecognized_blocker';}
+function sanitizeManualUiDiagnostic(value){
+  const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===keys.slice().sort().join(',');
+  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus'])||value.version!==1
+    ||typeof value.view!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.view)
+    ||!Number.isSafeInteger(value.sequence)||value.sequence<1||!Number.isSafeInteger(value.capturedAt)||value.capturedAt<0
+    ||!['panel','legacy-popup'].includes(value.surface)||!['OFF','ARMED','SYNCING','PAUSED','unknown'].includes(value.privateStatus)
+    ||!exact(value.buy,['YES','NO'])||!exact(value.context,['bookPresent','bookTagged','bookReady','activeRun','nativeBindingPresent'])
+    ||Object.values(value.context).some(v=>typeof v!=='boolean'))throw Error('invalid manual UI diagnostic');
+  const buy={};for(const side of ['YES','NO']){
+    const v=value.buy[side];
+    if(v!==null&&(!exact(v,['hidden','disabled','blocker'])||typeof v.hidden!=='boolean'||typeof v.disabled!=='boolean'
+      ||v.blocker!==null&&!manualUiBlockers.has(v.blocker)||v.disabled!==(v.blocker!==null)))throw Error('invalid manual UI diagnostic');
+    buy[side]=v===null?null:{hidden:v.hidden,disabled:v.disabled,blocker:v.blocker};
+  }
+  return {version:1,view:value.view,sequence:value.sequence,capturedAt:value.capturedAt,surface:value.surface,buy,
+    context:{...value.context},privateStatus:value.privateStatus};
+}
+
 function sanitizeCollectorDiagnostics(value) {
   const actions=['NONE','OBSERVE','WAIT','CLICK_CURRENT','RELOAD','FIND_CURRENT'];
   const feedReasons=['dom_binding_missing','round_not_current','event_url_invalid','ambiguous_contract',
@@ -436,7 +467,7 @@ function researchEntryAllowed(entry,roundKey,{running=false,allowReported=false,
   return entry.origin==='default'?entry.state==='unknown'&&entry.hold===true:acknowledged;
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

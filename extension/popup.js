@@ -76,6 +76,7 @@ if (globalThis.chrome?.storage) {
   let keyBusy = false;
   let privateSnapshot=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'};
+  let manualUiView=null,manualUiSequence=0,manualUiReport=null,manualUiAttempted=0,manualUiPublishing=false;
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
@@ -439,7 +440,27 @@ if (globalThis.chrome?.storage) {
     else{gauge?.setAttribute('aria-valuenow',String(value));gauge?.setAttribute('aria-valuetext',`${value} out of 10; ${ratingLabel||'Action score, not win probability'}`);}
     byId(prefix+'StrengthArc')?.setAttribute('stroke-dasharray',`${value===null?0:(value-1)/9*157} 157`);
   }
-  function renderActions(){
+  function captureManualUi(capturedAt,buy){
+    try{
+      if(isSettings)return;
+      manualUiView ||= globalThis.crypto.randomUUID();
+      const object=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
+      manualUiReport=PublicRecords.sanitizeManualUiDiagnostic({version:1,view:manualUiView,sequence:++manualUiSequence,capturedAt,
+        surface:isPanel?'panel':'legacy-popup',buy:Object.fromEntries(Object.entries(buy).map(([side,value])=>[side,value&&{...value,blocker:PublicRecords.manualUiBlocker(value.blocker)}])),
+        context:{bookPresent:executionBook!=null,bookTagged:executionBook?.scope==='app-owned-entry',bookReady:executionBook?.state==='ready'&&executionBook.reason===null,
+          activeRun:object(executionBook?.activeRun)&&executionBook.activeRun.closedAt===null,nativeBindingPresent:object(privateSnapshot?.binding)},
+        privateStatus:['OFF','ARMED','SYNCING','PAUSED'].includes(privateStatus.kind)?privateStatus.kind:'unknown'});
+    }catch{manualUiReport=null;}
+  }
+  async function publishManualUi(){
+    if(isSettings||document.visibilityState!=='visible'||manualUiPublishing||!manualUiReport||manualUiReport.sequence<=manualUiAttempted)return;
+    const report=manualUiReport;manualUiAttempted=report.sequence;manualUiPublishing=true;
+    try{await fetch('http://127.0.0.1:8765/collector',{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
+      body:JSON.stringify({manualUiDiagnostic:report}),signal:AbortSignal.timeout(1000)});}catch{}
+    finally{manualUiPublishing=false;}
+  }
+  function renderActions(renderAt){
+    const buy={YES:null,NO:null};
     const model=actionProposals();
     setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. In Manual, choosing an eligible card fills and submits its verified limit order.`);
     setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
@@ -466,7 +487,8 @@ if (globalThis.chrome?.storage) {
         :`${p.ratingLabel}. Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} ${['BUY','BUY_MORE'].includes(p.action)?'sets the entry score; a cheap quote cannot raise it':'does not set the exit-value score'}. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. Native fees must pass review.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
-        if(button){button.hidden=!proposal;button.disabled=manualActionBlock(proposal)!==null;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10 ${['BUY','BUY_MORE'].includes(proposal.action)?'EV':''}`:actionName;}
+        if(button){button.hidden=!proposal;const blocker=manualActionBlock(proposal);button.disabled=blocker!==null;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10 ${['BUY','BUY_MORE'].includes(proposal.action)?'EV':''}`:actionName;
+          if(actionName==='BUY')buy[side]={hidden:button.hidden,disabled:button.disabled,blocker};}
       }
       if(state.liveSyncEnabled===true){
         const chosen=selectedIntent?.side===side&&selectedIntent.action===p?.action&&p?.eligible&&['ARMED','SYNCING'].includes(privateStatus.kind);
@@ -483,6 +505,7 @@ if (globalThis.chrome?.storage) {
     }
     renderDecisionMath();
     renderManualOrder(model);
+    captureManualUi(renderAt,buy);
   }
 
   function renderManualOrder(model){
@@ -554,8 +577,9 @@ if (globalThis.chrome?.storage) {
       if (state.observation) observation = PublicRecords.sanitizeObservation(state.observation);
     } catch {}
     const spot = PublicRecords.sanitizeSpot(state.spot);
+    let renderAt;
     const status = PublicRecords.snapshot(observation, spot, state.enabled === false,
-      state.logStatus || 'unknown', Date.now());
+      state.logStatus || 'unknown', renderAt=Date.now());
     const eventSource=sourceDisplay(status.sourceHealth),btcSource=sourceDisplay(status.spotContext);
     const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
     const issued = providerStatus?.lastForecast;
@@ -789,7 +813,7 @@ if (globalThis.chrome?.storage) {
     setText('logDestination', companion?.logDestination
       ? `Repository log: ${companion.logDestination}`
       : `Expected repository log: ${ExportData.LOG_HINT} · resolved destination unverified`);
-    renderActions();
+    renderActions(renderAt);
     setText('reason', rec?.reasons?.join('. ').replace(/Luna/gi,'existing experiment') || 'Outcome forecasts are experimental and uncalibrated. BTC context is not the settlement source.');
   }
 
@@ -1350,7 +1374,7 @@ if (globalThis.chrome?.storage) {
     if (changes.enabled) void reconcileDependency();
     if (changes.logStatus) void refreshCompanion();
   });
-  setInterval(()=>{ render(); void refreshWorkflow(); void refreshShadow(); if(isSettings)void refreshCompanion();else void visiblePanelTick(); }, 1000);
+  setInterval(()=>{ render(); void refreshWorkflow(); void refreshShadow(); if(isSettings)void refreshCompanion();else void visiblePanelTick(); void publishManualUi(); }, 1000);
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
   void refreshWorkflow();

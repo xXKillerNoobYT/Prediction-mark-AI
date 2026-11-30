@@ -66,7 +66,7 @@ async function harness(options = {}) {
   const listeners = [];
   const tabs = new Map();
   const created = [];
-  const commands = [];
+  const commands = [],diagnosticRequests=[],clockReads=[];
   const downloads = [];
   const blobs = new Map();
   const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -210,6 +210,8 @@ async function harness(options = {}) {
     }
     if (url.endsWith('/collector')) {
       const command = JSON.parse(config.body);
+      if(Object.hasOwn(command,'manualUiDiagnostic')){diagnosticRequests.push(command);if(options.diagnosticGate)await options.diagnosticGate.promise;
+        if(options.failedDiagnostic)throw Error('diagnostic offline');return new Response('{}');}
       commands.push(command);
       if(options.failedCollector)throw Error('fixture collector offline');
       if(!command.active&&options.collectorStopGate)await options.collectorStopGate.promise;
@@ -270,8 +272,9 @@ async function harness(options = {}) {
     }
     throw Error('unexpected URL');
   };
-  class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){return now;} }
+  class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){const value=options.readClock?options.readClock(now,clockReads.length):now;clockReads.push(value);return value;} }
   const context = {
+    crypto:options.diagnostics?require('node:crypto').webcrypto:undefined,
     Market, PublicRecords, ExportData, Estimates, OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?require('../extension/proposals.js'):undefined,
     ResearchReview:{...require('../extension/research-review.js'),budgetComparison(...args){budgetCalculations++;return require('../extension/research-review.js').budgetComparison(...args);}},chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
@@ -293,6 +296,7 @@ async function harness(options = {}) {
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
   return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,researchReads,researchWrites,entryWrites,windowCreates,providerReads,
+    diagnosticRequests,clockReads,
     budgetCalculations:()=>budgetCalculations,updateResearch(value){options.researchStatus=value;},
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
     setVisibility(value){context.document.visibilityState=value;},
@@ -311,6 +315,71 @@ async function harness(options = {}) {
 
 // #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
+
+test('B1 Manual UI diagnostic reports the actual initial BUY buttons without action or private values',async()=>{
+  for(const side of ['YES','NO']){
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+    book.privateCanary='DO_NOT_REPORT_BOOK';snapshot.privateCanary='DO_NOT_REPORT_NATIVE';
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
+    for(let i=0;i<3;i++){f.render();await f.flush();}
+    const report=f.diagnosticRequests.at(-1)?.manualUiDiagnostic;
+    assert.ok(report,'actual renderer must publish a diagnostic');
+    assert.equal(report.capturedAt,fixture.now);assert.equal(report.surface,'panel');
+    for(const leg of ['YES','NO']){
+      const button=f.elements.get(leg.toLowerCase()+'SelectBUY');
+      assert.equal(report.buy[leg].disabled,button.disabled);assert.equal(report.buy[leg].hidden,button.hidden);
+      assert.equal(report.buy[leg].disabled,report.buy[leg].blocker!==null);
+    }
+    assert.equal(report.buy[side].blocker,null);
+    assert.deepEqual(report.context,{bookPresent:true,bookTagged:true,bookReady:true,activeRun:true,nativeBindingPresent:true});
+    assert.doesNotMatch(JSON.stringify(report),/DO_NOT_REPORT|sourceUrl|roundKey|contractFingerprint|quantity|price|pool|broker/i);
+    assertPassivePanel(f);
+    book.state='blocked';book.reason='own_submission_unresolved';f.render();await f.flush();
+    assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'own_submission_unresolved');
+    book.reason='PRIVATE_ARBITRARY_REASON';f.render();await f.flush();
+    assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'unrecognized_blocker');
+    book.state='ready';book.reason=null;f.render();await f.flush();
+    assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,null);
+    await f.click('workflowStop');f.render();await f.flush();
+    assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'user_stopped');
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('B1 Manual UI diagnostic is coalesced, document scoped and independent of Stop or failed transport',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot),gate=deferred();
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
+  const f=await harness({...options,diagnosticGate:gate}),second=await harness(options);
+  f.render();await f.flush();second.render();await second.flush();
+  assert.equal(f.diagnosticRequests.length,1);assert.equal(second.diagnosticRequests.length,1);
+  assert.notEqual(f.diagnosticRequests[0].manualUiDiagnostic.view,second.diagnosticRequests[0].manualUiDiagnostic.view);
+  for(let i=0;i<3;i++){f.render();await f.flush();}assert.equal(f.diagnosticRequests.length,1);
+  await f.click('workflowStop');assert.match(f.elements.get('workflowStatus').textContent,/stopped/i);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true,'Stop completes while diagnostic response is held');
+  gate.resolve();await f.flush();f.render();await f.flush();
+  assert.equal(f.diagnosticRequests.length,2);assert.ok(f.diagnosticRequests[1].manualUiDiagnostic.sequence>f.diagnosticRequests[0].manualUiDiagnostic.sequence);
+  assert.equal(f.diagnosticRequests[1].manualUiDiagnostic.buy.YES.blocker,'user_stopped');
+  const count=f.diagnosticRequests.length;f.setVisibility('hidden');f.render();await f.flush();assert.equal(f.diagnosticRequests.length,count);
+  const settings=await harness({...options,panel:false,settings:true});settings.render();await settings.flush();assert.equal(settings.diagnosticRequests.length,0);
+  const failed=await harness({...options,failedDiagnostic:true});failed.render();await failed.flush();await failed.click('workflowStop');
+  assert.match(failed.elements.get('workflowStatus').textContent,/stopped/i);assert.equal(failed.elements.get('yesSelectBUY').disabled,true);
+  for(const view of [f,second,settings,failed])assert.equal(view.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('B1 Manual UI diagnostic preserves control clock samples, polling and button decisions',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,
+    readClock:(now,index)=>index%13===0?now-1:now};
+  const disabled=await harness(options),enabled=await harness({...options,diagnostics:true});
+  for(let i=0;i<3;i++)for(const f of [disabled,enabled]){f.render();await f.flush();}
+  assert.ok(enabled.diagnosticRequests.length);
+  assert.deepEqual(enabled.clockReads,disabled.clockReads,'diagnostic must not sample the control clock');
+  assert.deepEqual(structuredClone(enabled.panelMessages),structuredClone(disabled.panelMessages));assert.deepEqual(structuredClone(enabled.providerRequests),structuredClone(disabled.providerRequests));
+  assert.deepEqual(enabled.commands,disabled.commands);assert.deepEqual(structuredClone(enabled.changes),structuredClone(disabled.changes));
+  for(const side of ['yes','no'])assert.equal(enabled.elements.get(side+'SelectBUY').disabled,disabled.elements.get(side+'SelectBUY').disabled);
+  for(const f of [disabled,enabled]){await f.click('workflowStop');f.render();await f.flush();}
+  assert.deepEqual(enabled.clockReads,disabled.clockReads);assert.deepEqual(structuredClone(enabled.panelMessages),structuredClone(disabled.panelMessages));
+});
 
 for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{
   const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);

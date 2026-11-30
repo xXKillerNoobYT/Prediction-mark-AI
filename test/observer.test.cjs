@@ -7,6 +7,74 @@ const path = require('node:path');
 const {windowUtc,wait,hypotheticalNet} = require('../extension/market.js');
 const {sanitize,parseDecision,createServer} = require('../companion/server.cjs');
 
+function manualUiReport(now,index=1){return {version:1,view:`00000000-0000-4000-8000-${String(index).padStart(12,'0')}`,sequence:1,capturedAt:now,surface:'panel',
+  buy:{YES:{hidden:false,disabled:false,blocker:null},NO:{hidden:false,disabled:true,blocker:'strength_below_entry_threshold'}},
+  context:{bookPresent:true,bookTagged:true,bookReady:true,activeRun:true,nativeBindingPresent:true},privateStatus:'OFF'};}
+
+test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves finite facts only',()=>{
+  const P=require('../extension/public-records.js'),now=Date.parse('2026-11-14T23:34:00Z'),good=manualUiReport(now);
+  assert.deepEqual(P.sanitizeManualUiDiagnostic(good),good);
+  for(const value of [null,[],{},...[
+    {view:'private-profile-id'},{sequence:0},{sequence:NaN},{sequence:'1'},{capturedAt:Infinity},{capturedAt:'time'},
+    {privateStatus:'SECRET_REASON'},{surface:'private-tab-url'},{extra:'PRIVATE'},
+    {context:{...good.context,bookReady:'true'}},{context:{...good.context,accountBalance:100}},
+    {buy:{...good.buy,YES:{...good.buy.YES,blocker:'ARBITRARY_PRIVATE'}}},
+    {buy:{...good.buy,YES:{...good.buy.YES,disabled:true}}},{buy:{...good.buy,MAYBE:null}},
+  ].map(delta=>({...good,...delta}))])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
+  const absent={...good,buy:{YES:null,NO:null}};assert.deepEqual(P.sanitizeManualUiDiagnostic(absent),absent);
+  assert.equal(P.manualUiBlocker('own_run_unavailable'),'own_run_unavailable');assert.equal(P.manualUiBlocker('PRIVATE_STRING'),'unrecognized_blocker');
+});
+
+test('B1 Manual UI diagnostic actual route is RAM only, ordered, age bounded and cannot issue collector controls',async t=>{
+  const vm=require('node:vm'),{createRequire}=require('node:module'),{Readable}=require('node:stream');
+  const filename=require.resolve('../companion/server.cjs'),scopedRequire=createRequire(filename),folder=fs.mkdtempSync(path.join(os.tmpdir(),'manual-ui-diag-'));
+  const logFile=path.join(folder,'public.jsonl');fs.writeFileSync(logFile,'');let now=Date.parse('2026-11-14T23:34:00Z'),stops=0,controls=0,network=0;
+  const fake={isRunning:()=>false,runtimeState:()=>({state:'configured_stopped',running:false}),status:()=>({configured:true,running:false,settings:{}}),
+    stop(){stops++;},control(){controls++;},reconcileContext(){},simulationState:()=>({running:false,forecast:null})};
+  const context={module:{exports:{}},require:name=>name==='./provider-session.cjs'?{createProviderSession:()=>fake}:scopedRequire(name),
+    __dirname:path.dirname(filename),__filename:filename,Buffer,structuredClone,setInterval,clearInterval,setTimeout,clearTimeout};
+  vm.runInNewContext(fs.readFileSync(filename,'utf8'),context,{filename});
+  const servers=[];
+  function open(){const deny=async()=>{network++;throw Error('no network');};
+    const server=context.module.exports.createServer({extensionId:'c'.repeat(32),logFile,now:()=>now,fetchImpl:deny,publicFetchImpl:deny,
+      repairDispatcherFactory:()=>({status:()=>({}),close(){}}),shadowLedgerFactory:()=>({close(){}}),settlementReaderFactory:()=>({close(){}})});
+    server.address=()=>({port:18765});servers.push(server);const handler=server.listeners('request')[0];
+    return (method,url,body,headers={})=>new Promise((resolve,reject)=>{
+      const req=Readable.from(body===undefined?[]:[Buffer.from(JSON.stringify(body))]);Object.assign(req,{method,url,
+        headers:{host:'127.0.0.1:18765',origin:'chrome-extension://'+'c'.repeat(32),'content-type':'application/json','x-market-observer':'1',...headers},setTimeout(){},destroy:reject});
+      const res={writeHead(code){this.code=code;},end(text){resolve({code:this.code,body:JSON.parse(text)});}};
+      Promise.resolve(handler(req,res)).catch(reject);
+    });}
+  t.after(()=>{for(const server of servers)server.emit('close');assert.ok(path.resolve(folder).startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(folder,{recursive:true,force:true});});
+  const route=open(),post=body=>route('POST','/collector',body),snapshot=async()=>(await route('GET','/snapshot')).body;
+  assert.deepEqual((await snapshot()).manualUiDiagnostics,{version:1,views:[]});
+  const first=manualUiReport(now);assert.equal((await post({manualUiDiagnostic:first})).code,200);
+  let report=(await snapshot()).manualUiDiagnostics.views[0];assert.equal(report.receivedAt,now);assert.equal(report.stale,false);
+  for(const body of [{manualUiDiagnostic:null},{manualUiDiagnostic:[]},{manualUiDiagnostic:first,active:false},
+    {manualUiDiagnostic:first,diagnostics:{}},{manualUiDiagnostic:first,status:'burst'},
+    {manualUiDiagnostic:first,commandId:100},{manualUiDiagnostic:{...first,raw:'PRIVATE'}}])assert.equal((await post(body)).code,400);
+  assert.equal(stops,0);assert.equal(controls,0);
+  assert.equal((await route('POST','/collector',{manualUiDiagnostic:first},{origin:'https://evil.example'})).code,403);
+  now+=1000;assert.equal((await post({manualUiDiagnostic:first})).code,409);
+  assert.equal((await post({manualUiDiagnostic:{...first,buy:{YES:null,NO:null}}})).code,409);
+  assert.equal((await post({manualUiDiagnostic:{...first,sequence:2,capturedAt:first.capturedAt-1}})).code,409);
+  report=(await snapshot()).manualUiDiagnostics.views[0];assert.equal(report.receivedAt,first.capturedAt);
+  for(let index=2;index<=4;index++)assert.equal((await post({manualUiDiagnostic:manualUiReport(now,index)})).code,200);
+  assert.equal((await post({manualUiDiagnostic:manualUiReport(now,5)})).code,409);
+  now=first.capturedAt+4999;assert.equal((await snapshot()).manualUiDiagnostics.views.find(v=>v.view===first.view).stale,false);
+  now++;assert.equal((await snapshot()).manualUiDiagnostics.views.find(v=>v.view===first.view).stale,true);
+  assert.equal((await post({manualUiDiagnostic:{...first,sequence:2}})).code,409,'original capture is now5000ms old');
+  assert.equal((await post({manualUiDiagnostic:manualUiReport(now+1,5)})).code,409);
+  assert.equal((await post({manualUiDiagnostic:manualUiReport(now-4999,5)})).code,200,'only stale slot can be replaced');
+  assert.equal((await snapshot()).manualUiDiagnostics.views.length,4);
+  for(const endpoint of ['/context','/export','/provider/status','/safety']){
+    const value=await route('GET',endpoint);assert.doesNotMatch(JSON.stringify(value.body),/manualUiDiagnostic|00000000-0000-4000|bookPresent|PRIVATE/);
+  }
+  assert.equal(fs.readFileSync(logFile,'utf8'),'');assert.equal(network,0);assert.equal(stops,0);assert.equal(controls,0);
+  assert.deepEqual((await open()('GET','/snapshot')).body.manualUiDiagnostics,{version:1,views:[]});
+  assert.equal((await post({active:false,commandId:1})).code,200);assert.equal(stops,1,'ordinary Stop route retained');
+});
+
 test('real entry handler and Manual workflow preserve acknowledgement provenance through Start recovery and rollover',async t=>{
   const vm=require('node:vm'),{createRequire}=require('node:module'),{Readable}=require('node:stream');
   const P=require('../extension/public-records.js'),Market=require('../extension/market.js'),Workflow=require('../extension/workflow-session.js');
