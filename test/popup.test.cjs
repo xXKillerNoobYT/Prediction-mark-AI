@@ -331,7 +331,8 @@ test('B1 Manual UI diagnostic reports the actual initial BUY buttons without act
       assert.equal(report.buy[leg].disabled,report.buy[leg].blocker!==null);
     }
     assert.equal(report.buy[side].blocker,null);
-    assert.deepEqual(report.context,{bookPresent:true,bookTagged:true,bookReady:true,activeRun:true,nativeBindingPresent:true});
+    const {verification,...structural}=report.context;
+    assert.deepEqual(structural,{bookPresent:true,bookTagged:true,bookReady:true,activeRun:true,nativeBindingPresent:true});
     assert.doesNotMatch(JSON.stringify(report),/DO_NOT_REPORT|sourceUrl|roundKey|contractFingerprint|quantity|price|pool|broker/i);
     assertPassivePanel(f);
     book.state='blocked';book.reason='own_submission_unresolved';f.render();await f.flush();
@@ -379,6 +380,76 @@ test('B1 Manual UI diagnostic preserves control clock samples, polling and butto
   for(const side of ['yes','no'])assert.equal(enabled.elements.get(side+'SelectBUY').disabled,disabled.elements.get(side+'SelectBUY').disabled);
   for(const f of [disabled,enabled]){await f.click('workflowStop');f.render();await f.flush();}
   assert.deepEqual(enabled.clockReads,disabled.clockReads);assert.deepEqual(structuredClone(enabled.panelMessages),structuredClone(disabled.panelMessages));
+});
+
+test('B2 context verification distinguishes cached binding and age failures without changing BUY gates',async()=>{
+  const fresh={nativeFresh:true,bookFresh:true,bookSchema:true,bookRoundComplete:true,nativeMatchesPublic:true,bookMatchesNative:true};
+  const cases=[
+    ['ordinary YES','YES',()=>{}, {},null],['ordinary NO','NO',()=>{}, {},null],
+    ['native 4999ms','YES',(s,b,f)=>{s.observedAt=new Date(f.now-4999).toISOString();},{},null],
+    ['native 5000ms','YES',(s,b,f)=>{s.observedAt=new Date(f.now-5000).toISOString();},{nativeFresh:false},'own_ledger_unavailable'],
+    ['native future','YES',(s,b,f)=>{s.observedAt=new Date(f.now+1).toISOString();},{nativeFresh:false},'own_ledger_unavailable'],
+    ['native malformed','YES',s=>{s.observedAt='unverified';},{nativeFresh:false},'own_ledger_unavailable'],
+    ['book 4999ms','YES',(s,b,f)=>{b.validatedAt=f.now-4999;},{},null],
+    ['book 5000ms','YES',(s,b,f)=>{b.validatedAt=f.now-5000;},{bookFresh:false},'own_ledger_unavailable'],
+    ['book future','YES',(s,b,f)=>{b.validatedAt=f.now+1;},{bookFresh:false},'own_ledger_unavailable'],
+    ['book malformed','YES',(s,b)=>{b.validatedAt='unverified';},{bookFresh:false},'own_ledger_unavailable'],
+    ['empty native binding','YES',s=>{s.binding={};},{nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['array native binding','YES',s=>{s.binding=[];},{nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['both identities absent','YES',(s,b)=>{s.binding={};b.currentRound={};},{bookRoundComplete:false,nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['blank native source','YES',s=>{s.binding.sourceUrl=' ';},{nativeMatchesPublic:false},'own_ledger_unavailable'],
+    ['null round','YES',(s,b)=>{b.currentRound=null;},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['array round','YES',(s,b)=>{b.currentRound=[];},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['partial round','YES',(s,b)=>{b.currentRound={roundKey:s.binding.roundKey};},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['blank round','YES',(s,b)=>{b.currentRound.roundKey=' ';},{bookRoundComplete:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['schema mismatch','YES',(s,b)=>{b.schema='unrecognized';},{bookSchema:false},'own_ledger_unavailable'],
+    ['authority mismatch','YES',(s,b)=>{b.authority='unrecognized';},{bookSchema:false},'own_ledger_unavailable'],
+    ['native source mismatch','YES',s=>{s.binding.sourceUrl='https://robinhood.com/events/synthetic-other';},{nativeMatchesPublic:false},'own_ledger_unavailable'],
+    ['native collector mismatch','YES',s=>{s.binding.collectorCommandId=2;},{nativeMatchesPublic:false},'own_ledger_unavailable'],
+    ['native round mismatch','YES',s=>{s.binding.roundKey='synthetic-other';},{nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['native fingerprint mismatch','YES',s=>{s.binding.contractFingerprint='synthetic-other';},{nativeMatchesPublic:false,bookMatchesNative:false},'own_ledger_unavailable'],
+    ['book fingerprint mismatch','YES',(s,b)=>{b.currentRound.contractFingerprint='synthetic-other';},{bookMatchesNative:false},'own_ledger_unavailable'],
+  ];
+  for(const [name,side,change,flags,blocker]of cases){
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);change(snapshot,book,fixture);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
+    for(let i=0;i<3;i++){f.render();await f.flush();}
+    const report=f.diagnosticRequests.at(-1)?.manualUiDiagnostic;assert.equal(report?.version,2,name);
+    assert.deepEqual(report.context.verification,{...fresh,...flags},name);assert.equal(report.buy[side].blocker,blocker,name);
+    assert.equal(f.elements.get(side.toLowerCase()+'SelectBUY').disabled,blocker!==null,name);assertPassivePanel(f);
+  }
+});
+
+test('B2 context ticket facts are finite and fresh matching READ recovery remains passive',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
+  const f=await harness(options);
+  const reasons=['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force'];
+  for(const [ticket,expected]of [[{verified:true},{state:'verified',reason:'none'}],...[...reasons,'PRIVATE_CANARY'].map(reason=>[{verified:false,reason},{state:'unverified',reason:reason==='PRIVATE_CANARY'?'unknown':reason}]),
+    [undefined,{state:'unknown',reason:'unknown'}],[{verified:'true',reason:'PRIVATE_CANARY'},{state:'unknown',reason:'unknown'}]]){
+    snapshot.ticket=ticket;for(let i=0;i<2;i++){f.render();await f.flush();}
+    const report=f.diagnosticRequests.at(-1).manualUiDiagnostic;assert.deepEqual(report.ticket,expected);assert.doesNotMatch(JSON.stringify(report),/PRIVATE_CANARY/);
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false,'ticket mapping alone does not authorize or block app BUY');
+  }
+  options.readReply={snapshot:{...snapshot,binding:{}},executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
+  for(let i=0;i<2;i++){f.render();await f.flush();}assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy.YES.blocker,'own_ledger_unavailable');
+  options.readReply={snapshot,executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
+  for(let i=0;i<2;i++){f.render();await f.flush();}assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy.YES.blocker,null);assertPassivePanel(f);
+});
+
+test('B2 context actual sender shape remains below the unchanged collector body bound at maximum field sizes',async t=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
+  for(let i=0;i<2;i++){f.render();await f.flush();}
+  const wrapper=structuredClone(f.diagnosticRequests.at(-1)),report=wrapper.manualUiDiagnostic;
+  assert.deepEqual(Object.keys(wrapper),['manualUiDiagnostic']);assert.equal(report.version,2);
+  report.sequence=Number.MAX_SAFE_INTEGER;report.capturedAt=Number.MAX_SAFE_INTEGER;report.surface='legacy-popup';report.privateStatus='unknown';
+  for(const side of ['YES','NO'])report.buy[side]={hidden:false,disabled:true,blocker:'forecast_unavailable_or_changed'};
+  for(const key of Object.keys(report.context))if(key!=='verification')report.context[key]=false;
+  for(const key of Object.keys(report.context.verification))report.context.verification[key]=false;
+  report.ticket={state:'unverified',reason:'contracts_or_limit_price_label'};
+  assert.deepEqual(PublicRecords.sanitizeManualUiDiagnostic(report),report);
+  const bodyBytes=Buffer.byteLength(JSON.stringify(wrapper));assert.ok(bodyBytes<=1024);t.diagnostic(JSON.stringify({bodyBytes,bodyLimit:1024}));assertPassivePanel(f);
 });
 
 for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{
