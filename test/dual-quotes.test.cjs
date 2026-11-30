@@ -26,6 +26,34 @@ function packet(o,now=BASE) {
 const result={choice:'YES',probabilityYes:.64,strength:8};
 const eligible={state:'none',hold:false};
 
+test('B3 contract identity survives storage object ordering while input identity stays unchanged',()=>{
+  const sort=value=>Array.isArray(value)?value.map(sort):value&&typeof value==='object'
+    ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,sort(value[key])])):value;
+  const original=observation(),stored=sort(original),again=Public.sanitizeObservation(stored);
+  const legacy=o=>{const {displayThreshold,...terms}=o.terms;return JSON.stringify({roundKey:o.roundKey,sourceUrl:o.sourceUrl,threshold:o.threshold,terms});};
+  const legacyInput=o=>{const {displayThreshold,...terms}=o.terms;return JSON.stringify({roundKey:o.roundKey,threshold:o.threshold,terms,
+    pairs:o.pairs.map(p=>({side:p.side,threshold:p.threshold,condition:p.condition,bid:p.bid,ask:p.ask,thresholdProvenance:p.thresholdProvenance})),spotPrice:o.spotContext.price});};
+  assert.equal(Public.contractFingerprint(original),legacy(stored));
+  assert.equal(Public.contractFingerprint(again),legacy(stored));
+  assert.equal(Public.contractFingerprint({...original,terms:{...original.terms,window:{end:original.terms.window.end,start:original.terms.window.start}}}),legacy(stored));
+  for(const value of [original,stored,again])assert.equal(Public.marketFingerprint(value,value.spotContext),legacyInput(value));
+  const record={type:'observation',at:original.observedAt,observation:original};
+  assert.deepEqual(Public.sanitize(Public.sanitize(record)),Public.sanitize(record));
+});
+
+test('B3 contract identity retains material terms and ordered array values',()=>{
+  const original=observation(),fingerprint=Public.contractFingerprint(original);
+  for(const change of [o=>o.sourceUrl+='-other',o=>o.roundKey+='-other',o=>o.threshold='1',o=>o.terms.threshold='1',
+    o=>o.terms.source+=' other',o=>o.terms.condition+=' strictly',o=>o.terms.averaging+=' other',o=>o.terms.cutoff+=' other',
+    o=>o.terms.provenance='other',o=>o.terms.window.end=iso(BASE+900000),o=>o.terms.extra={facts:['a','b']}]){
+    const value=structuredClone(original);change(value);assert.notEqual(Public.contractFingerprint(value),fingerprint);
+  }
+  const extra={...original,terms:{...original.terms,extra:{z:null,a:[{z:2,a:1},'last']}}},reordered=structuredClone(extra);
+  reordered.terms.extra={a:[{a:1,z:2},'last'],z:null};assert.equal(Public.contractFingerprint(extra),Public.contractFingerprint(reordered));
+  reordered.terms.extra.a.reverse();assert.notEqual(Public.contractFingerprint(extra),Public.contractFingerprint(reordered));
+  assert.equal(Public.contractFingerprint({...original,terms:{...original.terms,displayThreshold:'display only'}}),fingerprint);
+});
+
 function feedObservation(at=BASE){
   const sourceUrl='https://robinhood.com/events/dual-fixture',instrumentId='22222222-2222-2222-2222-222222222222';
   const evidence={kind:'public-marketdata',eventId:'11111111-1111-1111-1111-111111111111',instrumentId,symbol:'KXBTC15M-SYNTHETIC',

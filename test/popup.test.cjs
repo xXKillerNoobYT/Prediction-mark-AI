@@ -1960,6 +1960,70 @@ function ownedBookFixture(f,snapshot){return {schema:'app-owned-entry/v1',scope:
   activeRun:{closedAt:null,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:require('../extension/order-sizing.js').fingerprint(f.state.orderSizing)},
   currentRound:{roundKey:snapshot.binding.roundKey,contractFingerprint:snapshot.binding.contractFingerprint,initialBuyBlockedReason:null,ownPosition:{state:'none'},
     ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0,items:[]}},priorOwnedRounds:[]};}
+
+async function b3StoredPanel(side){
+  const fixture=candidateFixture(side),canonical=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const sort=value=>Array.isArray(value)?value.map(sort):value&&typeof value==='object'
+    ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,sort(value[key])])):value;
+  const stored=sort(canonical);fixture.state.observation=stored;
+  const record=PublicRecords.sanitize({type:'forecast',at:new Date(fixture.now).toISOString(),reference:'b'.repeat(64),
+    forecast:{...fixture.providerStatus.lastForecast,inputObservation:{...canonical,spotContext:fixture.state.spot},
+      actionConfidence:.8,reportedCost:0,inputHash:'a'.repeat(64),recommendation:{action:'BUY '+side,limitCents:40}}});
+  fixture.providerStatus.lastForecast=record.forecast;fixture.providerStatus.recommendation=record.forecast.recommendation;
+  const Ticket=require('../extension/ticket.js'),Own=require('../extension/own-execution.js');let saved=null;
+  const store=Own.create({storage:{async read(){return structuredClone(saved);},async write(value){saved=structuredClone(value);}},
+    core:require('../extension/own-orders.js'),receipts:require('../extension/own-order-receipt.js'),now:()=>fixture.now,noKnownLegacyOwnUnresolved:()=>true});
+  await store.enrollDeclaredPool({declared:true,ledgerId:'b3-ledger',accountScope:'b3-pool',declaredCapCents:1000});
+  await store.beginRun({runId:'b3-run',mode:'manual',maxSpendCents:300,maxContractsPerCycle:1,maxPriceCents:99,
+    quantitySettingsFingerprint:require('../extension/order-sizing.js').fingerprint()});
+  const ticket=Ticket.create({document:{querySelector:selector=>selector==='h1'?{innerText:stored.title}:null,querySelectorAll:()=>[]},
+    location:{origin:'https://robinhood.com',pathname:new URL(stored.sourceUrl).pathname},documentId:'b3-document',
+    readPublic:()=>({enabled:true,observation:stored,spot:fixture.state.spot,collectorCommandId:1}),now:()=>fixture.now});
+  const account=ticket.readAccount(1),snapshot={...privateFixture(fixture),...account,ticket:{verified:true,stage:'ENTRY'}},
+    book=await store.readBook({roundKey:stored.roundKey,contractFingerprint:PublicRecords.contractFingerprint(stored)});
+  assert.equal(snapshot.position.state,'unknown');assert.equal(snapshot.orders.state,'unknown');
+  assert.equal(book.currentRound.contractFingerprint,snapshot.binding.contractFingerprint);
+  const options={...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,executionBook:book,
+    readReply:{snapshot,executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED'}}};
+  const panel=await harness(options);await panel.click('checkTicket');panel.render();await panel.flush();
+  return {panel,fixture,canonical,stored,snapshot,book,options};
+}
+
+test('B3 actual stored Ticket and own book match resanitized panel proposals for both entry sides',async()=>{
+  for(const side of ['YES','NO']){
+    const {panel,fixture,snapshot}=await b3StoredPanel(side),prefix=side.toLowerCase();
+    assert.equal(panel.elements.get(prefix+'SelectBUY').disabled,false);assert.match(panel.elements.get(prefix+'FillState').textContent,/Fill eligible/);
+    const report=panel.diagnosticRequests.at(-1).manualUiDiagnostic;
+    assert.equal(report.context.verification.nativeMatchesPublic,true);assert.equal(report.context.verification.bookMatchesNative,true);
+    assert.equal(report.buy[side].blocker,null);assert.equal(snapshot.position.state,'unknown');assert.equal(snapshot.orders.state,'unknown');
+    assert.equal(fixture.providerStatus.lastForecast.contractFingerprint,snapshot.binding.contractFingerprint);assertPassivePanel(panel);
+    await panel.click('workflowStop');panel.render();await panel.flush();
+    assert.equal(panel.elements.get('yesSelectBUY').disabled,true);assert.equal(panel.elements.get('noSelectBUY').disabled,true);
+    assert.equal(panel.panelMessages.some(message=>['PREPARE','COMMIT'].includes(message.event)),false);
+  }
+});
+
+test('B3 old forecast remains noncurrent until a complete new forecast arrives',async()=>{
+  const {panel,fixture,canonical}=await b3StoredPanel('YES'),fresh=fixture.providerStatus.lastForecast,{displayThreshold,...terms}=canonical.terms;
+  const legacy=JSON.stringify({roundKey:canonical.roundKey,sourceUrl:canonical.sourceUrl,threshold:canonical.threshold,terms});
+  panel.updateProvider({lastForecast:{...fresh,contractFingerprint:legacy}});panel.render();await panel.flush();
+  assert.equal(panel.elements.get('yesSelectBUY').disabled,true);
+  panel.updateProvider({lastForecast:fresh});panel.render();await panel.flush();assert.equal(panel.elements.get('yesSelectBUY').disabled,false);
+  assertPassivePanel(panel);
+});
+
+test('B3 matching stored identity never bypasses stale data, changed identity or own uncertainty',async()=>{
+  for(const fault of ['native-stale','book-stale','collector','public-contract','own-unknown']){
+    const {panel,fixture,snapshot,book}=await b3StoredPanel('YES');assert.equal(panel.elements.get('yesSelectBUY').disabled,false);
+    if(fault==='native-stale')snapshot.observedAt=new Date(fixture.now-5000).toISOString();
+    if(fault==='book-stale')book.validatedAt=fixture.now-5000;
+    if(fault==='collector')snapshot.binding.collectorCommandId=2;
+    if(fault==='public-contract')await panel.setStorage({observation:{...fixture.state.observation,sourceUrl:fixture.state.observation.sourceUrl+'-different'}});
+    if(fault==='own-unknown'){book.state='blocked';book.reason='own_submission_unresolved';book.currentRound.initialBuyBlockedReason=book.reason;}
+    await panel.click('checkTicket');panel.render();await panel.flush();assert.equal(panel.elements.get('yesSelectBUY').disabled,true,fault);
+    assert.equal(panel.elements.get('noSelectBUY').disabled,true,fault);assertPassivePanel(panel);
+  }
+});
 test('P1 null-context rejects incomplete matching identities without manufacturing an app context',()=>{
   const Proposals=require('../extension/proposals.js'),f=candidateFixture('YES'),snapshot=privateFixture(f),book=ownedBookFixture(f,snapshot);
   assert.equal(Proposals.appContext({snapshot,executionBook:book},f.now).scope,'app-owned-entry');
