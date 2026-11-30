@@ -210,6 +210,8 @@ async function harness(options = {}) {
     }
     if (url.endsWith('/collector')) {
       const command = JSON.parse(config.body);
+      if(Object.hasOwn(command,'manualUiDiagnostic')){diagnosticRequests.push(command);if(options.diagnosticGate)await options.diagnosticGate.promise;
+        if(options.failedDiagnostic)throw Error('diagnostic offline');return new Response('{}');}
       commands.push(command);
       if(options.failedCollector)throw Error('fixture collector offline');
       if(!command.active&&options.collectorStopGate)await options.collectorStopGate.promise;
@@ -372,11 +374,11 @@ test('B1 Manual UI diagnostic preserves control clock samples, polling and butto
   for(let i=0;i<3;i++)for(const f of [disabled,enabled]){f.render();await f.flush();}
   assert.ok(enabled.diagnosticRequests.length);
   assert.deepEqual(enabled.clockReads,disabled.clockReads,'diagnostic must not sample the control clock');
-  assert.deepEqual(enabled.panelMessages,disabled.panelMessages);assert.deepEqual(enabled.providerRequests,disabled.providerRequests);
-  assert.deepEqual(enabled.commands,disabled.commands);assert.deepEqual(enabled.changes,disabled.changes);
+  assert.deepEqual(structuredClone(enabled.panelMessages),structuredClone(disabled.panelMessages));assert.deepEqual(structuredClone(enabled.providerRequests),structuredClone(disabled.providerRequests));
+  assert.deepEqual(enabled.commands,disabled.commands);assert.deepEqual(structuredClone(enabled.changes),structuredClone(disabled.changes));
   for(const side of ['yes','no'])assert.equal(enabled.elements.get(side+'SelectBUY').disabled,disabled.elements.get(side+'SelectBUY').disabled);
   for(const f of [disabled,enabled]){await f.click('workflowStop');f.render();await f.flush();}
-  assert.deepEqual(enabled.clockReads,disabled.clockReads);assert.deepEqual(enabled.panelMessages,disabled.panelMessages);
+  assert.deepEqual(enabled.clockReads,disabled.clockReads);assert.deepEqual(structuredClone(enabled.panelMessages),structuredClone(disabled.panelMessages));
 });
 
 for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{

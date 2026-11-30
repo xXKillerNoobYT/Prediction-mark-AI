@@ -2,7 +2,7 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics} = require('../extension/public-records.js');
+const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
@@ -92,6 +92,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const history = createHistory();
   let archiveMetadata=null;
   let collectorDiagnostics=null;
+  const manualUiViews=new Map();
   let executionUncertain=null,observerTransport=null,healthTimer=null;
   const safety=createSafetySupervisor({now,store:incidentStore,buildVersion:BUILD_VERSION});
   const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
@@ -254,9 +255,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
       const runtime=provider.runtimeState();
-      return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, now()),
+      const snapshotAt=now();
+      return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, snapshotAt),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
+        manualUiDiagnostics:{version:1,views:[...manualUiViews.values()].map(value=>({...value,
+          stale:!Number.isFinite(snapshotAt)||[value.capturedAt,value.receivedAt].some(at=>snapshotAt<at||snapshotAt-at>=5000)}))},
         capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
         observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:runtime.state,providerRunning:runtime.running,
         safety:safetyStatus(),repair:repair.status()});
@@ -354,6 +358,20 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if (req.url === '/provider/image') return reply(200, provider.acceptImage(incoming));
         if (req.url === '/provider/tick') return reply(200, await provider.tick());
         if (req.url === '/collector') {
+          if(incoming&&Object.hasOwn(incoming,'manualUiDiagnostic')){
+            if(Object.keys(incoming).join(',')!=='manualUiDiagnostic'||Buffer.byteLength(body,'utf8')>1024)throw Error('invalid manual UI diagnostic');
+            const value=sanitizeManualUiDiagnostic(incoming.manualUiDiagnostic),receivedAt=now(),previous=manualUiViews.get(value.view);
+            if(!Number.isFinite(receivedAt)||receivedAt<value.capturedAt||receivedAt-value.capturedAt>=5000
+              ||previous&&(value.sequence<=previous.sequence||value.capturedAt<previous.capturedAt))return reply(409,{status:'diagnostic_rejected'});
+            let staleView=null;
+            if(!previous&&manualUiViews.size>=4){
+              staleView=[...manualUiViews].find(([,v])=>receivedAt>=v.capturedAt&&receivedAt-v.capturedAt>=5000)?.[0];
+              if(!staleView)return reply(409,{status:'diagnostic_capacity'});
+            }
+            if(staleView)manualUiViews.delete(staleView);
+            manualUiViews.set(value.view,{...value,receivedAt});
+            return reply(200,{status:'manual_ui_diagnostic_received'});
+          }
           if (incoming.diagnostics) {
             const value=sanitizeCollectorDiagnostics(incoming.diagnostics);
             if (!collectorDiagnostics || value.at>collectorDiagnostics.at
