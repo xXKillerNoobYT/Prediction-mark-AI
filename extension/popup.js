@@ -1517,7 +1517,7 @@ if (globalThis.chrome?.storage) {
     });
   }
   on('openCompact','click',()=>{
-    chrome.windows.create({url:chrome.runtime.getURL('popup.html'),type:'popup',width:430,height:700});
+    chrome.windows.create({url:chrome.runtime.getURL('sidepanel.html'),type:'popup',width:430,height:700});
   });
   on('exportContext','click',async()=>{
     try {
