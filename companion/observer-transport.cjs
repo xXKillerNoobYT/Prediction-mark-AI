@@ -2,6 +2,21 @@
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
 
+function workflowDiagnostic(value){
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const stages=['observations','native_pause','provider_read','provider_configure','provider_start','session_validation','stop_confirmation','source_wait','forecast_wait','automatic_arm'];
+  const codes=['unavailable','timeout','http_error','malformed_reply','native_pause_unconfirmed','invalid_pause_ack','order_pause_unconfirmed',
+    'owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed',
+    'provider_not_running','provider_not_connected','provider_safety_paused','countdown_unverified','session_changed','clock_changed','source_unavailable','forecast_unavailable','stop_unconfirmed'];
+  const provider=['not_requested','pending','off','not_off','unavailable','timeout','http_error','malformed_reply'];
+  const native=['not_requested','pending','acknowledged','unavailable','timeout','native_pause_unconfirmed','invalid_pause_ack','order_pause_unconfirmed',
+    'owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
+  const elapsed=n=>n===null||Number.isSafeInteger(n)&&n>=0&&n<=60000;
+  if(!['start','stop'].includes(value.operation)||!Number.isSafeInteger(value.sequence)||value.sequence<1||!stages.includes(value.stage)
+    ||value.code!==null&&!codes.includes(value.code)||!elapsed(value.elapsedMs)||!elapsed(value.pauseElapsedMs)
+    ||!provider.includes(value.providerStop)||!native.includes(value.nativePause)||!['valid','reversed','unknown'].includes(value.clock))return null;
+  return Object.fromEntries(['operation','sequence','stage','code','elapsedMs','providerStop','nativePause','pauseElapsedMs','clock'].map(key=>[key,value[key]]));
+}
 function workflowHealth(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
   const count=key=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=20?value[key]:null;
@@ -12,9 +27,11 @@ function workflowHealth(value){
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain','blocked'];
   const deadline=typeof value.deadline==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.deadline)
     &&Number.isFinite(Date.parse(value.deadline))?value.deadline:null;
+  const diagnostic=workflowDiagnostic(value.diagnostic);
   return {state:['starting','running','paused','stopped','completed'].includes(value.state)?value.state:null,
     mode:['manual','auto'].includes(value.mode)?value.mode:null,reason:value.reason===null?null:reasons.includes(value.reason)?value.reason:'blocked',
-    recoveryPending:flag('recoveryPending'),stopPending:flag('stopPending'),cycleLimit:count('cycleLimit'),remainingCycles:count('remainingCycles'),deadline};
+    recoveryPending:flag('recoveryPending'),stopPending:flag('stopPending'),cycleLimit:count('cycleLimit'),remainingCycles:count('remainingCycles'),deadline,
+    ...(diagnostic?{diagnostic}:{})};
 }
 function captureDiagnostics(value) {
   if (!value || typeof value!=='object' || Array.isArray(value)) return null;

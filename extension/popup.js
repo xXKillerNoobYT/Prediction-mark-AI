@@ -992,6 +992,21 @@ if (globalThis.chrome?.storage) {
     jev_or_safety_paused:'Jev or its source safety checks are paused.',analysis_session_inactive:'The analysis session is inactive.',session_unverified:'The analysis session is unverified.',
     session_expired:'The analysis session expired.',round_expired:'The market round expired.',round_limit_unverified:'The cycle limit is unverified.',round_limit_reached:'The cycle limit was reached.',
     previous_round_unresolved:'A previous market still requires reconciliation.',unknown_startup_blocker:'The startup blocker is unknown. No detailed receipt was retained.'};
+  function workflowDiagnosticText(value){
+    const stages=['observations','native_pause','provider_read','provider_configure','provider_start','session_validation','stop_confirmation','source_wait','forecast_wait','automatic_arm'];
+    const codes=['unavailable','timeout','http_error','malformed_reply','native_pause_unconfirmed','invalid_pause_ack','order_pause_unconfirmed',
+      'owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed',
+      'provider_not_running','provider_not_connected','provider_safety_paused','countdown_unverified','session_changed','clock_changed','source_unavailable','forecast_unavailable','stop_unconfirmed'];
+    const provider=['not_requested','pending','off','not_off','unavailable','timeout','http_error','malformed_reply'];
+    const native=['not_requested','pending','acknowledged','unavailable','timeout','native_pause_unconfirmed','invalid_pause_ack','order_pause_unconfirmed',
+      'owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
+    const elapsed=n=>n===null||Number.isSafeInteger(n)&&n>=0&&n<=60000;
+    if(!value||typeof value!=='object'||Array.isArray(value)||!['start','stop'].includes(value.operation)||!Number.isSafeInteger(value.sequence)||value.sequence<1
+      ||!stages.includes(value.stage)||!codes.includes(value.code)||!elapsed(value.elapsedMs)||!elapsed(value.pauseElapsedMs)
+      ||!provider.includes(value.providerStop)||!native.includes(value.nativePause)||!['valid','reversed','unknown'].includes(value.clock))return '';
+    return `Last ${value.operation==='start'?'Start':'Stop'} check #${value.sequence}: ${value.stage.replaceAll('_',' ')} [${value.code}]${value.elapsedMs===null?'':` (${value.elapsedMs} ms)`}.`
+      +` Stop replies: provider ${value.providerStop.replaceAll('_',' ')}, native ${value.nativePause.replaceAll('_',' ')}.${value.clock==='reversed'?' Clock moved backwards.':''}`;
+  }
   function renderWorkflow(){
     const known=workflowFresh(),preferences=workflowPreferences(),active=workflowOwnsRun(),recovering=workflowRecovering();
     const mode=workflowMode(),cycleLimit=active?workflowStatus.cycleLimit:preferences.cycleLimit;
@@ -1017,6 +1032,8 @@ if (globalThis.chrome?.storage) {
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
     setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
     setText('workflowHelp',blocker?recovering?'This run is recovering automatically; entry actions remain blocked.':workflowStatus.stopPending?'Stop confirmation is pending. Entry actions remain blocked.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.':mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
+    const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic):'';
+    if(diagnostic)setText('workflowHelp',diagnostic);
     setText('workflowStart',recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
     if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
@@ -1084,7 +1101,8 @@ if (globalThis.chrome?.storage) {
         if(value.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false
           ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==undefined&&value.automatic.recoveryPending!==false)throw Error('workflow_stop_unverified');
         acceptWorkflow(value);
-        setText('workflowControlResult','Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]');return;
+        setText('workflowControlResult','Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
+          +(workflowDiagnosticText(value.diagnostic)?' '+workflowDiagnosticText(value.diagnostic):''));return;
       }
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
