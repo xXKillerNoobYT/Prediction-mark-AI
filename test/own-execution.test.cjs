@@ -25,6 +25,79 @@ function fixture({data=null,core=Core,legacy=true}={}){
   return {store,storage,options,writes,controls,offer,init,packet,data:()=>clone(value),setData:next=>value=clone(next),advance:ms=>now+=ms,legacy:v=>clear=v,current:v=>current=v,now:()=>now};
 }
 
+function b3Contract(offer){
+  const observation={roundKey:offer.context.binding.roundKey,sourceUrl:offer.context.binding.sourceUrl,threshold:'100.00',
+    terms:{window:offer.context.marketWindow,threshold:'100.00',source:'BRTI',condition:'at or above',averaging:'sixty seconds',cutoff:'quarter end',provenance:'About'}};
+  const sorted=value=>value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,sorted(value[key])])):value;
+  const legacy=JSON.stringify({...observation,terms:sorted(observation.terms)});
+  for(const binding of [offer.review.binding,offer.context.binding])binding.contractFingerprint=legacy;
+  return {observation,legacy,current:{...offer.context.binding,contractFingerprint:require('../extension/public-records.js').contractFingerprint(observation)}};
+}
+
+test('B3 legacy sorted pending and ACK receipts survive Stop and restart with factual known-ID recovery',async()=>{
+  for(const status of ['PENDING','ACKNOWLEDGED']){
+    const f=fixture();await f.init();const offer=f.offer(),identity=b3Contract(offer),permit=await f.store.reserveForCommit(offer.review,offer.context);
+    f.store.claimPermit(permit);f.advance(1);await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,status,0,1,1,{fee:status==='ACKNOWLEDGED'?null:2}));
+    await f.store.stopRun({runId:'run1'});const old=clone(f.data().contexts[0]),writes=f.writes.length,restored=OwnExecution.create(f.options);
+    const book=await restored.readBook(identity.current);
+    assert.equal(book.reason,status==='ACKNOWLEDGED'?'own_submission_unresolved':null);
+    assert.equal(book.budget.reservedCents+book.budget.debitedCents,42);assert.deepEqual(f.data().contexts[0],old);assert.equal(f.writes.length,writes);
+    assert.equal(restored.claimPermit(permit),null);f.advance(3000);
+    await restored.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED',1,0,2,{fee:10,kind:'own_order_read',binding:{documentId:'doc2',collectorCommandId:2,generation:2}}));
+    assert.equal(f.data().ledger.attempts[0].state,'FILLED');assert.equal(f.data().ledger.attempts[0].confirmedFeeCents,10);
+    assert.deepEqual(f.data().contexts[0].attempt,old.attempt);assert.equal(f.data().contexts[0].attempt.contractFingerprint,identity.legacy);
+    const filled=await restored.readBook(identity.current);assert.equal(filled.currentRound.ownPosition.quantity,1);assert.equal(filled.budget.debitedCents,50);
+    assert.equal(restored.claimPermit(permit),null);
+  }
+});
+
+test('B3 sorted partial fee overruns and uncertain attempts never reset on Stop or a new run',async()=>{
+  for(const state of ['RESERVED','DISPATCHED','UNKNOWN']){
+    const f=fixture();await f.init({contracts:2});const offer=f.offer('1','round1','YES',2),identity=b3Contract(offer);let permit;
+    if(state==='RESERVED'){
+      f.controls.beforeWrite=(_,n)=>{if(n===3)f.store.revoke();};
+      await assert.rejects(f.store.reserveForCommit(offer.review,offer.context),/execution_revoked/);delete f.controls.beforeWrite;
+    }else{
+      permit=await f.store.reserveForCommit(offer.review,offer.context);
+      if(state==='UNKNOWN'){
+        f.store.claimPermit(permit);f.advance(1);await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PARTIALLY_FILLED',1,1,1,{fee:10}));
+        f.advance(1);const bad=f.packet(permit,'FILLED',2,0,2,{fee:10,kind:'own_order_read'});bad.receipt.contractFingerprint='not-owned';
+        await f.store.recordNativeOutcome(permit.attemptId,bad);
+      }
+    }
+    assert.equal(f.data().ledger.attempts[0].state,state);await f.store.stopRun({runId:'run1'});
+    const old=clone(f.data().contexts),restored=OwnExecution.create(f.options);
+    await assert.rejects(restored.beginRun({runId:'run2',mode:'auto',maxSpendCents:200,maxContractsPerCycle:2,maxPriceCents:99,quantitySettingsFingerprint:'size1'}),/own_submission_unresolved/);
+    const book=await restored.readBook(identity.current);assert.equal(book.reason,'own_submission_unresolved');
+    assert.equal(book.budget.reservedCents+book.budget.debitedCents,state==='UNKNOWN'?90:82);assert.deepEqual(f.data().contexts,old);
+    if(state==='UNKNOWN')assert.equal(f.data().ledger.attempts[0].confirmedFeeCents,10);
+    assert.equal(f.data().ledger.runs.length,1);assert.equal(f.data().ledger.runs[0].closedAt,f.now());
+  }
+});
+
+test('B3 actual next quarter preserves old partial fees and enforces remaining declared budget',async()=>{
+  for(const cap of [200,100]){
+    const f=fixture();await f.init({cap,contracts:2});const offer=f.offer('1','round1','YES',2);b3Contract(offer);
+    const permit=await f.store.reserveForCommit(offer.review,offer.context);f.store.claimPermit(permit);f.advance(1);
+    await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PARTIALLY_FILLED',1,1,1,{fee:10}));
+    const old=clone(f.data().contexts[0]);f.advance(900000);const next=f.offer('2','round2'),identity=b3Contract(next);
+    next.review.binding.contractFingerprint=identity.current.contractFingerprint;next.context.binding.contractFingerprint=identity.current.contractFingerprint;
+    if(cap===200){await f.store.reserveForCommit(next.review,next.context);assert.equal(Core.summarize(f.data().ledger).liabilityCents,132);}
+    else await assert.rejects(f.store.reserveForCommit(next.review,next.context),/declared_cap_exceeded/);
+    assert.deepEqual(f.data().contexts[0],old);assert.equal(f.data().ledger.attempts[0].confirmedFeeCents,10);
+  }
+});
+
+test('B3 unsupported legacy order identity remains closed without migration or refund',async()=>{
+  const f=fixture();await f.init();const offer=f.offer(),identity=b3Contract(offer);
+  const unsupported=JSON.stringify(identity.observation);
+  for(const binding of [offer.review.binding,offer.context.binding])binding.contractFingerprint=unsupported;
+  const permit=await f.store.reserveForCommit(offer.review,offer.context);f.store.claimPermit(permit);f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PENDING',0,1));const old=f.data(),writes=f.writes.length;
+  const book=await OwnExecution.create(f.options).readBook(identity.current);assert.equal(book.reason,'own_contract_conflict');
+  assert.equal(book.budget.reservedCents+book.budget.debitedCents,42);assert.deepEqual(f.data(),old);assert.equal(f.writes.length,writes);
+});
+
 test('own execution never enrolls on reads and requires explicit declared pool plus legacy guard',async()=>{
   const f=fixture();assert.equal((await f.store.readBook()).reason,'declared_pool_required');assert.equal(f.writes.length,0);
   await assert.rejects(f.store.enrollDeclaredPool({declared:false}),/declared_pool_required/);assert.equal(f.writes.length,0);await f.init();

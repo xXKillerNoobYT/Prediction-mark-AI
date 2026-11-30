@@ -48,6 +48,41 @@ function fixture(t,records=[],rounds=[]){
  return {parent,runtime,publicFile,shadowFile,capture:options=>Data.captureDataset({runtimeDir:runtime,asOf:iso(T+3*Q),...options})};
 }
 function rehash(value){const {fingerprint,...body}=value;return {...body,fingerprint:hash(body)};}
+function b3Dataset(record){return rehash({schemaVersion:'public-backtest-dataset/v1',asOf:iso(T+3*Q),sourcePolicy:'exact-local-public-basename-and-prefix/v1',
+ selection:{strategy:'recent_segments',availablePublicFiles:0,selectedPublicFiles:[],excludedPublicFiles:[],requestedSegments:1,maxBytes:1024,maxRecords:1,shadowRequested:false},
+ sources:[],counts:{acceptedRecords:1,duplicates:0,invalidRecords:0,futureRecords:0,legacyAvailability:0,shadowRejected:0,shadowRecords:0,lines:1},
+ status:'complete_selected_prefixes',partialReasons:[],records:[record],shadow:{rounds:[],plans:[],studies:[]},privacy:'sanitized-public-research-only',
+ integrityBasis:'captured-byte-prefix-hash; not independent arrival-time attestation',executionEnabled:false,modelCalls:0});}
+function b3LegacyForecast(){const record=forecast(),input=record.forecast.inputObservation,{displayThreshold,...terms}=input.terms;
+ record.forecast.contractFingerprint=JSON.stringify({roundKey:input.roundKey,sourceUrl:input.sourceUrl,threshold:input.threshold,terms});return record;}
+
+test('B3 offline datasets preserve exact old and current forecast bytes and references',()=>{
+ const current=forecast(),legacy=b3LegacyForecast();
+ assert.notEqual(current.forecast.contractFingerprint,legacy.forecast.contractFingerprint);
+ const compare=structuredClone(current);compare.forecast.contractFingerprint=legacy.forecast.contractFingerprint;assert.deepEqual(compare,legacy);
+ for(const record of [legacy,current]){
+  const dataset=b3Dataset(record),before=JSON.stringify(dataset),reference=record.reference,inputHash=record.forecast.inputHash;
+  assert.equal(Data.validateDataset(dataset),dataset);assert.equal(JSON.stringify(dataset),before);
+  assert.equal(dataset.records[0].reference,reference);assert.equal(dataset.records[0].forecast.inputHash,inputHash);
+  assert.equal(dataset.records[0].evidenceReceivedAt,record.evidenceReceivedAt);
+ }
+ assert.equal(Public.sanitize(legacy).forecast.contractFingerprint,current.forecast.contractFingerprint);
+});
+
+test('B3 offline legacy compatibility rejects every change beyond the exact previous fingerprint',()=>{
+ const legacy=b3LegacyForecast();
+ for(const alter of [r=>r.forecast.contractFingerprint='arbitrary',r=>r.forecast.contractFingerprint=' '+r.forecast.contractFingerprint,
+  r=>r.forecast.contractFingerprint=JSON.stringify(Object.fromEntries(Object.entries(JSON.parse(r.forecast.contractFingerprint)).reverse())),
+  r=>r.forecast.contractFingerprint=r.forecast.contractFingerprint.replace('BRTI','WRONG'),
+  r=>r.privateCanary='synthetic-private-reject',r=>r.forecast.inputObservation.privateCanary='synthetic-private-reject',
+  r=>r.forecast.inputObservation.pairs[0].bid=999,r=>r.forecast.inputFingerprint='different',
+  r=>r.at='2027-01-01T00:00:00.000Z',r=>r.forecast.inputHash='invalid',r=>r.forecast.expiresAt='invalid']){
+  const record=structuredClone(legacy);alter(record);const dataset=b3Dataset(record),before=JSON.stringify(dataset);
+  assert.throws(()=>Data.validateDataset(dataset),/dataset_integrity_failed|invalid/);assert.equal(JSON.stringify(dataset),before);
+ }
+ const badHash=b3Dataset(legacy);badHash.records[0].reference='f'.repeat(64);assert.throws(()=>Data.validateDataset(badHash),/dataset_integrity_failed/);
+ const badSchema=rehash({...b3Dataset(legacy),schemaVersion:'public-backtest-dataset/v2'});assert.throws(()=>Data.validateDataset(badSchema),/dataset_integrity_failed/);
+});
 test('snapshot hashes immutable captured prefixes while the public archive appends',async t=>{
  const first=forecast(),f=fixture(t,[first]);const original=fs.readFileSync(f.publicFile),pending=f.capture();
  fs.appendFileSync(f.publicFile,JSON.stringify(forecast(0,2000))+'\n');const dataset=await pending;
