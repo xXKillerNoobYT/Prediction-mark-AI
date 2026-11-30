@@ -2,9 +2,9 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),http=require('node:http');
 const {createServer,createStartupTiming,BOOTSTRAP_SOURCE_HASH}=require('../companion/server.cjs');
 const extensionId='a'.repeat(32),origin='chrome-extension://'+extensionId;
-async function fixture(t,{timing=null,credentialStore=null}={}){
+async function fixture(t,{timing=null,credentialStore=null,now=Date.now}={}){
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'startup-timing-test-'));let calls=0;
- const server=createServer({extensionId,logFile:path.join(directory,'records.jsonl'),healthIntervalMs:60000,startupTiming:timing,credentialStore,
+ const server=createServer({extensionId,logFile:path.join(directory,'records.jsonl'),healthIntervalMs:60000,startupTiming:timing,credentialStore,now,
   fetchImpl:async()=>{calls++;throw Error('unexpected synthetic provider request');},publicFetchImpl:async()=>{calls++;throw Error('unexpected synthetic public request');},
   settlementReaderFactory:()=>({close(){},read:async()=>{calls++;throw Error('unexpected settlement request');}}),
   shadowLedgerFactory:()=>({observe(){},resolvePending:async()=>{},close(){},status:()=>({status:'waiting'}),export:()=>({records:[]})})});
@@ -38,4 +38,12 @@ test('startup timing provider restoration keeps a synthetic store result private
  let loads=0;const timing=createStartupTiming(),f=await fixture(t,{timing,credentialStore:{supported:true,load(){loads++;return 'SYNTHETIC_PRIVATE_CANARY';}}});
  const v=(await f.request('/diagnostics/startup-timing')).body;assert.equal(loads,1);assert.equal(v.entries.filter(e=>e.phase==='provider_create'&&e.edge==='end').length,1);assert.doesNotMatch(JSON.stringify(v),/SYNTHETIC_PRIVATE_CANARY/);
  assert.deepEqual((await f.request('/bootstrap/status')).body.provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+});
+test('startup timing uses independent diagnostic clocks without extra injected control-clock reads',async t=>{
+ const samples=[[],[]];
+ for(const [i,timing]of [null,createStartupTiming({now:()=>1234567890000,monotonic:()=>0n})].entries()){
+  const f=await fixture(t,{timing,now:()=>{samples[i].push(1234567890000);return 1234567890000;}});
+  await f.request('/bootstrap/status');await f.request('/diagnostics/startup-timing');
+ }
+ assert.ok(samples[0].length>0);assert.deepEqual(samples[1],samples[0]);
 });
