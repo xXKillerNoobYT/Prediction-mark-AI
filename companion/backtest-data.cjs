@@ -220,7 +220,16 @@ function validateDataset(value){
   ||!count(s.frozenBytes)||!count(s.prefixBytes)||s.prefixBytes>s.frozenBytes
   ||s.status==='captured'&&(!hex(s.sha256)||s.prefixBytes!==s.frozenBytes||!['completeLines','tailBytes','oversizeLines','acceptedRecords','rejectedRecords'].every(k=>count(s[k])))
   ||s.status==='excluded_byte_limit'&&(s.prefixBytes!==0||s.sha256!==undefined))throw Error('dataset_integrity_failed');
- for(const raw of value.records)if(JSON.stringify(Public.sanitize(raw))!==JSON.stringify(raw)||!validTime(raw,value.asOf))throw Error('dataset_integrity_failed');
+ for(const raw of value.records){
+  const clean=Public.sanitize(raw);
+  if(raw.type==='forecast'){
+   const input=clean.forecast.inputObservation,{displayThreshold,...terms}=input.terms||{};
+   const legacyContractFingerprint=JSON.stringify({roundKey:input.roundKey,sourceUrl:input.sourceUrl,
+    threshold:input.threshold,terms:input.terms?terms:input.terms});
+   if(raw.forecast.contractFingerprint===legacyContractFingerprint)clean.forecast.contractFingerprint=legacyContractFingerprint;
+  }
+  if(JSON.stringify(clean)!==JSON.stringify(raw)||!validTime(raw,value.asOf))throw Error('dataset_integrity_failed');
+ }
  for(const round of value.shadow.rounds){const clean=sanitizeShadow({version:1,type:'round',value:round},value.asOf);
   if(!clean||JSON.stringify(clean.value)!==JSON.stringify(round))throw Error('dataset_integrity_failed');}
  for(const [kind,list]of [['research_plan',value.shadow.plans],['research_study',value.shadow.studies]])for(const record of list){const clean=sanitizeShadow({version:1,type:kind,value:record},value.asOf);

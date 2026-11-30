@@ -463,8 +463,10 @@ function marketFingerprint(observation, spot) {
 }
 function contractFingerprint(observation) {
   return JSON.stringify({roundKey:observation?.roundKey,sourceUrl:observation?.sourceUrl,
-    threshold:observation?.threshold,terms:canonicalTerms(observation?.terms)});
+    threshold:observation?.threshold,terms:orderedContractTerms(canonicalTerms(observation?.terms))});
 }
+function orderedContractTerms(value){return Array.isArray(value)?value.map(orderedContractTerms)
+  :value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,orderedContractTerms(value[key])])):value;}
 function canonicalTerms(value){if(!value)return value;const {displayThreshold,...terms}=value;return terms;}
 
 function researchEntryAllowed(entry,roundKey,{running=false,allowReported=false,now=Date.now()}={}) {

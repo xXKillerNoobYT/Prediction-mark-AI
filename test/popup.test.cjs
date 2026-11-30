@@ -1980,7 +1980,7 @@ async function b3StoredPanel(side){
     location:{origin:'https://robinhood.com',pathname:new URL(stored.sourceUrl).pathname},documentId:'b3-document',
     readPublic:()=>({enabled:true,observation:stored,spot:fixture.state.spot,collectorCommandId:1}),now:()=>fixture.now});
   const account=ticket.readAccount(1),snapshot={...privateFixture(fixture),...account,ticket:{verified:true,stage:'ENTRY'}},
-    book=await store.readBook({roundKey:stored.roundKey,contractFingerprint:PublicRecords.contractFingerprint(stored)});
+    book=structuredClone(await store.readBook({roundKey:stored.roundKey,contractFingerprint:PublicRecords.contractFingerprint(stored)}));
   assert.equal(snapshot.position.state,'unknown');assert.equal(snapshot.orders.state,'unknown');
   assert.equal(book.currentRound.contractFingerprint,snapshot.binding.contractFingerprint);
   const options={...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,executionBook:book,
