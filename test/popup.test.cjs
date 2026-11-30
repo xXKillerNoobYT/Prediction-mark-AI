@@ -304,6 +304,22 @@ async function harness(options = {}) {
 // #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
 
+test('workflow diagnostics show distinct actor failure on failed Start and later status refresh without authorizing actions',async()=>{
+  const diagnostic={operation:'start',sequence:4,stage:'native_pause',code:'owned_event_tab_changed',elapsedMs:12,
+    providerStop:'off',nativePause:'owned_event_tab_changed',pauseElapsedMs:5,clock:'valid'};
+  const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    workflowStatus:{state:'stopped',mode:'manual'},workflowStartResult:{state:'paused',reason:'stop_unconfirmed',stopPending:true,diagnostic}});
+  await f.click('workflowStart');
+  const text='Last Start check #4: native pause [owned_event_tab_changed] (12 ms). Stop replies: provider off, native owned event tab changed.';
+  assert.equal(f.elements.get('workflowHelp').textContent,text);assert.ok(f.elements.get('workflowControlResult').textContent.endsWith(text));
+  f.render();await f.flush();f.render();assert.equal(f.elements.get('workflowHelp').textContent,text);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
+  assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);assert.equal(f.elements.get('workflowStop').disabled,false);
+  f.updateWorkflow({diagnostic:{...diagnostic,code:'PRIVATE_CANARY'}});f.render();await f.flush();f.render();
+  assert.doesNotMatch(f.elements.get('workflowHelp').textContent,/PRIVATE_CANARY|Last Start check/);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+});
+
 test('Jev failure UI shows safe codes, failure time, retry deadline and count instead of Running',async()=>{
   for(const [code,recovery]of [['provider_authentication_required','manual'],['provider_payment_required','manual'],['archive_append_failed','manual'],
     ['provider_rate_limited','retry'],['provider_network_unavailable','cooldown'],['provider_response_invalid','retry']]){
@@ -2963,7 +2979,7 @@ test('S3 a real pending Stop reply preserves prior Auto identity and the selecte
   await f.click('workflowManual');await f.click('workflowCountdown');
   const preferences=JSON.stringify(f.state.workflowPreferences),before=f.changes.length;
   assert.equal(f.elements.get('workflowStart').textContent,'Start Manual');await f.click('workflowStart');
-  assert.equal(f.elements.get('workflowControlResult').textContent,'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]');
+  assert.equal(f.elements.get('workflowControlResult').textContent,'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed] Last Start check #1: native pause [native_pause_unconfirmed]. Stop replies: provider off, native native pause unconfirmed.');
   assert.equal(f.elements.get('workflowStatus').textContent,'paused · stop unconfirmed');
   assert.equal(workflow.status().mode,'auto');assert.equal(workflow.status().stopPending,true);assert.equal(workflow.status().deadline,null);
   assert.equal(JSON.stringify(f.state.workflowPreferences),preferences);assert.equal(f.changes.slice(before).some(v=>v.workflowPreferences),false);
