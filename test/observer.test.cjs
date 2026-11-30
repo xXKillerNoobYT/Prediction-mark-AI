@@ -10,6 +10,27 @@ const {sanitize,parseDecision,createServer} = require('../companion/server.cjs')
 function manualUiReport(now,index=1){return {version:1,view:`00000000-0000-4000-8000-${String(index).padStart(12,'0')}`,sequence:1,capturedAt:now,surface:'panel',
   buy:{YES:{hidden:false,disabled:false,blocker:null},NO:{hidden:false,disabled:true,blocker:'strength_below_entry_threshold'}},
   context:{bookPresent:true,bookTagged:true,bookReady:true,activeRun:true,nativeBindingPresent:true},privateStatus:'OFF'};}
+function manualUiReportV2(now,index=1){const value=manualUiReport(now,index);return {...value,version:2,
+  context:{...value.context,verification:{nativeFresh:true,bookFresh:true,bookSchema:true,bookRoundComplete:true,nativeMatchesPublic:true,bookMatchesNative:true}},
+  ticket:{state:'verified',reason:'none'}};}
+
+test('B2 context verification boundary preserves v1 and rejects partial or private v2 reports',()=>{
+  const P=require('../extension/public-records.js'),good=manualUiReportV2(1);
+  assert.deepEqual(P.sanitizeManualUiDiagnostic(good),good);assert.deepEqual(P.sanitizeManualUiDiagnostic(manualUiReport(1)),manualUiReport(1));
+  const absent=structuredClone(good);delete absent.context.verification;
+  for(const value of [absent,...[null,[],{}, {nativeFresh:true},{...good.context.verification,nativeFresh:'true'},
+    {...good.context.verification,privateIdentity:'PRIVATE'}].map(verification=>({...good,context:{...good.context,verification}})),
+    ...[null,[],{}, {state:'verified',reason:'PRIVATE'},{state:'verified',reason:'unknown'},{state:'unknown',reason:'none'},
+      {state:'unverified',reason:'none'},{state:'PRIVATE',reason:'unknown'},{state:'unknown',reason:'unknown',private:'PRIVATE'}].map(ticket=>({...good,ticket})),
+    {...good,version:1},{...good,extra:'PRIVATE'}])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
+  const allowed=['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force','unknown'];
+  for(const reason of allowed){const value={...good,ticket:{state:'unverified',reason}};assert.deepEqual(P.sanitizeManualUiDiagnostic(value),value);}
+  const max={...good,sequence:Number.MAX_SAFE_INTEGER,capturedAt:Number.MAX_SAFE_INTEGER,surface:'legacy-popup',privateStatus:'unknown',
+    buy:{YES:{hidden:false,disabled:true,blocker:'forecast_unavailable_or_changed'},NO:{hidden:false,disabled:true,blocker:'forecast_unavailable_or_changed'}},
+    context:Object.fromEntries(Object.keys(good.context).map(k=>[k,k==='verification'?Object.fromEntries(Object.keys(good.context.verification).map(k=>[k,false])):false])),
+    ticket:{state:'unverified',reason:'contracts_or_limit_price_label'}};
+  assert.deepEqual(P.sanitizeManualUiDiagnostic(max),max);assert.ok(Buffer.byteLength(JSON.stringify({manualUiDiagnostic:max}))<=1024);
+});
 
 test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves finite facts only',()=>{
   const P=require('../extension/public-records.js'),now=Date.parse('2026-11-14T23:34:00Z'),good=manualUiReport(now);
@@ -25,7 +46,8 @@ test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves fini
   assert.equal(P.manualUiBlocker('own_run_unavailable'),'own_run_unavailable');assert.equal(P.manualUiBlocker('PRIVATE_STRING'),'unrecognized_blocker');
 });
 
-test('B1 Manual UI diagnostic actual route is RAM only, ordered, age bounded and cannot issue collector controls',async t=>{
+for(const version of [1,2])test(`B1 Manual UI diagnostic v${version} actual route is RAM only, ordered, age bounded and cannot issue collector controls`,async t=>{
+  const reportAt=version===1?manualUiReport:manualUiReportV2;
   const vm=require('node:vm'),{createRequire}=require('node:module'),{Readable}=require('node:stream');
   const filename=require.resolve('../companion/server.cjs'),scopedRequire=createRequire(filename),folder=fs.mkdtempSync(path.join(os.tmpdir(),'manual-ui-diag-'));
   const logFile=path.join(folder,'public.jsonl');fs.writeFileSync(logFile,'');let now=Date.parse('2026-11-14T23:34:00Z'),stops=0,controls=0,network=0;
@@ -48,7 +70,7 @@ test('B1 Manual UI diagnostic actual route is RAM only, ordered, age bounded and
   t.after(()=>{for(const server of servers)server.emit('close');assert.ok(path.resolve(folder).startsWith(path.resolve(os.tmpdir())+path.sep));fs.rmSync(folder,{recursive:true,force:true});});
   const route=open(),post=body=>route('POST','/collector',body),snapshot=async()=>(await route('GET','/snapshot')).body;
   assert.deepEqual((await snapshot()).manualUiDiagnostics,{version:1,views:[]});
-  const first=manualUiReport(now);assert.equal((await post({manualUiDiagnostic:first})).code,200);
+  const first=reportAt(now);assert.equal((await post({manualUiDiagnostic:first})).code,200);
   let report=(await snapshot()).manualUiDiagnostics.views[0];assert.equal(report.receivedAt,now);assert.equal(report.stale,false);
   for(const body of [{manualUiDiagnostic:null},{manualUiDiagnostic:[]},{manualUiDiagnostic:first,active:false},
     {manualUiDiagnostic:first,diagnostics:{}},{manualUiDiagnostic:first,status:'burst'},
@@ -59,13 +81,13 @@ test('B1 Manual UI diagnostic actual route is RAM only, ordered, age bounded and
   assert.equal((await post({manualUiDiagnostic:{...first,buy:{YES:null,NO:null}}})).code,409);
   assert.equal((await post({manualUiDiagnostic:{...first,sequence:2,capturedAt:first.capturedAt-1}})).code,409);
   report=(await snapshot()).manualUiDiagnostics.views[0];assert.equal(report.receivedAt,first.capturedAt);
-  for(let index=2;index<=4;index++)assert.equal((await post({manualUiDiagnostic:manualUiReport(now,index)})).code,200);
-  assert.equal((await post({manualUiDiagnostic:manualUiReport(now,5)})).code,409);
+  for(let index=2;index<=4;index++)assert.equal((await post({manualUiDiagnostic:reportAt(now,index)})).code,200);
+  assert.equal((await post({manualUiDiagnostic:reportAt(now,5)})).code,409);
   now=first.capturedAt+4999;assert.equal((await snapshot()).manualUiDiagnostics.views.find(v=>v.view===first.view).stale,false);
   now++;assert.equal((await snapshot()).manualUiDiagnostics.views.find(v=>v.view===first.view).stale,true);
   assert.equal((await post({manualUiDiagnostic:{...first,sequence:2}})).code,409,'original capture is now5000ms old');
-  assert.equal((await post({manualUiDiagnostic:manualUiReport(now+1,5)})).code,409);
-  assert.equal((await post({manualUiDiagnostic:manualUiReport(now-4999,5)})).code,200,'only stale slot can be replaced');
+  assert.equal((await post({manualUiDiagnostic:reportAt(now+1,5)})).code,409);
+  assert.equal((await post({manualUiDiagnostic:reportAt(now-4999,5)})).code,200,'only stale slot can be replaced');
   assert.equal((await snapshot()).manualUiDiagnostics.views.length,4);
   for(const endpoint of ['/context','/export','/provider/status','/safety']){
     const value=await route('GET',endpoint);assert.doesNotMatch(JSON.stringify(value.body),/manualUiDiagnostic|00000000-0000-4000|bookPresent|PRIVATE/);
