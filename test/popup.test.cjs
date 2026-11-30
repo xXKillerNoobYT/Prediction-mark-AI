@@ -27,7 +27,9 @@ function observation() {
     pairs:[{side:'NO', threshold:'63,713.28', condition:'or above', bid:65, ask:66}]});
 }
 async function harness(options = {}) {
-  const html = fs.readFileSync(require.resolve('../extension/' + (options.settings ? 'settings.html' : options.panel ? 'sidepanel.html' : 'popup.html')), 'utf8');
+  const page=options.pageUrl?new URL(options.pageUrl).pathname.slice(1):options.settings?'settings.html':options.panel?'sidepanel.html':'popup.html';
+  assert.ok(['settings.html','sidepanel.html','popup.html'].includes(page));
+  const html = fs.readFileSync(require.resolve('../extension/' + page), 'utf8');
   const elements = new Map();
   for (const [, id] of html.matchAll(/id="([^"]+)"/g)) {
     elements.set(id, {value:id === 'interval' ? '5' : '', checked:false, disabled:false, textContent:'', handlers:{},style:{},attributes:{},
@@ -48,7 +50,7 @@ async function harness(options = {}) {
   }
   let now = options.now || Date.now();
   let mockProvider = {configured:false,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'not_connected',settings:{intervalSeconds:5},...options.providerStatus};
-  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[],researchReads=[],researchWrites=[],entryWrites=[];
+  const providerRequests = [], panelMessages = [], intervals = [], optionsOpened = [], snapshotReads=[],shadowReads=[],researchReads=[],researchWrites=[],entryWrites=[],windowCreates=[],providerReads=[];
   let budgetCalculations=0;
   const timeouts=new Map();let timeoutId=0;
   let modelTicks = 0;
@@ -76,7 +78,9 @@ async function harness(options = {}) {
         if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
-          return message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh();
+          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh());
+          if(message.type==='WORKFLOW_STATUS'&&options.workflowStatusGate)await options.workflowStatusGate.promise;
+          return value;
         }
         if(message.type==='RESEARCH_ENTRY_STATUS'){
           const epoch=entryEpoch,entry=structuredClone(options.entryStatus||{state:'none',hold:false});
@@ -129,6 +133,7 @@ async function harness(options = {}) {
           if(options.captureGate)await options.captureGate.promise;
           return {status:'received'};
         }
+        if(message.type==='privateTicket'&&options.privateHandler)return options.privateHandler(message);
         if(message.type==='privateTicket'&&options.privateSnapshot){
           const readSnapshot=message.event==='READ'?options.privateSnapshot:null;
           const readReply=message.event==='READ'?options.readReply:null;
@@ -152,7 +157,7 @@ async function harness(options = {}) {
         }
         return {status:'requested'};
       }},
-    windows:{async create(){return {id:1};}},
+    windows:{async create(value){windowCreates.push(value);return {id:windowCreates.length};}},
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
       async set(values) {
@@ -212,9 +217,11 @@ async function harness(options = {}) {
       return new Response(JSON.stringify({status:'received'}));
     }
     if (url.endsWith('/provider/status')) {
+      providerReads.push(now);
       if(options.offlineProvider)throw Error('fixture offline');
+      const value=options.readProvider?await options.readProvider():null;
       if(options.providerStatusGate)await options.providerStatusGate.promise;
-      return new Response(JSON.stringify(mockProvider));
+      return new Response(JSON.stringify(value||mockProvider));
     }
     if (url.endsWith('/entry')) {
       if(config.method==='POST'){
@@ -276,7 +283,7 @@ async function harness(options = {}) {
         assert.equal(tag, 'a');
         return {click() { downloads.push({name:this.download, blob:blobs.get(this.href)}); }, remove() {}};
       },
-      body:{dataset:{surface:options.settings?'settings':options.panel?'panel':'popup'},appendChild() {}},
+      body:{dataset:{surface:html.match(/<body\b[^>]*data-surface="([^"]+)"/)?.[1]},appendChild() {}},
     },
     URL:{createObjectURL(blob) { const key = 'blob:offline-' + blobs.size; blobs.set(key, blob); return key; },
       revokeObjectURL(key) { blobs.delete(key); }},
@@ -285,9 +292,10 @@ async function harness(options = {}) {
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'), 'utf8'), context);
   await flush();
-  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,researchReads,researchWrites,entryWrites,
+  return {html, elements, state, changes, created, commands, downloads, flush,providerRequests,panelMessages,optionsOpened,intervals,snapshotReads,shadowReads,researchReads,researchWrites,entryWrites,windowCreates,providerReads,
     budgetCalculations:()=>budgetCalculations,updateResearch(value){options.researchStatus=value;},
     modelTicks:()=>modelTicks,setNow(value){now=value;},render(){intervals[0]?.();},
+    setVisibility(value){context.document.visibilityState=value;},
     updateAutomatic(value){automaticStatus={...automaticStatus,...value};},
     updateWorkflow(value){workflowStatus={...workflowStatus,...value};},
     updateProvider(value){mockProvider={...mockProvider,...value};},
@@ -303,6 +311,190 @@ async function harness(options = {}) {
 
 // #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
+
+for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{
+  const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const options={...fixture,proposals:true,privateSnapshot:snapshot,executionBook:book};
+  const sidebar=await harness({...options,panel:true});
+  await sidebar.click('openCompact');
+  const opened=sidebar.windowCreates[0];
+  assert.equal(opened.type,'popup');assert.equal(opened.width,430);assert.equal(opened.height,700);
+  const compact=await harness({...options,pageUrl:opened.url}),id=side.toLowerCase()+'SelectBUY';
+  assert.equal(compact.elements.get(id).disabled,true,'opening alone has no verified private snapshot');
+  for(const view of [sidebar,compact]){view.render();await view.flush();view.render();await view.flush();}
+  assert.equal(sidebar.elements.get(id).disabled,false,'existing sidebar positive control');
+  assert.equal(compact.elements.get(id).disabled,false,'opened document must refresh and enable the qualifying button');
+  assert.ok(compact.snapshotReads.length>=2);assert.ok(compact.providerReads.length>=2);
+  assert.ok(compact.panelMessages.some(m=>m.event==='READ'));
+  for(const view of [sidebar,compact])assertPassivePanel(view);
+});
+
+async function compactMirror(side='YES'){
+  const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  fixture.state.workflowPreferences={mode:'manual',cycleLimit:5,countdownCycles:5};
+  snapshot.position={state:'unknown'};snapshot.orders={state:'unknown'};
+  const provider={...fixture.providerStatus,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,
+    settings:{intervalSeconds:30,screenshotEnabled:false},safety:{ready:true,state:'healthy'},
+    analysisSession:{phase:'active',anchorStart:'2026-11-14T23:30:00.000Z',deadline:'2026-11-15T00:45:00.000Z',limit:5}};
+  const controls=[],attempts=[],reads=[],views=[];let pauseReady=true,nativeEpoch=0,review=null;
+  const {create,defaults}=require('../extension/workflow-session.js');
+  const workflow=create({now:()=>fixture.now,ensureObservations:async()=>{},readProvider:async()=>structuredClone(provider),
+    configureProvider:async settings=>{provider.settings=settings;},
+    controlProvider:async command=>{controls.push(command);Object.assign(provider,{running:command.action==='start',state:command.action==='start'?'running':'configured_stopped'});return structuredClone(provider);},
+    pauseActions:async()=>{nativeEpoch++;review=null;return pauseReady;},
+    automatic:{status:()=>({state:'disarmed',recoveryPending:false}),disarm:()=>{}}});
+  assert.equal((await workflow.start({mode:'manual',cycleLimit:5,limits:{...defaults}})).state,'running');
+  const initialControls=controls.length;
+  async function open(pageUrl='chrome-extension://fixture/sidepanel.html'){
+    const viewId=views.length;
+    const options={...fixture,proposals:true,executionBook:book,workflowSession:workflow,readProvider:async()=>structuredClone(provider),pageUrl};
+    options.privateHandler=async message=>{
+      attempts.push({view:viewId,event:message.event,workflow:workflow.status().state});
+      if(message.event==='READ'){
+        const value={snapshot:structuredClone(snapshot),executionBook:structuredClone(book),order:{kind:'IDLE'},status:{kind:'PAUSED'}};
+        const read={pending:true};reads.push(read);
+        try{if(options.readGate)await options.readGate.promise;return value;}finally{read.pending=false;}
+      }
+      if(message.event==='PAUSE'){nativeEpoch++;review=null;return {order:{kind:'PAUSED'},status:{kind:'PAUSED'}};}
+      if(workflow.status().state!=='running'||workflow.status().stopPending||book.state!=='ready')return {order:{kind:'PAUSED',reason:'shared_authority_rejected'},status:{kind:'PAUSED'}};
+      if(message.event==='PREPARE'){
+        review={id:'mirror-review',action:'BUY',side:message.proposal.side,quantity:message.proposal.quantity,
+          limitCents:message.proposal.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',expiration:'2026-11-14T23:44:00Z',binding:snapshot.binding};
+        options.reviewEpoch=nativeEpoch;return {order:{kind:'REVIEW_READY',review},snapshot:structuredClone(snapshot),executionBook:structuredClone(book)};
+      }
+      if(message.event==='COMMIT'&&review&&message.reviewId===review.id&&options.reviewEpoch===nativeEpoch){
+        review=null;return {order:{kind:'PENDING',reason:'order_pending'},snapshot:structuredClone(snapshot),executionBook:structuredClone(book)};
+      }
+      return {order:{kind:'PAUSED',reason:'shared_authority_rejected'},status:{kind:'PAUSED'}};
+    };
+    const view=await harness(options);view.options=options;views.push(view);return view;
+  }
+  const sidebar=await open();await sidebar.click('openCompact');const compact=await open(sidebar.windowCreates[0].url);
+  const tick=async(...targets)=>{for(const view of targets)view.render();for(const view of targets)await view.flush();for(const view of targets)view.render();for(const view of targets)await view.flush();};
+  return {fixture,snapshot,book,provider,workflow,controls,initialControls,attempts,reads,views,sidebar,compact,open,tick,setPauseReady(value){pauseReady=value;}};
+}
+
+test('B2 both views receive backend-only forecasts and a valid current forecast survives the next request',async()=>{
+  const s=await compactMirror(),{sidebar,compact}=s;await s.tick(sidebar,compact);
+  for(const view of [sidebar,compact]){assert.equal(view.elements.get('yesSelectBUY').disabled,false);assert.match(view.elements.get('forecastDetails').textContent,/advisory strength 8\/10/);}
+  Object.assign(s.provider.lastForecast,{strength:3,probabilityYes:.8});
+  await s.tick(sidebar,compact);
+  for(const view of [sidebar,compact]){
+    assert.match(view.elements.get('forecastDetails').textContent,/advisory strength 3\/10/);
+    assert.match(view.elements.get('yesSignalMath').textContent,/\+31\.00¢ per contract/);
+    assert.equal(view.elements.get('yesSelectBUY').disabled,false);
+  }
+  s.provider.requestInFlight=true;await s.tick(sidebar,compact);
+  for(const view of [sidebar,compact])assert.equal(view.elements.get('yesSelectBUY').disabled,false);
+  assert.equal(s.controls.length,s.initialControls);assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  for(const view of [sidebar,compact]){assertPassivePanel(view);assert.equal(view.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM','panelTick','captureFallback'].includes(m.type)),false);}
+  const before=s.attempts.length;await compact.click('yesSelectBUY');
+  assert.deepEqual(s.attempts.slice(before).map(m=>m.event),['PAUSE','READ','PREPARE','COMMIT']);
+  assert.match(compact.elements.get('manualOrderStatus').textContent,/PENDING.*order pending/);
+  assert.equal(s.workflow.status().automatic.state,'disarmed');
+});
+
+test('B2 canonical views retain expired, changed-market, stale-source and unknown-account blockers',async()=>{
+  for(const blocked of ['expired','market','source','private','own']){
+    const s=await compactMirror();await s.tick(s.sidebar,s.compact);
+    assert.equal(s.compact.elements.get('yesSelectBUY').disabled,false,blocked+' positive');
+    if(blocked==='expired')s.provider.lastForecast.expiresAt=new Date(s.fixture.now-1).toISOString();
+    if(blocked==='market')s.provider.lastForecast.roundKey='different-quarter';
+    if(blocked==='source')for(const view of s.views)await view.setStorage({spot:{...s.fixture.state.spot,sourceStatus:'stale'}});
+    if(blocked==='private'){Object.assign(s.book,{state:'unsupported-fixture'});}
+    if(blocked==='own'){Object.assign(s.book,{state:'blocked',reason:'own_submission_unresolved'});s.book.currentRound.ownOrders={state:'unknown'};}
+    await s.tick(s.sidebar,s.compact);
+    for(const view of s.views){
+      assert.equal(view.elements.get('yesSelectBUY').disabled,true,blocked);
+      assert.match(view.elements.get('yesFillState').textContent,/blocked/i);
+      await view.click('yesSelectBUY');await view.click('submitManualOrder');
+    }
+    assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false,blocked);
+  }
+});
+
+test('B2 visible views coalesce private reads while hidden and Settings views remain passive',async()=>{
+  const s=await compactMirror();await s.tick(s.sidebar,s.compact);
+  const gate=deferred();s.sidebar.options.readGate=gate;s.compact.options.readGate=gate;
+  const before=s.reads.length;await s.tick(s.sidebar,s.compact);
+  assert.equal(s.reads.filter(r=>r.pending).length,2);
+  const publicBefore=s.sidebar.snapshotReads.length+s.compact.snapshotReads.length;
+  await s.tick(s.sidebar,s.compact);assert.equal(s.reads.length-before,2);
+  assert.ok(s.sidebar.snapshotReads.length+s.compact.snapshotReads.length>publicBefore);
+  s.compact.setVisibility('hidden');const hidden=[s.compact.snapshotReads.length,s.compact.providerReads.length,s.compact.panelMessages.length];
+  await s.tick(s.sidebar,s.compact);assert.deepEqual([s.compact.snapshotReads.length,s.compact.providerReads.length,s.compact.panelMessages.length],hidden);
+  gate.resolve();await s.sidebar.flush();await s.compact.flush();
+  s.sidebar.options.readGate=null;s.compact.options.readGate=null;
+  const settings=await s.open('chrome-extension://fixture/settings.html'),settingsBefore=settings.providerReads.length;
+  await s.tick(settings);assert.ok(settings.providerReads.length>settingsBefore);
+  assert.equal(settings.panelMessages.some(m=>m.type==='privateTicket'||m.type==='captureFallback'),false);
+  assert.equal(s.workflow.status().state,'running');assert.equal(s.controls.length,s.initialControls);
+  assert.equal(s.attempts.some(m=>['PREPARE','COMMIT','UPDATE'].includes(m.event)),false);
+});
+
+for(const stopView of ['sidebar','compact'])test(`B2 Stop in ${stopView} survives late private replies once the other view knows Stop`,async()=>{
+  const s=await compactMirror(),actor=s[stopView],other=s[stopView==='sidebar'?'compact':'sidebar'];await s.tick(actor,other);
+  const gate=deferred();other.options.readGate=gate;await s.tick(other);
+  const oldStatus=deferred(),oldProvider=deferred();actor.options.workflowStatusGate=oldStatus;actor.options.providerStatusGate=oldProvider;
+  actor.render();await actor.flush();
+  assert.equal(other.elements.get('yesSelectBUY').disabled,false);
+  await actor.click('workflowStop');assert.equal(s.workflow.status().reason,'user_stopped');
+  await s.tick(other);assert.match(other.elements.get('workflowStatus').textContent,/stopped.*user stopped/i);
+  assert.equal(other.elements.get('yesSelectBUY').disabled,true);
+  const before=s.attempts.length;gate.resolve();oldStatus.resolve();oldProvider.resolve();await other.flush();await actor.flush();
+  actor.options.workflowStatusGate=null;actor.options.providerStatusGate=null;await s.tick(actor,other);
+  for(const view of [actor,other]){assert.equal(view.elements.get('yesSelectBUY').disabled,true);await view.click('yesSelectBUY');await view.click('submitManualOrder');}
+  assert.equal(s.attempts.slice(before).some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  assert.equal(s.controls.filter(c=>c.action==='start').length,1);
+  other.options.readGate=null;
+  await actor.click('workflowStart');assert.equal(s.workflow.status().state,'running');await s.tick(actor,other);
+  assert.equal(actor.elements.get('yesSelectBUY').disabled,false,'explicit accepted Start restores its own authority');
+  assert.equal(s.workflow.status().automatic.state,'disarmed');
+});
+
+test('B2 unconfirmed Stop and unresolved own submissions remain closed in a newly opened view',async()=>{
+  const s=await compactMirror();await s.tick(s.sidebar,s.compact);s.setPauseReady(false);
+  await s.sidebar.click('workflowStop');assert.equal(s.workflow.status().stopPending,true);
+  assert.deepEqual(['running','requestInFlight','analysisResumePending','forecastRefreshPending'].map(k=>s.provider[k]),[false,false,false,false]);
+  const third=await s.open(s.sidebar.windowCreates[0].url);await s.tick(...s.views);
+  for(const view of s.views){assert.match(view.elements.get('workflowStatus').textContent,/stop unconfirmed/);assert.equal(view.elements.get('yesSelectBUY').disabled,true);await view.click('yesSelectBUY');}
+  assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  s.setPauseReady(true);await third.click('workflowStop');assert.equal(s.workflow.status().reason,'user_stopped');
+  Object.assign(s.book,{state:'blocked',reason:'own_submission_unresolved'});s.book.currentRound.ownOrders={state:'unknown'};
+  await third.click('workflowStart');await s.tick(...s.views);
+  for(const view of s.views)assert.equal(view.elements.get('yesSelectBUY').disabled,true);
+  assert.equal(s.book.reason,'own_submission_unresolved');assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('B2 a click during cross-window propagation is recorded and rejected by shared stopped authority',async t=>{
+  const s=await compactMirror();await s.tick(s.sidebar,s.compact);
+  const statusGate=deferred(),providerGate=deferred();s.compact.options.workflowStatusGate=statusGate;s.compact.options.providerStatusGate=providerGate;
+  s.compact.render();await s.compact.flush();await s.sidebar.click('workflowStop');
+  assert.equal(s.workflow.status().reason,'user_stopped');
+  assert.equal(s.compact.elements.get('yesSelectBUY').disabled,false,'the other view has not yet received Stop');
+  const before=s.attempts.length;await s.compact.click('yesSelectBUY');
+  const attempted=s.attempts.slice(before);
+  t.diagnostic(JSON.stringify({case:'ordinary propagation lag before Stop is known',attempted}));
+  assert.deepEqual(attempted.map(m=>m.event),['PAUSE','READ','PREPARE']);
+  assert.equal(attempted.at(-1).workflow,'stopped');
+  assert.match(s.compact.elements.get('manualOrderStatus').textContent,/PAUSED.*shared authority rejected/);
+  assert.equal(attempted.some(m=>m.event==='COMMIT'),false);
+  statusGate.resolve();providerGate.resolve();await s.compact.flush();s.compact.options.workflowStatusGate=null;s.compact.options.providerStatusGate=null;
+  await s.tick(s.compact);assert.equal(s.compact.elements.get('yesSelectBUY').disabled,true);
+  assert.match(s.compact.elements.get('workflowStatus').textContent,/stopped.*user stopped/i);
+});
+
+test('B2 a local Jev Stop latch and prepared-review authority do not copy from another view',async()=>{
+  const s=await compactMirror();await s.tick(s.sidebar,s.compact);
+  await s.sidebar.click('toggleJev');assert.equal(s.workflow.status().reason,'user_stopped');await s.tick(s.sidebar,s.compact);
+  await s.compact.click('workflowStart');assert.equal(s.workflow.status().state,'running');await s.tick(s.sidebar,s.compact);
+  assert.equal(s.compact.elements.get('yesSelectBUY').disabled,false);
+  assert.equal(s.sidebar.elements.get('yesSelectBUY').disabled,true,'another view cannot clear the local explicit Stop latch');
+  assert.equal(s.sidebar.elements.get('submitManualOrder').disabled,true);assert.equal(s.compact.elements.get('submitManualOrder').disabled,true);
+  const before=s.attempts.length;await s.sidebar.click('yesSelectBUY');await s.sidebar.click('submitManualOrder');
+  assert.equal(s.attempts.slice(before).some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);
+  assert.equal(s.workflow.status().automatic.state,'disarmed');
+});
 
 test('workflow diagnostics show distinct actor failure on failed Start and later status refresh without authorizing actions',async()=>{
   const diagnostic={operation:'start',sequence:4,stage:'native_pause',code:'owned_event_tab_changed',elapsedMs:12,
