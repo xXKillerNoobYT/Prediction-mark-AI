@@ -77,7 +77,7 @@ function startupBridge(f,{stored={},beforePost=()=>{},afterReply=()=>{}}={}){
 }
 test.before(()=>{
   assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
-  tempParent=fs.realpathSync(os.tmpdir());temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
+  fs.mkdirSync(artifacts,{recursive:true});tempParent=fs.realpathSync(path.dirname(artifacts));temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);
   nodeBinary=path.join(temp,'PMAIStartupFixtureNode.exe');fs.copyFileSync(process.execPath,nodeBinary);assert.equal(HASH(fs.readFileSync(nodeBinary)),HASH(fs.readFileSync(process.execPath)));
   sid=powershell('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value');assert.match(sid,/^S-1-/);
   assert.ok(PWSH);assert.ok(Number(powershell('$PSVersionTable.PSVersion.Major'))>=7);
@@ -85,6 +85,15 @@ test.before(()=>{
   fs.writeFileSync(path.join(artifacts,'compiled-host.txt'),(built.stdout||'')+(built.stderr||''));assert.equal(built.status,0);assert.match(built.stdout,/HOST_BUILD_READY/);
 });
 test.after(async()=>{for(const child of [...clients]){child.stdin.end();if(child.exitCode===null)child.kill();if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('owned synthetic host did not exit')),5000).unref())]);}assert.equal(clients.size,0);for(const f of fixtures)await f.cleanup();await new Promise(resolve=>setTimeout(resolve,200));if(temp){try{safeRemove();}catch{throw Error('synthetic native fixture cleanup failed');}}});
+test('synthetic native fixtures ignore unavailable service-profile paths',()=>{
+  const keys=['TEMP','TMP','USERPROFILE','LOCALAPPDATA'],previous=Object.fromEntries(keys.map(key=>[key,process.env[key]])),unavailable='Z:\\Windows\\ServiceProfiles\\NetworkService\\AppData\\Local\\Temp\\pmai-unavailable';
+  try{
+    for(const key of keys)process.env[key]=path.win32.join(unavailable,key);
+    assert.equal(fs.existsSync(os.tmpdir()),false);
+    assert.equal(tempParent,fs.realpathSync(path.dirname(artifacts)));
+    assert.ok(temp.startsWith(tempParent+path.sep));
+  }finally{for(const key of keys){if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];}}
+});
 test('native host exact source allowlist matches actual companion bootstrap identity',()=>{
   const text=fs.readFileSync(path.join(ROOT,'native/CompanionHost.cs'),'utf8'),block=/string\[\] SourceFiles = \{([\s\S]*?)\};/.exec(text)[1];
   const declared=[...block.matchAll(/"([a-zA-Z0-9_./-]+)"/g)].map(m=>m[1]).sort();assert.deepEqual(declared,SOURCE);assert.ok(SOURCE.includes('extension/companion-startup.js'));
