@@ -8,6 +8,35 @@ const artifacts=path.join(ROOT,'.test-artifacts/S1-native-host-tests');
 const PWSH=execFileSync('where.exe',['pwsh'],{encoding:'utf8',windowsHide:true}).trim().split(/\r?\n/).find(file=>fs.existsSync(file));
 const psQuote=value=>"'"+value.replaceAll("'","''")+"'";
 function powershell(script){return execFileSync(PWSH,['-NoProfile','-NonInteractive','-Command',script],{encoding:'utf8',windowsHide:true,timeout:30000,maxBuffer:1024*1024}).trim();}
+function frameworkTempParent(value){
+  try{
+    const shell=path.join(process.env.WINDIR||'','System32/WindowsPowerShell/v1.0/powershell.exe');if(!path.isAbsolute(shell)||!fs.existsSync(shell))return null;
+    const script=`
+$ErrorActionPreference='Stop';[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+try{
+ if($PSVersionTable.PSEdition-ne'Desktop'-or$PSVersionTable.PSVersion.Major-ne5){throw 'unavailable'}
+ $value=[Console]::In.ReadToEnd()|ConvertFrom-Json
+ if($value-isnot[string]-or-not[IO.Path]::IsPathRooted($value)-or$value.StartsWith(([string][char]92+[char]92))-or$value.IndexOf([char]34)-ge0){throw 'unavailable'}
+ $full=[IO.Path]::GetFullPath($value).TrimEnd([IO.Path]::DirectorySeparatorChar)
+ if(-not[string]::Equals([IO.Path]::GetFullPath($full).TrimEnd([IO.Path]::DirectorySeparatorChar),$full,[StringComparison]::OrdinalIgnoreCase)){throw 'unavailable'}
+ $current=$full;$complete=$false
+ for($depth=0;$depth-lt64;$depth++){if([string]::IsNullOrEmpty($current)){$complete=$true;break};if(-not[IO.Directory]::Exists($current)-or([IO.File]::GetAttributes($current)-band[IO.FileAttributes]::ReparsePoint)-ne0){throw 'unavailable'};$current=[IO.Path]::GetDirectoryName($current)}
+ if(-not$complete){throw 'unavailable'}
+ [ordered]@{parent=$full;plain=$true}|ConvertTo-Json -Compress
+}catch{[ordered]@{parent=$null;plain=$false}|ConvertTo-Json -Compress}`;
+    const result=spawnSync(shell,['-NoProfile','-NonInteractive','-Command',script],{input:JSON.stringify(value),encoding:'utf8',stdio:['pipe','pipe','pipe'],windowsHide:true,timeout:10000,maxBuffer:8192});
+    if(result.status!==0||result.error||result.stderr||typeof result.stdout!=='string'||Buffer.byteLength(result.stdout)>8192)return null;
+    const parsed=JSON.parse(result.stdout);return parsed&&Object.keys(parsed).sort().join(',')==='parent,plain'&&parsed.plain===true&&typeof parsed.parent==='string'?parsed.parent:null;
+  }catch{return null;}
+}
+function fixtureTempParent(value,{normalize=frameworkTempParent,identity=target=>fs.statSync(target,{bigint:true}),realpath=target=>fs.realpathSync(target)}={}){
+  try{
+    const valid=target=>typeof target==='string'&&target.length>3&&target.length<=32767&&path.isAbsolute(target)&&!target.startsWith('\\\\')&&!target.includes('"');
+    assert.ok(valid(value));const before=identity(value),candidate=normalize(value);assert.ok(valid(candidate));assert.equal(path.parse(value).root.toLowerCase(),path.parse(candidate).root.toLowerCase());
+    const same=other=>before.isDirectory()&&other.isDirectory()&&typeof before.dev==='bigint'&&typeof before.ino==='bigint'&&before.dev>=0n&&before.ino>0n&&before.dev===other.dev&&before.ino===other.ino;
+    assert.ok(same(identity(candidate)));assert.equal(realpath(candidate),candidate);assert.ok(same(identity(value)));return candidate;
+  }catch{throw Error('FIXTURE_TEMP_PARENT_UNVERIFIED');}
+}
 let temp,tempParent,sid,nodeBinary,serial=0;const clients=new Set(),fixtures=new Set();
 function ownedTree(target){const absolute=path.resolve(target),real=fs.realpathSync(target);assert.equal(path.dirname(temp),tempParent);assert.ok(path.basename(temp).startsWith('pmai-native-host-'));assert.equal(fs.realpathSync(temp),temp);assert.equal(fs.lstatSync(temp).isSymbolicLink(),false);assert.ok(absolute===temp||absolute.startsWith(temp+path.sep));assert.equal(real,absolute);assert.equal(fs.lstatSync(target).isSymbolicLink(),false);return absolute;}
 function safeRemove(){const base=ownedTree(temp);const visit=folder=>{for(const entry of fs.readdirSync(folder,{withFileTypes:true})){const file=path.join(folder,entry.name);ownedTree(file);const stat=fs.lstatSync(file);assert.equal(stat.isSymbolicLink(),false);if(stat.isDirectory())visit(file);else assert.equal(stat.nlink,1);}};visit(base);fs.rmSync(base,{recursive:true,force:false,maxRetries:5,retryDelay:100});}
@@ -161,7 +190,7 @@ function startupBridge(f,{stored={},beforePost=()=>{},afterReply=()=>{}}={}){
 }
 test.before(()=>{
   assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
-  tempParent=fs.realpathSync(os.tmpdir());temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
+  tempParent=fixtureTempParent(fs.realpathSync(os.tmpdir()));temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
   nodeBinary=path.join(temp,'PMAIStartupFixtureNode.exe');fs.copyFileSync(process.execPath,nodeBinary);assert.equal(HASH(fs.readFileSync(nodeBinary)),HASH(fs.readFileSync(process.execPath)));
   sid=powershell('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value');assert.match(sid,/^S-1-/);
   assert.ok(PWSH);assert.ok(Number(powershell('$PSVersionTable.PSVersion.Major'))>=7);
@@ -172,6 +201,29 @@ test.after(async()=>{for(const child of [...clients]){child.stdin.end();if(child
 test('native host exact source allowlist matches actual companion bootstrap identity',()=>{
   const text=fs.readFileSync(path.join(ROOT,'native/CompanionHost.cs'),'utf8'),block=/string\[\] SourceFiles = \{([\s\S]*?)\};/.exec(text)[1];
   const declared=[...block.matchAll(/"([a-zA-Z0-9_./-]+)"/g)].map(m=>m[1]).sort();assert.deepEqual(declared,SOURCE);assert.ok(SOURCE.includes('extension/companion-startup.js'));
+});
+test('fixture temp parent closes changed identity and unavailable normalization without fallback',()=>{
+  const directory=(dev=1n,ino=2n,isDirectory=true)=>({dev,ino,isDirectory:()=>isDirectory}),value=path.join(temp,'parent'),candidate=path.join(value,'.');
+  const original=directory(),options={normalize:()=>value,identity:()=>original,realpath:()=>value};
+  assert.ok(fixtureTempParent(candidate,options)===value);assert.ok(fixtureTempParent(value,options)===value);
+  for(const invalid of [null,{},'', 'relative', '\\\\server\\share',value+'"'])assert.throws(()=>fixtureTempParent(invalid,options),/^Error: FIXTURE_TEMP_PARENT_UNVERIFIED$/);
+  for(const normalize of [()=>null,()=>'',()=>({parent:value}),()=>value+'"',()=>{throw Error('PATH_CANARY_NOT_REAL');}])assert.throws(()=>fixtureTempParent(value,{...options,normalize}),error=>error.message==='FIXTURE_TEMP_PARENT_UNVERIFIED'&&!String(error).includes('CANARY'));
+  for(const changed of [directory(1n,3n),directory(2n,2n),directory(-1n,2n),directory(1n,0n),directory(1n,2n,false),directory(1,2)]){let reads=0;assert.throws(()=>fixtureTempParent(value,{...options,identity:()=>++reads===1?original:changed}),/^Error: FIXTURE_TEMP_PARENT_UNVERIFIED$/);}
+  assert.ok(fixtureTempParent(value,{...options,identity:()=>directory(0n,2n)})===value);assert.throws(()=>fixtureTempParent(value,{...options,normalize:()=>path.parse(value).root[0].toLowerCase()==='z'?'Y:\\other':'Z:\\other'}),/^Error: FIXTURE_TEMP_PARENT_UNVERIFIED$/);
+  let reads=0;assert.throws(()=>fixtureTempParent(value,{...options,identity:()=>++reads<3?original:directory(1n,3n)}),/^Error: FIXTURE_TEMP_PARENT_UNVERIFIED$/);
+  assert.throws(()=>fixtureTempParent(value,{...options,realpath:()=>path.join(temp,'other')}),/^Error: FIXTURE_TEMP_PARENT_UNVERIFIED$/);
+});
+test('fixture temp parent uses the same existing directory with Framework normalization and rejects linked ancestry',async()=>{
+  const f=await fixture(),alias=f.host+path.sep+'.',link=path.join(f.repo,'parent-link');let linked=false;
+  try{
+    assert.ok(alias!==f.host);assert.ok(fixtureTempParent(alias)===f.host);assert.ok(fixtureTempParent(f.host)===f.host);assert.deepEqual(f.starts(),[]);
+    const shell=path.join(process.env.WINDIR,'System32/WindowsPowerShell/v1.0/powershell.exe');
+    const script=`$ErrorActionPreference='Stop';[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);$p=[Console]::In.ReadToEnd()|ConvertFrom-Json;$a=[Reflection.Assembly]::LoadFile($p.binary);$m=$a.GetType('CompanionHost').GetMethod('Canonical',[Reflection.BindingFlags]'NonPublic,Static');$codes=@(foreach($value in @($p.alias,$p.canonical)){try{$null=$m.Invoke($null,@([string]$value));'pass'}catch{$e=$_.Exception;while($e.InnerException){$e=$e.InnerException};$field=$e.GetType().GetField('Code',[Reflection.BindingFlags]'Instance,Public,NonPublic');if($field-and$field.GetValue($e)-ceq'HOST_CONFIG_UNVERIFIED'){'host_config_unverified'}else{'unavailable'}}});ConvertTo-Json -Compress -InputObject $codes`;
+    const result=spawnSync(shell,['-NoProfile','-NonInteractive','-Command',script],{input:JSON.stringify({binary:path.join(f.host,'CompanionHost.exe'),alias,canonical:f.host}),encoding:'utf8',stdio:['pipe','pipe','pipe'],windowsHide:true,timeout:10000,maxBuffer:8192});
+    assert.equal(result.status,0,'synthetic Framework normalization control unavailable');assert.ok(result.stderr==='','synthetic Framework normalization control returned stderr');let outcomes;try{outcomes=JSON.parse(result.stdout);}catch{throw Error('synthetic Framework normalization control unavailable');}assert.ok(Array.isArray(outcomes)&&outcomes.length===2&&outcomes.every(value=>['pass','host_config_unverified','unavailable'].includes(value)),'synthetic Framework normalization control unavailable');assert.deepEqual(outcomes,['host_config_unverified','pass']);
+    fs.symlinkSync(f.host,link,'junction');linked=true;assert.equal(frameworkTempParent(link),null);assert.throws(()=>fixtureTempParent(link),/^Error: FIXTURE_TEMP_PARENT_UNVERIFIED$/);
+    assert.equal(frameworkTempParent('relative'),null);assert.equal(frameworkTempParent('\\\\server\\share'),null);assert.equal(frameworkTempParent(f.host+'"'),null);assert.equal(frameworkTempParent(path.join(f.repo,'missing')),null);
+  }finally{if(linked){assert.equal(fs.lstatSync(link).isSymbolicLink(),true);fs.unlinkSync(link);}await f.cleanup();}
 });
 test('compiled cold handoff reports creation before a replacement host verifies the same stopped child',async()=>{
   const f=await fixture({delay:1500}),preflight=readFixtureDiagnostic(f);let c=client(f.host);
