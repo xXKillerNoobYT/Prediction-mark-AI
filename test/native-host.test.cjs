@@ -30,6 +30,25 @@ foreach($file in [IO.Directory]::GetFiles($folder)){Protect-FixtureItem $file $f
 const fixtureDiagnosticRoles=['host_directory','host_config','host_binary','synthetic_repo','synthetic_node',...SOURCE.map((_,i)=>'source_index'+i)];
 const fixtureDiagnosticFacts=['configExists','configSizeBound','keysExact','versionValid','extensionValid','ownerSidMatches','repoMatches','nodeMatches','portValid','sourceHashFormat','aggregateMatches'];
 const ownData=(value,key)=>value&&typeof value==='object'?Object.getOwnPropertyDescriptor(value,key)?.value:undefined;
+function canonicalDetail(raw,invocation){
+  const boolean=key=>typeof ownData(raw,key)==='boolean'?ownData(raw,key):null,stamp=ownData(raw,'at'),argc=ownData(raw,'argc'),arg=ownData(raw,'arg');
+  const result={at:typeof stamp==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(stamp)&&Number.isFinite(Date.parse(stamp))&&new Date(stamp).toISOString()===stamp?stamp:null,
+    method:boolean('method'),argc:Number.isInteger(argc)&&argc>=0&&argc<=3?argc:null,arg:['null','string','other','unavailable'].includes(arg)?arg:'unavailable',nonempty:boolean('nonempty'),same:boolean('same'),hostFailure:boolean('hostFailure'),code:ownData(raw,'code')===null?null:boolean('hostFailure')===true&&ownData(raw,'code')==='host_config_unverified'?'host_config_unverified':'unavailable',
+    rooted:boolean('rooted'),unc:boolean('unc'),quoted:boolean('quoted'),normalized:boolean('normalized'),selfReparse:boolean('selfReparse'),ancestorReparse:boolean('ancestorReparse'),scanComplete:boolean('scanComplete'),reason:'unavailable'};
+  if(result.method!==true||result.argc!==1||!['pass','host_config_unverified'].includes(invocation)
+    ||invocation==='host_config_unverified'&&(result.hostFailure!==true||result.code!=='host_config_unverified')
+    ||invocation==='pass'&&(result.hostFailure!==null||result.code!==null))return result;
+  if(invocation==='host_config_unverified'&&(result.arg==='null'||result.arg==='string'&&(result.nonempty===false||result.rooted===false||result.unc===true||result.quoted===true)))result.reason='input_rejected';
+  else if(result.arg==='string'&&result.nonempty===true&&result.same===true&&result.rooted===true&&result.unc===false&&result.quoted===false){
+    if(result.normalized===false&&invocation==='host_config_unverified')result.reason='normalization_mismatch';
+    else if(result.normalized===true&&result.scanComplete===true){
+      if(result.selfReparse===true&&invocation==='host_config_unverified')result.reason='reparse_self';
+      else if(result.selfReparse===false&&result.ancestorReparse===true&&invocation==='host_config_unverified')result.reason='reparse_ancestor';
+      else if(result.selfReparse===false&&result.ancestorReparse===false)result.reason='no_rejection_observed';
+    }
+  }
+  return result;
+}
 function fixtureDiagnostic(ordinal,before,after){
   const status=value=>['pass','host_config_unverified','unavailable'].includes(value)?value:'unavailable';
   const boolean=value=>typeof value==='boolean'?value:null;
@@ -43,8 +62,8 @@ function fixtureDiagnostic(ordinal,before,after){
         :i<3?[status(value(0)),boolean(value(1)),count(2)]:i===3?[status(value(0))]:[status(value(0)),boolean(value(1))];
     })};
   }
-  const pre=snapshot(before),post=snapshot(after),result={schema:'pmai-native-fixture-config/v1',syntheticOnly:true,diagnosticDoesNotAuthorize:true,case:'ordinary_cold_handoff',fixtureOrdinal:Number.isInteger(ordinal)&&ordinal>=1&&ordinal<=1000?ordinal:null,nativeActualContextObserved:false,truncated:false,
-    preflightAvailable:pre.available,readbackAvailable:post.available,facts:{preflight:pre.facts,readback:post.facts},rows:fixtureDiagnosticRoles.map((role,i)=>({role,preflight:pre.rows[i],readback:post.rows[i]}))};
+  const pre=snapshot(before),post=snapshot(after),left=canonicalDetail(ownData(before,'canonical'),pre.rows[0][0]),right=canonicalDetail(ownData(after,'canonical'),post.rows[0][0]),result={schema:'pmai-native-fixture-config/v1',syntheticOnly:true,diagnosticDoesNotAuthorize:true,case:'ordinary_cold_handoff',fixtureOrdinal:Number.isInteger(ordinal)&&ordinal>=1&&ordinal<=1000?ordinal:null,nativeActualContextObserved:false,truncated:false,
+    preflightAvailable:pre.available,readbackAvailable:post.available,facts:{preflight:pre.facts,readback:post.facts},rows:fixtureDiagnosticRoles.map((role,i)=>({role,preflight:pre.rows[i],readback:post.rows[i]})),canonical:Object.fromEntries(Object.keys(left).map(key=>[key,[left[key],right[key]]]))};
   if(result.rows.length>80||Buffer.byteLength(JSON.stringify(result))>8192)return {...result,truncated:true,preflightAvailable:false,readbackAvailable:false,facts:{preflight:snapshot(null).facts,readback:snapshot(null).facts},rows:[]};
   return result;
 }
@@ -57,20 +76,37 @@ function readFixtureDiagnostic(f){
     const script=`
 $ErrorActionPreference='Stop';[Console]::InputEncoding=[Text.UTF8Encoding]::new($false);[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $p=[Console]::In.ReadToEnd()|ConvertFrom-Json;$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$type=([Reflection.Assembly]::LoadFile($p.targets[2].file)).GetType('CompanionHost');$flags=[Reflection.BindingFlags]'NonPublic,Static';$canonical=$type.GetMethod('Canonical',$flags);$secure=$type.GetMethod('Secure',$flags)
-function Guard($Method,[object[]]$Arguments){try{$null=$Method.Invoke($null,$Arguments);return 'pass'}catch{$e=$_.Exception;while($e.InnerException){$e=$e.InnerException};$field=$e.GetType().GetField('Code',[Reflection.BindingFlags]'Instance,Public,NonPublic');if($field -and $field.GetValue($e)-ceq'HOST_CONFIG_UNVERIFIED'){return 'host_config_unverified'};return 'unavailable'}}
+$assembly=[Reflection.Assembly]::LoadFile($p.targets[2].file);$type=$assembly.GetType('CompanionHost');$failureType=$assembly.GetType('HostFailure');$flags=[Reflection.BindingFlags]'NonPublic,Static';$canonical=$type.GetMethod('Canonical',$flags);$secure=$type.GetMethod('Secure',$flags)
+function CanonicalDetail($Method,[ref]$InvocationArgs,[string]$Expected){
+ $Arguments=$InvocationArgs.Value
+ $d=[ordered]@{at=[DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");method=$null;argc=$(if($null-eq$Arguments){0}else{$Arguments.Length});arg='unavailable';nonempty=$null;same=$null;hostFailure=$null;code=$null;rooted=$null;unc=$null;quoted=$null;normalized=$null;selfReparse=$null;ancestorReparse=$null;scanComplete=$false}
+ try{$parameters=$Method.GetParameters();$d.method=($Method.DeclaringType-eq$type-and$Method.Module.Assembly-eq$assembly-and$Method.Name-ceq'Canonical'-and$Method.IsStatic-and$Method.ReturnType-eq[string]-and$parameters.Length-eq1-and$parameters[0].ParameterType-eq[string])}catch{$d.method=$false}
+ if($d.argc-ne1){return $d};$value=$Arguments[0];$d.arg=if($null-eq$value){'null'}elseif($value-is[string]){'string'}else{'other'}
+ if($d.arg-eq'null'){$d.nonempty=$false;$d.same=$false;$d.rooted=$false;return $d};if($d.arg-ne'string'){return $d}
+ $d.nonempty=($value.Length-gt0);$d.same=[string]::Equals($value,$Expected,[StringComparison]::Ordinal);$d.rooted=[IO.Path]::IsPathRooted($value);$d.unc=$value.StartsWith(([string][char]92+[char]92),[StringComparison]::Ordinal);$d.quoted=($value.IndexOf([char]34)-ge0)
+ if(-not$d.method-or-not$d.same-or-not$d.rooted-or$d.unc-or$d.quoted){return $d}
+ try{$full=[IO.Path]::GetFullPath($value).TrimEnd([IO.Path]::DirectorySeparatorChar);$d.normalized=[string]::Equals($full,$value.TrimEnd([IO.Path]::DirectorySeparatorChar),[StringComparison]::OrdinalIgnoreCase)}catch{return $d}
+ if(-not$d.normalized){return $d};$current=$full;$ancestorFound=$false
+ try{for($depth=0;$depth-lt64;$depth++){if([string]::IsNullOrEmpty($current)){$d.scanComplete=$true;$d.ancestorReparse=$ancestorFound;break};if(-not([IO.File]::Exists($current)-or[IO.Directory]::Exists($current))){break};$linked=(([IO.File]::GetAttributes($current)-band[IO.FileAttributes]::ReparsePoint)-ne0);if($depth-eq0){$d.selfReparse=$linked}elseif($linked){$ancestorFound=$true;$d.ancestorReparse=$true};$current=[IO.Path]::GetDirectoryName($current)}}catch{}
+ return $d
+}
+function Guard($Method,[object[]]$Arguments){
+ if($script:captureCanonical){try{$script:canonicalDetail=CanonicalDetail $Method ([ref]$Arguments) $script:expectedCanonical}catch{$script:canonicalDetail=$null}}
+ try{$null=$Method.Invoke($null,$Arguments);return 'pass'}catch{$e=$_.Exception;while($e.InnerException){$e=$e.InnerException};$field=$e.GetType().GetField('Code',[Reflection.BindingFlags]'Instance,Public,NonPublic');if($script:captureCanonical-and$script:canonicalDetail){try{$script:canonicalDetail.hostFailure=($e.GetType()-eq$failureType);$script:canonicalDetail.code=if($script:canonicalDetail.hostFailure-and$field-and$field.GetValue($e)-ceq'HOST_CONFIG_UNVERIFIED'){'host_config_unverified'}else{'unavailable'}}catch{$script:canonicalDetail.code='unavailable'}};if($field -and $field.GetValue($e)-ceq'HOST_CONFIG_UNVERIFIED'){return 'host_config_unverified'};return 'unavailable'}
+}
 function HashFile([string]$File){try{$h=[Security.Cryptography.SHA256]::Create();try{return [BitConverter]::ToString($h.ComputeHash([IO.File]::ReadAllBytes($File))).Replace('-','').ToLowerInvariant()}finally{$h.Dispose()}}catch{return $null}}
 $facts=[ordered]@{configExists=[IO.File]::Exists($p.targets[1].file);configSizeBound=$null;keysExact=$null;versionValid=$null;extensionValid=$null;ownerSidMatches=$null;repoMatches=$null;nodeMatches=$null;portValid=$null;sourceHashFormat=$null;aggregateMatches=$null};$config=$null
 if($facts.configExists){$facts.configSizeBound=([IO.FileInfo]::new($p.targets[1].file).Length-le65536);if($facts.configSizeBound){try{$config=[IO.File]::ReadAllText($p.targets[1].file)|ConvertFrom-Json}catch{}}}
 if($config){$facts.keysExact=((@($config.PSObject.Properties.Name|Sort-Object)-join',')-ceq'extensionId,nodePath,nodeSha256,ownerSid,port,repoRoot,sourceFiles,sourceHash,v');$facts.versionValid=($config.v-is[int]-and$config.v-eq1);$facts.extensionValid=($config.extensionId-is[string]-and$config.extensionId-cmatch'^[a-p]{32}$');$facts.ownerSidMatches=($config.ownerSid-ceq$sid);$facts.repoMatches=($config.repoRoot-ceq$p.targets[3].file);$facts.nodeMatches=($config.nodePath-ceq$p.targets[4].file);$facts.portValid=($config.port-is[int]-and$config.port-ge1024-and$config.port-le65535);$facts.sourceHashFormat=($config.sourceHash-is[string]-and$config.sourceHash-cmatch'^[a-f0-9]{64}$')}
 $writes=[Security.AccessControl.FileSystemRights]'WriteData,AppendData,WriteAttributes,WriteExtendedAttributes,ChangePermissions,TakeOwnership,Delete,DeleteSubdirectoriesAndFiles';$material='';$sourceReadsKnown=$true
-$rows=@(for($i=0;$i-lt$p.targets.Count;$i++){$item=$p.targets[$i];$c=$null;if($i-eq0-or$i-ge3){$c=Guard $canonical @([string]$item.file)}
+$script:captureCanonical=$false;$script:canonicalDetail=$null
+$rows=@(for($i=0;$i-lt$p.targets.Count;$i++){$item=$p.targets[$i];$c=$null;if($i-eq0-or$i-ge3){$script:captureCanonical=($i-eq0);$script:expectedCanonical=[string]$item.file;$c=Guard $canonical @([string]$item.file);$script:captureCanonical=$false}
  if($i-lt3){$s=Guard $secure @([string]$item.file,$sid,[bool]$item.directory);$owner=$null;$foreign=$null;try{$acl=if($item.directory){[IO.Directory]::GetAccessControl($item.file)}else{[IO.File]::GetAccessControl($item.file)};$owner=($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value-ceq$sid);$foreign=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object{$_.AccessControlType-eq'Allow'-and($_.FileSystemRights-band$writes)-ne0-and$_.IdentityReference.Value-notin@($sid,'S-1-5-18','S-1-5-32-544','S-1-3-0')}).Count}catch{};$checks=if($i-eq0){@($c,$s,$owner,$foreign)}else{@($s,$owner,$foreign)}}
  elseif($i-eq3){$checks=@($c)}else{$actual=HashFile $item.file;$expected=$null;if($i-eq4){if($config){$expected=$config.nodeSha256}}else{if($config){$matches=@($config.sourceFiles|Where-Object{$_.path-ceq$item.relative});if($matches.Count-eq1){$expected=$matches[0].sha256}};if($actual){$material+=$item.relative+' '+$actual+[char]10}else{$sourceReadsKnown=$false}};$hashMatch=$null;if($actual-is[string]-and$expected-is[string]-and$expected-cmatch'^[a-f0-9]{64}$'){$hashMatch=($actual-ceq$expected)};$checks=@($c,$hashMatch)}
  [ordered]@{role=$item.role;checks=$checks}
 })
 if($config-and$facts.sourceHashFormat-and$sourceReadsKnown){$h=[Security.Cryptography.SHA256]::Create();try{$digest=[BitConverter]::ToString($h.ComputeHash([Text.Encoding]::UTF8.GetBytes($material))).Replace('-','').ToLowerInvariant();$facts.aggregateMatches=($digest-ceq$config.sourceHash)}finally{$h.Dispose()}}
-[ordered]@{available=$true;facts=$facts;rows=$rows}|ConvertTo-Json -Depth 7 -Compress
+[ordered]@{available=$true;facts=$facts;rows=$rows;canonical=$script:canonicalDetail}|ConvertTo-Json -Depth 7 -Compress
 `;
     return JSON.parse(execFileSync(shell,['-NoProfile','-NonInteractive','-Command',script],{input:JSON.stringify({targets}),encoding:'utf8',stdio:['pipe','pipe','pipe'],windowsHide:true,timeout:10000,maxBuffer:32768}).trim().replace(/^\uFEFF/,''));
   }catch(error){return {available:false,timedOut:ownData(error,'code')==='ETIMEDOUT'};}
@@ -167,9 +203,23 @@ test('fixture diagnostic projects closed data and keeps its bounded payload in t
 });
 
 test('fixture diagnostic bounds the complete paired payload using the longest allowed enum',()=>{
-  const raw={available:true,facts:Object.fromEntries(fixtureDiagnosticFacts.map(key=>[key,false])),rows:fixtureDiagnosticRoles.map((role,i)=>({role,checks:i===0?['host_config_unverified','host_config_unverified',false,4096]:i<3?['host_config_unverified',false,4096]:i===3?['host_config_unverified']:['host_config_unverified',false]}))};
+  const raw={available:true,facts:Object.fromEntries(fixtureDiagnosticFacts.map(key=>[key,false])),rows:fixtureDiagnosticRoles.map((role,i)=>({role,checks:i===0?['host_config_unverified','host_config_unverified',false,4096]:i<3?['host_config_unverified',false,4096]:i===3?['host_config_unverified']:['host_config_unverified',false]})),canonical:{at:'2026-12-01T00:00:00.000Z',method:true,argc:1,arg:'string',nonempty:true,same:true,hostFailure:true,code:'host_config_unverified',rooted:true,unc:false,quoted:false,normalized:false,selfReparse:false,ancestorReparse:false,scanComplete:false}};
   const result=fixtureDiagnostic(1000,raw,raw),text=JSON.stringify(result);assert.ok(Buffer.byteLength(text)<=8192);assert.ok(result.rows.length<=80);
   assert.equal(result.truncated,false);assert.equal(result.rows.length,59);assert.deepEqual(result.rows[58].readback,['host_config_unverified',false]);
+});
+
+test('canonical detail separates original rejection predicates from unknown binding and incomplete walks',()=>{
+  const facts={at:'2026-12-01T00:00:00.000Z',method:true,argc:1,arg:'string',nonempty:true,same:true,hostFailure:true,code:'host_config_unverified',rooted:true,unc:false,quoted:false,normalized:true,selfReparse:false,ancestorReparse:false,scanComplete:true};
+  for(const [patch,wanted]of [[{arg:'null',nonempty:false,rooted:false},'input_rejected'],[{nonempty:false},'input_rejected'],[{rooted:false},'input_rejected'],[{unc:true},'input_rejected'],[{quoted:true},'input_rejected'],[{normalized:false,scanComplete:false},'normalization_mismatch'],[{selfReparse:true},'reparse_self'],[{ancestorReparse:true},'reparse_ancestor'],[{},'no_rejection_observed'],[{method:false},'unavailable'],[{argc:0},'unavailable'],[{arg:'other'},'unavailable'],[{same:false},'unavailable'],[{hostFailure:false},'unavailable'],[{code:'OTHER_CANARY'},'unavailable'],[{scanComplete:false},'unavailable'],[{scanComplete:false,ancestorReparse:true},'unavailable'],[{selfReparse:null},'unavailable'],[{ancestorReparse:null},'unavailable']])assert.equal(canonicalDetail({...facts,...patch},'host_config_unverified').reason,wanted);
+  assert.equal(canonicalDetail({...facts,hostFailure:null,code:null},'pass').reason,'no_rejection_observed');assert.equal(canonicalDetail(facts,'unavailable').reason,'unavailable');assert.equal(canonicalDetail(facts,'OTHER_CANARY').reason,'unavailable');
+});
+
+test('canonical detail closes raw metadata and the paired payload survives the release failure filter',()=>{
+  let getters=0;const raw={at:'DATE_CANARY',method:'true',argc:99,arg:{path:'PATH_CANARY'},nonempty:'true',same:'true',hostFailure:'true',code:'EXCEPTION_CANARY',rooted:'true',unc:'false',quoted:'false',normalized:'true',selfReparse:'false',ancestorReparse:'false',scanComplete:'true',reason:'REASON_CANARY',sid:'SID_CANARY'};Object.defineProperty(raw,'path',{get(){getters++;return 'GETTER_CANARY';}});
+  const detail=canonicalDetail(raw,'host_config_unverified');assert.equal(detail.at,null);assert.equal(detail.method,null);assert.equal(detail.argc,null);assert.equal(detail.arg,'unavailable');assert.equal(detail.code,'unavailable');assert.equal(detail.reason,'unavailable');assert.equal(getters,0);assert.doesNotMatch(JSON.stringify(detail),/CANARY/);
+  const payload=fixtureDiagnostic(1,{canonical:raw},{canonical:raw}),message=JSON.stringify(payload);assert.ok(Buffer.byteLength(message)<=8192);assert.equal(payload.rows.length,59);assert.equal(payload.nativeActualContextObserved,false);assert.deepEqual(payload.canonical.reason,['unavailable','unavailable']);assert.doesNotMatch(message,/CANARY/);
+  let assertion;try{assert.equal('blocked','starting',message);}catch(error){assertion=error;}assert.equal(assertion.code,'ERR_ASSERTION');
+  const block='not ok 1 - controlled fixture\n  ---\n  message: '+assertion.message+'\n  ...\n# Subtest: next\n';const retained=block.match(/not ok [\s\S]*?(?=\n# Subtest:|\n1\.\.|$)/g);assert.equal(retained.length,1);assert.ok(retained[0].includes('"canonical"'));assert.ok(retained[0].includes('"scanComplete"'));assert.doesNotMatch(retained[0],/CANARY/);
 });
 
 test('fixture diagnostic reads only owned synthetic guard and hash facts without starting a child',async()=>{
@@ -179,6 +229,7 @@ test('fixture diagnostic reads only owned synthetic guard and hash facts without
     assert.equal(before?.available,true,JSON.stringify({diagnosticUnavailable:true,timedOut:before?.timedOut===true}));
     const normal=fixtureDiagnostic(f.ordinal,before,before);assert.deepEqual(normal.rows[0].preflight,['pass','pass',true,0]);assert.deepEqual(normal.rows[1].preflight,['pass',true,0]);assert.deepEqual(normal.rows[2].preflight,['pass',true,0]);assert.deepEqual(normal.rows[3].preflight,['pass']);assert.deepEqual(normal.rows[4].preflight,['pass',true]);
     for(const row of normal.rows.slice(5))assert.deepEqual(row.preflight,['pass',true]);for(const value of Object.values(normal.facts.preflight))assert.equal(value,true);assert.equal(normal.truncated,false);
+    assert.ok(normal.canonical.at.every(value=>/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)));for(const key of ['method','nonempty','same','rooted','normalized','scanComplete'])assert.deepEqual(normal.canonical[key],[true,true]);for(const key of ['unc','quoted','selfReparse','ancestorReparse'])assert.deepEqual(normal.canonical[key],[false,false]);assert.deepEqual(normal.canonical.argc,[1,1]);assert.deepEqual(normal.canonical.arg,['string','string']);assert.deepEqual(normal.canonical.hostFailure,[null,null]);assert.deepEqual(normal.canonical.code,[null,null]);assert.deepEqual(normal.canonical.reason,['no_rejection_observed','no_rejection_observed']);
     fs.appendFileSync(file,'changed synthetic bytes\n');const after=readFixtureDiagnostic(f),result=fixtureDiagnostic(f.ordinal,before,after);
     assert.equal(result.nativeActualContextObserved,false);assert.ok(Buffer.byteLength(JSON.stringify(result))<=8192);assert.deepEqual(f.starts(),[]);
     assert.equal(after?.available,true);assert.equal(result.rows[5+index].preflight[1],true);assert.equal(result.rows[5+index].readback[1],false);assert.equal(result.facts.preflight.aggregateMatches,true);assert.equal(result.facts.readback.aggregateMatches,false);
