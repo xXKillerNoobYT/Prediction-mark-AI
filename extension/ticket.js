@@ -272,6 +272,15 @@
       return found.filter(scope=>!found.some(other=>other!==scope&&scope.contains(other)));
     }
     function uniqueButton(scope,pattern){const buttons=all(scope,'button').filter(node=>pattern.test(text(node))&&!node.disabled);return buttons.length===1?buttons[0]:null;}
+    function entryBuyButton(scope,pattern){
+      const roles=all(scope,'div[role="button"]').filter(node=>pattern.test(text(node)));
+      if(!roles.length)return uniqueButton(scope,pattern);
+      if(roles.length!==1||all(scope,'button').some(node=>pattern.test(text(node))))return null;
+      const node=roles[0],header=node.closest('header');
+      return scope.tagName==='FORM'&&node.closest('form')===scope&&header&&scope.contains(header)&&header.closest('form')===scope
+        &&/^Buy (Yes|No)$/.test(text(node))&&node.getAttribute('tabindex')==='0'&&node.getAttribute('aria-disabled')==='false'
+        &&!node.closest('[disabled], [inert], [aria-disabled="true"]')?node:null;
+    }
     async function waitFor(readValue,check){
       for(let attempt=0;attempt<25;attempt++){
         if(!check())return null;const value=readValue();if(value)return value;
@@ -299,6 +308,25 @@
       if(form?.tagName!=='FORM'||!form.isConnected||!visible(form))return null;
       const leaves=(scope,name)=>all(scope,'span').filter(node=>!node.children.length&&text(node)===name);
       const summaries=leaves(form,'Order Summary');if(summaries.length!==1)return null;
+      const quoteAuxiliary=aux=>{
+        if(!aux||!visible(aux)||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(aux))
+          ||aux.matches('[role],[contenteditable],[tabindex]')||aux.closest('[disabled],[inert],[aria-disabled="true"]'))return false;
+        const buttons=Array.from(aux.querySelectorAll('button'));
+        if(!buttons.length)return !aux.querySelector('input,select,textarea,a,[role],[contenteditable],[tabindex],button,[disabled],[inert],[aria-disabled="true"]');
+        if(buttons.length!==1||aux.tagName!=='SPAN'||aux.children.length!==1||aux.firstElementChild.tagName!=='SPAN')return false;
+        const parts=aux.firstElementChild.children,button=buttons[0];
+        if(parts.length!==2||parts[0].tagName!=='SPAN'||parts[1].tagName!=='SPAN'||parts[0].children.length
+          ||parts[1].children.length!==1||parts[1].firstElementChild!==button||button.form!==form||!visible(button)
+          ||button.getAttribute('type')!=='button'||text(button)!==''||normalized(button.textContent)!=='')return false;
+        const expected={'aria-label':'bid and ask limit price detail','aria-controls':'bid-ask-tooltip','aria-describedby':'bid-ask-tooltip',
+          'aria-owns':'bid-ask-tooltip','aria-expanded':'false','aria-busy':'false'};
+        if(Object.entries(expected).some(([name,value])=>button.getAttribute(name)!==value))return false;
+        return [aux,...aux.querySelectorAll('*')].every(node=>{
+          if(node.matches('[contenteditable],[tabindex],[autofocus],[disabled],[inert],[aria-disabled="true"]'))return false;
+          if(node.hasAttribute('role')&&!(button.contains(node)&&node.localName==='svg'&&node.getAttribute('role')==='img'))return false;
+          return node===button||node.localName==='span'||button.contains(node)&&['svg','path'].includes(node.localName);
+        });
+      };
       const paired=(scope,name)=>{
         const labels=leaves(scope,name);if(labels.length!==1)return null;
         const label=labels[0],wrapper=label.parentElement,next=wrapper.nextElementSibling;
@@ -315,7 +343,7 @@
           }
           const aux=wrapper.children[1];
           if(wrapper.firstElementChild!==label||!next||wrapper.parentElement.children.length!==2||next.tagName!=='SPAN'||next.children.length)return null;
-          if(wrapper.children.length!==1&&(wrapper.children.length!==2||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(aux))||all(aux,'input,button,select,textarea').length))return null;
+          if(wrapper.children.length!==1&&(wrapper.children.length!==2||!quoteAuxiliary(aux)))return null;
           return text(next);
         }
         if(label.nextElementSibling&&wrapper.children.length===2)return text(label.nextElementSibling);
@@ -421,10 +449,10 @@
       if(snapshot.binding?.side!==proposal.side||snapshot.binding?.mode!==proposal.mode){
         const label=proposal.side==='YES'?'Yes':'No';
         if(snapshot.binding?.side!==proposal.side){
-          const sideButton=uniqueButton(scope,new RegExp(`^(?:Buy )?${label}$`));
+          const sideButton=(proposal.action==='BUY'?entryBuyButton:uniqueButton)(scope,new RegExp(`^(?:Buy )?${label}$`));
           if(!click(sideButton,check))return {verified:false,reason:'side_control_unavailable'};
         }
-        const actionButton=uniqueButton(scope,proposal.mode==='CLOSE'?/^Close$/:new RegExp(`^(Buy ${label}|Buy more)$`));
+        const actionButton=(proposal.action==='BUY'?entryBuyButton:uniqueButton)(scope,proposal.mode==='CLOSE'?/^Close$/:new RegExp(`^(Buy ${label}|Buy more)$`));
         if(actionButton&&actionButton.getAttribute('aria-selected')!=='true'&&actionButton.getAttribute('aria-pressed')!=='true'){
           if(!click(actionButton,check))return {verified:false,reason:'action_control_unavailable'};
         }
