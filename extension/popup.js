@@ -900,6 +900,7 @@ if (globalThis.chrome?.storage) {
     return response.json();
   }
   async function providerControl(action, stopOrigin) {
+    const dependency=stopOrigin==='collector_dependency';
     if(action==='start'&&companionStartupMessage()){await retryCompanionStartup();return;}
     if(action==='start'&&!workflowFresh()){
       const runGeneration=workflowGeneration,providerToken=providerGeneration;await refreshWorkflow();
@@ -912,13 +913,14 @@ if (globalThis.chrome?.storage) {
     if(action==='start'&&workflowOwnsRun()&&workflowStatus.cycleLimit>0&&(workflowStatus.remainingCycles<=0||Date.now()>=Date.parse(workflowStatus.deadline))){jevControlError='Countdown complete. Stop the completed run before starting a new one.';render();return;}
     const incident=providerStatus?.safety?.state==='paused'?providerStatus.safety.incidentId:null;
     if(action==='start'&&incident&&!providerStatus.safety.resumeAvailable){jevControlError='Waiting for healthy inputs before Resume.';render();return;}
-    if(action!=='start'&&globalThis.Proposals){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'jev_paused'};void privateRequest('PAUSE');}
+    if(action!=='start'&&!dependency&&globalThis.Proposals){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'jev_paused'};void privateRequest('PAUSE');}
     const generation = ++providerGeneration;
+    const previousStopRequested=stopRequested,previousStopUnconfirmed=stopUnconfirmed,previousControlError=jevControlError;
     pendingJevAction=action;
     stopRequested=action!=='start';
     stopUnconfirmed=action!=='start';
     jevControlError='';
-    cancelCapture();
+    if(!dependency)cancelCapture();
     if (action === 'disconnect' && byId('apiKey')) byId('apiKey').value = '';
     render();
     try {
@@ -938,8 +940,12 @@ if (globalThis.chrome?.storage) {
         if(generation===providerGeneration)await refreshCompanion();
         return;
       }
-      if(action==='stop'&&(workflowOwnsRun()||workflowBusy||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
-        await stopWorkflow(stopOrigin);if(generation!==providerGeneration)return;
+      if(action==='stop'&&(dependency||workflowOwnsRun()||workflowBusy||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
+        const result=await stopWorkflow(stopOrigin);if(generation!==providerGeneration)return;
+        if(result==='dependency_stop_superseded'){
+          stopRequested=previousStopRequested;stopUnconfirmed=previousStopUnconfirmed;jevControlError=previousControlError;
+          return;
+        }
         await refreshCompanion();if(generation!==providerGeneration)return;
         stopUnconfirmed=workflowStopUnconfirmed||!providerOff(providerStatus);
         if(stopUnconfirmed)jevControlError='Stop is unconfirmed. Refresh status and retry the run Stop.';
@@ -1155,11 +1161,17 @@ if (globalThis.chrome?.storage) {
   }
   async function stopWorkflow(origin){
     autoConfirmUntil=0;autoConfirmFingerprint=null;
+    const previousUnconfirmed=workflowStopUnconfirmed,providerToken=providerGeneration;
     const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
     const dependency=origin==='collector_dependency';
-    try{const value=await workflowRequest('WORKFLOW_STOP',dependency?{origin}:{});
+    try{const value=await workflowRequest('WORKFLOW_STOP',dependency?{origin,collectorCommandId:state.collectorCommandId??null}:{});
       if(generation!==workflowGeneration)return;
+      if(dependency&&value?.status==='dependency_stop_superseded'){
+        if(providerToken!==providerGeneration)return;
+        workflowStopUnconfirmed=previousUnconfirmed;setText('workflowControlResult','Collector state changed before automatic Stop.');
+        return value.status;
+      }
       const terminal=value?.state==='stopped'&&value.reason==='user_stopped'
         ||value?.state==='completed'&&['countdown_complete','spending_limit_reached'].includes(value.reason);
       const confirmed=(terminal||dependency&&value?.state==='paused'&&value.reason==='source_or_safety_paused')

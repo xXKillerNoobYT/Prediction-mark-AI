@@ -54,6 +54,14 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     return value??null;
   },async write(value){await chrome.storage.local.set({[ownStoreKey]:value,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',ledgerId:value.ledger.ledgerId,profileScope:value.ledger.accountScope}});}}});
 function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
+function revokeWorkflowStopAuthority(){
+  revokeSettlementAuthority();revokeOwnExecution();
+  void ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId})).catch(()=>{});
+}
+async function collectorDependencyCurrent(collectorCommandId){
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+  return (state.enabled===false||state.enabled===undefined)&&(state.collectorCommandId??null)===collectorCommandId;
+}
 const ownUnavailable=()=>({schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'blocked',reason:'own_ledger_unavailable',validatedAt:Date.now(),currentRound:null});
 async function ownBook(observation){
   if(!ownExecution)return ownUnavailable();
@@ -1173,15 +1181,18 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       void ensureCompanion();reply({status:'companion_not_ready',dependency:companionStartup.status()});return false;
     }
     const dependencyStop=message.type==='WORKFLOW_STOP'&&message.origin==='collector_dependency';
-    if(message.type==='WORKFLOW_STOP'&&Object.keys(message).some(key=>key!=='type'&&!(key==='origin'&&dependencyStop))){
-      reply({state:'paused',reason:'workflow_unavailable'});return false;
-    }
-    if(message.type==='WORKFLOW_STOP'||message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
     if(message.type==='WORKFLOW_STOP'){
-      revokeOwnExecution();void ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId})).catch(()=>{});
+      const keys=dependencyStop?['type','origin','collectorCommandId']:['type'];
+      if(Object.keys(message).some(key=>!keys.includes(key))||dependencyStop&&message.collectorCommandId!==null
+        &&(!Number.isSafeInteger(message.collectorCommandId)||message.collectorCommandId<1)){
+        reply({state:'paused',reason:'workflow_unavailable'});return false;
+      }
+      if(!dependencyStop)revokeWorkflowStopAuthority();
     }
+    if(message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
     const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?startOwnedWorkflow(message)
-      :dependencyStop?workflow.stopForCollectorDependency():message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
+      :dependencyStop?workflow.stopForCollectorDependency(()=>collectorDependencyCurrent(message.collectorCommandId),revokeWorkflowStopAuthority)
+        :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
     task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
   }
   if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab
