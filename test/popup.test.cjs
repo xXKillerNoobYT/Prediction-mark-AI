@@ -2325,6 +2325,40 @@ test('receipt diagnostic from a delayed commit cannot overwrite the next collect
   assert.doesNotMatch(f.elements.get('manualOrderStatus').textContent,/Original review disappeared/);
 });
 
+for(const transition of ['clear-first','read-first','reply-during-clear','reply-after-rebind','different-commit-document']){
+  test(`receipt diagnostic stays with the original document through ${transition}`,async()=>{
+    const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+    const replacement={...snapshot,binding:{...snapshot.binding,documentId:'replacement'}};
+    const unknown={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};
+    const diagnosed={...unknown,receiptDiagnostic:'review_gone'};
+    const readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'IDLE'}};
+    const delayed=transition.startsWith('reply-'),commitGate=delayed?deferred():null;
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,readReply,commitGate,
+      commitOutcome:diagnosed,privateReplies:transition==='different-commit-document'?{COMMIT:{snapshot:replacement,status:{kind:'PAUSED'},order:diagnosed}}:undefined});
+    const bound=f.state.observationBinding;
+    const clear=()=>f.setStorage({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
+    const rebind=()=>f.setStorage({collectorReadyCommandId:f.state.collectorCommandId,observationBinding:{...bound}});
+    const status=()=>f.elements.get('manualOrderStatus').textContent;
+    const onlyUnknown=()=>assert.equal(status(),'Order preparation: UNKNOWN · own submission unresolved');
+    const submitted=f.click('noSelectBUY');await f.flush();
+    assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+    if(delayed){
+      await clear();
+      if(transition==='reply-after-rebind')await rebind();
+      commitGate.resolve();await submitted;onlyUnknown();
+    }else{
+      await submitted;
+      if(transition==='different-commit-document'){onlyUnknown();return;}
+      assert.match(status(),/Original review disappeared/);
+      if(transition==='clear-first'){await clear();onlyUnknown();await rebind();onlyUnknown();}
+    }
+    readReply.snapshot=replacement;readReply.order=unknown;
+    await f.click('checkTicket');onlyUnknown();
+    await rebind();onlyUnknown();
+    assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  });
+}
+
 test('pausing Jev preserves observations but close requires a fresh valid Manual run after coherent Stop',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
