@@ -1172,12 +1172,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if(message.type==='WORKFLOW_START'&&!companionReady()){
       void ensureCompanion();reply({status:'companion_not_ready',dependency:companionStartup.status()});return false;
     }
+    const dependencyStop=message.type==='WORKFLOW_STOP'&&message.origin==='collector_dependency';
+    if(message.type==='WORKFLOW_STOP'&&Object.keys(message).some(key=>key!=='type'&&!(key==='origin'&&dependencyStop))){
+      reply({state:'paused',reason:'workflow_unavailable'});return false;
+    }
     if(message.type==='WORKFLOW_STOP'||message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
     if(message.type==='WORKFLOW_STOP'){
       revokeOwnExecution();void ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId})).catch(()=>{});
     }
     const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?startOwnedWorkflow(message)
-      :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
+      :dependencyStop?workflow.stopForCollectorDependency():message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
     task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
   }
   if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab

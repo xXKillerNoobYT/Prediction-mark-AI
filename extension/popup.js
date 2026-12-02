@@ -104,7 +104,7 @@ if (globalThis.chrome?.storage) {
   async function reconcileDependency() {
     if (!stateLoaded || dependencyStopping || state.enabled===true || !providerStatus?.running || pendingJevAction) return;
     dependencyStopping=true;
-    try {await providerControl('stop');} finally {dependencyStopping=false;}
+    try {await providerControl('stop','collector_dependency');} finally {dependencyStopping=false;}
   }
   function commandId() {
     lastCommandId = Math.max(Date.now(), lastCommandId, state.collectorCommandId || 0) + 1;
@@ -899,7 +899,7 @@ if (globalThis.chrome?.storage) {
     if (!response.ok) throw Object.assign(Error('provider operation unavailable'),{status:response.status});
     return response.json();
   }
-  async function providerControl(action) {
+  async function providerControl(action, stopOrigin) {
     if(action==='start'&&companionStartupMessage()){await retryCompanionStartup();return;}
     if(action==='start'&&!workflowFresh()){
       const runGeneration=workflowGeneration,providerToken=providerGeneration;await refreshWorkflow();
@@ -939,7 +939,7 @@ if (globalThis.chrome?.storage) {
         return;
       }
       if(action==='stop'&&(workflowOwnsRun()||workflowBusy||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
-        await stopWorkflow();if(generation!==providerGeneration)return;
+        await stopWorkflow(stopOrigin);if(generation!==providerGeneration)return;
         await refreshCompanion();if(generation!==providerGeneration)return;
         stopUnconfirmed=workflowStopUnconfirmed||!providerOff(providerStatus);
         if(stopUnconfirmed)jevControlError='Stop is unconfirmed. Refresh status and retry the run Stop.';
@@ -1153,12 +1153,20 @@ if (globalThis.chrome?.storage) {
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
     finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
   }
-  async function stopWorkflow(){
+  async function stopWorkflow(origin){
     autoConfirmUntil=0;autoConfirmFingerprint=null;
     const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
-    try{const value=await workflowRequest('WORKFLOW_STOP');if(generation!==workflowGeneration)return;acceptWorkflow(value);
-      setText('workflowControlResult',['stopped','completed'].includes(value.state)&&value.reason!=='stop_unconfirmed'
+    const dependency=origin==='collector_dependency';
+    try{const value=await workflowRequest('WORKFLOW_STOP',dependency?{origin}:{});
+      if(generation!==workflowGeneration)return;
+      const terminal=value?.state==='stopped'&&value.reason==='user_stopped'
+        ||value?.state==='completed'&&['countdown_complete','spending_limit_reached'].includes(value.reason);
+      const confirmed=(terminal||dependency&&value?.state==='paused'&&value.reason==='source_or_safety_paused')
+        &&value.stopPending===false&&value.recoveryPending===false;
+      if(!confirmed&&(value?.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false))throw Error('workflow_stop_unverified');
+      acceptWorkflow(value);
+      setText('workflowControlResult',confirmed
         ?'Run stopped. Already submitted orders still need reconciliation.'
         :'Stop is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}
     catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'stop_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Stop is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}}
@@ -1409,7 +1417,7 @@ if (globalThis.chrome?.storage) {
   on('workflowManual','click',()=>selectWorkflowMode('manual'));
   on('workflowAuto','click',()=>selectWorkflowMode('auto'));
   on('workflowStart','click',()=>requestStart());
-  on('workflowStop','click',stopWorkflow);
+  on('workflowStop','click',()=>stopWorkflow());
   on('workflowUnlimited','click',()=>chooseCountdown(false));
   on('workflowCountdown','click',()=>chooseCountdown(true));
   on('workflowCycles','change',()=>chooseCountdown(true));
