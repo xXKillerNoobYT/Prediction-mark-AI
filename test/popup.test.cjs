@@ -78,7 +78,9 @@ async function harness(options = {}) {
         if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
-          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh());
+          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'
+            ?message.origin==='collector_dependency'?options.workflowSession.stopForCollectorDependency():options.workflowSession.stop()
+            :options.workflowSession.refresh());
           if(message.type==='WORKFLOW_STATUS'&&options.workflowStatusGate)await options.workflowStatusGate.promise;
           return value;
         }
@@ -604,6 +606,22 @@ test('B2 unconfirmed Stop and unresolved own submissions remain closed in a newl
   await third.click('workflowStart');await s.tick(...s.views);
   for(const view of s.views)assert.equal(view.elements.get('yesSelectBUY').disabled,true);
   assert.equal(s.book.reason,'own_submission_unresolved');assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('collector dependency Stop is attributed separately from a click on the run Stop control',async()=>{
+  const s=await compactMirror(),view=s.sidebar;
+  await s.tick(view);assert.equal(s.workflow.status().state,'running');
+  await view.setStorage({enabled:false});await s.tick(view);
+  assert.equal(s.provider.running,false);
+  assert.equal(s.workflow.status().state,'paused');
+  assert.equal(s.workflow.status().reason,'source_or_safety_paused');
+  assert.equal(s.workflow.status().stopPending,false);
+  assert.match(view.elements.get('workflowStatus').textContent,/paused · source or safety paused/);
+  assert.equal(view.elements.get('yesSelectBUY').disabled,true);
+  const button=view.elements.get('workflowStop');
+  await button.handlers.click({type:'click',isTrusted:true,currentTarget:button});
+  assert.equal(s.workflow.status().state,'stopped');
+  assert.equal(s.workflow.status().reason,'user_stopped');
 });
 
 test('B2 a click during cross-window propagation is recorded and rejected by shared stopped authority',async t=>{

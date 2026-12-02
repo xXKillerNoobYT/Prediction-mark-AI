@@ -591,6 +591,53 @@ test('workflow Stop requires affirmative native preparation Pause and blocks res
   }
 });
 
+test('collector dependency Stop retains its target until both acknowledgments are confirmed',async()=>{
+  const r=rig({workflowWrites:true});
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits};
+  assert.equal((await r.invoke(start)).state,'running');
+  r.state.enabled=false;
+  r.pauseReply({status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}});
+  const pending=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency'});
+  assert.equal(pending.state,'paused');assert.equal(pending.reason,'stop_unconfirmed');assert.equal(pending.stopPending,true);
+  assert.equal(r.provider.running,false);assert.equal(r.status().state,'disarmed');
+  const starts=r.writes.filter(v=>v.body.action==='start').length;
+  assert.equal((await r.invoke(start)).stopPending,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='start').length,starts);
+  r.pauseReply(pauseAck());r.advance(1100);
+  await r.invoke({type:'WORKFLOW_STATUS'});await new Promise(setImmediate);
+  assert.equal(r.health().state,'paused');assert.equal(r.health().reason,'source_or_safety_paused');
+  assert.equal(r.health().stopPending,false);assert.equal(r.health().recoveryPending,false);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+});
+
+test('collector dependency Stop rejects untrusted senders and malformed reasons',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency'};
+  await r.invoke(dependency,{id:'owned',url:r.state.observation.sourceUrl,tab:{id:1},frameId:0});
+  for(const fields of [{origin:'user_stopped'},{origin:null},{origin:['collector_dependency']},{reason:'countdown_complete'}]){
+    await r.invoke({type:'WORKFLOW_STOP',...fields});
+    assert.equal(r.health().state,'running');assert.equal(r.health().reason,null);
+  }
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+});
+
+test('collector dependency Stop cannot replace an existing explicit Stop target',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  r.pauseReply({status:{kind:'UNKNOWN'}});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).stopPending,true);
+  r.state.enabled=false;
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency'};
+  for(let i=0;i<4;i++)assert.equal((await r.invoke(dependency)).stopPending,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2,'dependency requests cannot replenish the Stop retry budget');
+  r.pauseReply(pauseAck());r.advance(1100);
+  await r.invoke(dependency);await new Promise(setImmediate);
+  assert.equal(r.health().state,'stopped');assert.equal(r.health().reason,'user_stopped');
+  assert.equal((await r.invoke(dependency)).reason,'user_stopped');
+});
+
 test('OFF and already-PAUSED native preparation ACKs confirm Stop while known broker orders remain uncanceled',async()=>{
   for(const kind of ['OFF','PAUSED'])for(const orderKind of ['PAUSED','PENDING','PARTIALLY_FILLED']){
     const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
