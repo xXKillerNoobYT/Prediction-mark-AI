@@ -86,7 +86,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     if(!listener(message,sender,resolve))resolve(null);
   });
   return {invoke,limits,events,writes,provider,account,state,quotes,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
-    health:()=>vm.runInContext('workflow.publicStatus()',context),sockets,
+    health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
     automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
@@ -589,6 +589,122 @@ test('workflow Stop requires affirmative native preparation Pause and blocks res
     assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).state,'stopped','explicit retry can obtain affirmative Pause');
     assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
   }
+});
+
+test('collector dependency Stop retains its target until both acknowledgments are confirmed',async()=>{
+  const r=rig({workflowWrites:true});
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits};
+  assert.equal((await r.invoke(start)).state,'running');
+  r.state.enabled=false;
+  r.pauseReply({status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}});
+  const pending=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  assert.equal(pending.state,'paused');assert.equal(pending.reason,'stop_unconfirmed');assert.equal(pending.stopPending,true);
+  assert.equal(r.provider.running,false);assert.equal(r.status().state,'disarmed');
+  const starts=r.writes.filter(v=>v.body.action==='start').length;
+  assert.equal((await r.invoke(start)).stopPending,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='start').length,starts);
+  r.pauseReply(pauseAck());r.advance(1100);
+  await r.invoke({type:'WORKFLOW_STATUS'});await new Promise(setImmediate);
+  assert.equal(r.health().state,'paused');assert.equal(r.health().reason,'source_or_safety_paused');
+  assert.equal(r.health().stopPending,false);assert.equal(r.health().recoveryPending,false);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+});
+
+test('collector dependency Stop rejects untrusted senders and malformed reasons',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId};
+  await r.invoke(dependency,{id:'owned',url:r.state.observation.sourceUrl,tab:{id:1},frameId:0});
+  for(const fields of [{origin:'user_stopped'},{origin:null},{origin:['collector_dependency']},{reason:'countdown_complete'}]){
+    await r.invoke({type:'WORKFLOW_STOP',...fields});
+    assert.equal(r.health().state,'running');assert.equal(r.health().reason,null);
+  }
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+});
+
+test('collector dependency Stop cannot replace an existing explicit Stop target',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  r.pauseReply({status:{kind:'UNKNOWN'}});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).stopPending,true);
+  r.state.enabled=false;
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId};
+  for(let i=0;i<4;i++)assert.equal((await r.invoke(dependency)).stopPending,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2,'dependency requests cannot replenish the Stop retry budget');
+  await new Promise(setImmediate);
+  r.pauseReply(pauseAck());r.advance(1100);
+  await r.invoke(dependency);await new Promise(setImmediate);
+  assert.equal(r.health().state,'stopped');assert.equal(r.health().reason,'user_stopped');
+  assert.equal((await r.invoke(dependency)).reason,'user_stopped');
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2);
+  r.provider.running=true;
+  assert.equal((await r.invoke(dependency)).reason,'source_or_safety_paused');
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,3);
+});
+
+test('collector dependency Stop shuts down an orphaned provider after a worker restart',async()=>{
+  const r=rig({workflowWrites:true});
+  r.state.enabled=false;
+  assert.equal(r.health().reason,'not_started');assert.equal(r.provider.running,true);
+  const stopped=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,1);
+  assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
+  assert.equal(stopped.state,'paused');assert.equal(stopped.reason,'source_or_safety_paused');assert.equal(stopped.stopPending,false);
+});
+
+test('collector dependency Stop refuses a reenabled collector or superseded collector command without mutations',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId};
+  const epochs=r.epochs(),before=r.events.length;
+  assert.equal((await r.invoke(dependency)).status,'dependency_stop_superseded');
+  r.state.enabled=false;r.state.collectorCommandId++;
+  assert.equal((await r.invoke(dependency)).status,'dependency_stop_superseded');
+  assert.equal(r.health().state,'running');assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal(r.events.length,before);assert.equal(r.epochs(),epochs);
+});
+
+test('collector dependency Stop is superseded while awaiting readback of an earlier terminal Stop',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  r.state.enabled=false;r.provider.running=true;
+  const epochs=r.epochs(),before=r.events.length;
+  r.readHook(()=>{r.state.enabled=true;});
+  const result=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  assert.equal(result.status,'dependency_stop_superseded');
+  assert.equal(r.health().reason,'user_stopped');assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,1);
+  assert.equal(r.events.length,before);assert.equal(r.epochs(),epochs);
+});
+
+test('collector dependency Stop does not interrupt a new run started during storage verification',async()=>{
+  const r=rig({workflowWrites:true});
+  r.state.enabled=false;
+  let release,entered;
+  const gate=new Promise(resolve=>{release=resolve;}),reading=new Promise(resolve=>{entered=resolve;});
+  r.storageRead(keys=>{if(Array.isArray(keys)&&keys.join(',')==='enabled,collectorCommandId'){entered();return gate;}});
+  const result=r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  const first=await Promise.race([reading.then(()=>null),result]);assert.equal(first,null,'collector state must be verified before dispatch');
+  r.state.enabled=true;
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  r.state.enabled=false;
+  const before=r.events.length,epochs=r.epochs();
+  release();
+  assert.equal((await result).status,'dependency_stop_superseded');
+  assert.equal(r.health().state,'running');assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal(r.events.length,before);assert.equal(r.epochs(),epochs);
+});
+
+test('collector dependency Stop permits a never-initialized collector to shut down an orphan',async()=>{
+  const r=rig({workflowWrites:true});delete r.state.enabled;delete r.state.collectorCommandId;
+  const stopped=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:null});
+  assert.equal(r.provider.running,false);assert.equal(stopped.reason,'source_or_safety_paused');
+  assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
 });
 
 test('OFF and already-PAUSED native preparation ACKs confirm Stop while known broker orders remain uncanceled',async()=>{

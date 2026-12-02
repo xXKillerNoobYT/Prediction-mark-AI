@@ -133,6 +133,22 @@
       // A newer Stop owns its own confirmation, even if an older request is still resolving.
       return stopTask?stopTask.then(()=>stopIntent===intent?attemptStop(intent):status()):attemptStop(intent);
     }
+    async function stopForCollectorDependency(stillDisabled,beforeStop){
+      const token=generation,superseded={status:'dependency_stop_superseded'};
+      if(!await stillDisabled()||token!==generation)return superseded;
+      expire();
+      if(stopIntent)return refresh();
+      if(state==='completed'||state==='stopped'&&reason==='user_stopped'||state==='paused'&&reason==='source_or_safety_paused'){
+        const requestedAt=now();
+        let provider;
+        try{provider=await readProvider();}catch{}
+        if(!await stillDisabled()||token!==generation)return superseded;
+        const observedAt=now();
+        if(observedAt>=requestedAt&&observedAt-requestedAt<nativePausePolicy.statusMs&&providerOff(provider))return status();
+      }
+      beforeStop();
+      return stop('paused','source_or_safety_paused');
+    }
     async function reconcileStop(){
       if(stopTask)await stopTask;
       const intent=stopIntent;if(!intent)return status();
@@ -353,7 +369,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
+    return {start,stop,stopForCollectorDependency,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

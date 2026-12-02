@@ -78,7 +78,9 @@ async function harness(options = {}) {
         if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
-          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh());
+          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'
+            ?message.origin==='collector_dependency'?options.workflowSession.stopForCollectorDependency(()=>state.enabled!==true&&message.collectorCommandId===(state.collectorCommandId??null),()=>{}):options.workflowSession.stop()
+            :options.workflowSession.refresh());
           if(message.type==='WORKFLOW_STATUS'&&options.workflowStatusGate)await options.workflowStatusGate.promise;
           return value;
         }
@@ -115,8 +117,11 @@ async function harness(options = {}) {
         if(message.type==='WORKFLOW_STOP'){
           ++workflowCommand;
           if(options.failedWorkflowStop)throw Error('fixture stop unavailable');
-          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false,...options.workflowStopResult};
-          if(workflowStatus.state==='stopped'&&workflowStatus.stopPending===false)mockProvider={...mockProvider,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'configured_stopped'};
+          if(options.workflowStopReply)return options.workflowStopReply(message);
+          const dependency=message.origin==='collector_dependency';
+          workflowStatus={...workflowStatus,state:dependency?'paused':'stopped',reason:dependency?'source_or_safety_paused':'user_stopped',
+            stopPending:false,recoveryPending:false,...options.workflowStopResult};
+          if((dependency||workflowStatus.state==='stopped')&&workflowStatus.stopPending===false)mockProvider={...mockProvider,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'configured_stopped'};
           return {...workflowStatus,automatic:automaticStatus};
         }
         if(message.type==='AUTO_STATUS')return automaticStatus;
@@ -606,6 +611,32 @@ test('B2 unconfirmed Stop and unresolved own submissions remain closed in a newl
   assert.equal(s.book.reason,'own_submission_unresolved');assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
 });
 
+test('collector dependency Stop is attributed separately from a click on the run Stop control',async()=>{
+  const s=await compactMirror(),view=s.sidebar;
+  await s.tick(view);assert.equal(s.workflow.status().state,'running');
+  await view.setStorage({enabled:false});await s.tick(view);
+  assert.equal(s.provider.running,false);
+  assert.equal(s.workflow.status().state,'paused');
+  assert.equal(s.workflow.status().reason,'source_or_safety_paused');
+  assert.equal(s.workflow.status().stopPending,false);
+  assert.match(view.elements.get('workflowStatus').textContent,/paused · source or safety paused/);
+  assert.equal(view.elements.get('yesSelectBUY').disabled,true);
+  const button=view.elements.get('workflowStop');
+  await button.handlers.click({type:'click',isTrusted:true,currentTarget:button});
+  assert.equal(s.workflow.status().state,'stopped');
+  assert.equal(s.workflow.status().reason,'user_stopped');
+});
+
+test('collector dependency Stop displays a concurrent confirmed user Stop and rejects a mismatched reply',async()=>{
+  for(const [state,reason,result] of [['stopped','user_stopped',/Run stopped/],
+    ['completed','countdown_complete',/Run stopped/],['stopped','countdown_complete',/Stop is unconfirmed/]]){
+    const f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:true},
+      workflowStatus:{state:'running',mode:'manual'},workflowStopResult:{state,reason}});
+    await f.setStorage({enabled:false});await f.flush();
+    assert.match(f.elements.get('workflowControlResult').textContent,result);
+  }
+});
+
 test('B2 a click during cross-window propagation is recorded and rejected by shared stopped authority',async t=>{
   const s=await compactMirror();await s.tick(s.sidebar,s.compact);
   const statusGate=deferred(),providerGate=deferred();s.compact.options.workflowStatusGate=statusGate;s.compact.options.providerStatusGate=providerGate;
@@ -1003,11 +1034,41 @@ test('Stop observations prevents a queued Jev Start and incomplete activation fr
   assert.equal(f.state.enabled,false);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
 });
 
-test('reopening with a running provider but stopped observations reconciles to stopped without a model request',async()=>{
-  const f=await harness({panel:true,state:{enabled:false},providerStatus:{configured:true,running:true}});
+test('collector dependency Stop routes an idle reopened panel through acknowledged workflow shutdown',async()=>{
+  const {create}=require('../extension/workflow-session.js');
+  const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};
+  const events=[];
+  const workflow=create({readProvider:async()=>structuredClone(provider),controlProvider:async command=>{
+    events.push(command.action);provider.running=false;return structuredClone(provider);
+  },pauseActions:async()=>{events.push('native pause');return true;},
+  automatic:{status:()=>({state:'disarmed',recoveryPending:false}),disarm:()=>{}}});
+  assert.equal(workflow.status().reason,'not_started');
+  const f=await harness({panel:true,proposals:true,state:{enabled:false,collectorCommandId:null},workflowSession:workflow,readProvider:async()=>structuredClone(provider)});
   await f.flush();assert.equal(f.modelTicks(),0);
-  assert.equal(f.providerRequests.find(value=>value.url.endsWith('/control')).body.action,'stop');
+  assert.equal(f.panelMessages.find(value=>value.type==='WORKFLOW_STOP')?.collectorCommandId,null);
+  assert.deepEqual(events,['stop','native pause']);
+  assert.equal(workflow.status().reason,'source_or_safety_paused');
+  assert.equal(f.providerRequests.some(value=>value.url.endsWith('/control')),false);
+  assert.equal(f.panelMessages.some(value=>value.type==='privateTicket'&&value.event==='PAUSE'),false);
   assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
+});
+
+test('collector dependency Stop supersession clears only its local provisional flags without pausing native actions',async()=>{
+  const gate=deferred(),f=await harness({panel:true,proposals:true,state:{enabled:true,collectorCommandId:1},
+    providerStatus:{configured:true,running:true},workflowStatus:{state:'running',mode:'manual'},
+    workflowStopReply:async()=>{await gate.promise;return {status:'dependency_stop_superseded'};}});
+  f.render();await f.flush();
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
+  await f.setStorage({enabled:false});await f.flush();
+  await f.setStorage({enabled:true,collectorCommandId:2});
+  gate.resolve();await f.flush();
+  assert.equal(f.panelMessages.find(value=>value.type==='WORKFLOW_STOP')?.origin,'collector_dependency');
+  assert.equal(f.panelMessages.some(value=>value.type==='cancelCapture'||value.type==='privateTicket'&&value.event==='PAUSE'),false);
+  assert.equal(f.providerRequests.some(value=>value.url.endsWith('/control')),false);
+  assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/Stop is unconfirmed|Run stopped/);
+  assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
+  f.render();await f.flush();
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
 });
 
 test('a late Start response cannot undo the overview Stop button',async()=>{
@@ -1026,8 +1087,9 @@ test('an unconfirmed Stop never claims success or resumes model requests from a 
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
 });
 
-test('both failed Stop transports leave observer text unconfirmed without claiming Jev stopped',async()=>{
-  const f=await harness({panel:true,failedControls:true,failedCollector:true,state:{enabled:true},providerStatus:{configured:true,running:true}});
+test('failed collector, direct and workflow Stop transports leave observer text unconfirmed',async()=>{
+  const f=await harness({panel:true,failedControls:true,failedCollector:true,failedWorkflowStop:true,
+    state:{enabled:true},providerStatus:{configured:true,running:true}});
   await f.click('toggleObservations');await f.flush();await f.flush();
   assert.equal(f.state.enabled,false);assert.equal(f.modelTicks(),0);
   assert.match(f.elements.get('observerControlStatus').textContent,/Jev stop is unconfirmed/);
