@@ -2314,6 +2314,17 @@ test('receipt diagnostic stays visible for the current Manual unknown across pas
   assert.equal(status(),'Order preparation: UNKNOWN · own submission unresolved');
 });
 
+test('receipt diagnostic from a delayed commit cannot overwrite the next collector context',async()=>{
+  const fixture=candidateFixture('NO'),commitGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate,
+    commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',receiptDiagnostic:'review_gone'}});
+  const selected=f.click('noSelectBUY');await f.flush();
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+  await f.setStorage({collectorCommandId:fixture.state.collectorCommandId+1});
+  commitGate.resolve();await selected;
+  assert.doesNotMatch(f.elements.get('manualOrderStatus').textContent,/Original review disappeared/);
+});
+
 test('pausing Jev preserves observations but close requires a fresh valid Manual run after coherent Stop',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};

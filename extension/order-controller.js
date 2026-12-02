@@ -137,12 +137,17 @@
         abandonReview(error||'review_changed');return status();
       }
       submitted.add(reviewId);suspended=null;state={kind:'SUBMITTING',reason:null,review};
+      let receiptDiagnostic;
       try{
         const result=app?await adapter.submitOwned(review,tabId,permit,()=>token===generation&&validate(intent,adapter.readAccount(tabId),permit)===null):await adapter.submit(review,tabId);
         state={kind:result?.clicked===true?'UNKNOWN':'PAUSED',reason:result?.clicked===true?'submission_unconfirmed':result?.reason||'submission_not_started',review};
-        if(app)state.nativeOutcome=result;
+        if(app&&result){
+          const {receiptDiagnostic:diagnostic,...nativeOutcome}=result;
+          state.nativeOutcome=nativeOutcome;receiptDiagnostic=diagnostic;
+        }
       }catch{state={kind:'UNKNOWN',reason:'submission_response_lost',review};}
-      return reconcile(tabId);
+      const result=reconcile(tabId);
+      return receiptDiagnostic&&token===generation?{...result,receiptDiagnostic}:result;
     }
     function reconcile(tabId){
       const snapshot=adapter.readAccount(tabId);

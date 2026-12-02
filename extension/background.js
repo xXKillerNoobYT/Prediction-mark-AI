@@ -1010,7 +1010,8 @@ chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect'
 if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
 connectObserver();
 
-function requestPrivate(message){
+const receiptDiagnostics=new Set(['review_still_visible','review_gone','receipt_id_unverified','receipt_fields_unverified']);
+function requestPrivate(message,manualUi=false){
   if(message.event==='READ'&&[...privateRequests].some(record=>['PAUSE','OFF'].includes(record.event)))
     return Promise.resolve({status:{kind:'PAUSED',reason:'native_pause_pending'}});
   message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
@@ -1084,6 +1085,7 @@ function requestPrivate(message){
           const isCurrent=()=>epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt&&Date.now()<record.expiresAt
             &&entryCurrent(record.entryAuthority,publicState.observation.roundKey)&&workflow?.status().state==='running'
             &&workflow.status().stopPending===false&&workflow.status().recoveryPending===false&&!record.roleInvalidated;
+          if(manualUi)record.receiptDiagnosticCurrent=()=>isCurrent()&&workflow.status().mode==='manual';
           const binding={...review.binding,generation:record.commandId};
           record.ownPool=executionBook.profileScope;record.ownReview=review;
           record.ownPermit=await ownExecution.reserveForCommit(review,{runId:executionBook.activeRun.runId,attemptId:'attempt-'+crypto.randomUUID(),
@@ -1114,7 +1116,9 @@ function requestPrivate(message){
       return pausing?response:messageDeadline(response,receiptTimeout);
     });
     const outcome=pausing?messageDeadline(routing,Math.max(0,record.expiresAt-Date.now())):routing;
-    outcome.catch(()=>{if(pausing)record.terminal=true;return cancel();}).then(async value=>{
+    outcome.catch(()=>{if(pausing)record.terminal=true;return cancel();}).then(async response=>{
+      const {receiptDiagnostic,...withoutDiagnostic}=response||{};
+      const value=receiptDiagnostic===undefined?response:withoutDiagnostic;
       if(pausing)record.terminal=true;
       if(record.roleInvalidated){const stopped=record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}};
         return publish(record.ownPermit?await ownPrivateResponse(stopped,record):stopped);}
@@ -1131,7 +1135,11 @@ function requestPrivate(message){
         void workflow?.observePrivate(retained.snapshot,undefined,retained.order);
         void chrome.storage.local.get('observation').then(publicState=>workflow?.observePrivate(retained.snapshot,publicState.observation?.window?.end,retained.order,publicState.observation,{allowBudgetComplete:message.event==='READ'})).catch(()=>{});
       }
-      publish(retained);
+      const native=value?.order?.nativeOutcome;
+      const showDiagnostic=receiptDiagnostics.has(receiptDiagnostic)&&record.dispatched&&record.ownPermit&&record.receiptDiagnosticCurrent?.()
+        &&value?.order?.review?.id===message.reviewId&&native?.clicked===true&&!native.receipt
+        &&retained?.order===owned?.order&&retained.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved';
+      publish(showDiagnostic?{...retained,order:{...retained.order,receiptDiagnostic}}:retained);
     }).finally(()=>privateRequests.delete(record));
   });
 }
@@ -1210,7 +1218,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       reply(age>=0&&age<5000&&automaticRead?.privateReply?automaticRead.privateReply:{status:{kind:'PAUSED',reason:'automatic_read_pending'}});return false;
     }
     if(message.event!=='READ'){revokeSettlementAuthority();autoSession?.disarm('manual_action');}
-    Promise.resolve().then(()=>requestPrivate(message)).then(reply);return true;
+    Promise.resolve().then(()=>requestPrivate(message,true)).then(reply);return true;
   }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']
     .some(page=>sender.url===chrome.runtime.getURL(page)) && message.type==='cancelCapture') {

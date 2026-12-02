@@ -79,6 +79,13 @@ if (globalThis.chrome?.storage) {
   let manualUiView=null,manualUiSequence=0,manualUiReport=null,manualUiAttempted=0,manualUiPublishing=false;
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
+  const receiptDiagnosticText=new Map([
+    ['review_still_visible','Original review stayed visible after the click.'],
+    ['review_gone','Original review disappeared before a receipt could be verified.'],
+    ['receipt_id_unverified','Original review showed no verified new order ID.'],
+    ['receipt_fields_unverified','The receipt details could not be verified.']
+  ]);
+  const isOwnSubmissionUnknown=order=>order?.kind==='UNKNOWN'&&order.reason==='own_submission_unresolved';
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
   let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,workflowReadBusy=false,workflowGeneration=0,autoConfirmUntil=0,autoConfirmFingerprint=null,countdownSaving=false;
   const isPanel = document.body.dataset?.surface === 'panel';
@@ -550,7 +557,10 @@ if (globalThis.chrome?.storage) {
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
     if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
-    setText('manualOrderStatus',`Order preparation: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}`);
+    if(executionAttempt?.receiptDiagnostic&&(!isOwnSubmissionUnknown(manualStatus)||executionAttempt.receiptDiagnostic.context!==privateContextKey()))
+      delete executionAttempt.receiptDiagnostic;
+    const receiptDetail=executionAttempt?.receiptDiagnostic?.text;
+    setText('manualOrderStatus',`Order preparation: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}${receiptDetail?' · '+receiptDetail:''}`);
     const reviewedMarket=review&&state.observation&&review.binding?.roundKey===state.observation.roundKey?`${state.observation.title} · Target $${state.observation.threshold}`:'Previously reviewed market';
     const reviewTotal=review&&Number.isFinite(review.quantity)&&Number.isFinite(review.limitCents)&&Number.isFinite(review.feesCents)
       ?review.quantity*review.limitCents+(review.action==='CLOSE'?-review.feesCents:review.feesCents):null;
@@ -1155,7 +1165,9 @@ if (globalThis.chrome?.storage) {
   }
   async function stopWorkflow(){
     autoConfirmUntil=0;autoConfirmFingerprint=null;
-    const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;renderWorkflow();
+    const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;
+    if(executionAttempt)delete executionAttempt.receiptDiagnostic;
+    renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
     try{const value=await workflowRequest('WORKFLOW_STOP');if(generation!==workflowGeneration)return;acceptWorkflow(value);
       setText('workflowControlResult',['stopped','completed'].includes(value.state)&&value.reason!=='stop_unconfirmed'
@@ -1223,7 +1235,7 @@ if (globalThis.chrome?.storage) {
     if(privateMutation)return null;
     privateMutation={generation:++privateUiGeneration,context:privateContextKey()};return privateMutation;
   }
-  function acceptPrivate(value){
+  function acceptPrivate(value,commitContext){
     if(value?.snapshot){privateSnapshot=value.snapshot;executionBook=value.executionBook||null;}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
@@ -1236,6 +1248,9 @@ if (globalThis.chrome?.storage) {
     if(value?.status&&typeof value.status==='object')privateStatus=value.status;
     if(value?.order&&typeof value.order==='object')manualStatus=value.order;
     if(executionAttempt){
+      if(!isOwnSubmissionUnknown(manualStatus))delete executionAttempt.receiptDiagnostic;
+      else if(commitContext&&receiptDiagnosticText.has(manualStatus.receiptDiagnostic))
+        executionAttempt.receiptDiagnostic={context:commitContext,text:receiptDiagnosticText.get(manualStatus.receiptDiagnostic)};
       const uncertain=['UNKNOWN','SUBMITTING'].includes(manualStatus.kind);
       const reconciled=['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(manualStatus.kind)
         &&(executionBook?.currentRound?.ownOrders?.state==='known'||privateSnapshot?.orders?.state==='known')&&privateSnapshot?.binding?.roundKey===executionAttempt.roundKey;
@@ -1303,7 +1318,7 @@ if (globalThis.chrome?.storage) {
       if(!current?.eligible||current.id!==proposal.id||review.action!==action||review.side!==side||review.quantity!==proposal.quantity
         ||review.limitCents!==proposal.limits.recommendedCents||review.binding?.roundKey!==proposal.roundKey){manualStatus={kind:'PAUSED',reason:'review_or_proposal_changed'};await privateRequest('PAUSE');return;}
       executionAttempt={roundKey:review.binding.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
-      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt);
+      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,mutation.context);
     }finally{if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
   async function submitManualOrder(){
@@ -1311,7 +1326,7 @@ if (globalThis.chrome?.storage) {
     if(['BUY','BUY_MORE'].includes(manualStatus.review.action)&&entryChange&&!entryChange.confirmed)return;
     const mutation=beginPrivateMutation();if(!mutation)return;
     const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
-    try {const response=await privateRequest('COMMIT',undefined,{reviewId});if(privateOperationCurrent(mutation))acceptPrivate(response);}
+    try {const response=await privateRequest('COMMIT',undefined,{reviewId});if(privateOperationCurrent(mutation))acceptPrivate(response,mutation.context);}
     finally {if(privateMutation===mutation)privateMutation=null;render();}
   }
   async function prepareCancellation(orderId){

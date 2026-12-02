@@ -489,8 +489,9 @@
     function ownedFacts(scope,review,startedAt){
       const env=readPublic(),o=env.observation;
       if(!scope?.isConnected||!visible(scope)||!o||o.roundKey!==review.binding.roundKey||o.sourceUrl!==review.binding.sourceUrl
-        ||!targetMatches(scope,scope,o))return null;
+        ||!targetMatches(scope,scope,o))return {diagnostic:'receipt_fields_unverified'};
       const orderId=value(scope,['Order ID','Order number']),nativeStatus=value(scope,['Status']);
+      if(!/^[A-Za-z0-9_:-]{1,120}$/.test(orderId||''))return {diagnostic:'receipt_id_unverified'};
       const status=({Pending:'PENDING','Partially filled':'PARTIALLY_FILLED',Filled:'FILLED',Canceled:'CANCELED',Rejected:'REJECTED',Expired:'EXPIRED',Settled:'SETTLED'})[nativeStatus];
       const side=value(scope,['Side'])?.toUpperCase(),quantity=count(value(scope,['Contracts','Quantity']));
       const filledQuantity=count(value(scope,['Filled contracts'])),remainingQuantity=count(value(scope,['Remaining contracts']));
@@ -502,13 +503,13 @@
         :['FILLED','SETTLED'].includes(status)?filledQuantity===quantity&&remainingQuantity===0
         :status==='REJECTED'?filledQuantity===0&&remainingQuantity===0
         :['CANCELED','EXPIRED'].includes(status)&&filledQuantity<quantity&&remainingQuantity===0;
-      if(!/^[A-Za-z0-9_:-]{1,120}$/.test(orderId||'')||!status||side!==review.side||value(scope,['Action'])!=='Buy'
+      if(!status||side!==review.side||value(scope,['Action'])!=='Buy'
         ||quantity!==review.quantity||limitCents!==review.limitCents||!Number.isSafeInteger(filledQuantity)||!Number.isSafeInteger(remainingQuantity)
         ||!quantitiesValid
         ||feeText!==null&&(!Number.isSafeInteger(feeCents)||feeCents<0)
-        ||!Number.isFinite(sourceUpdatedAt)||sourceUpdatedAt<startedAt||sourceUpdatedAt>observedAt)return null;
-      return {brokerOrderId:orderId,status,side,quantity,limitCents,filledQuantity,remainingQuantity,feeCents,feeUnit:feeCents===null?null:'cents',
-        observedAt,receivedAt:observedAt,sourceUpdatedAt};
+        ||!Number.isFinite(sourceUpdatedAt)||sourceUpdatedAt<startedAt||sourceUpdatedAt>observedAt)return {diagnostic:'receipt_fields_unverified'};
+      return {receipt:{brokerOrderId:orderId,status,side,quantity,limitCents,filledQuantity,remainingQuantity,feeCents,feeUnit:feeCents===null?null:'cents',
+        observedAt,receivedAt:observedAt,sourceUpdatedAt}};
     }
     async function submitOwned(review,tabId,permit,check=()=>false){
       const startedAt=now(),noClick=reason=>({clicked:false,reason,observedAt:now(),receivedAt:now()});
@@ -520,13 +521,18 @@
       const button=reviewOwnership.summary?reviewOwnership.final:uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
       if(!button||!click(button,check))return noClick('submission_not_started');
       // Only this exact owned Review component may establish the first result; global history is never scanned.
+      let receiptDiagnostic;
       const receipt=await waitFor(()=>{
         if(now()>=permit.expiresAt)return null;
+        if(!scope.isConnected||!visible(scope)){receiptDiagnostic='review_gone';return null;}
         const stillReview=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)))
           ||summary&&all(scope,'span').some(node=>!node.children.length&&text(node)==='Order Summary');
-        const facts=stillReview?null:ownedFacts(scope,review,startedAt);return facts&&!existingIds.has(facts.brokerOrderId)?facts:null;
+        if(stillReview){receiptDiagnostic='review_still_visible';return null;}
+        const facts=ownedFacts(scope,review,startedAt);
+        if(facts.receipt&&!existingIds.has(facts.receipt.brokerOrderId))return facts.receipt;
+        receiptDiagnostic=facts.diagnostic||'receipt_id_unverified';return null;
       },()=>check()&&now()<permit.expiresAt);
-      return {clicked:true,...(receipt?{receipt}:{}),observedAt:now(),receivedAt:now()};
+      return {clicked:true,...(receipt?{receipt}:receiptDiagnostic?{receiptDiagnostic}:{}),observedAt:now(),receivedAt:now()};
     }
     function readOwned(target){
       const o=readPublic().observation;
@@ -538,7 +544,7 @@
       if(ids.length!==1)return {kind:'conflict'};
       const scope=ids[0].closest('article, li, [role="row"], form');
       if(!scope)return {kind:'unobserved'};
-      const receipt=ownedFacts(scope,{binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl},side:target.side,quantity:target.quantity,limitCents:target.limitCents},target.lastReceipt?.sourceUpdatedAt);
+      const {receipt}=ownedFacts(scope,{binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl},side:target.side,quantity:target.quantity,limitCents:target.limitCents},target.lastReceipt?.sourceUpdatedAt);
       return receipt?.brokerOrderId===target.brokerOrderId?{kind:'receipt',receipt}:{kind:'conflict'};
     }
     function owns(node){

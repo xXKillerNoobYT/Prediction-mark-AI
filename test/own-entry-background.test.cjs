@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,realWorkflow=false,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0}={}){
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,realWorkflow=false,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0}={}){
   let now=T+offset,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],title=offset?'BTC 15 min · 6:45–7:00 PM EST':'BTC 15 min · 6:30–6:45 PM EST';
   const start=offset?'6:45':'6:30',end=offset?'7:00':'6:45';
@@ -31,7 +31,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,beforeWrite
       const attempt=attempts.at(-1);assert.equal(attempt.state,'DISPATCHED');assert.equal(attempt.reviewId,r.id);
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
       clicks++;if(lostReply)throw Error('synthetic response lost');
-      if(receiptDiagnostic!==undefined)return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};
+      if(receiptDiagnostic!==undefined){now+=diagnosticDelay;return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};}
       return {clicked:true,receipt:{brokerOrderId:offset?'own-broker-next':'own-broker-1',status:nativeStatus,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
         filledQuantity:nativeStatus==='FILLED'?r.quantity:0,remainingQuantity:nativeStatus==='FILLED'?0:r.quantity,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
   const controller=Controller.create({adapter,readExecutionBook:()=>book,now:()=>now});
@@ -44,8 +44,9 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,beforeWrite
         if(pauseUnknown)return {status:{kind:'UNKNOWN',reason:'pause_unconfirmed'},order:{kind:'UNKNOWN',reason:'pause_unconfirmed'}};
         return {...nativeReply(),status:{kind:'OFF',reason:'user_pause',generation:1}};}
       if(message.event==='PREPARE')await controller.prepare(message.proposal,tab);
-      if(message.event==='COMMIT')await controller.submit(message.reviewId,tab,message.ownPermit,message.commandId);
+      const submitted=message.event==='COMMIT'?await controller.submit(message.reviewId,tab,message.ownPermit,message.commandId):null;
       const response=nativeReply();if(message.event==='READ'&&message.ownReadTargets)response.ownedReads=message.ownReadTargets.map(target=>({attemptId:target.attemptId,...(readReceipt?{kind:'receipt',receipt:{...readReceipt,observedAt:now,receivedAt:now}}:{kind:'unobserved'})}));
+      if(submitted?.receiptDiagnostic)response.receiptDiagnostic=submitted.receiptDiagnostic;
       return response;}},runtime:{id:'fixture',getURL:p=>'chrome-extension://fixture/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...args){super(...(args.length?args:[now]));}static now(){return now;}}
   const WorkflowSession={create(options){const status=()=>({state:workflowState,mode,reason:null,startBlocker:null,stopPending:false,recoveryPending:false,cycleLimit:5,remainingCycles:5,limits,automatic:options.automatic.status()});return {
@@ -101,9 +102,9 @@ test('storage failure blocks before native submit and an unknown reply preserves
   await lost.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(lost.clicks(),1);
 });
 test('receipt diagnostic is returned only to the originating Manual commit with a durable unknown',async()=>{
-  for(const mode of ['manual','automatic','unrecognized']){
+  for(const mode of ['manual','automatic','unrecognized','expired']){
     const receiptDiagnostic=mode==='unrecognized'?'synthetic private text':'review_gone';
-    const f=fixture({receiptDiagnostic});await f.ready();const reviewId=await f.prepare();
+    const f=fixture({receiptDiagnostic,diagnosticDelay:mode==='expired'?2000:0});await f.ready();const reviewId=await f.prepare();
     const reply=mode==='automatic'?await vm.runInContext(`automaticRequest('COMMIT',undefined,{reviewId:${JSON.stringify(reviewId)}})`,f.context)
       :await f.call({type:'privateTicket',event:'COMMIT',reviewId});
     assert.equal(f.clicks(),1);
