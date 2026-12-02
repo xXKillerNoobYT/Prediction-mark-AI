@@ -557,9 +557,8 @@ if (globalThis.chrome?.storage) {
     }
     const review=manualStatus.review,ready=manualStatus.kind==='REVIEW_READY'&&!!review;
     if(byId('manualReviewCard'))byId('manualReviewCard').hidden=!review;
-    if(executionAttempt?.receiptDiagnostic&&(!isOwnSubmissionUnknown(manualStatus)||executionAttempt.receiptDiagnostic.context!==privateContextKey()))
-      delete executionAttempt.receiptDiagnostic;
-    const receiptDetail=executionAttempt?.receiptDiagnostic?.text;
+    refreshReceiptDisplay();
+    const receiptDetail=executionAttempt?.receiptDisplay?.text;
     setText('manualOrderStatus',`Order preparation: ${manualStatus.kind.replaceAll('_',' ')}${manualStatus.reason?' · '+manualStatus.reason.replaceAll('_',' '):''}${receiptDetail?' · '+receiptDetail:''}`);
     const reviewedMarket=review&&state.observation&&review.binding?.roundKey===state.observation.roundKey?`${state.observation.title} · Target $${state.observation.threshold}`:'Previously reviewed market';
     const reviewTotal=review&&Number.isFinite(review.quantity)&&Number.isFinite(review.limitCents)&&Number.isFinite(review.feesCents)
@@ -1166,7 +1165,7 @@ if (globalThis.chrome?.storage) {
   async function stopWorkflow(){
     autoConfirmUntil=0;autoConfirmFingerprint=null;
     const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;
-    if(executionAttempt)delete executionAttempt.receiptDiagnostic;
+    if(executionAttempt)delete executionAttempt.receiptDisplay;
     renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
     try{const value=await workflowRequest('WORKFLOW_STOP');if(generation!==workflowGeneration)return;acceptWorkflow(value);
@@ -1235,7 +1234,25 @@ if (globalThis.chrome?.storage) {
     if(privateMutation)return null;
     privateMutation={generation:++privateUiGeneration,context:privateContextKey()};return privateMutation;
   }
-  function acceptPrivate(value,commitContext){
+  function receiptDisplayBinding(binding){
+    const o=state.observation;
+    if(!currentMarketReady()||!Array.isArray(o?.conflicts)||!currentObservationBound(o)||typeof binding?.documentId!=='string'||!binding.documentId.trim()
+      ||binding.tabId!==state.eventTabId||binding.collectorCommandId!==state.collectorCommandId
+      ||binding.roundKey!==o.roundKey||binding.sourceUrl!==o.sourceUrl||binding.contractFingerprint!==PublicRecords.contractFingerprint(o))return null;
+    return JSON.stringify([privateContextKey(),binding.documentId]);
+  }
+  function refreshReceiptDisplay(){
+    const display=executionAttempt?.receiptDisplay;
+    if(display&&(display.binding!==receiptDisplayBinding(privateSnapshot?.binding)||display.text&&!isOwnSubmissionUnknown(manualStatus)))
+      delete executionAttempt.receiptDisplay;
+  }
+  function beginExecutionAttempt(review){
+    executionAttempt={roundKey:review.binding?.roundKey};
+    const binding=receiptDisplayBinding(review.binding);
+    if(binding&&binding===receiptDisplayBinding(privateSnapshot?.binding))executionAttempt.receiptDisplay={binding};
+    manualStatus={...manualStatus,kind:'SUBMITTING'};render();
+  }
+  function acceptPrivate(value,fromCommit=false){
     if(value?.snapshot){privateSnapshot=value.snapshot;executionBook=value.executionBook||null;}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
@@ -1248,9 +1265,10 @@ if (globalThis.chrome?.storage) {
     if(value?.status&&typeof value.status==='object')privateStatus=value.status;
     if(value?.order&&typeof value.order==='object')manualStatus=value.order;
     if(executionAttempt){
-      if(!isOwnSubmissionUnknown(manualStatus))delete executionAttempt.receiptDiagnostic;
-      else if(commitContext&&receiptDiagnosticText.has(manualStatus.receiptDiagnostic))
-        executionAttempt.receiptDiagnostic={context:commitContext,text:receiptDiagnosticText.get(manualStatus.receiptDiagnostic)};
+      refreshReceiptDisplay();
+      const display=executionAttempt.receiptDisplay;
+      if(fromCommit&&display&&isOwnSubmissionUnknown(value?.order)&&display.binding===receiptDisplayBinding(value.snapshot?.binding))
+        display.text=receiptDiagnosticText.get(value.order.receiptDiagnostic);
       const uncertain=['UNKNOWN','SUBMITTING'].includes(manualStatus.kind);
       const reconciled=['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(manualStatus.kind)
         &&(executionBook?.currentRound?.ownOrders?.state==='known'||privateSnapshot?.orders?.state==='known')&&privateSnapshot?.binding?.roundKey===executionAttempt.roundKey;
@@ -1317,16 +1335,16 @@ if (globalThis.chrome?.storage) {
       const current=actionProposals()?.sides[side]?.find(value=>value.action===action),review=manualStatus.review;
       if(!current?.eligible||current.id!==proposal.id||review.action!==action||review.side!==side||review.quantity!==proposal.quantity
         ||review.limitCents!==proposal.limits.recommendedCents||review.binding?.roundKey!==proposal.roundKey){manualStatus={kind:'PAUSED',reason:'review_or_proposal_changed'};await privateRequest('PAUSE');return;}
-      executionAttempt={roundKey:review.binding.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
-      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,mutation.context);
+      beginExecutionAttempt(review);
+      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,true);
     }finally{if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
   async function submitManualOrder(){
     if(privateMutation||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
     if(['BUY','BUY_MORE'].includes(manualStatus.review.action)&&entryChange&&!entryChange.confirmed)return;
     const mutation=beginPrivateMutation();if(!mutation)return;
-    const reviewId=manualStatus.review.id;executionAttempt={roundKey:manualStatus.review.binding?.roundKey};manualStatus={...manualStatus,kind:'SUBMITTING'};render();
-    try {const response=await privateRequest('COMMIT',undefined,{reviewId});if(privateOperationCurrent(mutation))acceptPrivate(response,mutation.context);}
+    const review=manualStatus.review;beginExecutionAttempt(review);
+    try {const response=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(privateOperationCurrent(mutation))acceptPrivate(response,true);}
     finally {if(privateMutation===mutation)privateMutation=null;render();}
   }
   async function prepareCancellation(orderId){
@@ -1392,6 +1410,7 @@ if (globalThis.chrome?.storage) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     for (const [key, value] of Object.entries(changes)) state[key] = value.newValue;
+    refreshReceiptDisplay();
     if(changes.researchEntryAuthority){
       const next=changes.researchEntryAuthority.newValue;
       if(!next||!entryAuthority||next.instance!==entryAuthority.instance||next.epoch!==entryAuthority.epoch||next.blocked){entryStatus=null;invalidateEntryIntent();}
