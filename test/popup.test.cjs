@@ -2292,6 +2292,28 @@ test('unknown submission outcomes remain visible and are never replayed by refre
   assert.equal(f.elements.get('submitManualOrder').disabled,true);
 });
 
+test('receipt diagnostic stays visible for the current Manual unknown across passive reads',async()=>{
+  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+  const unknown={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};
+  const readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'IDLE'}};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,readReply,
+    commitOutcome:{...unknown,receiptDiagnostic:'review_gone'}});
+  await f.click('noSelectBUY');
+  const status=()=>f.elements.get('manualOrderStatus').textContent;
+  assert.match(status(),/UNKNOWN.*own submission unresolved.*Original review disappeared/);
+  readReply.order=unknown;
+  await f.click('checkTicket');
+  assert.match(status(),/UNKNOWN.*own submission unresolved.*Original review disappeared/);
+  assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+  readReply.order={kind:'FILLED'};
+  await f.click('checkTicket');
+  assert.equal(status(),'Order preparation: FILLED');
+  readReply.order=unknown;
+  await f.click('checkTicket');
+  assert.equal(status(),'Order preparation: UNKNOWN · own submission unresolved');
+});
+
 test('pausing Jev preserves observations but close requires a fresh valid Manual run after coherent Stop',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
