@@ -4,6 +4,146 @@ const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
 const fixture=fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8');
 const sources=['market.js','public-records.js','estimate.js','order-sizing.js','auto-policy.js','ticket.js','order-controller.js'].map(file=>fs.readFileSync(path.join(__dirname,'../extension',file),'utf8'));
 
+async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true,condition='normal'}={}){
+  const page=await browser.newPage();
+  try{
+    await page.route('**/*',route=>route.abort());await page.setContent('<!doctype html><h1>BTC 15 min · 6:30–6:45 PM EST</h1><form></form>');
+    for(const content of sources)await page.addScriptTag({content});
+    return await page.evaluate(async ({side,switchSide,role,info,condition})=>{
+      const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,sideClicks=0,reviewClicks=0,clicks=0,infoClicks=0,editClicks=0,controller;
+      Date.now=()=>tick;
+      const label=side=>side==='YES'?'Yes':'No',initial=switchSide?(side==='YES'?'NO':'YES'):side,form=document.querySelector('form');
+      let selected=initial;
+      const entryControl=s=>role?`<div role="button" tabindex="0" aria-disabled="false" data-side="${s}"><span>Buy ${label(s)}</span></div>`
+        :`<button type="button" data-side="${s}">Buy ${label(s)}</button>`;
+      form.innerHTML=`<header><span id="entry-target">${label(initial)} · $100.00 or above</span>${entryControl('YES')}${entryControl('NO')}</header>
+        <label>Buy in <select><option selected>Contracts</option></select></label>
+        <label>Contracts <input id="quantity" type="text" placeholder="0" value="0"></label>
+        <label>Limit Price <input id="limit" type="text" placeholder="0.1¢" value=""></label>
+        <label>Time in force <select><option selected>Good till date</option></select></label><button type="button" id="review">Review order</button>`;
+      const wanted=form.querySelector(`[data-side="${side}"]`);
+      if(condition==='SIDE_DISABLED')wanted.setAttribute('aria-disabled','true');
+      if(condition==='SIDE_DISABLED_ATTRIBUTE')wanted.setAttribute('disabled','');
+      if(condition==='SIDE_MISSING_ENABLED')wanted.removeAttribute('aria-disabled');
+      if(condition==='SIDE_UNKNOWN_ENABLED')wanted.setAttribute('aria-disabled','unknown');
+      if(condition==='SIDE_WRONG_ROLE')wanted.setAttribute('role','link');
+      if(condition==='SIDE_TABINDEX')wanted.setAttribute('tabindex','-1');
+      if(condition==='SIDE_INERT')wanted.parentElement.setAttribute('inert','');
+      if(condition==='SIDE_PARENT_DISABLED')wanted.parentElement.setAttribute('aria-disabled','true');
+      if(condition==='SIDE_DUPLICATE')wanted.after(wanted.cloneNode(true));
+      if(condition==='SIDE_NATIVE_DUPLICATE')wanted.insertAdjacentHTML('afterend',`<button type="button">Buy ${label(side)}</button>`);
+      if(condition==='SIDE_OUTSIDE_FORM')document.body.append(wanted);
+      if(condition==='SIDE_OUTSIDE_HEADER')form.append(wanted);
+      if(condition==='ROLE_REVIEW'){const roleReview=document.createElement('div');roleReview.id='review';roleReview.setAttribute('role','button');roleReview.textContent='Review order';form.querySelector('#review').replaceWith(roleReview);}
+      const entryHTML=form.innerHTML;
+      function bindEntry(){
+        for(const node of document.querySelectorAll('[data-side]'))node.addEventListener('click',()=>{
+          sideClicks++;if(condition==='SIDE_NO_UPDATE')return;
+          selected=node.dataset.side;form.querySelector('#entry-target').textContent=label(selected)+' · $100.00 or above';
+          if(condition==='SIDE_STOP')controller.pause('user_pause');
+        });
+        form.querySelector('#review').addEventListener('click',renderReview);
+      }
+      const fields=pairs=>'<dl>'+pairs.map(([name,value])=>`<dt>${name}</dt><dd>${value}</dd>`).join('')+'</dl>';
+      form.addEventListener('submit',event=>event.preventDefault());
+      function renderReview(countClick=true){
+        if(countClick!==false)reviewClicks++;
+        const quantity=form.querySelector('#quantity').value,price=form.querySelector('#limit').value.replace(/¢$/,'');
+        const annotation=info?'<button id="quote-info" type="button" aria-label="bid and ask limit price detail" aria-controls="bid-ask-tooltip" aria-describedby="bid-ask-tooltip" aria-owns="bid-ask-tooltip" aria-expanded="false" aria-busy="false"><span><span><span aria-hidden="true"><svg role="img"><path></path><path></path></svg></span></span></span></button>':'';
+        form.innerHTML=`<div id="card"><header><span>${label(selected)} · $100.00 or above</span></header><div id="review-body">
+          <div><span>Contracts</span><span>${quantity}</span></div>
+          <div id="limit-row"><div id="limit-left"><span>Limit Price</span><span id="quote-aux"><span><span>Bid 13¢ · </span><span>Ask 14¢${annotation}</span></span></span></div><span id="primary-price">${price}¢</span></div>
+          <div><span>Time in Force</span><span>Good till date</span></div>
+          <div><span>Est. Cost</span><span>$0.31</span></div><span id="fee">$0.02 commissions and fees</span>
+          <div><div><span>Order Summary</span></div><p><span>You're placing a limit order to buy ${quantity} contracts of ${label(selected)} · $100.00 or above that expires tomorrow at 6:45 PM. You agree to synthetic terms.</span></p></div>
+          <button type="submit" id="final"><span>Buy</span></button><button type="button" id="edit"><span>Edit</span></button>
+          </div><footer></footer><footer></footer></div>`;
+        const body=form.querySelector('#review-body'),button=form.querySelector('#quote-info'),aux=form.querySelector('#quote-aux');
+        if(condition==='INFO_LABEL')button.setAttribute('aria-label','other detail');
+        if(condition==='INFO_TYPE')button.type='submit';
+        if(condition==='INFO_MISSING_TYPE')button.removeAttribute('type');
+        for(const [mode,attr] of [['INFO_CONTROLS','aria-controls'],['INFO_DESCRIBEDBY','aria-describedby'],['INFO_OWNS','aria-owns']])if(condition===mode)button.setAttribute(attr,'other-tooltip');
+        if(condition==='INFO_EXPANDED')button.setAttribute('aria-expanded','true');
+        if(condition==='INFO_BUSY')button.setAttribute('aria-busy','true');
+        for(const attr of ['aria-label','aria-controls','aria-describedby','aria-owns','aria-expanded','aria-busy'])
+          if(condition==='INFO_MISSING_'+attr)button.removeAttribute(attr);
+        if(condition==='INFO_DISABLED')button.disabled=true;
+        if(condition==='INFO_ARIA_DISABLED')button.setAttribute('aria-disabled','true');
+        if(condition==='INFO_INERT')aux.setAttribute('inert','');
+        if(condition==='INFO_DUPLICATE')button.after(button.cloneNode(true));
+        if(condition==='INFO_FOREIGN'){const foreign=document.createElement('form');foreign.id='foreign-info-form';document.body.append(foreign);button.setAttribute('form',foreign.id);}
+        if(condition==='INFO_WRONG_BRANCH')aux.firstElementChild.firstElementChild.append(button);
+        if(condition==='INFO_TEXT')button.append('submit');
+        if(condition==='INFO_LINK')button.insertAdjacentHTML('beforeend','<a href="#">detail</a>');
+        if(condition==='INFO_INPUT')button.append(document.createElement('input'));
+        if(condition==='INFO_UNSUPPORTED_TAG')button.append(document.createElement('br'));
+        if(condition==='INFO_ROLE')button.setAttribute('role','button');
+        if(condition==='INFO_SELF_FOCUSABLE')button.setAttribute('tabindex','0');
+        if(condition==='INFO_UNKNOWN_CONTROL')aux.insertAdjacentHTML('beforeend','<button type="button"></button>');
+        if(condition==='INFO_FOCUSABLE')button.querySelector('span').setAttribute('tabindex','0');
+        if(condition==='INFO_EDITABLE')button.querySelector('span').setAttribute('contenteditable','true');
+        if(condition==='INFO_SVG_ROLE')button.querySelector('svg').setAttribute('role','button');
+        if(condition==='INFO_AUX_ROLE')aux.setAttribute('role','button');
+        if(condition==='INFO_AUX_FOCUSABLE')aux.setAttribute('tabindex','0');
+        if(condition==='INFO_AUX_EDITABLE')aux.setAttribute('contenteditable','true');
+        if(condition==='INFO_MALFORMED_QUOTES')aux.firstElementChild.firstElementChild.firstChild.textContent='Bid 13¢ ';
+        if(condition==='INFO_DIRECT_AUX'){
+          const left=form.querySelector('#limit-left'),row=left.parentElement;row.replaceChildren(left.firstElementChild,form.querySelector('#primary-price'));row.after(aux);
+        }
+        if(condition==='WRONG_COST')body.querySelector('#fee').previousElementSibling.lastElementChild.textContent='$0.30';
+        if(condition==='WRONG_IDENTITY')form.querySelector('header span').textContent='Yes · $99.00 or above';
+        if(button)button.addEventListener('click',()=>infoClicks++);
+        body.querySelector('#edit').addEventListener('click',()=>{editClicks++;selected=initial;form.innerHTML=entryHTML;bindEntry();});
+        if(condition==='ROLE_FINAL'){const roleFinal=document.createElement('div');roleFinal.id='final';roleFinal.setAttribute('role','button');roleFinal.textContent='Buy';body.querySelector('#final').replaceWith(roleFinal);}
+        body.querySelector('#final').addEventListener('click',()=>{
+          clicks++;tick=base+1;
+          const result=`<h2>${label(selected)} · $100.00 or above</h2><h3>Order submitted</h3>`+fields([
+            ['Contract','BTC 15 min · 6:30–6:45 PM EST'],['Order ID','m8-owned-result'],['Side',label(selected)],['Action','Buy'],['Status','Pending'],
+            ['Contracts','1'],['Filled contracts','0'],['Remaining contracts','1'],['Limit price','29¢'],['Total fees','2¢'],['Updated at',new Date(tick).toISOString()]]);
+          if(condition==='RESULT_SIBLING'){body.innerHTML='<p>Submitted</p>';body.insertAdjacentHTML('afterend','<div>'+result+'</div>');}
+          else body.innerHTML=result;
+          setTimeout(()=>{tick=base+200;},0);
+        });
+      }
+      bindEntry();
+      const at=new Date(tick).toISOString(),url='https://robinhood.com/events/synthetic-ticket',title=document.querySelector('h1').textContent;
+      const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+      const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
+      const observation=PublicRecords.sanitizeObservation({sourceUrl:url,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
+        acquisition:{generation:'synthetic-pair',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+        pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'100.00',condition:'or above',bid:39,ask:40}]});
+      const policy={mode:'manual',manualContracts:1,autoBudgetCents:null,autoMaxContracts:null,revision:1};
+      const env={enabled:true,observation,spot,collectorCommandId:4,orderSizing:policy};
+      const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'m8-document',readPublic:()=>env,now:()=>tick});
+      const before=adapter.readAccount(1);
+      const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:1,eligible:true,eligibilityScope:'app-owned-entry',expiresAt:new Date(base+30000).toISOString(),
+        probability:.85,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:65},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+      let book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'m8-ledger',revision:1,state:'ready',reason:null,validatedAt:base,
+        activeRun:{closedAt:null,quantitySettingsFingerprint:OrderSizing.fingerprint(policy),maxContractsPerCycle:1,maxPriceCents:65},budget:{availableDeclaredCents:300},
+        currentRound:{roundKey:before.binding.roundKey,contractFingerprint:before.contractFingerprint,initialBuyBlockedReason:null,ownPosition:{state:'none'},
+          ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0}},priorOwnedRounds:[]};
+      controller=OrderController.create({adapter,readExecutionBook:()=>book,now:()=>tick});
+      if(['PREEXISTING_REVIEW','PREEXISTING_ROLE_EDIT'].includes(condition)){
+        form.querySelector('#quantity').value='1';form.querySelector('#limit').value='29';
+        renderReview(false);
+        if(condition==='PREEXISTING_ROLE_EDIT'){const edit=document.createElement('div');edit.setAttribute('role','button');edit.textContent='Edit';form.querySelector('#edit').replaceWith(edit);}
+      }
+      const prepared=await controller.prepare(proposal,1),review=prepared.review;
+      if(!review)return {prepared,sideClicks,reviewClicks,clicks,infoClicks,editClicks};
+      if(condition==='FINAL_CLONE'){const node=form.querySelector('#final');node.replaceWith(node.cloneNode(true));}
+      if(condition==='FEE_CHANGED')form.querySelector('#fee').textContent='$0.03 commissions and fees';
+      if(condition==='INFO_CHANGED')form.querySelector('#quote-info').setAttribute('aria-label','changed detail');
+      if(condition==='BINDING_CHANGED')env.collectorCommandId++;
+      if(condition==='STOP_BEFORE')controller.pause('user_pause');
+      book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:1}}};
+      const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:2,attemptId:'m8-attempt',submitRequestId:'m8-submit',binding:{...before.binding,generation:8},
+        expiresAt:base+100,issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
+      const submitted=await controller.submit(review.id,1,permit,8);await controller.submit(review.id,1,permit,8);
+      return {prepared,submitted,sideClicks,reviewClicks,clicks,infoClicks,editClicks,book,rawOrders:before.orders.state,rawPosition:before.position.state};
+    },{side,switchSide,role,info,condition});
+  }finally{await page.close();}
+}
+
 async function scenario(browser,mode='PENDING',summaryLayout=false){
   const page=await browser.newPage();
   try{
@@ -395,6 +535,85 @@ test('M7 legacy nested auxiliary SPAN remains supported without malformed direct
     }
     for(const mode of ['PRIMARY_WITHOUT_UNIT','QUOTE_AS_PRIMARY','DUPLICATE_PRIMARY']){
       const r=await scenario(browser,mode,'sibling');assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
+    }
+  }finally{await browser.close();}
+});
+
+function assertM8Ready(result,side){
+  assert.equal(result.prepared.kind,'REVIEW_READY',JSON.stringify(result));assert.equal(result.prepared.review.side,side);
+  assert.equal(result.prepared.review.quantity,1);assert.equal(result.prepared.review.limitCents,29);assert.equal(result.prepared.review.feesCents,2);
+  assert.equal(result.reviewClicks,1);assert.equal(result.clicks,1);assert.equal(result.infoClicks,0);
+  assert.equal(result.submitted.kind,'UNKNOWN');assert.equal(result.submitted.nativeOutcome.receipt.status,'PENDING');
+  assert.equal(result.submitted.nativeOutcome.receipt.side,side);assert.equal(result.submitted.nativeOutcome.receipt.quantity,1);
+  assert.equal(result.rawOrders,'unknown');assert.equal(result.rawPosition,'unknown');assert.equal(result.book.reason,'own_submission_unresolved');
+}
+
+test('M8 unchanged native BUTTON and plain nested Review positive controls remain valid',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO'])assertM8Ready(await m8Scenario(browser,{side,role:false,info:false}),side);
+  }finally{await browser.close();}
+});
+
+test('M8 ENTRY role-DIV side switches reach verified Review and one owned submit in both directions',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO']){
+      assertM8Ready(await m8Scenario(browser,{side,role:false,info:false}),side);
+      const r=await m8Scenario(browser,{side,info:false});assertM8Ready(r,side);assert.equal(r.sideClicks,2);
+      const selected=await m8Scenario(browser,{side,switchSide:false,info:false});assertM8Ready(selected,side);assert.equal(selected.sideClicks,0);
+    }
+  }finally{await browser.close();}
+});
+
+test('M8 exact nested quote-info annotation preserves both primary prices and is never clicked',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO']){
+      assertM8Ready(await m8Scenario(browser,{side,role:false,switchSide:false,info:false}),side);
+      const r=await m8Scenario(browser,{side,role:false,switchSide:false});assertM8Ready(r,side);assert.equal(r.sideClicks,0);
+    }
+  }finally{await browser.close();}
+});
+
+test('M8 combined native ENTRY and nested Review contracts retain one final click and exact body receipt',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO'])assertM8Ready(await m8Scenario(browser,{side}),side);
+    const existing=await m8Scenario(browser,{condition:'PREEXISTING_REVIEW'});assertM8Ready(existing,'NO');assert.equal(existing.editClicks,1);
+    const unrelated=await m8Scenario(browser,{condition:'RESULT_SIBLING'});assert.equal(unrelated.prepared.kind,'REVIEW_READY');assert.equal(unrelated.clicks,1);
+    assert.equal(unrelated.submitted.kind,'UNKNOWN');assert.equal(Object.hasOwn(unrelated.submitted.nativeOutcome,'receipt'),false);
+    assert.equal(unrelated.book.currentRound.ownOrders.submissionPendingQuantity,1);
+  }finally{await browser.close();}
+});
+
+test('M8 ENTRY rejects unavailable, ambiguous and foreign role controls and preserves Stop and readback',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assertM8Ready(await m8Scenario(browser,{role:false,info:false}),'NO');
+    for(const condition of ['SIDE_DISABLED','SIDE_DISABLED_ATTRIBUTE','SIDE_MISSING_ENABLED','SIDE_UNKNOWN_ENABLED','SIDE_WRONG_ROLE','SIDE_TABINDEX','SIDE_INERT','SIDE_PARENT_DISABLED',
+      'SIDE_DUPLICATE','SIDE_NATIVE_DUPLICATE','SIDE_OUTSIDE_FORM','SIDE_OUTSIDE_HEADER','SIDE_NO_UPDATE','SIDE_STOP','ROLE_REVIEW']){
+      const r=await m8Scenario(browser,{info:false,condition});assert.equal(r.prepared.kind,'PAUSED',condition);assert.equal(r.reviewClicks,0,condition);assert.equal(r.clicks,0,condition);
+      if(!['SIDE_NO_UPDATE','SIDE_STOP','ROLE_REVIEW'].includes(condition))assert.equal(r.sideClicks,0,condition);
+      if(condition==='SIDE_STOP')assert.equal(r.prepared.reason,'user_pause');
+    }
+  }finally{await browser.close();}
+});
+
+test('M8 quote-info exception rejects malformed and foreign annotations without expanding direct auxiliary support',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assertM8Ready(await m8Scenario(browser,{role:false,switchSide:false,info:false}),'NO');
+    for(const condition of ['INFO_LABEL','INFO_TYPE','INFO_MISSING_TYPE','INFO_CONTROLS','INFO_DESCRIBEDBY','INFO_OWNS','INFO_EXPANDED','INFO_BUSY',
+      ...['aria-label','aria-controls','aria-describedby','aria-owns','aria-expanded','aria-busy'].map(attr=>'INFO_MISSING_'+attr),
+      'INFO_DISABLED','INFO_ARIA_DISABLED','INFO_INERT','INFO_DUPLICATE','INFO_FOREIGN','INFO_WRONG_BRANCH','INFO_TEXT','INFO_LINK','INFO_INPUT',
+      'INFO_UNKNOWN_CONTROL','INFO_FOCUSABLE','INFO_EDITABLE','INFO_SVG_ROLE','INFO_AUX_ROLE','INFO_AUX_FOCUSABLE','INFO_AUX_EDITABLE',
+      'INFO_UNSUPPORTED_TAG','INFO_ROLE','INFO_SELF_FOCUSABLE','INFO_MALFORMED_QUOTES','INFO_DIRECT_AUX','WRONG_COST','WRONG_IDENTITY','ROLE_FINAL','PREEXISTING_ROLE_EDIT']){
+      const r=await m8Scenario(browser,{role:false,switchSide:false,condition});assert.equal(r.prepared.kind,'PAUSED',condition);assert.equal(r.clicks,0,condition);assert.equal(r.infoClicks,0,condition);
+    }
+  }finally{await browser.close();}
+});
+
+test('M8 recognized annotation does not bypass final node, economics, binding or Stop revalidation',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    assertM8Ready(await m8Scenario(browser,{}),'NO');
+    for(const condition of ['FINAL_CLONE','FEE_CHANGED','INFO_CHANGED','BINDING_CHANGED','STOP_BEFORE']){
+      const r=await m8Scenario(browser,{condition});assert.equal(r.prepared.kind,'REVIEW_READY',condition);assert.equal(r.clicks,0,condition);
+      assert.equal(r.submitted.kind,'PAUSED',condition);assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,1);
     }
   }finally{await browser.close();}
 });
