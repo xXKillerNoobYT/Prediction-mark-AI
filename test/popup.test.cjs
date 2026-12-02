@@ -624,6 +624,16 @@ test('collector dependency Stop is attributed separately from a click on the run
   assert.equal(s.workflow.status().reason,'user_stopped');
 });
 
+test('collector dependency Stop displays a concurrent confirmed user Stop and rejects a mismatched reply',async()=>{
+  for(const [state,reason,result] of [['stopped','user_stopped',/Run stopped/],
+    ['completed','countdown_complete',/Run stopped/],['stopped','countdown_complete',/Stop is unconfirmed/]]){
+    const f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:true},
+      workflowStatus:{state:'running',mode:'manual'},workflowStopResult:{state,reason}});
+    await f.setStorage({enabled:false});await f.flush();
+    assert.match(f.elements.get('workflowControlResult').textContent,result);
+  }
+});
+
 test('B2 a click during cross-window propagation is recorded and rejected by shared stopped authority',async t=>{
   const s=await compactMirror();await s.tick(s.sidebar,s.compact);
   const statusGate=deferred(),providerGate=deferred();s.compact.options.workflowStatusGate=statusGate;s.compact.options.providerStatusGate=providerGate;

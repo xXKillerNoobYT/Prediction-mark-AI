@@ -632,10 +632,27 @@ test('collector dependency Stop cannot replace an existing explicit Stop target'
   const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency'};
   for(let i=0;i<4;i++)assert.equal((await r.invoke(dependency)).stopPending,true);
   assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2,'dependency requests cannot replenish the Stop retry budget');
+  await new Promise(setImmediate);
   r.pauseReply(pauseAck());r.advance(1100);
   await r.invoke(dependency);await new Promise(setImmediate);
   assert.equal(r.health().state,'stopped');assert.equal(r.health().reason,'user_stopped');
   assert.equal((await r.invoke(dependency)).reason,'user_stopped');
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2);
+  r.provider.running=true;
+  assert.equal((await r.invoke(dependency)).reason,'source_or_safety_paused');
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,3);
+});
+
+test('collector dependency Stop shuts down an orphaned provider after a worker restart',async()=>{
+  const r=rig({workflowWrites:true});
+  r.state.enabled=false;
+  assert.equal(r.health().reason,'not_started');assert.equal(r.provider.running,true);
+  const stopped=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency'});
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,1);
+  assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
+  assert.equal(stopped.state,'paused');assert.equal(stopped.reason,'source_or_safety_paused');assert.equal(stopped.stopPending,false);
 });
 
 test('OFF and already-PAUSED native preparation ACKs confirm Stop while known broker orders remain uncanceled',async()=>{
