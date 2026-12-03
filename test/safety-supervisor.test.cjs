@@ -133,6 +133,7 @@ test('ratings-only holds the original execution incident throughout a verified f
       assert.equal((await provider.tick()).status,limit===1?'not_started':'forecast_recorded');
       assert.equal(calls,limit===1?1:2);
       const resumed=provider.status();
+      assert.equal(resumed.ratingsOnlyInstrumentId,limit===1?null:secondInstrument);
       assert.equal(resumed.analysisSession.deadline,initial.analysisSession.deadline);
       assert.equal(resumed.safety.incidentId,incident);assert.equal(resumed.safety.acknowledged,false);
       assert.equal(resumed.safety.ready,false);
@@ -157,16 +158,19 @@ test('ratings-only binds a known instrument within its quarter before dispatch a
       provider.configure({key:'synthetic-no-credential',commandId:1});
       const original=safety(),opened=provider.control({action:'start',newSession:true,purpose:'ratings_only',commandId:2,
         observerGeneration:'first',ratingsIncidentId:original.incidentId});
-      assert.equal(opened.running,true);
+      assert.equal(opened.running,true);assert.equal(opened.ratingsOnlyInstrumentId,firstInstrument);
       const pending=timing==='in_flight'?provider.tick():null;
       now+=100;current=verifiedWorkerInput(now);
-      assert.equal(provider.status().purpose,'ratings_only');
+      const domOnly=provider.status();
+      assert.equal(domOnly.purpose,'ratings_only');assert.equal(domOnly.ratingsOnlyInstrumentId,firstInstrument);
+      assert.equal(domOnly.safety.ratingsOnlyMarket.exchangeContractId,null);
       now+=100;current=verifiedWorkerInput(now,0,'first',changed?secondInstrument:firstInstrument);
       const result=pending||provider.tick();
       assert.equal(calls,changed&&timing==='before'?0:1);
       release?.(ratingsResponse());
       assert.equal((await result).status,changed?(timing==='before'?'not_started':'discarded'):'forecast_recorded');
       const status=provider.status();
+      assert.equal(status.ratingsOnlyInstrumentId,changed?null:firstInstrument);
       assert.equal(status.estimateValidity.forecastCurrent,!changed);
       assert.equal(records.length,changed?0:1);
       assert.equal(status.safety.incidentId,original.incidentId);

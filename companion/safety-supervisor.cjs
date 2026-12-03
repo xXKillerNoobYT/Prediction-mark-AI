@@ -207,7 +207,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       && a.reasons.every(reason=>reason==='execution_uncertain'||reason==='round_expired'||ACQUISITION_REASONS.has(reason))
       && s.spotContext?.sourceStatus==='fresh' && fresh(s.spotContext.lastSourceUpdateAt,now()) && fresh(s.spotContext.lastReadAt,now());
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,ratingsOnlyReady,
-      ratingsOnlyMarket:ratingsOnlyReady||ratingsOnlyBoundary?{roundKey:s.roundKey,start:s.window.start,end:s.window.end,
+      ratingsOnlyMarket:ratingsOnlyReady||ratingsOnlyBoundary?{roundKey:s.roundKey,exchangeContractId:s.exchangeContractId??null,start:s.window.start,end:s.window.end,
         capturedAt:s.acquisition.capturedAt,boundary:ratingsOnlyBoundary}:null,
       reasons:i?[...new Set([...i.reasonCodes,...a.reasons])]:a.reasons,incidentId:i?.id||null,
       firstSeenAt:i?.firstSeenAt||null,lastHealthyAt,resumeAvailable:a.ready&&!storeFailed&&resumeProof,
