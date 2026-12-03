@@ -196,6 +196,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
     getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),recoverSafetyData:value=>safety.recoverData(value),
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
+    // Issuing a capture does not invalidate the previous fresh paired capture for display.
+    ratingsPublishReady:packet=>packet.current?.liveUsable===true&&observerTransport.acceptsRecord(packet.current?.observation?.acquisition),
     getEligibility:entryForRound, appendForecast(record) {
     const clean = sanitize({...record, evidenceReceivedAt:new Date(now()).toISOString()});
     if (!append(clean)) throw Error('archive unavailable');

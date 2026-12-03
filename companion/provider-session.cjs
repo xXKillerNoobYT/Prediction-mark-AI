@@ -33,7 +33,7 @@ function candidateFacts(packet) {
     })),settlementProbability:'unverified',fillProbability:'unknown',profitabilityVerified:false};
 }
 
-function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
+function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,ratingsPublishReady=requestReady,getSafety=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false}) {
   function runningCostEstimate(){
     try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
   }
@@ -523,7 +523,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       currentImage(current);
       if(token===generation)bindRatingsObservation(current.current.observation);
       if (token !== generation || !running || now() >= expiry || (!current.current.usable && !researchOnly)
-        || (ratingsOnly()&&!requestReady(current))
+        || (ratingsOnly()&&!ratingsPublishReady(current))
         || (researchOnly && !eligibleImageContext(current))
         || current.current.observation?.roundKey !== observation.roundKey
         || contractFingerprint(current.current.observation) !== contractSignature) {
@@ -546,7 +546,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         if(token===generation && running){
           const latest=readContext(settings);
           bindRatingsObservation(latest.current.observation);
-          if(!latestSafety?.ratingsOnlyReady || now()>=expiry || !latest.current.usable || !requestReady(latest)
+          if(!latestSafety?.ratingsOnlyReady || now()>=expiry || !latest.current.usable || !ratingsPublishReady(latest)
             || latest.current.observation?.roundKey!==observation.roundKey || contractFingerprint(latest.current.observation)!==contractSignature){
             discarded++;return {status:'discarded'};
           }
@@ -565,7 +565,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       else discarded++;
       return {status:token === generation ? state : 'discarded',...(token===generation?{code:lastError.code,retryAt:lastError.retryAt}:{})};
     } finally {
-      clearTimeout(timeout); if (controller === active) controller = null; busy = false; persist();
+      clearTimeout(timeout); if (controller === active) controller = null; busy = false;
+      if (token === generation && state === 'requesting') state = 'running';
+      persist();
     }
   }
   reconcileSession(null);
