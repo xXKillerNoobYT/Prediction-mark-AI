@@ -101,6 +101,12 @@
     });}
     const beginRun=input=>{input=copy(input);return enqueue(async()=>{const previous=await load(),ledger=core.beginRun(previous.ledger,{...input,expectedRevision:previous.ledger.revision,at:now()});return book(await persist(previous,{...previous,ledger}),null);});};
     function stopRun(input){input=copy(input);revoke();return enqueue(async()=>{const previous=await load(),ledger=core.stopRun(previous.ledger,{...input,expectedRevision:previous.ledger.revision,at:now()});return book(await persist(previous,{...previous,ledger}),null);});}
+    function discardProvisionalRun(runId){return enqueue(async()=>{
+      const previous=await load();
+      if(!previous.ledger.runs.some(run=>run.runId===runId&&run.closedAt===null))return;
+      const ledger=core.stopRun(previous.ledger,{runId,expectedRevision:previous.ledger.revision,at:now()});
+      await persist(previous,{...previous,ledger});
+    });}
     const readBook=binding=>enqueue(async()=>{try{const value=await load(true);return value?book(value,binding):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
     function reserveForCommit(review,context){const token=epoch,guard=context.isCurrent;review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,notBefore:now()});return enqueue(async()=>{
       if(!current(token,context))fail('execution_revoked');checkReview(review,context);const previous=await load();if(!current(token,context))fail('execution_revoked');
@@ -158,7 +164,7 @@
       const contexts=previous.contexts.map(value=>value===context?{...value,receipt:nextReceipt}:value);
       const saved=await persist(previous,{schema:SCHEMA,ledger,contexts});return book(saved,{roundKey:s.attempts[index].roundKey,contractFingerprint:s.attempts[index].contractFingerprint});
     });}
-    return {enrollDeclaredPool,beginRun,stopRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,revoke};
+    return {enrollDeclaredPool,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,revoke};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

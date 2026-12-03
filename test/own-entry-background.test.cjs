@@ -38,8 +38,9 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
-    tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){events.push(structuredClone(message));
-      if(message.type==='observerStartupStatus'){events.pop();return {status:'ready',role:tab===2?'spot':'event',sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};}
+    tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
+      if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
+      events.push(structuredClone(message));
       if(message.executionBook)book=message.executionBook;
       if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
         if(pauseUnknown)return {status:{kind:'UNKNOWN',reason:'pause_unconfirmed'},order:{kind:'UNKNOWN',reason:'pause_unconfirmed'}};
@@ -231,6 +232,22 @@ for(const next of ['none','stop','new_start'])test('R1 delayed beginRun save los
   assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,next==='new_start'?1:0);
   assert.equal(f.clicks(),0);assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,[]);
 });
+test('R1 discarding a failed startup preserves previous orders, fees and a newer active run',async()=>{
+  const f=fixture({nativeStatus:'PENDING'});await f.ready();const reviewId=await f.prepare();
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId});await f.call({type:'WORKFLOW_STOP'});
+  await f.call({type:'OWN_POOL_STATUS'});
+  const prior=journalState(f),previous=structuredClone(prior.appOwnedEntryJournal.ledger.attempts);
+  assert.equal(previous[0].state,'PENDING');
+  const next=fixture({initialState:prior,offset:900000});
+  await next.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});
+  const oldRunId=previous[0].runId,before=await next.call({type:'OWN_POOL_STATUS'});
+  assert.ok(before.activeRun);assert.notEqual(before.activeRun.runId,oldRunId);
+  next.context.oldRunId=oldRunId;
+  await vm.runInContext('ownExecution.discardProvisionalRun(oldRunId)',next.context);
+  const after=await next.call({type:'OWN_POOL_STATUS'});
+  assert.deepEqual(after,before);assert.deepEqual(next.state.appOwnedEntryJournal.ledger.attempts,previous);assert.equal(next.clicks(),0);
+});
+
 test('actual public publication and export discard private journal, order and declared-budget canaries',async()=>{
   const f=fixture();await f.ready();const id=await f.prepare();await f.call({type:'privateTicket',event:'COMMIT',reviewId:id});
   const marker='PRIVATE-POOL-CANARY',injected={...f.state.observation,privateJournal:f.state.appOwnedEntryJournal,brokerOrderId:'own-broker-1',workingBudget:marker};
