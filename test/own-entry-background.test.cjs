@@ -81,10 +81,10 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
     const enrolled=await call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});assert.equal(enrolled.state,'ready');
     const started=await call({type:'WORKFLOW_START',mode:runMode,cycleLimit:5,limits});assert.equal(started.state,'running');
   }
-  async function prepare({expectReady=true}={}){const response=await call({type:'privateTicket',event:'READ'});assert.equal(response.snapshot.position.state,'unknown');assert.equal(response.snapshot.orders.state,'unknown');
+  async function prepare({expectReady=true,side='YES'}={}){const response=await call({type:'privateTicket',event:'READ'});assert.equal(response.snapshot.position.state,'unknown');assert.equal(response.snapshot.orders.state,'unknown');
     const model=Proposals.build({forecast,observation,spot,running:true,jevRunning:true,privateContext:response.snapshot,executionBook:response.executionBook,
       collectorCommandId:1,tabId:1,orderSizing:state.orderSizing,entry:{state:'none',hold:false},threshold:7,runningCostEstimate:provider.runningCostEstimate,settlementFeeCents:0},now);
-    const proposal=model.sides.YES.find(p=>p.action==='BUY');assert.equal(proposal.eligible,true,JSON.stringify(proposal.reasons));
+    const proposal=model.sides[side].find(p=>p.action==='BUY');assert.equal(proposal.eligible,true,JSON.stringify(proposal.reasons));
     const authority=await call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
     const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
     assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
@@ -165,12 +165,18 @@ test('Manual ratings require a contained native controller and an app-owned unkn
 
 test('explicit Manual pending Stop recovery retains a previous unresolved submission and admits only ratings',async()=>{
   const prior=fixture({lostReply:true});await prior.ready();
-  const reviewId=await prior.prepare();await prior.call({type:'privateTicket',event:'COMMIT',reviewId});
-  const journal=JSON.stringify(prior.state.appOwnedEntryJournal);
+  Object.assign(prior.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  const reviewId=await prior.prepare({side:'NO'});await prior.call({type:'privateTicket',event:'COMMIT',reviewId});
+  const unresolved=structuredClone(prior.state.appOwnedEntryJournal.ledger.attempts);
+  assert.equal(unresolved[0].side,'NO');assert.equal(unresolved[0].state,'UNKNOWN');
+  await prior.call({type:'WORKFLOW_STOP'});await new Promise(setImmediate);
+  assert.notEqual(prior.state.appOwnedEntryJournal.ledger.runs[0].closedAt,null);
   const order={kind:'UNKNOWN',reason:'user_pause',paused:true};
   const f=fixture({realWorkflow:true,initialState:prior.state,pauseOrder:order});
   f.provider.safety={state:'paused',ready:false,incidentId:'held',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']};
   assert.equal((await f.call({type:'WORKFLOW_STOP'})).stopPending,true);
+  const journal=structuredClone(f.state.appOwnedEntryJournal);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,unresolved);
   const options={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,requireStopped:true,limits};
   assert.equal((await f.call(options)).stopPending,true,'local containment cannot acknowledge the original Stop');
   order.kind='PAUSED';
@@ -180,7 +186,7 @@ test('explicit Manual pending Stop recovery retains a previous unresolved submis
     assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
   }
   assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
-  assert.equal(f.clicks(),0);assert.equal(JSON.stringify(f.state.appOwnedEntryJournal),journal);
+  assert.equal(f.clicks(),0);assert.deepEqual(f.state.appOwnedEntryJournal,journal);
 });
 test('Auto BUY shares actual background durable boundary with the raw broker book still UNKNOWN',async()=>{
   const f=fixture();await f.ready('auto');await vm.runInContext('autoSession.tick()',f.context);

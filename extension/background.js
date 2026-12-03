@@ -93,12 +93,16 @@ function startPanelWorkflow(message){
   if(pendingWorkflowStart){
     if(pendingWorkflowStart.stopped)return Promise.resolve(initial);
     const previous=pendingWorkflowStart.message;
-    if(previous.mode!==message.mode||previous.cycleLimit!==message.cycleLimit||Object.keys({...previous.limits,...message.limits}).some(k=>previous.limits[k]!==message.limits[k]))
+    if(previous.mode!==message.mode||previous.cycleLimit!==message.cycleLimit||Object.keys({...previous.limits,...message.limits}).some(k=>previous.limits[k]!==message.limits[k])){
+      if(pendingWorkflowStart.confirmingStop)pendingWorkflowStart.stopped=true;
       return Promise.resolve({...initial,reason:'run_already_active'});
+    }
     return pendingWorkflowStart.task;
   }
   if(initial.state==='running'||initial.state==='starting'||initial.recoveryPending)return workflow.start(message);
-  const attempt={message,stopped:false,provisionalRunId:null},valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
+  const confirmOriginal=initial.stopPending&&message.mode==='manual'&&message.requireStopped===true?workflow.pendingStopForManualStart():null;
+  const attempt={message,confirmingStop:!!confirmOriginal,stopped:false,provisionalRunId:null};
+  const valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
   pendingWorkflowStart=attempt;
   const start=async()=>{
     if(!companionReady()){
@@ -108,17 +112,29 @@ function startPanelWorkflow(message){
       if(!valid())return workflow.status();
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
     }
-    try{await messageDeadline(ensureWorkflowObservations(valid),10000);}
+    let receivers;
+    try{receivers=await messageDeadline(ensureWorkflowObservations(valid,!!confirmOriginal),10000);}
     catch(error){return valid()?{status:'observations_not_ready',reason:error.workflowCode||'observations_unavailable'}:workflow.status();}
     if(!valid())return workflow.status();
     if(initial.stopPending){
-      const current=workflow.status();
-      return current.stopPending?{...current,observations:'active'}:{status:'prior_stop',observations:'active'};
+      const current=()=>valid()&&receivers?.current()===true;
+      let confirmed=false;
+      if(confirmOriginal&&current()){
+        try{confirmed=await messageDeadline(confirmOriginal(current,receivers.verify),10000);}catch{}
+      }
+      if(!valid())return workflow.status();
+      if(!confirmed||!current()){
+        const status=workflow.status();
+        return status.stopPending?{...status,observations:'active'}:{status:'prior_stop',observations:'active'};
+      }
     }
+    const admissionCurrent=()=>valid()&&(!confirmOriginal||receivers.current());
     let admission;
-    try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,valid),5000);}
+    try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,admissionCurrent),5000);}
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
+    if(!admissionCurrent())return {status:'observations_not_ready',reason:'collector_changed'};
+    attempt.confirmingStop=false;
     const result=admission||await workflow.start(message,attempt.purpose);
     if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
       &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
@@ -414,7 +430,7 @@ async function pauseWorkflowActions(purpose){
   }
   return true;
 }
-async function ensureWorkflowObservations(valid){
+async function ensureWorkflowObservations(valid,bindDocuments=false){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
   if(!valid())return;
   function matches(tab,kind,url){
@@ -454,18 +470,30 @@ async function ensureWorkflowObservations(valid){
   connectObserver();
   // A reused tab can navigate or still be loading its document-idle receiver.
   for(let n=0;n<35&&valid();n++){
-    const ready=await Promise.all(roles.map(async({id,kind,url})=>{
+    const probeRoles=()=>Promise.all(roles.map(async({id,kind,url})=>{
       const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(()=>null);
       const tab=await collectorTab(id);
       return reply?.status==='ready'&&reply.role===kind&&reply.collectorCommandId===commandId
-        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url}:null;
+        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url,documentId:reply.documentId}:null;
     }));
+    const ready=await probeRoles();
     if(!valid())return;
     const bindingVersion=collectorBindingVersion,latest=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
     if(latest.enabled!==true||!bound(latest))throw changed();
     if(ready.every(Boolean)){
       const tabs=await Promise.all(roles.map(role=>collectorTab(role.id)));if(!valid())return;
-      if(bindingVersion===collectorBindingVersion&&ready.every((value,index)=>value.href===tabs[index]?.url&&value.version===tabNavigationVersions.get(roles[index].id)))return;
+      const current=()=>bindingVersion===collectorBindingVersion&&ready.every((value,index)=>
+        value.version===tabNavigationVersions.get(roles[index].id)&&!replacedTabs.has(roles[index].id));
+      if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)&&(!bindDocuments||Market.publicEventUrl(ready[0].href))){
+        if(!bindDocuments)return;
+        if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return;
+        return {current,verify:async()=>{
+          const checked=await probeRoles();
+          const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+          return current()&&state.enabled===true&&bound(state)&&checked.every((value,index)=>
+            value?.documentId===ready[index].documentId&&value.href===ready[index].href);
+        }};
+      }
     }
     await new Promise(resolve=>setTimeout(resolve,200));
   }

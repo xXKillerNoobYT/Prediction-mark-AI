@@ -68,19 +68,22 @@
     function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
       recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline,
       ...(s.diagnostic?{diagnostic:s.diagnostic}:{})};}
-    function confirmStop(intent,provider){
+    function confirmStop(intent,provider,confirmedAt){
       if(stopIntent!==intent||intent.nativePause.clockInvalid)return false;
-      const checkedAt=now();
+      const checkedAt=confirmedAt??now();
       if(ownsDiagnostic(intent.diagnostic)){intent.diagnostic.checkedAt=checkedAt;intent.diagnostic.value.clock=checkedAt<intent.createdAt?'reversed':Number.isFinite(checkedAt)?'valid':'unknown';}
       if(checkedAt<intent.createdAt||!intent.actionsPaused||!providerOff(provider))return false;
       stopIntent=null;state=intent.next;reason=intent.why;return true;
     }
-    function pauseClockCurrent(intent,at){
+    function observeStopClock(intent,at){
       const probe=intent.nativePause;
       if(probe.clockInvalid||!Number.isFinite(at)||at<intent.createdAt||probe.lastObservedAt!==null&&at<probe.lastObservedAt){probe.clockInvalid=true;
         if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.clock='reversed';return false;}
       probe.lastObservedAt=at;
-      return probe.firstEligibleAt===null||at-probe.firstEligibleAt<nativePausePolicy.windowMs;
+      return true;
+    }
+    function pauseClockCurrent(intent,at){
+      return observeStopClock(intent,at)&&(intent.nativePause.firstEligibleAt===null||at-intent.nativePause.firstEligibleAt<nativePausePolicy.windowMs);
     }
     function reconcileNativePause(intent,at){
       const budget=intent.nativePause;
@@ -91,7 +94,7 @@
       budget.attempts++;budget.lastAttemptAt=at;
       const task={intent,generation};nativePauseTask=task;
       const current=()=>stopIntent===intent&&generation===task.generation&&pauseClockCurrent(intent,now());
-      Promise.resolve().then(async()=>{
+      task.promise=Promise.resolve().then(async()=>{
         if(!current())return;
         const requestedAt=now();let paused;
         try{paused=await pauseActions();}catch(error){pauseDiagnostic(intent.diagnostic,null,error,requestedAt);throw error;}
@@ -122,6 +125,40 @@
         return status();
       })();
       stopTask=task;task.finally(()=>{if(stopTask===task)stopTask=null;});return task;
+    }
+    // Capture the old Stop before a deliberate Manual click begins restoring its observer tabs.
+    function pendingStopForManualStart(){
+      const intent=stopIntent,token=generation;
+      if(!intent)return null;
+      let consumed=false;
+      return async function confirmOriginal(valid,verifyReceivers){
+        const current=()=>valid()&&generation===token&&!intent.nativePause.clockInvalid
+          &&(stopIntent===intent||stopIntent===null&&state===intent.next&&reason===intent.why);
+        if(consumed||!current())return false;
+        consumed=true;
+        intent.manualCheck=current;
+        try{
+          if(stopTask)await stopTask;
+          if(nativePauseTask?.intent===intent)await nativePauseTask.promise;
+          if(!current())return false;
+          const readAt=now();
+          if(!observeStopClock(intent,readAt))return false;
+          const before=await readProvider(),requestedAt=now();
+          if(!current()||!observeStopClock(intent,requestedAt)||requestedAt-readAt>=nativePausePolicy.statusMs||!providerOff(before))return false;
+          // Use the ordinary native acknowledgment even when the subsequent run may be ratings-only.
+          if(await pauseActions()!==true||!current())return false;
+          const acknowledgedAt=now();
+          if(!observeStopClock(intent,acknowledgedAt)||acknowledgedAt-requestedAt>=nativePausePolicy.replyMs)return false;
+          const provider=await readProvider();
+          if(!current()||!providerOff(provider)||!await verifyReceivers())return false;
+          const confirmedAt=now();
+          if(!current()||!observeStopClock(intent,confirmedAt)||confirmedAt-acknowledgedAt>=nativePausePolicy.statusMs)return false;
+          if(stopIntent===null)return true;
+          intent.actionsPaused=true;
+          return confirmStop(intent,provider,confirmedAt);
+        }catch{return false;}
+        finally{if(intent.manualCheck===current)delete intent.manualCheck;}
+      };
     }
     function stop(next='stopped',why='user_stopped',origin=null){
       if(why==='user_stopped')startBlocker=null;
@@ -154,14 +191,14 @@
     async function reconcileStop(){
       if(stopTask)await stopTask;
       const intent=stopIntent;if(!intent)return status();
-      if(!pauseClockCurrent(intent,now())||nativePauseTask?.intent===intent)return status();
+      if(intent.manualCheck?.()||!pauseClockCurrent(intent,now())||nativePauseTask?.intent===intent)return status();
       try{const readAt=now(),provider=await readProvider(),receivedAt=now();
-        if(!pauseClockCurrent(intent,receivedAt)||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs)return status();
+        if(intent.manualCheck?.()||!pauseClockCurrent(intent,receivedAt)||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs)return status();
         if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=providerOff(provider)?'off':'not_off';
         if(confirmStop(intent,provider))return status();
         if(stopIntent===intent&&intent.attempts>=2&&providerOff(provider))reconcileNativePause(intent,receivedAt);
       }catch(error){if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=diagnosticCode(error?.workflowCode);}
-      if(stopIntent===intent&&intent.attempts<2)return attemptStop(intent);
+      if(stopIntent===intent&&!intent.manualCheck?.()&&intent.attempts<2)return attemptStop(intent);
       return status();
     }
     function accept(provider,origin=null){
@@ -389,7 +426,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
+    return {start,stop,stopForCollectorDependency,pendingStopForManualStart,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

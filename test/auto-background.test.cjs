@@ -226,6 +226,33 @@ test('only explicit Manual can retry; a newer Stop during that retry wins withou
   for(let i=0;i<3;i++)assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
   assert.equal(starts(),0);
 });
+
+test('a changed selection during Manual Stop confirmation supersedes the click',async()=>{
+  const {r,options,starts}=await pendingManualStart();
+  const gate=relayGate();let held=false;
+  r.nativeReply(async msg=>{if(msg.event==='PAUSE'&&!held){held=true;await gate.promise;return pauseAck();}});
+  const starting=r.invoke(options);await relayUntil(()=>held);
+  assert.equal((await r.invoke({...options,cycleLimit:0,limits:{...options.limits,roundLimit:0}})).reason,'run_already_active');
+  gate.resolve();assert.equal((await starting).stopPending,true);assert.equal(starts(),0);
+});
+
+test('same original Stop confirmed passively during tab setup still needs a fresh Manual check; a newer Stop wins',async()=>{
+  for(const newer of [false,true]){
+    const {r,options,starts}=await pendingManualStart();
+    const send=r.tabs.sendMessage,gate=relayGate();let held=false;
+    r.tabs.sendMessage=async(id,msg,...rest)=>{
+      if(msg.type==='observerStartupStatus'&&!held){held=true;await gate.promise;}
+      return send(id,msg,...rest);
+    };
+    const starting=r.invoke(options);await relayUntil(()=>held);
+    const stopped=await r.invoke({type:newer?'WORKFLOW_STOP':'WORKFLOW_STATUS'});
+    assert.equal(stopped.reason,'user_stopped');assert.equal(stopped.stopPending,false);
+    const pauses=r.events.filter(e=>e.event==='PAUSE').length;gate.resolve();
+    const result=await starting;
+    assert.equal(result.state,newer?'stopped':'running');assert.equal(starts(),newer?0:1);
+    assert.equal(r.events.filter(e=>e.event==='PAUSE').length-pauses,newer?0:2);
+  }
+});
 async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush();assert.ok(check(),'relay reached the controlled boundary');}
 async function pauseReadRig(){
   let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];
@@ -265,9 +292,24 @@ async function pauseReadRig(){
 test('R1 actual document receiver verifies stored role and collector generation',async()=>{
   const x=await pauseReadRig();
   const ready=await x.receiverReady({tabId:1,collectorCommandId:1});
+  assert.ok(ready.documentId);assert.equal((await x.receiverReady({tabId:1,collectorCommandId:1})).documentId,ready.documentId);
   assert.equal(ready.status,'ready');assert.equal(ready.role,'event');assert.equal(ready.sourceUrl,'https://robinhood.com/events/synthetic');assert.equal(ready.collectorCommandId,1);
   for(const request of [{tabId:2,collectorCommandId:1},{tabId:1,collectorCommandId:2}])assert.equal((await x.receiverReady(request)).status,'inactive');
   assert.equal(x.trace.length,0);
+});
+
+test('one new Manual click recovers after a missing native receiver comes back in the same event tab',async()=>{
+  const x=await pauseReadRig(),send=x.r.tabs.sendMessage;let missing=true;
+  x.r.tabs.sendMessage=async(id,msg,...rest)=>{
+    if(msg.type==='observerStartupStatus'&&id===1)return x.receiverReady(msg);
+    if(msg.type==='privateTicket'&&missing)throw Error('synthetic missing receiver');
+    return send(id,msg,...rest);
+  };
+  assert.equal((await x.start('manual')).stopPending,true);
+  missing=false;const result=await x.start('manual');
+  assert.equal(result.state,'running');assert.equal(result.cycleLimit,3);assert.equal(x.r.status().state,'disarmed');
+  assert.equal(x.r.writes.filter(w=>w.body.action==='start').length,1);
+  assert.ok(x.trace.filter(e=>e.event==='PAUSE').every(e=>e.status.reason==='user_pause'));
 });
 test('Start receiver refuses a position source and a query-only change during storage verification',async()=>{
   const x=await pauseReadRig(),request={tabId:1,collectorCommandId:1};
