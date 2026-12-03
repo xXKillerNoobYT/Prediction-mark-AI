@@ -2211,6 +2211,37 @@ test('in-flight forecast does not bypass expired, changed-market or durable own-
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,fault);
   }
 });
+test('Settings and Executions describe held app receipt evidence without disclosing order details or changing controls',async()=>{
+  const now=Date.parse('2026-12-03T04:00:00Z');
+  const base={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,state:'blocked',reason:'own_submission_unresolved',
+    readTargets:[{brokerOrderId:'private-order-reference'}]};
+  for(const [change,expected] of [
+    [{receiptEvidence:'known_reference'},/matching Robinhood order reference for each unresolved attempt/],
+    [{receiptEvidence:'known_reference',validatedAt:now-4999},/matching Robinhood order reference for each unresolved attempt/],
+    [{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    [{receiptEvidence:'mixed'},/Some unresolved attempts have a matching Robinhood order reference. Others have no matched receipt saved/],
+    [{receiptEvidence:'private-order-reference'},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:now-5000},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:now+1},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',authority:'unverified'},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',reason:'own_ledger_unavailable'},/cannot verify which Robinhood order references/],
+    [{reason:'legacy_own_submission_unresolved'},/cannot verify which Robinhood order references/],
+    [{state:'ready',reason:null,receiptEvidence:'first_receipt_missing'},null],
+    [{reason:'own_fees_unknown',receiptEvidence:'known_reference'},null],
+  ]){
+    for(const panel of [false,true]){
+      const f=await harness({now,panel,settings:!panel,executionBook:{...base,...change}});
+      const status=f.elements.get(panel?'heldReceiptStatus':'ownPoolStatus').textContent;
+      if(panel)assert.equal(f.elements.get('heldReceiptStatus').hidden,!expected);
+      if(expected)assert.match(status,expected);else assert.doesNotMatch(status,/Robinhood order reference|matched receipt saved/);
+      assert.doesNotMatch(status,/private-order-reference/);
+      assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.event==='COMMIT'||m.event==='PREPARE'),false);
+    }
+  }
+  const f=await harness({settings:true,now,workflowStatus:{startBlocker:'execution_uncertain'},
+    executionBook:{...base,state:'ready',reason:null,validatedAt:now-5000}});
+  assert.match(f.elements.get('ownPoolStatus').textContent,/cannot verify which Robinhood order references/);
+});
 test('budget enrollment is explicit and missing enrolled history has distinct repair guidance',async()=>{
   const f=await harness({settings:true,executionBook:{scope:'app-owned-entry',state:'blocked',reason:'declared_pool_required'}});
   assert.match(f.elements.get('ownPoolStatus').textContent,/Set the app working budget in Settings/);await f.click('ownPoolEnroll');

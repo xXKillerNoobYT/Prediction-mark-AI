@@ -34,6 +34,33 @@ function b3Contract(offer){
   return {observation,legacy,current:{...offer.context.binding,contractFingerprint:require('../extension/public-records.js').contractFingerprint(observation)}};
 }
 
+test('receipt evidence describes only unresolved submissions across all app rounds',async()=>{
+  const f=fixture();await f.init();
+  const first=f.offer(),one=await f.store.reserveForCommit(first.review,first.context);
+  assert.equal((await f.store.readBook()).receiptEvidence,'first_receipt_missing');
+  f.store.claimPermit(one);f.advance(1);
+  await f.store.recordNativeOutcome(one.attemptId,f.packet(one,'PENDING',0,1));
+  assert.equal((await f.store.readBook()).receiptEvidence,undefined);
+
+  f.advance(900000);
+  const next=f.offer('2','round2','NO'),two=await f.store.reserveForCommit(next.review,next.context);
+  assert.equal((await f.store.readBook()).receiptEvidence,'first_receipt_missing','an unrelated pending order has its own reference');
+  const wrong=f.packet(one,'FILLED',1,0,2,{kind:'own_order_read'});wrong.receipt.brokerOrderId='wrong-order';
+  await f.store.recordNativeOutcome(one.attemptId,wrong);
+  const restored=OwnExecution.create(f.options),writes=f.writes.length;
+  for(const binding of [first.context.binding,next.context.binding,null]){
+    const book=await restored.readBook(binding);
+    assert.equal(book.state,'blocked');assert.equal(book.receiptEvidence,'mixed');
+  }
+  assert.equal(f.writes.length,writes);
+  f.store.claimPermit(two);f.advance(1);
+  await f.store.recordNativeOutcome(two.attemptId,f.packet(two,'ACKNOWLEDGED',0,1,1,{fee:null}));
+  assert.equal((await restored.readBook()).receiptEvidence,'known_reference');
+  const corrupt=f.data();corrupt.contexts[0].receipt.brokerOrderId='unmatched-reference';f.setData(corrupt);
+  const unverified=await restored.readBook();
+  assert.equal(unverified.reason,'own_ledger_unavailable');assert.equal(unverified.receiptEvidence,undefined);
+});
+
 test('B3 legacy sorted pending and ACK receipts survive Stop and restart with factual known-ID recovery',async()=>{
   for(const status of ['PENDING','ACKNOWLEDGED']){
     const f=fixture();await f.init();const offer=f.offer(),identity=b3Contract(offer),permit=await f.store.reserveForCommit(offer.review,offer.context);

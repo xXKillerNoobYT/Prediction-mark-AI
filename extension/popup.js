@@ -501,6 +501,26 @@ if (globalThis.chrome?.storage) {
       body:JSON.stringify({manualUiDiagnostic:report}),signal:AbortSignal.timeout(1000)});}catch{}
     finally{manualUiPublishing=false;}
   }
+  function heldReceiptNotice(book){
+    const unavailable='The app cannot verify which Robinhood order references are saved. Reopen Settings to check app history.';
+    if(book?.state==='blocked'){
+      if(['own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))return unavailable;
+      if(book.reason==='own_submission_unresolved'||(book.receiptEvidence&&['own_contract_conflict','own_opposite_positions'].includes(book.reason))){
+        const age=Date.now()-book.validatedAt;
+        if(book.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
+          ||!Number.isSafeInteger(book.validatedAt)||age<0||age>=5000)return unavailable;
+        switch(book.receiptEvidence){
+          case 'known_reference': return 'App history has a matching Robinhood order reference for each unresolved attempt. Check Robinhood order history for the outcome.';
+          case 'first_receipt_missing': return 'Unresolved app attempts have no matched receipt saved. Check Robinhood order history for the outcome.';
+          case 'mixed': return 'Some unresolved attempts have a matching Robinhood order reference. Others have no matched receipt saved. Check Robinhood order history.';
+          default: return unavailable;
+        }
+      }
+    }
+    const executionHeld=workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only'
+      ||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain';
+    return isOwnSubmissionUnknown(manualStatus)||executionHeld?unavailable:'';
+  }
   function renderActions(renderAt){
     const buy={YES:null,NO:null};
     const model=actionProposals();
@@ -610,9 +630,13 @@ if (globalThis.chrome?.storage) {
 
   function render() {
     const pool=executionBook?.budget;
-    setText('ownPoolStatus',ownPoolBusy?'Checking the declared app pool…':pool?.kind==='user-declared'
+    const receiptNotice=heldReceiptNotice(executionBook);
+    setText('heldReceiptStatus',receiptNotice);
+    if(byId('heldReceiptStatus'))byId('heldReceiptStatus').hidden=!receiptNotice;
+    const poolStatus=ownPoolBusy?'Checking the declared app pool…':pool?.kind==='user-declared'
       ?`App working pool $${(pool.declaredCapCents/100).toFixed(2)} · committed $${((pool.reservedCents+pool.debitedCents)/100).toFixed(2)} · available $${(pool.availableDeclaredCents/100).toFixed(2)}${executionBook.reason?' · '+executionBook.reason.replaceAll('_',' '):''}. This is not a broker balance.`
-      :executionBook?.reason==='declared_pool_required'?'Set the app working budget in Settings. This does not verify broker funds.':executionBook?.reason==='own_ledger_unavailable'?'App order history needs repair. Re-enrollment cannot clear existing commitments.':executionBook?.reason?`App orders held: ${executionBook.reason.replaceAll('_',' ')}.`:'App working pool has not been checked.');
+      :executionBook?.reason==='declared_pool_required'?'Set the app working budget in Settings. This does not verify broker funds.':executionBook?.reason==='own_ledger_unavailable'?'App order history needs repair. Re-enrollment cannot clear existing commitments.':executionBook?.reason?`App orders held: ${executionBook.reason.replaceAll('_',' ')}.`:'App working pool has not been checked.';
+    setText('ownPoolStatus',receiptNotice&&!ownPoolBusy?poolStatus+' '+receiptNotice:poolStatus);
     if(byId('ownPoolEnroll'))byId('ownPoolEnroll').disabled=ownPoolBusy||!!pool||workflowOwnsRun();
     renderAutomation();
     renderShadow();

@@ -57,6 +57,8 @@
     }
     function book(value,binding){
       const s=value.ledger,summary=core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
+      const unresolved=all.filter(a=>uncertain.has(a.state));
+      const withReference=unresolved.filter(a=>a.brokerOrderId!==null).length;
       let reason=summary.blockedReason&&summary.blockedReason!=='own_order_pending'?summary.blockedReason:null;
       if(!reason&&all.some(a=>pending.has(a.state)&&a.confirmedFeeCents===null))reason='own_fees_unknown';
       if(current.some(a=>a.contractFingerprint!==binding?.contractFingerprint))reason='own_contract_conflict';
@@ -70,6 +72,7 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
+        ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
           debitedCents:summary.debitedCents,availableDeclaredCents:summary.availableDeclaredCents},
         currentRound:binding?{roundKey:binding.roundKey,contractFingerprint:binding.contractFingerprint,ownPosition,ownOrders,
