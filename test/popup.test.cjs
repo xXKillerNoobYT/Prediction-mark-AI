@@ -2216,13 +2216,16 @@ test('Settings and Executions describe held app receipt evidence without disclos
   const base={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,state:'blocked',reason:'own_submission_unresolved',
     readTargets:[{brokerOrderId:'private-order-reference'}]};
   for(const [change,expected] of [
-    [{receiptEvidence:'known_reference'},/matching Robinhood order reference for each unresolved attempt/],
-    [{receiptEvidence:'known_reference',validatedAt:now-4999},/matching Robinhood order reference for each unresolved attempt/],
+    [{receiptEvidence:'known_reference'},/matching Robinhood order reference was saved for each unresolved attempt/],
+    [{receiptEvidence:'known_reference',validatedAt:now-4999},/matching Robinhood order reference was saved for each unresolved attempt/],
     [{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
-    [{receiptEvidence:'mixed'},/Some unresolved attempts have a matching Robinhood order reference. Others have no matched receipt saved/],
+    [{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference. Others had no matched receipt saved/],
     [{receiptEvidence:'private-order-reference'},/cannot verify which Robinhood order references/],
-    [{receiptEvidence:'known_reference',validatedAt:now-5000},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:now-5000},/Last checked .*current status unverified.*matching Robinhood order reference was saved/],
     [{receiptEvidence:'known_reference',validatedAt:now+1},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:'unknown'},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:null},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:-1},/cannot verify which Robinhood order references/],
     [{receiptEvidence:'known_reference',authority:'unverified'},/cannot verify which Robinhood order references/],
     [{receiptEvidence:'known_reference',reason:'own_ledger_unavailable'},/cannot verify which Robinhood order references/],
     [{reason:'legacy_own_submission_unresolved'},/cannot verify which Robinhood order references/],
@@ -2241,6 +2244,30 @@ test('Settings and Executions describe held app receipt evidence without disclos
   const f=await harness({settings:true,now,workflowStatus:{startBlocker:'execution_uncertain'},
     executionBook:{...base,state:'ready',reason:null,validatedAt:now-5000}});
   assert.match(f.elements.get('ownPoolStatus').textContent,/cannot verify which Robinhood order references/);
+});
+test('Settings keeps only a verified receipt result as a dated observation after thirty seconds',async()=>{
+  const now=Date.parse('2026-12-03T04:00:00Z');
+  for(const [caseName,change,expected] of [
+    ['known',{},/matching Robinhood order reference was saved/],
+    ['missing',{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    ['mixed',{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference/],
+    ['future at read',{validatedAt:now+100},null],
+    ['invalid book',{reason:'own_ledger_unavailable'},null],
+    ['unknown prior hold',{receiptEvidence:undefined},null],
+    ['older non-hold',{state:'ready',reason:null},null],
+  ]){
+    const f=await harness({now,settings:true,executionBook:{schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
+      state:'blocked',reason:'own_submission_unresolved',validatedAt:now,receiptEvidence:'known_reference',...change}});
+    const status=()=>f.elements.get('ownPoolStatus').textContent;
+    assert.doesNotMatch(status(),/Last checked/);
+    f.setNow(now+30000);f.render();await f.flush();
+    if(expected){
+      assert.ok(status().includes('Last checked '+new Date(now).toISOString()+' (current status unverified)'),caseName);
+      assert.match(status(),expected);
+    }else assert.doesNotMatch(status(),/Last checked|matching Robinhood order reference was saved|no matched receipt saved/,caseName);
+    assert.equal(f.panelMessages.filter(m=>m.type==='OWN_POOL_STATUS').length,1,caseName);
+    assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.type==='privateTicket'),false,caseName);
+  }
 });
 test('budget enrollment is explicit and missing enrolled history has distinct repair guidance',async()=>{
   const f=await harness({settings:true,executionBook:{scope:'app-owned-entry',state:'blocked',reason:'declared_pool_required'}});

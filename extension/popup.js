@@ -76,6 +76,12 @@ if (globalThis.chrome?.storage) {
   let keyBusy = false;
   let privateSnapshot=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'};
+  let receiptBookReadAt=null;
+  function acceptExecutionBook(book){
+    executionBook=book;
+    // A timestamp that was in the future when the book arrived never becomes historical evidence.
+    receiptBookReadAt=book?.receiptEvidence?Date.now():null;
+  }
   let manualUiView=null,manualUiSequence=0,manualUiReport=null,manualUiAttempted=0,manualUiPublishing=false;
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
@@ -506,13 +512,15 @@ if (globalThis.chrome?.storage) {
     if(book?.state==='blocked'){
       if(['own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))return unavailable;
       if(book.reason==='own_submission_unresolved'||(book.receiptEvidence&&['own_contract_conflict','own_opposite_positions'].includes(book.reason))){
-        const age=Date.now()-book.validatedAt;
         if(book.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
-          ||!Number.isSafeInteger(book.validatedAt)||age<0||age>=5000)return unavailable;
+          ||!Number.isSafeInteger(book.validatedAt)||book.validatedAt<=0||receiptBookReadAt===null||book.validatedAt>receiptBookReadAt)return unavailable;
+        const age=Date.now()-book.validatedAt;
+        if(age<0)return unavailable;
+        const checked=age<5000?'':`Last checked ${new Date(book.validatedAt).toISOString()} (current status unverified). `;
         switch(book.receiptEvidence){
-          case 'known_reference': return 'App history has a matching Robinhood order reference for each unresolved attempt. Verify the order status against that reference in its original market.';
-          case 'first_receipt_missing': return 'Unresolved app attempts have no matched receipt saved. The app needs evidence linking its submission attempt to a specific Robinhood order.';
-          case 'mixed': return 'Some unresolved attempts have a matching Robinhood order reference. Others have no matched receipt saved and still need evidence linking the attempt to an order.';
+          case 'known_reference': return checked+'A matching Robinhood order reference was saved for each unresolved attempt. Verify the order status against that reference in its original market.';
+          case 'first_receipt_missing': return checked+'The unresolved app attempts had no matched receipt saved. The app needs evidence linking its submission attempt to a specific Robinhood order.';
+          case 'mixed': return checked+'Some unresolved attempts had a matching Robinhood order reference. Others had no matched receipt saved and still need evidence linking the attempt to an order.';
           default: return unavailable;
         }
       }
@@ -1338,7 +1346,7 @@ if (globalThis.chrome?.storage) {
     manualStatus={...manualStatus,kind:'SUBMITTING'};render();
   }
   function acceptPrivate(value,fromCommit=false){
-    if(value?.snapshot){privateSnapshot=value.snapshot;executionBook=value.executionBook||null;}
+    if(value?.snapshot){privateSnapshot=value.snapshot;acceptExecutionBook(value.executionBook||null);}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
     const matched=b?.roundKey===o?.roundKey&&b?.sourceUrl===o?.sourceUrl&&b?.collectorCommandId===state.collectorCommandId
@@ -1368,8 +1376,8 @@ if (globalThis.chrome?.storage) {
   }
   async function refreshOwnPool(){
     if(ownPoolBusy)return;ownPoolBusy=true;
-    try{const value=await chrome.runtime.sendMessage({type:'OWN_POOL_STATUS'});if(value?.scope==='app-owned-entry')executionBook=value;}
-    catch{executionBook={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};}
+    try{const value=await chrome.runtime.sendMessage({type:'OWN_POOL_STATUS'});if(value?.scope==='app-owned-entry')acceptExecutionBook(value);}
+    catch{acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});}
     finally{ownPoolBusy=false;render();}
   }
   async function enrollOwnPool(){
@@ -1379,8 +1387,8 @@ if (globalThis.chrome?.storage) {
     const [whole,fraction='']=raw.split('.'),declaredCapCents=Number(whole)*100+Number(fraction.padEnd(2,'0'));
     if(!Number.isSafeInteger(declaredCapCents)||declaredCapCents<1||declaredCapCents>2000000000){setText('ownPoolStatus','Enter a positive amount in whole cents.');return;}
     ownPoolBusy=true;render();
-    try{executionBook=await chrome.runtime.sendMessage({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents});}
-    catch{executionBook={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};}
+    try{acceptExecutionBook(await chrome.runtime.sendMessage({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents}));}
+    catch{acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});}
     finally{ownPoolBusy=false;if(byId('ownPoolConfirm'))byId('ownPoolConfirm').checked=false;render();}
   }
   async function refreshPrivateTicket(){
