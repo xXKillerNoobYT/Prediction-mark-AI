@@ -502,7 +502,7 @@ if (globalThis.chrome?.storage) {
     finally{manualUiPublishing=false;}
   }
   function heldReceiptNotice(book){
-    const unavailable='The app cannot verify which Robinhood order references are saved. Reopen Settings to check app history.';
+    const unavailable='The app cannot verify which Robinhood order references are saved.';
     if(book?.state==='blocked'){
       if(['own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))return unavailable;
       if(book.reason==='own_submission_unresolved'||(book.receiptEvidence&&['own_contract_conflict','own_opposite_positions'].includes(book.reason))){
@@ -510,9 +510,9 @@ if (globalThis.chrome?.storage) {
         if(book.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
           ||!Number.isSafeInteger(book.validatedAt)||age<0||age>=5000)return unavailable;
         switch(book.receiptEvidence){
-          case 'known_reference': return 'App history has a matching Robinhood order reference for each unresolved attempt. Check Robinhood order history for the outcome.';
-          case 'first_receipt_missing': return 'Unresolved app attempts have no matched receipt saved. Check Robinhood order history for the outcome.';
-          case 'mixed': return 'Some unresolved attempts have a matching Robinhood order reference. Others have no matched receipt saved. Check Robinhood order history.';
+          case 'known_reference': return 'App history has a matching Robinhood order reference for each unresolved attempt. Verify the order status against that reference in its original market.';
+          case 'first_receipt_missing': return 'Unresolved app attempts have no matched receipt saved. The app needs evidence linking its submission attempt to a specific Robinhood order.';
+          case 'mixed': return 'Some unresolved attempts have a matching Robinhood order reference. Others have no matched receipt saved and still need evidence linking the attempt to an order.';
           default: return unavailable;
         }
       }
