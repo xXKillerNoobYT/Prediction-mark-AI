@@ -166,8 +166,8 @@ test('workflow diagnostics actual heartbeat sender stays within the unchanged pa
 
 const relayFlush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
 const relayGate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
-async function pendingManualStart(cycleLimit=4){
-  const r=rig({workflowWrites:true});
+async function pendingManualStart(cycleLimit=4,workflowFetch=null){
+  const r=rig({workflowWrites:true,workflowFetch});
   if(!cycleLimit)r.provider.analysisSession.deadline=null;
   const options={type:'WORKFLOW_START',mode:'manual',cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
   r.pauseReply({status:{kind:'UNKNOWN',reason:'request_timeout'}});
@@ -234,6 +234,36 @@ test('a changed selection during Manual Stop confirmation supersedes the click',
   const starting=r.invoke(options);await relayUntil(()=>held);
   assert.equal((await r.invoke({...options,cycleLimit:0,limits:{...options.limits,roundLimit:0}})).reason,'run_already_active');
   gate.resolve();assert.equal((await starting).stopPending,true);assert.equal(starts(),0);
+});
+
+test('recovered Manual Start keeps the same authorized documents and user selection through provider dispatch and acceptance',async()=>{
+  for(const stage of ['next_pause','configure','in_flight','changed_selection']){
+    const gate=relayGate();let reached=false,documentChanged=false,pauses=0,dispatches=0;
+    const {r,options,starts}=await pendingManualStart(4,async(url,options)=>{
+      const starting=url.endsWith('/provider/control')&&JSON.parse(options.body).action==='start';
+      if(starting)dispatches++;
+      if((stage==='configure'&&url.endsWith('/provider/settings')||['in_flight','changed_selection'].includes(stage)&&starting)&&!reached){
+        reached=true;await gate.promise;
+      }
+    });
+    const send=r.tabs.sendMessage;
+    r.tabs.sendMessage=async(id,msg,...rest)=>{
+      const value=await send(id,msg,...rest);
+      if(msg.event==='PAUSE'&&++pauses===2&&stage==='next_pause'){reached=true;await gate.promise;}
+      if(msg.type==='observerStartupStatus'&&id===1&&documentChanged)return {...value,documentId:'replacement'};
+      return value;
+    };
+    const starting=r.invoke(options);await relayUntil(()=>reached);
+    if(stage==='changed_selection')await r.invoke({...options,cycleLimit:0,limits:{...options.limits,roundLimit:0}});
+    else documentChanged=true;
+    gate.resolve();const value=await starting;
+    assert.notEqual(value.state,'running',stage);assert.equal(r.health().state,'paused',stage);
+    assert.equal(r.provider.running,false,stage);assert.equal(r.status().state,'disarmed');
+    const alreadyDispatched=['in_flight','changed_selection'].includes(stage)?1:0;
+    assert.equal(dispatches,alreadyDispatched,stage);assert.equal(starts(),alreadyDispatched,stage);
+    assert.equal(r.writes.at(-1).body.action,'stop',stage);
+    assert.ok(!r.events.some(e=>['ARM','PREPARE','PREPARE_CANCEL','COMMIT'].includes(e.event)));
+  }
 });
 
 test('same original Stop confirmed passively during tab setup still needs a fresh Manual check; a newer Stop wins',async()=>{
