@@ -230,7 +230,7 @@
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
-    function start(options,requestedPurpose=null){
+    function start(options,requestedPurpose=null,recoveredStart=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
       // The panel's Start button only starts a stopped run; switching an active run needs Stop first (#28).
@@ -247,14 +247,26 @@
       state='starting';reason=null;startBlocker=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
       if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;transportProof=null;readRecovery=false;reservations.clear();}
       automatic.disarm('mode_changed');
-      const valid=()=>token===generation;
+      // A click which recovered an old Stop only owns the documents that confirmed it.
+      const sourceChanged=()=>Object.assign(Error('observer_tab_changed'),{workflowCode:'observer_tab_changed'});
+      const valid=()=>{
+        if(token!==generation)return false;
+        if(recoveredStart&&!recoveredStart.current())throw sourceChanged();
+        return true;
+      };
+      async function verifyRecoveredStart(){
+        if(!await recoveredStart.verify())throw sourceChanged();
+      }
       const task=(async()=>{
         try{
           if(ensureObservations)await ensureObservations(valid);if(!valid())return status();
+          if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
           stageAt('native_pause');if(await pauseActions(ratingsOnly?'ratings_only':null)!==true)throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:'native_pause_unconfirmed'});if(!valid())return status();
           stageAt('provider_read');
+          if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
           const before=await readProvider();if(!valid())return status();
           stageAt('provider_configure');
+          if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
           await configureProvider({...before.settings,roundLimit:cycleLimit});if(!valid())return status();
           let provider=before,startSent=false;const waitingAt=now(),until=waitingAt+10000;
           for(let attempt=0;attempt<40&&valid();attempt++){
@@ -267,12 +279,14 @@
                 ratingsBinding={ratingsIncidentId:safety.incidentId,observerGeneration:safety.observerGeneration};
               const canStart=ratingsOnly?ratingsBinding!==null:(safety?.ready===true||safety?.resumeAvailable===true)&&!safety.reasons?.includes('execution_uncertain');
               if(provider.configured===true&&canStart){
+                if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{})});
                 if(!valid())return status();
               }else reason='startup_waiting_for_sources';
             }
             if(startSent){
+              if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
               if(provider.running!==true){accept(provider,record);return status();}
               const accepted=accept(provider,record);if(!valid())return status();
               if(accepted&&(ratingsOnly||provider.safety?.ready===true)){
@@ -292,7 +306,7 @@
           }
           if(valid()){stage=reason==='startup_waiting_for_forecast'?'forecast_wait':'source_wait';
             return startStop(reason==='startup_waiting_for_forecast'?'startup_forecast_unavailable':'startup_data_unavailable',reason==='startup_waiting_for_forecast'?'forecast_unavailable':'source_unavailable');}
-        }catch(error){if(valid()){failDiagnostic(record,stage,error?.workflowCode);return stop('paused','workflow_start_failed',record);}}
+        }catch(error){if(token===generation){failDiagnostic(record,stage,error?.workflowCode);return stop('paused','workflow_start_failed',record);}}
         return status();
       })();
       startTask=task;task.finally(()=>{if(startTask===task)startTask=null;});return task;

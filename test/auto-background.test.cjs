@@ -237,12 +237,14 @@ test('a changed selection during Manual Stop confirmation supersedes the click',
 });
 
 test('recovered Manual Start keeps the same authorized documents and user selection through provider dispatch and acceptance',async()=>{
-  for(const stage of ['next_pause','configure','in_flight','changed_selection']){
-    const gate=relayGate();let reached=false,documentChanged=false,pauses=0,dispatches=0;
+  for(const stage of ['next_pause','before_configuration','configure','in_flight','unconfirmed_stop','changed_selection']){
+    const afterDispatch=['in_flight','unconfirmed_stop','changed_selection'].includes(stage);
+    const gate=relayGate();let reached=false,documentChanged=false,pauses=0,dispatches=0,reads=0;
     const {r,options,starts}=await pendingManualStart(4,async(url,options)=>{
       const starting=url.endsWith('/provider/control')&&JSON.parse(options.body).action==='start';
       if(starting)dispatches++;
-      if((stage==='configure'&&url.endsWith('/provider/settings')||['in_flight','changed_selection'].includes(stage)&&starting)&&!reached){
+      const startupRead=url.endsWith('/provider/status')&&++reads===3;
+      if((stage==='before_configuration'&&startupRead||stage==='configure'&&url.endsWith('/provider/settings')||afterDispatch&&starting)&&!reached){
         reached=true;await gate.promise;
       }
     });
@@ -250,6 +252,7 @@ test('recovered Manual Start keeps the same authorized documents and user select
     r.tabs.sendMessage=async(id,msg,...rest)=>{
       const value=await send(id,msg,...rest);
       if(msg.event==='PAUSE'&&++pauses===2&&stage==='next_pause'){reached=true;await gate.promise;}
+      if(msg.event==='PAUSE'&&documentChanged&&stage==='unconfirmed_stop')return {status:{kind:'UNKNOWN',reason:'request_timeout'}};
       if(msg.type==='observerStartupStatus'&&id===1&&documentChanged)return {...value,documentId:'replacement'};
       return value;
     };
@@ -258,9 +261,11 @@ test('recovered Manual Start keeps the same authorized documents and user select
     else documentChanged=true;
     gate.resolve();const value=await starting;
     assert.notEqual(value.state,'running',stage);assert.equal(r.health().state,'paused',stage);
+    assert.equal(r.health().stopPending,stage==='unconfirmed_stop',stage);
     assert.equal(r.provider.running,false,stage);assert.equal(r.status().state,'disarmed');
-    const alreadyDispatched=['in_flight','changed_selection'].includes(stage)?1:0;
+    const alreadyDispatched=afterDispatch?1:0;
     assert.equal(dispatches,alreadyDispatched,stage);assert.equal(starts(),alreadyDispatched,stage);
+    if(stage==='before_configuration')assert.equal(r.writes.some(w=>w.url.endsWith('/provider/settings')),false);
     assert.equal(r.writes.at(-1).body.action,'stop',stage);
     assert.ok(!r.events.some(e=>['ARM','PREPARE','PREPARE_CANCEL','COMMIT'].includes(e.event)));
   }
