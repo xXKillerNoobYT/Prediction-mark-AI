@@ -78,7 +78,9 @@ async function harness(options = {}) {
         if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
-          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'?options.workflowSession.stop():options.workflowSession.refresh());
+          const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'
+            ?message.origin==='collector_dependency'?options.workflowSession.stopForCollectorDependency(()=>state.enabled!==true&&message.collectorCommandId===(state.collectorCommandId??null),()=>{}):options.workflowSession.stop()
+            :options.workflowSession.refresh());
           if(message.type==='WORKFLOW_STATUS'&&options.workflowStatusGate)await options.workflowStatusGate.promise;
           return value;
         }
@@ -115,8 +117,11 @@ async function harness(options = {}) {
         if(message.type==='WORKFLOW_STOP'){
           ++workflowCommand;
           if(options.failedWorkflowStop)throw Error('fixture stop unavailable');
-          workflowStatus={...workflowStatus,state:'stopped',reason:'user_stopped',stopPending:false,recoveryPending:false,...options.workflowStopResult};
-          if(workflowStatus.state==='stopped'&&workflowStatus.stopPending===false)mockProvider={...mockProvider,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'configured_stopped'};
+          if(options.workflowStopReply)return options.workflowStopReply(message);
+          const dependency=message.origin==='collector_dependency';
+          workflowStatus={...workflowStatus,state:dependency?'paused':'stopped',reason:dependency?'source_or_safety_paused':'user_stopped',
+            stopPending:false,recoveryPending:false,...options.workflowStopResult};
+          if((dependency||workflowStatus.state==='stopped')&&workflowStatus.stopPending===false)mockProvider={...mockProvider,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'configured_stopped'};
           return {...workflowStatus,automatic:automaticStatus};
         }
         if(message.type==='AUTO_STATUS')return automaticStatus;
@@ -514,6 +519,59 @@ async function compactMirror(side='YES'){
   return {fixture,snapshot,book,provider,workflow,controls,initialControls,attempts,reads,views,sidebar,compact,open,tick,setPauseReady(value){pauseReady=value;}};
 }
 
+test('Manual ratings show both fresh public entry values with buying locked in the sidebar and compact view',async()=>{
+  const fixture=candidateFixture('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:0,remainingCycles:null,
+    deadline:null,stopPending:false,recoveryPending:false};
+  const current=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const ratingsOnlyMarket={roundKey:current.roundKey,start:current.window.start,end:current.window.end,boundary:false};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:0,deadline:null},
+    safety:{state:'paused',ready:false,ratingsOnlyReady:true,ratingsOnlyMarket,incidentId:ratingsBinding.ratingsIncidentId,observerGeneration:'fixture'}};
+  const options={...fixture,proposals:true,providerStatus,workflowStatus};
+  const sidebar=await harness({...options,panel:true});await sidebar.click('openCompact');
+  const floating=await harness({...options,pageUrl:sidebar.windowCreates[0].url});
+  for(const f of [sidebar,floating]){
+    f.render();await f.flush();f.render();await f.flush();
+    assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+    assert.equal(f.elements.get('noActionStrength').textContent,'1');
+    assert.match(f.elements.get('yesFillState').textContent,/\+15\.00¢ per contract/);
+    assert.match(f.elements.get('noFillState').textContent,/-28\.00¢ per contract/);
+    for(const side of ['yes','no']){
+      assert.match(f.elements.get(side+'FillState').textContent,/Buying is locked/);
+      assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+      await f.click(side+'SelectBUY');
+    }
+    assert.equal(f.panelMessages.some(m=>['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
+    f.updateProvider({safety:{...providerStatus.safety,observerGeneration:'replacement'}});
+    f.render();await f.flush();f.render();await f.flush();
+    for(const side of ['yes','no'])assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
+  }
+});
+
+test('Manual ratings withdraw both scores when any known same-quarter exchange contract differs',async()=>{
+  const fixture=candidateFixture('YES'),o=fixture.state.observation,current=PublicRecords.sanitizeObservation(o);
+  const idA='22222222-2222-4222-8222-222222222222',idB='33333333-3333-4333-8333-333333333333';
+  const view=await harness({...fixture,panel:true,proposals:true,workflowStatus:{mode:'manual',state:'running',purpose:'ratings_only',
+    ratingsBinding:{ratingsIncidentId:'old-submit',observerGeneration:'fixture'},cycleLimit:0,deadline:null,stopPending:false,recoveryPending:false}});
+  const evidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',symbol:'KXBTC15M-SYNTHETIC',
+    sourceUrl:o.sourceUrl,roundKey:current.roundKey,sourceUpdatedAt:o.observedAt,receivedAt:o.observedAt,validatedAt:o.observedAt,
+    metadataReceivedAt:o.observedAt,identityVerifiedAt:o.observedAt};
+  for(const [quote,forecast,bound,retained,expected] of [[idA,idA,idA,idA,true],[idA,idB,null,null,false],[idB,null,idA,null,false],
+    [null,idB,idA,null,false],[null,idB,null,idA,false],[idB,null,null,idA,false],[null,idA,idA,idA,true],[null,null,idA,idA,true]]){
+    await view.setStorage({observation:{...o,pairs:o.pairs.map(pair=>quote?
+      {...pair,provenance:'companion-public-book',observedAt:o.observedAt,quoteEvidence:{...evidence,instrumentId:quote}}:pair)}});
+    view.updateProvider({...fixture.providerStatus,purpose:'ratings_only',ratingsOnlyInstrumentId:retained,analysisSession:{phase:'active',limit:0,deadline:null},
+      lastForecast:{...fixture.providerStatus.lastForecast,inputObservation:{...fixture.providerStatus.lastForecast.inputObservation,exchangeContractId:forecast}},
+      safety:{state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'fixture',ratingsOnlyMarket:{
+        roundKey:current.roundKey,start:current.window.start,end:current.window.end,boundary:false,exchangeContractId:bound}}});
+    view.render();await view.flush();view.render();await view.flush();
+    for(const side of ['yes','no']){
+      assert.equal(view.elements.get(side+'ActionStrength').textContent!=='—',expected,JSON.stringify({quote,forecast,bound,side}));
+      assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+    }
+  }
+});
+
 test('B2 both views receive backend-only forecasts and a valid current forecast survives the next request',async()=>{
   const s=await compactMirror(),{sidebar,compact}=s;await s.tick(sidebar,compact);
   for(const view of [sidebar,compact]){assert.equal(view.elements.get('yesSelectBUY').disabled,false);assert.match(view.elements.get('forecastDetails').textContent,/advisory strength 8\/10/);}
@@ -604,6 +662,32 @@ test('B2 unconfirmed Stop and unresolved own submissions remain closed in a newl
   await third.click('workflowStart');await s.tick(...s.views);
   for(const view of s.views)assert.equal(view.elements.get('yesSelectBUY').disabled,true);
   assert.equal(s.book.reason,'own_submission_unresolved');assert.equal(s.attempts.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('collector dependency Stop is attributed separately from a click on the run Stop control',async()=>{
+  const s=await compactMirror(),view=s.sidebar;
+  await s.tick(view);assert.equal(s.workflow.status().state,'running');
+  await view.setStorage({enabled:false});await s.tick(view);
+  assert.equal(s.provider.running,false);
+  assert.equal(s.workflow.status().state,'paused');
+  assert.equal(s.workflow.status().reason,'source_or_safety_paused');
+  assert.equal(s.workflow.status().stopPending,false);
+  assert.match(view.elements.get('workflowStatus').textContent,/paused · source or safety paused/);
+  assert.equal(view.elements.get('yesSelectBUY').disabled,true);
+  const button=view.elements.get('workflowStop');
+  await button.handlers.click({type:'click',isTrusted:true,currentTarget:button});
+  assert.equal(s.workflow.status().state,'stopped');
+  assert.equal(s.workflow.status().reason,'user_stopped');
+});
+
+test('collector dependency Stop displays a concurrent confirmed user Stop and rejects a mismatched reply',async()=>{
+  for(const [state,reason,result] of [['stopped','user_stopped',/Run stopped/],
+    ['completed','countdown_complete',/Run stopped/],['stopped','countdown_complete',/Stop is unconfirmed/]]){
+    const f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:true},
+      workflowStatus:{state:'running',mode:'manual'},workflowStopResult:{state,reason}});
+    await f.setStorage({enabled:false});await f.flush();
+    assert.match(f.elements.get('workflowControlResult').textContent,result);
+  }
 });
 
 test('B2 a click during cross-window propagation is recorded and rejected by shared stopped authority',async t=>{
@@ -1003,11 +1087,41 @@ test('Stop observations prevents a queued Jev Start and incomplete activation fr
   assert.equal(f.state.enabled,false);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
 });
 
-test('reopening with a running provider but stopped observations reconciles to stopped without a model request',async()=>{
-  const f=await harness({panel:true,state:{enabled:false},providerStatus:{configured:true,running:true}});
+test('collector dependency Stop routes an idle reopened panel through acknowledged workflow shutdown',async()=>{
+  const {create}=require('../extension/workflow-session.js');
+  const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};
+  const events=[];
+  const workflow=create({readProvider:async()=>structuredClone(provider),controlProvider:async command=>{
+    events.push(command.action);provider.running=false;return structuredClone(provider);
+  },pauseActions:async()=>{events.push('native pause');return true;},
+  automatic:{status:()=>({state:'disarmed',recoveryPending:false}),disarm:()=>{}}});
+  assert.equal(workflow.status().reason,'not_started');
+  const f=await harness({panel:true,proposals:true,state:{enabled:false,collectorCommandId:null},workflowSession:workflow,readProvider:async()=>structuredClone(provider)});
   await f.flush();assert.equal(f.modelTicks(),0);
-  assert.equal(f.providerRequests.find(value=>value.url.endsWith('/control')).body.action,'stop');
+  assert.equal(f.panelMessages.find(value=>value.type==='WORKFLOW_STOP')?.collectorCommandId,null);
+  assert.deepEqual(events,['stop','native pause']);
+  assert.equal(workflow.status().reason,'source_or_safety_paused');
+  assert.equal(f.providerRequests.some(value=>value.url.endsWith('/control')),false);
+  assert.equal(f.panelMessages.some(value=>value.type==='privateTicket'&&value.event==='PAUSE'),false);
   assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
+});
+
+test('collector dependency Stop supersession clears only its local provisional flags without pausing native actions',async()=>{
+  const gate=deferred(),f=await harness({panel:true,proposals:true,state:{enabled:true,collectorCommandId:1},
+    providerStatus:{configured:true,running:true},workflowStatus:{state:'running',mode:'manual'},
+    workflowStopReply:async()=>{await gate.promise;return {status:'dependency_stop_superseded'};}});
+  f.render();await f.flush();
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
+  await f.setStorage({enabled:false});await f.flush();
+  await f.setStorage({enabled:true,collectorCommandId:2});
+  gate.resolve();await f.flush();
+  assert.equal(f.panelMessages.find(value=>value.type==='WORKFLOW_STOP')?.origin,'collector_dependency');
+  assert.equal(f.panelMessages.some(value=>value.type==='cancelCapture'||value.type==='privateTicket'&&value.event==='PAUSE'),false);
+  assert.equal(f.providerRequests.some(value=>value.url.endsWith('/control')),false);
+  assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/Stop is unconfirmed|Run stopped/);
+  assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
+  f.render();await f.flush();
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
 });
 
 test('a late Start response cannot undo the overview Stop button',async()=>{
@@ -1026,8 +1140,9 @@ test('an unconfirmed Stop never claims success or resumes model requests from a 
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
 });
 
-test('both failed Stop transports leave observer text unconfirmed without claiming Jev stopped',async()=>{
-  const f=await harness({panel:true,failedControls:true,failedCollector:true,state:{enabled:true},providerStatus:{configured:true,running:true}});
+test('failed collector, direct and workflow Stop transports leave observer text unconfirmed',async()=>{
+  const f=await harness({panel:true,failedControls:true,failedCollector:true,failedWorkflowStop:true,
+    state:{enabled:true},providerStatus:{configured:true,running:true}});
   await f.click('toggleObservations');await f.flush();await f.flush();
   assert.equal(f.state.enabled,false);assert.equal(f.modelTicks(),0);
   assert.match(f.elements.get('observerControlStatus').textContent,/Jev stop is unconfirmed/);
@@ -2291,6 +2406,73 @@ test('unknown submission outcomes remain visible and are never replayed by refre
   assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN.*submission outcome unconfirmed/);
   assert.equal(f.elements.get('submitManualOrder').disabled,true);
 });
+
+test('receipt diagnostic stays visible for the current Manual unknown across passive reads',async()=>{
+  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+  const unknown={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};
+  const readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'IDLE'}};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,readReply,
+    commitOutcome:{...unknown,receiptDiagnostic:'review_gone'}});
+  await f.click('noSelectBUY');
+  const status=()=>f.elements.get('manualOrderStatus').textContent;
+  assert.match(status(),/UNKNOWN.*own submission unresolved.*Original review disappeared/);
+  readReply.order=unknown;
+  await f.click('checkTicket');
+  assert.match(status(),/UNKNOWN.*own submission unresolved.*Original review disappeared/);
+  assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+  readReply.order={kind:'FILLED'};
+  await f.click('checkTicket');
+  assert.equal(status(),'Order preparation: FILLED');
+  readReply.order=unknown;
+  await f.click('checkTicket');
+  assert.equal(status(),'Order preparation: UNKNOWN · own submission unresolved');
+});
+
+test('receipt diagnostic from a delayed commit cannot overwrite the next collector context',async()=>{
+  const fixture=candidateFixture('NO'),commitGate=deferred();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate,
+    commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',receiptDiagnostic:'review_gone'}});
+  const selected=f.click('noSelectBUY');await f.flush();
+  assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+  await f.setStorage({collectorCommandId:fixture.state.collectorCommandId+1});
+  commitGate.resolve();await selected;
+  assert.doesNotMatch(f.elements.get('manualOrderStatus').textContent,/Original review disappeared/);
+});
+
+for(const transition of ['clear-first','read-first','reply-during-clear','reply-after-rebind','different-commit-document']){
+  test(`receipt diagnostic stays with the original document through ${transition}`,async()=>{
+    const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+    const replacement={...snapshot,binding:{...snapshot.binding,documentId:'replacement'}};
+    const unknown={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};
+    const diagnosed={...unknown,receiptDiagnostic:'review_gone'};
+    const readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'IDLE'}};
+    const delayed=transition.startsWith('reply-'),commitGate=delayed?deferred():null;
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,readReply,commitGate,
+      commitOutcome:diagnosed,privateReplies:transition==='different-commit-document'?{COMMIT:{snapshot:replacement,status:{kind:'PAUSED'},order:diagnosed}}:undefined});
+    const bound=f.state.observationBinding;
+    const clear=()=>f.setStorage({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
+    const rebind=()=>f.setStorage({collectorReadyCommandId:f.state.collectorCommandId,observationBinding:{...bound}});
+    const status=()=>f.elements.get('manualOrderStatus').textContent;
+    const onlyUnknown=()=>assert.equal(status(),'Order preparation: UNKNOWN · own submission unresolved');
+    const submitted=f.click('noSelectBUY');await f.flush();
+    assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
+    if(delayed){
+      await clear();
+      if(transition==='reply-after-rebind')await rebind();
+      commitGate.resolve();await submitted;onlyUnknown();
+    }else{
+      await submitted;
+      if(transition==='different-commit-document'){onlyUnknown();return;}
+      assert.match(status(),/Original review disappeared/);
+      if(transition==='clear-first'){await clear();onlyUnknown();await rebind();onlyUnknown();}
+    }
+    readReply.snapshot=replacement;readReply.order=unknown;
+    await f.click('checkTicket');onlyUnknown();
+    await rebind();onlyUnknown();
+    assert.equal(f.elements.get('submitManualOrder').disabled,true);
+  });
+}
 
 test('pausing Jev preserves observations but close requires a fresh valid Manual run after coherent Stop',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);

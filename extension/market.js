@@ -47,8 +47,15 @@
     const threshold=normalizeThreshold(target[1]);
     return {window:parsed,threshold,...(target[1]!==threshold?{displayThreshold:target[1]}:{}),source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
   }
+  function publicEventUrl(href) {
+    try {
+      const url=new URL(href,'https://robinhood.com');
+      return url.origin==='https://robinhood.com'&&!url.username&&!url.password&&/^\/events\/[A-Za-z0-9-]+$/.test(url.pathname)
+        &&!url.searchParams.getAll('source').includes('event_contract_position');
+    } catch { return false; }
+  }
   function discoveryCandidate(href, label) {
-    try { const u=new URL(href,'https://robinhood.com'); return u.origin === 'https://robinhood.com' && /^\/events\/[^/]+$/.test(u.pathname) && u.searchParams.get('source') !== 'event_contract_position' && /BTC 15 min ·/.test(label || ''); } catch { return false; }
+    return publicEventUrl(href)&&/BTC 15 min ·/.test(label||'');
   }
   function validDestination(previous, next, now) {
     const oldEnd=Date.parse(previous?.end), start=Date.parse(next?.start), end=Date.parse(next?.end);
@@ -123,7 +130,7 @@
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 60
       ? value : fallback;
   }
-  const api = {normalizeThreshold,windowUtc, parseAbout, discoveryCandidate, validDestination, quotePair, quoteValues, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
+  const api = {normalizeThreshold,windowUtc, parseAbout, publicEventUrl, discoveryCandidate, validDestination, quotePair, quoteValues, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
   if (typeof module !== 'undefined') module.exports = api;
   root.Market = api;
 })(globalThis);

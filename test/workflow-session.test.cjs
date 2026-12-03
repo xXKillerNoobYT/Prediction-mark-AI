@@ -134,6 +134,51 @@ test('one Start waits for paired data, coalesces clicks and preserves a custom 3
   assert.equal(f.controls[0].acknowledgedIncidentId,'synthetic-source-incident');assert.equal(f.provider.settings.intervalSeconds,30);
 });
 
+test('Manual ratings start binds the public incident and transport without acknowledging the order or arming Auto',async()=>{
+  for(const failure of ['incident_changed','observer_changed','unhealthy_public','missing_purpose','read_error','deadline','explicit_stop']){
+    const f=fixture(),unlimited=failure==='explicit_stop',limit=unlimited?0:5;
+    const options={mode:'manual',cycleLimit:limit,limits:{...defaults,roundLimit:limit},requireStopped:true};
+    f.provider.safety={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair',reasons:['execution_uncertain']};
+    f.provider.running=false;
+    f.startHook(()=>{f.provider.purpose='ratings_only';});
+    const running=await f.flow.start(options,'ratings_only');
+    assert.equal(running.state,'running');assert.equal(running.purpose,'ratings_only');
+    assert.deepEqual(f.controls,[{action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'old-submit',observerGeneration:'public-pair'}]);
+    assert.equal(f.flow.check({action:'CLOSE'}),'own_submission_unresolved');
+    assert.equal(f.flow.reserve(f.review(),iso(BASE+10000)),'own_submission_unresolved');
+    if(failure==='incident_changed')f.provider.safety.incidentId='other';
+    if(failure==='observer_changed')f.provider.safety.observerGeneration='replacement';
+    if(failure==='unhealthy_public')f.provider.safety.ratingsOnlyReady=false;
+    if(failure==='missing_purpose')delete f.provider.purpose;
+    if(failure==='read_error')f.readHook(()=>{throw Error('read failed');});
+    if(failure==='deadline'){
+      f.provider.running=false;f.provider.purpose=null;f.provider.analysisSession.phase='completed';
+      f.advance(Date.parse(running.deadline)-BASE);
+    }
+    if(unlimited){f.advance(900000);assert.equal((await f.flow.refresh()).state,'running');await f.flow.stop();}
+    await f.flow.refresh();await new Promise(setImmediate);
+    assert.equal(f.provider.running,false);assert.equal(f.events.includes('arm'),false);
+    if(failure==='deadline')assert.equal(f.flow.status().reason,'countdown_complete');
+    assert.equal(f.controls.filter(c=>c.action==='start').length,1);
+  }
+});
+
+test('Manual ratings carry the original countdown through a verified public rollover and resume with the same order hold',async()=>{
+  const f=fixture(),scope={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair'};
+  f.provider.safety={...scope};f.provider.running=false;f.startHook(()=>{f.provider.purpose='ratings_only';});
+  const started=await f.flow.start({mode:'manual',cycleLimit:5,limits:defaults,requireStopped:true},'ratings_only');
+  f.advance(840000);
+  f.provider.safety={...scope,ratingsOnlyReady:false,ratingsOnlyMarket:{boundary:true}};
+  f.provider.state='waiting_for_current_data';f.provider.lastForecast=null;
+  const waiting=await f.flow.refresh();
+  assert.equal(waiting.state,'paused');assert.equal(waiting.reason,'source_recovery_wait');
+  assert.equal(waiting.recoveryPending,true);assert.equal(waiting.deadline,started.deadline);assert.equal(waiting.remainingCycles,4);
+  f.advance(1200);f.provider.state='running';f.provider.safety={...scope};
+  const resumed=await f.flow.refresh();assert.equal(resumed.state,'running');assert.equal(resumed.recoveryPending,false);
+  assert.equal(resumed.deadline,started.deadline);assert.equal(resumed.remainingCycles,4);assert.equal(f.controls.length,1);
+  assert.equal(f.flow.check(f.review()),'own_submission_unresolved');
+});
+
 test('Stop while startup waits for sources cancels the pending Start and arm',async()=>{
   const f=fixture();f.provider.running=false;f.provider.safety={ready:false,resumeAvailable:false};let release;
   f.delayHook(()=>new Promise(resolve=>{release=resolve;}));const starting=f.start('auto',2);

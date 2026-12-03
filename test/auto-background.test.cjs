@@ -53,9 +53,13 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       }
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
+  const sendTabMessage=chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
+    ?{status:'ready',role:id===2?'spot':'event',sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
+    :sendTabMessage(id,message,...args);
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
-  const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
+  const context=vm.createContext({chrome,Date:Clock,Market,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
@@ -66,7 +70,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       if(options.method){
         assert.equal(workflowWrites,true,'automatic inspection never writes to companion');
         const body=JSON.parse(options.body);writes.push({url,body});
-        if(url.endsWith('/collector')){if(collectorGate)await collectorGate;return new Response(JSON.stringify({status:'received'}));}
+        if(url.endsWith('/collector')){if(collectorGate)await collectorGate;return new Response(JSON.stringify({status:'waiting'}));}
         if(url.endsWith('/provider/settings')){provider.settings=body;provider.analysisSession.limit=body.roundLimit;}
         else if(url.endsWith('/provider/control')){
           provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}
@@ -85,8 +89,9 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const invoke=(message,sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'})=>new Promise(resolve=>{
     if(!listener(message,sender,resolve))resolve(null);
   });
-  return {invoke,limits,events,writes,provider,account,state,quotes,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
-    health:()=>vm.runInContext('workflow.publicStatus()',context),sockets,
+  return {invoke,limits,events,writes,provider,account,state,quotes,tabs:chrome.tabs,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
+    privateLookupPending:()=>vm.runInContext('privateRequests.size>0',context),
+    health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
     automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
@@ -165,7 +170,7 @@ async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush
 async function pauseReadRig(){
   let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];
   const clock={setTimeout(fn,ms){const id=++serial;timers.set(id,{fn,at:elapsed+Math.max(0,ms)});return id;},clearTimeout:id=>timers.delete(id)};
-  const r=autoThree({timers:clock}),env={enabled:true,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
+  const r=autoThree({timers:clock}),env={enabled:true,eventTabId:1,spotTabId:2,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
     strengthThreshold:7,jevRunning:false,orderSizing:{},safetyState:'healthy'};
   const snapshot={...r.account,ticket:{verified:false,stage:'ENTRY',quantity:null,limitCents:null}};
   class Clock extends Date{constructor(...args){super(...(args.length?args:[T+elapsed]));}static now(){return T+elapsed;}}
@@ -173,12 +178,13 @@ async function pauseReadRig(){
   const chrome={storage:{local:{get(keys){if(keys.length===2)return Promise.resolve({enabled:false,intervalSeconds:1});
     return holdReads?new Promise(resolve=>readGates.push(resolve)):Promise.resolve(structuredClone(env));}},onChanged:{addListener(){}}},
     runtime:{id:'owned',onMessage:{addListener(fn){listener=fn;}},sendMessage(){throw Error('unexpected content request');}}};
+  const location=new URL('https://robinhood.com/events/synthetic');
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'),'utf8'),{chrome,Ticket:{create:()=>adapter},
     LiveSync:{create:options=>require('../extension/live-sync.js').create({...options,now:Clock.now})},
     OrderController:{create:options=>require('../extension/order-controller.js').create({...options,now:Clock.now})},Market,Date:Clock,URL,
-    document:{addEventListener(){},documentElement:{}},location:{origin:'https://robinhood.com',pathname:'/events/synthetic',search:''},
+    document:{addEventListener(){},documentElement:{}},location,
     setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,fetch(){throw Error('network forbidden');}});
-  r.tabRead(async()=>{const gate=lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
+  r.tabRead(async()=>{const gate=r.privateLookupPending()&&lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
   r.storageRead(async keys=>{if(Array.isArray(keys)&&['eventTabId','enabled','observation'].every(key=>keys.includes(key))){const gate=storageGates.shift();if(gate){blockedStorage++;await gate.promise;}}});
   r.nativeReply(async message=>{
     if(message.event==='CANCEL'&&cancelReply)return cancelReply(message);
@@ -188,11 +194,28 @@ async function pauseReadRig(){
   });
   await relayFlush();
   return {r,trace,get blockedLookups(){return blockedLookups;},get blockedStorage(){return blockedStorage;},holdLookup:gate=>lookupGates.push(gate),holdStorage:gate=>storageGates.push(gate),
+    receiverReady:message=>new Promise(resolve=>listener({type:'observerStartupStatus',...message},{id:'owned'},resolve)),
+    location,
     holdAck:gate=>ackGates.push(gate),holdReads:value=>holdReads=value,cancelReply:value=>cancelReply=value,
     releaseReads(){holdReads=false;for(const resolve of readGates.splice(0))resolve(structuredClone(env));},
     async advance(ms){elapsed+=ms;r.advance(ms);for(const [id,timer]of [...timers])if(timer.at<=elapsed){timers.delete(id);timer.fn();}await relayFlush();},
     request:event=>r.privateRequest({event,expiresAt:T+elapsed+2000}),start:mode=>r.invoke({...runOptions(r),mode})};
 }
+
+test('R1 actual document receiver verifies stored role and collector generation',async()=>{
+  const x=await pauseReadRig();
+  const ready=await x.receiverReady({tabId:1,collectorCommandId:1});
+  assert.equal(ready.status,'ready');assert.equal(ready.role,'event');assert.equal(ready.sourceUrl,'https://robinhood.com/events/synthetic');assert.equal(ready.collectorCommandId,1);
+  for(const request of [{tabId:2,collectorCommandId:1},{tabId:1,collectorCommandId:2}])assert.equal((await x.receiverReady(request)).status,'inactive');
+  assert.equal(x.trace.length,0);
+});
+test('Start receiver refuses a position source and a query-only change during storage verification',async()=>{
+  const x=await pauseReadRig(),request={tabId:1,collectorCommandId:1};
+  x.location.search='?source=event_contract_position';assert.equal((await x.receiverReady(request)).status,'inactive');
+  x.location.search='?ref=markets';assert.equal((await x.receiverReady(request)).status,'ready');
+  x.holdReads(true);const pending=x.receiverReady(request);x.location.search='?source=event_contract_position';x.releaseReads();
+  assert.equal((await pending).status,'inactive');assert.equal(x.trace.length,0);
+});
 
 test('S3 relay later passive READ cannot overtake startup PAUSE at the actual tab lookup',async()=>{
   for(const mode of ['manual','auto']){
@@ -254,7 +277,7 @@ test('S3 relay explicit Stop supersedes a pending startup without a late restart
 test('S3 relay temporary read blocking never confirms UNKNOWN or SUBMITTING native state',async()=>{
   for(const kind of ['UNKNOWN','SUBMITTING']){
     const r=autoThree(),gate=relayGate();r.pauseReply({status:{kind:'OFF',reason:'user_pause',generation:1},order:{kind,reason:'user_pause',paused:true}});
-    let first=true;r.tabRead(async()=>{if(first){first=false;await gate.promise;}});const start=r.invoke({...runOptions(r),mode:'manual'});await relayFlush();
+    let first=true;r.tabRead(async()=>{if(first&&r.privateLookupPending()){first=false;await gate.promise;}});const start=r.invoke({...runOptions(r),mode:'manual'});await relayFlush();
     let blocked;const read=r.privateRequest({event:'READ',expiresAt:T+2000}).then(v=>blocked=v);await relayFlush();assert.equal(blocked?.status?.reason,'native_pause_pending');gate.resolve();await read;
     const failed=await start;assert.equal(failed.reason,'stop_unconfirmed');assert.equal(failed.stopPending,true);assert.equal(r.writes.some(v=>v.body.action==='start'),false);
     assert.equal(r.status().state,'disarmed');
@@ -591,6 +614,122 @@ test('workflow Stop requires affirmative native preparation Pause and blocks res
   }
 });
 
+test('collector dependency Stop retains its target until both acknowledgments are confirmed',async()=>{
+  const r=rig({workflowWrites:true});
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits};
+  assert.equal((await r.invoke(start)).state,'running');
+  r.state.enabled=false;
+  r.pauseReply({status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}});
+  const pending=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  assert.equal(pending.state,'paused');assert.equal(pending.reason,'stop_unconfirmed');assert.equal(pending.stopPending,true);
+  assert.equal(r.provider.running,false);assert.equal(r.status().state,'disarmed');
+  const starts=r.writes.filter(v=>v.body.action==='start').length;
+  assert.equal((await r.invoke(start)).stopPending,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='start').length,starts);
+  r.pauseReply(pauseAck());r.advance(1100);
+  await r.invoke({type:'WORKFLOW_STATUS'});await new Promise(setImmediate);
+  assert.equal(r.health().state,'paused');assert.equal(r.health().reason,'source_or_safety_paused');
+  assert.equal(r.health().stopPending,false);assert.equal(r.health().recoveryPending,false);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+});
+
+test('collector dependency Stop rejects untrusted senders and malformed reasons',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId};
+  await r.invoke(dependency,{id:'owned',url:r.state.observation.sourceUrl,tab:{id:1},frameId:0});
+  for(const fields of [{origin:'user_stopped'},{origin:null},{origin:['collector_dependency']},{reason:'countdown_complete'}]){
+    await r.invoke({type:'WORKFLOW_STOP',...fields});
+    assert.equal(r.health().state,'running');assert.equal(r.health().reason,null);
+  }
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+});
+
+test('collector dependency Stop cannot replace an existing explicit Stop target',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  r.pauseReply({status:{kind:'UNKNOWN'}});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).stopPending,true);
+  r.state.enabled=false;
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId};
+  for(let i=0;i<4;i++)assert.equal((await r.invoke(dependency)).stopPending,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2,'dependency requests cannot replenish the Stop retry budget');
+  await new Promise(setImmediate);
+  r.pauseReply(pauseAck());r.advance(1100);
+  await r.invoke(dependency);await new Promise(setImmediate);
+  assert.equal(r.health().state,'stopped');assert.equal(r.health().reason,'user_stopped');
+  assert.equal((await r.invoke(dependency)).reason,'user_stopped');
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,2);
+  r.provider.running=true;
+  assert.equal((await r.invoke(dependency)).reason,'source_or_safety_paused');
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,3);
+});
+
+test('collector dependency Stop shuts down an orphaned provider after a worker restart',async()=>{
+  const r=rig({workflowWrites:true});
+  r.state.enabled=false;
+  assert.equal(r.health().reason,'not_started');assert.equal(r.provider.running,true);
+  const stopped=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,1);
+  assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
+  assert.equal(stopped.state,'paused');assert.equal(stopped.reason,'source_or_safety_paused');assert.equal(stopped.stopPending,false);
+});
+
+test('collector dependency Stop refuses a reenabled collector or superseded collector command without mutations',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  const dependency={type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId};
+  const epochs=r.epochs(),before=r.events.length;
+  assert.equal((await r.invoke(dependency)).status,'dependency_stop_superseded');
+  r.state.enabled=false;r.state.collectorCommandId++;
+  assert.equal((await r.invoke(dependency)).status,'dependency_stop_superseded');
+  assert.equal(r.health().state,'running');assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal(r.events.length,before);assert.equal(r.epochs(),epochs);
+});
+
+test('collector dependency Stop is superseded while awaiting readback of an earlier terminal Stop',async()=>{
+  const r=rig({workflowWrites:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  r.state.enabled=false;r.provider.running=true;
+  const epochs=r.epochs(),before=r.events.length;
+  r.readHook(()=>{r.state.enabled=true;});
+  const result=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  assert.equal(result.status,'dependency_stop_superseded');
+  assert.equal(r.health().reason,'user_stopped');assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,1);
+  assert.equal(r.events.length,before);assert.equal(r.epochs(),epochs);
+});
+
+test('collector dependency Stop does not interrupt a new run started during storage verification',async()=>{
+  const r=rig({workflowWrites:true});
+  r.state.enabled=false;
+  let release,entered;
+  const gate=new Promise(resolve=>{release=resolve;}),reading=new Promise(resolve=>{entered=resolve;});
+  r.storageRead(keys=>{if(Array.isArray(keys)&&keys.join(',')==='enabled,collectorCommandId'){entered();return gate;}});
+  const result=r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:r.state.collectorCommandId});
+  const first=await Promise.race([reading.then(()=>null),result]);assert.equal(first,null,'collector state must be verified before dispatch');
+  r.state.enabled=true;
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  r.state.enabled=false;
+  const before=r.events.length,epochs=r.epochs();
+  release();
+  assert.equal((await result).status,'dependency_stop_superseded');
+  assert.equal(r.health().state,'running');assert.equal(r.provider.running,true);
+  assert.equal(r.writes.filter(v=>v.body.action==='stop').length,0);
+  assert.equal(r.events.length,before);assert.equal(r.epochs(),epochs);
+});
+
+test('collector dependency Stop permits a never-initialized collector to shut down an orphan',async()=>{
+  const r=rig({workflowWrites:true});delete r.state.enabled;delete r.state.collectorCommandId;
+  const stopped=await r.invoke({type:'WORKFLOW_STOP',origin:'collector_dependency',collectorCommandId:null});
+  assert.equal(r.provider.running,false);assert.equal(stopped.reason,'source_or_safety_paused');
+  assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
+});
+
 test('OFF and already-PAUSED native preparation ACKs confirm Stop while known broker orders remain uncanceled',async()=>{
   for(const kind of ['OFF','PAUSED'])for(const orderKind of ['PAUSED','PENDING','PARTIALLY_FILLED']){
     const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
@@ -614,6 +753,133 @@ test('one cold Manual Start establishes owned observations before requiring affi
   assert.equal(r.writes[0].url,'http://127.0.0.1:8765/collector');assert.equal(r.writes[0].body.active,true);
   assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
   assert.equal(r.events.some(v=>['PREPARE','COMMIT'].includes(v.event)),false);assert.equal(r.status().state,'disarmed');
+});
+
+for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
+  test(`one header Start replaces two closed observer tabs and preserves ${mode}/${cycleLimit||'unlimited'}`,async()=>{
+    const r=rig({workflowWrites:true}),opened=[],live=new Map([[99,{id:99,url:'https://example.org/'}]]);
+    const send=r.tabs.sendMessage;
+    r.tabs.get=async id=>{if(!live.has(id))throw Error('No tab');return live.get(id);};
+    r.tabs.query=async()=>[...live.values()];
+    r.tabs.create=async options=>{assert.equal(options.active,false);opened.push(options.url);
+      const tab={id:100+opened.length,url:options.url,status:'complete'};live.set(tab.id,tab);return tab;};
+    const ready=new Set();
+    r.tabs.sendMessage=async(id,msg)=>{
+      await r.tabs.get(id);
+      if(msg.type==='observerStartupStatus'){
+        if(!ready.has(id)){ready.add(id);throw Error('Receiving end does not exist');}
+        return {status:'ready',role:id===101?'event':'spot',sourceUrl:live.get(id).url,collectorCommandId:r.state.collectorCommandId};
+      }
+      assert.ok(ready.has(id),'the native receiver must be installed before Pause');return send(id,msg);
+    };
+    r.readHook(()=>{
+      // The public collector navigates to a verified event and publishes its fresh binding.
+      if(r.state.eventTabId!==101)return;
+      live.get(101).url=r.state.observation.sourceUrl;
+      Object.assign(r.account.binding,{tabId:101,collectorCommandId:r.state.collectorCommandId});
+      Object.assign(r.proposal,r.account.binding);
+      r.state.collectorReadyCommandId=r.state.collectorCommandId;
+      r.state.observationBinding={...r.account.binding,eventTabId:101};
+    });
+    if(!cycleLimit)r.provider.analysisSession.deadline=null;
+    const options={type:'WORKFLOW_START',mode,cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
+    const [first,duplicate]=await Promise.all([r.invoke(options),r.invoke(options)]);
+    assert.deepEqual(opened,['https://robinhood.com/prediction-markets','https://robinhood.com/crypto/BTC']);
+    assert.equal(live.get(99).url,'https://example.org/');assert.deepEqual([r.state.eventTabId,r.state.spotTabId],[101,102]);
+    assert.ok(r.state.collectorCommandId>1);assert.equal(r.writes.filter(w=>w.url.endsWith('/collector')&&w.body.active).length,1);
+    for(const result of [first,duplicate]){assert.equal(result.state,'running',JSON.stringify(result));assert.equal(result.mode,mode);assert.equal(result.cycleLimit,cycleLimit);}
+    assert.equal((await r.invoke(options)).reason,'run_already_active');
+    assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
+    assert.equal(r.events.some(v=>['PREPARE','COMMIT'].includes(v.event)),false);
+  });
+}
+
+test('public setup rejects a conflicting selection, preserves open tabs and reports a missing collector acknowledgement',async()=>{
+  const gate=relayGate();
+  const r=rig({workflowWrites:true,coldStart:true,workflowFetch:async url=>{
+    if(url.endsWith('/collector')){await gate.promise;return new Response(JSON.stringify({status:'stopped'}));}
+  }});
+  r.tabs.create=()=>assert.fail('existing matching tabs should be reused');
+  const manual={...runOptions(r),mode:'manual'};
+  const first=r.invoke(manual);
+  assert.equal((await r.invoke({...manual,mode:'auto'})).reason,'run_already_active');gate.resolve();
+  const result=await first;assert.equal(result.status,'observations_not_ready');assert.equal(result.reason,'collector_not_confirmed');
+  assert.equal(r.state.enabled,false);assert.equal(r.status().state,'disarmed');
+  assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+test('Start selects the eligible sibling when a known market path opens the position source',async()=>{
+  const r=rig({workflowWrites:true}),event=r.state.observation.sourceUrl,btc='https://robinhood.com/crypto/BTC';
+  const tabs=[{id:1,url:event+'?source=event_contract_position'},{id:2,url:btc},{id:3,url:event+'?ref=markets'}];
+  r.tabs.get=async id=>tabs.find(tab=>tab.id===id);r.tabs.query=async()=>tabs;
+  r.tabs.create=()=>assert.fail('the clean sibling already exists');
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.state,'running');assert.equal(r.state.eventTabId,3);assert.equal(r.state.spotTabId,2);
+  assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+});
+
+test('Start rejects a query-only navigation after the document reply during worker storage verification',async()=>{
+  const r=rig({workflowWrites:true,timers:{setTimeout:(fn,ms)=>setTimeout(fn,ms===200?0:ms),clearTimeout}});
+  const event=r.state.observation.sourceUrl,spot='https://robinhood.com/crypto/BTC',send=r.tabs.sendMessage;
+  let href=event+'?ref=markets',replied=false;
+  r.tabs.get=async id=>({id,url:id===1?href:spot});
+  r.tabs.sendMessage=async(id,msg,...rest)=>{if(msg.type==='observerStartupStatus')replied=true;return send(id,msg,...rest);};
+  r.storageRead(keys=>{if(replied&&Array.isArray(keys)&&keys.includes('collectorCommandId'))href=event+'?source=event_contract_position';});
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.status,'observations_not_ready');assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+test('Start preserves collector generation verification while the final URL read is pending',async()=>{
+  const r=rig({workflowWrites:true}),send=r.tabs.sendMessage;let replied=false,checked=false,changed=false;
+  r.tabs.sendMessage=async(id,msg,...rest)=>{if(msg.type==='observerStartupStatus')replied=true;return send(id,msg,...rest);};
+  r.storageRead(keys=>{if(replied&&Array.isArray(keys)&&keys.includes('collectorCommandId'))checked=true;});
+  r.tabRead(id=>{if(id===1&&checked&&!changed){changed=true;const oldValue=r.state.collectorCommandId++;
+    r.changes()({collectorCommandId:{oldValue,newValue:r.state.collectorCommandId}},'local');}});
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(changed,true);assert.equal(result.reason,'collector_changed');assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+
+for(const enabled of [true,false])test('R1 Start waits for loading reused tabs before native Pause, enabled='+enabled,async()=>{
+  const r=rig({workflowWrites:true});r.state.enabled=enabled;
+  const send=r.tabs.sendMessage,ready=new Set(),seen=new Set();
+  r.tabs.create=()=>assert.fail('reused tabs must stay in place');
+  r.tabs.sendMessage=async(id,message,...args)=>{
+    if(message.type==='observerStartupStatus'){
+      if(!seen.has(id)){seen.add(id);throw Error('Receiving end does not exist');}
+      ready.add(id);
+    }else if(message.event==='PAUSE'&&ready.size!==2)throw Error('Receiving end does not exist');
+    return send(id,message,...args);
+  };
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.state,'running');assert.deepEqual([...ready].sort(),[1,2]);
+  assert.equal(r.events.filter(m=>m.event==='PAUSE').length,1);assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+});
+
+for(const change of ['role','url','generation','stale_receiver','stop'])test('R1 observer handshake rejects '+change+' before workflow admission',async()=>{
+  const r=rig({workflowWrites:true,timers:{setTimeout:(fn,ms)=>setTimeout(fn,ms===200?0:ms),clearTimeout}});
+  const send=r.tabs.sendMessage,gate=relayGate();let entered=false;
+  r.tabs.sendMessage=async(id,msg,...args)=>{
+    const value=await send(id,msg,...args);
+    if(id!==1||msg.type!=='observerStartupStatus')return value;
+    entered=true;
+    if(change==='stop')await gate.promise;
+    if(change==='generation')r.state.collectorCommandId++;
+    if(change==='role')return {...value,role:'spot'};
+    if(change==='url')return {...value,sourceUrl:'https://robinhood.com/events/unrelated'};
+    if(change==='stale_receiver')return {...value,collectorCommandId:r.state.collectorCommandId-1};
+    return value;
+  };
+  const pending=r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  if(change==='stop'){await relayUntil(()=>entered);await r.invoke({type:'WORKFLOW_STOP'});gate.resolve();}
+  const result=await pending;
+  if(change==='stop')assert.equal(result.state,'stopped');
+  else assert.equal(result.reason,change==='generation'?'collector_changed':'observer_document_unavailable');
+  assert.equal(r.writes.some(w=>w.body.action==='start'),false);assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('a new worker retries unconfirmed collector activation even with enabled and valid tab IDs',async()=>{
+  const r=rig({workflowWrites:true});r.state.collectorActivationPending=r.state.collectorCommandId;
+  const start=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(start.state,'running');assert.equal(r.state.collectorActivationPending,null);
+  assert.equal(r.writes[0].url,'http://127.0.0.1:8765/collector');assert.ok(r.writes[0].body.commandId>1);
 });
 
 test('Stop during deferred observation setup prevents a late provider Start or automatic arm',async()=>{

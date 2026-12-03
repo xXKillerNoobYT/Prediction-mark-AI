@@ -63,6 +63,21 @@
     }
     return {...model,sides,position:app?appPosition:knownPosition?position:{state:'unknown'},orders:app?app.orders:knownOrders?orders:{state:'unknown'},positionScope:app?'app-owned-entry':'verified-private-context'};
   }
-  const api={build,appContext,rating:A.rating,POLICY:A.POLICY};
+  function ratings(args,now=Date.now()){
+    const model=A.buildScenarios({...args,position:{state:'unknown'}},now);
+    const quotes=P.quoteStatuses(args.observation,now,5000),sides={};
+    for(const side of ['YES','NO']){
+      const value=model.sides[side].find(option=>option.action==='BUY');
+      const ready=value?.publicInputsReady===true&&value.quoteStateVerified&&value.quoteKind==='observed'
+        &&quotes[side]?.askStatus==='fresh'&&!args.forecast?.researchOnly;
+      sides[side]=[{side,action:'BUY',threshold:args.threshold,eligible:false,syncEligible:false,
+        reasons:['own_submission_unresolved'],ratingLabel:'Advisory entry EV',publicInputsReady:ready,
+        strength:ready?value.strength:null,limits:ready?value.limits:null,quantity:value?.quantity,
+        askCents:ready?value.askCents:null,quoteKind:value?.quoteKind,quoteObservedAt:ready?value.currentQuoteObservedAt:null,
+        expiresAt:value?.expiresAt,entryTradingNetCents:ready?value.entryTradingNetCents:null,exitFeeReserveCents:value?.exitFeeReserveCents}];
+    }
+    return {current:model.current,sides,position:{state:'unknown'},orders:{state:'unknown'},purpose:'ratings_only'};
+  }
+  const api={build,ratings,appContext,rating:A.rating,POLICY:A.POLICY};
   if(typeof module!=='undefined')module.exports=api;root.Proposals=api;
 })(globalThis);

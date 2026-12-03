@@ -130,6 +130,22 @@ async function decimalTicketScenario(mode){
         return {result,review,written,finalClicks,afterPause:controller.status()};
       }
       document.querySelector('#quantity').value='1';addReview();
+      if(mode.startsWith('receipt-diagnostic:')){
+        const shape=mode.split(':')[1];
+        const review=adapter.readReview(1,'BUY');
+        let current=true;
+        document.querySelector('#decimal-submit').addEventListener('click',()=>{
+          if(shape==='still')return;
+          if(shape==='gone'){form.remove();return;}
+          if(shape==='revoked'){current=false;return;}
+          form.querySelector('h3').textContent='Order submitted';
+          form.querySelector('dl').insertAdjacentHTML('beforeend',`${shape==='no-id'?'':'<dt>Order ID</dt><dd>synthetic-owned-1</dd>'}
+            <dt>Status</dt><dd>Filled</dd><dt>Filled contracts</dt><dd>1</dd><dt>Remaining contracts</dt><dd>0</dd>
+            <dt>Total fees</dt><dd>$0.02</dd><dt>Updated at</dt><dd>${shape==='invalid'?new Date(time-1).toISOString():at}</dd>`);
+        });
+        const result=await adapter.submitOwned(review,1,{expiresAt:time+5000},()=>current);
+        return {result,finalClicks};
+      }
       document.querySelector('#positions').innerHTML=`<h2>Your positions</h2><article><a href="${observation.sourceUrl}">Position</a><div>$100.00 or above</div><dl><dt>Contract</dt><dd>${title}</dd><dt>Side</dt><dd>Yes</dd><dt>Contracts</dt><dd>1</dd><dt>Average price</dt><dd id="decimal-average">$0.29</dd><dt>Entry fees</dt><dd id="decimal-entry-fees">$0.02</dd></dl></article>`;
       document.querySelector('#orders').innerHTML=`<h2>Your orders</h2><article><a href="${observation.sourceUrl}">Order</a><div>$100.00 or above</div><dl><dt>Contract</dt><dd>${title}</dd><dt>Order ID</dt><dd>decimal-order</dd><dt>Side</dt><dd>Yes</dd><dt>Action</dt><dd>Buy</dd><dt>Status</dt><dd>Filled</dd><dt>Contracts</dt><dd>1</dd><dt>Limit price</dt><dd id="decimal-order-price">$0.29</dd></dl></article>`;
       const readValues=(input,explicit,unit)=>{
@@ -163,6 +179,17 @@ async function decimalTicketScenario(mode){
 
 test('all 99 dollar cent levels remain exact in native ticket review receipt and position parsing',{skip:!chromium},async()=>{
   const result=await decimalTicketScenario('integer-dollar-levels');assert.equal(result.checked,198);assert.deepEqual(result.mismatches,[]);assert.equal(result.finalClicks,0);
+});
+
+test('receipt diagnostic reports only observed original-review failures without changing acceptance',{skip:!chromium},async()=>{
+  const expected={still:'review_still_visible',gone:'review_gone','no-id':'receipt_id_unverified',invalid:'receipt_fields_unverified',valid:undefined,revoked:undefined};
+  for(const [shape,diagnostic] of Object.entries(expected)){
+    const {result,finalClicks}=await decimalTicketScenario(`receipt-diagnostic:${shape}`);
+    assert.equal(result.clicked,true,shape);assert.equal(finalClicks,1,shape);
+    assert.equal(result.receiptDiagnostic,diagnostic,shape);
+    if(shape==='valid')assert.equal(result.receipt?.status,'FILLED');
+    else assert.equal(result.receipt,undefined,shape);
+  }
 });
 test('fractional cents stay fractional and ambiguous malformed or lossy amounts remain unverified',{skip:!chromium},async()=>{
   const result=await decimalTicketScenario('fractional-and-invalid');

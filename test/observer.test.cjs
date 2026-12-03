@@ -137,7 +137,13 @@ test('real entry handler and Manual workflow preserve acknowledgement provenance
     controlProvider:async value=>{controls.push(value.action);running=value.action!=='stop';if(value.newSession)anchor=Math.floor(now/900000)*900000;return view();},
     automatic:{status:()=>({state:'disarmed'}),disarm(){},pauseRecovery(){}}});
   assert.equal((await flow.start({mode:'manual',cycleLimit:5,limits:{...Workflow.defaults}})).state,'running');
+  assert.equal((await entry()).researchRunning,false,'a running provider without an entry capability cannot authorize a buy');
+  let ratingsOnly=false;
+  fake.entryResearchRunning=()=>running&&!ratingsOnly;
   e=await entry();assert.equal(e.state,'unknown');assert.equal(e.hold,true);assert.equal(P.researchEntryAllowed(e,observation.roundKey,{running:true,now}),true);
+  ratingsOnly=true;
+  assert.equal(P.researchEntryAllowed(await entry(),observation.roundKey,{running:true,now}),false,'Manual ratings grant no entry authority');
+  ratingsOnly=false;
   const reads=statusReads,callback=options.getEligibility(observation.roundKey);assert.equal(callback.origin,'default');assert.equal(callback.researchRunning,true);assert.equal(statusReads,reads,'eligibility must not call status recursively');
   assert.equal(options.getEligibility('other').researchRunning,false);
   assert.equal((await route('POST','/entry',{roundKey:observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:iso(now)})).code,200);
