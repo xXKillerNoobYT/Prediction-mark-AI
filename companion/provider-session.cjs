@@ -175,6 +175,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function conflictingInstrument(left,right){
     return left.exchangeContractId!=null && right.exchangeContractId!=null && left.exchangeContractId!==right.exchangeContractId;
   }
+  function sameRatingsMarket(left,right){
+    return left.roundKey===right.roundKey && left.start===right.start && left.end===right.end;
+  }
   function bindRatingsObservation(observation){
     if(!ratingsOnly())return;
     const market=analysisIntent.market;
@@ -194,14 +197,22 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
     const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
     if(!market)return safety.ratingsOnlyWindowGap===true && inBoundary?'rollover':null;
-    const same=market.roundKey===prior.roundKey && market.start===prior.start && market.end===prior.end;
-    if(same && conflictingInstrument(prior,market))return null;
+    const same=sameRatingsMarket(prior,market);
     const adjacent=market.start===prior.end && Date.parse(market.end)===end+900000;
+    const bound=analysisIntent.successor || (same?prior:null);
+    if(bound && (!sameRatingsMarket(bound,market)||conflictingInstrument(bound,market)))return null;
+    const observed=bound?.exchangeContractId!=null && market.exchangeContractId==null ? {...market,exchangeContractId:bound.exchangeContractId} : market;
     if(safety.ratingsOnlyReady && (same||adjacent && inBoundary)){
-      analysisIntent.market=same && market.exchangeContractId==null ? {...market,exchangeContractId:prior.exchangeContractId} : market;
+      analysisIntent.market=observed;
+      analysisIntent.successor=null;
       return 'ready';
     }
-    return market.boundary && inBoundary && (same||adjacent)?'rollover':null;
+    if(market.boundary && inBoundary && (same||adjacent)){
+      // Keep the successor's identity separate from the admitted market that sets the original wait deadline.
+      if(adjacent)analysisIntent.successor=observed;
+      return 'rollover';
+    }
+    return null;
   }
   function enforceSafety() {
     reconcileSession(null);

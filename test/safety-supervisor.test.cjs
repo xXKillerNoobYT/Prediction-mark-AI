@@ -123,7 +123,18 @@ function manualRatingsRun(initialTime=start+60000,initialQuarter=0){
 
 test('Manual ratings remember the first identified adjacent market throughout bounded waits and publication',async()=>{
   const end=start+900000;
-  for(const scenario of ['changed','same','initially_unknown','acquired_during_wait','acquired_then_missing','changed_while_waiting','changed_url','known_then_missing','late_publication','original_expiry']){
+  for(const [scenario,firstSeen,interim,final,expected] of [
+    ['changed',firstInstrument,null,secondInstrument,'not_started'],
+    ['same',firstInstrument,null,firstInstrument,'forecast_recorded'],
+    ['initially_unknown',null,null,secondInstrument,'forecast_recorded'],
+    ['acquired_during_wait',null,firstInstrument,secondInstrument,'not_started'],
+    ['acquired_then_missing',null,firstInstrument,null,'forecast_recorded'],
+    ['changed_while_waiting',firstInstrument,secondInstrument,firstInstrument,'not_started'],
+    ['changed_url',firstInstrument,null,null,'not_started'],
+    ['known_then_missing',firstInstrument,null,null,'forecast_recorded'],
+    ['late_publication',firstInstrument,null,null,'discarded'],
+    ['original_expiry',firstInstrument,null,firstInstrument,'not_started'],
+  ]){
     const r=manualRatingsRun();
     const waiting=(time,id)=>{
       const input=r.at(time,1,false,id);
@@ -135,15 +146,13 @@ test('Manual ratings remember the first identified adjacent market throughout bo
     try{
       r.at(end-1000,0);const opened=await r.start();assert.equal(opened.state,'running');
       const incident=r.safety().incidentId;
-      waiting(end+1000,['initially_unknown','acquired_during_wait','acquired_then_missing'].includes(scenario)?null:firstInstrument);
+      waiting(end+1000,firstSeen);
       assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
       r.at(end+3000,1,true);assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
-      const interimId=['acquired_during_wait','acquired_then_missing'].includes(scenario)?firstInstrument:scenario==='changed_while_waiting'?secondInstrument:null;
-      waiting(end+50000,interimId);
+      waiting(end+50000,interim);
       assert.equal((await r.provider.tick()).status,scenario==='changed_while_waiting'?'not_started':'waiting_for_current_data');assert.equal(r.calls(),0);
       const time=end+(scenario==='original_expiry'?120000:119999);
-      const id=['known_then_missing','acquired_then_missing','late_publication','changed_url'].includes(scenario)?null:['same','changed_while_waiting','original_expiry'].includes(scenario)?firstInstrument:secondInstrument;
-      const next=r.at(time,1,false,id);
+      const next=r.at(time,1,false,final);
       if(scenario==='changed_url'){
         next.observation=Public.sanitizeObservation({...next.observation,sourceUrl:'https://robinhood.com/events/other-parsed-btc'});
         next.snapshot=Public.snapshot(next.observation,next.spot,false,'recording',time);
@@ -151,8 +160,8 @@ test('Manual ratings remember the first identified adjacent market throughout bo
       assert.equal(r.safety().ratingsOnlyReady,true);
       if(scenario==='late_publication')r.append(async()=>{r.at(time+1,1,false,secondInstrument);});
       const result=await r.provider.tick(),state=r.provider.status();
-      const accepted=['same','initially_unknown','known_then_missing','acquired_then_missing'].includes(scenario);
-      assert.equal(result.status,accepted?'forecast_recorded':scenario==='late_publication'?'discarded':'not_started',scenario);
+      const accepted=expected==='forecast_recorded';
+      assert.equal(result.status,expected,scenario);
       assert.equal(r.calls(),accepted||scenario==='late_publication'?1:0,scenario);
       assert.equal(r.accepted(),accepted?1:0,scenario);assert.equal(state.safety.incidentId,incident);
       if(accepted){
