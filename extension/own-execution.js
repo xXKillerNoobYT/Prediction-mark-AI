@@ -12,7 +12,7 @@
   const receiptBinding=value=>({documentId:value.documentId,collectorCommandId:value.collectorCommandId,generation:value.generation});
   function create({storage,core,receipts,now=Date.now,noKnownLegacyOwnUnresolved}){
     if(!storage||typeof storage.read!=='function'||typeof storage.write!=='function'||!core||!receipts||typeof noKnownLegacyOwnUnresolved!=='function')fail('execution_dependencies_required');
-    let queue=Promise.resolve(),epoch=0,held=null,loaded=false;const permits=new WeakMap(),decoders=new Map();
+    let queue=Promise.resolve(),epoch=0,outcomeGeneration=0,held=null,loaded=false;const permits=new WeakMap(),decoders=new Map();
     const enqueue=task=>{const result=queue.then(task);queue=result.catch(()=>{});return result;};
     function legacyClear(){if(noKnownLegacyOwnUnresolved()!==true){held='legacy_own_submission_unresolved';return false;}return true;}
     function validate(value){
@@ -55,10 +55,16 @@
         if(stable(result)!==stable(next))fail('own_write_unverified');loaded=true;return result;
       }catch{held='own_ledger_unavailable';fail(held);}
     }
-    function book(value,binding){
-      const s=value.ledger,summary=core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
+    const scope=(value,market)=>market?{market,contexts:value.contexts}:undefined;
+    function book(value,binding,market){
+      const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const unresolved=all.filter(a=>uncertain.has(a.state));
       const withReference=unresolved.filter(a=>a.brokerOrderId!==null).length;
+      const priorIds=new Set(summary.priorAttemptIds);
+      const priorOrderMarkets=summary.priorMarketSubmissionHeld?unresolved.filter(a=>priorIds.has(a.attemptId)).map(attempt=>{
+        const context=value.contexts.find(c=>c.attempt.attemptId===attempt.attemptId);
+        return {roundKey:attempt.roundKey,start:context.marketWindow.start,end:context.marketWindow.end};
+      }):null;
       let reason=summary.blockedReason&&summary.blockedReason!=='own_order_pending'?summary.blockedReason:null;
       if(!reason&&all.some(a=>pending.has(a.state)&&a.confirmedFeeCents===null))reason='own_fees_unknown';
       if(current.some(a=>a.contractFingerprint!==binding?.contractFingerprint))reason='own_contract_conflict';
@@ -72,12 +78,14 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
+        ...(priorOrderMarkets?{priorMarketSubmissionHeld:true,priorOrderMarkets}:{}),
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
           debitedCents:summary.debitedCents,availableDeclaredCents:summary.availableDeclaredCents},
         currentRound:binding?{roundKey:binding.roundKey,contractFingerprint:binding.contractFingerprint,ownPosition,ownOrders,
           initialBuyBlockedReason:reason||(ownOrders.pendingEntryQuantity?'own_order_pending':ownOrders.filledEntryQuantity?'own_cycle_entry_consumed':null)}:null,
         priorOwnedRounds:all.filter(a=>a.roundKey!==binding?.roundKey).map(a=>({attemptId:a.attemptId,roundKey:a.roundKey,brokerOrderId:a.brokerOrderId,state:a.state,
+          ...(priorIds.has(a.attemptId)?{contractFingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,reviewFingerprint:a.reviewFingerprint}:{}),
           reservedCents:a.reservedCents,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt})),
         readTargets:value.contexts.filter(c=>c.receipt!==null).map(c=>{const a=all.find(item=>item.attemptId===c.attempt.attemptId);return {
           attemptId:a.attemptId,brokerOrderId:a.brokerOrderId,accountScope:a.accountScope,contractFingerprint:a.contractFingerprint,reviewFingerprint:a.reviewFingerprint,
@@ -86,7 +94,8 @@
     const blocked=reason=>freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:'blocked',reason,validatedAt:now(),currentRound:null});
     function revoke(){epoch++;for(const [id,state]of decoders)decoders.set(id,receipts.revoke(state));}
     const current=(token,context)=>token===epoch&&context.isCurrent?.()===true&&legacyClear()&&integer(now())&&now()>=context.notBefore&&integer(context.expiresAt)&&now()<context.expiresAt
-      &&now()>=Date.parse(context.marketWindow?.start)&&now()<Date.parse(context.marketWindow?.end);
+      &&now()>=Date.parse(context.marketWindow?.start)&&now()<Date.parse(context.marketWindow?.end)
+      &&(!context.entryMarket||!!core.currentEntryMarket(context.binding,context.entryMarket,now()));
     function checkReview(review,context){
       const b=context.binding,w=context.marketWindow,at=now(),start=Date.parse(w?.start),end=Date.parse(w?.end);
       if(review?.verified!==true||review.action!=='BUY'||!['YES','NO'].includes(review.side)||!text(review.id)||!text(review.fingerprint)
@@ -102,7 +111,13 @@
       const ledger=core.initialize({ledgerId:input.ledgerId,accountScope:input.accountScope,declaredCapCents:input.declaredCapCents,at:now()});
       const saved=await persist(null,{schema:SCHEMA,ledger,contexts:[]});if(token!==epoch||!legacyClear())fail('execution_revoked');return book(saved,null);
     });}
-    const beginRun=input=>{input=copy(input);return enqueue(async()=>{const previous=await load(),ledger=core.beginRun(previous.ledger,{...input,expectedRevision:previous.ledger.revision,at:now()});return book(await persist(previous,{...previous,ledger}),null);});};
+    function beginRun(input,entryMarket){
+      input=copy(input);const market=entryMarket?freeze(copy(entryMarket)):null;
+      return enqueue(async()=>{
+        const previous=await load(),ledger=core.beginRun(previous.ledger,{...input,expectedRevision:previous.ledger.revision,at:now()},scope(previous,market));
+        return book(await persist(previous,{...previous,ledger}),market?.binding??null,market);
+      });
+    }
     function stopRun(input){input=copy(input);revoke();return enqueue(async()=>{const previous=await load(),ledger=core.stopRun(previous.ledger,{...input,expectedRevision:previous.ledger.revision,at:now()});return book(await persist(previous,{...previous,ledger}),null);});}
     function discardProvisionalRun(runId){return enqueue(async()=>{
       const previous=await load();
@@ -110,8 +125,11 @@
       const ledger=core.stopRun(previous.ledger,{runId,expectedRevision:previous.ledger.revision,at:now()});
       await persist(previous,{...previous,ledger});
     });}
-    const readBook=binding=>enqueue(async()=>{try{const value=await load(true);return value?book(value,binding):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
-    function reserveForCommit(review,context){const token=epoch,guard=context.isCurrent;review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,notBefore:now()});return enqueue(async()=>{
+    function readBook(binding,entryMarket){
+      const market=entryMarket?freeze(copy(entryMarket)):null,target=binding?copy(binding):null;
+      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
+    }
+    function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent;review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,notBefore:now()});return enqueue(async()=>{
       if(!current(token,context))fail('execution_revoked');checkReview(review,context);const previous=await load();if(!current(token,context))fail('execution_revoked');
       const s=previous.ledger;if(s.attempts.some(a=>a.attemptId===context.attemptId||a.reviewId===review.id))fail('review_already_used');
       if(previous.contexts.some(c=>c.attempt.submitRequestId===context.submitRequestId))fail('submit_request_reused');
@@ -120,7 +138,8 @@
         quantitySettingsFingerprint:context.quantitySettingsFingerprint,tabId:context.binding.tabId,documentId:context.binding.documentId,
         collectorCommandId:context.binding.collectorCommandId,sourceUrl:context.binding.sourceUrl,action:'BUY',side:review.side,quantity:review.quantity,
         limitCents:review.limitCents,feesCents:review.feesCents,reservedCents:context.reservedCents??review.quantity*review.limitCents+review.feesCents};
-      const admission=core.entryAdmission(s,event);if(admission.allowed!==true)fail(admission.reason||'owned_entry_blocked');
+      const evidence=scope(previous,context.entryMarket),admission=core.entryAdmission(s,event,evidence);
+      if(admission.allowed!==true)fail(admission.reason||'owned_entry_blocked');
       const start=Date.parse(context.marketWindow.start),quarter=previous.contexts.filter(c=>Date.parse(c.marketWindow.start)===start)
         .map(c=>s.attempts.find(a=>a.attemptId===c.attempt.attemptId));
       if(quarter.some(a=>['roundKey','sourceUrl','contractFingerprint'].some(key=>a[key]!==context.binding[key])))fail('own_quarter_identity_changed');
@@ -129,16 +148,20 @@
       const attempt={attemptId:event.attemptId,accountScope:s.accountScope,contractFingerprint:event.contractFingerprint,reviewFingerprint:review.fingerprint,
         quantity:review.quantity,createdAt:event.at,expiresAt:context.expiresAt,binding:receiptBinding(context.binding),adapterId:context.adapterId,submitRequestId:context.submitRequestId};
       const decoder=receipts.begin(attempt,now());if(!decoder)fail('owned_attempt_unverified');
-      const reserved={schema:SCHEMA,ledger:core.reserveAttempt(s,event),contexts:[...previous.contexts,{attempt,receipt:null,marketWindow:copy(context.marketWindow)}]};
+      const reserved={schema:SCHEMA,ledger:core.reserveAttempt(s,event,evidence),contexts:[...previous.contexts,{attempt,receipt:null,marketWindow:copy(context.marketWindow)}]};
       const saved=await persist(previous,reserved);if(!current(token,context))fail('execution_revoked');checkReview(review,context);
       const dispatched={...saved,ledger:core.markDispatched(saved.ledger,{expectedRevision:saved.ledger.revision,at:now(),attemptId:event.attemptId})};
       const committed=await persist(saved,dispatched);if(!current(token,context))fail('execution_revoked');checkReview(review,context);
       const permit=freeze({scope:SCOPE,ledgerId:s.ledgerId,revision:committed.ledger.revision,attemptId:event.attemptId,reviewId:review.id,
         submitRequestId:context.submitRequestId,binding:copy(context.binding),expiresAt:context.expiresAt});
-      permits.set(permit,{token,context,used:false});decoders.set(event.attemptId,decoder);return permit;
+      permits.set(permit,{token,context,used:false,outcomes:admission.priorMarketSubmissionHeld?initialOutcomes:null});decoders.set(event.attemptId,decoder);return permit;
     });}
-    function claimPermit(permit){const grant=permits.get(permit);if(!grant||grant.used)return null;permits.delete(permit);if(!current(grant.token,grant.context)||held)return null;grant.used=true;permits.set(permit,grant);return permit;}
-    function recordNativeOutcome(attemptId,outcome){return enqueue(async()=>{
+    function claimPermit(permit){const grant=permits.get(permit);if(!grant||grant.used)return null;permits.delete(permit);
+      if(!current(grant.token,grant.context)||held||grant.outcomes!==null&&grant.outcomes!==outcomeGeneration)return null;
+      grant.used=true;permits.set(permit,grant);return permit;}
+    function recordNativeOutcome(attemptId,outcome){
+      if(outcome?.kind!=='unobserved')outcomeGeneration++;
+      return enqueue(async()=>{
       const previous=await load(),s=previous.ledger,index=s.attempts.findIndex(a=>a.attemptId===attemptId),context=previous.contexts.find(v=>v.attempt.attemptId===attemptId);
       if(index<0||!context)fail('attempt_unknown');let ledger,nextReceipt=context.receipt;
       if(outcome?.kind==='unobserved')return book(previous,{roundKey:s.attempts[index].roundKey,contractFingerprint:s.attempts[index].contractFingerprint});

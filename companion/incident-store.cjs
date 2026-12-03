@@ -2,12 +2,21 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const crypto=require('node:crypto');
+const Market=require('../extension/market.js');
 const REASONS=new Set(['event_missing','btc_missing','event_stale','btc_stale','quotes_missing','quotes_stale','round_expired','round_future','round_unverified','transport_disconnected','capture_unpaired','source_unverified','execution_uncertain','archive_unavailable','incident_store_unavailable']);
 const DELIVERY=new Set(['pending','queued','maintenance','blocked','launching','running','awaiting_review','failed','resolved']);
 const time=v=>typeof v==='string'&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v;
 const keys=(v,names)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===names.split(',').sort().join(',');
+function matchesRoundWindow(key,window){
+  if(typeof key!=='string'||key.length>1024||!window)return false;
+  const [url,start,end,threshold]=key.split('|');
+  return start===window.start&&end===window.end&&Market.roundKey(window,threshold,url)===key;
+}
 function validIncident(v){
-  return keys(v,'id,firstSeenAt,lastSeenAt,reasonCodes,window,buildVersion,captureAgesMs,sourceStates,acknowledged,resolvedAt,delivery')
+  const scoped=v!=null&&Object.hasOwn(v,'executionRoundKey');
+  return keys(v,'id,firstSeenAt,lastSeenAt,reasonCodes,window,buildVersion,captureAgesMs,sourceStates,acknowledged,resolvedAt,delivery'+(scoped?',executionRoundKey':''))
+    &&(!scoped||Array.isArray(v.reasonCodes)&&v.reasonCodes.includes('execution_uncertain')
+      &&(v.executionRoundKey===null||matchesRoundWindow(v.executionRoundKey,v.window)))
     &&/^[a-f0-9-]{36}$/.test(v.id)&&time(v.firstSeenAt)&&time(v.lastSeenAt)
     &&Array.isArray(v.reasonCodes)&&v.reasonCodes.length>0&&v.reasonCodes.length<=REASONS.size
     &&v.reasonCodes.every(r=>REASONS.has(r))&&new Set(v.reasonCodes).size===v.reasonCodes.length
@@ -40,4 +49,4 @@ function createIncidentStore({directory=process.env.LOCALAPPDATA,fsImpl=fs}={}){
       catch{throw Error('incident_save_failed');}finally{if(temporary)try{fsImpl.unlinkSync(temporary);}catch{}}},
   };
 }
-module.exports={createIncidentStore,emptyState,validState,validIncident,REASONS,DELIVERY};
+module.exports={createIncidentStore,emptyState,validState,validIncident,matchesRoundWindow,REASONS,DELIVERY};

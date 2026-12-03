@@ -6,15 +6,23 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0}={}){
-  let now=T+offset,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
-  const events=[],writes=[],publicRequests=[],title=offset?'BTC 15 min · 6:45–7:00 PM EST':'BTC 15 min · 6:30–6:45 PM EST';
-  const start=offset?'6:45':'6:30',end=offset?'7:00':'6:45';
-  const terms=M.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${end} PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${start} PM EST on November 14, 2026, then the market resolves to Yes.`,title,null);
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture'}={}){
+  let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
+  const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
+  const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
+  const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'America/New_York'});
+  const start=clock.format(quarter),end=clock.format(quarter+900000),title='BTC 15 min · '+start.replace(/ (EST|EDT)$/,'')+'–'+end;
+  const terms=M.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${end} on ${date.format(quarter+900000)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${start} on ${date.format(quarter)}, then the market resolves to Yes.`,title,null);
+  assert.ok(terms);
   const health={sourceStatus:'fresh',lastReadAt:iso(now),lastSourceUpdateAt:iso(now)},spot={price:'$101.00',observedAt:iso(now),...health};
-  const observation=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/owned-synthetic',title,terms,window:terms.window,observedAt:iso(now),sourceHealth:health,
+  const sourceUrl=feed?'https://robinhood.com/events/owned-btc-'+quarter:'https://robinhood.com/events/owned-synthetic';
+  const evidence={kind:'companion-public-book',sourceUrl,roundKey:M.roundKey(terms.window,'100.00',sourceUrl),eventId:'11111111-1111-4111-8111-111111111111',
+    instrumentId:'22222222-2222-4222-8222-'+quarter.toString(16).padStart(12,'0'),symbol:'KXBTC15M-'+quarter,
+    receivedAt:iso(now),sourceUpdatedAt:iso(now),validatedAt:iso(now),identityVerifiedAt:iso(now),metadataReceivedAt:iso(now)};
+  const observation=P.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(now),sourceHealth:health,
     acquisition:{generation:'fixture',cycleId:1,capturedAt:iso(now),eventReadAt:iso(now),spotReadAt:iso(now),pairSkewMs:0,status:'paired'},
-    pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:39,ask:40},{side:'NO',threshold:'100.00',condition:'or above',bid:59,ask:60}]});
+    pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:39,ask:40},{side:'NO',threshold:'100.00',condition:'or above',bid:59,ask:60}]
+      .map(pair=>feed===true?{...pair,provenance:'companion-public-book',observedAt:iso(now),quoteEvidence:evidence}:pair)});
   const binding={tabId:1,documentId:'doc-1',collectorCommandId:1,roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observation,
     observationBinding:{collectorCommandId:1,eventTabId:1,roundKey:observation.roundKey,sourceUrl:observation.sourceUrl},spot,orderSizing:S.normalize(),jevRunning:true,safetyState:'healthy',...structuredClone(initialState)};
@@ -40,6 +48,9 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
     tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
       if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',documentId:'doc-'+tab,sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
+      if(message.type==='capturePair')return {status:'captured',kind:tab===1?'event':'spot',documentId:'doc-'+tab,
+        generation:message.generation,cycleId:message.cycleId,readAt:iso(now),sourceUrl:tab===1?sourceUrl:'https://robinhood.com/crypto/BTC',
+        ...(tab===1?{observation}:{spot})};
       events.push(structuredClone(message));
       if(message.executionBook)book=message.executionBook;
       if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
@@ -56,11 +67,28 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
     status,async refresh(){return status();},async start(input){workflowState='running';mode=input.mode;if(mode==='auto')await options.automatic.arm(input.limits);return status();},
     async stop(){workflowState='stopped';options.automatic.disarm('user_stopped');await options.pauseActions();return status();},check(){return workflowState==='running'?null:'workflow_not_running';},reserve(){return workflowState==='running'?null:'workflow_not_running';},
     releaseReview(){},async observePrivate(){},waitingForNextCycle(){return false;},cycleStatus(){return null;},publicStatus:status};}};
+  let socket,cycleId=0,onCycle;
+  class PublicSocket {constructor(){socket=this;this.readyState=1;}send(raw){const result=JSON.parse(raw);if(result.type==='cycle')onCycle?.(result);}}
+  async function capture(){
+    const reply=new Promise(resolve=>{onCycle=resolve;});
+    socket.onmessage({data:JSON.stringify({type:'collect',generation:'fixture',cycleId:++cycleId,at:iso(now),jevRunning:provider.running,safety:provider.safety})});
+    assert.equal((await reply).status,'received');await new Promise(setImmediate);
+  }
   const context=vm.createContext({chrome,Market:M,Date:Clock,crypto:require('node:crypto').webcrypto,console,AbortController,AbortSignal,setTimeout,clearTimeout,
+    ...(feed?{WebSocket:PublicSocket,Acquisition:require('../extension/acquisition.js'),PublicSettlementProof:require('../extension/public-settlement-proof.js')}:{}),
     OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,WorkflowSession:realWorkflow?require('../extension/workflow-session.js'):WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
       if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
+      if(url.endsWith('/public-book')||url.endsWith('/public-btc'))return new Response('{}');
+      if(url.endsWith('/safety/prior-order-start')){
+        const body=JSON.parse(options.body);
+        assert.deepEqual(body,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
+          contractFingerprint:binding.contractFingerprint,eventId:evidence.eventId,instrumentId:evidence.instrumentId,symbol:evidence.symbol,priorOrderMarkets:[priorMarket]});
+        const reply={ready:true,state:'healthy',reasons:[],incidentId:null,observerGeneration:priorAckGeneration};
+        if(priorAckGeneration===body.observerGeneration)provider.safety=reply;
+        return new Response(JSON.stringify(reply));
+      }
       if(url.endsWith('/entry'))return new Response(JSON.stringify({roundKey:observation.roundKey,state:'none',hold:false}));
       if(url.endsWith('/provider/status'))return new Response(JSON.stringify(provider));
       if(realWorkflow&&url.endsWith('/provider/settings')){Object.assign(provider.settings,JSON.parse(options.body));
@@ -71,6 +99,9 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
           const control=JSON.parse(options.body);
           if(control.action==='stop')Object.assign(provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
+          if(control.action==='start'&&control.purpose===undefined){
+            provider.running=true;if(feed)await capture();
+          }
         }
         return new Response(JSON.stringify(provider));}
       throw Error('Unexpected synthetic route '+url);
@@ -88,7 +119,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
     const authority=await call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
     const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
     assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
-  return {state,provider,events,writes,publicRequests,call,ready,prepare,controller,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
+  return {state,provider,events,writes,publicRequests,call,ready,prepare,controller,capture,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 }
 
 test('Manual BUY persists and reads back own reservation before one native dispatch with raw broker UNKNOWN',async()=>{
@@ -239,6 +270,111 @@ test('Stop and changed collector ownership during durable writes prevent dispatc
   const result=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});assert.equal(result.state,'stopped');assert.equal(f.clicks(),0);
 });
 const journalState=f=>({appOwnedEntryJournal:structuredClone(f.state.appOwnedEntryJournal),appOwnedEntryEnrollment:structuredClone(f.state.appOwnedEntryEnrollment)});
+
+async function pastUnknown(marketAt){
+  const old=fixture({lostReply:true,marketAt});await old.ready();
+  old.provider.lastForecast.probabilityYes=.1;old.provider.lastForecast.modelAction='NO';
+  const reviewId=await old.prepare({side:'NO'});
+  assert.equal((await old.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'UNKNOWN');
+  await old.call({type:'WORKFLOW_STOP'});await new Promise(setImmediate);
+  const journal=old.state.appOwnedEntryJournal;
+  assert.equal(journal.ledger.attempts[0].state,'UNKNOWN');
+  assert.notEqual(journal.ledger.runs[0].closedAt,null);
+  return {initialState:{...journalState(old),manualRatingsOrderHold:true},
+    priorMarket:{roundKey:old.state.observation.roundKey,...old.state.observation.window}};
+}
+
+function stoppedPriorRun(f){
+  Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
+    safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
+}
+test('a deliberate funded Start admits a verified later BTC quarter after a receipt-less prior submission',async()=>{
+  const oldAt=Date.parse('2027-01-01T04:59:00Z'),saved=await pastUnknown(oldAt),marketAt=Date.parse('2027-01-01T05:03:00Z');
+  const journal=saved.initialState.appOwnedEntryJournal,oldAttempt=structuredClone(journal.ledger.attempts[0]),oldContext=structuredClone(journal.contexts[0]);
+  assert.equal(oldContext.receipt,null);
+  for(const mode of ['manual','auto'])for(const reviewFees of [2,44]){
+    const f=fixture({...saved,feed:true,realWorkflow:true,marketAt,reviewFees});stoppedPriorRun(f);await f.capture();
+    assert.equal(f.state.observation.acquisition.generation,'fixture');
+    assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed');
+    assert.equal(f.clicks(),0);
+    const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+    assert.equal(started.state,'running',JSON.stringify(started));assert.notEqual(started.purpose,'ratings_only');
+    assert.equal(started.mode,mode);assert.equal(started.automatic.state,mode==='auto'?'armed':'disarmed');
+    assert.equal(started.deadline,iso(Date.parse(f.state.observation.window.start)+5*900000));
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
+    if(mode==='manual'){
+      const result=await f.prepare({expectReady:false});
+      if(reviewFees===2){assert.equal(result.order.kind,'REVIEW_READY');await f.call({type:'privateTicket',event:'COMMIT',reviewId:result.order.review.id});}
+      else assert.equal(result.order.reason,'reviewed_edge_not_positive');
+    }else{
+      assert.equal(started.automatic.limits.minRating,limits.minRating);
+      await vm.runInContext('autoSession.tick()',f.context);
+    }
+    const expectedClicks=reviewFees===2?1:0;
+    assert.equal(f.clicks(),expectedClicks);assert.equal(f.events.filter(e=>e.event==='COMMIT').length,expectedClicks);
+    const after=f.state.appOwnedEntryJournal;
+    assert.equal(after.ledger.attempts.length,1+expectedClicks);
+    assert.deepEqual(after.ledger.attempts[0],oldAttempt);assert.deepEqual(after.contexts[0],oldContext);
+    const balance=OwnOrders.summarize(after.ledger);
+    assert.equal(balance.reservedCents,oldAttempt.reservedCents);
+    assert.equal(balance.debitedCents,expectedClicks*(39+reviewFees));
+    assert.equal(balance.availableDeclaredCents,500-balance.reservedCents-balance.debitedCents);
+  }
+});
+
+test('same-quarter, unproved market and unfunded prior exposure cannot produce a new Manual or Auto submission',async()=>{
+  const saved=await pastUnknown(T);
+  for(const mode of ['manual','auto'])for(const scenario of ['same-quarter','no-book','disconnected','unknown-origin','mismatch-ack','unfunded']){
+    const marketAt=scenario==='same-quarter'?T:T+900000;
+    const seed=structuredClone(saved);
+    if(scenario==='unknown-origin'){
+      const journal=seed.initialState.appOwnedEntryJournal;
+      journal.ledger.attempts[0].contractFingerprint='historical-opaque-contract';
+      journal.contexts[0].attempt.contractFingerprint='historical-opaque-contract';
+    }
+    const f=fixture({...seed,feed:scenario==='no-book'?'dom-only':true,realWorkflow:true,marketAt,priorAckGeneration:scenario==='mismatch-ack'?'old-generation':'fixture'});stoppedPriorRun(f);
+    if(scenario!=='disconnected')await f.capture();
+    if(scenario==='unfunded'){
+      // Reuse the actual prior reservation and give the new run only one cent.
+      const cap=1,started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits:{...limits,maxSpendCents:cap},requireStopped:true});
+      assert.equal(started.state,'running',JSON.stringify(started));
+      if(mode==='auto')await vm.runInContext('autoSession.tick()',f.context);
+      else{
+        const response=await f.prepare({expectReady:false});
+        if(response.order.kind==='REVIEW_READY')await f.call({type:'privateTicket',event:'COMMIT',reviewId:response.order.review.id});
+      }
+    }else{
+      const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+      if(mode==='manual')assert.equal(started.purpose,'ratings_only');else assert.equal(started.reason,'execution_uncertain');
+      assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,scenario==='mismatch-ack'?1:0,scenario);
+    }
+    assert.equal(f.clicks(),0);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,seed.initialState.appOwnedEntryJournal.ledger.attempts);
+  }
+});
+
+test('past market permission requires deliberate Auto rearm and honors the selected entry rating',async()=>{
+  const saved=await pastUnknown(T),f=fixture({...saved,feed:true,realWorkflow:true,marketAt:T+900000});
+  const selectedLimits={...limits,minRating:10};
+  stoppedPriorRun(f);await f.capture();
+  assert.equal((await f.call({type:'AUTO_ARM',limits:selectedLimits})).canArm,false);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  f.provider.lastForecast.probabilityYes=.53;
+  const started=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:5,limits:selectedLimits,requireStopped:true});
+  assert.equal(started.state,'running',JSON.stringify(started));
+  assert.equal(started.automatic.state,'armed');assert.equal(started.automatic.limits.minRating,10);
+  await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(f.clicks(),0,'score 9 must wait at the configured threshold of 10');
+  f.provider.lastForecast.probabilityYes=.85;
+  await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(f.clicks(),1);assert.equal(f.events.filter(e=>e.event==='COMMIT').length,1);
+  const restored=fixture({...saved,initialState:{...journalState(f),manualRatingsOrderHold:true},feed:true,realWorkflow:true,marketAt:T+900000});
+  stoppedPriorRun(restored);await restored.capture();
+  assert.equal((await restored.call({type:'WORKFLOW_STATUS'})).state,'stopped');
+  assert.equal((await restored.call({type:'AUTO_ARM',limits:selectedLimits})).canArm,false);
+  assert.equal(restored.clicks(),0);assert.equal(restored.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(restored.state.appOwnedEntryJournal,f.state.appOwnedEntryJournal);
+});
 test('known owned reads reconcile after restart while missing current and prior rows preserve original liabilities',async()=>{
   const f=fixture({nativeStatus:'PENDING'});await f.ready();const id=await f.prepare();const initial=await f.call({type:'privateTicket',event:'COMMIT',reviewId:id});assert.equal(initial.order.kind,'PENDING');
   const restart=fixture({initialState:journalState(f)}),original=JSON.stringify(restart.state.appOwnedEntryJournal);

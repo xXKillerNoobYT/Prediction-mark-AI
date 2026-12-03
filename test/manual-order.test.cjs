@@ -1,8 +1,9 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {create}=require('../extension/order-controller.js');
+const {fingerprint}=require('../extension/order-sizing.js');
 const T=Date.parse('2026-11-14T23:34:00Z');
 function rig(action='BUY'){
-  let time=T,clicks=0,prepares=0,afterSubmit=null,onPrepare=null;
+  let time=T,clicks=0,prepares=0,afterSubmit=null,onPrepare=null,book=null;
   const binding={tabId:1,documentId:'document-1',collectorCommandId:4,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'contract'};
   const account={binding,contractFingerprint:'contract',liveUsable:true,observedAt:new Date(T).toISOString(),quotes:{YES:{status:'fresh',bid:40,ask:42}},
     position:action==='CLOSE'?{state:'held',side:'YES',quantity:3,availableCloseQuantity:2}:{state:'none'},
@@ -13,9 +14,11 @@ function rig(action='BUY'){
   const adapter={readAccount:()=>account,readReview:()=>review,
     async prepare(p,tabId,check){prepares++;if(onPrepare)await onPrepare();return check()?review:{verified:false};},
     async prepareCancel(orderId,tabId,check){prepares++;return check()?review:{verified:false};},
-    async submit(){clicks++;if(afterSubmit)return afterSubmit();return {clicked:true};}};
-  const controller=create({adapter,now:()=>time});
-  return {controller,account,proposal,review,clicks:()=>clicks,prepares:()=>prepares,setTime:v=>{time=v;},onSubmit:f=>{afterSubmit=f;},onPrepare:f=>{onPrepare=f;}};
+    async submit(){clicks++;if(afterSubmit)return afterSubmit();return {clicked:true};},
+    async submitOwned(review,tabId,permit,current){return current()?this.submit():{clicked:false};}};
+  const controller=create({adapter,now:()=>time,readExecutionBook:()=>book});
+  return {controller,account,proposal,review,clicks:()=>clicks,prepares:()=>prepares,setTime:v=>{time=v;},setBook:v=>{book=v;},
+    onSubmit:f=>{afterSubmit=f;},onPrepare:f=>{onPrepare=f;}};
 }
 test('manual preparation never submits, explicit submit clicks once, and a lost receipt cannot replay',async()=>{
   const r=rig(),ready=await r.controller.prepare(r.proposal,1);
@@ -85,6 +88,39 @@ test('unresolved prior-round submission stays unknown after rollover',async()=>{
   const r=rig(),ready=await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
   r.account.binding={...r.account.binding,roundKey:'next'};r.account.orders.items=[];
   assert.equal(r.controller.reconcile(1).kind,'UNKNOWN');assert.equal(r.controller.status().review.binding.roundKey,'round');
+});
+test('native controller distinguishes a retained earlier app attempt from a current entry',async()=>{
+  for(const proof of ['verified','wrong-review','unexpired']){
+    const r=rig(),{controller,account,proposal,review}=r;
+    account.orderSizing={mode:'manual',manualContracts:1,autoBudgetCents:null,autoMaxContracts:null,revision:1};
+    const settings=fingerprint(account.orderSizing);
+    Object.assign(proposal,{eligibilityScope:'app-owned-entry',probability:.9,exitFeeReserveCents:2,sizing:{settingsFingerprint:settings}});
+    const book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'ledger',revision:1,state:'ready',reason:null,
+      validatedAt:T,activeRun:{closedAt:null,quantitySettingsFingerprint:settings,maxContractsPerCycle:1,maxPriceCents:60},budget:{availableDeclaredCents:200},
+      currentRound:{roundKey:'round',contractFingerprint:'contract',ownOrders:{...account.orders},ownPosition:{state:'none'}},priorOwnedRounds:[]};
+    r.setBook(book);
+    async function submitPrepared(ready,at){
+      book.revision++;book.state='blocked';book.reason='own_submission_unresolved';book.currentRound.ownOrders.submissionPendingQuantity=1;
+      const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:book.revision,attemptId:'attempt-'+at,submitRequestId:'request-'+at,
+        binding:{...account.binding,generation:1},issuedAt:at,expiresAt:at+1000,reviewId:ready.review.id,reviewFingerprint:ready.review.fingerprint,
+        action:review.action,side:review.side,quantity:review.quantity,limitCents:review.limitCents,feesCents:review.feesCents};
+      await controller.submit(ready.review.id,1,permit,1);await controller.submit(ready.review.id,1,permit,1);
+    }
+    const first=await controller.prepare(proposal,1);assert.equal(first.kind,'REVIEW_READY');
+    await submitPrepared(first,T);assert.equal(controller.pause().kind,'UNKNOWN');assert.equal(r.clicks(),1);
+    const now=T+900000,next={...account.binding,roundKey:'new-round',sourceUrl:'https://robinhood.com/events/synthetic-next',contractFingerprint:'new-contract'};
+    r.setTime(now);Object.assign(account,{binding:next,contractFingerprint:next.contractFingerprint,observedAt:new Date(now).toISOString()});
+    Object.assign(proposal,next,{expiresAt:new Date(now+30000).toISOString()});review.binding=next;
+    Object.assign(book,{state:'ready',reason:null,validatedAt:now,priorMarketSubmissionHeld:true,
+      priorOrderMarkets:[{roundKey:'round',end:new Date(now+(proof==='unexpired'?1:-1)).toISOString()}],
+      priorOwnedRounds:[{...first.review.binding,state:'UNKNOWN',reviewFingerprint:proof==='wrong-review'?'unrelated':first.review.fingerprint}],
+      currentRound:{roundKey:next.roundKey,contractFingerprint:next.contractFingerprint,ownOrders:{...account.orders},ownPosition:{state:'none'}}});
+    const second=await controller.prepare(proposal,1);
+    if(proof!=='verified'){assert.equal(second.kind,'UNKNOWN',proof);assert.equal(r.prepares(),1);assert.equal(r.clicks(),1);continue;}
+    assert.equal(second.kind,'REVIEW_READY');assert.equal(r.clicks(),1);
+    await submitPrepared(second,now);assert.equal(r.clicks(),2);
+    assert.equal(controller.status().review.binding.roundKey,'new-round');
+  }
 });
 test('cancellation needs an explicit frozen confirmation and reconciled matching order',async()=>{
   const r=rig();r.account.orders.items=[{id:'cancel-me',action:'BUY',side:'YES',quantity:1,remainingQuantity:1,status:'PENDING'}];

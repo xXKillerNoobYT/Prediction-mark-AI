@@ -40,6 +40,80 @@ function workerInput(now,generation='first',instanceId=worker){const p=boundInpu
   p.connection={connected:true,generation,instanceId};p.snapshot.acquisition.generation=generation;return p;}
 
 const firstInstrument='aaaa0000-1000-4001-8002-111111111111',secondInstrument='bbbb0000-1000-4001-8002-111111111111';
+function priorOrderFixture({restore=false,legacy=false}={}){
+  let at=start+10000,saved,failSave=false;
+  const store={supported:true,load:()=>structuredClone(saved??{version:1,activeId:null,incidents:[]}),
+    save:v=>{if(failSave)throw Error('fixture storage unavailable');assert.ok(validState(v));saved=structuredClone(v);}};
+  const create=()=>createSafetySupervisor({now:()=>at,store});
+  let supervisor=create();
+  const old=verifiedWorkerInput(at,0,'original',firstInstrument);
+  const issue=supervisor.observe({...old,executionUncertain:true,executionIssueRound:old.snapshot.roundKey});
+  assert.equal(saved.incidents[0].executionRoundKey,old.snapshot.roundKey);
+  if(legacy){delete saved.incidents[0].executionRoundKey;saved.incidents[0].reasonCodes.push('round_expired','event_missing','capture_unpaired','source_unverified','transport_disconnected');}
+  if(restore||legacy)supervisor=create();
+  const nextStart=Date.parse('2027-01-01T00:00:00.000Z');
+  at=nextStart+1000;
+  const next=verifiedWorkerInput(at,(nextStart-start)/900000,'current',secondInstrument);
+  const current={...next,executionUncertain:restore||legacy?null:true,...(restore||legacy?{}:{executionIssueRound:old.snapshot.roundKey})};
+  const before=supervisor.observe(current);
+  assert.equal(before.incidentId,issue.incidentId);
+  const row={roundKey:old.snapshot.roundKey,...old.snapshot.window};
+  const proof={incidentId:issue.incidentId,observerGeneration:'current',roundKey:next.snapshot.roundKey,
+    eventId:'99999999-1111-4111-8111-111111111111',instrumentId:secondInstrument,symbol:'KXBTC15M-SYNTHETIC',
+    contractFingerprint:Public.contractFingerprint(next.observation),priorOrderMarkets:[row]};
+  return {supervisor,proof,row,current,old,create,saveFails:()=>{failSave=true;},advance:ms=>{at+=ms;},
+    admit:()=>supervisor.scopePriorOrderStart(proof,next.observation,true)};
+}
+
+test('explicit prior-order Start retires only the old dated market supervisor hold across years and restart',()=>{
+  for(const options of [{},{restore:true},{legacy:true}]){
+    const f=priorOrderFixture(options),before=f.supervisor.incidents()[0];
+    assert.equal(f.admit(),true);
+    const after=f.supervisor.incidents()[0];
+    assert.deepEqual(after.reasonCodes,before.reasonCodes);assert.deepEqual(after.window,before.window);
+    assert.equal(after.id,before.id);assert.equal(after.acknowledged,false);assert.equal(after.firstSeenAt,before.firstSeenAt);assert.ok(after.resolvedAt);
+    const supervisor=f.create(),current=supervisor.observe({...f.current,executionUncertain:null,executionIssueRound:undefined});
+    assert.equal(current.ready,true);assert.equal(current.incidentId,null);
+    const newIssue=supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:f.current.snapshot.roundKey});
+    assert.equal(newIssue.ready,false);assert.notEqual(newIssue.incidentId,before.id);
+    assert.equal(supervisor.scopePriorOrderStart(f.proof,f.current.observation,true),false);
+  }
+});
+
+test('prior-order Start rejects ambiguous, current, malformed or missing evidence, stale clocks and unrelated faults',()=>{
+  const bad={
+    duplicate:f=>f.proof.priorOrderMarkets.push({...f.row}),missing:f=>f.proof.priorOrderMarkets=[],
+    wrongWindow:f=>f.proof.priorOrderMarkets[0]={roundKey:f.current.snapshot.roundKey,...f.current.snapshot.window},
+    mismatchedKey:f=>f.proof.priorOrderMarkets[0].roundKey=f.current.snapshot.roundKey,
+    wrongIncident:f=>f.proof.incidentId='different',wrongGeneration:f=>f.proof.observerGeneration='original',
+    wrongFingerprint:f=>f.proof.contractFingerprint+='changed',currentRound:f=>f.proof.roundKey=f.row.roundKey,
+    wrongEvent:f=>f.proof.eventId=firstInstrument,wrongSymbol:f=>f.proof.symbol+='-other',wrongExchange:f=>f.proof.instrumentId=firstInstrument,
+    activeCurrent:f=>{f.supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:f.current.snapshot.roundKey});},
+    unknownCurrent:f=>{f.supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:undefined});},
+    disconnected:f=>{f.supervisor.observe({...f.current,connection:{...f.current.connection,connected:false}});},
+    stale:f=>f.advance(5000),reversed:f=>f.advance(-2000),
+    wrongInstrument:f=>{f.current.observation={...f.current.observation,exchangeContractId:firstInstrument};},
+    archive:f=>{f.supervisor.observe({...f.current,snapshot:{...f.current.snapshot,logStatus:'unavailable'}});},
+    stop:f=>{f.supervisor.observe({...f.current,collectorStopped:true});},
+    conflict:f=>{const current=structuredClone(f.current);current.snapshot.quoteStatus.NO.status='conflicting';f.supervisor.observe(current);f.supervisor.observe(f.current);},
+    storage:f=>f.saveFails()
+  };
+  for(const [name,change]of Object.entries(bad)){
+    const f=priorOrderFixture();change(f);
+    assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,true),false,name);
+    assert.equal(f.supervisor.incidents()[0].resolvedAt,null,name);
+  }
+  const f=priorOrderFixture();assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,false),false);
+});
+
+test('a new active issue in a different market remains ambiguous after restart even if the old journal proof is replayed',()=>{
+  const f=priorOrderFixture();
+  f.supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:f.current.snapshot.roundKey});
+  const restored=f.create();restored.observe({...f.current,executionUncertain:null,executionIssueRound:undefined});
+  assert.equal(restored.incidents()[0].executionRoundKey,null);
+  assert.equal(restored.scopePriorOrderStart(f.proof,f.current.observation,true),false);
+});
+
 function verifiedWorkerInput(now,quarter=0,generation='first',instrumentId=null){
   const begin=start+quarter*900000,at=new Date(now).toISOString();
   const parts=time=>Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'}).formatToParts(time).map(p=>[p.type,p.value]));

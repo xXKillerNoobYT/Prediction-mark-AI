@@ -1,7 +1,8 @@
 'use strict';
 const {randomUUID}=require('node:crypto');
-const {emptyState,validState,DELIVERY}=require('./incident-store.cjs');
+const {emptyState,validState,matchesRoundWindow,DELIVERY}=require('./incident-store.cjs');
 const Market=require('../extension/market.js');
+const SettlementProof=require('../extension/public-settlement-proof.js');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
 const fresh=(value,now)=>{const n=age(value,now);return n!==null&&n>=0&&n<5000;};
@@ -114,6 +115,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     return i;
   }
   function observe(input){
+    const previousConnection=lastInput?.connection;
+    const previousMarket=lastInput?.snapshot;
     const time=now();lastInput=input;const a=assess({...input,executionUncertain:input.executionUncertain===true
       ||active()?.reasonCodes.includes('execution_uncertain')&&input.executionUncertain!==false},time);lastAssessment=a;
     if(storeFailed){a.ready=false;a.reasons=[...new Set([...a.reasons,'incident_store_unavailable'])];}
@@ -180,6 +183,21 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       else if(position==='next'&&origin.rollover.successorIdentity===null)origin.rollover.successorIdentity=currentIdentity;
     }
     if(a.stopped){acquisitionRecovery=null;lastHealthyWindow=null;}
+    const issue=active();
+    if(issue?.reasonCodes.includes('execution_uncertain')){
+      const key=input.executionIssueRound,old=issue.executionRoundKey;
+      const hard=input.connection?.hardDisconnectSequence>0
+        &&(input.connection.hardDisconnectSequence>previousConnection?.hardDisconnectSequence
+          ||!RECOVERABLE_DISCONNECTS.has(input.connection.lastDisconnectReason)&&input.connection.lastDisconnectReason!=null);
+      const changedMarket=input.executionUncertain===true&&key!==undefined;
+      const instrumentChanged=previousMarket?.roundKey===s.roundKey&&previousMarket?.exchangeContractId!=null
+        &&s.exchangeContractId!=null&&previousMarket.exchangeContractId!==s.exchangeContractId;
+      const unsafe=a.recoveryBlocked||hard||instrumentChanged||input.identityConflict===true;
+      if(old!==null&&(unsafe||changedMarket)){
+        const next=!unsafe&&matchesRoundWindow(key,issue.window)&&(old===undefined||old===key)?key:null;
+        if(old!==next){issue.executionRoundKey=next;persist();}
+      }
+    }
     return status();
   }
   function rememberHealthy(){const a=lastAssessment,s=lastInput?.snapshot||{};
@@ -226,6 +244,40 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       incidentDelivery:i?clone(i.delivery):null,persistence:storeFailed?'unavailable':store?.supported?'durable':'memory'};
   }
   function acknowledge(id){const i=active();if(!i||i.id!==id)return false;i.acknowledged=true;persist();return !storeFailed;}
+  function canClearExecutionIssue(roundKey){
+    const i=active();
+    return !i?.reasonCodes.includes('execution_uncertain')||
+      (i.executionRoundKey===undefined?matchesRoundWindow(roundKey,i.window):i.executionRoundKey===roundKey);
+  }
+  function scopePriorOrderStart(proof,observation,captureAccepted){
+    const issue=active(),s=lastInput?.snapshot,connection=lastInput?.connection,at=now();
+    if(!proof||Object.keys(proof).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
+      ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')
+      ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r))
+      ||!store?.supported||storeFailed||!s||at<lastClock||at<Date.parse(issue.lastSeenAt)||lastAssessment?.stopped||lastAssessment?.recoveryBlocked||s.logStatus!=='recording'
+      ||lastAssessment.reasons.some(r=>r!=='execution_uncertain')||captureAccepted!==true||!connection?.instanceId||connection.connected!==true
+      ||!connection.generation||proof.observerGeneration!==connection.generation||s.acquisition?.generation!==connection.generation
+      ||s.liveUsable!==true||!fresh(s.observedAt,at)||!fresh(s.spotContext?.observedAt,at)||!freshPair(s,at)||btcSettlementSemantics(s)===null||proof.roundKey!==s.roundKey
+      ||!Array.isArray(proof.priorOrderMarkets)||!proof.priorOrderMarkets.length||proof.priorOrderMarkets.length>1000)return false;
+    const market=SettlementProof.captureIdentity(observation,{roundKey:s.roundKey,sourceUrl:s.eventUrl,contractFingerprint:proof.contractFingerprint},at);
+    if(!market||market.instrumentId!==s.exchangeContractId||market.window.start!==s.window.start||market.window.end!==s.window.end
+      ||['eventId','instrumentId','symbol'].some(key=>typeof proof[key]!=='string'||proof[key]!==market[key]))return false;
+    const windows=new Set();let matched=null;
+    for(const row of proof.priorOrderMarkets){
+      if(!row||Object.keys(row).sort().join(',')!=='end,roundKey,start'||!matchesRoundWindow(row.roundKey,row)
+        ||Date.parse(row.end)>Date.parse(market.window.start)||windows.has(row.start))return false;
+      windows.add(row.start);
+      if(row.start===issue.window.start&&row.end===issue.window.end)matched=row.roundKey;
+    }
+    if(!matched||(issue.executionRoundKey!==undefined&&issue.executionRoundKey!==matched)
+      ||(lastInput.executionUncertain===true&&lastInput.executionIssueRound!==matched))return false;
+    // End the supervisor hold for this market. The original incident and the worker's order journal remain independent.
+    const resolved={...issue,resolvedAt:new Date(at).toISOString(),delivery:{...issue.delivery}};
+    if(!['running','launching'].includes(resolved.delivery.state))resolved.delivery.state='resolved';
+    const next={...state,activeId:null,incidents:state.incidents.map(item=>item===issue?resolved:item)};
+    try{store.save(next);}catch{storeFailed=true;return false;}
+    state=next;rememberHealthy();return true;
+  }
   function resume(id){if(lastInput)observe(lastInput);const i=active();
     if(!lastAssessment?.ready||storeFailed)return false;
     if(i){if(id!==i.id&&!i.acknowledged)return false;if(id===i.id&&!acknowledge(id))return false;
@@ -255,6 +307,6 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     const candidate={...i,delivery:next};if(!validState({...state,incidents:state.incidents.map(v=>v.id===id?candidate:v)}))return false;
     i.delivery=next;persist();return !storeFailed;
   }
-  return {observe,status,acknowledge,resume,recoverData,queued,updateDelivery,incidents:()=>clone(state.incidents)};
+  return {observe,status,acknowledge,resume,recoverData,canClearExecutionIssue,scopePriorOrderStart,queued,updateDelivery,incidents:()=>clone(state.incidents)};
 }
 module.exports={assess,createSafetySupervisor};

@@ -320,6 +320,17 @@ test('unconfirmed own submission remains a global entry hold independent of roun
   }
 });
 
+test('caller flags, mode or a different opaque round key cannot confer prior-market eligibility',()=>{
+  const L=load(),s=apply(L,'markUnknown',reserved(),{attemptId:'attempt-1',at:T+3});
+  const e={...nextEntry(),priorMarketSubmissionHeld:true,mode:'manual',at:T+900000,expectedRevision:s.revision};
+  const missing={market:{binding:e,observation:{roundKey:e.roundKey}},contexts:[{attempt:{attemptId:'attempt-1'},marketWindow:{end:new Date(T).toISOString()}}]};
+  for(const evidence of [undefined,true,{mode:'auto'},missing]){
+    assert.equal(L.entryAdmission(s,e,evidence).reason,'own_submission_unresolved');
+    assert.throws(()=>L.reserveAttempt(s,e,evidence),/own_submission_unresolved/);
+    assert.equal(L.summarize(s).liabilityCents,204);
+  }
+});
+
 test('prior pending entry cannot bypass declared pool run price quantity or settings caps',()=>{
   const L=load();
   for(const [limits,cap,entry,reason] of [

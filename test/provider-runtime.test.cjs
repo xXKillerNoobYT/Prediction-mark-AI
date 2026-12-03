@@ -8,6 +8,44 @@ const vm=require('node:vm');
 const {createRequire}=require('node:module');
 const {createServer}=require('../companion/server.cjs');
 
+test('prior-order Start checks all four provider flags and returns only the current scoped safety result',async()=>{
+  const {EventEmitter}=require('node:events');
+  const file=require.resolve('../companion/server.cjs'),load=createRequire(file),moduleCopy={exports:{}};
+  const flags={running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};
+  const generation='synthetic-generation';let admitted=false,scopeCalls=0,reportedGeneration=generation;
+  const supervisor={observe:()=>({state:admitted?'healthy':'paused',ready:admitted,incidentId:admitted?null:'old',observerGeneration:reportedGeneration}),
+    scopePriorOrderStart:()=>{scopeCalls++;admitted=true;return true;}};
+  const modules={
+    './safety-supervisor.cjs':{createSafetySupervisor:()=>supervisor},
+    './provider-session.cjs':{createProviderSession:()=>({status:()=>({...flags})})},
+    './observer-transport.cjs':{attachObserver:()=>({status:()=>({}),acceptsRecord:()=>true})},
+    './log-store.cjs':{readArchive:()=>({metadata:{},restoreRecords:[]})}
+  };
+  vm.runInNewContext(fs.readFileSync(file,'utf8'),{require:name=>modules[name]??load(name),module:moduleCopy,__dirname:path.dirname(file),__filename:file,
+    Buffer,URL,structuredClone,AbortController,setTimeout,clearTimeout,setInterval,clearInterval,console,process});
+  const server=moduleCopy.exports.createServer({extensionId:'a'.repeat(32),logFile:'synthetic',shadowLedgerFactory:()=>({close(){}}),
+    repairDispatcherFactory:()=>({close(){}})});
+  server.address=()=>({port:4321});
+  function post(origin='chrome-extension://'+'a'.repeat(32)){
+    const req=new EventEmitter();Object.assign(req,{url:'/safety/prior-order-start',method:'POST',setTimeout(){},
+      headers:{host:'127.0.0.1:4321',origin,'content-type':'application/json','x-market-observer':'1'}});
+    return new Promise(resolve=>{
+      let code;server.emit('request',req,{writeHead(n){code=n;},end(text){resolve({code,body:JSON.parse(text)});}});
+      req.emit('data',Buffer.from(JSON.stringify({observerGeneration:generation})));req.emit('end');
+    });
+  }
+  try{
+    assert.equal((await post('https://example.invalid')).code,403);
+    for(const name of Object.keys(flags))for(const value of [true,undefined]){
+      flags[name]=value;assert.equal((await post()).code,409);flags[name]=false;
+    }
+    assert.equal(scopeCalls,0);
+    reportedGeneration='replacement';assert.equal((await post()).code,409);
+    admitted=false;reportedGeneration=generation;const result=await post();
+    assert.equal(result.code,200);assert.deepEqual(result.body,{state:'healthy',ready:true,incidentId:null,observerGeneration:generation});
+  }finally{server.emit('close');}
+});
+
 test('snapshot status path keeps safety current without building an unused provider packet',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'snapshot-state-'));
   const source=require.resolve('../companion/server.cjs'),originalRequire=createRequire(source),loaded={exports:{}};
