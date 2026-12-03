@@ -55,7 +55,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
   const sendTabMessage=chrome.tabs.sendMessage;
   chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
-    ?{status:'ready',role:id===2?'spot':'event',sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
+    ?{status:'ready',role:id===2?'spot':'event',documentId:'doc-'+id,sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
     :sendTabMessage(id,message,...args);
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
@@ -166,6 +166,93 @@ test('workflow diagnostics actual heartbeat sender stays within the unchanged pa
 
 const relayFlush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
 const relayGate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
+async function pendingManualStart(cycleLimit=4){
+  const r=rig({workflowWrites:true});
+  if(!cycleLimit)r.provider.analysisSession.deadline=null;
+  const options={type:'WORKFLOW_START',mode:'manual',cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
+  r.pauseReply({status:{kind:'UNKNOWN',reason:'request_timeout'}});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).stopPending,true);
+  r.pauseReply(pauseAck());
+  return {r,options,starts:()=>r.writes.filter(w=>w.body.action==='start').length};
+}
+
+test('explicit Manual Start can confirm one pending Stop and start the selected countdown or Unlimited once',async()=>{
+  for(const cycleLimit of [4,0]){
+    const {r,options,starts}=await pendingManualStart(cycleLimit);
+    const [one,two]=await Promise.all([r.invoke(options),r.invoke(options)]);
+    assert.equal(one.state,'running');assert.equal(two.state,'running');assert.equal(one.cycleLimit,cycleLimit);
+    assert.equal(one.deadline,cycleLimit?r.provider.analysisSession.deadline:null);assert.equal(starts(),1);
+    assert.equal(r.events.filter(e=>e.event==='PAUSE').length,3,'original Stop, explicit confirmation, independent Start admission');
+    assert.equal(r.writes.filter(w=>w.body.action==='stop').length,1);assert.equal(r.status().state,'disarmed');
+    assert.ok(!r.events.some(e=>['PREPARE','COMMIT','ARM','PREPARE_CANCEL'].includes(e.event)));
+  }
+});
+
+test('explicit Manual Start requires the original current documents, timely native acknowledgment and four fresh OFF flags',async()=>{
+  for(const failure of ['unknown','late_pause','late_status','running','requestInFlight','analysisResumePending','forecastRefreshPending','event_document','spot_document']){
+    const {r,options,starts}=await pendingManualStart();
+    const send=r.tabs.sendMessage;let sampled=false;
+    r.tabs.sendMessage=async(id,msg,...rest)=>{
+      const value=await send(id,msg,...rest);
+      if(msg.event==='PAUSE'){
+        sampled=true;
+        if(failure==='unknown')return {...pauseAck(),order:{kind:'UNKNOWN',reason:'user_pause',paused:true}};
+        if(failure==='late_pause')r.advance(2000);
+      }
+      if(sampled&&msg.type==='observerStartupStatus'&&failure===(id===2?'spot_document':'event_document'))
+        return {...value,documentId:'replacement'};
+      return value;
+    };
+    r.readHook(()=>{
+      if(!sampled)return;
+      if(failure==='late_status')r.advance(3000);
+      if(Object.hasOwn(r.provider,failure))r.provider[failure]=true;
+    });
+    const result=await r.invoke(options);assert.equal(sampled,true,failure);
+    assert.equal(result.stopPending,true,failure);assert.equal(starts(),0,failure);assert.equal(r.status().state,'disarmed');
+  }
+});
+
+test('only explicit Manual can retry; a newer Stop during that retry wins without later Start',async()=>{
+  const {r,options,starts}=await pendingManualStart();
+  for(const message of [{...options,mode:'auto'},{...options,requireStopped:false}]){
+    assert.equal((await r.invoke(message)).stopPending,true);assert.equal(r.events.filter(e=>e.event==='PAUSE').length,1);
+  }
+  const gate=relayGate();let held=false;
+  r.nativeReply(async msg=>{if(msg.event==='PAUSE'&&!held){held=true;await gate.promise;return pauseAck();}});
+  const starting=r.invoke(options);await relayUntil(()=>held);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  gate.resolve();await starting;assert.equal(starts(),0);
+  for(let i=0;i<3;i++)assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+  assert.equal(starts(),0);
+});
+
+test('a changed selection during Manual Stop confirmation supersedes the click',async()=>{
+  const {r,options,starts}=await pendingManualStart();
+  const gate=relayGate();let held=false;
+  r.nativeReply(async msg=>{if(msg.event==='PAUSE'&&!held){held=true;await gate.promise;return pauseAck();}});
+  const starting=r.invoke(options);await relayUntil(()=>held);
+  assert.equal((await r.invoke({...options,cycleLimit:0,limits:{...options.limits,roundLimit:0}})).reason,'run_already_active');
+  gate.resolve();assert.equal((await starting).stopPending,true);assert.equal(starts(),0);
+});
+
+test('same original Stop confirmed passively during tab setup still needs a fresh Manual check; a newer Stop wins',async()=>{
+  for(const newer of [false,true]){
+    const {r,options,starts}=await pendingManualStart();
+    const send=r.tabs.sendMessage,gate=relayGate();let held=false;
+    r.tabs.sendMessage=async(id,msg,...rest)=>{
+      if(msg.type==='observerStartupStatus'&&!held){held=true;await gate.promise;}
+      return send(id,msg,...rest);
+    };
+    const starting=r.invoke(options);await relayUntil(()=>held);
+    const stopped=await r.invoke({type:newer?'WORKFLOW_STOP':'WORKFLOW_STATUS'});
+    assert.equal(stopped.reason,'user_stopped');assert.equal(stopped.stopPending,false);
+    const pauses=r.events.filter(e=>e.event==='PAUSE').length;gate.resolve();
+    const result=await starting;
+    assert.equal(result.state,newer?'stopped':'running');assert.equal(starts(),newer?0:1);
+    assert.equal(r.events.filter(e=>e.event==='PAUSE').length-pauses,newer?0:2);
+  }
+});
 async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush();assert.ok(check(),'relay reached the controlled boundary');}
 async function pauseReadRig(){
   let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];
@@ -280,9 +367,24 @@ test('Stop keeps an unreachable receiver separate from an unverified or expired 
 test('R1 actual document receiver verifies stored role and collector generation',async()=>{
   const x=await pauseReadRig();
   const ready=await x.receiverReady({tabId:1,collectorCommandId:1});
+  assert.ok(ready.documentId);assert.equal((await x.receiverReady({tabId:1,collectorCommandId:1})).documentId,ready.documentId);
   assert.equal(ready.status,'ready');assert.equal(ready.role,'event');assert.equal(ready.sourceUrl,'https://robinhood.com/events/synthetic');assert.equal(ready.collectorCommandId,1);
   for(const request of [{tabId:2,collectorCommandId:1},{tabId:1,collectorCommandId:2}])assert.equal((await x.receiverReady(request)).status,'inactive');
   assert.equal(x.trace.length,0);
+});
+
+test('one new Manual click recovers after a missing native receiver comes back in the same event tab',async()=>{
+  const x=await pauseReadRig(),send=x.r.tabs.sendMessage;let missing=true;
+  x.r.tabs.sendMessage=async(id,msg,...rest)=>{
+    if(msg.type==='observerStartupStatus'&&id===1)return x.receiverReady(msg);
+    if(msg.type==='privateTicket'&&missing)throw Error('synthetic missing receiver');
+    return send(id,msg,...rest);
+  };
+  assert.equal((await x.start('manual')).stopPending,true);
+  missing=false;const result=await x.start('manual');
+  assert.equal(result.state,'running');assert.equal(result.cycleLimit,3);assert.equal(x.r.status().state,'disarmed');
+  assert.equal(x.r.writes.filter(w=>w.body.action==='start').length,1);
+  assert.ok(x.trace.filter(e=>e.event==='PAUSE').every(e=>e.status.reason==='user_pause'));
 });
 test('Start receiver refuses a position source and a query-only change during storage verification',async()=>{
   const x=await pauseReadRig(),request={tabId:1,collectorCommandId:1};
