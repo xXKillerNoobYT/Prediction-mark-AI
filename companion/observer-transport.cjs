@@ -1,6 +1,7 @@
 'use strict';
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
+const {sanitizePauseRoute}=require('../extension/public-records.js');
 
 function workflowDiagnostic(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
@@ -15,7 +16,10 @@ function workflowDiagnostic(value){
   if(!['start','stop'].includes(value.operation)||!Number.isSafeInteger(value.sequence)||value.sequence<1||!stages.includes(value.stage)
     ||value.code!==null&&!codes.includes(value.code)||!elapsed(value.elapsedMs)||!elapsed(value.pauseElapsedMs)
     ||!provider.includes(value.providerStop)||!native.includes(value.nativePause)||!['valid','reversed','unknown'].includes(value.clock))return null;
-  return Object.fromEntries(['operation','sequence','stage','code','elapsedMs','providerStop','nativePause','pauseElapsedMs','clock'].map(key=>[key,value[key]]));
+  const diagnostic=Object.fromEntries(['operation','sequence','stage','code','elapsedMs','providerStop','nativePause','pauseElapsedMs','clock'].map(key=>[key,value[key]]));
+  const route=sanitizePauseRoute(value.pauseRoute);
+  if(route)diagnostic.pauseRoute=route;
+  return diagnostic;
 }
 function workflowHealth(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;

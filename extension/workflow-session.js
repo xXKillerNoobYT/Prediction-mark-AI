@@ -1,5 +1,6 @@
 (function(root){
   'use strict';
+  const publicRecords=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
   const clone=value=>JSON.parse(JSON.stringify(value));
   const active=state=>state==='running'||state==='starting';
   const publicReasons=new Set(['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
@@ -42,8 +43,14 @@
       if(!ownsDiagnostic(record)||record.value.code!==null)return;
       Object.assign(record.value,{stage,code:diagnosticCode(code),elapsedMs:duration(from,to)});publishedDiagnostic=record;
     }
+    function recordPauseRoute(record,error){
+      if(!ownsDiagnostic(record)||record.value.pauseRoute||!error?.pauseRoute)return;
+      const route=publicRecords.sanitizePauseRoute(error.pauseRoute);
+      if(route)record.value.pauseRoute=route;
+    }
     function pauseDiagnostic(record,value,error,from=null,to=null){
       if(!ownsDiagnostic(record))return;
+      recordPauseRoute(record,error);
       record.value.nativePause=error?diagnosticCode(error.workflowCode):value===true?'acknowledged':'native_pause_unconfirmed';
       record.value.pauseElapsedMs=duration(from,to);
     }
@@ -255,7 +262,10 @@
           }
           if(valid()){stage=reason==='startup_waiting_for_forecast'?'forecast_wait':'source_wait';
             return startStop(reason==='startup_waiting_for_forecast'?'startup_forecast_unavailable':'startup_data_unavailable',reason==='startup_waiting_for_forecast'?'forecast_unavailable':'source_unavailable');}
-        }catch(error){if(valid()){failDiagnostic(record,stage,error?.workflowCode);return stop('paused','workflow_start_failed',record);}}
+        }catch(error){if(valid()){
+          if(stage==='native_pause')recordPauseRoute(record,error);
+          failDiagnostic(record,stage,error?.workflowCode);return stop('paused','workflow_start_failed',record);
+        }}
         return status();
       })();
       startTask=task;task.finally(()=>{if(startTask===task)startTask=null;});return task;

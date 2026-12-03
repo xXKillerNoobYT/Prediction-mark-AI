@@ -202,6 +202,81 @@ async function pauseReadRig(){
     request:event=>r.privateRequest({event,expiresAt:T+elapsed+2000}),start:mode=>r.invoke({...runOptions(r),mode})};
 }
 
+test('Stop reports the first failed route while a fresh receiver can acknowledge a separate retry',async()=>{
+  for(const stage of ['state_lookup','tab_lookup','delivery']){
+    const x=await pauseReadRig(),send=x.r.tabs.sendMessage;
+    let disconnected=true;
+    const reject=()=>{throw Error('PRIVATE_CANARY');};
+    if(stage==='state_lookup')x.r.storageRead(async keys=>{
+      if(disconnected&&x.r.privateLookupPending()&&Array.isArray(keys)&&['eventTabId','enabled','observation'].every(key=>keys.includes(key)))reject();
+    });
+    if(stage==='tab_lookup')x.r.tabRead(async()=>{if(disconnected&&x.r.privateLookupPending())reject();});
+    x.r.tabs.sendMessage=async(id,message)=>{
+      if(disconnected&&message.type==='privateTicket')reject();
+      return send(id,message);
+    };
+    const failed=await x.start('manual');
+    assert.equal(failed.reason,'stop_unconfirmed');
+    assert.equal(failed.diagnostic.code,'ticket_timeout_stop_unconfirmed');
+    const route={stage,failure:'rejected',cancel:stage==='state_lookup'?'no_target':'rejected'};
+    assert.deepEqual(structuredClone(failed.diagnostic.pauseRoute),route);
+    const health=require('../companion/observer-transport.cjs').workflowHealth(x.r.health());
+    assert.deepEqual(health.diagnostic.pauseRoute,route);
+    assert.doesNotMatch(JSON.stringify(health),/PRIVATE_CANARY/);
+    disconnected=false;
+    assert.equal((await x.receiverReady({tabId:1,collectorCommandId:1})).status,'ready');
+    assert.equal(x.r.health().stopPending,true);
+    const stopped=await x.r.invoke({type:'WORKFLOW_STOP'});
+    assert.equal(stopped.reason,'user_stopped');
+    assert.equal(stopped.diagnostic.pauseRoute,undefined);
+    assert.equal((await x.start('manual')).state,'running');
+    assert.equal(x.r.status().state,'disarmed');
+    assert.ok(!x.r.events.some(m=>['PREPARE','COMMIT','ARM'].includes(m.event)));
+  }
+});
+
+test('Stop distinguishes a real route deadline and keeps the first failure across a cleanup reply',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();
+  assert.equal((await x.r.invoke({type:'WORKFLOW_STOP'})).diagnostic.pauseRoute,undefined);
+  x.holdAck(gate);
+  const started=x.start('manual');
+  await relayUntil(()=>x.trace.filter(m=>m.event==='PAUSE').length===2);
+  await x.advance(1999);
+  assert.ok(!x.r.events.some(m=>m.event==='CANCEL'));
+  await x.advance(1);
+  const failed=await started;
+  assert.deepEqual(structuredClone(failed.diagnostic.pauseRoute),{stage:'delivery',failure:'deadline',cancel:'replied'});
+  assert.equal(failed.diagnostic.nativePause,'acknowledged','cleanup got its own genuine user_pause');
+  const stopped=await x.r.invoke({type:'WORKFLOW_STOP'});
+  gate.resolve();await relayFlush();
+  assert.equal(stopped.reason,'user_stopped');
+  assert.equal(x.r.health().diagnostic.sequence,stopped.diagnostic.sequence);
+  assert.equal(x.r.health().diagnostic.pauseRoute,undefined);
+});
+
+test('Stop keeps an unreachable receiver separate from an unverified or expired cancellation reply',async()=>{
+  for(const cancel of ['unverified','deadline']){
+    const x=await pauseReadRig(),send=x.r.tabs.sendMessage,gate=relayGate();
+    let first=true,cancelStarted=false;
+    x.r.tabs.sendMessage=async(id,message)=>{
+      if(first&&message.event==='PAUSE')throw Error('content_timeout');
+      if(first&&message.event==='CANCEL'){
+        first=false;cancelStarted=true;
+        return cancel==='unverified'?{status:'PRIVATE_CANARY'}:gate.promise;
+      }
+      return send(id,message);
+    };
+    const started=x.start('manual');
+    await relayUntil(()=>cancelStarted);
+    if(cancel==='deadline'){await x.advance(499);assert.equal(x.r.health().state,'starting');await x.advance(1);}
+    const result=await started;
+    assert.deepEqual(structuredClone(result.diagnostic.pauseRoute),{stage:'delivery',failure:'rejected',cancel});
+    assert.equal(result.diagnostic.nativePause,'acknowledged');
+    gate.resolve({status:'PRIVATE_CANARY'});await relayFlush();
+    assert.doesNotMatch(JSON.stringify(x.r.health()),/PRIVATE_CANARY/);
+  }
+});
+
 test('R1 actual document receiver verifies stored role and collector generation',async()=>{
   const x=await pauseReadRig();
   const ready=await x.receiverReady({tabId:1,collectorCommandId:1});
