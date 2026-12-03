@@ -102,6 +102,173 @@ function ratingsResponse(){
     action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
     settlement_yes:{type:'noul',noul:.8},strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));
 }
+function manualRatingsRun(initialTime=start+60000,initialQuarter=0){
+  const {createProviderSession}=require('../companion/provider-session.cjs'),{createHistory}=require('../companion/market-context.cjs');
+  const Workflow=require('../extension/workflow-session.js'),history=createHistory(),commands=[];
+  let now=initialTime,input=verifiedWorkerInput(now,initialQuarter),calls=0,accepted=0,append=async()=>{},commandId=0;
+  const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
+  const safety=()=>supervisor.observe({...input,executionUncertain:true});
+  const provider=createProviderSession({now:()=>now,getSafety:safety,requireLive:true,
+    getContext:settings=>history.packet(input.observation,input.spot,now,settings),requestReady:p=>p.current.liveUsable===true,
+    fetchImpl:async()=>{calls++;return ratingsResponse();},appendForecast:r=>append(r),onAcceptedForecast:()=>{accepted++;},
+    schedule:()=>({unref(){}}),cancelSchedule(){}});
+  const flow=Workflow.create({now:()=>now,readProvider:async()=>provider.status(),pauseActions:async()=>true,
+    configureProvider:async settings=>provider.updateSettings(settings),controlProvider:async body=>{commands.push(body.action);return provider.control({...body,commandId:++commandId});},
+    automatic:{status:()=>({state:'disarmed'}),disarm(){},arm(){assert.fail('unexpected Auto arm');}}});
+  provider.configure({key:'offline-only',commandId:++commandId});
+  return {safety,provider,flow,commands,calls:()=>calls,accepted:()=>accepted,append:fn=>{append=fn;},
+    start:()=>flow.start({mode:'manual',requireStopped:true,cycleLimit:5,limits:Workflow.defaults},'ratings_only'),
+    at(time,index,missing=false,instrumentId=null){now=time;input=verifiedWorkerInput(now,index,'first',instrumentId);if(missing){input.observation=null;input.snapshot=Public.snapshot(null,input.spot,false,'recording',now);}return input;}};
+}
+
+test('Manual ratings remember the first identified adjacent market throughout bounded waits and publication',async()=>{
+  const end=start+900000;
+  for(const [scenario,firstSeen,interim,final,expected] of [
+    ['changed',firstInstrument,null,secondInstrument,'not_started'],
+    ['same',firstInstrument,null,firstInstrument,'forecast_recorded'],
+    ['initially_unknown',null,null,secondInstrument,'forecast_recorded'],
+    ['acquired_during_wait',null,firstInstrument,secondInstrument,'not_started'],
+    ['acquired_then_missing',null,firstInstrument,null,'forecast_recorded'],
+    ['changed_while_waiting',firstInstrument,secondInstrument,firstInstrument,'not_started'],
+    ['changed_url',firstInstrument,null,null,'not_started'],
+    ['known_then_missing',firstInstrument,null,null,'forecast_recorded'],
+    ['late_publication',firstInstrument,null,null,'discarded'],
+    ['original_expiry',firstInstrument,null,firstInstrument,'not_started'],
+  ]){
+    const r=manualRatingsRun();
+    const waiting=(time,id)=>{
+      const input=r.at(time,1,false,id);
+      input.observation.sourceHealth.sourceStatus='stale';
+      input.snapshot=Public.snapshot(input.observation,input.spot,false,'recording',time);
+      const proof=r.safety();assert.equal(proof.ratingsOnlyReady,false);assert.equal(proof.ratingsOnlyMarket.boundary,true);
+      assert.equal(proof.ratingsOnlyMarket.exchangeContractId,id);
+    };
+    try{
+      r.at(end-1000,0);const opened=await r.start();assert.equal(opened.state,'running');
+      const incident=r.safety().incidentId;
+      waiting(end+1000,firstSeen);
+      assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
+      r.at(end+3000,1,true);assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
+      waiting(end+50000,interim);
+      assert.equal((await r.provider.tick()).status,scenario==='changed_while_waiting'?'not_started':'waiting_for_current_data');assert.equal(r.calls(),0);
+      const time=end+(scenario==='original_expiry'?120000:119999);
+      const next=r.at(time,1,false,final);
+      if(scenario==='changed_url'){
+        next.observation=Public.sanitizeObservation({...next.observation,sourceUrl:'https://robinhood.com/events/other-parsed-btc'});
+        next.snapshot=Public.snapshot(next.observation,next.spot,false,'recording',time);
+      }
+      assert.equal(r.safety().ratingsOnlyReady,true);
+      if(scenario==='late_publication')r.append(async()=>{r.at(time+1,1,false,secondInstrument);});
+      const result=await r.provider.tick(),state=r.provider.status();
+      const accepted=expected==='forecast_recorded';
+      assert.equal(result.status,expected,scenario);
+      assert.equal(r.calls(),accepted||scenario==='late_publication'?1:0,scenario);
+      assert.equal(r.accepted(),accepted?1:0,scenario);assert.equal(state.safety.incidentId,incident);
+      if(accepted){
+        assert.equal(state.ratingsOnlyInstrumentId,scenario==='initially_unknown'?secondInstrument:firstInstrument,scenario);
+        assert.equal((await r.flow.refresh()).deadline,opened.deadline);
+      }else{
+        assert.equal(state.running,false);assert.equal(state.lastForecast,null);
+        assert.equal((await r.provider.tick()).status,'not_started');
+      }
+    }finally{r.provider.stop();}
+  }
+});
+
+test('Manual ratings start on a fresh market preserves an older window uncertainty and five elapsed windows across missing events',async()=>{
+  const r=manualRatingsRun(start-1000,-1),q=900000,deadline=start+5*q;
+  try{
+    r.at(start-1000,-1);const incident=r.safety().incidentId;
+    r.at(start+1000,0,true);assert.equal(r.safety().ratingsOnlyReady,false);
+    r.at(start+60000,0);const current=r.safety();
+    assert.ok(current.reasons.includes('round_unverified'));assert.equal(current.ratingsOnlyReady,true);
+    const started=await r.start();assert.equal(started.state,'running');assert.equal(Date.parse(started.deadline),deadline);
+    for(let i=0;i<5;i++){
+      const open=await r.flow.refresh(),s=r.provider.status();
+      assert.equal(open.state,'running');assert.equal(open.remainingCycles,5-i);assert.equal(s.analysisSession.firstPartial,true);
+      assert.equal(s.analysisSession.elapsedWindows,i+1);assert.equal(Date.parse(s.analysisSession.anchorStart),start);
+      assert.equal(s.safety.incidentId,incident);assert.equal(s.safety.ready,false);assert.equal(s.safety.acknowledged,false);
+      assert.equal((await r.provider.tick()).status,'forecast_recorded');assert.equal(r.calls(),i+1);
+      assert.equal((await r.flow.refresh()).remainingCycles,5-i);assert.equal(r.flow.check({action:'BUY'}),'own_submission_unresolved');
+      const cutoff=start+(i+1)*q;r.at(cutoff-1,i);assert.equal(r.provider.status().running,true);
+      r.at(cutoff+(i===4?0:1000),i,true);const paused=await r.flow.refresh();await new Promise(setImmediate);
+      if(i===4){assert.equal(r.flow.status().reason,'countdown_complete');break;}
+      assert.equal(paused.reason,'source_recovery_wait');assert.equal(paused.stopPending,false);assert.equal(paused.recoveryPending,true);
+      assert.equal(Date.parse(paused.deadline),deadline);assert.equal(r.provider.status().lastForecast,null);
+      assert.equal((await r.provider.tick()).status,'waiting_for_current_data');assert.equal(r.calls(),i+1);
+      r.at(cutoff+54000,i+1);
+    }
+    assert.equal(r.flow.status().remainingCycles,0);assert.equal((await r.provider.tick()).status,'not_started');
+    assert.equal(r.calls(),5);assert.equal(r.accepted(),5);assert.deepEqual(r.commands,['start','stop']);
+  }finally{r.provider.stop();}
+});
+
+test('Manual ratings discard a forecast that loses its market or expires during archive append',async()=>{
+  for(const change of ['successor','expired','same_market_expiry','unchanged']){
+    const r=manualRatingsRun(),end=start+900000;
+    try{
+      r.at(change==='same_market_expiry'?end-60000:end-1500,0);assert.equal((await r.start()).state,'running');
+      r.append(async()=>{if(change==='successor')r.at(end+1,1);if(change==='expired')r.at(end,0);if(change==='same_market_expiry')r.at(end-30000,0);});
+      const result=await r.provider.tick(),s=r.provider.status();
+      assert.equal(result.status,change==='unchanged'?'forecast_recorded':'discarded',change);
+      assert.equal(r.accepted(),change==='unchanged'?1:0);
+      if(change!=='unchanged'){assert.equal(s.lastForecast,null);assert.equal(s.lastSuccessfulForecast,null);}
+    }finally{r.provider.stop();}
+  }
+});
+
+test('only a scoped ratings run can wait on a missing event and only until its original recovery cutoff',async()=>{
+  const end=start+900000;
+  for(const fault of ['early_gap','stale_prior','expired','stale_spot','stale_btc_source','stopped_collector','archive','disconnect','foreign_generation','foreign_worker','contradiction','foreign_event','skip_quarter','user_stop']){
+    const r=manualRatingsRun();
+    try{
+      r.at(end-(fault==='stale_prior'?5001:1000),0);assert.equal((await r.start()).state,'running');
+      const input=r.at(fault==='early_gap'?end-1:end+1,0,true);
+      if(fault==='stale_spot')input.spot.observedAt=new Date(end-4999).toISOString();
+      if(fault==='stale_btc_source')input.spot.lastSourceUpdateAt=new Date(end-4999).toISOString();
+      if(fault==='stopped_collector')input.collectorStopped=true;
+      if(fault==='archive')input.snapshot.logStatus='unavailable';
+      if(fault==='disconnect')input.connection.connected=false;
+      if(fault==='foreign_generation')input.connection.generation='replacement';
+      if(fault==='foreign_worker')input.connection.instanceId='22222222-2222-4222-8222-222222222222';
+      if(fault==='contradiction')input.snapshot.quoteStatus.NO.status='conflicting';
+      if(fault==='foreign_event')input.snapshot.eventUrl='https://robinhood.com/events/another-market';
+      if(['expired','skip_quarter','user_stop'].includes(fault)){
+        assert.equal((await r.provider.tick()).status,'waiting_for_current_data',fault);
+        if(fault==='expired'){
+          r.at(end+119999,0,true);assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
+          r.at(end+120000,0,true);
+        }
+        if(fault==='skip_quarter')r.at(end+900001,2);
+        if(fault==='user_stop'){await r.flow.stop();r.at(end+2000,1);}
+      }
+      assert.equal((await r.provider.tick()).status,'not_started',fault);assert.equal(r.calls(),0,fault);
+      r.at(end+900002,2);assert.equal((await r.provider.tick()).status,'not_started',fault);
+    }finally{r.provider.stop();}
+  }
+});
+
+test('restored null-window execution incident allows only fresh current ratings and retains every recorded reason',()=>{
+  let now=start-1,saved;const store={supported:true,load:()=>saved??({version:1,activeId:null,incidents:[]}),save:value=>{saved=structuredClone(value);}};
+  const first=createSafetySupervisor({now:()=>now,store}),old=verifiedWorkerInput(now,-1);
+  old.snapshot=Public.snapshot(null,old.spot,false,'recording',now);
+  const original=first.observe({...old,executionUncertain:true});
+  assert.equal(original.ratingsOnlyReady,false);assert.equal(saved.incidents[0].window,null);
+  const sealed=structuredClone(saved);
+  now=start+1000;
+  const restored=createSafetySupervisor({now:()=>now,store}),fresh=verifiedWorkerInput(now);
+  const value=restored.observe({...fresh,executionUncertain:true});
+  assert.equal(value.ratingsOnlyReady,true);assert.equal(value.incidentId,original.incidentId);
+  assert.equal(value.ready,false);assert.equal(value.resumeAvailable,false);assert.equal(value.acknowledged,false);
+  assert.deepEqual(value.reasons,original.reasons);assert.deepEqual(saved,sealed);
+  fresh.snapshot.window=null;
+  assert.equal(restored.observe({...fresh,executionUncertain:true}).ratingsOnlyReady,false);
+  for(const code of ['round_future','archive_unavailable','unrecognized_failure']){
+    const bad=structuredClone(sealed);bad.incidents[0].reasonCodes.push(code);
+    const supervisor=createSafetySupervisor({now:()=>now,store:{...store,load:()=>bad}});
+    assert.equal(supervisor.observe({...verifiedWorkerInput(now),executionUncertain:true}).ratingsOnlyReady,false,code);
+  }
+});
 test('ratings-only holds the original execution incident throughout a verified finite or unlimited rollover',async()=>{
   const {createProviderSession}=require('../companion/provider-session.cjs');
   const {createHistory}=require('../companion/market-context.cjs');
