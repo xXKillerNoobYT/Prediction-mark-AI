@@ -38,7 +38,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
-    tabs:{async get(){return {id:1,url:observation.sourceUrl};},async sendMessage(tab,message){events.push(structuredClone(message));
+    tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){events.push(structuredClone(message));
       if(message.executionBook)book=message.executionBook;
       if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
         if(pauseUnknown)return {status:{kind:'UNKNOWN',reason:'pause_unconfirmed'},order:{kind:'UNKNOWN',reason:'pause_unconfirmed'}};
@@ -57,6 +57,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
     OwnOrders,OwnOrderReceipt,OwnExecution,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,WorkflowSession:realWorkflow?require('../extension/workflow-session.js'):WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
+      if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
       if(url.endsWith('/entry'))return new Response(JSON.stringify({roundKey:observation.roundKey,state:'none',hold:false}));
       if(url.endsWith('/provider/status'))return new Response(JSON.stringify(provider));
       if(realWorkflow&&url.endsWith('/provider/settings')){Object.assign(provider.settings,JSON.parse(options.body));
@@ -188,6 +189,29 @@ test('first-use Manual five starts research without enrolling a pool or authoriz
   const broken=fixture({realWorkflow:true,initialState:{appOwnedEntryEnrollment:{schema:'app-owned-enrollment/v1',ledgerId:'lost',profileScope:'lost'}}});
   const held=await broken.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});assert.equal(held.status,'app_entry_blocked');assert.equal(held.reason,'own_ledger_unavailable');
   assert.equal(broken.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);assert.equal(broken.state.appOwnedEntryJournal,undefined);
+});
+test('public observation is activated before ledger rejection for both modes and countdown choices',async()=>{
+  for(const mode of ['manual','auto'])for(const cycleLimit of [5,0]){
+    const initialState={enabled:false,appOwnedEntryEnrollment:{schema:'app-owned-enrollment/v1',ledgerId:'missing',profileScope:'missing'}};
+    const f=fixture({realWorkflow:true,initialState});
+    const result=await f.call({type:'WORKFLOW_START',mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit},requireStopped:true});
+    assert.equal(f.state.enabled,true);assert.ok(f.state.collectorCommandId>1);
+    assert.equal(result.status,'app_entry_blocked');assert.equal(result.reason,'own_ledger_unavailable');
+    assert.equal(result.observations,'active');assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/collector')).length,1);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);
+    assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+  }
+});
+test('a late ledger read cannot resume a timed-out Manual Start',async()=>{
+  let resume,expire;
+  const f=fixture({realWorkflow:true,beforeJournalRead:()=>new Promise(resolve=>{resume=resolve;})});
+  f.context.setTimeout=(callback,ms)=>{if(ms===5000){expire=callback;return 0;}return setTimeout(callback,ms);};
+  const starting=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});
+  for(let n=0;n<20&&!resume;n++)await new Promise(setImmediate);
+  assert.equal(typeof resume,'function');assert.equal(typeof expire,'function');expire();
+  const result=await starting;assert.equal(result.reason,'own_ledger_unavailable');assert.equal(result.observations,'active');
+  resume();await new Promise(setImmediate);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);assert.equal(f.writes.length,0);
 });
 test('actual public publication and export discard private journal, order and declared-budget canaries',async()=>{
   const f=fixture();await f.ready();const id=await f.prepare();await f.call({type:'privateTicket',event:'COMMIT',reviewId:id});

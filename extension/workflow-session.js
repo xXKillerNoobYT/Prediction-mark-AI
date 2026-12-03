@@ -202,7 +202,7 @@
       const valid=()=>token===generation;
       const task=(async()=>{
         try{
-          await ensureObservations(valid);if(!valid())return status();
+          if(ensureObservations)await ensureObservations(valid);if(!valid())return status();
           stageAt('native_pause');if(await pauseActions()!==true)throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:'native_pause_unconfirmed'});if(!valid())return status();
           stageAt('provider_read');
           const before=await readProvider();if(!valid())return status();

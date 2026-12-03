@@ -1018,6 +1018,8 @@ if (globalThis.chrome?.storage) {
     if(value.automatic)acceptAutomation(value.automatic);
   }
   async function workflowRequest(type,extra={}){
+    // The worker owns the complete Start attempt, including the bounded cold launch.
+    if(type==='WORKFLOW_START')return chrome.runtime.sendMessage({type,...extra});
     let timer;
     try{return await Promise.race([chrome.runtime.sendMessage({type,...extra}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('workflow_response_unconfirmed')),15000);})]);}
     finally{clearTimeout(timer);}
@@ -1119,7 +1121,6 @@ if (globalThis.chrome?.storage) {
   }
   function requestStart(){
     if(workflowBusy||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
-    if(companionStartupMessage()){void retryCompanionStartup();return;}
     if(countdownEditsPending()){setText('workflowControlResult','Save a valid countdown before starting.');return;}
     if(limitEditsPending()){setText('workflowControlResult','You have unsaved limit edits. Save limits (or reload to discard them) before starting, so the run uses what you see.');return;}
     const mode=workflowMode(),preferences=workflowPreferences();
@@ -1142,17 +1143,25 @@ if (globalThis.chrome?.storage) {
         if(value.dependency)state.companionStartup=value.dependency;
         autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
       }
+      if(value?.status==='observations_not_ready'){
+        const reason=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed','observer_document_unavailable'].includes(value.reason)?value.reason:'observations_unavailable';
+        setText('workflowControlResult',`Public observer setup unconfirmed [${reason}]. ${mode==='auto'?'Auto':'Manual'} did not start.`);return;
+      }
+      if(value?.status==='prior_stop'){
+        setText('workflowControlResult','Public observation is enabled. The prior Stop completed during setup. Press Start again to begin a new run.');return;
+      }
       if(value?.status==='app_entry_blocked'){
         const allowed=['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','execution_uncertain'];
         const code=allowed.includes(value.reason)?value.reason:'unknown_startup_blocker';
-        setText('workflowControlResult',`Start blocked · ${code}. ${startupMessages[code]}`);return;
+        const observer=value.observations==='active'?'Public observation is enabled. ':'';
+        setText('workflowControlResult',`${observer}${mode==='auto'?'Auto':'Manual'} Start blocked · ${code}. ${startupMessages[code]}`);return;
       }
       if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
       if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){
         if(value.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false
           ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==undefined&&value.automatic.recoveryPending!==false)throw Error('workflow_stop_unverified');
         acceptWorkflow(value);
-        setText('workflowControlResult','Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
+        setText('workflowControlResult',(value.observations==='active'?'Public observation is enabled. ':'')+'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
           +(workflowDiagnosticText(value.diagnostic)?' '+workflowDiagnosticText(value.diagnostic):''));return;
       }
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');

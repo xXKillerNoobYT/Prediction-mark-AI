@@ -513,6 +513,9 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
   }
   const reply=value=>replySafely(sendResponse,value);
   if(!contextAlive){reply({status:'context_invalidated'});return false;}
+  if(message.type==='observerStartupStatus'){
+    reply({status:'ready',role:location.pathname==='/crypto/BTC'?'spot':'event'});return false;
+  }
   if(message.type==='catchUp'){
     lastCycleAt=-Infinity;
     cycle(true).then(result=>reply(result||{status:'completed'}),error=>handleCollectionError(error).then(reply));return true;

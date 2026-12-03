@@ -1,6 +1,10 @@
 'use strict';
 if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','own-orders.js','own-order-receipt.js','own-execution.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js','companion-startup.js');
-const companionStartup=globalThis.CompanionStartup?.create({chrome,onChange:()=>publishCompanionStartup(),onReady:()=>connectObserver(),onUnavailable:()=>{void ensureCompanion({refresh:true});}});
+let collectorNeedsActivation=false;
+const companionStartup=globalThis.CompanionStartup?.create({chrome,onChange:()=>publishCompanionStartup(),onReady:value=>{
+  if(value.state==='ready_started')collectorNeedsActivation=true;
+  connectObserver();
+},onUnavailable:()=>{void ensureCompanion({refresh:true});}});
 function publishCompanionStartup(){if(companionStartup)void chrome.storage.local.set({companionStartup:companionStartup.status()}).catch(()=>{});}
 async function ensureCompanion(options={}){if(!companionStartup)return null;const task=companionStartup.ensure(options);publishCompanionStartup();const value=await task;publishCompanionStartup();return value;}
 const companionReady=()=>!companionStartup||['ready_started','ready_preserved'].includes(companionStartup.status().state);
@@ -42,6 +46,7 @@ const privateRequests=new Set();
 let privateRelaySequence=0;
 const privateRounds=new Map();
 let ownEpoch=0;
+let pendingWorkflowStart=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
 const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
   noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
@@ -55,6 +60,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
   },async write(value){await chrome.storage.local.set({[ownStoreKey]:value,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',ledgerId:value.ledger.ledgerId,profileScope:value.ledger.accountScope}});}}});
 function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
+  if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   revokeSettlementAuthority();revokeOwnExecution();
   void ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId})).catch(()=>{});
 }
@@ -68,14 +74,53 @@ async function ownBook(observation){
   return ownExecution.readBook(observation?{roundKey:observation.roundKey,contractFingerprint:PublicRecords.contractFingerprint(observation)}:null);
 }
 const ownStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']);
-async function startOwnedWorkflow(message){
+function startPanelWorkflow(message){
+  const initial=workflow.status();
+  if(!['manual','auto'].includes(message.mode)||!Number.isInteger(message.cycleLimit)||message.cycleLimit<0||message.cycleLimit>20
+    ||!AutoSession.validLimits(message.limits))return Promise.resolve({...initial,reason:'invalid_workflow_limits'});
+  if(pendingWorkflowStart){
+    if(pendingWorkflowStart.stopped)return Promise.resolve(initial);
+    const previous=pendingWorkflowStart.message;
+    if(previous.mode!==message.mode||previous.cycleLimit!==message.cycleLimit||Object.keys({...previous.limits,...message.limits}).some(k=>previous.limits[k]!==message.limits[k]))
+      return Promise.resolve({...initial,reason:'run_already_active'});
+    return pendingWorkflowStart.task;
+  }
+  if(initial.state==='running'||initial.state==='starting'||initial.recoveryPending)return workflow.start(message);
+  const attempt={message,stopped:false},valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
+  pendingWorkflowStart=attempt;
+  const start=async()=>{
+    if(!companionReady()){
+      let dependency;
+      try{dependency=await messageDeadline(ensureCompanion(),globalThis.CompanionStartup.BUDGET_MS+1000);}
+      catch{dependency={state:'blocked',code:'STARTUP_TIMEOUT'};}
+      if(!valid())return workflow.status();
+      if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
+    }
+    try{await messageDeadline(ensureWorkflowObservations(valid),10000);}
+    catch(error){return valid()?{status:'observations_not_ready',reason:error.workflowCode||'observations_unavailable'}:workflow.status();}
+    if(!valid())return workflow.status();
+    if(initial.stopPending){
+      const current=workflow.status();
+      return current.stopPending?{...current,observations:'active'}:{status:'prior_stop',observations:'active'};
+    }
+    let admission;
+    try{admission=await messageDeadline(prepareOwnedWorkflow(message,valid),5000);}
+    catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
+    if(!valid())return workflow.status();
+    const result=admission||await workflow.start(message);
+    return valid()?{...result,observations:'active'}:workflow.status();
+  };
+  attempt.task=start().finally(()=>{if(pendingWorkflowStart===attempt)pendingWorkflowStart=null;});
+  return attempt.task;
+}
+async function prepareOwnedWorkflow(message,valid){
   const status=workflow.status();
-  if(!ownExecution||['starting','running'].includes(status.state)||status.stopPending||status.recoveryPending)return workflow.start(message);
-  if(!['manual','auto'].includes(message.mode)||!AutoSession.validLimits(message.limits))return workflow.start(message);
-  revokeOwnExecution();const epoch=ownEpoch,current=()=>epoch===ownEpoch;
+  if(status.stopPending||status.recoveryPending)return status;
+  if(!ownExecution)return;
+  revokeOwnExecution();const epoch=ownEpoch,current=()=>valid()&&epoch===ownEpoch;
   try{
     const book=await ownBook(null);if(!current())return workflow.status();
-    if(message.mode==='manual'&&book.reason==='declared_pool_required')return workflow.start(message);
+    if(message.mode==='manual'&&book.reason==='declared_pool_required')return;
     if(book.state!=='ready')throw Error(book.reason||'own_ledger_unavailable');
     const state=await chrome.storage.local.get('orderSizing');
     if(!current())return workflow.status();
@@ -84,7 +129,6 @@ async function startOwnedWorkflow(message){
     await ownExecution.beginRun({runId:'run-'+crypto.randomUUID(),mode:message.mode,maxSpendCents:message.limits.maxSpendCents,
       maxContractsPerCycle:message.limits.maxContractsPerCycle,maxPriceCents:message.limits.maxPriceCents,quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing)});
     if(!current())return workflow.status();
-    return workflow.start(message);
   }catch(error){const reason=['own_submission_unresolved','legacy_own_submission_unresolved'].includes(error.message)?'execution_uncertain'
     :ownStartReasons.has(error.message)?error.message:'own_ledger_unavailable';
     return {status:'app_entry_blocked',reason};}
@@ -329,28 +373,51 @@ async function pauseWorkflowActions(){
   return true;
 }
 async function ensureWorkflowObservations(valid){
-  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
   if(!valid())return;
-  if(current.enabled===true&&Number.isInteger(current.eventTabId)&&Number.isInteger(current.spotTabId)){connectObserver();return;}
-  const matches=(tab,kind)=>kind==='event'?/^https:\/\/robinhood\.com\/(?:events\/[A-Za-z0-9-]+(?:\?|$)|prediction-markets)/.test(tab?.url||'')
-    :/^https:\/\/robinhood\.com\/(?:crypto\/BTC|legend\/)/.test(tab?.url||'');
+  const created=[];
+  function matches(tab,kind,url){
+    if(!roleUrl(kind,tab?.url))return false;
+    const path=tab.url.split('?')[0];
+    return kind==='spot'||path===url||path===current.observation?.sourceUrl||globalThis.Market?.discoveryCandidate(tab.url,tab.title);
+  }
   async function ensure(id,kind,url){
-    if(Number.isInteger(id)){try{const tab=await chrome.tabs.get(id);if(matches(tab,kind))return id;}catch{}}
+    const tab=await collectorTab(id);
+    if(!valid())return null;
+    if(matches(tab,kind,url))return id;
     const tabs=await chrome.tabs.query({url:'https://robinhood.com/*'});if(!valid())return null;
-    const found=tabs.find(tab=>matches(tab,kind));if(found)return found.id;
-    return (await chrome.tabs.create({url,active:false})).id;
+    const found=tabs.find(tab=>matches(tab,kind,url));if(found)return found.id;
+    const opened=await chrome.tabs.create({url,active:false});created.push({id:opened.id,kind});return opened.id;
   }
   const eventTabId=await ensure(current.eventTabId,'event','https://robinhood.com/prediction-markets');if(!valid())return;
   const spotTabId=await ensure(current.spotTabId,'spot','https://robinhood.com/crypto/BTC');if(!valid())return;
+  if(!collectorNeedsActivation&&current.collectorActivationPending==null&&current.enabled===true&&current.eventTabId===eventTabId&&current.spotTabId===spotTabId&&Number.isSafeInteger(current.collectorCommandId)&&current.collectorCommandId>0){
+    connectObserver();return;
+  }
+  const before=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
+  if(['enabled','eventTabId','spotTabId','collectorCommandId'].some(key=>before[key]!==current[key]))throw Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
   const id=Math.max(Date.now(),current.collectorCommandId||0)+1;
-  await chrome.storage.local.set({eventTabId,spotTabId,collectorCommandId:id,collectorReadyCommandId:null,observationBinding:null});if(!valid())return;
+  await chrome.storage.local.set({eventTabId,spotTabId,collectorCommandId:id,collectorActivationPending:id,collectorReadyCommandId:null,observationBinding:null});if(!valid())return;
   const result=await workflowPost('/collector',{active:true,commandId:id});if(!valid())return;
-  if(result.status==='superseded')throw Error('collector_changed');
-  await chrome.storage.local.set({enabled:true,collectorStatus:'waiting'});connectObserver();
+  if(result?.status!=='waiting')throw Object.assign(Error('collector_not_confirmed'),{workflowCode:'collector_not_confirmed'});
+  const latest=await chrome.storage.local.get(['collectorCommandId','eventTabId','spotTabId']);if(!valid())return;
+  if(latest.collectorCommandId!==id||latest.eventTabId!==eventTabId||latest.spotTabId!==spotTabId)throw Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
+  await chrome.storage.local.set({enabled:true,collectorStatus:'waiting',collectorActivationPending:null});if(!valid())return;
+  collectorNeedsActivation=false;
+  connectObserver();
+  // tabs.create resolves before the document-idle content script can acknowledge native Pause.
+  await Promise.all(created.map(async({id,kind})=>{
+    for(let n=0;n<35&&valid();n++){
+      const reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus'},{frameId:0}).catch(()=>null);
+      if(reply?.status==='ready'&&reply.role===kind)return;
+      if(valid())await new Promise(resolve=>setTimeout(resolve,200));
+    }
+    if(valid())throw Object.assign(Error('observer_document_unavailable'),{workflowCode:'observer_document_unavailable'});
+  }));
 }
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
-  ensureObservations:ensureWorkflowObservations,pauseActions:pauseWorkflowActions,
+  pauseActions:pauseWorkflowActions,
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
@@ -1185,9 +1252,6 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
-    if(message.type==='WORKFLOW_START'&&!companionReady()){
-      void ensureCompanion();reply({status:'companion_not_ready',dependency:companionStartup.status()});return false;
-    }
     const dependencyStop=message.type==='WORKFLOW_STOP'&&message.origin==='collector_dependency';
     if(message.type==='WORKFLOW_STOP'){
       const keys=dependencyStop?['type','origin','collectorCommandId']:['type'];
@@ -1197,8 +1261,8 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       }
       if(!dependencyStop)revokeWorkflowStopAuthority();
     }
-    if(message.type==='WORKFLOW_START'&&workflow?.status().state!=='starting')revokeSettlementAuthority();
-    const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?startOwnedWorkflow(message)
+    if(message.type==='WORKFLOW_START'&&!pendingWorkflowStart&&workflow?.status().state!=='starting')revokeSettlementAuthority();
+    const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?startPanelWorkflow(message)
       :dependencyStop?workflow.stopForCollectorDependency(()=>collectorDependencyCurrent(message.collectorCommandId),revokeWorkflowStopAuthority)
         :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
     task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
