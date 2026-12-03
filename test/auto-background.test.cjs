@@ -59,7 +59,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     :sendTabMessage(id,message,...args);
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
-  const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
+  const context=vm.createContext({chrome,Date:Clock,Market,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
@@ -178,10 +178,11 @@ async function pauseReadRig(){
   const chrome={storage:{local:{get(keys){if(keys.length===2)return Promise.resolve({enabled:false,intervalSeconds:1});
     return holdReads?new Promise(resolve=>readGates.push(resolve)):Promise.resolve(structuredClone(env));}},onChanged:{addListener(){}}},
     runtime:{id:'owned',onMessage:{addListener(fn){listener=fn;}},sendMessage(){throw Error('unexpected content request');}}};
+  const location=new URL('https://robinhood.com/events/synthetic');
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'),'utf8'),{chrome,Ticket:{create:()=>adapter},
     LiveSync:{create:options=>require('../extension/live-sync.js').create({...options,now:Clock.now})},
     OrderController:{create:options=>require('../extension/order-controller.js').create({...options,now:Clock.now})},Market,Date:Clock,URL,
-    document:{addEventListener(){},documentElement:{}},location:{origin:'https://robinhood.com',pathname:'/events/synthetic',search:''},
+    document:{addEventListener(){},documentElement:{}},location,
     setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,fetch(){throw Error('network forbidden');}});
   r.tabRead(async()=>{const gate=r.privateLookupPending()&&lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
   r.storageRead(async keys=>{if(Array.isArray(keys)&&['eventTabId','enabled','observation'].every(key=>keys.includes(key))){const gate=storageGates.shift();if(gate){blockedStorage++;await gate.promise;}}});
@@ -194,6 +195,7 @@ async function pauseReadRig(){
   await relayFlush();
   return {r,trace,get blockedLookups(){return blockedLookups;},get blockedStorage(){return blockedStorage;},holdLookup:gate=>lookupGates.push(gate),holdStorage:gate=>storageGates.push(gate),
     receiverReady:message=>new Promise(resolve=>listener({type:'observerStartupStatus',...message},{id:'owned'},resolve)),
+    location,
     holdAck:gate=>ackGates.push(gate),holdReads:value=>holdReads=value,cancelReply:value=>cancelReply=value,
     releaseReads(){holdReads=false;for(const resolve of readGates.splice(0))resolve(structuredClone(env));},
     async advance(ms){elapsed+=ms;r.advance(ms);for(const [id,timer]of [...timers])if(timer.at<=elapsed){timers.delete(id);timer.fn();}await relayFlush();},
@@ -206,6 +208,13 @@ test('R1 actual document receiver verifies stored role and collector generation'
   assert.equal(ready.status,'ready');assert.equal(ready.role,'event');assert.equal(ready.sourceUrl,'https://robinhood.com/events/synthetic');assert.equal(ready.collectorCommandId,1);
   for(const request of [{tabId:2,collectorCommandId:1},{tabId:1,collectorCommandId:2}])assert.equal((await x.receiverReady(request)).status,'inactive');
   assert.equal(x.trace.length,0);
+});
+test('Start receiver refuses a position source and a query-only change during storage verification',async()=>{
+  const x=await pauseReadRig(),request={tabId:1,collectorCommandId:1};
+  x.location.search='?source=event_contract_position';assert.equal((await x.receiverReady(request)).status,'inactive');
+  x.location.search='?ref=markets';assert.equal((await x.receiverReady(request)).status,'ready');
+  x.holdReads(true);const pending=x.receiverReady(request);x.location.search='?source=event_contract_position';x.releaseReads();
+  assert.equal((await pending).status,'inactive');assert.equal(x.trace.length,0);
 });
 
 test('S3 relay later passive READ cannot overtake startup PAUSE at the actual tab lookup',async()=>{
@@ -797,6 +806,26 @@ test('public setup rejects a conflicting selection, preserves open tabs and repo
   const result=await first;assert.equal(result.status,'observations_not_ready');assert.equal(result.reason,'collector_not_confirmed');
   assert.equal(r.state.enabled,false);assert.equal(r.status().state,'disarmed');
   assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+test('Start selects the eligible sibling when a known market path opens the position source',async()=>{
+  const r=rig({workflowWrites:true}),event=r.state.observation.sourceUrl,btc='https://robinhood.com/crypto/BTC';
+  const tabs=[{id:1,url:event+'?source=event_contract_position'},{id:2,url:btc},{id:3,url:event+'?ref=markets'}];
+  r.tabs.get=async id=>tabs.find(tab=>tab.id===id);r.tabs.query=async()=>tabs;
+  r.tabs.create=()=>assert.fail('the clean sibling already exists');
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.state,'running');assert.equal(r.state.eventTabId,3);assert.equal(r.state.spotTabId,2);
+  assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+});
+
+test('Start rejects a query-only navigation after the document reply during worker storage verification',async()=>{
+  const r=rig({workflowWrites:true,timers:{setTimeout:(fn,ms)=>setTimeout(fn,ms===200?0:ms),clearTimeout}});
+  const event=r.state.observation.sourceUrl,spot='https://robinhood.com/crypto/BTC',send=r.tabs.sendMessage;
+  let href=event+'?ref=markets',replied=false;
+  r.tabs.get=async id=>({id,url:id===1?href:spot});
+  r.tabs.sendMessage=async(id,msg,...rest)=>{if(msg.type==='observerStartupStatus')replied=true;return send(id,msg,...rest);};
+  r.storageRead(keys=>{if(replied&&Array.isArray(keys)&&keys.includes('collectorCommandId'))href=event+'?source=event_contract_position';});
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.status,'observations_not_ready');assert.equal(r.writes.some(w=>w.body.action==='start'),false);
 });
 
 for(const enabled of [true,false])test('R1 Start waits for loading reused tabs before native Pause, enabled='+enabled,async()=>{
