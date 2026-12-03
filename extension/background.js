@@ -48,6 +48,14 @@ const privateRounds=new Map();
 let ownEpoch=0;
 let pendingWorkflowStart=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
+const ratingsFenceKey='manualRatingsOrderHold';
+let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
+const ratingsFenceBoot=chrome.storage.local.get(ratingsFenceKey).then(value=>{
+  ratingsFence=value[ratingsFenceKey]!==undefined&&value[ratingsFenceKey]!==false;
+}).catch(()=>{ratingsFence=true;});
+const ratingsHold=()=>ratingsFence&&(!ordinaryRunAdmitted||workflow?.status().state!=='running');
+const financialCommand=event=>['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT'].includes(event);
+const ratingsLocked=()=>({status:{kind:'PAUSED',reason:'own_submission_unresolved'},order:{kind:'PAUSED',reason:'own_submission_unresolved'}});
 const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
   noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
     &&['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(value.order?.kind)),
@@ -62,7 +70,9 @@ function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   revokeSettlementAuthority();revokeOwnExecution();
-  void ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId})).catch(()=>{});
+  const previousRunAdmitted=ordinaryRunAdmitted;ordinaryRunAdmitted=false;
+  void ratingsFenceBoot.then(()=>{if(!ratingsFence||previousRunAdmitted)
+    return ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId}));}).catch(()=>{});
 }
 async function collectorDependencyCurrent(collectorCommandId){
   const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
@@ -78,6 +88,7 @@ function startPanelWorkflow(message){
   const initial=workflow.status();
   if(!['manual','auto'].includes(message.mode)||!Number.isInteger(message.cycleLimit)||message.cycleLimit<0||message.cycleLimit>20
     ||!AutoSession.validLimits(message.limits))return Promise.resolve({...initial,reason:'invalid_workflow_limits'});
+  if(initial.purpose==='ratings_only'&&['starting','running'].includes(initial.state))return Promise.resolve(initial);
   if(pendingWorkflowStart){
     if(pendingWorkflowStart.stopped)return Promise.resolve(initial);
     const previous=pendingWorkflowStart.message;
@@ -107,8 +118,12 @@ function startPanelWorkflow(message){
     try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,valid),5000);}
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
-    const result=admission||await workflow.start(message);
-    if(!admission&&valid()&&result.state==='running')attempt.provisionalRunId=null;
+    const result=admission||await workflow.start(message,attempt.purpose);
+    if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
+      &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
+      if(ratingsFence)ordinaryRunAdmitted=true;
+      attempt.provisionalRunId=null;
+    }
     return valid()?{...result,observations:'active'}:workflow.status();
   };
   attempt.task=start().finally(()=>{
@@ -122,11 +137,28 @@ async function prepareOwnedWorkflow(attempt,valid){
   const message=attempt.message;
   const status=workflow.status();
   if(status.stopPending||status.recoveryPending)return status;
-  if(!ownExecution)return;
+  if(status.purpose==='ratings_only'&&(status.state==='starting'||status.state==='running'))return status;
+  if(!ownExecution){
+    await ratingsFenceBoot;
+    return ratingsFence?{status:'app_entry_blocked',reason:'own_ledger_unavailable'}:undefined;
+  }
   revokeOwnExecution();const epoch=ownEpoch,current=()=>valid()&&epoch===ownEpoch;
   try{
+    await ratingsFenceBoot;if(!current())return workflow.status();
     const book=await ownBook(null);if(!current())return workflow.status();
-    if(message.mode==='manual'&&book.reason==='declared_pool_required')return;
+    if(message.mode==='manual'&&message.requireStopped===true&&book.reason==='own_submission_unresolved'
+      &&book.priorOwnedRounds?.some(order=>order.state==='UNKNOWN')
+      &&!book.priorOwnedRounds.some(order=>['RESERVED','DISPATCHED'].includes(order.state))
+      &&![...privateRequests].some(record=>financialCommand(record.event))&&autoSession?.status().state!=='submitting'){
+      ratingsFence=true;ordinaryRunAdmitted=false;ratingsGeneration++;
+      await chrome.storage.local.set({[ratingsFenceKey]:true});
+      if(!current())return workflow.status();
+      if((await chrome.storage.local.get(ratingsFenceKey))[ratingsFenceKey]!==true)throw Error('own_ledger_unavailable');
+      if(!current())return workflow.status();
+      attempt.purpose='ratings_only';
+      return;
+    }
+    if(message.mode==='manual'&&!ratingsFence&&book.reason==='declared_pool_required')return;
     if(book.state!=='ready')throw Error(book.reason||'own_ledger_unavailable');
     const state=await chrome.storage.local.get('orderSizing');
     if(!current())return workflow.status();
@@ -346,7 +378,7 @@ const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:
   }});
 function automaticStatus(){
   const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
-  return {...status,canArm:status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
+  return {...status,canArm:(!ratingsFence||ordinaryRunAdmitted)&&status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
 let workflowCommandId=0;
 function workflowError(error){
@@ -365,12 +397,14 @@ async function workflowProvider(){
     if(!response.ok)throw Object.assign(Error('provider_unavailable'),{workflowCode:'http_error'});return await response.json();
   }catch(error){throw workflowError(error);}
 }
-async function pauseWorkflowActions(){
+async function pauseWorkflowActions(purpose){
   const value=await automaticRequest('PAUSE'),status=value?.status,order=value?.order;
+  const research=purpose==='ratings_only',pausedUnknown=research&&order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause';
   // This acknowledges pausing native preparations, never cancellation of broker orders.
-  if(!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
+  if(research&&(!ratingsHold()||!order||[...privateRequests].some(record=>financialCommand(record.event)))
+    ||!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
     ||!Number.isSafeInteger(status.generation)||status.generation<0
-    ||order&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
+    ||order&&!pausedUnknown&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
       ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true))){
     const reasons=['owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
     const code=reasons.includes(status?.reason)?status.reason:!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
@@ -1105,6 +1139,8 @@ connectObserver();
 
 const receiptDiagnostics=new Set(['review_still_visible','review_gone','receipt_id_unverified','receipt_fields_unverified']);
 function requestPrivate(message,manualUi=false){
+  const fenceGeneration=ratingsGeneration;
+  if(financialCommand(message.event)&&ratingsHold())return Promise.resolve(ratingsLocked());
   if(message.event==='READ'&&[...privateRequests].some(record=>['PAUSE','OFF'].includes(record.event)))
     return Promise.resolve({status:{kind:'PAUSED',reason:'native_pause_pending'}});
   message={...message,commandId:privateRelaySequence=Math.max(privateRelaySequence+1,Date.now())};
@@ -1133,6 +1169,10 @@ function requestPrivate(message,manualUi=false){
       }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
     }
     const routing=Promise.resolve().then(async()=>{
+      if(financialCommand(message.event)){
+        await ratingsFenceBoot;
+        if(ratingsHold()||ratingsGeneration!==fenceGeneration)return ratingsLocked();
+      }
       const state=await chrome.storage.local.get(['eventTabId','enabled','observation','orderSizing','collectorCommandId']);
       if(pausing&&record.terminal)return;
       const p=message.proposal;
@@ -1197,6 +1237,7 @@ function requestPrivate(message,manualUi=false){
         prior.version++;prior.order={...prior.order,kind:'SUBMITTING',reason:null};prior.commandId=record.commandId;
       }
       if(record.entry&&!entryCurrent(record.entryAuthority,record.roundKey||state.observation?.roundKey))return entryPaused();
+      if(financialCommand(message.event)&&(ratingsHold()||ratingsGeneration!==fenceGeneration))return ratingsLocked();
       const receiptTimeout=pausing?Math.max(0,record.expiresAt-Date.now()):preparing?8500:manual?2500:1500;
       if(pausing&&receiptTimeout===0)throw Error('content_timeout');
       record.dispatched=true;
@@ -1297,7 +1338,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     (async()=>{
       if(!autoSession)return automaticStatus();
       if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
-      if(message.type==='AUTO_ARM'){revokeSettlementAuthority();await autoSession.arm(message.limits);}
+      if(message.type==='AUTO_ARM'){
+        await ratingsFenceBoot;
+        if(ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
+        revokeSettlementAuthority();await autoSession.arm(message.limits);
+      }
       else if(!['armed','submitting'].includes(autoSession.status().state)
         &&(Date.now()-automaticReadAt>=1000||Date.now()<automaticReadAt))await automaticContext(true);
       return automaticStatus();

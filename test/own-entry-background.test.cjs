@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,realWorkflow=false,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0}={}){
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0}={}){
   let now=T+offset,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],title=offset?'BTC 15 min · 6:45–7:00 PM EST':'BTC 15 min · 6:30–6:45 PM EST';
   const start=offset?'6:45':'6:30',end=offset?'7:00':'6:45';
@@ -44,6 +44,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
       if(message.executionBook)book=message.executionBook;
       if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
         if(pauseUnknown)return {status:{kind:'UNKNOWN',reason:'pause_unconfirmed'},order:{kind:'UNKNOWN',reason:'pause_unconfirmed'}};
+        if(pauseOrder!==undefined)return {status:{kind:'OFF',reason:'user_pause',generation:1},order:pauseOrder};
         return {...nativeReply(),status:{kind:'OFF',reason:'user_pause',generation:1}};}
       if(message.event==='PREPARE')await controller.prepare(message.proposal,tab);
       const submitted=message.event==='COMMIT'?await controller.submit(message.reviewId,tab,message.ownPermit,message.commandId):null;
@@ -56,7 +57,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
     async stop(){workflowState='stopped';options.automatic.disarm('user_stopped');await options.pauseActions();return status();},check(){return workflowState==='running'?null:'workflow_not_running';},reserve(){return workflowState==='running'?null:'workflow_not_running';},
     releaseReview(){},async observePrivate(){},waitingForNextCycle(){return false;},cycleStatus(){return null;},publicStatus:status};}};
   const context=vm.createContext({chrome,Date:Clock,crypto:require('node:crypto').webcrypto,console,AbortController,AbortSignal,setTimeout,clearTimeout,
-    OwnOrders,OwnOrderReceipt,OwnExecution,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,WorkflowSession:realWorkflow?require('../extension/workflow-session.js'):WorkflowSession,TextEncoder,
+    OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,WorkflowSession:realWorkflow?require('../extension/workflow-session.js'):WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
       if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
@@ -66,7 +67,11 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
         provider.analysisSession.limit=provider.settings.roundLimit;provider.analysisSession.deadline=provider.settings.roundLimit?iso(Date.parse(terms.window.start)+provider.settings.roundLimit*900000):null;
         return new Response(JSON.stringify(provider));}
       if(url.endsWith('/provider/control')||url.endsWith('/safety/issue')){
-        if(realWorkflow&&url.endsWith('/provider/control')&&JSON.parse(options.body).action==='stop')Object.assign(provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+        if(realWorkflow&&url.endsWith('/provider/control')){
+          const control=JSON.parse(options.body);
+          if(control.action==='stop')Object.assign(provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+          if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
+        }
         return new Response(JSON.stringify(provider));}
       throw Error('Unexpected synthetic route '+url);
     }});
@@ -92,6 +97,70 @@ test('Manual BUY persists and reads back own reservation before one native dispa
   assert.equal(result.executionBook.currentRound.ownPosition.state,'held');assert.equal(result.snapshot.position.state,'unknown');
   assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'FILLED');
   await f.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(f.clicks(),1);
+});
+
+test('a prior Manual ratings hold survives a missing owned-order module on restart',async()=>{
+  const f=fixture({executionModule:null,initialState:{manualRatingsOrderHold:true}});
+  for(const mode of ['manual','auto']){
+    const result=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+    assert.equal(result.reason,'own_ledger_unavailable');
+  }
+  assert.equal(f.publicRequests.length,0);assert.equal(f.clicks(),0);
+});
+
+test('explicit Manual ratings preserve a held app journal and block all trading, including after a worker restart',async()=>{
+  const prior=fixture({lostReply:true});await prior.ready();const reviewId=await prior.prepare();
+  assert.equal((await prior.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'UNKNOWN');
+  const saved=structuredClone(prior.state),journal=JSON.stringify(saved.appOwnedEntryJournal);
+  for(const cycleLimit of [5,0]){
+    const f=fixture({realWorkflow:true,initialState:saved});
+    f.provider.safety={state:'paused',ready:false,incidentId:'old-submit',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']};
+    f.provider.running=false;
+    const options={type:'WORKFLOW_START',mode:'manual',cycleLimit,requireStopped:true,limits:{...limits,roundLimit:cycleLimit}};
+    assert.equal((await f.call({...options,mode:'auto'})).reason,'execution_uncertain');
+    const started=await f.call(options);
+    assert.equal(started.state,'running',JSON.stringify(started));assert.equal(started.purpose,'ratings_only');
+    assert.equal(started.cycleLimit,cycleLimit);assert.equal(started.remainingCycles,cycleLimit||null);
+    assert.equal(started.deadline,cycleLimit?iso(Date.parse(f.state.observation.window.start)+cycleLimit*900000):null);
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'running');assert.equal(f.provider.safety.ready,false);
+    assert.equal(JSON.stringify(f.state.appOwnedEntryJournal),journal);
+    const cold=fixture({realWorkflow:true,initialState:f.state});
+    assert.equal((await cold.call({type:'WORKFLOW_STATUS'})).state,'stopped');assert.equal(cold.provider.purpose,undefined);
+    for(const worker of [f,cold]){
+      for(const event of ['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT']){
+        const reply=await worker.call({type:'privateTicket',event});assert.equal(reply.order.reason,'own_submission_unresolved');
+      }
+      assert.equal((await worker.call({type:'AUTO_ARM',limits})).canArm,false);
+      assert.ok((await worker.call({type:'privateTicket',event:'READ'})).snapshot);
+      assert.equal(worker.events.some(e=>['ARM','UPDATE','PREPARE','COMMIT','PREPARE_CANCEL'].includes(e.event)),false);
+      assert.equal(worker.clicks(),0);
+    }
+    assert.equal((await f.call({type:'WORKFLOW_STOP'})).state,'stopped');
+    assert.equal(JSON.stringify(f.state.appOwnedEntryJournal),journal);
+  }
+});
+
+test('Manual ratings require a contained native controller and an app-owned unknown, and never certify an aggregate uncertain Stop',async()=>{
+  const prior=fixture({lostReply:true});await prior.ready();
+  const reviewId=await prior.prepare();await prior.call({type:'privateTicket',event:'COMMIT',reviewId});
+  const options={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,requireStopped:true,limits};
+  for(const [order,shouldStart] of [[null,false],[{kind:'SUBMITTING',reason:'user_pause',paused:true},false],
+    [{kind:'UNKNOWN',reason:'timeout',paused:true},false],[{kind:'UNKNOWN',reason:'user_pause',paused:false},false],
+    [{kind:'UNKNOWN',reason:'user_pause',paused:true},true]]){
+    const f=fixture({realWorkflow:true,initialState:prior.state,pauseOrder:order});
+    f.provider.running=false;f.provider.safety={state:'paused',ready:false,incidentId:'inc',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']};
+    const r=await f.call(options);assert.equal(r.state==='running',shouldStart);
+    assert.equal(f.provider.purpose,shouldStart?'ratings_only':undefined);
+    if(shouldStart){
+      const stopped=await f.call({type:'WORKFLOW_STOP'});
+      assert.equal(stopped.stopPending,true);assert.equal(stopped.reason,'stop_unconfirmed');
+      assert.equal((await f.call(options)).stopPending,true);assert.equal(f.provider.running,false);
+    }
+  }
+  const normal=fixture({realWorkflow:true});await normal.ready();
+  assert.equal(normal.provider.purpose,undefined);
+  const injected=await normal.call({...options,purpose:'ratings_only',mode:'auto'});
+  assert.notEqual(injected.purpose,'ratings_only');assert.equal(normal.provider.purpose,undefined);
 });
 test('Auto BUY shares actual background durable boundary with the raw broker book still UNKNOWN',async()=>{
   const f=fixture();await f.ready('auto');await vm.runInContext('autoSession.tick()',f.context);

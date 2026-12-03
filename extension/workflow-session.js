@@ -29,6 +29,7 @@
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false,startBlocker=null;
+    let ratingsOnly=false,ratingsBinding=null;
     let recoveryPending=false;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null;
     let planningCosts=null;
@@ -61,6 +62,7 @@
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
       if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
+      ...(ratingsOnly?{purpose:'ratings_only',ratingsBinding:ratingsBinding&&{...ratingsBinding}}:{}),
       deadline:deadline===null?null:new Date(deadline).toISOString(),limits:clone(limits),spentCents,automatic:automatic.status(),
       ...(publishedDiagnostic?{diagnostic:clone(publishedDiagnostic.value)}:{})};}
     function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
@@ -164,11 +166,18 @@
     }
     function accept(provider,origin=null){
       const reject=why=>{if(origin)failDiagnostic(origin,'session_validation',why);void stop('paused',why,origin);return false;};
-      acquisitionWaiting=provider?.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId
-        ||provider?.analysisResumePending===true||provider?.forecastRefreshPending===true;
       const session=provider?.analysisSession;
       if(transportProof!==null&&transport(provider?.safety)!==transportProof||readRecovery&&transportProof===null)return reject('session_changed');
       if(session?.phase==='completed'&&session.anchorStart===anchor&&deadline!==null&&now()>=deadline){void stop('completed','countdown_complete');return false;}
+      const boundary=ratingsOnly&&provider?.running===true&&provider.state==='waiting_for_current_data'
+        &&provider.lastForecast===null&&provider.safety?.ratingsOnlyReady===false&&provider.safety.ratingsOnlyMarket?.boundary===true;
+      if(ratingsOnly!==(provider?.purpose==='ratings_only'))return reject('session_changed');
+      if(ratingsOnly&&(!ratingsBinding||provider.safety?.state!=='paused'||provider.safety.ready!==false
+        ||provider.safety.ratingsOnlyReady!==true&&!boundary
+        ||provider.safety.incidentId!==ratingsBinding.ratingsIncidentId
+        ||provider.safety.observerGeneration!==ratingsBinding.observerGeneration))return reject('session_changed');
+      acquisitionWaiting=boundary||provider?.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId
+        ||provider?.analysisResumePending===true||provider?.forecastRefreshPending===true;
       if(!provider?.running&&!provider?.analysisResumePending){
         if(origin)failDiagnostic(origin,'provider_start',provider?.state==='not_connected'?'provider_not_connected':provider?.state==='safety_paused'?'provider_safety_paused':'provider_not_running');
         void stop('paused',provider?.state==='not_connected'?'jev_not_connected':'jev_paused',origin);return false;}
@@ -184,14 +193,16 @@
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
-    function start(options){
+    function start(options,requestedPurpose=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
       // The panel's Start button only starts a stopped run; switching an active run needs Stop first (#28).
-      if(options?.requireStopped===true&&(state==='running'||state==='starting'))return Promise.resolve({...status(),reason:'run_already_active'});
+      if((options?.requireStopped===true||ratingsOnly)&&active(state))return Promise.resolve({...status(),reason:'run_already_active'});
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
+      ratingsOnly=requestedPurpose==='ratings_only'&&options.mode==='manual';
+      ratingsBinding=null;
       const record=activeDiagnostic=newDiagnostic('start');let stage='observations';
       const stageAt=value=>{stage=value;};
       const startStop=(why,code)=>{failDiagnostic(record,stage,code);return stop('paused',why,record);};
@@ -203,7 +214,7 @@
       const task=(async()=>{
         try{
           if(ensureObservations)await ensureObservations(valid);if(!valid())return status();
-          stageAt('native_pause');if(await pauseActions()!==true)throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:'native_pause_unconfirmed'});if(!valid())return status();
+          stageAt('native_pause');if(await pauseActions(ratingsOnly?'ratings_only':null)!==true)throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:'native_pause_unconfirmed'});if(!valid())return status();
           stageAt('provider_read');
           const before=await readProvider();if(!valid())return status();
           stageAt('provider_configure');
@@ -214,17 +225,20 @@
             if(!startSent){
               if(provider.configured===false||provider.state==='not_connected'){stageAt('provider_start');return startStop('jev_not_connected','provider_not_connected');}
               const safety=provider.safety;
-              if(provider.configured===true&&(safety?.ready===true||safety?.resumeAvailable===true)
-                &&!safety.reasons?.includes('execution_uncertain')){
+              if(ratingsOnly&&safety?.ratingsOnlyReady===true&&typeof safety.incidentId==='string'&&safety.incidentId
+                &&typeof safety.observerGeneration==='string'&&safety.observerGeneration)
+                ratingsBinding={ratingsIncidentId:safety.incidentId,observerGeneration:safety.observerGeneration};
+              const canStart=ratingsOnly?ratingsBinding!==null:(safety?.ready===true||safety?.resumeAvailable===true)&&!safety.reasons?.includes('execution_uncertain');
+              if(provider.configured===true&&canStart){
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
-                  ...(safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{})});
+                  ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{})});
                 if(!valid())return status();
               }else reason='startup_waiting_for_sources';
             }
             if(startSent){
               if(provider.running!==true){accept(provider,record);return status();}
               const accepted=accept(provider,record);if(!valid())return status();
-              if(accepted&&provider.safety?.ready===true){
+              if(accepted&&(ratingsOnly||provider.safety?.ready===true)){
                 if(mode!=='auto'||provider.estimateValidity?.forecastCurrent===true){
                   if(mode==='auto'){
                     stageAt('automatic_arm');
@@ -254,6 +268,10 @@
         const before=now(),provider=await readProvider();if(token!==generation)return status();
         if(now()<before){return stop('paused','clock_changed');}if(now()-before>=3000)throw Error('stale_status');
         if(!accept(provider))return status();
+        if(ratingsOnly){
+          recoveryPending=acquisitionWaiting;state=recoveryPending?'paused':'running';reason=recoveryPending?'source_recovery_wait':null;
+          return status();
+        }
         const auto=automatic.status();
         if(provider.safety?.incidentId&&provider.safety.dataRecoveryEligible!==true)return stop('paused','source_or_safety_paused');
         if(mode==='auto'&&auto.state==='completed'&&auto.reason==='spending_limit_reached')return stop('completed','spending_limit_reached');
@@ -266,6 +284,7 @@
           :provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
         return status();
       }catch{if(token===generation){
+        if(ratingsOnly)return stop('paused','workflow_status_unavailable');
         automatic.pauseRecovery?.();const auto=automatic.status();
         if(mode==='auto'&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
         state='paused';recoveryPending=true;readRecovery=true;reason='workflow_status_unavailable';
@@ -273,6 +292,7 @@
       refreshTask=task;task.finally(()=>{if(refreshTask===task)refreshTask=null;});return task;
     }
     function check(proposal){
+      if(ratingsOnly)return 'own_submission_unresolved';
       expire();if(!started)return null;
       if(state!=='running')return state==='completed'?reason==='spending_limit_reached'?reason:'countdown_complete':'workflow_not_running';
       if(acquisitionWaiting)return 'source_recovery_wait';
@@ -330,7 +350,7 @@
       undo(record,Number.isSafeInteger(filled)&&filled>=0&&filled<=record.quantity?filled:null);
     }
     async function observePrivate(snapshot,roundEnd,order,observation,{allowBudgetComplete=true}={}){
-      if(state!=='running')return;
+      if(state!=='running'||ratingsOnly)return;
       settleReservation(order);
       if(snapshot?.orders?.state!=='known')return;
       const key=snapshot.binding?.roundKey;if(typeof key!=='string')return;

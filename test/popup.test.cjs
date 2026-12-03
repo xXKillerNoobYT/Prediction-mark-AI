@@ -519,6 +519,59 @@ async function compactMirror(side='YES'){
   return {fixture,snapshot,book,provider,workflow,controls,initialControls,attempts,reads,views,sidebar,compact,open,tick,setPauseReady(value){pauseReady=value;}};
 }
 
+test('Manual ratings show both fresh public entry values with buying locked in the sidebar and compact view',async()=>{
+  const fixture=candidateFixture('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:0,remainingCycles:null,
+    deadline:null,stopPending:false,recoveryPending:false};
+  const current=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const ratingsOnlyMarket={roundKey:current.roundKey,start:current.window.start,end:current.window.end,boundary:false};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:0,deadline:null},
+    safety:{state:'paused',ready:false,ratingsOnlyReady:true,ratingsOnlyMarket,incidentId:ratingsBinding.ratingsIncidentId,observerGeneration:'fixture'}};
+  const options={...fixture,proposals:true,providerStatus,workflowStatus};
+  const sidebar=await harness({...options,panel:true});await sidebar.click('openCompact');
+  const floating=await harness({...options,pageUrl:sidebar.windowCreates[0].url});
+  for(const f of [sidebar,floating]){
+    f.render();await f.flush();f.render();await f.flush();
+    assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+    assert.equal(f.elements.get('noActionStrength').textContent,'1');
+    assert.match(f.elements.get('yesFillState').textContent,/\+15\.00¢ per contract/);
+    assert.match(f.elements.get('noFillState').textContent,/-28\.00¢ per contract/);
+    for(const side of ['yes','no']){
+      assert.match(f.elements.get(side+'FillState').textContent,/Buying is locked/);
+      assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+      await f.click(side+'SelectBUY');
+    }
+    assert.equal(f.panelMessages.some(m=>['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
+    f.updateProvider({safety:{...providerStatus.safety,observerGeneration:'replacement'}});
+    f.render();await f.flush();f.render();await f.flush();
+    for(const side of ['yes','no'])assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
+  }
+});
+
+test('Manual ratings withdraw both scores when any known same-quarter exchange contract differs',async()=>{
+  const fixture=candidateFixture('YES'),o=fixture.state.observation,current=PublicRecords.sanitizeObservation(o);
+  const idA='22222222-2222-4222-8222-222222222222',idB='33333333-3333-4333-8333-333333333333';
+  const view=await harness({...fixture,panel:true,proposals:true,workflowStatus:{mode:'manual',state:'running',purpose:'ratings_only',
+    ratingsBinding:{ratingsIncidentId:'old-submit',observerGeneration:'fixture'},cycleLimit:0,deadline:null,stopPending:false,recoveryPending:false}});
+  const evidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',symbol:'KXBTC15M-SYNTHETIC',
+    sourceUrl:o.sourceUrl,roundKey:current.roundKey,sourceUpdatedAt:o.observedAt,receivedAt:o.observedAt,validatedAt:o.observedAt,
+    metadataReceivedAt:o.observedAt,identityVerifiedAt:o.observedAt};
+  for(const [quote,forecast,bound,retained,expected] of [[idA,idA,idA,idA,true],[idA,idB,null,null,false],[idB,null,idA,null,false],
+    [null,idB,idA,null,false],[null,idB,null,idA,false],[idB,null,null,idA,false],[null,idA,idA,idA,true],[null,null,idA,idA,true]]){
+    await view.setStorage({observation:{...o,pairs:o.pairs.map(pair=>quote?
+      {...pair,provenance:'companion-public-book',observedAt:o.observedAt,quoteEvidence:{...evidence,instrumentId:quote}}:pair)}});
+    view.updateProvider({...fixture.providerStatus,purpose:'ratings_only',ratingsOnlyInstrumentId:retained,analysisSession:{phase:'active',limit:0,deadline:null},
+      lastForecast:{...fixture.providerStatus.lastForecast,inputObservation:{...fixture.providerStatus.lastForecast.inputObservation,exchangeContractId:forecast}},
+      safety:{state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'fixture',ratingsOnlyMarket:{
+        roundKey:current.roundKey,start:current.window.start,end:current.window.end,boundary:false,exchangeContractId:bound}}});
+    view.render();await view.flush();view.render();await view.flush();
+    for(const side of ['yes','no']){
+      assert.equal(view.elements.get(side+'ActionStrength').textContent!=='—',expected,JSON.stringify({quote,forecast,bound,side}));
+      assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+    }
+  }
+});
+
 test('B2 both views receive backend-only forecasts and a valid current forecast survives the next request',async()=>{
   const s=await compactMirror(),{sidebar,compact}=s;await s.tick(sidebar,compact);
   for(const view of [sidebar,compact]){assert.equal(view.elements.get('yesSelectBUY').disabled,false);assert.match(view.elements.get('forecastDetails').textContent,/advisory strength 8\/10/);}
