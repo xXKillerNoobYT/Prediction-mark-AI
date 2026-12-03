@@ -514,7 +514,13 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
   const reply=value=>replySafely(sendResponse,value);
   if(!contextAlive){reply({status:'context_invalidated'});return false;}
   if(message.type==='observerStartupStatus'){
-    reply({status:'ready',role:location.pathname==='/crypto/BTC'?'spot':'event'});return false;
+    const sourceUrl=location.origin+location.pathname,role=location.pathname==='/crypto/BTC'?'spot':'event',roleKey=role==='spot'?'spotTabId':'eventTabId';
+    chrome.storage.local.get(['enabled',roleKey,'collectorCommandId']).then(state=>{
+      if(contextAlive&&sourceUrl===location.origin+location.pathname&&state.enabled===true&&state[roleKey]===message.tabId
+        &&Number.isSafeInteger(message.collectorCommandId)&&message.collectorCommandId===state.collectorCommandId){
+        reply({status:'ready',role,sourceUrl,collectorCommandId:state.collectorCommandId});
+      }else reply({status:'inactive'});
+    },()=>reply({status:'unavailable'}));return true;
   }
   if(message.type==='catchUp'){
     lastCycleAt=-Infinity;

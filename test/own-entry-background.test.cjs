@@ -38,7 +38,9 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
-    tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){events.push(structuredClone(message));
+    tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
+      if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
+      events.push(structuredClone(message));
       if(message.executionBook)book=message.executionBook;
       if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
         if(pauseUnknown)return {status:{kind:'UNKNOWN',reason:'pause_unconfirmed'},order:{kind:'UNKNOWN',reason:'pause_unconfirmed'}};
@@ -213,6 +215,39 @@ test('a late ledger read cannot resume a timed-out Manual Start',async()=>{
   resume();await new Promise(setImmediate);
   assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);assert.equal(f.writes.length,0);
 });
+for(const next of ['none','stop','new_start'])test('R1 delayed beginRun save loses only its expired admission, successor='+next,async()=>{
+  let release,expire;
+  const f=fixture({realWorkflow:true,beforeWrite:count=>count===2?new Promise(resolve=>{release=resolve;}):null});
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  f.context.setTimeout=(callback,ms)=>{if(ms===5000){expire=callback;return 0;}return setTimeout(callback,ms);};
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits};
+  const first=f.call(start);
+  for(let n=0;n<30&&!release;n++)await new Promise(setImmediate);
+  assert.equal(typeof release,'function');expire();assert.equal((await first).reason,'own_ledger_unavailable');
+  const later=next==='new_start'?f.call(start):next==='stop'?f.call({type:'WORKFLOW_STOP'}):null;
+  await new Promise(setImmediate);release();if(later)await later;
+  const book=await f.call({type:'OWN_POOL_STATUS'}),runs=f.state.appOwnedEntryJournal.ledger.runs;
+  assert.notEqual(runs[0].closedAt,null);assert.equal(runs.length,next==='new_start'?2:1);
+  assert.equal(book.activeRun?.runId??null,next==='new_start'?runs[1].runId:null);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,next==='new_start'?1:0);
+  assert.equal(f.clicks(),0);assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,[]);
+});
+test('R1 discarding a failed startup preserves previous orders, fees and a newer active run',async()=>{
+  const f=fixture({nativeStatus:'PENDING'});await f.ready();const reviewId=await f.prepare();
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId});await f.call({type:'WORKFLOW_STOP'});
+  await f.call({type:'OWN_POOL_STATUS'});
+  const prior=journalState(f),previous=structuredClone(prior.appOwnedEntryJournal.ledger.attempts);
+  assert.equal(previous[0].state,'PENDING');
+  const next=fixture({initialState:prior,offset:900000});
+  await next.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});
+  const oldRunId=previous[0].runId,before=await next.call({type:'OWN_POOL_STATUS'});
+  assert.ok(before.activeRun);assert.notEqual(before.activeRun.runId,oldRunId);
+  next.context.oldRunId=oldRunId;
+  await vm.runInContext('ownExecution.discardProvisionalRun(oldRunId)',next.context);
+  const after=await next.call({type:'OWN_POOL_STATUS'});
+  assert.deepEqual(after,before);assert.deepEqual(next.state.appOwnedEntryJournal.ledger.attempts,previous);assert.equal(next.clicks(),0);
+});
+
 test('actual public publication and export discard private journal, order and declared-budget canaries',async()=>{
   const f=fixture();await f.ready();const id=await f.prepare();await f.call({type:'privateTicket',event:'COMMIT',reviewId:id});
   const marker='PRIVATE-POOL-CANARY',injected={...f.state.observation,privateJournal:f.state.appOwnedEntryJournal,brokerOrderId:'own-broker-1',workingBudget:marker};

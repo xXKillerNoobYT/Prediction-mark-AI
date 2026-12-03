@@ -86,7 +86,7 @@ function startPanelWorkflow(message){
     return pendingWorkflowStart.task;
   }
   if(initial.state==='running'||initial.state==='starting'||initial.recoveryPending)return workflow.start(message);
-  const attempt={message,stopped:false},valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
+  const attempt={message,stopped:false,provisionalRunId:null},valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
   pendingWorkflowStart=attempt;
   const start=async()=>{
     if(!companionReady()){
@@ -104,16 +104,22 @@ function startPanelWorkflow(message){
       return current.stopPending?{...current,observations:'active'}:{status:'prior_stop',observations:'active'};
     }
     let admission;
-    try{admission=await messageDeadline(prepareOwnedWorkflow(message,valid),5000);}
+    try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,valid),5000);}
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
     const result=admission||await workflow.start(message);
+    if(!admission&&valid()&&result.state==='running')attempt.provisionalRunId=null;
     return valid()?{...result,observations:'active'}:workflow.status();
   };
-  attempt.task=start().finally(()=>{if(pendingWorkflowStart===attempt)pendingWorkflowStart=null;});
+  attempt.task=start().finally(()=>{
+    // Queue retirement behind the original journal write and before a subsequent Start can enroll.
+    if(attempt.provisionalRunId)void ownExecution.discardProvisionalRun(attempt.provisionalRunId).catch(()=>{});
+    if(pendingWorkflowStart===attempt)pendingWorkflowStart=null;
+  });
   return attempt.task;
 }
-async function prepareOwnedWorkflow(message,valid){
+async function prepareOwnedWorkflow(attempt,valid){
+  const message=attempt.message;
   const status=workflow.status();
   if(status.stopPending||status.recoveryPending)return status;
   if(!ownExecution)return;
@@ -126,7 +132,8 @@ async function prepareOwnedWorkflow(message,valid){
     if(!current())return workflow.status();
     if(book.activeRun)await ownExecution.stopRun({runId:book.activeRun.runId});
     if(!current())return workflow.status();
-    await ownExecution.beginRun({runId:'run-'+crypto.randomUUID(),mode:message.mode,maxSpendCents:message.limits.maxSpendCents,
+    attempt.provisionalRunId='run-'+crypto.randomUUID();
+    await ownExecution.beginRun({runId:attempt.provisionalRunId,mode:message.mode,maxSpendCents:message.limits.maxSpendCents,
       maxContractsPerCycle:message.limits.maxContractsPerCycle,maxPriceCents:message.limits.maxPriceCents,quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing)});
     if(!current())return workflow.status();
   }catch(error){const reason=['own_submission_unresolved','legacy_own_submission_unresolved'].includes(error.message)?'execution_uncertain'
@@ -375,7 +382,6 @@ async function pauseWorkflowActions(){
 async function ensureWorkflowObservations(valid){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
   if(!valid())return;
-  const created=[];
   function matches(tab,kind,url){
     if(!roleUrl(kind,tab?.url))return false;
     const path=tab.url.split('?')[0];
@@ -387,33 +393,45 @@ async function ensureWorkflowObservations(valid){
     if(matches(tab,kind,url))return id;
     const tabs=await chrome.tabs.query({url:'https://robinhood.com/*'});if(!valid())return null;
     const found=tabs.find(tab=>matches(tab,kind,url));if(found)return found.id;
-    const opened=await chrome.tabs.create({url,active:false});created.push({id:opened.id,kind});return opened.id;
+    return (await chrome.tabs.create({url,active:false})).id;
   }
-  const eventTabId=await ensure(current.eventTabId,'event','https://robinhood.com/prediction-markets');if(!valid())return;
-  const spotTabId=await ensure(current.spotTabId,'spot','https://robinhood.com/crypto/BTC');if(!valid())return;
-  if(!collectorNeedsActivation&&current.collectorActivationPending==null&&current.enabled===true&&current.eventTabId===eventTabId&&current.spotTabId===spotTabId&&Number.isSafeInteger(current.collectorCommandId)&&current.collectorCommandId>0){
-    connectObserver();return;
+  const eventUrl='https://robinhood.com/prediction-markets',spotUrl='https://robinhood.com/crypto/BTC';
+  const eventTabId=await ensure(current.eventTabId,'event',eventUrl);if(!valid())return;
+  const spotTabId=await ensure(current.spotTabId,'spot',spotUrl);if(!valid())return;
+  const roles=[{id:eventTabId,kind:'event',url:eventUrl},{id:spotTabId,kind:'spot',url:spotUrl}];
+  let commandId=current.collectorCommandId;
+  const reuse=!collectorNeedsActivation&&current.collectorActivationPending==null&&current.enabled===true&&current.eventTabId===eventTabId
+    &&current.spotTabId===spotTabId&&Number.isSafeInteger(commandId)&&commandId>0;
+  const changed=()=>Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
+  const bound=state=>state.collectorCommandId===commandId&&state.eventTabId===eventTabId&&state.spotTabId===spotTabId;
+  if(!reuse){
+    const before=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
+    if(['enabled','eventTabId','spotTabId','collectorCommandId'].some(key=>before[key]!==current[key]))throw changed();
+    commandId=Math.max(Date.now(),current.collectorCommandId||0)+1;
+    await chrome.storage.local.set({eventTabId,spotTabId,collectorCommandId:commandId,collectorActivationPending:commandId,collectorReadyCommandId:null,observationBinding:null});if(!valid())return;
+    const result=await workflowPost('/collector',{active:true,commandId});if(!valid())return;
+    if(result?.status!=='waiting')throw Object.assign(Error('collector_not_confirmed'),{workflowCode:'collector_not_confirmed'});
+    const latest=await chrome.storage.local.get(['collectorCommandId','eventTabId','spotTabId']);if(!valid())return;
+    if(!bound(latest))throw changed();
+    await chrome.storage.local.set({enabled:true,collectorStatus:'waiting',collectorActivationPending:null});if(!valid())return;
+    collectorNeedsActivation=false;
   }
-  const before=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
-  if(['enabled','eventTabId','spotTabId','collectorCommandId'].some(key=>before[key]!==current[key]))throw Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
-  const id=Math.max(Date.now(),current.collectorCommandId||0)+1;
-  await chrome.storage.local.set({eventTabId,spotTabId,collectorCommandId:id,collectorActivationPending:id,collectorReadyCommandId:null,observationBinding:null});if(!valid())return;
-  const result=await workflowPost('/collector',{active:true,commandId:id});if(!valid())return;
-  if(result?.status!=='waiting')throw Object.assign(Error('collector_not_confirmed'),{workflowCode:'collector_not_confirmed'});
-  const latest=await chrome.storage.local.get(['collectorCommandId','eventTabId','spotTabId']);if(!valid())return;
-  if(latest.collectorCommandId!==id||latest.eventTabId!==eventTabId||latest.spotTabId!==spotTabId)throw Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
-  await chrome.storage.local.set({enabled:true,collectorStatus:'waiting',collectorActivationPending:null});if(!valid())return;
-  collectorNeedsActivation=false;
   connectObserver();
-  // tabs.create resolves before the document-idle content script can acknowledge native Pause.
-  await Promise.all(created.map(async({id,kind})=>{
-    for(let n=0;n<35&&valid();n++){
-      const reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus'},{frameId:0}).catch(()=>null);
-      if(reply?.status==='ready'&&reply.role===kind)return;
-      if(valid())await new Promise(resolve=>setTimeout(resolve,200));
-    }
-    if(valid())throw Object.assign(Error('observer_document_unavailable'),{workflowCode:'observer_document_unavailable'});
-  }));
+  // A reused tab can navigate or still be loading its document-idle receiver.
+  for(let n=0;n<35&&valid();n++){
+    const ready=await Promise.all(roles.map(async({id,kind,url})=>{
+      const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(()=>null);
+      const tab=await collectorTab(id);
+      return reply?.status==='ready'&&reply.role===kind&&reply.collectorCommandId===commandId
+        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version}:null;
+    }));
+    if(!valid())return;
+    const latest=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
+    if(latest.enabled!==true||!bound(latest))throw changed();
+    if(ready.every((value,index)=>value&&value.version===tabNavigationVersions.get(roles[index].id)))return;
+    await new Promise(resolve=>setTimeout(resolve,200));
+  }
+  if(valid())throw Object.assign(Error('observer_document_unavailable'),{workflowCode:'observer_document_unavailable'});
 }
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),

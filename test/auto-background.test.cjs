@@ -53,6 +53,10 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       }
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
+  const sendTabMessage=chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
+    ?{status:'ready',role:id===2?'spot':'event',sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
+    :sendTabMessage(id,message,...args);
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
   const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
@@ -166,7 +170,7 @@ async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush
 async function pauseReadRig(){
   let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];
   const clock={setTimeout(fn,ms){const id=++serial;timers.set(id,{fn,at:elapsed+Math.max(0,ms)});return id;},clearTimeout:id=>timers.delete(id)};
-  const r=autoThree({timers:clock}),env={enabled:true,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
+  const r=autoThree({timers:clock}),env={enabled:true,eventTabId:1,spotTabId:2,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
     strengthThreshold:7,jevRunning:false,orderSizing:{},safetyState:'healthy'};
   const snapshot={...r.account,ticket:{verified:false,stage:'ENTRY',quantity:null,limitCents:null}};
   class Clock extends Date{constructor(...args){super(...(args.length?args:[T+elapsed]));}static now(){return T+elapsed;}}
@@ -189,11 +193,20 @@ async function pauseReadRig(){
   });
   await relayFlush();
   return {r,trace,get blockedLookups(){return blockedLookups;},get blockedStorage(){return blockedStorage;},holdLookup:gate=>lookupGates.push(gate),holdStorage:gate=>storageGates.push(gate),
+    receiverReady:message=>new Promise(resolve=>listener({type:'observerStartupStatus',...message},{id:'owned'},resolve)),
     holdAck:gate=>ackGates.push(gate),holdReads:value=>holdReads=value,cancelReply:value=>cancelReply=value,
     releaseReads(){holdReads=false;for(const resolve of readGates.splice(0))resolve(structuredClone(env));},
     async advance(ms){elapsed+=ms;r.advance(ms);for(const [id,timer]of [...timers])if(timer.at<=elapsed){timers.delete(id);timer.fn();}await relayFlush();},
     request:event=>r.privateRequest({event,expiresAt:T+elapsed+2000}),start:mode=>r.invoke({...runOptions(r),mode})};
 }
+
+test('R1 actual document receiver verifies stored role and collector generation',async()=>{
+  const x=await pauseReadRig();
+  const ready=await x.receiverReady({tabId:1,collectorCommandId:1});
+  assert.equal(ready.status,'ready');assert.equal(ready.role,'event');assert.equal(ready.sourceUrl,'https://robinhood.com/events/synthetic');assert.equal(ready.collectorCommandId,1);
+  for(const request of [{tabId:2,collectorCommandId:1},{tabId:1,collectorCommandId:2}])assert.equal((await x.receiverReady(request)).status,'inactive');
+  assert.equal(x.trace.length,0);
+});
 
 test('S3 relay later passive READ cannot overtake startup PAUSE at the actual tab lookup',async()=>{
   for(const mode of ['manual','auto']){
@@ -746,7 +759,7 @@ for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
       await r.tabs.get(id);
       if(msg.type==='observerStartupStatus'){
         if(!ready.has(id)){ready.add(id);throw Error('Receiving end does not exist');}
-        return {status:'ready',role:id===101?'event':'spot'};
+        return {status:'ready',role:id===101?'event':'spot',sourceUrl:live.get(id).url,collectorCommandId:r.state.collectorCommandId};
       }
       assert.ok(ready.has(id),'the native receiver must be installed before Pause');return send(id,msg);
     };
@@ -784,6 +797,44 @@ test('public setup rejects a conflicting selection, preserves open tabs and repo
   const result=await first;assert.equal(result.status,'observations_not_ready');assert.equal(result.reason,'collector_not_confirmed');
   assert.equal(r.state.enabled,false);assert.equal(r.status().state,'disarmed');
   assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+
+for(const enabled of [true,false])test('R1 Start waits for loading reused tabs before native Pause, enabled='+enabled,async()=>{
+  const r=rig({workflowWrites:true});r.state.enabled=enabled;
+  const send=r.tabs.sendMessage,ready=new Set(),seen=new Set();
+  r.tabs.create=()=>assert.fail('reused tabs must stay in place');
+  r.tabs.sendMessage=async(id,message,...args)=>{
+    if(message.type==='observerStartupStatus'){
+      if(!seen.has(id)){seen.add(id);throw Error('Receiving end does not exist');}
+      ready.add(id);
+    }else if(message.event==='PAUSE'&&ready.size!==2)throw Error('Receiving end does not exist');
+    return send(id,message,...args);
+  };
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.state,'running');assert.deepEqual([...ready].sort(),[1,2]);
+  assert.equal(r.events.filter(m=>m.event==='PAUSE').length,1);assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+});
+
+for(const change of ['role','url','generation','stale_receiver','stop'])test('R1 observer handshake rejects '+change+' before workflow admission',async()=>{
+  const r=rig({workflowWrites:true,timers:{setTimeout:(fn,ms)=>setTimeout(fn,ms===200?0:ms),clearTimeout}});
+  const send=r.tabs.sendMessage,gate=relayGate();let entered=false;
+  r.tabs.sendMessage=async(id,msg,...args)=>{
+    const value=await send(id,msg,...args);
+    if(id!==1||msg.type!=='observerStartupStatus')return value;
+    entered=true;
+    if(change==='stop')await gate.promise;
+    if(change==='generation')r.state.collectorCommandId++;
+    if(change==='role')return {...value,role:'spot'};
+    if(change==='url')return {...value,sourceUrl:'https://robinhood.com/events/unrelated'};
+    if(change==='stale_receiver')return {...value,collectorCommandId:r.state.collectorCommandId-1};
+    return value;
+  };
+  const pending=r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  if(change==='stop'){await relayUntil(()=>entered);await r.invoke({type:'WORKFLOW_STOP'});gate.resolve();}
+  const result=await pending;
+  if(change==='stop')assert.equal(result.state,'stopped');
+  else assert.equal(result.reason,change==='generation'?'collector_changed':'observer_document_unavailable');
+  assert.equal(r.writes.some(w=>w.body.action==='start'),false);assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
 });
 
 test('a new worker retries unconfirmed collector activation even with enabled and valid tab IDs',async()=>{
