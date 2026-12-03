@@ -4,6 +4,7 @@
   const A=typeof module!=='undefined'?require('./auto-policy.js'):root.AutoPolicy;
   const active=new Set(['SUBMITTING','PENDING','PARTIALLY_FILLED','UNKNOWN']);
   const terminal=new Set(['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']);
+  const unresolvedAppEntry=new Set(['RESERVED','DISPATCHED','UNKNOWN']);
   const identity=value=>JSON.stringify([value?.tabId,value?.documentId,value?.collectorCommandId,value?.roundKey,value?.sourceUrl,value?.contractFingerprint]);
   const capacity=s=>JSON.stringify([s?.position,s?.orders,S.fingerprint(s?.orderSizing)],
     (key,value)=>key==='observedAt'?undefined:value);
@@ -19,6 +20,12 @@
       feesCents:review?.feesCents+review?.quantity*reserve});
     return !Number.isFinite(value)?'reviewed_edge_unverified':value>0?null:'reviewed_edge_not_positive';
   }
+  function earlierAppAttempt(book,attempt,now){
+    return book?.priorMarketSubmissionHeld===true&&unresolvedAppEntry.has(attempt?.state)
+      &&attempt.roundKey!==book.currentRound?.roundKey&&typeof attempt.sourceUrl==='string'
+      &&typeof attempt.contractFingerprint==='string'&&typeof attempt.reviewFingerprint==='string'
+      &&book.priorOrderMarkets?.some(market=>market.roundKey===attempt.roundKey&&Date.parse(market.end)<=now);
+  }
   function appEntryProblem(book,s,p,now,permit=null){
     if(book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
       ||!Number.isSafeInteger(book.revision)||typeof book.ledgerId!=='string'||!book.ledgerId
@@ -32,7 +39,7 @@
     if(permit!==null&&!permitted)return 'own_permit_unverified';
     if(permitted){
       if(book.reason!=='own_submission_unresolved'||orders?.submissionPendingQuantity!==p.quantity
-        ||book.priorOwnedRounds?.some(a=>['RESERVED','DISPATCHED','UNKNOWN'].includes(a.state)))return 'own_submission_unresolved';
+        ||book.priorOwnedRounds?.some(a=>unresolvedAppEntry.has(a.state)&&!earlierAppAttempt(book,a,now)))return 'own_submission_unresolved';
     }else if(book.state!=='ready'||book.reason||book.currentRound.initialBuyBlockedReason)return book.reason||book.currentRound.initialBuyBlockedReason||'own_ledger_unavailable';
     if(!orders||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].every(key=>Number.isSafeInteger(orders[key])&&orders[key]>=0))return 'own_ledger_unavailable';
     if(!permitted&&(orders.state!=='known'||book.currentRound.ownPosition?.state!=='none'))return 'own_cycle_entry_consumed';
@@ -92,14 +99,20 @@
     async function prepare(p,tabId){
       const book=readExecutionBook(),prior=book?.readTargets?.find(target=>target.reviewFingerprint===state.review?.fingerprint
         &&target.roundKey===state.review?.binding?.roundKey&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state));
-      if(p?.action==='BUY'&&p.eligibilityScope==='app-owned-entry'&&book?.state==='ready'&&prior&&prior.roundKey!==p.roundKey
-        &&state.review?.eligibilityScope==='app-owned-entry'&&!suspended){state={kind:'IDLE',reason:'previous_app_order_retained'};intent=null;}
+      const oldBinding=state.review?.binding;
+      const historical=state.kind==='UNKNOWN'&&book?.priorOwnedRounds?.some(row=>earlierAppAttempt(book,row,now())
+        &&row.roundKey===oldBinding?.roundKey&&row.sourceUrl===oldBinding.sourceUrl
+        &&row.contractFingerprint===oldBinding.contractFingerprint&&row.reviewFingerprint===state.review.fingerprint);
+      const priorOwned=p?.action==='BUY'&&p.eligibilityScope==='app-owned-entry'&&book?.state==='ready'
+        &&book.currentRound?.roundKey===p.roundKey&&state.review?.eligibilityScope==='app-owned-entry'
+        &&oldBinding?.roundKey!==p.roundKey&&!suspended&&(prior||historical);
       const cancelPending=p?.action==='CANCEL'&&['PENDING','PARTIALLY_FILLED'].includes(state.kind)
         &&intent?.action!=='CANCEL'&&p.orderId===state.result?.id&&identity(p)===identity(state.review?.binding);
-      if(active.has(state.kind)&&!cancelPending||state.kind==='PREPARING'||suspended)return status();
+      if(active.has(state.kind)&&!cancelPending&&!priorOwned||state.kind==='PREPARING'||suspended)return status();
       const token=++generation;
       const before=adapter.readAccount(tabId),error=validate(p,before);
-      if(error){if(!cancelPending)abandonReview(error);return status();}
+      if(error){if(!cancelPending&&!priorOwned)abandonReview(error);return status();}
+      if(priorOwned){state={kind:'IDLE',reason:'previous_app_order_retained'};intent=null;}
       if(cancelPending)suspended={state,intent,baseline,reviewCapacity};
       intent=JSON.parse(JSON.stringify(p));
       baseline=(before.orders?.items||[]).map(item=>item.id).filter(Boolean);

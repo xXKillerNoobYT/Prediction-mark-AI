@@ -32,7 +32,7 @@ cliStartupTiming?.mark('dependencies','end','returned');
 
 const PORT = 8765;
 const MAX_BODY = 8192;
-const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/public-book','/public-settlement','/research/study'];
+const WRITE_ROUTES = ['/records', '/decisions', '/collector', '/provider/key', '/provider/forget', '/provider/control', '/provider/settings', '/provider/tick', '/provider/image', '/entry','/safety/ack','/safety/issue','/safety/prior-order-start','/public-book','/public-settlement','/research/study'];
 const researchHash=value=>crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const sourceBytes=new Map();
 const readSource=file=>{const absolute=path.resolve(__dirname,file);if(!sourceBytes.has(absolute))sourceBytes.set(absolute,fs.readFileSync(absolute));return sourceBytes.get(absolute);};
@@ -147,7 +147,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   let archiveMetadata=null;
   let collectorDiagnostics=null;
   const manualUiViews=new Map();
-  let executionUncertain=null,observerTransport=null,healthTimer=null;
+  let executionUncertain=null,executionIssueRound,observerTransport=null,healthTimer=null;
   const safety=createSafetySupervisor({now,store:incidentStore,buildVersion:BUILD_VERSION});
   const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
@@ -166,7 +166,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     while(researchMarks.length>4096){researchMarks.shift();trimmedMarks++;}
   }
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
-    connection:observerTransport?.status()||{},collectorStopped,executionUncertain});}
+    connection:observerTransport?.status()||{},collectorStopped,executionUncertain,executionIssueRound,identityConflict:latest?.conflicts?.length>0});}
   try {
     const archive=timing.measure('archive_read',()=>readArchive(logFile,now()));archiveMetadata=archive.metadata;
     if (archive.metadata.archivePartial) logStatus='restore_partial';
@@ -400,7 +400,19 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if(req.url==='/safety/issue'){
           if(Object.keys(incoming).sort().join(',')!=='active,reason,roundKey'||incoming.reason!=='execution_uncertain'
             ||typeof incoming.active!=='boolean'||!latest?.roundKey||incoming.roundKey!==latest.roundKey)throw Error('invalid safety issue');
-          executionUncertain=incoming.active;provider.reconcileContext();return reply(200,safetyStatus());
+          if(!incoming.active&&((executionUncertain===true&&executionIssueRound!==incoming.roundKey)
+            ||!safety.canClearExecutionIssue(incoming.roundKey)))return reply(409,safetyStatus());
+          executionUncertain=incoming.active;executionIssueRound=incoming.roundKey;
+          provider.reconcileContext();return reply(200,safetyStatus());
+        }
+        if(req.url==='/safety/prior-order-start'){
+          const stopped=provider.status();
+          if(stopped.running!==false||stopped.requestInFlight!==false||stopped.analysisResumePending!==false||stopped.forecastRefreshPending!==false)return reply(409,safetyStatus());
+          safetyStatus();
+          if(!safety.scopePriorOrderStart(incoming,latest,observerTransport?.acceptsRecord(latest?.acquisition)))return reply(409,safetyStatus());
+          executionUncertain=null;executionIssueRound=undefined;
+          const scoped=safetyStatus();
+          return reply(scoped.ready===true&&scoped.state==='healthy'&&scoped.incidentId===null&&scoped.observerGeneration===incoming.observerGeneration?200:409,scoped);
         }
         if (req.url === '/entry') {
           if (!latest?.roundKey || incoming.roundKey !== latest.roundKey

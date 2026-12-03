@@ -4,8 +4,8 @@ const T=Date.parse('2026-11-28T06:16:00Z'),iso=n=>new Date(n).toISOString(),clon
 const gate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
 const flush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
 async function until(check){for(let i=0;i<30&&!check();i++)await flush();assert.ok(check(),'storage reached the controlled boundary');}
-function fixture({data=null,core=Core,legacy=true}={}){
-  let now=T,value=clone(data),clear=legacy,current=true;const writes=[],controls={};
+function fixture({data=null,core=Core,legacy=true,at=T}={}){
+  let now=at,value=clone(data),clear=legacy,current=true;const writes=[],controls={};
   const storage={async read(){await controls.beforeRead?.();return clone(controls.read?controls.read(value):value);},async write(next){writes.push(clone(next));await controls.beforeWrite?.(next,writes.length);value=clone(next);await controls.afterWrite?.(next,writes.length);}};
   const options={storage,core,receipts:Receipts,now:()=>now,noKnownLegacyOwnUnresolved:()=>clear};
   const store=OwnExecution.create(options),offer=(id='1',round='round1',side='YES',quantity=1)=>{
@@ -321,4 +321,162 @@ test('own execution R1 ACK learns matching PENDING with fresh read time and unch
   const pending=await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PENDING',0,1,2,{fee:null,kind:'own_order_read',sourceAt:T+1}));
   assert.equal(f.data().ledger.attempts[0].state,'PENDING');assert.equal(pending.readTargets[0].lastReceipt.sourceUpdatedAt,T+1);assert.equal(pending.readTargets[0].lastReceipt.observedAt,T+2);
   assert.equal(pending.budget.reservedCents+pending.budget.debitedCents,42);
+});
+
+// Real canonical About text, official public-book identities and GTD binding for each synthetic quarter.
+function datedTicket(f,id,side='YES'){
+  const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
+  const o=f.offer(id,'unused',side),w=o.context.marketWindow,now=iso(f.now());
+  const format=(t,opts)=>new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',...opts}).format(Date.parse(t)).replace(/\s+/gu,' ');
+  const date=t=>format(t,{month:'long',day:'numeric',year:'numeric'});
+  const clock=t=>format(t,{hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'});
+  const start=clock(w.start),end=clock(w.end),title='BTC 15 min · '+start.replace(/ (EST|EDT)$/,'')+'–'+end;
+  const condition="If the simple average of the sixty seconds of CF Benchmarks' BRTI before "+end+' on '+date(w.end)
+    +" is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before "+start+' on '+date(w.start)+', then the market resolves to Yes.';
+  const threshold='100.00',terms=Market.parseAbout('Will the price of Bitcoin be at or above the $100.00 target price? '+condition,title,w);
+  assert.ok(terms,'test clock has valid official About terms');
+  const sourceUrl='https://robinhood.com/events/btc-'+Date.parse(w.start),roundKey=Market.roundKey(w,threshold,sourceUrl);
+  const hex=Date.parse(w.start).toString(16).padStart(12,'0');
+  const evidence={kind:'companion-public-book',sourceUrl,roundKey,eventId:'11111111-1111-4111-8111-'+hex,
+    instrumentId:'22222222-2222-4222-8222-'+hex,symbol:'KXBTC15M-'+Date.parse(w.end),quoteState:'active',
+    sourceUpdatedAt:now,receivedAt:now,validatedAt:now,identityVerifiedAt:now,metadataReceivedAt:now};
+  const observation=Public.sanitizeObservation({sourceUrl,title,terms,window:w,observedAt:now,sourceHealth:{sourceStatus:'fresh',lastReadAt:now,lastSourceUpdateAt:now},
+    acquisition:{generation:'fixture',cycleId:1,capturedAt:now,eventReadAt:now,spotReadAt:now,pairSkewMs:0,status:'paired'},
+    pairs:['YES','NO'].map(side=>({side,threshold,condition:'or above',bid:40,ask:42,thresholdProvenance:'About',
+      observedAt:now,provenance:'companion-public-book',quoteEvidence:evidence}))});
+  const binding={sourceUrl,roundKey,contractFingerprint:Public.contractFingerprint(observation)};
+  Object.assign(o.review.binding,binding);Object.assign(o.context.binding,binding);
+  o.context.entryMarket={observation,binding};return o;
+}
+
+async function oldUnknown(f,acknowledged=false){
+  const old=datedTicket(f,'old','NO'),permit=await f.store.reserveForCommit(old.review,old.context);
+  assert.ok(f.store.claimPermit(permit));f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,acknowledged?f.packet(permit,'ACKNOWLEDGED',0,1,1,{fee:null}):{kind:'missing'});
+  assert.equal(f.data().ledger.attempts[0].state,'UNKNOWN');return {old,permit};
+}
+
+test('explicit funded entry in the next verified market retains unknowns across New Year and restart in Manual and Auto',async()=>{
+  for(const mode of ['manual','auto'])for(const firstReceipt of [false,true]){
+    const f=fixture({at:Date.parse('2027-01-01T04:46:00Z')});await f.init({mode,cap:84});
+    const {old}=await oldUnknown(f,firstReceipt);await f.store.stopRun({runId:'run1'});
+    const saved=f.data();f.advance(900000);const next=datedTicket(f,'new'),market=next.context.entryMarket;
+    next.context.runId='next';const store=OwnExecution.create(f.options);
+    const run={runId:'next',mode,maxSpendCents:42,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'};
+    assert.equal((await store.readBook(next.context.binding)).reason,'own_submission_unresolved');
+    await assert.rejects(store.beginRun(run),/own_submission_unresolved/);
+    const book=await store.beginRun(run,market);
+    assert.equal(book.state,'ready');assert.equal(book.priorMarketSubmissionHeld,true);assert.equal(book.budget.availableDeclaredCents,42);
+    assert.deepEqual(book.priorOrderMarkets,[{roundKey:old.context.binding.roundKey,...old.context.marketWindow}]);
+    assert.equal(book.priorOwnedRounds[0].contractFingerprint,old.context.binding.contractFingerprint);
+    assert.equal(book.priorOwnedRounds[0].sourceUrl,old.context.binding.sourceUrl);
+    assert.equal(book.receiptEvidence,firstReceipt?'known_reference':'first_receipt_missing');
+    const p=await store.reserveForCommit(next.review,next.context);assert.ok(store.claimPermit(p));
+    assert.deepEqual(f.data().contexts[0],saved.contexts[0]);assert.deepEqual(f.data().ledger.attempts[0],saved.ledger.attempts[0]);
+    assert.equal(Core.summarize(f.data().ledger).liabilityCents,84);
+    const held=await store.readBook(next.context.binding,market);
+    assert.equal(held.reason,'own_submission_unresolved');assert.equal(held.currentRound.ownOrders.state,'unknown');
+    assert.equal(held.priorMarketSubmissionHeld,true);assert.deepEqual(held.priorOrderMarkets,book.priorOrderMarkets);
+    assert.equal(held.priorOwnedRounds[0].reviewFingerprint,old.review.fingerprint);
+  }
+});
+
+test('same display quarter in a later year uses the precise dated identities; either side still needs current evidence',async()=>{
+  const f=fixture({at:Date.parse('2026-12-31T17:01:00Z')});await f.init();const {old}=await oldUnknown(f);
+  const same=datedTicket(f,'now'),genuine=same.context.entryMarket;
+  assert.equal((await f.store.readBook(same.context.binding,genuine)).reason,'own_submission_unresolved');
+  f.advance(365*86400000);
+  const next=datedTicket(f,'later','NO'),market=next.context.entryMarket;
+  assert.equal(market.observation.title,genuine.observation.title);
+  assert.notEqual(market.observation.exchangeContractId,genuine.observation.exchangeContractId);
+  assert.notEqual(market.binding.roundKey,old.context.binding.roundKey);
+  assert.equal((await f.store.readBook(next.context.binding,market)).state,'ready');
+  for(const change of [
+    m=>{m.binding.sourceUrl+='-wrong';},m=>{m.observation.terms.condition=m.observation.terms.condition.replace('at least','greater than');},
+    m=>{m.observation.terms.condition=genuine.observation.terms.condition;},m=>{m.observation.pairs.pop();},
+    m=>{m.observation.pairs[0].quoteEvidence.instrumentId=genuine.observation.exchangeContractId;},
+    m=>{m.observation.sourceHealth.sourceStatus='stale';},m=>{m.observation.observedAt=iso(f.now()+1);},
+    m=>{delete m.observation.acquisition;},m=>{m.observation.acquisition.spotReadAt=iso(f.now()-3000);},
+  ]){
+    const bad=clone(market);change(bad);const view=await f.store.readBook(next.context.binding,bad);
+    assert.equal(view.reason,'own_submission_unresolved');assert.equal(view.priorOrderMarkets,undefined);
+  }
+  assert.equal((await f.store.readBook(null,market)).reason,'own_submission_unresolved');
+  assert.equal((await f.store.readBook(next.context.binding,genuine)).reason,'own_submission_unresolved');
+  const sameNative={...next.context,entryMarket:genuine};
+  await assert.rejects(f.store.reserveForCommit(next.review,sameNative),/execution_revoked/);
+  const unknownNoPermit=await f.store.readBook(next.context.binding,market);assert.equal(unknownNoPermit.budget.reservedCents,42);
+  f.advance(5000);assert.equal((await f.store.readBook(next.context.binding,market)).reason,'own_submission_unresolved');
+});
+
+test('prior unknown does not hide fees, run or declared caps, including newly confirmed overrun',async()=>{
+  for(const [cap,runCap,reason] of [[83,200,'declared_cap_exceeded'],[200,83,'run_cap_exceeded']]){
+    const f=fixture();await f.init({cap,runCap});await oldUnknown(f);f.advance(900000);const next=datedTicket(f,'two');
+    await assert.rejects(f.store.reserveForCommit(next.review,next.context),new RegExp(reason));
+    assert.equal(f.data().ledger.attempts.length,1);assert.equal(Core.summarize(f.data().ledger).liabilityCents,42);
+  }
+  const f=fixture();await f.init({cap:200,runCap:42});const {permit}=await oldUnknown(f,true);await f.store.stopRun({runId:'run1'});
+  f.advance(900000);const next=datedTicket(f,'two'),market=next.context.entryMarket;
+  const later=f.packet(permit,'FILLED',1,0,2,{kind:'own_order_read',fee:5});await f.store.recordNativeOutcome(permit.attemptId,later);
+  assert.equal((await f.store.readBook(next.context.binding,market)).reason,'run_cap_exceeded');
+  assert.equal(Core.summarize(f.data().ledger).liabilityCents,45);
+});
+
+test('restart retains interrupted reserves and dispatches and requires both original expiry and verified market end',async()=>{
+  for(const state of ['RESERVED','DISPATCHED','UNKNOWN']){
+    const f=fixture();await f.init();const old=datedTicket(f,'one');
+    if(state==='RESERVED'){
+      f.controls.beforeWrite=(_,n)=>{if(n===3)f.store.revoke();};
+      await assert.rejects(f.store.reserveForCommit(old.review,old.context),/execution_revoked/);
+      delete f.controls.beforeWrite;
+    }else{
+      const p=await f.store.reserveForCommit(old.review,old.context);
+      if(state==='UNKNOWN'){assert.ok(f.store.claimPermit(p));await f.store.recordNativeOutcome(p.attemptId,{kind:'missing'});}
+    }
+    const saved=f.data();assert.equal(saved.ledger.attempts[0].state,state);
+    f.advance(3000);let next=datedTicket(f,'two');const store=OwnExecution.create(f.options);
+    assert.equal((await store.readBook(next.context.binding,next.context.entryMarket)).reason,'own_submission_unresolved');
+    f.advance(900000);next=datedTicket(f,'two');const market=next.context.entryMarket;
+    for(const alter of [
+      d=>{d.contexts[0].attempt.expiresAt=f.now()+1;},
+      d=>{d.ledger.attempts[0].roundKey+='wrong-market';},
+      d=>{const row=d.ledger.attempts[0];row.contractFingerprint=d.contexts[0].attempt.contractFingerprint=row.contractFingerprint.replace('CF Benchmarks','other');}
+    ]){
+      const broken=clone(saved);alter(broken);f.setData(broken);
+      assert.equal((await store.readBook(next.context.binding,market)).reason,'own_submission_unresolved');
+    }
+    f.setData(saved);
+    assert.equal((await store.readBook(next.context.binding,market)).state,'ready');
+    await store.reserveForCommit(next.review,next.context);assert.deepEqual(f.data().contexts[0],saved.contexts[0]);
+    assert.deepEqual(f.data().ledger.attempts[0],saved.ledger.attempts[0]);assert.equal(Core.summarize(f.data().ledger).liabilityCents,84);
+  }
+});
+
+test('prior unknown cannot mask a terminal fee hold, a different run overrun or total cap overrun',async()=>{
+  for(const [cap,runCap,fee,reason] of [[200,200,null,'own_fees_unknown'],[200,84,10,'run_cap_exceeded'],[84,200,10,'declared_cap_exceeded']]){
+    const f=fixture();await f.init({cap,runCap});await oldUnknown(f);f.advance(900000);
+    const second=datedTicket(f,'second'),p=await f.store.reserveForCommit(second.review,second.context);
+    assert.ok(f.store.claimPermit(p));f.advance(1);
+    await f.store.recordNativeOutcome(p.attemptId,f.packet(p,'FILLED',1,0,1,{fee}));
+    await f.store.stopRun({runId:'run1'});f.advance(900000);const third=datedTicket(f,'third'),m=third.context.entryMarket;
+    assert.equal(Core.summarize(f.data().ledger).blockedReason,'own_submission_unresolved');
+    const projected=await f.store.readBook(third.context.binding,m);assert.equal(projected.reason,reason);
+    assert.equal(projected.priorMarketSubmissionHeld,true);assert.equal(projected.priorOrderMarkets.length,1);
+    await assert.rejects(f.store.beginRun({runId:'third',mode:'auto',maxSpendCents:200,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'},m),new RegExp(reason));
+  }
+});
+
+test('a late original receipt or expired public proof fences the current unused permit',async()=>{
+  for(const cause of ['late outcome','expired proof']){
+    const f=fixture();await f.init({cap:84});const {permit}=await oldUnknown(f,true);
+    f.advance(900000);const next=datedTicket(f,'two');next.context.expiresAt=f.now()+15000;
+    const p=await f.store.reserveForCommit(next.review,next.context);
+    if(cause==='late outcome'){
+      const later=f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED',1,0,2,{kind:'own_order_read',fee:5}));
+      assert.equal(f.store.claimPermit(p),null);await later;assert.equal(Core.summarize(f.data().ledger).liabilityCents,87);
+    }else{
+      f.advance(5000);assert.ok(f.now()<p.expiresAt);assert.equal(f.store.claimPermit(p),null);
+    }
+    assert.equal(f.data().ledger.attempts[1].state,'DISPATCHED');assert.equal(f.store.claimPermit(p),null);
+  }
 });
