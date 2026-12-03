@@ -141,7 +141,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   function entryForRound(roundKey){
     const saved=entryEligibility.get(roundKey);
     return {roundKey:roundKey||null,...(saved||{state:'unknown',hold:true}),origin:saved?'user':'default',
-      researchRunning:!!roundKey&&roundKey===latest?.roundKey&&provider?.isRunning()===true,asOf:new Date(now()).toISOString()};
+      researchRunning:!!roundKey&&roundKey===latest?.roundKey&&provider?.entryResearchRunning()===true,asOf:new Date(now()).toISOString()};
   }
   const history = createHistory();
   let archiveMetadata=null;

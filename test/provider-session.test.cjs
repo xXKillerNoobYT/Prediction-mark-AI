@@ -103,12 +103,13 @@ function fixture(start = BASE) {
     quoteTime(time=now){const observedAt=new Date(time).toISOString();current={...current,observedAt,pairs:current.pairs.map(pair=>({...pair,observedAt}))};},
     current:()=>current};
 }
-function ratingsFixture(limit=5){
+function ratingsFixture(limit=5,stateStore=null){
   const f=fixture(),records=[],gate=pendingForecastIo();
   const safety={state:'paused',ready:false,resumeAvailable:false,ratingsOnlyReady:true,
-    incidentId:'held',observerInstanceId:'worker',observerGeneration:'socket',reasons:['execution_uncertain']};
+    incidentId:'held',observerInstanceId:'worker',observerGeneration:'socket',reasons:['execution_uncertain'],
+    ratingsOnlyMarket:{roundKey:f.current().roundKey,...f.current().window,capturedAt:f.current().observedAt,boundary:false}};
   let calls=0,acks=0,accept=true;
-  const provider=createProviderSession({now:f.now,getContext:f.getContext,getSafety:()=>safety,
+  const provider=createProviderSession({now:f.now,stateStore,getContext:f.getContext,getSafety:()=>safety,
     requestReady:()=>accept, resumeSafety:()=>{acks++;return false;},
     getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),
     fetchImpl:()=>{calls++;return gate.promise;}});
@@ -122,6 +123,7 @@ test('manual ratings-only accepts one public forecast with the selected countdow
   const a=ratingsFixture(),status=a.provider.control(a.start);
   assert.equal(status.running,true);
   assert.equal(status.purpose,'ratings_only');
+  assert.equal(a.provider.entryResearchRunning(),false);
   assert.equal(status.safety.ready,false);
   assert.equal(status.analysisSession.deadline,'2026-11-15T00:45:00.000Z');
   assert.throws(()=>a.provider.updateSettings({...status.settings,roundLimit:0}),/countdown/);
@@ -132,6 +134,7 @@ test('manual ratings-only accepts one public forecast with the selected countdow
   assert.equal(current.recommendation,null);assert.equal(current.estimateValidity.eligible,false);
   assert.equal(a.records[0].forecast.recommendation.action,'WAIT');
   assert.equal(a.acks(),0);
+  assert.equal(a.provider.control({action:'start',newSession:true,commandId:3}).purpose,'ratings_only');
   a.f.advance(71*60000);
   assert.equal(a.provider.status().analysisSession.phase,'completed');
   assert.equal(a.provider.status().lastForecast,null);
@@ -158,6 +161,21 @@ test('manual ratings-only fences deferred outputs on Stop, transport replacement
     assert.equal(a.provider.status().lastForecast,null);assert.equal(a.records.length,0);
     assert.equal(a.acks(),0);a.provider.stop();
   }
+});
+test('manual ratings-only persistence failure before paid dispatch or restart leaves no spending authority',async()=>{
+  let persisted=null,fail=false;
+  const store={supported:true,load:()=>persisted,save:value=>{if(fail)throw Error('unavailable');persisted=structuredClone(value);}};
+  const a=ratingsFixture(5,store);assert.equal(a.provider.control(a.start).running,true);
+  fail=true;
+  assert.equal((await a.provider.tick()).status,'not_started');
+  assert.equal(a.calls(),0);assert.equal(a.provider.status().purpose,null);
+  assert.equal(a.provider.status().persistence.reason,'save_failed');
+  fail=false;
+  const restarted=ratingsFixture(5,store);
+  assert.equal(restarted.provider.status().analysisSession.phase,'active');
+  assert.equal(restarted.provider.status().running,false);
+  assert.equal((await restarted.provider.tick()).status,'not_started');
+  assert.equal(restarted.calls(),0);
 });
 
 function response() {

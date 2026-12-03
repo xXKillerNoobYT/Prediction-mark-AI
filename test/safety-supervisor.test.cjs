@@ -50,7 +50,7 @@ function verifiedWorkerInput(now,quarter=0,generation='first'){
     acquisition:{generation,cycleId:quarter+1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
     pairs:['YES','NO'].map(side=>({side,threshold:terms.threshold,condition:'or above',bid:40,ask:42}))});
   return {connection:{connected:true,generation,instanceId:worker,disconnectSequence:0,hardDisconnectSequence:0},collectorStopped:false,
-    snapshot:Public.snapshot(observation,spot,false,'recording',now)};
+    observation,spot,snapshot:Public.snapshot(observation,spot,false,'recording',now)};
 }
 
 test('ratings-only permission uses current public evidence and preserves the original order incident',()=>{
@@ -87,6 +87,49 @@ test('ratings-only permission uses current public evidence and preserves the ori
   }
   assert.equal(createSafetySupervisor({now:()=>now}).observe(held).ratingsOnlyReady,false);
   assert.equal(createSafetySupervisor({now:()=>now,store:{...store,save(){throw Error('unavailable');}}}).observe(held).ratingsOnlyReady,false);
+});
+
+test('ratings-only holds the original execution incident throughout a verified finite or unlimited rollover',async()=>{
+  const {createProviderSession}=require('../companion/provider-session.cjs');
+  const {createHistory}=require('../companion/market-context.cjs');
+  for(const limit of [0,1,5]){
+    const end=start+900000,history=createHistory(),records=[];
+    let now=end-2500,current=verifiedWorkerInput(now),calls=0;
+    const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
+    const safety=()=>supervisor.observe({...current,executionUncertain:true});
+    const provider=createProviderSession({now:()=>now,requireLive:true,getSafety:safety,
+      getContext:settings=>history.packet(current.observation,current.spot,now,settings),
+      requestReady:packet=>packet.current.liveUsable===true,
+      fetchImpl:async()=>{calls++;return new Response(JSON.stringify({model:'typesafe/jev-test',usage:{cost:0,input_tokens:1},answers:{
+        action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
+        settlement_yes:{type:'noul',noul:.8},strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));},
+      appendForecast:r=>records.push(r),schedule:()=>({unref(){}}),cancelSchedule(){}});
+    try{
+      provider.configure({key:'test-session-only',commandId:1});
+      provider.updateSettings({...provider.status().settings,roundLimit:limit});
+      const incident=safety().incidentId;
+      const initial=provider.control({action:'start',commandId:2,newSession:true,purpose:'ratings_only',
+        ratingsIncidentId:incident,observerGeneration:'first'});
+      assert.equal(initial.running,true);assert.equal(initial.safety.ready,false);
+      assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(calls,1);
+      now=end+5000;current=verifiedWorkerInput(now,0);
+      const waiting=provider.status();
+      assert.equal(waiting.running,limit!==1);
+      assert.equal(waiting.lastForecast,null);
+      assert.equal((await provider.tick()).status,limit===1?'not_started':'waiting_for_current_data');
+      assert.equal(calls,1);
+      now=end+6000;current=verifiedWorkerInput(now,1);
+      assert.equal((await provider.tick()).status,limit===1?'not_started':'forecast_recorded');
+      assert.equal(calls,limit===1?1:2);
+      const resumed=provider.status();
+      assert.equal(resumed.analysisSession.deadline,initial.analysisSession.deadline);
+      assert.equal(resumed.safety.incidentId,incident);assert.equal(resumed.safety.acknowledged,false);
+      assert.equal(resumed.safety.ready,false);
+      for(const record of records)assert.equal(record.forecast.recommendation.action,'WAIT');
+      provider.control({action:'stop',commandId:3});
+      assert.equal((await provider.tick()).status,'not_started');
+    }finally{provider.stop();}
+  }
 });
 
 test('R1 adjacent incomplete BTC successor retains only bounded analysis recovery',()=>{

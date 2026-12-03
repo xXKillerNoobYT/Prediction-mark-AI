@@ -96,7 +96,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     throw Error('invalid cost boundary');
   }
   function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
-    &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0;}
+    &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0&&!ratingsOnly()
+    &&(body.purpose===undefined||body.purpose==='ratings_only'&&!busy&&!running&&matchesRatingsStart(getSafety(),body));}
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
@@ -159,9 +160,48 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   const ownsAnalysisTransport=safety=>analysisIntent&&(analysisIntent.instanceId
     ?safety?.observerInstanceId===analysisIntent.instanceId:safety?.observerGeneration===analysisIntent.generation);
+  const ratingsOnly=()=>analysisIntent?.purpose==='ratings_only';
+  function matchesRatingsHold(safety,incidentId,observerGeneration){
+    return safety?.state==='paused' && safety.ready===false
+      && typeof incidentId==='string' && !!incidentId && safety.incidentId===incidentId
+      && typeof observerGeneration==='string' && !!observerGeneration && safety.observerGeneration===observerGeneration
+      && typeof safety.observerInstanceId==='string' && !!safety.observerInstanceId;
+  }
+  function matchesRatingsStart(safety,body){
+    return body.newSession===true && safety?.ratingsOnlyReady===true && !!safety.ratingsOnlyMarket
+      && (!stateStore?.supported || persistence.available)
+      && matchesRatingsHold(safety,body.ratingsIncidentId,body.observerGeneration);
+  }
+  function ratingsDataState(safety){
+    const market=safety?.ratingsOnlyMarket,prior=analysisIntent.market;
+    if(!market || (stateStore?.supported && !persistence.available)
+      || !matchesRatingsHold(safety,analysisIntent.incidentId,analysisIntent.generation) || !ownsAnalysisTransport(safety))return null;
+    const same=market.roundKey===prior.roundKey && market.start===prior.start && market.end===prior.end;
+    const end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
+    const adjacent=market.start===prior.end && Date.parse(market.end)===end+900000;
+    const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
+    if(safety.ratingsOnlyReady && (same||adjacent && inBoundary)){
+      analysisIntent.market=market;
+      return 'ready';
+    }
+    return market.boundary && inBoundary && (same||adjacent)?'rollover':null;
+  }
   function enforceSafety() {
     reconcileSession(null);
     let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
+    if(ratingsOnly()){
+      const current=ratingsDataState(safety);
+      if(current==='ready'){
+        if(state==='waiting_for_current_data')state='running';
+        failureState();
+      }else if(current==='rollover'){
+        if(state!=='waiting_for_current_data')cancel();
+        lastForecast=null;state='waiting_for_current_data';
+      }else{
+        cancel();analysisIntent=null;running=false;forecastRefreshPending=false;lastForecast=null;state='safety_paused';
+      }
+      return safety;
+    }
     if(analysisIntent&&!running&&state==='waiting_for_data_recovery'){
       if(safety?.dataRecoveryEligible===true&&ownsAnalysisTransport(safety)){
         if(safety.resumeAvailable===true){
@@ -195,6 +235,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
     if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
       analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
+      if(ratingsOnly())lastForecast=null;
       analysisIntent=null;
       forecastRefreshPending=false;
       waitUntil=null;
@@ -217,7 +258,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
 
   function eligibleImageContext(packet) {
-    return running && !!key && settings.screenshotEnabled && packet?.incompleteScans?.thresholdReached === true
+    return running && !ratingsOnly() && !!key && settings.screenshotEnabled && packet?.incompleteScans?.thresholdReached === true
       && freshResearchContext(packet, now()) && packet.evidenceAvailability?.archiveStatus !== 'unavailable';
   }
   function currentImage(packet) {
@@ -284,6 +325,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
       catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
     }
+    if(ratingsOnly())lastForecast=null;
     cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false;keyEpoch++;keyCosts.invalidate(); key = body.key; running = false; state = 'configured_stopped';
     return status();
   }
@@ -297,14 +339,21 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function control(body) {
     if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
+    if(body.purpose!==undefined&&(body.action!=='start'||body.purpose!=='ratings_only'))throw Error('invalid analysis purpose');
     if (!command(body)) return status();
-    if(body.action==='stop'||body.action==='disconnect'){clearFailure();analysisIntent=null;forecastRefreshPending=false;}
+    if(body.action==='stop'||body.action==='disconnect'){if(ratingsOnly())lastForecast=null;clearFailure();analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){
+      if(ratingsOnly())return status();
       const safety=enforceSafety();
-      if(safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
+      const research=body.purpose==='ratings_only';
+      if(research && (busy||running))return status();
+      if(research
+        ? !matchesRatingsStart(safety,body)
+        : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
-      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null};
+      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
+        ...(research?{purpose:'ratings_only',incidentId:safety.incidentId,market:safety.ratingsOnlyMarket}:{})};
       if(lastError){clearFailure();lastStartedAt=-Infinity;lastForecast=null;state=running?'running':state;}
     }
     reconcileSession(null);
@@ -327,12 +376,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(body.action==='stop')void captureCostBoundary('end');
     return status();
   }
-  function stop() { cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
+  function stop() { if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
       decisionCosts:body.decisionCosts===undefined?{...settings.decisionCosts}:body.decisionCosts};
     if (!validSettings(next)) throw Error('invalid settings');
+    if(ratingsOnly()&&next.roundLimit!==settings.roundLimit)throw Error('active ratings countdown is fixed');
     const costsChanged=Object.keys(UNKNOWN_DECISION_COSTS).some(name=>next.decisionCosts[name]!==settings.decisionCosts[name]);
     settings = structuredClone(next);
     if(costsChanged){cancel();lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
@@ -355,7 +405,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
       && contractFingerprint(current.current.observation) === lastForecast.forecast.contractFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
-    const eligibleRecommendation = valid ? recommendation(lastForecast.result,current,
+    const eligibleRecommendation = valid && !ratingsOnly() ? recommendation(lastForecast.result,current,
       getEligibility(current.current.observation.roundKey),now()) : null;
     const estimate = buildEstimate(lastForecast?.forecast);
     const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
@@ -367,9 +417,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       ...(!current || lastError ? ['provider_unavailable'] : []),...(lastError?[lastError.code]:[]),
       ...(estimate && !sameRound ? ['round_changed'] : []),...(sameRound && !termsMatch ? ['terms_changed'] : []),
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
-      ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(eligibleRecommendation?.reasonCodes || []),
+      ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(ratingsOnly()?['ratings_only']:[]),...(eligibleRecommendation?.reasonCodes || []),
     ];
-    return {configured:!!key, running, requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
+    return {configured:!!key, running, purpose:ratingsOnly()?'ratings_only':null, requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
       lastError:lastError?{...lastError}:null,retryAt:lastError?.retryAt??null,
       decisionMath:current?.decisionMath || null,
       calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),costStudy:keyCosts.status(),
@@ -387,7 +437,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   async function tick() {
     const safety=enforceSafety();reconcileSession(null);
     if (!running || !key) return {status:'not_started'};
-    if(safety&&safety.ready!==true)return {status:'waiting_for_current_data'};
+    if(safety&&safety.ready!==true&&!(ratingsOnly()&&safety.ratingsOnlyReady===true))return {status:'waiting_for_current_data'};
     if (busy) return {status:'busy'};
     if(lastError&&(lastError.recovery==='manual'||now()<Date.parse(lastError.retryAt))){failureState();return {status:state,code:lastError.code,retryAt:lastError.retryAt};}
     let packet;
@@ -425,6 +475,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
     if(lastError?.recovery==='cooldown')episodeFailures=0;
     busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
+    if(ratingsOnly() && stateStore?.supported && !persistence.available){
+      calls--;busy=false;enforceSafety();return {status:'not_started'};
+    }
     const active = new AbortController(); controller = active;
     const timeout = setTimeout(() => active.abort(), 5000);
     const usageId=crypto.randomUUID();let costReceived=false;usage('request',usageId);
@@ -436,6 +489,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       const current = readContext(settings);
       currentImage(current);
       if (token !== generation || !running || now() >= expiry || (!current.current.usable && !researchOnly)
+        || (ratingsOnly()&&!requestReady(current))
         || (researchOnly && !eligibleImageContext(current))
         || current.current.observation?.roundKey !== observation.roundKey
         || contractFingerprint(current.current.observation) !== contractSignature) {
@@ -447,11 +501,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         strengthEvidence:result.strengthEvidence,
         inputTokens:result.inputTokens, reportedCost:result.cost, inputAsOf:packet.asOf,
         inputHash, inputFingerprint:signature,contractFingerprint:contractSignature,inputObservation:{...observation, spotContext:packet.current.spotContext}, roundKey:observation.roundKey,
-        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet, getEligibility(observation.roundKey),now()),
+        expiresAt:new Date(expiry).toISOString(), recommendation:recommendation(result, packet,
+          ratingsOnly()?{state:'unknown',hold:true}:getEligibility(observation.roundKey),now()),
         ...(attachedImage ? {image:{...attachedImage.metadata},researchOnly} : {})};
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
       const record = {type:'forecast', at, reference, forecast};
       try{await appendForecast(record);}catch{throw new ForecastFailure('archive_append_failed');}
+      if(ratingsOnly())enforceSafety();
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
       clearFailure();lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
       lastSuccessfulForecast = structuredClone(forecast);
@@ -478,6 +534,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
         ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
   }
-  return {configure, forget, control, stop, updateSettings, status, runtimeState, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,isRunning:()=>running};
+  return {configure, forget, control, stop, updateSettings, status, runtimeState, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,
+    isRunning:()=>running,entryResearchRunning:()=>running&&!ratingsOnly()};
 }
 module.exports = {createProviderSession};
