@@ -55,7 +55,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
   const sendTabMessage=chrome.tabs.sendMessage;
   chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
-    ?{status:'ready',role:id===2?'spot':'event',sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
+    ?{status:'ready',role:id===2?'spot':'event',documentId:'doc-'+id,sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
     :sendTabMessage(id,message,...args);
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
@@ -166,6 +166,66 @@ test('workflow diagnostics actual heartbeat sender stays within the unchanged pa
 
 const relayFlush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
 const relayGate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
+async function pendingManualStart(cycleLimit=4){
+  const r=rig({workflowWrites:true});
+  if(!cycleLimit)r.provider.analysisSession.deadline=null;
+  const options={type:'WORKFLOW_START',mode:'manual',cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
+  r.pauseReply({status:{kind:'UNKNOWN',reason:'request_timeout'}});
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).stopPending,true);
+  r.pauseReply(pauseAck());
+  return {r,options,starts:()=>r.writes.filter(w=>w.body.action==='start').length};
+}
+
+test('explicit Manual Start can confirm one pending Stop and start the selected countdown or Unlimited once',async()=>{
+  for(const cycleLimit of [4,0]){
+    const {r,options,starts}=await pendingManualStart(cycleLimit);
+    const [one,two]=await Promise.all([r.invoke(options),r.invoke(options)]);
+    assert.equal(one.state,'running');assert.equal(two.state,'running');assert.equal(one.cycleLimit,cycleLimit);
+    assert.equal(one.deadline,cycleLimit?r.provider.analysisSession.deadline:null);assert.equal(starts(),1);
+    assert.equal(r.events.filter(e=>e.event==='PAUSE').length,3,'original Stop, explicit confirmation, independent Start admission');
+    assert.equal(r.writes.filter(w=>w.body.action==='stop').length,1);assert.equal(r.status().state,'disarmed');
+    assert.ok(!r.events.some(e=>['PREPARE','COMMIT','ARM','PREPARE_CANCEL'].includes(e.event)));
+  }
+});
+
+test('explicit Manual Start requires the original current documents, timely native acknowledgment and four fresh OFF flags',async()=>{
+  for(const failure of ['unknown','late_pause','late_status','running','requestInFlight','analysisResumePending','forecastRefreshPending','event_document','spot_document']){
+    const {r,options,starts}=await pendingManualStart();
+    const send=r.tabs.sendMessage;let sampled=false;
+    r.tabs.sendMessage=async(id,msg,...rest)=>{
+      const value=await send(id,msg,...rest);
+      if(msg.event==='PAUSE'){
+        sampled=true;
+        if(failure==='unknown')return {...pauseAck(),order:{kind:'UNKNOWN',reason:'user_pause',paused:true}};
+        if(failure==='late_pause')r.advance(2000);
+      }
+      if(sampled&&msg.type==='observerStartupStatus'&&failure===(id===2?'spot_document':'event_document'))
+        return {...value,documentId:'replacement'};
+      return value;
+    };
+    r.readHook(()=>{
+      if(!sampled)return;
+      if(failure==='late_status')r.advance(3000);
+      if(Object.hasOwn(r.provider,failure))r.provider[failure]=true;
+    });
+    const result=await r.invoke(options);assert.equal(sampled,true,failure);
+    assert.equal(result.stopPending,true,failure);assert.equal(starts(),0,failure);assert.equal(r.status().state,'disarmed');
+  }
+});
+
+test('only explicit Manual can retry; a newer Stop during that retry wins without later Start',async()=>{
+  const {r,options,starts}=await pendingManualStart();
+  for(const message of [{...options,mode:'auto'},{...options,requireStopped:false}]){
+    assert.equal((await r.invoke(message)).stopPending,true);assert.equal(r.events.filter(e=>e.event==='PAUSE').length,1);
+  }
+  const gate=relayGate();let held=false;
+  r.nativeReply(async msg=>{if(msg.event==='PAUSE'&&!held){held=true;await gate.promise;return pauseAck();}});
+  const starting=r.invoke(options);await relayUntil(()=>held);
+  assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  gate.resolve();await starting;assert.equal(starts(),0);
+  for(let i=0;i<3;i++)assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+  assert.equal(starts(),0);
+});
 async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush();assert.ok(check(),'relay reached the controlled boundary');}
 async function pauseReadRig(){
   let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];

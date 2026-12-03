@@ -39,7 +39,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
     tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
-      if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
+      if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',documentId:'doc-'+tab,sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
       events.push(structuredClone(message));
       if(message.executionBook)book=message.executionBook;
       if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
@@ -161,6 +161,26 @@ test('Manual ratings require a contained native controller and an app-owned unkn
   assert.equal(normal.provider.purpose,undefined);
   const injected=await normal.call({...options,purpose:'ratings_only',mode:'auto'});
   assert.notEqual(injected.purpose,'ratings_only');assert.equal(normal.provider.purpose,undefined);
+});
+
+test('explicit Manual pending Stop recovery retains a previous unresolved submission and admits only ratings',async()=>{
+  const prior=fixture({lostReply:true});await prior.ready();
+  const reviewId=await prior.prepare();await prior.call({type:'privateTicket',event:'COMMIT',reviewId});
+  const journal=JSON.stringify(prior.state.appOwnedEntryJournal);
+  const order={kind:'UNKNOWN',reason:'user_pause',paused:true};
+  const f=fixture({realWorkflow:true,initialState:prior.state,pauseOrder:order});
+  f.provider.safety={state:'paused',ready:false,incidentId:'held',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']};
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).stopPending,true);
+  const options={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,requireStopped:true,limits};
+  assert.equal((await f.call(options)).stopPending,true,'local containment cannot acknowledge the original Stop');
+  order.kind='PAUSED';
+  const started=await f.call(options);
+  assert.equal(started.state,'running');assert.equal(started.purpose,'ratings_only');
+  for(const event of ['ARM','PREPARE','PREPARE_CANCEL','COMMIT']){
+    assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  }
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  assert.equal(f.clicks(),0);assert.equal(JSON.stringify(f.state.appOwnedEntryJournal),journal);
 });
 test('Auto BUY shares actual background durable boundary with the raw broker book still UNKNOWN',async()=>{
   const f=fixture();await f.ready('auto');await vm.runInContext('autoSession.tick()',f.context);
