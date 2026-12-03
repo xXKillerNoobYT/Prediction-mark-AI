@@ -39,7 +39,7 @@ function dom(options={}) {
   const document={documentElement:html,body,visibilityState:'visible',defaultView:{innerWidth:1000,innerHeight:options.shortViewport?200:800,scrollX:0,scrollY:0},
     querySelector(){return {innerText:title};},querySelectorAll(selector){return selector==='h2'?[heading]:nodes;},
     elementFromPoint(){return options.occluded?body:paragraph;}};
-  const location=new URL(sourceUrl);
+  const location=new URL(sourceUrl);location.search=options.query||'';
   return ()=>inspectAbout(document,location,Market,at,(n,pseudo)=>{
     if (pseudo && options.rootPseudo?.tag===n.tagName && options.rootPseudo.pseudo===pseudo) {
       return {content:'"Private account text"',position:'fixed',pointerEvents:'none'};
@@ -47,6 +47,14 @@ function dom(options={}) {
     return pseudo?{content:(n.external&&options.externalPseudo)?'"private"':options.pseudo||'none'}:n.style;
   });
 }
+
+test('public event discovery and About capture agree on position and benign query sources',()=>{
+  for(const query of ['?source=event_contract_position','?source=markets&source=event_contract_position','?s%6furce=event_contract_position']){
+    assert.equal(Market.discoveryCandidate(sourceUrl+query,title),false);
+    assert.throws(dom({query}),/Current public event required/);
+  }
+  assert.equal(Market.discoveryCandidate(sourceUrl+'?ref=markets',title),true);assert.equal(dom({query:'?ref=markets'})().roundKey,roundKey);
+});
 
 test('About crop boundary accepts exact public terms and rejects private overlays, extra text, controls and paint',()=>{
   const p=dom()();assert.equal(p.roundKey,roundKey);assert.equal(p.sourceUrl,sourceUrl);

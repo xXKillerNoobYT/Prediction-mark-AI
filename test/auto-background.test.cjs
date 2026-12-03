@@ -827,6 +827,15 @@ test('Start rejects a query-only navigation after the document reply during work
   const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
   assert.equal(result.status,'observations_not_ready');assert.equal(r.writes.some(w=>w.body.action==='start'),false);
 });
+test('Start preserves collector generation verification while the final URL read is pending',async()=>{
+  const r=rig({workflowWrites:true}),send=r.tabs.sendMessage;let replied=false,checked=false,changed=false;
+  r.tabs.sendMessage=async(id,msg,...rest)=>{if(msg.type==='observerStartupStatus')replied=true;return send(id,msg,...rest);};
+  r.storageRead(keys=>{if(replied&&Array.isArray(keys)&&keys.includes('collectorCommandId'))checked=true;});
+  r.tabRead(id=>{if(id===1&&checked&&!changed){changed=true;const oldValue=r.state.collectorCommandId++;
+    r.changes()({collectorCommandId:{oldValue,newValue:r.state.collectorCommandId}},'local');}});
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(changed,true);assert.equal(result.reason,'collector_changed');assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
 
 for(const enabled of [true,false])test('R1 Start waits for loading reused tabs before native Pause, enabled='+enabled,async()=>{
   const r=rig({workflowWrites:true});r.state.enabled=enabled;
