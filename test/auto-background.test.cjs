@@ -53,6 +53,10 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       }
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
+  const sendTabMessage=chrome.tabs.sendMessage;
+  chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
+    ?{status:'ready',role:id===2?'spot':'event',sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl}
+    :sendTabMessage(id,message,...args);
   let providerReadHook=null;const sockets=[];
   class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
   const context=vm.createContext({chrome,Date:Clock,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
@@ -746,7 +750,7 @@ for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
       await r.tabs.get(id);
       if(msg.type==='observerStartupStatus'){
         if(!ready.has(id)){ready.add(id);throw Error('Receiving end does not exist');}
-        return {status:'ready',role:id===101?'event':'spot'};
+        return {status:'ready',role:id===101?'event':'spot',sourceUrl:live.get(id).url};
       }
       assert.ok(ready.has(id),'the native receiver must be installed before Pause');return send(id,msg);
     };
@@ -784,6 +788,22 @@ test('public setup rejects a conflicting selection, preserves open tabs and repo
   const result=await first;assert.equal(result.status,'observations_not_ready');assert.equal(result.reason,'collector_not_confirmed');
   assert.equal(r.state.enabled,false);assert.equal(r.status().state,'disarmed');
   assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+
+for(const enabled of [true,false])test('R1 Start waits for loading reused tabs before native Pause, enabled='+enabled,async()=>{
+  const r=rig({workflowWrites:true});r.state.enabled=enabled;
+  const send=r.tabs.sendMessage,ready=new Set(),seen=new Set();
+  r.tabs.create=()=>assert.fail('reused tabs must stay in place');
+  r.tabs.sendMessage=async(id,message,...args)=>{
+    if(message.type==='observerStartupStatus'){
+      if(!seen.has(id)){seen.add(id);throw Error('Receiving end does not exist');}
+      ready.add(id);
+    }else if(message.event==='PAUSE'&&ready.size!==2)throw Error('Receiving end does not exist');
+    return send(id,message,...args);
+  };
+  const result=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(result.state,'running');assert.deepEqual([...ready].sort(),[1,2]);
+  assert.equal(r.events.filter(m=>m.event==='PAUSE').length,1);assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
 });
 
 test('a new worker retries unconfirmed collector activation even with enabled and valid tab IDs',async()=>{
