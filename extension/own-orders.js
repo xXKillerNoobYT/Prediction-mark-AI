@@ -36,7 +36,10 @@
       const clock=t=>quarterClock.format(t).replace(/\s+/gu,' ');
       const title='BTC 15 min · '+clock(start).replace(/ (?:EST|EDT)$/,'')+'–'+clock(end);
       const terms=Market.parseAbout('Will the price of Bitcoin be at or above the $'+threshold+' target price? '+original.terms.condition,title,old);
-      return !!terms&&attempt.contractFingerprint===Public.contractFingerprint({sourceUrl:attempt.sourceUrl,roundKey:attempt.roundKey,threshold,terms});
+      if(!terms||terms.threshold!==threshold)return false;
+      const contract={roundKey:attempt.roundKey,sourceUrl:attempt.sourceUrl,threshold,terms};
+      // PR52 persisted the About parser's key order. Both encodings must describe this exact reconstructed contract.
+      return attempt.contractFingerprint===Public.contractFingerprint(contract)||attempt.contractFingerprint===JSON.stringify(contract);
     }catch{return false;}
   }
   function priorAttemptIds(s,binding,evidence,at){

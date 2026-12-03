@@ -356,6 +356,42 @@ async function oldUnknown(f,acknowledged=false){
   assert.equal(f.data().ledger.attempts[0].state,'UNKNOWN');return {old,permit};
 }
 
+test('PR52 dated About fingerprint survives upgrade exactly and only admits the verified later market',async()=>{
+  const f=fixture({at:Date.parse('2026-11-29T00:59:00Z')});await f.init({cap:84});
+  const old=datedTicket(f,'old','NO'),observation=old.context.entryMarket.observation;
+  // PR52 serialized sanitized terms in parser insertion order, omitting displayThreshold.
+  const {displayThreshold,...terms}=observation.terms;
+  const original={roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,threshold:observation.threshold,terms};
+  const raw=JSON.stringify(original);
+  assert.notEqual(raw,old.context.binding.contractFingerprint);
+  assert.deepEqual(JSON.parse(raw),JSON.parse(old.context.binding.contractFingerprint));
+  old.context.binding.contractFingerprint=old.review.binding.contractFingerprint=raw;delete old.context.entryMarket;
+  const permit=await f.store.reserveForCommit(old.review,old.context);assert.ok(f.store.claimPermit(permit));f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,{kind:'missing'});await f.store.stopRun({runId:'run1'});
+  const saved=f.data(),same=datedTicket(f,'same'),store=OwnExecution.create(f.options);
+  assert.equal((await store.readBook(same.context.binding,same.context.entryMarket)).state,'blocked');
+  f.advance(900000);const next=datedTicket(f,'next'),market=next.context.entryMarket;
+  assert.equal((await store.readBook(next.context.binding)).reason,'own_submission_unresolved');
+  for(const alter of [
+    o=>{o.terms.displayThreshold=o.threshold;},o=>{o.terms.window.unknown=true;},o=>{o.unknown=true;},
+    o=>{delete o.terms.averaging;},o=>{o.terms.condition=o.terms.condition.replace('at least','greater than');},
+    o=>{o.terms.window.end=market.observation.window.end;},o=>{o.terms.source='BTC spot';},o=>{o.threshold='100.01';}
+  ]){
+    const invalid=clone(original);alter(invalid);const data=clone(saved);
+    data.contexts[0].attempt.contractFingerprint=data.ledger.attempts[0].contractFingerprint=JSON.stringify(invalid);
+    f.setData(data);const held=await store.readBook(next.context.binding,market);
+    assert.equal(held.state,'blocked');assert.equal(held.priorMarketSubmissionHeld,undefined);assert.equal(held.budget.reservedCents,42);
+  }
+  f.setData(saved);const ready=await store.readBook(next.context.binding,market);
+  assert.equal(ready.state,'ready');assert.equal(ready.priorMarketSubmissionHeld,true);
+  assert.equal(ready.priorOwnedRounds[0].contractFingerprint,raw);assert.equal(ready.budget.reservedCents,42);
+  assert.deepEqual(f.data(),saved);
+  await store.beginRun({runId:'run2',mode:'manual',maxSpendCents:42,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'},market);
+  next.context.runId='run2';await store.reserveForCommit(next.review,next.context);
+  assert.deepEqual(f.data().contexts[0],saved.contexts[0]);assert.deepEqual(f.data().ledger.attempts[0],saved.ledger.attempts[0]);
+  assert.equal(Core.summarize(f.data().ledger).liabilityCents,84);
+});
+
 test('explicit funded entry in the next verified market retains unknowns across New Year and restart in Manual and Auto',async()=>{
   for(const mode of ['manual','auto'])for(const firstReceipt of [false,true]){
     const f=fixture({at:Date.parse('2027-01-01T04:46:00Z')});await f.init({mode,cap:84});
