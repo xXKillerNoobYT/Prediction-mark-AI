@@ -76,6 +76,12 @@ if (globalThis.chrome?.storage) {
   let keyBusy = false;
   let privateSnapshot=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'};
+  let receiptBookReadAt=null;
+  function acceptExecutionBook(book){
+    executionBook=book;
+    // A timestamp that was in the future when the book arrived never becomes historical evidence.
+    receiptBookReadAt=book?.receiptEvidence?Date.now():null;
+  }
   let manualUiView=null,manualUiSequence=0,manualUiReport=null,manualUiAttempted=0,manualUiPublishing=false;
   let retainedPosition=null;
   let executionAttempt=null,executionSafetyReported=null;
@@ -501,6 +507,28 @@ if (globalThis.chrome?.storage) {
       body:JSON.stringify({manualUiDiagnostic:report}),signal:AbortSignal.timeout(1000)});}catch{}
     finally{manualUiPublishing=false;}
   }
+  function heldReceiptNotice(book){
+    const unavailable='The app cannot verify which Robinhood order references are saved.';
+    if(book?.state==='blocked'){
+      if(['own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))return unavailable;
+      if(book.reason==='own_submission_unresolved'||(book.receiptEvidence&&['own_contract_conflict','own_opposite_positions'].includes(book.reason))){
+        if(book.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
+          ||!Number.isSafeInteger(book.validatedAt)||book.validatedAt<=0||receiptBookReadAt===null||book.validatedAt>receiptBookReadAt)return unavailable;
+        const age=Date.now()-book.validatedAt;
+        if(age<0)return unavailable;
+        const checked=age<5000?'':`Last checked ${new Date(book.validatedAt).toISOString()} (current status unverified). `;
+        switch(book.receiptEvidence){
+          case 'known_reference': return checked+'A matching Robinhood order reference was saved for each unresolved attempt. Verify the order status against that reference in its original market.';
+          case 'first_receipt_missing': return checked+'The unresolved app attempts had no matched receipt saved. The app needs evidence linking its submission attempt to a specific Robinhood order.';
+          case 'mixed': return checked+'Some unresolved attempts had a matching Robinhood order reference. Others had no matched receipt saved and still need evidence linking the attempt to an order.';
+          default: return unavailable;
+        }
+      }
+    }
+    const executionHeld=workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only'
+      ||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain';
+    return isOwnSubmissionUnknown(manualStatus)||executionHeld?unavailable:'';
+  }
   function renderActions(renderAt){
     const buy={YES:null,NO:null};
     const model=actionProposals();
@@ -610,9 +638,13 @@ if (globalThis.chrome?.storage) {
 
   function render() {
     const pool=executionBook?.budget;
-    setText('ownPoolStatus',ownPoolBusy?'Checking the declared app pool…':pool?.kind==='user-declared'
+    const receiptNotice=heldReceiptNotice(executionBook);
+    setText('heldReceiptStatus',receiptNotice);
+    if(byId('heldReceiptStatus'))byId('heldReceiptStatus').hidden=!receiptNotice;
+    const poolStatus=ownPoolBusy?'Checking the declared app pool…':pool?.kind==='user-declared'
       ?`App working pool $${(pool.declaredCapCents/100).toFixed(2)} · committed $${((pool.reservedCents+pool.debitedCents)/100).toFixed(2)} · available $${(pool.availableDeclaredCents/100).toFixed(2)}${executionBook.reason?' · '+executionBook.reason.replaceAll('_',' '):''}. This is not a broker balance.`
-      :executionBook?.reason==='declared_pool_required'?'Set the app working budget in Settings. This does not verify broker funds.':executionBook?.reason==='own_ledger_unavailable'?'App order history needs repair. Re-enrollment cannot clear existing commitments.':executionBook?.reason?`App orders held: ${executionBook.reason.replaceAll('_',' ')}.`:'App working pool has not been checked.');
+      :executionBook?.reason==='declared_pool_required'?'Set the app working budget in Settings. This does not verify broker funds.':executionBook?.reason==='own_ledger_unavailable'?'App order history needs repair. Re-enrollment cannot clear existing commitments.':executionBook?.reason?`App orders held: ${executionBook.reason.replaceAll('_',' ')}.`:'App working pool has not been checked.';
+    setText('ownPoolStatus',receiptNotice&&!ownPoolBusy?poolStatus+' '+receiptNotice:poolStatus);
     if(byId('ownPoolEnroll'))byId('ownPoolEnroll').disabled=ownPoolBusy||!!pool||workflowOwnsRun();
     renderAutomation();
     renderShadow();
@@ -1076,7 +1108,7 @@ if (globalThis.chrome?.storage) {
     jev_or_safety_paused:'Jev or its source safety checks are paused.',analysis_session_inactive:'The analysis session is inactive.',session_unverified:'The analysis session is unverified.',
     session_expired:'The analysis session expired.',round_expired:'The market round expired.',round_limit_unverified:'The cycle limit is unverified.',round_limit_reached:'The cycle limit was reached.',
     previous_round_unresolved:'A previous market still requires reconciliation.',unknown_startup_blocker:'The startup blocker is unknown. No detailed receipt was retained.'};
-  function workflowDiagnosticText(value){
+  function workflowDiagnosticText(value,stopPending){
     const stages=['observations','native_pause','provider_read','provider_configure','provider_start','session_validation','stop_confirmation','source_wait','forecast_wait','automatic_arm'];
     const codes=['unavailable','timeout','http_error','malformed_reply','native_pause_unconfirmed','invalid_pause_ack','order_pause_unconfirmed',
       'owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed',
@@ -1088,8 +1120,17 @@ if (globalThis.chrome?.storage) {
     if(!value||typeof value!=='object'||Array.isArray(value)||!['start','stop'].includes(value.operation)||!Number.isSafeInteger(value.sequence)||value.sequence<1
       ||!stages.includes(value.stage)||!codes.includes(value.code)||!elapsed(value.elapsedMs)||!elapsed(value.pauseElapsedMs)
       ||!provider.includes(value.providerStop)||!native.includes(value.nativePause)||!['valid','reversed','unknown'].includes(value.clock))return '';
+    const route=PublicRecords.sanitizePauseRoute(value.pauseRoute);
+    let detail='';
+    if(route){
+      const stage={state_lookup:'reading the saved event tab',tab_lookup:'locating the saved event tab in Edge',delivery:'sending Pause to the event tab'}[route.stage];
+      const cancel={no_target:'There was no tab to contact.',rejected:'The follow-up request also failed.',deadline:'The follow-up request timed out.',
+        unverified:'The follow-up reply had no usable status.',replied:'The follow-up request received a status.'}[route.cancel];
+      detail=` Pause ${route.failure==='deadline'?'timed out':'failed'} while ${stage}. ${cancel}`;
+      if(stopPending)detail+=route.stage==='state_lookup'?' Reopen the observer, then click Stop.':' Open the current BTC event, wait for fresh observations, then click Stop.';
+    }
     return `Last ${value.operation==='start'?'Start':'Stop'} check #${value.sequence}: ${value.stage.replaceAll('_',' ')} [${value.code}]${value.elapsedMs===null?'':` (${value.elapsedMs} ms)`}.`
-      +` Stop replies: provider ${value.providerStop.replaceAll('_',' ')}, native ${value.nativePause.replaceAll('_',' ')}.${value.clock==='reversed'?' Clock moved backwards.':''}`;
+      +` Stop replies: provider ${value.providerStop.replaceAll('_',' ')}, native ${value.nativePause.replaceAll('_',' ')}.${value.clock==='reversed'?' Clock moved backwards.':''}${detail}`;
   }
   function renderWorkflow(){
     const known=workflowFresh(),preferences=workflowPreferences(),active=workflowOwnsRun(),recovering=workflowRecovering();
@@ -1117,7 +1158,7 @@ if (globalThis.chrome?.storage) {
     setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
     setText('workflowHelp',blocker?recovering?'This run is recovering automatically; entry actions remain blocked.':workflowStatus.stopPending?'Stop confirmation is pending. Entry actions remain blocked.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.':mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
     if(known&&workflowStatus.state==='running'&&workflowStatus.purpose==='ratings_only')setText('workflowHelp','Jev rates YES and NO for this Manual session. The earlier app order still needs verification before buying can resume.');
-    const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic):'';
+    const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic,workflowStatus.stopPending):'';
     if(diagnostic)setText('workflowHelp',diagnostic);
     setText('workflowStart',recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
     if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||active||!stateLoaded||countdownEditsPending();
@@ -1193,8 +1234,9 @@ if (globalThis.chrome?.storage) {
         if(value.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false
           ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==undefined&&value.automatic.recoveryPending!==false)throw Error('workflow_stop_unverified');
         acceptWorkflow(value);
+        const detail=workflowDiagnosticText(value.diagnostic,true);
         setText('workflowControlResult',(value.observations==='active'?'Public observation is enabled. ':'')+'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
-          +(workflowDiagnosticText(value.diagnostic)?' '+workflowDiagnosticText(value.diagnostic):''));return;
+          +(detail?' '+detail:''));return;
       }
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
@@ -1314,7 +1356,7 @@ if (globalThis.chrome?.storage) {
     manualStatus={...manualStatus,kind:'SUBMITTING'};render();
   }
   function acceptPrivate(value,fromCommit=false){
-    if(value?.snapshot){privateSnapshot=value.snapshot;executionBook=value.executionBook||null;}
+    if(value?.snapshot){privateSnapshot=value.snapshot;acceptExecutionBook(value.executionBook||null);}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
     const matched=b?.roundKey===o?.roundKey&&b?.sourceUrl===o?.sourceUrl&&b?.collectorCommandId===state.collectorCommandId
@@ -1344,8 +1386,8 @@ if (globalThis.chrome?.storage) {
   }
   async function refreshOwnPool(){
     if(ownPoolBusy)return;ownPoolBusy=true;
-    try{const value=await chrome.runtime.sendMessage({type:'OWN_POOL_STATUS'});if(value?.scope==='app-owned-entry')executionBook=value;}
-    catch{executionBook={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};}
+    try{const value=await chrome.runtime.sendMessage({type:'OWN_POOL_STATUS'});if(value?.scope==='app-owned-entry')acceptExecutionBook(value);}
+    catch{acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});}
     finally{ownPoolBusy=false;render();}
   }
   async function enrollOwnPool(){
@@ -1355,8 +1397,8 @@ if (globalThis.chrome?.storage) {
     const [whole,fraction='']=raw.split('.'),declaredCapCents=Number(whole)*100+Number(fraction.padEnd(2,'0'));
     if(!Number.isSafeInteger(declaredCapCents)||declaredCapCents<1||declaredCapCents>2000000000){setText('ownPoolStatus','Enter a positive amount in whole cents.');return;}
     ownPoolBusy=true;render();
-    try{executionBook=await chrome.runtime.sendMessage({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents});}
-    catch{executionBook={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};}
+    try{acceptExecutionBook(await chrome.runtime.sendMessage({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents}));}
+    catch{acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});}
     finally{ownPoolBusy=false;if(byId('ownPoolConfirm'))byId('ownPoolConfirm').checked=false;render();}
   }
   async function refreshPrivateTicket(){

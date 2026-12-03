@@ -11,6 +11,10 @@ test('workflow diagnostics public receipt retains only typed enums and original 
   const health={state:'paused',mode:'manual',reason:'stop_unconfirmed',recoveryPending:false,stopPending:true,cycleLimit:5,remainingCycles:5,deadline:null};
   const clean=workflowHealth({...health,diagnostic:{...diagnostic,orderId:'PRIVATE_CANARY',snapshot:'PRIVATE_CANARY'}});
   assert.deepEqual(clean,{...health,diagnostic});assert.doesNotMatch(JSON.stringify(clean),/PRIVATE_CANARY/);
+  const pauseRoute={stage:'delivery',failure:'rejected',cancel:'unverified'};
+  const routeHealth=route=>workflowHealth({...health,diagnostic:{...diagnostic,pauseRoute:route}}).diagnostic;
+  assert.deepEqual(routeHealth({...pauseRoute,raw:'PRIVATE_CANARY'}),{...diagnostic,pauseRoute});
+  for(const key of Object.keys(pauseRoute))assert.deepEqual(routeHealth({...pauseRoute,[key]:'PRIVATE_CANARY'}),diagnostic);
   for(const change of [{code:'PRIVATE_CANARY'},{stage:'PRIVATE_CANARY'},{nativePause:'PRIVATE_CANARY'},{providerStop:'PRIVATE_CANARY'},
     {operation:'auto'},{sequence:0},{sequence:'1'},{elapsedMs:-1},{elapsedMs:60001},{pauseElapsedMs:NaN},{clock:'PRIVATE_CANARY'}]){
     assert.deepEqual(workflowHealth({...health,diagnostic:{...diagnostic,...change}}),health);

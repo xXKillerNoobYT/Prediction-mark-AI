@@ -89,16 +89,20 @@ function startPanelWorkflow(message){
   const initial=workflow.status();
   if(!['manual','auto'].includes(message.mode)||!Number.isInteger(message.cycleLimit)||message.cycleLimit<0||message.cycleLimit>20
     ||!AutoSession.validLimits(message.limits))return Promise.resolve({...initial,reason:'invalid_workflow_limits'});
-  if(initial.purpose==='ratings_only'&&['starting','running'].includes(initial.state))return Promise.resolve(initial);
+  if(initial.purpose==='ratings_only'&&['starting','running'].includes(initial.state)&&!pendingWorkflowStart?.confirmingStop)return Promise.resolve(initial);
   if(pendingWorkflowStart){
     if(pendingWorkflowStart.stopped)return Promise.resolve(initial);
     const previous=pendingWorkflowStart.message;
-    if(previous.mode!==message.mode||previous.cycleLimit!==message.cycleLimit||Object.keys({...previous.limits,...message.limits}).some(k=>previous.limits[k]!==message.limits[k]))
+    if(previous.mode!==message.mode||previous.cycleLimit!==message.cycleLimit||Object.keys({...previous.limits,...message.limits}).some(k=>previous.limits[k]!==message.limits[k])){
+      if(pendingWorkflowStart.confirmingStop)pendingWorkflowStart.stopped=true;
       return Promise.resolve({...initial,reason:'run_already_active'});
+    }
     return pendingWorkflowStart.task;
   }
   if(initial.state==='running'||initial.state==='starting'||initial.recoveryPending)return workflow.start(message);
-  const attempt={message,stopped:false,provisionalRunId:null},valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
+  const confirmOriginal=initial.stopPending&&message.mode==='manual'&&message.requireStopped===true?workflow.pendingStopForManualStart():null;
+  const attempt={message,confirmingStop:!!confirmOriginal,stopped:false,provisionalRunId:null};
+  const valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
   pendingWorkflowStart=attempt;
   const start=async()=>{
     if(!companionReady()){
@@ -108,18 +112,32 @@ function startPanelWorkflow(message){
       if(!valid())return workflow.status();
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
     }
-    try{await messageDeadline(ensureWorkflowObservations(valid),10000);}
+    let receivers;
+    try{receivers=await messageDeadline(ensureWorkflowObservations(valid,!!confirmOriginal),10000);}
     catch(error){return valid()?{status:'observations_not_ready',reason:error.workflowCode||'observations_unavailable'}:workflow.status();}
     if(!valid())return workflow.status();
     if(initial.stopPending){
-      const current=workflow.status();
-      return current.stopPending?{...current,observations:'active'}:{status:'prior_stop',observations:'active'};
+      const current=()=>valid()&&receivers?.current()===true;
+      let confirmed=false;
+      if(confirmOriginal&&current()){
+        try{confirmed=await messageDeadline(confirmOriginal(current,receivers.verify),10000);}catch{}
+      }
+      if(!valid())return workflow.status();
+      if(!confirmed||!current()){
+        const status=workflow.status();
+        return status.stopPending?{...status,observations:'active'}:{status:'prior_stop',observations:'active'};
+      }
     }
+    const admissionCurrent=()=>valid()&&(!confirmOriginal||receivers.current());
     let admission;
-    try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,valid),5000);}
+    try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,admissionCurrent),5000);}
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
-    const result=admission||await workflow.start(message,attempt.purpose);
+    if(!admissionCurrent())return {status:'observations_not_ready',reason:'collector_changed'};
+    const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
+    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart);
+    if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
+      return workflow.stop('paused','source_or_safety_paused');
     if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
       &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
       if(ratingsFence)ordinaryRunAdmitted=true;
@@ -284,8 +302,8 @@ function mutateResearchEntry(message){
     publishEntry(entryMutation?.roundKey||change.roundKey);return entryMutation===change?entryView(change.roundKey):revokedEntry(authority);
   });entryQueue=task;return task;
 }
-const automaticRequest=(event,proposal,extra={})=>requestPrivate({type:'privateTicket',event,proposal,...extra,
-  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)});
+const automaticRequest=(event,proposal,extra={},onPauseFailure)=>requestPrivate({type:'privateTicket',event,proposal,...extra,
+  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure);
 async function automaticUnavailable(reason,observation=null){
   const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
   automaticRead={ready:false,reason,...(executionBook?{privateReply:{executionBook}}:{})};automaticReadAt=Date.now();return automaticRead;
@@ -399,7 +417,8 @@ async function workflowProvider(){
   }catch(error){throw workflowError(error);}
 }
 async function pauseWorkflowActions(purpose){
-  const value=await automaticRequest('PAUSE'),status=value?.status,order=value?.order;
+  let pauseRoute;
+  const value=await automaticRequest('PAUSE',undefined,{},route=>{pauseRoute=route;}),status=value?.status,order=value?.order;
   const research=purpose==='ratings_only',pausedUnknown=research&&order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause';
   // This acknowledges pausing native preparations, never cancellation of broker orders.
   if(research&&(!ratingsHold()||!order||[...privateRequests].some(record=>financialCommand(record.event)))
@@ -410,11 +429,11 @@ async function pauseWorkflowActions(purpose){
     const reasons=['owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
     const code=reasons.includes(status?.reason)?status.reason:!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
       ||!Number.isSafeInteger(status.generation)||status.generation<0?'invalid_pause_ack':'order_pause_unconfirmed';
-    throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:code});
+    throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:code,pauseRoute});
   }
   return true;
 }
-async function ensureWorkflowObservations(valid){
+async function ensureWorkflowObservations(valid,bindDocuments=false){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
   if(!valid())return;
   function matches(tab,kind,url){
@@ -454,18 +473,30 @@ async function ensureWorkflowObservations(valid){
   connectObserver();
   // A reused tab can navigate or still be loading its document-idle receiver.
   for(let n=0;n<35&&valid();n++){
-    const ready=await Promise.all(roles.map(async({id,kind,url})=>{
+    const probeRoles=()=>Promise.all(roles.map(async({id,kind,url})=>{
       const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(()=>null);
       const tab=await collectorTab(id);
       return reply?.status==='ready'&&reply.role===kind&&reply.collectorCommandId===commandId
-        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url}:null;
+        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url,documentId:reply.documentId}:null;
     }));
+    const ready=await probeRoles();
     if(!valid())return;
     const bindingVersion=collectorBindingVersion,latest=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
     if(latest.enabled!==true||!bound(latest))throw changed();
     if(ready.every(Boolean)){
       const tabs=await Promise.all(roles.map(role=>collectorTab(role.id)));if(!valid())return;
-      if(bindingVersion===collectorBindingVersion&&ready.every((value,index)=>value.href===tabs[index]?.url&&value.version===tabNavigationVersions.get(roles[index].id)))return;
+      const current=()=>bindingVersion===collectorBindingVersion&&ready.every((value,index)=>
+        value.version===tabNavigationVersions.get(roles[index].id)&&!replacedTabs.has(roles[index].id));
+      if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)&&(!bindDocuments||Market.publicEventUrl(ready[0].href))){
+        if(!bindDocuments)return;
+        if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return;
+        return {current,verify:async()=>{
+          const checked=await probeRoles();
+          const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+          return current()&&state.enabled===true&&bound(state)&&checked.every((value,index)=>
+            value?.documentId===ready[index].documentId&&value.href===ready[index].href);
+        }};
+      }
     }
     await new Promise(resolve=>setTimeout(resolve,200));
   }
@@ -592,9 +623,9 @@ async function drainRecords(){
     }
   }finally{recordDrain=false;}
 }
-function messageDeadline(promise,ms) {
+function messageDeadline(promise,ms,timeoutError) {
   let timer;
-  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('content_timeout')),ms);})])
+  return Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(timeoutError??Error('content_timeout')),ms);})])
     .finally(()=>clearTimeout(timer));
 }
 async function collectFromVisiblePanel() {
@@ -1143,7 +1174,8 @@ if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnec
 connectObserver();
 
 const receiptDiagnostics=new Set(['review_still_visible','review_gone','receipt_id_unverified','receipt_fields_unverified']);
-function requestPrivate(message,manualUi=false){
+const pauseDeadline=Symbol('pause deadline');
+function requestPrivate(message,manualUi=false,onPauseFailure){
   const fenceGeneration=ratingsGeneration;
   if(financialCommand(message.event)&&ratingsHold())return Promise.resolve(ratingsLocked());
   if(message.event==='READ'&&[...privateRequests].some(record=>['PAUSE','OFF'].includes(record.event)))
@@ -1161,7 +1193,7 @@ function requestPrivate(message,manualUi=false){
     }
     privateRequests.add(record);
     const publish=value=>{privateRequests.delete(record);reply(value);};
-    async function cancel(){
+    async function cancel(pauseFailure){
       if(record.submissionReserved){
         const previous=privateRounds.get(record.roundKey);
         if(previous){previous.version++;previous.order={...previous.order,kind:'UNKNOWN',reason:'previous_document_submission_unresolved'};}
@@ -1169,10 +1201,16 @@ function requestPrivate(message,manualUi=false){
       }
       if(record.tabId===null)return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};
       try{
-        const result=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'privateTicket',event:'CANCEL',commandId:record.commandId}),500);
-        return result?.status&&typeof result.status==='object'?{status:result.status,...(result.order?{order:result.order}:{})}:{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
-      }catch{return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};}
+        const result=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'privateTicket',event:'CANCEL',commandId:record.commandId}),500,pauseFailure?pauseDeadline:undefined);
+        const hasStatus=result?.status&&typeof result.status==='object';
+        if(pauseFailure)pauseFailure.cancel=hasStatus?'replied':'unverified';
+        return hasStatus?{status:result.status,...(result.order?{order:result.order}:{})}:{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'},order:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
+      }catch(error){
+        if(pauseFailure)pauseFailure.cancel=error===pauseDeadline?'deadline':'rejected';
+        return {status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}};
+      }
     }
+    let pauseStage='state_lookup';
     const routing=Promise.resolve().then(async()=>{
       if(financialCommand(message.event)){
         await ratingsFenceBoot;
@@ -1199,11 +1237,12 @@ function requestPrivate(message,manualUi=false){
           if(message.proposal?.action==='BUY'&&ownExecution&&message.proposal.eligibilityScope!=='app-owned-entry')return {order:{kind:'PAUSED',reason:'app_entry_scope_required'}};
         }
       }
+      pauseStage='tab_lookup';
       const tab=await chrome.tabs.get(state.eventTabId);
       if(pausing&&record.terminal)return;
       if(!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url||'')
         &&!(pausing&&/^https:\/\/robinhood\.com\/prediction-markets(?:[/?#]|$)/.test(tab.url||'')))return {status:{kind:'PAUSED',reason:'owned_event_tab_changed'}};
-      if(Date.now()>=record.expiresAt){if(pausing)throw Error('content_timeout');return cancel();}
+      if(Date.now()>=record.expiresAt){if(pausing)throw pauseDeadline;return cancel();}
       if(message.event==='COMMIT'){
         const publicState=await chrome.storage.local.get('observation'),prior=privateRounds.get(publicState.observation?.roundKey);
         if(prior?.order?.kind!=='REVIEW_READY'||prior.order.review?.id!==message.reviewId)return {order:unresolvedOrder(prior?.order)?prior.order:{kind:'PAUSED',reason:'review_not_current'}};
@@ -1244,18 +1283,24 @@ function requestPrivate(message,manualUi=false){
       if(record.entry&&!entryCurrent(record.entryAuthority,record.roundKey||state.observation?.roundKey))return entryPaused();
       if(financialCommand(message.event)&&(ratingsHold()||ratingsGeneration!==fenceGeneration))return ratingsLocked();
       const receiptTimeout=pausing?Math.max(0,record.expiresAt-Date.now()):preparing?8500:manual?2500:1500;
-      if(pausing&&receiptTimeout===0)throw Error('content_timeout');
+      if(pausing&&receiptTimeout===0)throw pauseDeadline;
       record.dispatched=true;
       if(message.event==='READ'&&ownExecution){record.ownReadTargets=(executionBook.readTargets||[]).filter(target=>target.roundKey===state.observation?.roundKey
         &&target.contractFingerprint===PublicRecords.contractFingerprint(state.observation)&&target.sourceUrl===state.observation?.sourceUrl);
         record.ownReadRequest='read-'+crypto.randomUUID();record.ownStartedAt=Date.now();}
+      pauseStage='delivery';
       const response=chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
         commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt,
         ...(ownExecution?{executionBook,ownPermit:record.ownTransport,...(record.ownReadTargets?{ownReadTargets:record.ownReadTargets}: {})}: {})});
       return pausing?response:messageDeadline(response,receiptTimeout);
     });
-    const outcome=pausing?messageDeadline(routing,Math.max(0,record.expiresAt-Date.now())):routing;
-    outcome.catch(()=>{if(pausing)record.terminal=true;return cancel();}).then(async response=>{
+    const outcome=pausing?messageDeadline(routing,Math.max(0,record.expiresAt-Date.now()),pauseDeadline):routing;
+    outcome.catch(error=>{
+      if(pausing)record.terminal=true;
+      if(!onPauseFailure)return cancel();
+      const route={stage:pauseStage,failure:error===pauseDeadline?'deadline':'rejected',cancel:'no_target'};
+      return cancel(route).then(response=>{onPauseFailure(route);return response;});
+    }).then(async response=>{
       const {receiptDiagnostic,...withoutDiagnostic}=response||{};
       const value=receiptDiagnostic===undefined?response:withoutDiagnostic;
       if(pausing)record.terminal=true;

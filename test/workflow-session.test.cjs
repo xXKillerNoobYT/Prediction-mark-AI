@@ -568,6 +568,22 @@ async function exhaustedNativePause(mode='manual',cycleLimit=3){
   assert.equal(f.flow.status().deadline,null);return f;
 }
 
+test('a deliberate pending Stop recheck after passive expiry keeps the original cause and never buys more passive probes',async()=>{
+  const f=await exhaustedNativePause();let probes=0;
+  f.pauseHook(()=>{probes++;return false;});
+  for(let i=0;i<3;i++){await f.flow.refresh();await settlePauseProbe();f.advance(1000);}
+  assert.equal(probes,3);f.advance(30000);
+  const original=f.flow.status(),retry=f.flow.pendingStopForManualStart();
+  assert.equal(await retry(()=>true,()=>true),false);
+  assert.equal(await retry(()=>true,()=>true),false,'the same user attempt cannot replay its native sample');
+  for(let i=0;i<4;i++){await f.flow.refresh();await settlePauseProbe();f.advance(1000);}
+  assert.equal(probes,4);assert.deepEqual(f.flow.status().diagnostic,original.diagnostic);
+  f.pauseHook(()=>true);
+  assert.equal(await f.flow.pendingStopForManualStart()(()=>true,()=>true),true);
+  assert.equal(f.flow.status().reason,'workflow_start_failed');assert.equal(f.flow.status().stopPending,false);
+  assert.equal(f.controls.filter(v=>v.action==='stop').length,2);assert.equal(f.controls.filter(v=>v.action==='start').length,0);
+});
+
 test('native pause reconciliation repairs failed startup without restarting either mode',async()=>{
   for(const mode of ['manual','auto']){
     const f=await exhaustedNativePause(mode),before=f.flow.status();let acknowledgements=0;

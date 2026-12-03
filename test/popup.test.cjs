@@ -736,6 +736,32 @@ test('workflow diagnostics show distinct actor failure on failed Start and later
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
 });
 
+test('Stop routing details identify the first failed step and give the next action only while Stop is pending',async()=>{
+  const diagnostic={operation:'start',sequence:4,stage:'native_pause',code:'ticket_timeout_stop_unconfirmed',elapsedMs:null,
+    providerStop:'off',nativePause:'ticket_timeout_stop_unconfirmed',pauseElapsedMs:null,clock:'valid'};
+  const fixture=candidateFixture('YES'),pauseRoute={stage:'state_lookup',failure:'rejected',cancel:'no_target',privateUrl:'PRIVATE_CANARY'};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    workflowStatus:{state:'stopped',mode:'manual'},workflowStartResult:{state:'paused',reason:'stop_unconfirmed',stopPending:true,diagnostic:{...diagnostic,pauseRoute}}});
+  await f.click('workflowStart');
+  const label=()=>f.elements.get('workflowHelp').textContent;
+  let now=fixture.now;
+  const refresh=async change=>{
+    f.updateWorkflow(change);f.setNow(now+=3000);f.render();await f.flush();f.render();await f.flush();
+  };
+  assert.match(label(),/Pause failed while reading the saved event tab.*Reopen the observer, then click Stop/);
+  assert.ok(f.elements.get('workflowControlResult').textContent.endsWith(label()));
+  for(const stage of ['tab_lookup','delivery']){
+    await refresh({diagnostic:{...diagnostic,pauseRoute:{stage,failure:'deadline',cancel:'replied'}}});
+    assert.match(label(),stage==='tab_lookup'?/timed out while locating the saved event tab in Edge/:/timed out while sending Pause to the event tab/);
+    assert.match(label(),/wait for fresh observations, then click Stop/);
+  }
+  await refresh({state:'stopped',reason:'user_stopped',stopPending:false,diagnostic:{...diagnostic,pauseRoute}});
+  assert.doesNotMatch(label(),/click Stop|PRIVATE_CANARY/);
+  await refresh({diagnostic:{...diagnostic,pauseRoute:{...pauseRoute,stage:'PRIVATE_CANARY'}}});
+  assert.doesNotMatch(label(),/Pause failed while|PRIVATE_CANARY/);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+});
+
 test('Jev failure UI shows safe codes, failure time, retry deadline and count instead of Running',async()=>{
   for(const [code,recovery]of [['provider_authentication_required','manual'],['provider_payment_required','manual'],['archive_append_failed','manual'],
     ['provider_rate_limited','retry'],['provider_network_unavailable','cooldown'],['provider_response_invalid','retry']]){
@@ -2209,6 +2235,64 @@ test('in-flight forecast does not bypass expired, changed-market or durable own-
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook:book,providerStatus:{...fixture.providerStatus,requestInFlight:true}});
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true,fault);await f.click('yesSelectBUY');
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,fault);
+  }
+});
+test('Settings and Executions describe held app receipt evidence without disclosing order details or changing controls',async()=>{
+  const now=Date.parse('2026-12-03T04:00:00Z');
+  const base={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,state:'blocked',reason:'own_submission_unresolved',
+    readTargets:[{brokerOrderId:'private-order-reference'}]};
+  for(const [change,expected] of [
+    [{receiptEvidence:'known_reference'},/matching Robinhood order reference was saved for each unresolved attempt/],
+    [{receiptEvidence:'known_reference',validatedAt:now-4999},/matching Robinhood order reference was saved for each unresolved attempt/],
+    [{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    [{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference. Others had no matched receipt saved/],
+    [{receiptEvidence:'private-order-reference'},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:now-5000},/Last checked .*current status unverified.*matching Robinhood order reference was saved/],
+    [{receiptEvidence:'known_reference',validatedAt:now+1},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:'unknown'},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:null},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',validatedAt:-1},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',authority:'unverified'},/cannot verify which Robinhood order references/],
+    [{receiptEvidence:'known_reference',reason:'own_ledger_unavailable'},/cannot verify which Robinhood order references/],
+    [{reason:'legacy_own_submission_unresolved'},/cannot verify which Robinhood order references/],
+    [{state:'ready',reason:null,receiptEvidence:'first_receipt_missing'},null],
+    [{reason:'own_fees_unknown',receiptEvidence:'known_reference'},null],
+  ]){
+    for(const panel of [false,true]){
+      const f=await harness({now,panel,settings:!panel,executionBook:{...base,...change}});
+      const status=f.elements.get(panel?'heldReceiptStatus':'ownPoolStatus').textContent;
+      if(panel)assert.equal(f.elements.get('heldReceiptStatus').hidden,!expected);
+      if(expected)assert.match(status,expected);else assert.doesNotMatch(status,/Robinhood order reference|matched receipt saved/);
+      assert.doesNotMatch(status,/private-order-reference/);
+      assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.event==='COMMIT'||m.event==='PREPARE'),false);
+    }
+  }
+  const f=await harness({settings:true,now,workflowStatus:{startBlocker:'execution_uncertain'},
+    executionBook:{...base,state:'ready',reason:null,validatedAt:now-5000}});
+  assert.match(f.elements.get('ownPoolStatus').textContent,/cannot verify which Robinhood order references/);
+});
+test('Settings keeps only a verified receipt result as a dated observation after thirty seconds',async()=>{
+  const now=Date.parse('2026-12-03T04:00:00Z');
+  for(const [caseName,change,expected] of [
+    ['known',{},/matching Robinhood order reference was saved/],
+    ['missing',{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    ['mixed',{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference/],
+    ['future at read',{validatedAt:now+100},null],
+    ['invalid book',{reason:'own_ledger_unavailable'},null],
+    ['unknown prior hold',{receiptEvidence:undefined},null],
+    ['older non-hold',{state:'ready',reason:null},null],
+  ]){
+    const f=await harness({now,settings:true,executionBook:{schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
+      state:'blocked',reason:'own_submission_unresolved',validatedAt:now,receiptEvidence:'known_reference',...change}});
+    const status=()=>f.elements.get('ownPoolStatus').textContent;
+    assert.doesNotMatch(status(),/Last checked/);
+    f.setNow(now+30000);f.render();await f.flush();
+    if(expected){
+      assert.ok(status().includes('Last checked '+new Date(now).toISOString()+' (current status unverified)'),caseName);
+      assert.match(status(),expected);
+    }else assert.doesNotMatch(status(),/Last checked|matching Robinhood order reference was saved|no matched receipt saved/,caseName);
+    assert.equal(f.panelMessages.filter(m=>m.type==='OWN_POOL_STATUS').length,1,caseName);
+    assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.type==='privateTicket'),false,caseName);
   }
 });
 test('budget enrollment is explicit and missing enrolled history has distinct repair guidance',async()=>{

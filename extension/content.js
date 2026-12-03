@@ -511,7 +511,7 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     chrome.storage.local.get(['enabled',roleKey,'collectorCommandId']).then(state=>{
       if(contextAlive&&href===location.href&&state.enabled===true&&state[roleKey]===message.tabId
         &&Number.isSafeInteger(message.collectorCommandId)&&message.collectorCommandId===state.collectorCommandId){
-        reply({status:'ready',role,sourceUrl,collectorCommandId:state.collectorCommandId});
+        reply({status:'ready',role,sourceUrl,collectorCommandId:state.collectorCommandId,documentId:observerDocumentId});
       }else reply({status:'inactive'});
     },()=>reply({status:'unavailable'}));return true;
   }
