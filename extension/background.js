@@ -89,7 +89,7 @@ function startPanelWorkflow(message){
   const initial=workflow.status();
   if(!['manual','auto'].includes(message.mode)||!Number.isInteger(message.cycleLimit)||message.cycleLimit<0||message.cycleLimit>20
     ||!AutoSession.validLimits(message.limits))return Promise.resolve({...initial,reason:'invalid_workflow_limits'});
-  if(initial.purpose==='ratings_only'&&['starting','running'].includes(initial.state))return Promise.resolve(initial);
+  if(initial.purpose==='ratings_only'&&['starting','running'].includes(initial.state)&&!pendingWorkflowStart?.confirmingStop)return Promise.resolve(initial);
   if(pendingWorkflowStart){
     if(pendingWorkflowStart.stopped)return Promise.resolve(initial);
     const previous=pendingWorkflowStart.message;
@@ -134,8 +134,10 @@ function startPanelWorkflow(message){
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
     if(!admissionCurrent())return {status:'observations_not_ready',reason:'collector_changed'};
-    attempt.confirmingStop=false;
-    const result=admission||await workflow.start(message,attempt.purpose);
+    const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
+    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart);
+    if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
+      return workflow.stop('paused','source_or_safety_paused');
     if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
       &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
       if(ratingsFence)ordinaryRunAdmitted=true;
