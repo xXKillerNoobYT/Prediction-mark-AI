@@ -118,8 +118,53 @@ function manualRatingsRun(initialTime=start+60000,initialQuarter=0){
   provider.configure({key:'offline-only',commandId:++commandId});
   return {safety,provider,flow,commands,calls:()=>calls,accepted:()=>accepted,append:fn=>{append=fn;},
     start:()=>flow.start({mode:'manual',requireStopped:true,cycleLimit:5,limits:Workflow.defaults},'ratings_only'),
-    at(time,index,missing=false){now=time;input=verifiedWorkerInput(now,index);if(missing){input.observation=null;input.snapshot=Public.snapshot(null,input.spot,false,'recording',now);}return input;}};
+    at(time,index,missing=false,instrumentId=null){now=time;input=verifiedWorkerInput(now,index,'first',instrumentId);if(missing){input.observation=null;input.snapshot=Public.snapshot(null,input.spot,false,'recording',now);}return input;}};
 }
+
+test('Manual ratings remember the first identified adjacent market throughout bounded waits and publication',async()=>{
+  const end=start+900000;
+  for(const scenario of ['changed','same','initially_unknown','acquired_during_wait','acquired_then_missing','changed_while_waiting','changed_url','known_then_missing','late_publication','original_expiry']){
+    const r=manualRatingsRun();
+    const waiting=(time,id)=>{
+      const input=r.at(time,1,false,id);
+      input.observation.sourceHealth.sourceStatus='stale';
+      input.snapshot=Public.snapshot(input.observation,input.spot,false,'recording',time);
+      const proof=r.safety();assert.equal(proof.ratingsOnlyReady,false);assert.equal(proof.ratingsOnlyMarket.boundary,true);
+      assert.equal(proof.ratingsOnlyMarket.exchangeContractId,id);
+    };
+    try{
+      r.at(end-1000,0);const opened=await r.start();assert.equal(opened.state,'running');
+      const incident=r.safety().incidentId;
+      waiting(end+1000,['initially_unknown','acquired_during_wait','acquired_then_missing'].includes(scenario)?null:firstInstrument);
+      assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
+      r.at(end+3000,1,true);assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
+      const interimId=['acquired_during_wait','acquired_then_missing'].includes(scenario)?firstInstrument:scenario==='changed_while_waiting'?secondInstrument:null;
+      waiting(end+50000,interimId);
+      assert.equal((await r.provider.tick()).status,scenario==='changed_while_waiting'?'not_started':'waiting_for_current_data');assert.equal(r.calls(),0);
+      const time=end+(scenario==='original_expiry'?120000:119999);
+      const id=['known_then_missing','acquired_then_missing','late_publication','changed_url'].includes(scenario)?null:['same','changed_while_waiting','original_expiry'].includes(scenario)?firstInstrument:secondInstrument;
+      const next=r.at(time,1,false,id);
+      if(scenario==='changed_url'){
+        next.observation=Public.sanitizeObservation({...next.observation,sourceUrl:'https://robinhood.com/events/other-parsed-btc'});
+        next.snapshot=Public.snapshot(next.observation,next.spot,false,'recording',time);
+      }
+      assert.equal(r.safety().ratingsOnlyReady,true);
+      if(scenario==='late_publication')r.append(async()=>{r.at(time+1,1,false,secondInstrument);});
+      const result=await r.provider.tick(),state=r.provider.status();
+      const accepted=['same','initially_unknown','known_then_missing','acquired_then_missing'].includes(scenario);
+      assert.equal(result.status,accepted?'forecast_recorded':scenario==='late_publication'?'discarded':'not_started',scenario);
+      assert.equal(r.calls(),accepted||scenario==='late_publication'?1:0,scenario);
+      assert.equal(r.accepted(),accepted?1:0,scenario);assert.equal(state.safety.incidentId,incident);
+      if(accepted){
+        assert.equal(state.ratingsOnlyInstrumentId,scenario==='initially_unknown'?secondInstrument:firstInstrument,scenario);
+        assert.equal((await r.flow.refresh()).deadline,opened.deadline);
+      }else{
+        assert.equal(state.running,false);assert.equal(state.lastForecast,null);
+        assert.equal((await r.provider.tick()).status,'not_started');
+      }
+    }finally{r.provider.stop();}
+  }
+});
 
 test('Manual ratings start on a fresh market preserves an older window uncertainty and five elapsed windows across missing events',async()=>{
   const r=manualRatingsRun(start-1000,-1),q=900000,deadline=start+5*q;
