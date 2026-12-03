@@ -736,6 +736,32 @@ test('workflow diagnostics show distinct actor failure on failed Start and later
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
 });
 
+test('Stop routing details identify the first failed step and give the next action only while Stop is pending',async()=>{
+  const diagnostic={operation:'start',sequence:4,stage:'native_pause',code:'ticket_timeout_stop_unconfirmed',elapsedMs:null,
+    providerStop:'off',nativePause:'ticket_timeout_stop_unconfirmed',pauseElapsedMs:null,clock:'valid'};
+  const fixture=candidateFixture('YES'),pauseRoute={stage:'state_lookup',failure:'rejected',cancel:'no_target',privateUrl:'PRIVATE_CANARY'};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    workflowStatus:{state:'stopped',mode:'manual'},workflowStartResult:{state:'paused',reason:'stop_unconfirmed',stopPending:true,diagnostic:{...diagnostic,pauseRoute}}});
+  await f.click('workflowStart');
+  const label=()=>f.elements.get('workflowHelp').textContent;
+  let now=fixture.now;
+  const refresh=async change=>{
+    f.updateWorkflow(change);f.setNow(now+=3000);f.render();await f.flush();f.render();await f.flush();
+  };
+  assert.match(label(),/Pause failed while reading the saved event tab.*Reopen the observer, then click Stop/);
+  assert.ok(f.elements.get('workflowControlResult').textContent.endsWith(label()));
+  for(const stage of ['tab_lookup','delivery']){
+    await refresh({diagnostic:{...diagnostic,pauseRoute:{stage,failure:'deadline',cancel:'replied'}}});
+    assert.match(label(),stage==='tab_lookup'?/timed out while locating the saved event tab in Edge/:/timed out while sending Pause to the event tab/);
+    assert.match(label(),/wait for fresh observations, then click Stop/);
+  }
+  await refresh({state:'stopped',reason:'user_stopped',stopPending:false,diagnostic:{...diagnostic,pauseRoute}});
+  assert.doesNotMatch(label(),/click Stop|PRIVATE_CANARY/);
+  await refresh({diagnostic:{...diagnostic,pauseRoute:{...pauseRoute,stage:'PRIVATE_CANARY'}}});
+  assert.doesNotMatch(label(),/Pause failed while|PRIVATE_CANARY/);
+  assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+});
+
 test('Jev failure UI shows safe codes, failure time, retry deadline and count instead of Running',async()=>{
   for(const [code,recovery]of [['provider_authentication_required','manual'],['provider_payment_required','manual'],['archive_append_failed','manual'],
     ['provider_rate_limited','retry'],['provider_network_unavailable','cooldown'],['provider_response_invalid','retry']]){

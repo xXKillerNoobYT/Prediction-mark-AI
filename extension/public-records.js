@@ -480,7 +480,13 @@ function researchEntryAllowed(entry,roundKey,{running=false,allowReported=false,
   return entry.origin==='default'?entry.state==='unknown'&&entry.hold===true:acknowledged;
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed};
+function sanitizePauseRoute(value){
+  if(!value||typeof value!=='object'||Array.isArray(value)||!['state_lookup','tab_lookup','delivery'].includes(value.stage)
+    ||!['rejected','deadline'].includes(value.failure)||!['no_target','rejected','deadline','unverified','replied'].includes(value.cancel))return null;
+  return {stage:value.stage,failure:value.failure,cancel:value.cancel};
+}
+
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);
