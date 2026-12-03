@@ -53,6 +53,42 @@ function verifiedWorkerInput(now,quarter=0,generation='first'){
     snapshot:Public.snapshot(observation,spot,false,'recording',now)};
 }
 
+test('ratings-only permission uses current public evidence and preserves the original order incident',()=>{
+  const now=start+12000;
+  const store={supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}};
+  const supervisor=createSafetySupervisor({now:()=>now,store});
+  const healthy=verifiedWorkerInput(now);
+  assert.equal(supervisor.observe(healthy).ratingsOnlyReady,false);
+  const held={...healthy,executionUncertain:true};
+  const original=supervisor.observe(held);
+  assert.equal(original.ready,false);
+  assert.equal(original.ratingsOnlyReady,true);
+  const stale=structuredClone(held);
+  stale.snapshot.observedAt=new Date(now-5000).toISOString();
+  assert.equal(supervisor.observe(stale).ratingsOnlyReady,false);
+  const recovered=supervisor.observe(held);
+  assert.equal(recovered.ratingsOnlyReady,true);
+  assert.equal(recovered.incidentId,original.incidentId);
+  assert.equal(recovered.acknowledged,false);
+  assert.equal(recovered.resumeAvailable,false);
+  assert.ok(recovered.reasons.includes('event_stale'));
+  const conflict=structuredClone(held);
+  conflict.snapshot.quoteStatus.NO.status='conflicting';
+  assert.equal(supervisor.observe(conflict).ratingsOnlyReady,false);
+  for(const corrupt of [
+    value=>{value.snapshot.logStatus='restore_partial';},
+    value=>{value.snapshot.terms.condition='unverified';},
+    value=>{value.snapshot.acquisition.spotReadAt=new Date(now-2000).toISOString();},
+    value=>{value.collectorStopped=true;},
+    value=>{value.connection.connected=false;},
+  ]){
+    const faulty=structuredClone(held);corrupt(faulty);
+    assert.equal(supervisor.observe(faulty).ratingsOnlyReady,false);
+  }
+  assert.equal(createSafetySupervisor({now:()=>now}).observe(held).ratingsOnlyReady,false);
+  assert.equal(createSafetySupervisor({now:()=>now,store:{...store,save(){throw Error('unavailable');}}}).observe(held).ratingsOnlyReady,false);
+});
+
 test('R1 adjacent incomplete BTC successor retains only bounded analysis recovery',()=>{
   for(const crosses of [false,true]){
     let now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));

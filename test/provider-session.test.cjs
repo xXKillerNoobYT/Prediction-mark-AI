@@ -103,6 +103,63 @@ function fixture(start = BASE) {
     quoteTime(time=now){const observedAt=new Date(time).toISOString();current={...current,observedAt,pairs:current.pairs.map(pair=>({...pair,observedAt}))};},
     current:()=>current};
 }
+function ratingsFixture(limit=5){
+  const f=fixture(),records=[],gate=pendingForecastIo();
+  const safety={state:'paused',ready:false,resumeAvailable:false,ratingsOnlyReady:true,
+    incidentId:'held',observerInstanceId:'worker',observerGeneration:'socket',reasons:['execution_uncertain']};
+  let calls=0,acks=0,accept=true;
+  const provider=createProviderSession({now:f.now,getContext:f.getContext,getSafety:()=>safety,
+    requestReady:()=>accept, resumeSafety:()=>{acks++;return false;},
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),
+    fetchImpl:()=>{calls++;return gate.promise;}});
+  provider.configure({key:'test-fixture-only',commandId:1});
+  provider.updateSettings({...provider.status().settings,roundLimit:limit});
+  const start={action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'held',observerGeneration:'socket',commandId:2};
+  return {f,provider,safety,records,start,calls:()=>calls,acks:()=>acks,accept:v=>{accept=v;},
+    respond:()=>gate.resolve(new Response(JSON.stringify(response())))};
+}
+test('manual ratings-only accepts one public forecast with the selected countdown and no trading recommendation',async()=>{
+  const a=ratingsFixture(),status=a.provider.control(a.start);
+  assert.equal(status.running,true);
+  assert.equal(status.purpose,'ratings_only');
+  assert.equal(status.safety.ready,false);
+  assert.equal(status.analysisSession.deadline,'2026-11-15T00:45:00.000Z');
+  assert.throws(()=>a.provider.updateSettings({...status.settings,roundLimit:0}),/countdown/);
+  const result=a.provider.tick();assert.equal(a.calls(),1);a.respond();
+  assert.equal((await result).status,'forecast_recorded');
+  const current=a.provider.status();
+  assert.ok(current.lastForecast);assert.equal(current.estimateValidity.forecastCurrent,true);
+  assert.equal(current.recommendation,null);assert.equal(current.estimateValidity.eligible,false);
+  assert.equal(a.records[0].forecast.recommendation.action,'WAIT');
+  assert.equal(a.acks(),0);
+  a.f.advance(71*60000);
+  assert.equal(a.provider.status().analysisSession.phase,'completed');
+  assert.equal(a.provider.status().lastForecast,null);
+  assert.equal((await a.provider.tick()).status,'not_started');
+});
+test('manual ratings-only requires its explicit incident and worker generation before spending',async()=>{
+  for(const change of [{ratingsIncidentId:'other'},{observerGeneration:'other'},{newSession:false}]){
+    const a=ratingsFixture();assert.equal(a.provider.control({...a.start,...change}).running,false);
+    assert.equal((await a.provider.tick()).status,'not_started');assert.equal(a.calls(),0);assert.equal(a.acks(),0);
+  }
+  const a=ratingsFixture();a.safety.ratingsOnlyReady=false;
+  assert.equal(a.provider.control(a.start).running,false);assert.equal(a.acks(),0);
+});
+test('manual ratings-only fences deferred outputs on Stop, transport replacement or stale public data',async()=>{
+  for(const revoke of ['stop','worker','socket','stale','capture']){
+    const a=ratingsFixture(0);assert.equal(a.provider.control(a.start).analysisSession.deadline,null);
+    const pending=a.provider.tick();assert.equal(a.calls(),1);
+    if(revoke==='stop')a.provider.control({action:'stop',commandId:3});
+    if(revoke==='worker')a.safety.observerInstanceId='replacement';
+    if(revoke==='socket')a.safety.observerGeneration='replacement';
+    if(revoke==='stale')a.safety.ratingsOnlyReady=false;
+    if(revoke==='capture')a.accept(false);
+    a.respond();assert.equal((await pending).status,'discarded');
+    assert.equal(a.provider.status().lastForecast,null);assert.equal(a.records.length,0);
+    assert.equal(a.acks(),0);a.provider.stop();
+  }
+});
+
 function response() {
   return {model:'typesafe/jev-1.14',usage:{cost:0.001,input_tokens:100},answers:{
     action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
