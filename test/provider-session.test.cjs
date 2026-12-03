@@ -103,7 +103,7 @@ function fixture(start = BASE) {
     quoteTime(time=now){const observedAt=new Date(time).toISOString();current={...current,observedAt,pairs:current.pairs.map(pair=>({...pair,observedAt}))};},
     current:()=>current};
 }
-function ratingsFixture(limit=5,stateStore=null){
+function ratingsFixture(limit=5,stateStore=null,sessionOptions=()=>({})){
   const f=fixture(),records=[],gate=pendingForecastIo();
   const safety={state:'paused',ready:false,resumeAvailable:false,ratingsOnlyReady:true,
     incidentId:'held',observerInstanceId:'worker',observerGeneration:'socket',reasons:['execution_uncertain'],
@@ -112,7 +112,7 @@ function ratingsFixture(limit=5,stateStore=null){
   const provider=createProviderSession({now:f.now,stateStore,getContext:f.getContext,getSafety:()=>safety,
     requestReady:()=>accept, resumeSafety:()=>{acks++;return false;},
     getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),
-    fetchImpl:()=>{calls++;return gate.promise;}});
+    fetchImpl:()=>{calls++;return gate.promise;},...sessionOptions(f)});
   provider.configure({key:'test-fixture-only',commandId:1});
   provider.updateSettings({...provider.status().settings,roundLimit:limit});
   const start={action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'held',observerGeneration:'socket',commandId:2};
@@ -148,6 +148,56 @@ test('manual ratings-only requires its explicit incident and worker generation b
   const a=ratingsFixture();a.safety.ratingsOnlyReady=false;
   assert.equal(a.provider.control(a.start).running,false);assert.equal(a.acks(),0);
 });
+
+for(const boundary of ['request','response','append'])for(const captureState of
+  (boundary==='request'?['newer_pending']:['newer_pending','unverified','stale'])){
+  test('manual ratings publication: '+captureState+' at '+boundary,async t=>{
+    const issued=7;
+    let latestIssued=issued,storedCycle=issued,appends=0,changeCapture;
+    const a=ratingsFixture(5,null,f=>{
+      const at=f.current().observedAt;
+      const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
+      function publicContext(settings){
+        const acquisition={generation:'socket',cycleId:storedCycle,status:'paired',capturedAt:at,eventReadAt:at,spotReadAt:at};
+        const observation={...f.current(),sourceHealth:health,acquisition};
+        return f.history.packet(observation,{...health,price:'$63,800.00',observedAt:at},f.now(),settings);
+      }
+      function applyChange(){
+        if(captureState==='newer_pending')latestIssued++;
+        if(captureState==='unverified')storedCycle=1000;
+        if(captureState==='stale')f.advance(6000);
+      }
+      function knownCapture(packet){
+        const capture=packet.current.observation.acquisition;
+        return packet.current.liveUsable===true&&capture?.generation==='socket'&&capture.cycleId===issued;
+      }
+      const requestReady=packet=>knownCapture(packet)&&packet.current.observation.acquisition.cycleId===latestIssued;
+      assert.ok(requestReady(publicContext({})));
+      changeCapture=applyChange;
+      if(boundary==='request')applyChange();
+      return {requireLive:true,getContext:publicContext,requestReady,ratingsPublishReady:knownCapture,
+        appendForecast(){appends++;if(boundary==='append')applyChange();}};
+    });
+    t.after(()=>a.provider.stop());
+    assert.equal(a.provider.control(a.start).running,true);
+    const result=a.provider.tick();
+    if(boundary==='request'){
+      assert.equal((await result).status,'waiting_for_current_data');
+      assert.equal(a.calls(),0);assert.equal(appends,0);return;
+    }
+    assert.equal(a.calls(),1);
+    if(boundary==='response')changeCapture();
+    a.respond();
+    const published=captureState==='newer_pending';
+    assert.equal((await result).status,published?'forecast_recorded':'discarded');
+    const status=a.provider.status();
+    assert.equal(status.requestInFlight,false);assert.equal(status.estimateValidity.forecastCurrent,published);
+    assert.equal(status.purpose,'ratings_only');assert.equal(status.state,'running');
+    assert.equal(status.recommendation,null);assert.equal(a.provider.entryResearchRunning(),false);
+    assert.equal(appends,boundary==='append'||published?1:0);
+    assert.equal(a.calls(),1);
+  });
+}
 test('manual ratings-only fences deferred outputs on Stop, transport replacement or stale public data',async()=>{
   for(const revoke of ['stop','worker','socket','stale','capture']){
     const a=ratingsFixture(0);assert.equal(a.provider.control(a.start).analysisSession.deadline,null);
