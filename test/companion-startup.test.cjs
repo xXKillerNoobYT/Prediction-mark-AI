@@ -80,16 +80,26 @@ function background(probe){
   return rig({workflowWrites:true,startupProbe:probe});
 }
 
-test('S1 actual background rejects early workflow and Auto starts while the host is pending',async()=>{
+test('one header Start can be stopped before cold host readiness without replaying Auto',async()=>{
   let accept;const store={};const probe={store:{async get(k){return {[k]:store[k]};},async set(v){Object.assign(store,v);}},connectNative(){return {onMessage:{addListener(fn){accept=fn;}},onDisconnect:{addListener(){}},postMessage(m){probe.message=m;},disconnect(){}};}};
   const r=background(probe);await flush();assert.equal(probe.message.op,'ENSURE_STATUS');
-  const start=await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:r.limits});assert.equal(start.status,'companion_not_ready');
+  const start=r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:r.limits});
   assert.equal((await r.invoke({type:'AUTO_ARM',limits:r.limits})).reason,'companion_not_ready');
   assert.equal(r.writes.some(w=>w.body?.action==='start'),false);assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
-  await r.invoke({type:'WORKFLOW_STOP'});accept(reply(probe.message));await flush();await flush();
+  await r.invoke({type:'WORKFLOW_STOP'});accept(reply(probe.message));assert.equal((await start).state,'stopped');await flush();
   assert.equal(r.writes.some(w=>w.body?.action==='start'),false);assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
   assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'stopped');
   const portsBefore=probe.message.requestId;assert.equal(await r.invoke({type:'COMPANION_ENSURE',retry:true},{id:'foreign',url:'https://robinhood.com/events/synthetic'}),null);assert.equal(probe.message.requestId,portsBefore);
+});
+test('one Manual header Start survives cold host readiness and sends one provider Start',async()=>{
+  let accept,request;const saved={};
+  const r=background({store:{async get(k){return {[k]:saved[k]};},async set(v){Object.assign(saved,v);}},
+    connectNative(){return {onMessage:{addListener(fn){accept=fn;}},onDisconnect:{addListener(){}},postMessage(m){request=m;},disconnect(){}};}});
+  await flush();const options={type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits,requireStopped:true};
+  const first=r.invoke(options),second=r.invoke(options);await flush();
+  assert.equal(r.writes.some(w=>w.body?.action==='start'),false);accept(reply(request));
+  assert.equal((await first).state,'running');assert.equal((await second).state,'running');
+  assert.equal(r.writes.filter(w=>w.body?.action==='start').length,1);
 });
 
 const popup=()=>fixtureModule('popup.test.cjs',text=>{
@@ -97,13 +107,16 @@ const popup=()=>fixtureModule('popup.test.cjs',text=>{
   return text.replace(old,old+"\n        if(message.type==='COMPANION_ENSURE'){if(options.startupGate)await options.startupGate.promise;return options.startupReply||{state:'ready_preserved',code:'COMPANION_READY'};}");
 },'{harness,deferred}');
 
-test('S1 actual popup clears Auto consent while retrying dependencies and never replays it on late readiness',async()=>{
-  const {harness,deferred}=popup(),gate=deferred(),at=T;
-  const f=await harness({panel:true,now:at,startupGate:gate,state:{companionStartup:{state:'blocked',code:'HOST_NOT_INSTALLED'},workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3}}});
-  await f.click('workflowStart');await f.flush();assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
-  await f.click('workflowStop');f.setNow(at+11000);gate.resolve();await f.flush();await f.flush();
-  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);assert.equal(f.providerRequests.some(r=>r.body?.action==='start'),false);
-  await f.click('workflowStart');assert.match(f.elements.get('workflowControlResult').textContent,/Confirm Start Auto/);assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+test('one cold header request carries saved limits and Auto requires confirmation before dispatch',async()=>{
+  const {harness}=popup();
+  for(const mode of ['manual','auto'])for(const cycleLimit of [3,0]){
+    const f=await harness({panel:true,now:T,state:{companionStartup:{state:'starting',code:'STARTUP_BUSY'},workflowPreferences:{mode,cycleLimit,countdownCycles:3}}});
+    await f.click('workflowStart');
+    if(mode==='auto'){assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);assert.match(f.elements.get('workflowControlResult').textContent,/Confirm Start Auto/);await f.click('workflowStart');}
+    const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+    assert.equal(starts.length,1);assert.equal(starts[0].mode,mode);assert.equal(starts[0].cycleLimit,cycleLimit);
+    assert.equal(f.panelMessages.some(m=>m.type==='COMPANION_ENSURE'||m.type==='AUTO_ARM'),false);
+  }
 });
 
 test('S1 startup status uses whitelisted codes without exposing unknown native data',async()=>{

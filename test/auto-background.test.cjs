@@ -85,7 +85,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const invoke=(message,sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'})=>new Promise(resolve=>{
     if(!listener(message,sender,resolve))resolve(null);
   });
-  return {invoke,limits,events,writes,provider,account,state,quotes,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
+  return {invoke,limits,events,writes,provider,account,state,quotes,tabs:chrome.tabs,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
     health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
     automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
@@ -731,6 +731,37 @@ test('one cold Manual Start establishes owned observations before requiring affi
   assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);assert.equal(r.writes.filter(v=>v.body.action==='start').length,1);
   assert.equal(r.events.some(v=>['PREPARE','COMMIT'].includes(v.event)),false);assert.equal(r.status().state,'disarmed');
 });
+
+for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
+  test(`one header Start replaces two closed observer tabs and preserves ${mode}/${cycleLimit||'unlimited'}`,async()=>{
+    const r=rig({workflowWrites:true}),opened=[],live=new Map([[99,{id:99,url:'https://example.org/'}]]);
+    const send=r.tabs.sendMessage;
+    r.tabs.get=async id=>{if(!live.has(id))throw Error('No tab');return live.get(id);};
+    r.tabs.query=async()=>[...live.values()];
+    r.tabs.create=async options=>{assert.equal(options.active,false);opened.push(options.url);
+      const tab={id:100+opened.length,url:options.url,status:'complete'};live.set(tab.id,tab);return tab;};
+    r.tabs.sendMessage=async(id,msg)=>{await r.tabs.get(id);return send(id,msg);};
+    r.readHook(()=>{
+      // The public collector navigates to a verified event and publishes its fresh binding.
+      if(r.state.eventTabId!==101)return;
+      live.get(101).url=r.state.observation.sourceUrl;
+      Object.assign(r.account.binding,{tabId:101,collectorCommandId:r.state.collectorCommandId});
+      Object.assign(r.proposal,r.account.binding);
+      r.state.collectorReadyCommandId=r.state.collectorCommandId;
+      r.state.observationBinding={...r.account.binding,eventTabId:101};
+    });
+    if(!cycleLimit)r.provider.analysisSession.deadline=null;
+    const options={type:'WORKFLOW_START',mode,cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
+    const [first,duplicate]=await Promise.all([r.invoke(options),r.invoke(options)]);
+    assert.deepEqual(opened,['https://robinhood.com/prediction-markets','https://robinhood.com/crypto/BTC']);
+    assert.equal(live.get(99).url,'https://example.org/');assert.deepEqual([r.state.eventTabId,r.state.spotTabId],[101,102]);
+    assert.ok(r.state.collectorCommandId>1);assert.equal(r.writes.filter(w=>w.url.endsWith('/collector')&&w.body.active).length,1);
+    for(const result of [first,duplicate]){assert.equal(result.state,'running',JSON.stringify(result));assert.equal(result.mode,mode);assert.equal(result.cycleLimit,cycleLimit);}
+    assert.equal((await r.invoke(options)).reason,'run_already_active');
+    assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);assert.equal(r.events.filter(v=>v.event==='PAUSE').length,1);
+    assert.equal(r.events.some(v=>['PREPARE','COMMIT'].includes(v.event)),false);
+  });
+}
 
 test('Stop during deferred observation setup prevents a late provider Start or automatic arm',async()=>{
   let release;const gate=new Promise(resolve=>release=resolve),r=rig({workflowWrites:true,coldStart:true,collectorGate:gate});
