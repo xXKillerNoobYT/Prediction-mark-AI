@@ -92,6 +92,7 @@ test('ratings-only permission uses current public evidence and preserves the ori
 test('ratings-only holds the original execution incident throughout a verified finite or unlimited rollover',async()=>{
   const {createProviderSession}=require('../companion/provider-session.cjs');
   const {createHistory}=require('../companion/market-context.cjs');
+  const Workflow=require('../extension/workflow-session.js');
   for(const limit of [0,1,5]){
     const end=start+900000,history=createHistory(),records=[];
     let now=end-2500,current=verifiedWorkerInput(now),calls=0;
@@ -104,12 +105,20 @@ test('ratings-only holds the original execution incident throughout a verified f
         action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
         settlement_yes:{type:'noul',noul:.8},strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));},
       appendForecast:r=>records.push(r),schedule:()=>({unref(){}}),cancelSchedule(){}});
+    let command=1;
+    const flow=Workflow.create({now:()=>now,readProvider:async()=>provider.status(),
+      configureProvider:async settings=>provider.updateSettings(settings),
+      controlProvider:async body=>provider.control({...body,commandId:++command}),
+      ensureObservations:async()=>{},pauseActions:async()=>true,delay:async()=>{},
+      automatic:{status:()=>({state:'disarmed'}),disarm(){},arm(){assert.fail('Manual ratings must not arm Auto');}}});
     try{
       provider.configure({key:'test-session-only',commandId:1});
-      provider.updateSettings({...provider.status().settings,roundLimit:limit});
       const incident=safety().incidentId;
-      const initial=provider.control({action:'start',commandId:2,newSession:true,purpose:'ratings_only',
-        ratingsIncidentId:incident,observerGeneration:'first'});
+      const started=await flow.start({mode:'manual',requireStopped:true,cycleLimit:limit,
+        limits:{...Workflow.defaults,roundLimit:limit}},'ratings_only');
+      assert.equal(started.state,'running',started.reason);
+      assert.equal(started.purpose,'ratings_only');
+      const initial=provider.status();
       assert.equal(initial.running,true);assert.equal(initial.safety.ready,false);
       assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(calls,1);
       now=end+5000;current=verifiedWorkerInput(now,0);
@@ -118,15 +127,30 @@ test('ratings-only holds the original execution incident throughout a verified f
       assert.equal(waiting.lastForecast,null);
       assert.equal((await provider.tick()).status,limit===1?'not_started':'waiting_for_current_data');
       assert.equal(calls,1);
+      await flow.refresh();
+      if(limit===1){
+        const completed=await flow.refresh();
+        assert.equal(completed.reason,'countdown_complete');
+        assert.equal(completed.remainingCycles,0);
+      }else{
+        assert.equal(provider.status().running,true,'waiting for the next market must preserve the Manual run');
+        assert.equal(flow.status().deadline,started.deadline);
+      }
       now=end+6000;current=verifiedWorkerInput(now,1);
       assert.equal((await provider.tick()).status,limit===1?'not_started':'forecast_recorded');
       assert.equal(calls,limit===1?1:2);
+      if(limit!==1){
+        const resumedFlow=await flow.refresh();
+        assert.equal(resumedFlow.state,'running',resumedFlow.reason);
+        assert.equal(resumedFlow.purpose,'ratings_only');
+        assert.equal(resumedFlow.deadline,started.deadline);
+      }
       const resumed=provider.status();
       assert.equal(resumed.analysisSession.deadline,initial.analysisSession.deadline);
       assert.equal(resumed.safety.incidentId,incident);assert.equal(resumed.safety.acknowledged,false);
       assert.equal(resumed.safety.ready,false);
       for(const record of records)assert.equal(record.forecast.recommendation.action,'WAIT');
-      provider.control({action:'stop',commandId:3});
+      await flow.stop();
       assert.equal((await provider.tick()).status,'not_started');
     }finally{provider.stop();}
   }
