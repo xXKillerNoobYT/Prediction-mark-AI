@@ -16,6 +16,7 @@ chrome.runtime.onInstalled?.addListener(()=>{
 });
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 const tabNavigationVersions=new Map(),replacedTabs=new Map();
+let collectorBindingVersion=0;
 chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
 chrome.tabs.onUpdated?.addListener((tabId,change)=>{
   if(!change.url&&change.status!=='loading')return;
@@ -419,7 +420,7 @@ async function ensureWorkflowObservations(valid){
   function matches(tab,kind,url){
     if(!roleUrl(kind,tab?.url))return false;
     const path=tab.url.split('?')[0];
-    return kind==='spot'||path===url||path===current.observation?.sourceUrl||globalThis.Market?.discoveryCandidate(tab.url,tab.title);
+    return kind==='spot'||path===url||Market.publicEventUrl(tab.url)&&(path===current.observation?.sourceUrl||Market.discoveryCandidate(tab.url,tab.title));
   }
   async function ensure(id,kind,url){
     const tab=await collectorTab(id);
@@ -457,12 +458,15 @@ async function ensureWorkflowObservations(valid){
       const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(()=>null);
       const tab=await collectorTab(id);
       return reply?.status==='ready'&&reply.role===kind&&reply.collectorCommandId===commandId
-        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version}:null;
+        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url}:null;
     }));
     if(!valid())return;
-    const latest=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
+    const bindingVersion=collectorBindingVersion,latest=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
     if(latest.enabled!==true||!bound(latest))throw changed();
-    if(ready.every((value,index)=>value&&value.version===tabNavigationVersions.get(roles[index].id)))return;
+    if(ready.every(Boolean)){
+      const tabs=await Promise.all(roles.map(role=>collectorTab(role.id)));if(!valid())return;
+      if(bindingVersion===collectorBindingVersion&&ready.every((value,index)=>value.href===tabs[index]?.url&&value.version===tabNavigationVersions.get(roles[index].id)))return;
+    }
     await new Promise(resolve=>setTimeout(resolve,200));
   }
   if(valid())throw Object.assign(Error('observer_document_unavailable'),{workflowCode:'observer_document_unavailable'});
@@ -473,6 +477,7 @@ const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:wor
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
+  if(changes.enabled||changes.eventTabId||changes.spotTabId||changes.collectorCommandId)collectorBindingVersion++;
   if(changes.enabled?.newValue===false||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
     ||changes.collectorCommandId||changes.eventTabId||changes.observation&&changes.observation.oldValue?.roundKey!==changes.observation.newValue?.roundKey)revokeOwnExecution();
     if(changes.enabled?.newValue===false||changes.orderSizing||changes.collectorCommandId

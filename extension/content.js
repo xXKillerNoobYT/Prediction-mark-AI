@@ -47,16 +47,6 @@ function reportDiagnostics(value, plannedAction = 'NONE', attemptedAction = 'NON
   } catch {}
 }
 
-function eventPath(href) {
-  try {
-    const url = new URL(href, location.origin);
-    return url.origin === location.origin && /^\/events\/[^/]+$/.test(url.pathname)
-      && url.searchParams.get('source') !== 'event_contract_position';
-  } catch {
-    return false;
-  }
-}
-
 function btcCategoryDestination(link) {
   try {
     const url=new URL(link.href,location.origin),categories=url.searchParams.getAll('category');
@@ -111,7 +101,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
     return {spot:null,sourceHealth:trackSource('BTC',null,Date.now())};
   }
 
-  if (!eventPath(location.href)) return null;
+  if (!Market.publicEventUrl(location.href)) return null;
   const title = text(document.querySelector('h1'));
   if (!/^BTC 15 min · /.test(title)) {
     diagnostics.phase='title_guard';
@@ -141,7 +131,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
     roundKey:Market.roundKey(window,terms.threshold,location.origin+location.pathname),pairs:[],selectedSide:null,
     sourceHealth:{lastReadAt:identityAt,lastSourceUpdateAt:null,sourceStatus:'missing'}}:null;
   const buttons = exact('button, a', 'View current event')
-    .filter(element => element.tagName === 'BUTTON' || eventPath(element.href));
+    .filter(element => element.tagName === 'BUTTON' || Market.publicEventUrl(element.href));
   if (window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
     return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{...diagnostics,phase:'closed_window',
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
@@ -514,9 +504,12 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
   const reply=value=>replySafely(sendResponse,value);
   if(!contextAlive){reply({status:'context_invalidated'});return false;}
   if(message.type==='observerStartupStatus'){
-    const sourceUrl=location.origin+location.pathname,role=location.pathname==='/crypto/BTC'?'spot':'event',roleKey=role==='spot'?'spotTabId':'eventTabId';
+    const href=location.href,sourceUrl=location.origin+location.pathname,role=location.pathname==='/crypto/BTC'?'spot':'event',roleKey=role==='spot'?'spotTabId':'eventTabId';
+    if(location.origin!=='https://robinhood.com'||role==='event'&&location.pathname!=='/prediction-markets'&&!Market.publicEventUrl(href)){
+      reply({status:'inactive'});return false;
+    }
     chrome.storage.local.get(['enabled',roleKey,'collectorCommandId']).then(state=>{
-      if(contextAlive&&sourceUrl===location.origin+location.pathname&&state.enabled===true&&state[roleKey]===message.tabId
+      if(contextAlive&&href===location.href&&state.enabled===true&&state[roleKey]===message.tabId
         &&Number.isSafeInteger(message.collectorCommandId)&&message.collectorCommandId===state.collectorCommandId){
         reply({status:'ready',role,sourceUrl,collectorCommandId:state.collectorCommandId});
       }else reply({status:'inactive'});

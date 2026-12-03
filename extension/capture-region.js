@@ -5,8 +5,7 @@
   const overlaps = (a,b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   function inspectAbout(document, location, market, now, getStyle) {
     if (document.visibilityState !== 'visible' || location.origin !== 'https://robinhood.com'
-      || !/^\/events\/[A-Za-z0-9-]+$/.test(location.pathname)
-      || new URL(location.href).searchParams.get('source') === 'event_contract_position') throw Error('Current public event required');
+      || !market.publicEventUrl(location.href)) throw Error('Current public event required');
     const headings = [...document.querySelectorAll('h2')].filter(node => normalized(node.innerText) === 'About' && node.getClientRects().length);
     if (headings.length !== 1) throw Error('One visible About section required');
     const section = headings[0].closest('section');
