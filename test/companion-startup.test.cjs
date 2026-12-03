@@ -124,6 +124,16 @@ test('S1 startup status uses whitelisted codes without exposing unknown native d
   assert.match(f.elements.get('companionState').textContent,/HOST_NOT_INSTALLED/);assert.equal(f.elements.get('refreshSettings').textContent,'Retry companion startup');
   await f.setStorage({companionStartup:{state:'blocked',code:'PRIVATE_DATA_CANARY',path:'secret-path'}});f.render();await f.flush();assert.doesNotMatch(f.elements.get('companionState').textContent,/PRIVATE_DATA_CANARY|secret-path/);
 });
+test('header reports the selected mode, public activation and actual entry blocker together',async()=>{
+  const {harness}=popup();
+  for(const mode of ['manual','auto']){
+    const f=await harness({panel:true,state:{workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}},
+      workflowStartPreflight:{observations:'active',status:'app_entry_blocked',reason:'execution_uncertain'}});
+    await f.click('workflowStart');if(mode==='auto')await f.click('workflowStart');
+    assert.match(f.elements.get('workflowControlResult').textContent,new RegExp('Public observation is enabled.*'+mode+' Start blocked.*execution_uncertain','i'));
+    assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+  }
+});
 
 test('S1 actual companion bootstrap status identifies its stopped instance without a model request',async t=>{
   const {createServer,BOOTSTRAP_SOURCE_FILES,BOOTSTRAP_SOURCE_HASH}=require('../companion/server.cjs');

@@ -202,6 +202,17 @@ test('public observation is activated before ledger rejection for both modes and
     assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
   }
 });
+test('a late ledger read cannot resume a timed-out Manual Start',async()=>{
+  let resume,expire;
+  const f=fixture({realWorkflow:true,beforeJournalRead:()=>new Promise(resolve=>{resume=resolve;})});
+  f.context.setTimeout=(callback,ms)=>{if(ms===5000){expire=callback;return 0;}return setTimeout(callback,ms);};
+  const starting=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});
+  for(let n=0;n<20&&!resume;n++)await new Promise(setImmediate);
+  assert.equal(typeof resume,'function');assert.equal(typeof expire,'function');expire();
+  const result=await starting;assert.equal(result.reason,'own_ledger_unavailable');assert.equal(result.observations,'active');
+  resume();await new Promise(setImmediate);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);assert.equal(f.writes.length,0);
+});
 test('actual public publication and export discard private journal, order and declared-budget canaries',async()=>{
   const f=fixture();await f.ready();const id=await f.prepare();await f.call({type:'privateTicket',event:'COMMIT',reviewId:id});
   const marker='PRIVATE-POOL-CANARY',injected={...f.state.observation,privateJournal:f.state.appOwnedEntryJournal,brokerOrderId:'own-broker-1',workingBudget:marker};

@@ -66,7 +66,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       if(options.method){
         assert.equal(workflowWrites,true,'automatic inspection never writes to companion');
         const body=JSON.parse(options.body);writes.push({url,body});
-        if(url.endsWith('/collector')){if(collectorGate)await collectorGate;return new Response(JSON.stringify({status:'received'}));}
+        if(url.endsWith('/collector')){if(collectorGate)await collectorGate;return new Response(JSON.stringify({status:'waiting'}));}
         if(url.endsWith('/provider/settings')){provider.settings=body;provider.analysisSession.limit=body.roundLimit;}
         else if(url.endsWith('/provider/control')){
           provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}
@@ -86,6 +86,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     if(!listener(message,sender,resolve))resolve(null);
   });
   return {invoke,limits,events,writes,provider,account,state,quotes,tabs:chrome.tabs,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
+    privateLookupPending:()=>vm.runInContext('privateRequests.size>0',context),
     health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
     automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
@@ -178,7 +179,7 @@ async function pauseReadRig(){
     OrderController:{create:options=>require('../extension/order-controller.js').create({...options,now:Clock.now})},Market,Date:Clock,URL,
     document:{addEventListener(){},documentElement:{}},location:{origin:'https://robinhood.com',pathname:'/events/synthetic',search:''},
     setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,fetch(){throw Error('network forbidden');}});
-  r.tabRead(async()=>{const gate=lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
+  r.tabRead(async()=>{const gate=r.privateLookupPending()&&lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});
   r.storageRead(async keys=>{if(Array.isArray(keys)&&['eventTabId','enabled','observation'].every(key=>keys.includes(key))){const gate=storageGates.shift();if(gate){blockedStorage++;await gate.promise;}}});
   r.nativeReply(async message=>{
     if(message.event==='CANCEL'&&cancelReply)return cancelReply(message);
@@ -254,7 +255,7 @@ test('S3 relay explicit Stop supersedes a pending startup without a late restart
 test('S3 relay temporary read blocking never confirms UNKNOWN or SUBMITTING native state',async()=>{
   for(const kind of ['UNKNOWN','SUBMITTING']){
     const r=autoThree(),gate=relayGate();r.pauseReply({status:{kind:'OFF',reason:'user_pause',generation:1},order:{kind,reason:'user_pause',paused:true}});
-    let first=true;r.tabRead(async()=>{if(first){first=false;await gate.promise;}});const start=r.invoke({...runOptions(r),mode:'manual'});await relayFlush();
+    let first=true;r.tabRead(async()=>{if(first&&r.privateLookupPending()){first=false;await gate.promise;}});const start=r.invoke({...runOptions(r),mode:'manual'});await relayFlush();
     let blocked;const read=r.privateRequest({event:'READ',expiresAt:T+2000}).then(v=>blocked=v);await relayFlush();assert.equal(blocked?.status?.reason,'native_pause_pending');gate.resolve();await read;
     const failed=await start;assert.equal(failed.reason,'stop_unconfirmed');assert.equal(failed.stopPending,true);assert.equal(r.writes.some(v=>v.body.action==='start'),false);
     assert.equal(r.status().state,'disarmed');
@@ -740,7 +741,15 @@ for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
     r.tabs.query=async()=>[...live.values()];
     r.tabs.create=async options=>{assert.equal(options.active,false);opened.push(options.url);
       const tab={id:100+opened.length,url:options.url,status:'complete'};live.set(tab.id,tab);return tab;};
-    r.tabs.sendMessage=async(id,msg)=>{await r.tabs.get(id);return send(id,msg);};
+    const ready=new Set();
+    r.tabs.sendMessage=async(id,msg)=>{
+      await r.tabs.get(id);
+      if(msg.type==='observerStartupStatus'){
+        if(!ready.has(id)){ready.add(id);throw Error('Receiving end does not exist');}
+        return {status:'ready',role:id===101?'event':'spot'};
+      }
+      assert.ok(ready.has(id),'the native receiver must be installed before Pause');return send(id,msg);
+    };
     r.readHook(()=>{
       // The public collector navigates to a verified event and publishes its fresh binding.
       if(r.state.eventTabId!==101)return;
@@ -762,6 +771,27 @@ for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
     assert.equal(r.events.some(v=>['PREPARE','COMMIT'].includes(v.event)),false);
   });
 }
+
+test('public setup rejects a conflicting selection, preserves open tabs and reports a missing collector acknowledgement',async()=>{
+  const gate=relayGate();
+  const r=rig({workflowWrites:true,coldStart:true,workflowFetch:async url=>{
+    if(url.endsWith('/collector')){await gate.promise;return new Response(JSON.stringify({status:'stopped'}));}
+  }});
+  r.tabs.create=()=>assert.fail('existing matching tabs should be reused');
+  const manual={...runOptions(r),mode:'manual'};
+  const first=r.invoke(manual);
+  assert.equal((await r.invoke({...manual,mode:'auto'})).reason,'run_already_active');gate.resolve();
+  const result=await first;assert.equal(result.status,'observations_not_ready');assert.equal(result.reason,'collector_not_confirmed');
+  assert.equal(r.state.enabled,false);assert.equal(r.status().state,'disarmed');
+  assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+});
+
+test('a new worker retries unconfirmed collector activation even with enabled and valid tab IDs',async()=>{
+  const r=rig({workflowWrites:true});r.state.collectorActivationPending=r.state.collectorCommandId;
+  const start=await r.invoke({...runOptions(r),mode:'manual',cycleLimit:4,limits:r.limits});
+  assert.equal(start.state,'running');assert.equal(r.state.collectorActivationPending,null);
+  assert.equal(r.writes[0].url,'http://127.0.0.1:8765/collector');assert.ok(r.writes[0].body.commandId>1);
+});
 
 test('Stop during deferred observation setup prevents a late provider Start or automatic arm',async()=>{
   let release;const gate=new Promise(resolve=>release=resolve),r=rig({workflowWrites:true,coldStart:true,collectorGate:gate});
