@@ -214,7 +214,8 @@
       if(transportProof!==null&&transport(provider?.safety)!==transportProof||readRecovery&&transportProof===null)return reject('session_changed');
       if(session?.phase==='completed'&&session.anchorStart===anchor&&deadline!==null&&now()>=deadline){void stop('completed','countdown_complete');return false;}
       const boundary=ratingsOnly&&provider?.running===true&&provider.state==='waiting_for_current_data'
-        &&provider.lastForecast===null&&provider.safety?.ratingsOnlyReady===false&&provider.safety.ratingsOnlyMarket?.boundary===true;
+        &&provider.lastForecast===null&&provider.safety?.ratingsOnlyReady===false
+        &&(provider.safety.ratingsOnlyMarket?.boundary===true||provider.safety.ratingsOnlyWindowGap===true);
       if(ratingsOnly!==(provider?.purpose==='ratings_only'))return reject('session_changed');
       if(ratingsOnly&&(!ratingsBinding||provider.safety?.state!=='paused'||provider.safety.ready!==false
         ||provider.safety.ratingsOnlyReady!==true&&!boundary

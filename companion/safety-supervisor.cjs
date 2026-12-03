@@ -198,15 +198,24 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     // Historical transient source gaps stay recorded. Only the current paired market can fund another forecast.
     const ratingsHeld=!!(i && !a.stopped && !a.recoveryBlocked && !storeFailed && store?.supported===true
       && a.reasons.includes('execution_uncertain') && i.reasonCodes.includes('execution_uncertain')
-      && i.reasonCodes.every(reason=>reason==='execution_uncertain'||ANALYSIS_RECOVERY_REASONS.has(reason))
+      && i.reasonCodes.every(reason=>reason==='execution_uncertain'||reason==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(reason))
       && s?.logStatus==='recording' && lastInput.connection?.connected===true && lastInput.connection.generation
-      && lastInput.connection.instanceId && s.acquisition?.generation===lastInput.connection.generation);
-    const ratingsOnlyReady=ratingsHeld && a.reasons.length===1 && s.liveUsable===true && freshPair(s,now())
+      && lastInput.connection.instanceId);
+    const boundCapture=ratingsHeld && s.acquisition?.generation===lastInput.connection.generation;
+    const ratingsOnlyReady=boundCapture && a.reasons.length===1 && s.liveUsable===true && freshPair(s,now())
       && now()>=Date.parse(s.window?.start) && now()<Date.parse(s.window?.end) && btcSettlementSemantics(s)!==null;
-    const ratingsOnlyBoundary=ratingsHeld && !ratingsOnlyReady && a.window!==null && btcSettlementSemantics(s)!==null
+    const freshSpot=ratingsHeld && s.spotContext?.sourceStatus==='fresh'
+      && ['observedAt','lastSourceUpdateAt','lastReadAt'].every(key=>fresh(s.spotContext[key],now()));
+    const ratingsOnlyBoundary=boundCapture && !ratingsOnlyReady && a.window!==null && btcSettlementSemantics(s)!==null
       && a.reasons.every(reason=>reason==='execution_uncertain'||reason==='round_expired'||ACQUISITION_REASONS.has(reason))
-      && s.spotContext?.sourceStatus==='fresh' && fresh(s.spotContext.lastSourceUpdateAt,now()) && fresh(s.spotContext.lastReadAt,now());
+      && freshSpot;
+    // snapshot(null, spot) has no event identity. Only a previously admitted session can wait for its successor.
+    const ratingsOnlyWindowGap=freshSpot && s.status==='unavailable' && s.liveUsable===false && s.observedAt==null
+      && s.acquisition==null && s.eventUrl==null && s.window==null && s.roundKey==null && s.terms==null && s.threshold==null && s.exchangeContractId==null
+      && a.reasons.includes('quotes_missing') && a.reasons.every(reason=>
+        ['execution_uncertain','event_missing','round_unverified','quotes_missing','capture_unpaired'].includes(reason));
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,ratingsOnlyReady,
+      ...(ratingsOnlyWindowGap?{ratingsOnlyWindowGap:true}:{}),
       ratingsOnlyMarket:ratingsOnlyReady||ratingsOnlyBoundary?{roundKey:s.roundKey,exchangeContractId:s.exchangeContractId??null,start:s.window.start,end:s.window.end,
         capturedAt:s.acquisition.capturedAt,boundary:ratingsOnlyBoundary}:null,
       reasons:i?[...new Set([...i.reasonCodes,...a.reasons])]:a.reasons,incidentId:i?.id||null,

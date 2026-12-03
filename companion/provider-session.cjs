@@ -189,13 +189,14 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function ratingsDataState(safety){
     const market=safety?.ratingsOnlyMarket,prior=analysisIntent.market;
-    if(!market || (stateStore?.supported && !persistence.available)
+    if((stateStore?.supported && !persistence.available)
       || !matchesRatingsHold(safety,analysisIntent.incidentId,analysisIntent.generation) || !ownsAnalysisTransport(safety))return null;
+    const end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
+    const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
+    if(!market)return safety.ratingsOnlyWindowGap===true && inBoundary?'rollover':null;
     const same=market.roundKey===prior.roundKey && market.start===prior.start && market.end===prior.end;
     if(same && conflictingInstrument(prior,market))return null;
-    const end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
     const adjacent=market.start===prior.end && Date.parse(market.end)===end+900000;
-    const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
     if(safety.ratingsOnlyReady && (same||adjacent && inBoundary)){
       analysisIntent.market=same && market.exchangeContractId==null ? {...market,exchangeContractId:prior.exchangeContractId} : market;
       return 'ready';
@@ -529,7 +530,17 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
       const record = {type:'forecast', at, reference, forecast};
       try{await appendForecast(record);}catch{throw new ForecastFailure('archive_append_failed');}
-      if(ratingsOnly())enforceSafety();
+      if(ratingsOnly()){
+        const latestSafety=enforceSafety();
+        if(token===generation && running){
+          const latest=readContext(settings);
+          bindRatingsObservation(latest.current.observation);
+          if(!latestSafety?.ratingsOnlyReady || now()>=expiry || !latest.current.usable || !requestReady(latest)
+            || latest.current.observation?.roundKey!==observation.roundKey || contractFingerprint(latest.current.observation)!==contractSignature){
+            discarded++;return {status:'discarded'};
+          }
+        }
+      }
       if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
       clearFailure();lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
       lastSuccessfulForecast = structuredClone(forecast);

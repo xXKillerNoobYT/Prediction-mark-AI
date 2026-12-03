@@ -102,10 +102,10 @@ function ratingsResponse(){
     action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
     settlement_yes:{type:'noul',noul:.8},strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));
 }
-function manualRatingsRun(){
+function manualRatingsRun(initialTime=start+60000,initialQuarter=0){
   const {createProviderSession}=require('../companion/provider-session.cjs'),{createHistory}=require('../companion/market-context.cjs');
   const Workflow=require('../extension/workflow-session.js'),history=createHistory(),commands=[];
-  let now=start+60000,input=verifiedWorkerInput(now),calls=0,accepted=0,append=async()=>{},commandId=0;
+  let now=initialTime,input=verifiedWorkerInput(now,initialQuarter),calls=0,accepted=0,append=async()=>{},commandId=0;
   const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
   const safety=()=>supervisor.observe({...input,executionUncertain:true});
   const provider=createProviderSession({now:()=>now,getSafety:safety,requireLive:true,
@@ -122,7 +122,7 @@ function manualRatingsRun(){
 }
 
 test('Manual ratings start on a fresh market preserves an older window uncertainty and five elapsed windows across missing events',async()=>{
-  const r=manualRatingsRun(),q=900000,deadline=start+5*q;
+  const r=manualRatingsRun(start-1000,-1),q=900000,deadline=start+5*q;
   try{
     r.at(start-1000,-1);const incident=r.safety().incidentId;
     r.at(start+1000,0,true);assert.equal(r.safety().ratingsOnlyReady,false);
@@ -137,7 +137,7 @@ test('Manual ratings start on a fresh market preserves an older window uncertain
       assert.equal((await r.provider.tick()).status,'forecast_recorded');assert.equal(r.calls(),i+1);
       assert.equal((await r.flow.refresh()).remainingCycles,5-i);assert.equal(r.flow.check({action:'BUY'}),'own_submission_unresolved');
       const cutoff=start+(i+1)*q;r.at(cutoff-1,i);assert.equal(r.provider.status().running,true);
-      r.at(cutoff+1000,i,true);const paused=await r.flow.refresh();await new Promise(setImmediate);
+      r.at(cutoff+(i===4?0:1000),i,true);const paused=await r.flow.refresh();await new Promise(setImmediate);
       if(i===4){assert.equal(r.flow.status().reason,'countdown_complete');break;}
       assert.equal(paused.reason,'source_recovery_wait');assert.equal(paused.stopPending,false);assert.equal(paused.recoveryPending,true);
       assert.equal(Date.parse(paused.deadline),deadline);assert.equal(r.provider.status().lastForecast,null);
@@ -150,16 +150,69 @@ test('Manual ratings start on a fresh market preserves an older window uncertain
 });
 
 test('Manual ratings discard a forecast that loses its market or expires during archive append',async()=>{
-  for(const change of ['successor','expired','unchanged']){
+  for(const change of ['successor','expired','same_market_expiry','unchanged']){
     const r=manualRatingsRun(),end=start+900000;
     try{
-      r.at(end-1500,0);assert.equal((await r.start()).state,'running');
-      r.append(async()=>{if(change==='successor')r.at(end+1,1);if(change==='expired')r.at(end,0);});
+      r.at(change==='same_market_expiry'?end-60000:end-1500,0);assert.equal((await r.start()).state,'running');
+      r.append(async()=>{if(change==='successor')r.at(end+1,1);if(change==='expired')r.at(end,0);if(change==='same_market_expiry')r.at(end-30000,0);});
       const result=await r.provider.tick(),s=r.provider.status();
       assert.equal(result.status,change==='unchanged'?'forecast_recorded':'discarded',change);
       assert.equal(r.accepted(),change==='unchanged'?1:0);
       if(change!=='unchanged'){assert.equal(s.lastForecast,null);assert.equal(s.lastSuccessfulForecast,null);}
     }finally{r.provider.stop();}
+  }
+});
+
+test('only a scoped ratings run can wait on a missing event and only until its original recovery cutoff',async()=>{
+  const end=start+900000;
+  for(const fault of ['early_gap','stale_prior','expired','stale_spot','stale_btc_source','stopped_collector','archive','disconnect','foreign_generation','foreign_worker','contradiction','foreign_event','skip_quarter','user_stop']){
+    const r=manualRatingsRun();
+    try{
+      r.at(end-(fault==='stale_prior'?5001:1000),0);assert.equal((await r.start()).state,'running');
+      const input=r.at(fault==='early_gap'?end-1:end+1,0,true);
+      if(fault==='stale_spot')input.spot.observedAt=new Date(end-4999).toISOString();
+      if(fault==='stale_btc_source')input.spot.lastSourceUpdateAt=new Date(end-4999).toISOString();
+      if(fault==='stopped_collector')input.collectorStopped=true;
+      if(fault==='archive')input.snapshot.logStatus='unavailable';
+      if(fault==='disconnect')input.connection.connected=false;
+      if(fault==='foreign_generation')input.connection.generation='replacement';
+      if(fault==='foreign_worker')input.connection.instanceId='22222222-2222-4222-8222-222222222222';
+      if(fault==='contradiction')input.snapshot.quoteStatus.NO.status='conflicting';
+      if(fault==='foreign_event')input.snapshot.eventUrl='https://robinhood.com/events/another-market';
+      if(['expired','skip_quarter','user_stop'].includes(fault)){
+        assert.equal((await r.provider.tick()).status,'waiting_for_current_data',fault);
+        if(fault==='expired'){
+          r.at(end+119999,0,true);assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
+          r.at(end+120000,0,true);
+        }
+        if(fault==='skip_quarter')r.at(end+900001,2);
+        if(fault==='user_stop'){await r.flow.stop();r.at(end+2000,1);}
+      }
+      assert.equal((await r.provider.tick()).status,'not_started',fault);assert.equal(r.calls(),0,fault);
+      r.at(end+900002,2);assert.equal((await r.provider.tick()).status,'not_started',fault);
+    }finally{r.provider.stop();}
+  }
+});
+
+test('restored null-window execution incident allows only fresh current ratings and retains every recorded reason',()=>{
+  let now=start-1,saved;const store={supported:true,load:()=>saved??({version:1,activeId:null,incidents:[]}),save:value=>{saved=structuredClone(value);}};
+  const first=createSafetySupervisor({now:()=>now,store}),old=verifiedWorkerInput(now,-1);
+  old.snapshot=Public.snapshot(null,old.spot,false,'recording',now);
+  const original=first.observe({...old,executionUncertain:true});
+  assert.equal(original.ratingsOnlyReady,false);assert.equal(saved.incidents[0].window,null);
+  const sealed=structuredClone(saved);
+  now=start+1000;
+  const restored=createSafetySupervisor({now:()=>now,store}),fresh=verifiedWorkerInput(now);
+  const value=restored.observe({...fresh,executionUncertain:true});
+  assert.equal(value.ratingsOnlyReady,true);assert.equal(value.incidentId,original.incidentId);
+  assert.equal(value.ready,false);assert.equal(value.resumeAvailable,false);assert.equal(value.acknowledged,false);
+  assert.deepEqual(value.reasons,original.reasons);assert.deepEqual(saved,sealed);
+  fresh.snapshot.window=null;
+  assert.equal(restored.observe({...fresh,executionUncertain:true}).ratingsOnlyReady,false);
+  for(const code of ['round_future','archive_unavailable','unrecognized_failure']){
+    const bad=structuredClone(sealed);bad.incidents[0].reasonCodes.push(code);
+    const supervisor=createSafetySupervisor({now:()=>now,store:{...store,load:()=>bad}});
+    assert.equal(supervisor.observe({...verifiedWorkerInput(now),executionUncertain:true}).ratingsOnlyReady,false,code);
   }
 });
 test('ratings-only holds the original execution incident throughout a verified finite or unlimited rollover',async()=>{
