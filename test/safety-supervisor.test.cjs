@@ -39,16 +39,24 @@ const worker='11111111-1111-4111-8111-111111111111';
 function workerInput(now,generation='first',instanceId=worker){const p=boundInput(now);
   p.connection={connected:true,generation,instanceId};p.snapshot.acquisition.generation=generation;return p;}
 
-function verifiedWorkerInput(now,quarter=0,generation='first'){
+const firstInstrument='aaaa0000-1000-4001-8002-111111111111',secondInstrument='bbbb0000-1000-4001-8002-111111111111';
+function verifiedWorkerInput(now,quarter=0,generation='first',instrumentId=null){
   const begin=start+quarter*900000,at=new Date(now).toISOString();
   const parts=time=>Object.fromEntries(new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'}).formatToParts(time).map(p=>[p.type,p.value]));
   const from=parts(begin),to=parts(begin+900000),clock=p=>`${p.hour}:${p.minute} ${p.dayPeriod} ${p.timeZoneName}`,date=p=>`${p.month} ${Number(p.day)}, ${p.year}`;
   const title=`BTC 15 min · ${clock(from).replace(/ (EST|EDT)$/,'')}–${clock(to)}`;
   const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $${100+quarter}.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${clock(to)} on ${date(to)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${clock(from)} on ${date(from)}, then the market resolves to Yes.`,title,null);
   const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
-  const observation=Public.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-quarter-'+quarter,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
+  let observation=Public.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-quarter-'+quarter,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
     acquisition:{generation,cycleId:quarter+1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
     pairs:['YES','NO'].map(side=>({side,threshold:terms.threshold,condition:'or above',bid:40,ask:42}))});
+  if(instrumentId){
+    const quoteEvidence={kind:'public-marketdata',eventId:'99999999-1111-4111-8111-111111111111',instrumentId,
+      symbol:'KXBTC15M-SYNTHETIC',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,sourceUpdatedAt:at,receivedAt:at,
+      validatedAt:at,domCorroboratedAt:at,domCorroboratedSide:'YES'};
+    observation=Public.sanitizeObservation({...observation,pairs:observation.pairs.map(p=>({...p,provenance:'page-public-feed',quoteEvidence}))});
+    assert.equal(observation.exchangeContractId,instrumentId);
+  }
   return {connection:{connected:true,generation,instanceId:worker,disconnectSequence:0,hardDisconnectSequence:0},collectorStopped:false,
     observation,spot,snapshot:Public.snapshot(observation,spot,false,'recording',now)};
 }
@@ -89,21 +97,24 @@ test('ratings-only permission uses current public evidence and preserves the ori
   assert.equal(createSafetySupervisor({now:()=>now,store:{...store,save(){throw Error('unavailable');}}}).observe(held).ratingsOnlyReady,false);
 });
 
+function ratingsResponse(){
+  return new Response(JSON.stringify({model:'typesafe/jev-test',usage:{cost:0,input_tokens:1},answers:{
+    action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
+    settlement_yes:{type:'noul',noul:.8},strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));
+}
 test('ratings-only holds the original execution incident throughout a verified finite or unlimited rollover',async()=>{
   const {createProviderSession}=require('../companion/provider-session.cjs');
   const {createHistory}=require('../companion/market-context.cjs');
   const Workflow=require('../extension/workflow-session.js');
   for(const limit of [0,1,5]){
     const end=start+900000,history=createHistory(),records=[];
-    let now=end-2500,current=verifiedWorkerInput(now),calls=0;
+    let now=end-2500,current=verifiedWorkerInput(now,0,'first',firstInstrument),calls=0;
     const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
     const safety=()=>supervisor.observe({...current,executionUncertain:true});
     const provider=createProviderSession({now:()=>now,requireLive:true,getSafety:safety,
       getContext:settings=>history.packet(current.observation,current.spot,now,settings),
       requestReady:packet=>packet.current.liveUsable===true,
-      fetchImpl:async()=>{calls++;return new Response(JSON.stringify({model:'typesafe/jev-test',usage:{cost:0,input_tokens:1},answers:{
-        action:{type:'choice',choice:'YES',confidence:.9,probabilities:{WAIT:.05,YES:.9,NO:.05}},
-        settlement_yes:{type:'noul',noul:.8},strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));},
+      fetchImpl:async()=>{calls++;return ratingsResponse();},
       appendForecast:r=>records.push(r),schedule:()=>({unref(){}}),cancelSchedule(){}});
     let command=1;
     const flow=Workflow.create({now:()=>now,readProvider:async()=>provider.status(),
@@ -136,7 +147,7 @@ test('ratings-only holds the original execution incident throughout a verified f
         assert.equal(provider.status().running,true,'waiting for the next market must preserve the Manual run');
         assert.equal(flow.status().deadline,started.deadline);
       }
-      now=end+6000;current=verifiedWorkerInput(now,1);
+      now=end+6000;current=verifiedWorkerInput(now,1,'first',secondInstrument);
       assert.equal((await provider.tick()).status,limit===1?'not_started':'forecast_recorded');
       assert.equal(calls,limit===1?1:2);
       if(limit!==1){
@@ -146,12 +157,48 @@ test('ratings-only holds the original execution incident throughout a verified f
         assert.equal(resumedFlow.deadline,started.deadline);
       }
       const resumed=provider.status();
+      assert.equal(resumed.ratingsOnlyInstrumentId,limit===1?null:secondInstrument);
       assert.equal(resumed.analysisSession.deadline,initial.analysisSession.deadline);
       assert.equal(resumed.safety.incidentId,incident);assert.equal(resumed.safety.acknowledged,false);
       assert.equal(resumed.safety.ready,false);
       for(const record of records)assert.equal(record.forecast.recommendation.action,'WAIT');
       await flow.stop();
       assert.equal((await provider.tick()).status,'not_started');
+    }finally{provider.stop();}
+  }
+});
+
+test('ratings-only binds a known instrument within its quarter before dispatch and publication across missing metadata',async()=>{
+  const {createProviderSession}=require('../companion/provider-session.cjs'),{createHistory}=require('../companion/market-context.cjs');
+  for(const timing of ['before','in_flight'])for(const changed of [true,false]){
+    let now=start+10000,current=verifiedWorkerInput(now,0,'first',firstInstrument),calls=0,release;
+    const history=createHistory(),records=[];
+    const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
+    const safety=()=>supervisor.observe({...current,executionUncertain:true});
+    const provider=createProviderSession({now:()=>now,requireLive:true,getSafety:safety,
+      getContext:settings=>history.packet(current.observation,current.spot,now,settings),requestReady:packet=>packet.current.liveUsable,
+      appendForecast:r=>records.push(r),fetchImpl:()=>{calls++;return new Promise(resolve=>{release=resolve;});}});
+    try{
+      provider.configure({key:'synthetic-no-credential',commandId:1});
+      const original=safety(),opened=provider.control({action:'start',newSession:true,purpose:'ratings_only',commandId:2,
+        observerGeneration:'first',ratingsIncidentId:original.incidentId});
+      assert.equal(opened.running,true);assert.equal(opened.ratingsOnlyInstrumentId,firstInstrument);
+      const pending=timing==='in_flight'?provider.tick():null;
+      now+=100;current=verifiedWorkerInput(now);
+      const domOnly=provider.status();
+      assert.equal(domOnly.purpose,'ratings_only');assert.equal(domOnly.ratingsOnlyInstrumentId,firstInstrument);
+      assert.equal(domOnly.safety.ratingsOnlyMarket.exchangeContractId,null);
+      now+=100;current=verifiedWorkerInput(now,0,'first',changed?secondInstrument:firstInstrument);
+      const result=pending||provider.tick();
+      assert.equal(calls,changed&&timing==='before'?0:1);
+      release?.(ratingsResponse());
+      assert.equal((await result).status,changed?(timing==='before'?'not_started':'discarded'):'forecast_recorded');
+      const status=provider.status();
+      assert.equal(status.ratingsOnlyInstrumentId,changed?null:firstInstrument);
+      assert.equal(status.estimateValidity.forecastCurrent,!changed);
+      assert.equal(records.length,changed?0:1);
+      assert.equal(status.safety.incidentId,original.incidentId);
+      assert.equal(status.safety.ready,false);
     }finally{provider.stop();}
   }
 });
