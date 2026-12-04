@@ -234,7 +234,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       if(safety?.dataRecoveryEligible===true&&ownsAnalysisTransport(safety)){
         if(safety.resumeAvailable===true){
           if(recoverSafetyData(analysisIntent)){
-            safety=getSafety();if(safety?.ready){running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
+            safety=getSafety();if(safety?.ready){running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;}
           }else {analysisIntent=null;state='safety_paused';}
         }
       }else {analysisIntent=null;state='safety_paused';}
@@ -413,7 +413,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(ratingsOnly()&&next.roundLimit!==settings.roundLimit)throw Error('active ratings countdown is fixed');
     const costsChanged=Object.keys(UNKNOWN_DECISION_COSTS).some(name=>next.decisionCosts[name]!==settings.decisionCosts[name]);
     settings = structuredClone(next);
-    if(costsChanged){cancel();lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;}
+    if(costsChanged){cancel();lastForecast=null;lastRequestedCapture=null;}
     persist();
     if (!settings.screenshotEnabled && (image || captureGrant)) cancel();
     imageReason = settings.screenshotEnabled ? 'Put the public About section in view to permit a verified crop' : 'Screenshot fallback is off';
@@ -430,11 +430,14 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(ratingsOnly() && safety?.ratingsOnlyReady===true && current?.current?.usable)bindRatingsObservation(current.current.observation);
     const sessionStatus = reconcileSession(current);
     const screenshot = screenshotStatus(current);
-    const valid = running && ['running','requesting'].includes(state) && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
+    const active = state==='running'||state==='requesting';
+    // The next capture can be pending while the previous recorded pair is still fresh enough for display.
+    const valid = running && (active||requireLive&&state==='waiting_for_current_data') && lastForecast && !lastForecast.forecast.researchOnly && current?.current.usable
+      && (!requireLive||ratingsPublishReady(current))
       && current.current.observation.roundKey === lastForecast.forecast.roundKey
       && contractFingerprint(current.current.observation) === lastForecast.forecast.contractFingerprint
       && now() < Date.parse(lastForecast.forecast.expiresAt);
-    const eligibleRecommendation = valid && !ratingsOnly() ? recommendation(lastForecast.result,current,
+    const eligibleRecommendation = valid && active && !ratingsOnly() && (!requireLive||requestReady(current)) ? recommendation(lastForecast.result,current,
       getEligibility(current.current.observation.roundKey),now()) : null;
     const estimate = buildEstimate(lastForecast?.forecast);
     const sameRound = !!(estimate && current?.current?.observation?.roundKey === estimate.roundKey);
@@ -489,7 +492,15 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(requireLive&&(!captureId||captureId===lastRequestedCapture)){state='waiting_for_current_data';return {status:state};}
     const roundChanged = packet.current?.usable && packet.current.observation?.roundKey
       && lastStartedRound && packet.current.observation.roundKey !== lastStartedRound;
-    if (!roundChanged && now() - lastStartedAt < settings.intervalSeconds * 1000) return {status:'not_due'};
+    const nextDue=lastStartedAt+settings.intervalSeconds*1000;
+    if (now()<nextDue){
+      if(roundChanged){
+        state='waiting_for_current_data';
+        return {status:'not_due',reason:'round_changed',retryAt:new Date(nextDue).toISOString()};
+      }
+      if(state==='waiting_for_current_data' && packet.current?.usable)state='running';
+      return {status:'not_due'};
+    }
     const observation = packet.current.observation;
     const attachedImage = currentImage(packet);
     const researchOnly = !packet.current.usable && !!attachedImage && eligibleImageContext(packet);

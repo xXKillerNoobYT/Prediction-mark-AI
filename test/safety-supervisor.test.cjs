@@ -512,6 +512,12 @@ test('ratings-only holds the original execution incident throughout a verified f
         assert.equal(flow.status().deadline,started.deadline);
       }
       now=end+6000;current=verifiedWorkerInput(now,1,'first',secondInstrument);
+      if(limit!==1){
+        const waiting=await provider.tick();
+        assert.equal(waiting.status,'not_due');assert.equal(waiting.reason,'round_changed');assert.equal(calls,1);
+        assert.equal(provider.status().estimateValidity.forecastCurrent,false);
+        now=Date.parse(waiting.retryAt);current=verifiedWorkerInput(now,1,'first',secondInstrument);
+      }
       assert.equal((await provider.tick()).status,limit===1?'not_started':'forecast_recorded');
       assert.equal(calls,limit===1?1:2);
       if(limit!==1){

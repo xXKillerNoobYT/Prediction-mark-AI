@@ -569,8 +569,12 @@ if (globalThis.chrome?.storage) {
         :`${p.ratingLabel}. Jev recommendation strength ${Number.isInteger(p.recommendationStrength)?p.recommendationStrength+'/10':'unavailable'} ${['BUY','BUY_MORE'].includes(p.action)?'sets the entry score; a cheap quote cannot raise it':'does not set the exit-value score'}. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Conditional action edge ${Number.isFinite(p.scenarioEdgeCents)?p.scenarioEdgeCents.toFixed(2)+'¢ per contract':'unavailable'} uses a hypothetical 2¢ fee, before running and settlement costs. Native fees must pass review.`);
       for(const actionName of ['BUY','BUY_MORE','HOLD','CLOSE']){
         const proposal=options.find(value=>value.action===actionName),button=byId(prefix+'Select'+actionName);
-        if(button){button.hidden=!proposal;const blocker=manualActionBlock(proposal);button.disabled=blocker!==null;button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10 ${['BUY','BUY_MORE'].includes(proposal.action)?'EV':''}`:actionName;
-          if(actionName==='BUY')buy[side]={hidden:button.hidden,disabled:button.disabled,blocker};}
+        if(!button)continue;
+        const blocker=manualActionBlock(proposal);
+        button.hidden=actionName!=='BUY'&&!proposal;
+        button.disabled=blocker!==null;
+        if(actionName==='BUY')buy[side]={hidden:button.hidden,disabled:button.disabled,blocker};
+        else button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10 ${proposal.action==='BUY_MORE'?'EV':''}`:actionName;
       }
       if(state.liveSyncEnabled===true){
         const chosen=selectedIntent?.side===side&&selectedIntent.action===p?.action&&p?.eligible&&['ARMED','SYNCING'].includes(privateStatus.kind);

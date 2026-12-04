@@ -33,6 +33,12 @@ body .side-target{border:2px solid var(--j-line);border-radius:12px;padding:10px
 body .strength-gauge{width:100%;max-height:110px;margin:8px 0}body .strength-gauge path{fill:none;stroke-width:8;stroke-linecap:round}body .gauge-track{stroke:var(--j-line)}body .gauge-value{stroke:var(--j-dim)}body [data-recommended=true] .gauge-value{stroke:var(--j-accent)}body .strength-gauge text{fill:var(--j-ink);font-size:25px;font-weight:700}body .strength-gauge .gauge-end{font-size:9px;font-weight:400;fill:var(--j-dim)}body .proposal-actions{display:flex;flex-direction:column;gap:5px;margin:8px 0}body .proposal-actions button{font-size:11px;padding:7px 4px}body #positionStatus,body #liveSyncStatus{overflow-wrap:anywhere}
 body .header-prices{padding:12px 18px;border-bottom:1px solid var(--j-line)}body #headerPriceComparison{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline;margin:5px 0}body #headerSpotPrice{font-size:22px}body #headerRelation{font-size:12px;color:var(--j-dim)}body [data-relation=above] #headerRelation{color:var(--j-accent)}body [data-relation=below] #headerRelation{color:var(--j-error)}body #headerPriceAge{overflow-wrap:anywhere}
 body .side-target p[id$="ActionName"],body .side-target .candidate-badge{min-height:2.9em}
+body #headerPriceAge{min-block-size:2lh}
+body #recommendationTitle{min-block-size:2lh}
+body #signal{min-block-size:3lh}
+body .engines .engine small{min-block-size:2lh}
+body .side-target p[id$="ActionName"]{min-block-size:3lh}
+@media(max-width:320px){body #recommendationCard .strength-number{font-size:20px}}
  .position-choices { display:grid; gap:12px; }
  body .position-choices[hidden],body .side-targets[hidden]{display:none}
  .position-action { border:1px solid var(--j-line); border-radius:10px; padding:12px; }

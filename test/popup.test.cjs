@@ -321,6 +321,21 @@ async function harness(options = {}) {
 // #28: the header mode buttons only select; Auto needs Start and then Confirm Start Auto.
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
 
+test('the sidebar Buy controls stay visible and disabled when a forecast goes away',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book});
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  f.updateProvider({lastForecast:null,recommendation:null});f.render();await f.flush();
+  for(const side of ['yes','no']){
+    const id=side+'SelectBUY',button=f.elements.get(id);
+    assert.equal(button.hidden,false);
+    assert.equal(button.disabled,true);
+    await f.click(id);
+  }
+  assert.equal(f.panelMessages.some(message=>['PREPARE','COMMIT'].includes(message.event)),false);
+});
+
 test('B1 Manual UI diagnostic reports the actual initial BUY buttons without action or private values',async()=>{
   for(const side of ['YES','NO']){
     const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
