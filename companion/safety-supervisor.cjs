@@ -85,7 +85,7 @@ function assess({snapshot={},connection={},collectorStopped=false,executionUncer
 }
 function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',onIncident=()=>{},sustainedMs=15000}={}){
   let state=emptyState(),storeFailed=false,hasBeenReady=false,lastHealthyAt=null,lastHealthyWindow=null,lastInput=null,lastAssessment=null,badSince=null;
-  let acquisitionRecovery=null,lastClock=null;
+  let acquisitionRecovery=null,lastClock=null,publicFault=null;
   const recoveryOrigins=new Map();
   try{if(store?.supported){const saved=store.load();if(!validState(saved))throw Error();state=saved;
     let changed=false;for(const i of state.incidents)if(['running','launching'].includes(i.delivery.state)){i.delivery.state='blocked';i.delivery.reason='repair_interrupted';changed=true;}
@@ -117,6 +117,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   function observe(input){
     const previousConnection=lastInput?.connection;
     const previousMarket=lastInput?.snapshot;
+    const previousClock=lastClock;
     const time=now();lastInput=input;const a=assess({...input,executionUncertain:input.executionUncertain===true
       ||active()?.reasonCodes.includes('execution_uncertain')&&input.executionUncertain!==false},time);lastAssessment=a;
     if(storeFailed){a.ready=false;a.reasons=[...new Set([...a.reasons,'incident_store_unavailable'])];}
@@ -186,15 +187,20 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     const issue=active();
     if(issue?.reasonCodes.includes('execution_uncertain')){
       const key=input.executionIssueRound,old=issue.executionRoundKey;
-      const hard=input.connection?.hardDisconnectSequence>0
-        &&(input.connection.hardDisconnectSequence>previousConnection?.hardDisconnectSequence
-          ||!RECOVERABLE_DISCONNECTS.has(input.connection.lastDisconnectReason)&&input.connection.lastDisconnectReason!=null);
-      const changedMarket=input.executionUncertain===true&&key!==undefined;
+      const hard=input.connection?.hardDisconnectSequence>(previousConnection?.hardDisconnectSequence??0);
       const instrumentChanged=previousMarket?.roundKey===s.roundKey&&previousMarket?.exchangeContractId!=null
         &&s.exchangeContractId!=null&&previousMarket.exchangeContractId!==s.exchangeContractId;
       const unsafe=a.recoveryBlocked||hard||instrumentChanged||input.identityConflict===true;
-      if(old!==null&&(unsafe||changedMarket)){
-        const next=!unsafe&&matchesRoundWindow(key,issue.window)&&(old===undefined||old===key)?key:null;
+      if(unsafe){
+        const connection=input.connection||{},priorFault=publicFault?.incidentId===issue.id?publicFault:null;
+        const currentCycle=s.acquisition?.generation===connection.generation?s.acquisition?.cycleId:0;
+        publicFault={incidentId:issue.id,at:Math.max(time,previousClock??time,priorFault?.at??time),
+          generation:connection.generation,cycle:Math.max(connection.latestCycle||0,currentCycle||0,
+            priorFault?.generation===connection.generation?priorFault?.cycle||0:0)};
+      }
+      // Public faults invalidate the capture. Only execution evidence can change the order's historic scope.
+      if(old!==null&&input.executionUncertain===true){
+        const next=matchesRoundWindow(key,issue.window)&&(old===key||old===undefined&&!unsafe)?key:null;
         if(old!==next){issue.executionRoundKey=next;persist();}
       }
     }
@@ -244,15 +250,23 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       incidentDelivery:i?clone(i.delivery):null,persistence:storeFailed?'unavailable':store?.supported?'durable':'memory'};
   }
   function acknowledge(id){const i=active();if(!i||i.id!==id)return false;i.acknowledged=true;persist();return !storeFailed;}
+  function hasCaptureAfterFault(issue){
+    if(publicFault?.incidentId!==issue.id)return true;
+    const s=lastInput.snapshot,connection=lastInput.connection,pair=s?.acquisition;
+    return connection?.connected===true&&typeof pair?.generation==='string'&&pair.generation===connection.generation&&freshPair(s,now())
+      &&Number.isSafeInteger(pair.cycleId)&&pair.cycleId>0
+      &&(pair.generation!==publicFault.generation||pair.cycleId>publicFault.cycle)
+      &&['eventReadAt','spotReadAt','capturedAt'].every(key=>Date.parse(pair[key])>publicFault.at);
+  }
   function canClearExecutionIssue(roundKey){
     const i=active();
-    return !i?.reasonCodes.includes('execution_uncertain')||
+    return !i?.reasonCodes.includes('execution_uncertain')||hasCaptureAfterFault(i)&&
       (i.executionRoundKey===undefined?matchesRoundWindow(roundKey,i.window):i.executionRoundKey===roundKey);
   }
   function scopePriorOrderStart(proof,observation,captureAccepted){
     const issue=active(),s=lastInput?.snapshot,connection=lastInput?.connection,at=now();
     if(!proof||Object.keys(proof).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
-      ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')
+      ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')||!hasCaptureAfterFault(issue)
       ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r))
       ||!store?.supported||storeFailed||!s||at<lastClock||at<Date.parse(issue.lastSeenAt)||lastAssessment?.stopped||lastAssessment?.recoveryBlocked||s.logStatus!=='recording'
       ||lastAssessment.reasons.some(r=>r!=='execution_uncertain')||captureAccepted!==true||!connection?.instanceId||connection.connected!==true
@@ -262,6 +276,11 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     const market=SettlementProof.captureIdentity(observation,{roundKey:s.roundKey,sourceUrl:s.eventUrl,contractFingerprint:proof.contractFingerprint},at);
     if(!market||market.instrumentId!==s.exchangeContractId||market.window.start!==s.window.start||market.window.end!==s.window.end
       ||['eventId','instrumentId','symbol'].some(key=>typeof proof[key]!=='string'||proof[key]!==market[key]))return false;
+    if(publicFault?.incidentId===issue.id&&!observation.pairs.every(pair=>{
+      const evidence=pair?.quoteEvidence;
+      if(evidence?.kind==='companion-public-book')return Date.parse(evidence.identityVerifiedAt)>publicFault.at&&Date.parse(evidence.metadataReceivedAt)>publicFault.at;
+      return Date.parse(evidence?.domCorroboratedAt??evidence?.validatedAt)>publicFault.at;
+    }))return false;
     const windows=new Set();let matched=null;
     for(const row of proof.priorOrderMarkets){
       if(!row||Object.keys(row).sort().join(',')!=='end,roundKey,start'||!matchesRoundWindow(row.roundKey,row)
