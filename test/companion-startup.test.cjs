@@ -124,6 +124,51 @@ test('S1 startup status uses whitelisted codes without exposing unknown native d
   assert.match(f.elements.get('companionState').textContent,/HOST_NOT_INSTALLED/);assert.equal(f.elements.get('refreshSettings').textContent,'Retry companion startup');
   await f.setStorage({companionStartup:{state:'blocked',code:'PRIVATE_DATA_CANARY',path:'secret-path'}});f.render();await f.flush();assert.doesNotMatch(f.elements.get('companionState').textContent,/PRIVATE_DATA_CANARY|secret-path/);
 });
+test('reachable companion Settings exposes a launcher-only retry for a blocked native check',async()=>{
+  const {harness}=popup();const f=await harness({settings:true,state:{companionStartup:{state:'blocked',code:'HOST_UNAVAILABLE'}}});
+  assert.match(f.elements.get('companionState').textContent,/Companion blocked.*HOST_UNAVAILABLE/);
+  assert.equal(f.elements.get('refreshSettings').textContent,'Retry companion startup');
+  await f.click('refreshSettings');
+  assert.deepEqual(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').map(m=>m.retry),[true]);
+  assert.match(f.elements.get('companionState').textContent,/Companion reachable/);
+  assert.equal(f.elements.get('refreshSettings').textContent,'Refresh status');
+  const reads=f.snapshotReads.length;await f.click('refreshSettings');assert.ok(f.snapshotReads.length>reads);
+  assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);
+  assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)),false);
+  assert.equal(f.providerRequests.length,0);assert.equal(f.modelTicks(),0);
+});
+test('blocked Manual and Auto headers recover the launcher before a separate deliberate Start',async()=>{
+  const {harness,deferred}=popup();
+  for(const mode of ['manual','auto']){
+    const startupGate=deferred(),f=await harness({panel:true,startupGate,state:{companionStartup:{state:'blocked',code:'HOST_UNAVAILABLE'},workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}}});
+    const recovery=f.click('workflowStart');await f.flush();
+    assert.match(f.elements.get('workflowControlResult').textContent,/Checking the companion launcher/);
+    await f.click('workflowStart');
+    assert.deepEqual(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').map(m=>m.retry),[true]);
+    assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)),false);
+    startupGate.resolve();await recovery;
+    assert.match(f.elements.get('workflowControlResult').textContent,/Companion launcher verified.*Press Start again/);
+    assert.equal(f.providerRequests.length,0);assert.equal(f.modelTicks(),0);
+    assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)),false);
+    await f.click('workflowStart');
+    if(mode==='auto'){
+      assert.match(f.elements.get('workflowControlResult').textContent,/Confirm Start Auto/);
+      assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);await f.click('workflowStart');
+    }
+    assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>m.mode),[mode]);
+    assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);
+  }
+});
+test('launcher warmup gets a read-only refresh and a failed retry reports the blocker',async()=>{
+  const {harness}=popup();const warming=await harness({settings:true,offlineSnapshot:true,state:{companionStartup:{state:'starting',code:'STARTUP_BUSY'}}});
+  assert.equal(warming.elements.get('refreshSettings').textContent,'Refresh status');await warming.click('refreshSettings');
+  assert.equal(warming.panelMessages.some(m=>m.type==='COMPANION_ENSURE'),false);
+  const f=await harness({panel:true,startupReply:{state:'blocked',code:'HOST_UNAVAILABLE'},state:{companionStartup:{state:'unavailable',code:'HOST_DISCONNECTED'}}});
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/Companion blocked.*HOST_UNAVAILABLE/);
+  assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);
+  assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)),false);
+});
 test('header reports the selected mode, public activation and actual entry blocker together',async()=>{
   const {harness}=popup();
   for(const mode of ['manual','auto']){

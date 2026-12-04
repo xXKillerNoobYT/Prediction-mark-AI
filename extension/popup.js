@@ -19,11 +19,21 @@ if (globalThis.chrome?.storage) {
     &&Object.hasOwn(companionStartupMessages,value.code)?value:null;}
   function companionStartupMessage(){const value=companionStartupView();return value&&!['ready_preserved','ready_started'].includes(value.state)
     ?`Companion ${value.state} · ${value.code}. ${companionStartupMessages[value.code]}`:null;}
+  function companionRetryAvailable(){const value=companionStartupView();return value?.state==='blocked'||value?.state==='unavailable';}
+  let companionRetrying=false;
   async function retryCompanionStartup(){
+    if(companionRetrying||!companionRetryAvailable())return;
+    companionRetrying=true;
+    const generation=workflowGeneration;
     autoConfirmUntil=0;autoConfirmFingerprint=null;setText('workflowControlResult','Checking the companion launcher. This does not start Jev or Auto.');
-    try{const value=await chrome.runtime.sendMessage({type:'COMPANION_ENSURE',retry:true});if(value)state.companionStartup=value;}
-    catch{state.companionStartup={state:'blocked',code:'HOST_TRANSPORT_UNAVAILABLE'};}
-    render();await refreshCompanion();
+    render();
+    try{
+      try{const value=await chrome.runtime.sendMessage({type:'COMPANION_ENSURE',retry:true});if(value)state.companionStartup=value;}
+      catch{state.companionStartup={state:'blocked',code:'HOST_TRANSPORT_UNAVAILABLE'};}
+      await refreshCompanion();
+      if(generation===workflowGeneration)setText('workflowControlResult',companionStartupMessage()||
+        (companionStartupView()?.code==='COMPANION_READY'?'Companion launcher verified. Press Start again when ready.':'Companion launcher readiness was not verified.'));
+    }finally{companionRetrying=false;render();}
   }
   let shadowStatus=null,shadowCheckedAt=-Infinity,shadowBusy=false;
   let researchStatus=null,researchCheckedAt=-Infinity,researchBusy=false,researchFreezeBusy=false;
@@ -887,9 +897,10 @@ if (globalThis.chrome?.storage) {
     setText('collector', state.enabled === false ? 'Collector stopped'
       : `Collector ${state.enabled ? findingMarket ? `Finding current market · ${state.collectorStatus || 'waiting'}` : state.collectorStatus || 'waiting' : 'not activated'}`);
     setText('log', `Last write report: ${state.logStatus || companion?.logStatus || 'unknown'}`);
-    setText('companionState', companionReachability!=='reachable'&&companionStartupMessage() || `Companion ${companionReachability}`
+    setText('companionState', companionStartupMessage() || `Companion ${companionReachability}`
       + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''));
-    setText('refreshSettings',companionReachability!=='reachable'&&companionStartupView()?'Retry companion startup':'Refresh status');
+    setText('refreshSettings',companionRetrying?'Checking companion…':companionRetryAvailable()?'Retry companion startup':'Refresh status');
+    if(byId('refreshSettings'))byId('refreshSettings').disabled=companionRetrying;
     setText('logDestination', companion?.logDestination
       ? `Repository log: ${companion.logDestination}`
       : `Expected repository log: ${ExportData.LOG_HINT} · resolved destination unverified`);
@@ -1161,7 +1172,7 @@ if (globalThis.chrome?.storage) {
     const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic,workflowStatus.stopPending):'';
     if(diagnostic)setText('workflowHelp',diagnostic);
     setText('workflowStart',recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
-    if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||active||!stateLoaded||countdownEditsPending();
+    if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||companionRetrying||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
     for(const id of ['autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','saveWorkflowLimits'])if(byId(id))byId(id).disabled=workflowBusy||active;
   }
@@ -1193,7 +1204,8 @@ if (globalThis.chrome?.storage) {
       +`entry price at most ${limits.maxPriceCents}¢, minimum entry EV score ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
   }
   function requestStart(){
-    if(workflowBusy||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
+    if(workflowBusy||companionRetrying||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
+    if(companionRetryAvailable())return retryCompanionStartup();
     if(countdownEditsPending()){setText('workflowControlResult','Save a valid countdown before starting.');return;}
     if(limitEditsPending()){setText('workflowControlResult','You have unsaved limit edits. Save limits (or reload to discard them) before starting, so the run uses what you see.');return;}
     const mode=workflowMode(),preferences=workflowPreferences();
@@ -1543,7 +1555,7 @@ if (globalThis.chrome?.storage) {
   }
   on('openSettings','click',()=>showTab('settings'));
   on('openOptionsShortcut','click',()=>chrome.runtime.openOptionsPage());
-  on('refreshSettings','click',()=>companionReachability!=='reachable'&&companionStartupView()?retryCompanionStartup():refreshCompanion());
+  on('refreshSettings','click',()=>companionRetryAvailable()?retryCompanionStartup():refreshCompanion());
   on('workflowManual','click',()=>selectWorkflowMode('manual'));
   on('workflowAuto','click',()=>selectWorkflowMode('auto'));
   on('workflowStart','click',()=>requestStart());
