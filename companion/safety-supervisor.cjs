@@ -92,6 +92,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     if(changed)store.save(state);}}
   catch{storeFailed=true;}
   const active=()=>state.incidents.find(i=>i.id===state.activeId)||null;
+  const restored=active();
+  if(restored?.executionPublicFaultAt)publicFault={incidentId:restored.id,at:Date.parse(restored.executionPublicFaultAt),generation:null,cycle:0};
   function persist(){if(!store?.supported)return;try{store.save(state);}catch{storeFailed=true;}}
   function trip(a){let i=active();const at=new Date(now()).toISOString();
     if(!i){i={id:randomUUID(),firstSeenAt:at,lastSeenAt:at,reasonCodes:a.reasons,window:a.window,buildVersion,
@@ -191,18 +193,22 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       const instrumentChanged=previousMarket?.roundKey===s.roundKey&&previousMarket?.exchangeContractId!=null
         &&s.exchangeContractId!=null&&previousMarket.exchangeContractId!==s.exchangeContractId;
       const unsafe=a.recoveryBlocked||hard||instrumentChanged||input.identityConflict===true;
+      let changed=false;
       if(unsafe){
         const connection=input.connection||{},priorFault=publicFault?.incidentId===issue.id?publicFault:null;
         const currentCycle=s.acquisition?.generation===connection.generation?s.acquisition?.cycleId:0;
-        publicFault={incidentId:issue.id,at:Math.max(time,previousClock??time,priorFault?.at??time),
+        publicFault={incidentId:issue.id,at:Math.max(time,previousClock??time,priorFault?.at??time,Date.parse(issue.firstSeenAt)),
           generation:connection.generation,cycle:Math.max(connection.latestCycle||0,currentCycle||0,
             priorFault?.generation===connection.generation?priorFault?.cycle||0:0)};
+        const stamp=new Date(publicFault.at).toISOString();
+        if(stamp!==issue.executionPublicFaultAt){issue.executionPublicFaultAt=stamp;changed=true;}
       }
       // Public faults invalidate the capture. Only execution evidence can change the order's historic scope.
       if(old!==null&&input.executionUncertain===true){
         const next=matchesRoundWindow(key,issue.window)&&(old===key||old===undefined&&!unsafe)?key:null;
-        if(old!==next){issue.executionRoundKey=next;persist();}
+        if(old!==next){issue.executionRoundKey=next;changed=true;}
       }
+      if(changed)persist();
     }
     return status();
   }
@@ -252,7 +258,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   function acknowledge(id){const i=active();if(!i||i.id!==id)return false;i.acknowledged=true;persist();return !storeFailed;}
   function hasCaptureAfterFault(issue){
     if(publicFault?.incidentId!==issue.id)return true;
-    const s=lastInput.snapshot,connection=lastInput.connection,pair=s?.acquisition;
+    const s=lastInput?.snapshot,connection=lastInput?.connection,pair=s?.acquisition;
     return connection?.connected===true&&typeof pair?.generation==='string'&&pair.generation===connection.generation&&freshPair(s,now())
       &&Number.isSafeInteger(pair.cycleId)&&pair.cycleId>0
       &&(pair.generation!==publicFault.generation||pair.cycleId>publicFault.cycle)
