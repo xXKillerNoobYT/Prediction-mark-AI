@@ -2,7 +2,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const {createSafetySupervisor,assess}=require('../companion/safety-supervisor.cjs');
-const {validState}=require('../companion/incident-store.cjs');
+const {createIncidentStore,validState}=require('../companion/incident-store.cjs');
 const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
 const start=Date.parse('2026-11-15T21:00:00.000Z');
 function input(now,windowStart=start){const at=new Date(now).toISOString();return {connection:{connected:true,generation:'test'},collectorStopped:false,
@@ -40,10 +40,10 @@ function workerInput(now,generation='first',instanceId=worker){const p=boundInpu
   p.connection={connected:true,generation,instanceId};p.snapshot.acquisition.generation=generation;return p;}
 
 const firstInstrument='aaaa0000-1000-4001-8002-111111111111',secondInstrument='bbbb0000-1000-4001-8002-111111111111';
-function priorOrderFixture({restore=false,legacy=false}={}){
+function priorOrderFixture({restore=false,legacy=false,disk=null}={}){
   let at=start+10000,saved,failSave=false;
-  const store={supported:true,load:()=>structuredClone(saved??{version:1,activeId:null,incidents:[]}),
-    save:v=>{if(failSave)throw Error('fixture storage unavailable');assert.ok(validState(v));saved=structuredClone(v);}};
+  const store={supported:true,load:()=>disk?disk.load():structuredClone(saved??{version:1,activeId:null,incidents:[]}),
+    save:v=>{if(failSave)throw Error('fixture storage unavailable');assert.ok(validState(v));disk?.save(v);saved=structuredClone(v);}};
   const create=()=>createSafetySupervisor({now:()=>at,store});
   let supervisor=create();
   const old=verifiedWorkerInput(at,0,'original',firstInstrument);
@@ -112,6 +112,129 @@ test('a new active issue in a different market remains ambiguous after restart e
   const restored=f.create();restored.observe({...f.current,executionUncertain:null,executionIssueRound:undefined});
   assert.equal(restored.incidents()[0].executionRoundKey,null);
   assert.equal(restored.scopePriorOrderStart(f.proof,f.current.observation,true),false);
+});
+
+test('public faults preserve a known execution market and require a new paired capture before explicit Start',()=>{
+  const faults={
+    instrument:value=>{value.snapshot.exchangeContractId=firstInstrument;},
+    identity:value=>{value.identityConflict=true;},
+    quote:value=>{value.snapshot.quoteStatus.YES.status='conflicting';},
+    transport:value=>{Object.assign(value.connection,{hardDisconnectSequence:1,lastDisconnectReason:'invalid_message'});}
+  };
+  for(const [name,fault] of Object.entries(faults)){
+    const f=priorOrderFixture(),bad=structuredClone(f.current);
+    fault(bad);f.supervisor.observe(bad);
+    assert.equal(f.supervisor.incidents()[0].executionRoundKey,f.row.roundKey,name);
+    assert.equal(f.admit(),false,name);
+    const generation=name==='transport'?'reconnected':'current';
+    const connection={...bad.connection,generation},quarter=(Date.parse(f.current.snapshot.window.start)-start)/900000;
+    const at=Date.parse(f.current.snapshot.observedAt),cycle=f.current.snapshot.acquisition.cycleId;
+    const next=(offset,id)=>{
+      const sample=verifiedWorkerInput(at+offset,quarter,generation,secondInstrument);
+      Object.assign(sample,{connection,executionUncertain:true,executionIssueRound:f.row.roundKey});
+      sample.snapshot.acquisition.cycleId=id;sample.observation.acquisition.cycleId=id;
+      return sample;
+    };
+    f.proof.observerGeneration=generation;
+    const admit=sample=>f.supervisor.scopePriorOrderStart(f.proof,sample.observation,true);
+    const replay=next(0,cycle);f.supervisor.observe(replay);assert.equal(admit(replay),false,name);
+    f.advance(100);
+    if(name!=='transport'){
+      const sameCycle=next(100,cycle);
+      f.supervisor.observe(sameCycle);assert.equal(admit(sameCycle),false,name);
+    }
+    const current=next(100,cycle+1);
+    for(const [read,source] of [['eventReadAt','sourceHealth'],['spotReadAt','spotContext']]){
+      const mixed=structuredClone(current),oldAt=f.current.snapshot.observedAt;
+      mixed.snapshot.acquisition[read]=oldAt;mixed.snapshot[source].lastReadAt=oldAt;
+      mixed.observation.acquisition[read]=oldAt;
+      f.supervisor.observe(mixed);assert.equal(admit(mixed),false,name+' '+read);
+    }
+    f.supervisor.observe(current);
+    const staleIdentity=structuredClone(current.observation);
+    staleIdentity.pairs[1].quoteEvidence.domCorroboratedAt=f.current.snapshot.observedAt;
+    assert.equal(f.supervisor.scopePriorOrderStart(f.proof,staleIdentity,true),false,name);
+    if(name==='identity'){
+      for(const pair of current.observation.pairs){
+        pair.provenance='companion-public-book';
+        Object.assign(pair.quoteEvidence,{kind:'companion-public-book',identityVerifiedAt:current.snapshot.observedAt,metadataReceivedAt:current.snapshot.observedAt});
+      }
+      for(const key of ['identityVerifiedAt','metadataReceivedAt']){
+        const cached=structuredClone(current.observation);
+        cached.pairs[0].quoteEvidence[key]=f.current.snapshot.observedAt;
+        assert.equal(f.supervisor.scopePriorOrderStart(f.proof,cached,true),false,key);
+      }
+    }
+    assert.equal(f.supervisor.scopePriorOrderStart(f.proof,current.observation,false),false,name);
+    assert.equal(admit(current),true,name);
+    assert.equal(f.supervisor.incidents()[0].executionRoundKey,f.row.roundKey,name);
+  }
+});
+
+test('actual different or unbound execution reports remain ambiguous after a public fault and restart',()=>{
+  for(const round of ['current','unbound']){
+    const f=priorOrderFixture(),bad={...f.current,identityConflict:true};
+    f.supervisor.observe(bad);
+    const executionIssueRound=round==='current'?f.current.snapshot.roundKey:undefined;
+    f.supervisor.observe({...bad,executionUncertain:true,executionIssueRound});
+    const restored=f.create();restored.observe({...f.current,executionUncertain:null,executionIssueRound:undefined});
+    assert.equal(restored.incidents()[0].executionRoundKey,null,round);
+    assert.equal(restored.canClearExecutionIssue(f.row.roundKey),false,round);
+    assert.equal(restored.scopePriorOrderStart(f.proof,f.current.observation,true),false,round);
+    restored.observe({...f.current,executionUncertain:true,executionIssueRound:f.row.roundKey});
+    assert.equal(restored.incidents()[0].executionRoundKey,null,round);
+  }
+});
+
+test('a durable public fault rejects pre-fault identity evidence on a new observer before and after restart',()=>{
+  let committed,pending,writes=0;
+  const disk=createIncidentStore({directory:__dirname,fsImpl:{
+    readFileSync(){if(committed===undefined)throw Object.assign(Error(),{code:'ENOENT'});return committed;},
+    mkdirSync(){},writeFileSync(_file,bytes){pending=bytes;},renameSync(){committed=pending;writes++;},unlinkSync(){}
+  }});
+  const f=priorOrderFixture({disk}),quarter=(Date.parse(f.current.snapshot.window.start)-start)/900000;
+  const at=Date.parse(f.current.snapshot.observedAt),first=f.current.snapshot.observedAt;
+  const fault={...f.current,identityConflict:true};
+  f.supervisor.observe(fault);const firstWrites=writes;
+  f.supervisor.observe(fault);assert.equal(writes,firstWrites);
+  f.advance(100);
+  const fresh=verifiedWorkerInput(at+100,quarter,'reconnected',secondInstrument);
+  const proof={...f.proof,observerGeneration:'reconnected'};
+  const cached=structuredClone(fresh.observation);cached.pairs[0].quoteEvidence.domCorroboratedAt=first;
+  for(const supervisor of [f.supervisor,f.create()]){
+    supervisor.observe(fresh);
+    assert.equal(supervisor.scopePriorOrderStart(proof,cached,true),false);
+    assert.equal(supervisor.incidents()[0].resolvedAt,null);
+  }
+  assert.equal(disk.load().incidents[0].executionPublicFaultAt,first);
+  f.advance(100);
+  f.supervisor.observe({...fresh,identityConflict:true});
+  const second=new Date(at+200).toISOString();
+  assert.equal(disk.load().incidents[0].executionPublicFaultAt,second);
+  f.advance(100);
+  const latest=verifiedWorkerInput(at+300,quarter,'new-generation',secondInstrument);
+  const restarted=f.create(),latestProof={...proof,observerGeneration:'new-generation'};
+  restarted.observe(latest);
+  const book=structuredClone(latest.observation);
+  for(const pair of book.pairs){
+    pair.provenance='companion-public-book';
+    Object.assign(pair.quoteEvidence,{kind:'companion-public-book',identityVerifiedAt:latest.snapshot.observedAt,metadataReceivedAt:latest.snapshot.observedAt});
+  }
+  for(const key of ['identityVerifiedAt','metadataReceivedAt']){
+    const stale=structuredClone(book);stale.pairs[1].quoteEvidence[key]=second;
+    assert.equal(restarted.scopePriorOrderStart(latestProof,stale,true),false,key);
+  }
+  const replay=structuredClone(latest);replay.snapshot.acquisition.eventReadAt=second;replay.snapshot.sourceHealth.lastReadAt=second;
+  restarted.observe(replay);
+  assert.equal(restarted.scopePriorOrderStart(latestProof,book,true),false);
+  restarted.observe(latest);
+  assert.equal(restarted.scopePriorOrderStart(latestProof,book,true),true);
+  assert.equal(disk.load().incidents[0].executionRoundKey,f.row.roundKey);
+  const saved=disk.load();
+  for(const value of [null,12,'invalid',first.replace('Z','+00:00'),new Date(start-1000).toISOString(),'+012026-12-02T00:00:00.000Z']){
+    const copy=structuredClone(saved);copy.incidents[0].executionPublicFaultAt=value;assert.equal(validState(copy),false);
+  }
+  delete saved.incidents[0].executionRoundKey;saved.incidents[0].reasonCodes=['event_stale'];assert.equal(validState(saved),false);
 });
 
 function verifiedWorkerInput(now,quarter=0,generation='first',instrumentId=null){

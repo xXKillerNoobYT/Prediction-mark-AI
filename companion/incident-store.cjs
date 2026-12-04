@@ -14,9 +14,12 @@ function matchesRoundWindow(key,window){
 }
 function validIncident(v){
   const scoped=v!=null&&Object.hasOwn(v,'executionRoundKey');
-  return keys(v,'id,firstSeenAt,lastSeenAt,reasonCodes,window,buildVersion,captureAgesMs,sourceStates,acknowledged,resolvedAt,delivery'+(scoped?',executionRoundKey':''))
+  const fault=v!=null&&Object.hasOwn(v,'executionPublicFaultAt');
+  return keys(v,'id,firstSeenAt,lastSeenAt,reasonCodes,window,buildVersion,captureAgesMs,sourceStates,acknowledged,resolvedAt,delivery'+(scoped?',executionRoundKey':'')+(fault?',executionPublicFaultAt':''))
     &&(!scoped||Array.isArray(v.reasonCodes)&&v.reasonCodes.includes('execution_uncertain')
       &&(v.executionRoundKey===null||matchesRoundWindow(v.executionRoundKey,v.window)))
+    &&(!fault||Array.isArray(v.reasonCodes)&&v.reasonCodes.includes('execution_uncertain')&&time(v.executionPublicFaultAt)
+      &&v.executionPublicFaultAt.length===24&&Date.parse(v.executionPublicFaultAt)>=Date.parse(v.firstSeenAt))
     &&/^[a-f0-9-]{36}$/.test(v.id)&&time(v.firstSeenAt)&&time(v.lastSeenAt)
     &&Array.isArray(v.reasonCodes)&&v.reasonCodes.length>0&&v.reasonCodes.length<=REASONS.size
     &&v.reasonCodes.every(r=>REASONS.has(r))&&new Set(v.reasonCodes).size===v.reasonCodes.length
