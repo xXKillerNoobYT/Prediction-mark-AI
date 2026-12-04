@@ -1,5 +1,74 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright');
+test('entry buttons stay in place when prices, forecasts, and availability text refresh',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const css=fs.readFileSync(path.join(__dirname,'../extension/popup.css'),'utf8');
+    for(const file of ['popup.html','sidepanel.html'])for(const width of [280,350,410]){
+      const html=fs.readFileSync(path.join(__dirname,'../extension',file),'utf8').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'');
+      const page=await browser.newPage({viewport:{width,height:900}});
+      try{
+        await page.route('**/*',route=>route.abort());
+        await page.setContent(html);await page.addStyleTag({content:css});
+        const frames=await page.evaluate(()=>{
+          const byId=id=>document.getElementById(id);
+          const set=(id,value)=>{byId(id).textContent=value;};
+          const sides=['yes','no'];
+          const buttons=sides.map(side=>byId(side+'SelectBUY'));
+          set('strengthNumber','Unrated');
+          set('observationStatus','Sources fresh · 1s');
+          set('jevStatus','Running · 15s');
+          const read=()=>({
+            buttons:buttons.map(button=>{
+              const rect=button.getBoundingClientRect();
+              return {x:rect.x,y:rect.y,width:rect.width,height:rect.height,disabled:button.disabled,description:button.getAttribute('aria-describedby')};
+            }),
+            scores:sides.map(side=>byId(side+'ActionStrength').textContent),
+            prices:sides.map(side=>byId(side+'Recommended').textContent),
+            detail:sides.map(side=>byId(side+'FillState').textContent),
+            inside:document.documentElement.scrollWidth===innerWidth
+          });
+          const initial=read();
+          set('headerPriceAge','Captured 2s old · source fresh · 2026-12-03T20:22:50.513Z · BTC 15 min · 3:15–3:30 PM EST');
+          set('recommendationTitle','BUY YES');
+          set('signal','BUY YES · recommended target 38¢ · 10/10 entry EV heuristic');
+          set('yesActionName','BUY · entry EV heuristic');
+          set('yesActionStrength','10');
+          set('yesRecommended','38¢');
+          set('yesEstimateAge','Observed original quote · companion-public-book · 2026-12-03T20:22:50.513Z');
+          set('yesFillState','Fill eligible · 10/10 entry EV heuristic; entry minimum 7/10. Jev strength is informational only.');
+          buttons[0].disabled=false;
+          const eligible=read();
+          set('recommendationTitle','Waiting for next forecast');
+          set('signal','WAIT · the observed ask exceeds the maximum limit; the other observed side has better estimated scenario value');
+          set('observationStatus','Waiting for current data · 1s');
+          set('jevStatus','Waiting for usable input · 15s');
+          set('noActionName','BUY · entry EV heuristic');
+          set('noActionStrength','7');
+          set('noRecommended','49¢');
+          set('yesEstimateAge','Observed original quote · companion-public-book · 2026-12-03T20:22:50.513Z · stale/conflicting at input');
+          set('noFillState','Fill blocked · Earlier app order unverified. The account may still contain a live order.');
+          buttons[0].disabled=true;
+          return [initial,eligible,read()];
+        });
+        const bounds=frame=>frame.buttons.map(({x,y,width,height})=>[x,y,width,height]);
+        const [initial,eligible,waiting]=frames;
+        assert.ok(initial.buttons.every(button=>button.width>0&&button.height>=36),`${file} ${width}: both Buy buttons have a visible, stable target`);
+        assert.deepEqual(initial.buttons.map(button=>button.disabled),[true,true]);
+        assert.deepEqual(eligible.buttons.map(button=>button.disabled),[false,true]);
+        assert.deepEqual(waiting.buttons.map(button=>button.disabled),[true,true]);
+        assert.deepEqual(bounds(eligible),bounds(initial),`${file} ${width}: first forecast cannot move a Buy button`);
+        assert.deepEqual(bounds(waiting),bounds(eligible),`${file} ${width}: new quote or Jev status cannot move a Buy button`);
+        assert.deepEqual(waiting.buttons.map(button=>button.description),['yesFillState','noFillState']);
+        assert.deepEqual(eligible.scores,['10','—']);assert.deepEqual(waiting.scores,['10','7']);
+        assert.deepEqual(waiting.prices,['38¢','49¢']);
+        assert.match(waiting.detail[1],/order unverified/);
+        assert.ok(frames.every(frame=>frame.inside),`${file} ${width}: no horizontal overflow`);
+      }finally{await page.close();}
+    }
+  }finally{await browser.close();}
+});
+
 test('workflow header controls and labeled run defaults fit sidebar and settings widths',async()=>{
   const browser=await chromium.launch({headless:true});
   try{
