@@ -236,6 +236,45 @@ function response() {
   }};
 }
 
+test('one-second captures keep an accepted WAIT rating visible until its original expiry on a 30-second Jev cadence',async t=>{
+  const f=fixture(),sent=[];let capture=1,issued=1,trusted=true;
+  const recorded=packet=>trusted && packet.current.liveUsable && packet.current.observation.acquisition?.generation==='fixture'
+    && packet.current.observation.acquisition.cycleId===capture;
+  const provider=createProviderSession({now:f.now,requireLive:true,
+    getContext(settings){
+      const at=f.current().observedAt,health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
+      return f.history.packet({...f.current(),sourceHealth:health,acquisition:{
+        generation:'fixture',cycleId:capture,status:'paired',capturedAt:at,eventReadAt:at,spotReadAt:at}},
+      {price:'$63,800.00',observedAt:at,...health},f.now(),settings);
+    },
+    requestReady:packet=>recorded(packet)&&capture===issued,ratingsPublishReady:recorded,
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:()=>{},
+    fetchImpl:async()=>{sent.push(f.now());const result=response();
+      result.answers.action={type:'choice',choice:'WAIT',confidence:.9,probabilities:{WAIT:.9,YES:.05,NO:.05}};
+      return new Response(JSON.stringify(result));}});
+  t.after(()=>provider.stop());
+  provider.updateSettings({...provider.status().settings,intervalSeconds:30});enable(provider);
+  assert.equal((await provider.tick()).status,'forecast_recorded');
+  const original=provider.status().lastForecast;assert.equal(original.modelAction,'WAIT');
+  const end=Date.parse(original.expiresAt);assert.equal(end,f.now()+30000);
+  await provider.tick();assert.equal(provider.status().estimateValidity.forecastCurrent,true,'duplicate delivery');
+  for(let second=1;second<30;second++){
+    f.advance(1000);issued++;await provider.tick();
+    const current=provider.status();
+    assert.equal(current.estimateValidity.forecastCurrent,true,'fresh recorded pair during capture '+second);
+    assert.equal(current.lastForecast.inputHash,original.inputHash);assert.equal(current.lastForecast.expiresAt,original.expiresAt);
+    assert.equal(current.recommendation,null,'issuing a new capture does not authorize an order');
+    trusted=false;assert.equal(provider.status().estimateValidity.forecastCurrent,false);trusted=true;
+    capture=issued;f.quoteTime();f.spot('$63,800.00');
+    assert.equal((await provider.tick()).status,'not_due');
+  }
+  f.advance(1000);issued++;await provider.tick();
+  assert.deepEqual(sent,[BASE]);assert.equal(provider.status().estimateValidity.forecastCurrent,false);
+  capture=issued;f.quoteTime();f.spot('$63,800.00');
+  assert.equal((await provider.tick()).status,'forecast_recorded');assert.deepEqual(sent,[BASE,end]);
+  provider.stop();assert.equal(provider.status().estimateValidity.forecastCurrent,false);
+});
+
 test('running cost estimate reaches decision math and shadow without changing saved settings',async()=>{
   const f=fixture(),events=[];
   const estimate={status:'assumed',value:2,source:'user-baseline-per-round'};
@@ -549,6 +588,8 @@ test('transport recovery uses the original RAM worker intent and never sends its
   f.advance(1000);f.spot('$63,800.00');f.quoteTime();
   safety={...safety,resumeAvailable:true,observerGeneration:'second'};
   assert.equal(s.status().running,true);assert.equal(proof.instanceId,instanceId);assert.equal(proof.generation,'first');
+  assert.equal((await s.tick()).status,'not_due');assert.equal(calls,1);assert.equal(s.status().lastForecast,null);
+  f.advance(14000);f.spot('$63,800.00');f.quoteTime();
   assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,2);s.stop();
 });
 
@@ -714,6 +755,7 @@ test('changing costs invalidates prior forecasts and a pending response without 
   s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
     decisionCosts:{runningCostPerRoundCents:0,settlementFeeCents:null}});
   assert.equal(s.status().lastForecast,null);assert.equal(calls,1);assert.equal(s.status().running,true);
+  assert.equal((await s.tick()).status,'not_due');f.advance(15000);f.quoteTime();f.spot('$63,800.00');
   const pending=s.tick();assert.equal(calls,2);
   s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,
     decisionCosts:{runningCostPerRoundCents:null,settlementFeeCents:null}});
