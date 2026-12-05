@@ -95,6 +95,7 @@
     function pauseClockCurrent(intent,at){
       return observeStopClock(intent,at)&&(intent.nativePause.firstEligibleAt===null||at-intent.nativePause.firstEligibleAt<nativePausePolicy.windowMs);
     }
+    const pauseForStop=(intent,current)=>intent.manualHistorical?pauseActions('manual_historical_stop',current):pauseActions();
     function reconcileNativePause(intent,at){
       const budget=intent.nativePause;
       if(stopIntent!==intent||!pauseClockCurrent(intent,at))return;
@@ -107,7 +108,7 @@
       task.promise=Promise.resolve().then(async()=>{
         if(!current())return;
         const requestedAt=now();let paused;
-        try{paused=await pauseActions();}catch(error){pauseDiagnostic(intent.diagnostic,null,error,requestedAt);throw error;}
+        try{paused=await pauseForStop(intent,current);}catch(error){pauseDiagnostic(intent.diagnostic,null,error,requestedAt);throw error;}
         const acknowledgedAt=now(),pauseCurrent=current();
         if(pauseCurrent)pauseDiagnostic(intent.diagnostic,paused,
           acknowledgedAt-requestedAt>=nativePausePolicy.replyMs?{workflowCode:'timeout'}:null,requestedAt,acknowledgedAt);
@@ -124,7 +125,8 @@
       if(stopTask)return stopTask;
       const task=(async()=>{
         intent.attempts++;
-        const [provider,actions]=await Promise.allSettled([Promise.resolve().then(()=>controlProvider({action:'stop'})),Promise.resolve().then(pauseActions)]);
+        const [provider,actions]=await Promise.allSettled([Promise.resolve().then(()=>controlProvider({action:'stop'})),
+          Promise.resolve().then(()=>pauseForStop(intent,()=>stopIntent===intent&&!intent.nativePause.clockInvalid))]);
         if(ownsDiagnostic(intent.diagnostic)){
           intent.diagnostic.value.providerStop=provider.status==='fulfilled'?(providerOff(provider.value)?'off':'not_off'):diagnosticCode(provider.reason?.workflowCode);
           pauseDiagnostic(intent.diagnostic,actions.value,actions.status==='rejected'?actions.reason||{workflowCode:'unavailable'}:null);
@@ -155,8 +157,8 @@
           if(!observeStopClock(intent,readAt))return false;
           const before=await readProvider(),requestedAt=now();
           if(!current()||!observeStopClock(intent,requestedAt)||requestedAt-readAt>=nativePausePolicy.statusMs||!providerOff(before))return false;
-          // Use the ordinary native acknowledgment even when the subsequent run may be ratings-only.
-          if(await pauseActions()!==true||!current())return false;
+          const paused=await (mode==='manual'?pauseActions('manual_historical_stop',current):pauseActions());
+          if(paused!==true||!current())return false;
           const acknowledgedAt=now();
           if(!observeStopClock(intent,acknowledgedAt)||acknowledgedAt-requestedAt>=nativePausePolicy.replyMs)return false;
           const provider=await readProvider();
@@ -176,7 +178,7 @@
       manualContinuation=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
-      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),
+      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),manualHistorical:mode==='manual'&&why==='user_stopped',
         nativePause:{firstEligibleAt:null,lastAttemptAt:null,lastObservedAt:null,attempts:0,clockInvalid:false}};
       const record=carried||newDiagnostic('stop');record.generation=generation;record.intent=intent;intent.diagnostic=record;
       activeDiagnostic=record;publishedDiagnostic=record;record.value.providerStop='pending';record.value.nativePause='pending';

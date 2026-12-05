@@ -118,15 +118,22 @@ async function ownBook(observation){
     ?ownExecution.readBook(binding):book;
 }
 async function authorizePriorMarketStart(attempt,book,current){
-  if(!attempt.message.requireStopped||[...privateRequests].some(record=>financialCommand(record.event))
-    ||['armed','submitting'].includes(autoSession?.status().state))return null;
-  const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  if(!proof||!current())return null;
+  const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
+    &&!['armed','submitting'].includes(autoSession?.status().state);
+  if(!attempt.message.requireStopped||!quiet())return null;
+  let proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+  // A deliberate Manual Start can arrive before the observer has published the first paired quote.
+  for(let retry=0;!proof&&quiet()&&attempt.message.mode==='manual'&&retry<2;retry++){
+    await new Promise(resolve=>setTimeout(resolve,500));
+    if(!quiet())return null;
+    proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+  }
+  if(!proof||!quiet())return null;
   const scoped=await ownExecution.readBook(proof.binding,proof);
-  if(!current()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
+  if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
     ||scoped.priorMarketSubmissionHeld!==true||!scoped.priorOrderMarkets?.length)return null;
   const provider=await workflowProvider();
-  if(!current()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
+  if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
   const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
@@ -139,7 +146,7 @@ async function authorizePriorMarketStart(attempt,book,current){
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
   }
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  if(!current()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
+  if(!quiet()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
     ||!samePublicContract(latest.identity,proof.identity)||latest.observation.acquisition.generation!==proof.observation.acquisition.generation)return null;
   return {book:scoped,proof:latest,manualPublicFeedResume};
 }
@@ -234,7 +241,14 @@ async function prepareOwnedWorkflow(attempt,valid){
     let book=await ownBook(null);if(!current())return workflow.status();
     let priorMarket=null;
     if(book.reason==='own_submission_unresolved'){
-      try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch{}
+      const checkedAt=Date.now();
+      try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch(error){
+        const elapsed=Date.now()-checkedAt;
+        if(message.mode==='manual'&&error.httpStatus===409&&current()&&elapsed>=0&&elapsed<1000){
+          await new Promise(resolve=>setTimeout(resolve,500));
+          if(current())try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch{}
+        }
+      }
       if(!current())return workflow.status();
       if(priorMarket)book=priorMarket.book;
     }
@@ -391,8 +405,8 @@ function mutateResearchEntry(message){
     publishEntry(entryMutation?.roundKey||change.roundKey);return entryMutation===change?entryView(change.roundKey):revokedEntry(authority);
   });entryQueue=task;return task;
 }
-const automaticRequest=(event,proposal,extra={},onPauseFailure)=>requestPrivate({type:'privateTicket',event,proposal,...extra,
-  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure);
+const automaticRequest=(event,proposal,extra={},onPauseFailure,onPauseDispatch)=>requestPrivate({type:'privateTicket',event,proposal,...extra,
+  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure,onPauseDispatch);
 async function automaticUnavailable(reason,observation=null){
   const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
   automaticRead={ready:false,reason,...(executionBook?{privateReply:{executionBook}}:{})};automaticReadAt=Date.now();return automaticRead;
@@ -492,12 +506,12 @@ let workflowCommandId=0;
 function workflowError(error){
   const code=['http_error','malformed_reply','timeout'].includes(error?.workflowCode)?error.workflowCode
     :['AbortError','TimeoutError'].includes(error?.name)?'timeout':error?.name==='SyntaxError'?'malformed_reply':'unavailable';
-  return Object.assign(Error('workflow_unavailable'),{workflowCode:code});
+  return Object.assign(Error('workflow_unavailable'),{workflowCode:code,...(error?.httpStatus===409?{httpStatus:409}:{})});
 }
 async function workflowPost(path,value){
   try{const response=await fetch('http://127.0.0.1:8765'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
     credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2500),body:JSON.stringify(value)});
-    if(!response.ok)throw Object.assign(Error('workflow_unavailable'),{workflowCode:'http_error'});return await response.json();
+    if(!response.ok)throw Object.assign(Error('workflow_unavailable'),{workflowCode:'http_error',httpStatus:response.status});return await response.json();
   }catch(error){throw workflowError(error);}
 }
 async function workflowProvider(){
@@ -505,17 +519,42 @@ async function workflowProvider(){
     if(!response.ok)throw Object.assign(Error('provider_unavailable'),{workflowCode:'http_error'});return await response.json();
   }catch(error){throw workflowError(error);}
 }
-async function pauseWorkflowActions(purpose){
-  let pauseRoute;
-  const value=await automaticRequest('PAUSE',undefined,{},route=>{pauseRoute=route;}),status=value?.status,order=value?.order;
-  const research=purpose==='ratings_only',pausedUnknown=research&&order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause';
-  const historicalPause=priorMarketEntryRun&&order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause'
-    &&matchesOlderAppReview(await ownBook((await chrome.storage.local.get('observation')).observation),order);
+async function historicalManualPause(order,route,valid){
+  const quiet=()=>valid()&&automaticStatus().state==='disarmed'&&![...privateRequests].some(record=>financialCommand(record.event));
+  if(!ownExecution||!route||!quiet())return false;
+  let checkedAt=route.sentAt;
+  const current=()=>{
+    const at=Date.now();
+    if(at<checkedAt||at>=route.expiresAt)return false;
+    checkedAt=at;
+    return quiet()&&route.bindingVersion===collectorBindingVersion&&route.navigationVersion===tabNavigationVersions.get(route.tabId);
+  };
+  if(!current())return false;
+  const state=await chrome.storage.local.get(entryMarketKeys),proof=entryMarketProof(state);
+  if(!proof||!current()||route.tabId!==state.eventTabId||route.collectorCommandId!==state.collectorCommandId)return false;
+  const book=await ownExecution.readBook(proof.binding,proof);
+  if(!current()||!matchesOlderAppReview(book,order))return false;
+  const after=await chrome.storage.local.get(entryMarketKeys),latest=entryMarketProof(after);
+  if(after.eventTabId!==state.eventTabId||after.collectorCommandId!==state.collectorCommandId)return false;
+  return current()&&!!latest&&proof.binding.contractFingerprint===latest.binding.contractFingerprint
+    &&proof.observation.acquisition.generation===latest.observation.acquisition.generation&&samePublicContract(proof.identity,latest.identity);
+}
+async function pauseWorkflowActions(purpose,valid=()=>false){
+  let pauseRoute,dispatch;
+  const recordDispatch=purpose==='manual_historical_stop'?route=>{dispatch=route;}:undefined;
+  const value=await automaticRequest('PAUSE',undefined,{},route=>{pauseRoute=route;},recordDispatch),status=value?.status,order=value?.order;
+  const research=purpose==='ratings_only',unknown=order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause';
+  const nativePaused=['OFF','PAUSED'].includes(status?.kind)&&status.reason==='user_pause'
+    &&Number.isSafeInteger(status.generation)&&status.generation>=0;
+  const remaining=dispatch?dispatch.expiresAt-Date.now():0;
+  const historicalPause=nativePaused&&unknown&&(priorMarketEntryRun
+    &&matchesOlderAppReview(await ownBook((await chrome.storage.local.get('observation')).observation),order)
+    ||purpose==='manual_historical_stop'&&remaining>0&&await messageDeadline(historicalManualPause(order,dispatch,valid),remaining).catch(()=>false)
+      &&Date.now()>=dispatch.sentAt&&Date.now()<dispatch.expiresAt);
   // This acknowledges pausing native preparations, never cancellation of broker orders.
   if(research&&(!ratingsHold()||!order||[...privateRequests].some(record=>financialCommand(record.event)))
-    ||!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
-    ||!Number.isSafeInteger(status.generation)||status.generation<0
-    ||order&&!pausedUnknown&&!historicalPause&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
+    ||!nativePaused
+    ||order&&!(research&&unknown)&&!historicalPause&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
       ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true))){
     const reasons=['owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
     const code=reasons.includes(status?.reason)?status.reason:!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
@@ -1298,7 +1337,7 @@ const receiptDiagnostics=new Set(['review_still_visible','review_gone','receipt_
 const pauseDeadline=Symbol('pause deadline');
 let lastTicketMutation=0;
 const readUnavailable=()=>({status:{kind:'UNKNOWN',reason:'private_read_unavailable'}});
-function requestPrivate(message,manualUi=false,onPauseFailure){
+function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch){
   const fenceGeneration=ratingsGeneration;
   if(financialCommand(message.event)&&ratingsHold())return Promise.resolve(ratingsLocked());
   const read=message.event==='READ';
@@ -1452,6 +1491,9 @@ function requestPrivate(message,manualUi=false,onPauseFailure){
       if(pausing&&receiptTimeout===0)throw pauseDeadline;
       checkManualRouting();
       record.dispatched=true;
+      if(pausing)onPauseDispatch?.({tabId:state.eventTabId,collectorCommandId:state.collectorCommandId,
+        bindingVersion:collectorBindingVersion,navigationVersion:tabNavigationVersions.get(state.eventTabId),
+        sentAt:Date.now(),expiresAt:record.expiresAt});
       if(manual)record.replyUntil=Date.now()+receiptTimeout;
       endManualRouting?.();
       if(message.event==='READ'&&ownExecution){record.ownReadTargets=(executionBook.readTargets||[]).filter(target=>target.roundKey===state.observation?.roundKey
