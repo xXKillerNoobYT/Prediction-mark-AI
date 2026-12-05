@@ -102,16 +102,18 @@ test('workflow diagnostics attribute an Auto arm rejection to its own stage and 
   assert.equal(value.diagnostic.stage,'automatic_arm');assert.equal(value.diagnostic.code,'unavailable');assert.equal(value.stopPending,false);
   assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.controls.filter(v=>v.action==='stop').length,1);
 });
-function fixture(){
-  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null;const controls=[],events=[];
+function fixture({prepareManualContinuation}={}){
+  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null,continuationHook=null;const controls=[],events=[];
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
   const flow=create({now:()=>now,delay:async ms=>{if(delayHook)await delayHook(ms);now+=ms;},ensureObservations:async()=>events.push('observations'),
+    prepareManualContinuation,
     pauseActions:async()=>pauseHook?pauseHook():true,
     readProvider:async()=>{if(readHook)await readHook();return structuredClone(provider);},
     configureProvider:async settings=>{provider.settings=settings;provider.analysisSession.limit=settings.roundLimit;
       provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
     controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();
+      if(body.action==='continue_manual_ratings'&&continuationHook)await continuationHook();
       if(body.action==='stop'&&stopHook)return stopHook();provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}return structuredClone(provider);},
     automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto=armHook?await armHook():{state:'armed'};return auto;},
       pauseRecovery:()=>{if(auto.state==='submitting'){auto={state:'paused',reason:'execution_uncertain',recoveryPending:false};}
@@ -120,8 +122,126 @@ function fixture(){
   const start=(mode='manual',cycleLimit=5,limits={...defaults})=>flow.start({mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit}});
   const review=(action='BUY',quantity=1,price=40)=>({verified:true,binding:{roundKey:'quarter'},action,quantity,limitCents:price,feesCents:2*quantity});
   return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,
-    armHook:fn=>armHook=fn,stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn};
+    armHook:fn=>armHook=fn,stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn,
+    continuationHook:fn=>continuationHook=fn};
 }
+
+async function continuationFixture(prepareManualContinuation,options={}){
+  const f=fixture({prepareManualContinuation}),windowStart=iso(BASE-60000),windowEnd=iso(BASE+840000);
+  const transport={observerGeneration:'original-pair',observerInstanceId:'worker-1'};
+  Object.assign(f.provider.safety,transport);
+  const started=await f.flow.start({mode:'manual',cycleLimit:5,limits:defaults,requireStopped:true,...options});
+  const pause={ratingsIncidentId:'own-submit-hold',...transport,roundKey:'quarter',windowStart,windowEnd,
+    anchorStart:windowStart,deadline:started.deadline,limit:5};
+  Object.assign(f.provider,{running:false,state:'safety_paused',manualRatingsPause:pause,
+    safety:{...transport,state:'paused',ready:false,ratingsOnlyReady:false,incidentId:pause.ratingsIncidentId,reasons:['execution_uncertain']}});
+  const successor={roundKey:'next-quarter',start:windowEnd,end:iso(BASE+1740000),exchangeContractId:'next-instrument',
+    capturedAt:windowEnd,boundary:false};
+  const {capturedAt,boundary,...successorIdentity}=successor;
+  f.continuationHook(()=>{f.provider.purpose='ratings_only';f.provider.state='running';delete f.provider.manualRatingsPause;});
+  return {...f,pause,started,successor,successorIdentity,makeReady(){f.advance(840000);
+    Object.assign(f.provider.safety,{ratingsOnlyReady:true,ratingsOnlyMarket:successor});}};
+}
+
+test('a deliberate finite Manual countdown waits through an owned hold and continues ratings with four cycles left',async()=>{
+  let admissions=0;const f=await continuationFixture((pause,successor,valid)=>{
+    admissions++;assert.deepEqual(pause,f.pause);assert.deepEqual(successor,f.successorIdentity);return valid();
+  });
+  assert.deepEqual(f.controls,[{action:'start',newSession:true,manualContinuation:true}]);
+  assert.equal(f.flow.reserve(f.review(),f.pause.windowEnd),null);
+  const spent=f.flow.status().spentCents;
+  f.provider.requestInFlight=true;
+  const waiting=await f.flow.refresh();
+  assert.equal(waiting.state,'paused');assert.equal(waiting.reason,'pending_next_cycle');assert.equal(waiting.remainingCycles,5);
+  assert.equal(waiting.recoveryPending,true);assert.equal(waiting.purpose,undefined);assert.equal(admissions,0);
+  f.makeReady();
+  assert.equal((await f.flow.refresh()).remainingCycles,4);assert.equal(admissions,0,'the original provider request is still draining');
+  f.provider.requestInFlight=false;
+  const [running,duplicate]=await Promise.all([f.flow.refresh(),f.flow.refresh()]);
+  assert.deepEqual(running,duplicate);
+  assert.equal(running.state,'running');assert.equal(running.purpose,'ratings_only');assert.equal(running.automatic.state,'disarmed');
+  assert.equal(running.remainingCycles,4);assert.equal(running.deadline,f.started.deadline);assert.equal(running.spentCents,spent);
+  assert.deepEqual(running.limits,f.started.limits);assert.equal(f.flow.check(f.review()),'own_submission_unresolved');
+  assert.deepEqual(f.controls.at(-1),{action:'continue_manual_ratings',...f.pause,successor:f.successorIdentity});assert.equal(admissions,1);
+  f.advance(900000);
+  Object.assign(f.provider,{state:'waiting_for_current_data',lastForecast:null,ratingsRolloverWaiting:true});
+  Object.assign(f.provider.safety,{ratingsOnlyReady:false,ratingsOnlyMarket:null});
+  const laterWait=await f.flow.refresh();
+  assert.equal(laterWait.reason,'source_recovery_wait');assert.equal(laterWait.remainingCycles,3);assert.equal(laterWait.deadline,running.deadline);
+  delete f.provider.ratingsRolloverWaiting;
+  f.provider.state='running';f.provider.safety.ratingsOnlyReady=true;
+  assert.equal((await f.flow.refresh()).state,'running');assert.equal(f.controls.length,2);
+  f.advance(Date.parse(running.deadline)-Date.parse(f.successor.end));
+  assert.equal((await f.flow.refresh()).reason,'countdown_complete');assert.equal(f.controls.at(-1).action,'stop');
+});
+
+test('Stop during Manual continuation containment cannot dispatch a late provider continuation',async()=>{
+  let release,check;const f=await continuationFixture((pause,successor,valid)=>{check=valid;return new Promise(resolve=>{release=resolve;});});
+  f.makeReady();const pending=f.flow.refresh();await new Promise(setImmediate);
+  assert.equal(typeof release,'function');assert.equal(check(),true);
+  assert.equal((await f.flow.stop()).reason,'user_stopped');assert.equal(check(),false);
+  release(true);assert.equal((await pending).reason,'user_stopped');
+  assert.deepEqual(f.controls.map(body=>body.action),['start','stop']);
+});
+
+test('Manual continuation requires a deliberate start, an exact marker and fresh adjacent market proof',async()=>{
+  for(const [name,options,change,shouldWait] of [
+    ['not deliberately started',{requireStopped:false},()=>{},false],
+    ['Auto',{mode:'auto'},()=>{},false],
+    ['unlimited',{cycleLimit:0,limits:{...defaults,roundLimit:0}},()=>{},false],
+    ['wrong anchor',{},f=>{f.pause.anchorStart=iso(BASE+840000);},false],
+    ['other observer generation',{},f=>{f.pause.observerGeneration='other';},false],
+    ['other incident',{},f=>{f.provider.safety.incidentId='other';},false],
+    ['skipped quarter',{},f=>{f.successor.start=iso(BASE+1740000);f.successor.end=iso(BASE+2640000);},true],
+    ['old round key',{},f=>{f.successor.roundKey=f.pause.roundKey;},true],
+    ['missing exchange identity',{},f=>{delete f.successor.exchangeContractId;},true],
+    ['stale public capture',{},f=>{f.successor.capturedAt=iso(BASE+835000);},true],
+    ['expired rollover allowance',{},f=>{f.advance(120000);f.successor.capturedAt=iso(BASE+960000);},false]
+  ]){
+    let admissions=0;const f=await continuationFixture(()=>{admissions++;return true;},options);
+    f.makeReady();change(f);
+    const result=await f.flow.refresh();
+    assert.equal(admissions,0,name);assert.equal(f.controls.some(body=>body.action==='continue_manual_ratings'),false,name);
+    assert.equal(f.controls[0].manualContinuation,options.requireStopped===false||options.mode==='auto'||options.cycleLimit===0?undefined:true,name);
+    assert.equal(result.reason==='pending_next_cycle',shouldWait,name);
+  }
+});
+
+test('a refused Manual containment is bounded across rapid refreshes and cannot start Jev',async()=>{
+  let attempts=0;const f=await continuationFixture(()=>{attempts++;return false;});
+  f.makeReady();
+  assert.equal((await f.flow.refresh()).reason,'pending_next_cycle');
+  f.advance(999);await f.flow.refresh();assert.equal(attempts,1);
+  f.advance(1);await f.flow.refresh();assert.equal(attempts,2);
+  f.advance(1000);await f.flow.refresh();assert.equal(attempts,3);
+  f.advance(1000);await f.flow.refresh();assert.equal(attempts,3);
+  assert.deepEqual(f.controls.map(body=>body.action),['start']);
+  assert.equal(f.flow.check(f.review()),'workflow_not_running');
+});
+
+test('a late or mismatched provider continuation never adopts ratings from another session',async()=>{
+  for(const failure of ['expired containment','wrong reply market','wrong reply instrument','wrong reply deadline']){
+    const f=await continuationFixture(()=>{if(failure==='expired containment')f.advance(5000);return true;});
+    f.makeReady();
+    f.continuationHook(()=>{
+      f.provider.purpose='ratings_only';f.provider.state='running';
+      if(failure==='wrong reply market')f.provider.safety.ratingsOnlyMarket={...f.successor,roundKey:'unadmitted-quarter'};
+      if(failure==='wrong reply instrument')f.provider.safety.ratingsOnlyMarket={...f.successor,exchangeContractId:'unadmitted-instrument'};
+      if(failure==='wrong reply deadline')f.provider.analysisSession.deadline=iso(Date.parse(f.pause.deadline)+900000);
+    });
+    const result=await f.flow.refresh();
+    assert.equal(result.purpose,undefined,failure);
+    if(failure==='expired containment'){
+      assert.equal(result.reason,'pending_next_cycle');
+      assert.deepEqual(f.controls.map(body=>body.action),['start']);
+    }else{
+      assert.equal(result.reason,'session_changed');
+      assert.deepEqual(f.controls.map(body=>body.action),['start','continue_manual_ratings','stop']);
+      assert.equal(f.provider.running,false);
+    }
+    assert.equal(result.deadline,f.started.deadline,failure);
+  }
+});
 
 test('one Start waits for paired data, coalesces clicks and preserves a custom 30-second cadence',async()=>{
   const f=fixture();f.provider.running=false;f.provider.state='configured_stopped';f.provider.settings.intervalSeconds=30;
@@ -135,7 +255,7 @@ test('one Start waits for paired data, coalesces clicks and preserves a custom 3
 });
 
 test('Manual ratings start binds the public incident and transport without acknowledging the order or arming Auto',async()=>{
-  for(const failure of ['incident_changed','observer_changed','unhealthy_public','missing_purpose','read_error','deadline','explicit_stop']){
+  for(const failure of ['incident_changed','observer_changed','unhealthy_public','foreign_inherited_gap','missing_purpose','read_error','deadline','explicit_stop']){
     const f=fixture(),unlimited=failure==='explicit_stop',limit=unlimited?0:5;
     const options={mode:'manual',cycleLimit:limit,limits:{...defaults,roundLimit:limit},requireStopped:true};
     f.provider.safety={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair',reasons:['execution_uncertain']};
@@ -149,6 +269,10 @@ test('Manual ratings start binds the public incident and transport without ackno
     if(failure==='incident_changed')f.provider.safety.incidentId='other';
     if(failure==='observer_changed')f.provider.safety.observerGeneration='replacement';
     if(failure==='unhealthy_public')f.provider.safety.ratingsOnlyReady=false;
+    if(failure==='foreign_inherited_gap'){
+      Object.assign(f.provider,{state:'waiting_for_current_data',lastForecast:null,ratingsRolloverWaiting:true});
+      f.provider.safety.ratingsOnlyReady=false;
+    }
     if(failure==='missing_purpose')delete f.provider.purpose;
     if(failure==='read_error')f.readHook(()=>{throw Error('read failed');});
     if(failure==='deadline'){

@@ -221,6 +221,38 @@ test('explicit Manual pending Stop recovery retains a previous unresolved submis
   assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
   assert.equal(f.clicks(),0);assert.deepEqual(f.state.appOwnedEntryJournal,journal);
 });
+
+test('a next-cycle Manual handoff fences trading before acknowledging native preparation pause',async()=>{
+  const original=fixture({lostReply:true,feed:true});
+  await original.ready();
+  const reviewId=await original.prepare();
+  await original.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(original.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
+  const observation=original.state.observation,journal=structuredClone(original.state.appOwnedEntryJournal);
+  const pause={roundKey:observation.roundKey,windowStart:observation.window.start,windowEnd:observation.window.end,observerGeneration:'fixture'};
+  const initialState={appOwnedEntryJournal:journal,appOwnedEntryEnrollment:original.state.appOwnedEntryEnrollment};
+  for(const [kind,changed,accepted] of [['SUBMITTING',false,false],['UNKNOWN',true,false],['UNKNOWN',false,true]]){
+    const next=fixture({offset:900000,feed:true,initialState,pauseOrder:{kind,reason:'user_pause',paused:true},
+      pauseHook:()=>{if(changed)next.changes({collectorCommandId:{oldValue:1,newValue:2}});}});
+    await next.capture();
+    next.context.originalPause=pause;
+    const captured=next.state.observation;
+    next.context.successor={roundKey:captured.roundKey,...captured.window,exchangeContractId:captured.exchangeContractId};
+    for(const [field,value] of [['roundKey','other-quarter'],['exchangeContractId','other-instrument']]){
+      next.context.wrongSuccessor={...next.context.successor,[field]:value};
+      assert.equal(await vm.runInContext('prepareManualContinuation(originalPause,wrongSuccessor,()=>true)',next.context),false);
+      assert.equal(next.events.filter(event=>event.event==='PAUSE').length,0);
+    }
+    const resumed=await vm.runInContext('prepareManualContinuation(originalPause,successor,()=>true)',next.context);
+    assert.equal(resumed,accepted);
+    assert.equal(next.state.manualRatingsOrderHold,true);
+    assert.equal(next.events.filter(event=>event.event==='PAUSE').length,1);
+    for(const event of ['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT'])
+      assert.equal((await next.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+    assert.equal(next.clicks(),0);
+    assert.deepEqual(next.state.appOwnedEntryJournal,journal);
+  }
+});
 test('Auto BUY shares actual background durable boundary with the raw broker book still UNKNOWN',async()=>{
   const f=fixture();await f.ready('auto');await vm.runInContext('autoSession.tick()',f.context);
   assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'FILLED');

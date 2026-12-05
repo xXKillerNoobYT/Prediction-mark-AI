@@ -16,6 +16,8 @@
     :safety?.observerGeneration?'generation:'+safety.observerGeneration:null;
   const providerOff=value=>value?.running===false&&value.requestInFlight===false
     &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
+  const quarterMs=900000,manualRolloverMs=120000;
+  const pauseFields=['ratingsIncidentId','observerGeneration','observerInstanceId','roundKey','windowStart','windowEnd','anchorStart','deadline','limit'];
   const bindingKey=value=>value&&Number.isInteger(value.tabId)&&typeof value.documentId==='string'&&value.documentId
     &&typeof value.contractFingerprint==='string'&&value.contractFingerprint&&Number.isSafeInteger(value.collectorCommandId)
     ?JSON.stringify(['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].map(key=>value[key])):null;
@@ -26,11 +28,12 @@
     'provider_not_running','provider_not_connected','provider_safety_paused','countdown_unverified','session_changed','clock_changed','source_unavailable','forecast_unavailable','stop_unconfirmed']);
   const diagnosticCode=(value,fallback='unavailable')=>diagnosticCodes.has(value)?value:fallback;
   const defaults={maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-  function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
+  function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,prepareManualContinuation=()=>false,
+    pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false,startBlocker=null;
-    let ratingsOnly=false,ratingsBinding=null;
+    let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false;
     let recoveryPending=false;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null;
     let planningCosts=null;
@@ -170,6 +173,7 @@
     function stop(next='stopped',why='user_stopped',origin=null){
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
+      manualContinuation=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
       const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),
@@ -215,7 +219,8 @@
       if(session?.phase==='completed'&&session.anchorStart===anchor&&deadline!==null&&now()>=deadline){void stop('completed','countdown_complete');return false;}
       const boundary=ratingsOnly&&provider?.running===true&&provider.state==='waiting_for_current_data'
         &&provider.lastForecast===null&&provider.safety?.ratingsOnlyReady===false
-        &&(provider.safety.ratingsOnlyMarket?.boundary===true||provider.safety.ratingsOnlyWindowGap===true);
+        &&(provider.safety.ratingsOnlyMarket?.boundary===true||provider.safety.ratingsOnlyWindowGap===true
+          ||inheritedRatings&&provider.ratingsRolloverWaiting===true);
       if(ratingsOnly!==(provider?.purpose==='ratings_only'))return reject('session_changed');
       if(ratingsOnly&&(!ratingsBinding||provider.safety?.state!=='paused'||provider.safety.ready!==false
         ||provider.safety.ratingsOnlyReady!==true&&!boundary
@@ -238,6 +243,59 @@
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
+    function continuationSessionMatches(provider,pause){
+      const session=provider?.analysisSession,safety=provider?.safety;
+      return session?.phase==='active'&&session.anchorStart===pause.anchorStart&&session.deadline===pause.deadline&&session.limit===pause.limit
+        &&safety?.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId
+        &&safety.observerGeneration===pause.observerGeneration&&safety.observerInstanceId===pause.observerInstanceId;
+    }
+    function originalManualPause(provider){
+      const pause=provider?.manualRatingsPause;
+      if(!manualContinuation||ratingsOnly||mode!=='manual'||stopIntent||deadline===null||provider?.running!==false
+        ||provider.purpose==='ratings_only'||!pause||typeof pause!=='object'||Array.isArray(pause)||Object.keys(pause).length!==pauseFields.length
+        ||!pauseFields.every(key=>Object.hasOwn(pause,key))||typeof pause.ratingsIncidentId!=='string'||!pause.ratingsIncidentId
+        ||typeof pause.roundKey!=='string'||!pause.roundKey||pause.observerGeneration!==manualContinuation.observerGeneration
+        ||pause.observerInstanceId!==manualContinuation.observerInstanceId||pause.anchorStart!==anchor||pause.deadline!==new Date(deadline).toISOString()
+        ||pause.limit!==cycleLimit||!continuationSessionMatches(provider,pause)
+        ||manualContinuation.pause&&pauseFields.some(key=>manualContinuation.pause[key]!==pause[key]))return null;
+      const start=Date.parse(pause.windowStart),end=Date.parse(pause.windowEnd),at=now();
+      return Number.isFinite(start)&&start%quarterMs===0&&end===start+quarterMs&&pause.windowStart===new Date(start).toISOString()
+        &&pause.windowEnd===new Date(end).toISOString()&&start>=Date.parse(anchor)&&end<deadline&&at>=start&&at<end+manualRolloverMs?pause:null;
+    }
+    function continuationMarket(provider,pause,at){
+      const safety=provider?.safety,market=safety?.ratingsOnlyMarket,start=Date.parse(market?.start),captured=Date.parse(market?.capturedAt);
+      return safety?.ratingsOnlyReady===true&&market?.boundary===false&&typeof market.roundKey==='string'&&!!market.roundKey
+        &&typeof market.exchangeContractId==='string'&&!!market.exchangeContractId
+        &&market.roundKey!==pause.roundKey&&start===Date.parse(pause.windowEnd)&&Date.parse(market.end)===start+quarterMs
+        &&at>=start&&at<start+manualRolloverMs&&captured>=start&&at>=captured&&at-captured<5000?market:null;
+    }
+    async function continueManualRatings(provider,pause,token){
+      const scope=manualContinuation;scope.pause??={...pause};
+      state='paused';reason='pending_next_cycle';recoveryPending=true;
+      const attemptedAt=now(),market=continuationMarket(provider,pause,attemptedAt);
+      if(!market||!providerOff(provider)||scope.attempts>=nativePausePolicy.attempts
+        ||scope.lastAttemptAt!==null&&attemptedAt-scope.lastAttemptAt<nativePausePolicy.intervalMs)return null;
+      const current=()=>{expire();return token===generation&&scope===manualContinuation&&!stopIntent&&state==='paused'&&reason==='pending_next_cycle';};
+      const valid=()=>current()&&!!continuationMarket(provider,pause,now());
+      if(!valid())return null;
+      scope.attempts++;scope.lastAttemptAt=attemptedAt;
+      const successor={roundKey:market.roundKey,start:market.start,end:market.end,exchangeContractId:market.exchangeContractId};
+      try{if(await prepareManualContinuation({...pause},successor,valid)!==true||!valid())return null;}
+      catch{return null;}
+      let resumed;
+      try{resumed=await controlProvider({action:'continue_manual_ratings',...pause,successor});}
+      catch{if(current())await stop('paused','source_or_safety_paused');return null;}
+      if(!current())return null;
+      const acceptedMarket=continuationMarket(resumed,pause,now());
+      if(resumed?.running!==true||resumed.purpose!=='ratings_only'||!continuationSessionMatches(resumed,pause)
+        ||!acceptedMarket||Object.keys(successor).some(key=>acceptedMarket[key]!==successor[key])){
+        await stop('paused','session_changed');return null;
+      }
+      ratingsOnly=true;inheritedRatings=true;
+      ratingsBinding={ratingsIncidentId:pause.ratingsIncidentId,observerGeneration:pause.observerGeneration};
+      manualContinuation=null;
+      return resumed;
+    }
     function start(options,requestedPurpose=null,recoveredStart=null,manualPublicFeedResume=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
@@ -248,6 +306,9 @@
       const keepSession=state==='running',token=++generation;
       ratingsOnly=requestedPurpose==='ratings_only'&&options.mode==='manual';
       ratingsBinding=null;
+      manualContinuation=null;
+      inheritedRatings=false;
+      const allowContinuation=options.mode==='manual'&&!ratingsOnly&&!keepSession&&options.requireStopped===true&&options.cycleLimit>0;
       const record=activeDiagnostic=newDiagnostic('start');let stage='observations';
       const stageAt=value=>{stage=value;};
       const startStop=(why,code)=>{failDiagnostic(record,stage,code);return stop('paused',why,record);};
@@ -294,6 +355,7 @@
                 if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
+                  ...(allowContinuation?{manualContinuation:true}:{}),
                   ...(manualPublicFeedResume===null?{}:{manualPublicFeedResume})});
                 if(!valid())return status();
               }else reason='startup_waiting_for_sources';
@@ -309,7 +371,11 @@
                     const armed=await automatic.arm(limits);if(!valid()){automatic.disarm('start_superseded');return status();}
                     if(armed.state!=='armed'){startBlocker=startBlockers.has(armed.reason)?armed.reason:'unknown_startup_blocker';return startStop('automatic_not_ready','unavailable');}
                   }
-                  if(!valid())return status();state='running';reason=null;publishedDiagnostic=null;activeDiagnostic=null;return status();
+                  if(!valid())return status();
+                  const {observerGeneration,observerInstanceId}=provider.safety;
+                  if(allowContinuation&&typeof observerGeneration==='string'&&observerGeneration&&typeof observerInstanceId==='string'&&observerInstanceId)
+                    manualContinuation={observerGeneration,observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
+                  state='running';reason=null;publishedDiagnostic=null;activeDiagnostic=null;return status();
                 }
                 reason='startup_waiting_for_forecast';
               }else reason='startup_waiting_for_sources';
@@ -332,8 +398,10 @@
       if(refreshTask)return refreshTask;const token=generation;
       const task=(async()=>{try{
         if(stopIntent)return reconcileStop();
-        const before=now(),provider=await readProvider();if(token!==generation)return status();
+        const before=now();let provider=await readProvider();if(token!==generation)return status();
         if(now()<before){return stop('paused','clock_changed');}if(now()-before>=3000)throw Error('stale_status');
+        const pause=originalManualPause(provider);
+        if(pause){provider=await continueManualRatings(provider,pause,token);if(!provider)return status();}
         if(!accept(provider))return status();
         if(ratingsOnly){
           recoveryPending=acquisitionWaiting;state=recoveryPending?'paused':'running';reason=recoveryPending?'source_recovery_wait':null;

@@ -511,6 +511,30 @@ async function pauseWorkflowActions(purpose){
   }
   return true;
 }
+async function prepareManualContinuation(pause,successor,valid){
+  const quiet=()=>valid()&&!pendingWorkflowStart&&automaticStatus().state==='disarmed'
+    &&![...privateRequests].some(record=>financialCommand(record.event));
+  const matches=proof=>!!proof&&proof.observation.roundKey===successor.roundKey
+    &&proof.observation.window.start===pause.windowEnd&&proof.observation.window.start===successor.start
+    &&proof.observation.window.end===successor.end&&proof.identity.instrumentId===successor.exchangeContractId
+    &&proof.observation.acquisition.generation===pause.observerGeneration;
+  if(!ownExecution||!quiet())return false;
+  await ratingsFenceBoot;
+  const heldRun=await ownExecution.heldManualRunForMarket(pause);
+  if(!heldRun||!quiet())return false;
+  const before=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(before);
+  if(!quiet()||!matches(market))return false;
+  const bindingVersion=collectorBindingVersion,nav=tabNavigationVersions.get(before.eventTabId);
+  const current=()=>quiet()&&collectorBindingVersion===bindingVersion&&tabNavigationVersions.get(before.eventTabId)===nav;
+  ratingsFence=true;ordinaryRunAdmitted=false;ratingsGeneration++;
+  revokeSettlementAuthority();revokeOwnExecution();
+  await chrome.storage.local.set({[ratingsFenceKey]:true});
+  if(!current()||(await chrome.storage.local.get(ratingsFenceKey))[ratingsFenceKey]!==true||!current())return false;
+  if(await pauseWorkflowActions('ratings_only').catch(()=>false)!==true||!current())return false;
+  if(await ownExecution.heldManualRunForMarket(pause)!==heldRun||!current())return false;
+  const after=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+  return current()&&matches(after)&&samePublicContract(market.identity,after.identity);
+}
 async function ensureWorkflowObservations(valid,bindDocuments=false){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
   if(!valid())return;
@@ -582,7 +606,7 @@ async function ensureWorkflowObservations(valid,bindDocuments=false){
 }
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
-  pauseActions:pauseWorkflowActions,
+  pauseActions:pauseWorkflowActions,prepareManualContinuation,
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery()}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;

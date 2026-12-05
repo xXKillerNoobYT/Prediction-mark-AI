@@ -52,6 +52,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   let keyEpoch=0;
   let running = false;
   let analysisIntent=null;
+  let manualRatingsPause=null;
   let forecastRefreshPending=false;
   let generation = 0;
   let busy = false;
@@ -97,7 +98,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
     &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0&&!ratingsOnly()
-    &&(!Object.hasOwn(body,'manualPublicFeedResume')||matchesManualFeedStart(body,getSafety()))
+    &&manualContinuationAllowed(body)&&(!Object.hasOwn(body,'manualPublicFeedResume')||matchesManualFeedStart(body,getSafety()))
     &&(body.purpose===undefined||body.purpose==='ratings_only'&&!busy&&!running&&matchesRatingsStart(getSafety(),body));}
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
@@ -159,8 +160,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     }
     lastForecast=null;forecastRefreshPending=false;state=lastError.recovery==='manual'?'provider_blocked':'provider_backoff';
   }
-  const ownsAnalysisTransport=safety=>analysisIntent&&(analysisIntent.instanceId
-    ?safety?.observerInstanceId===analysisIntent.instanceId:safety?.observerGeneration===analysisIntent.generation);
+  const ownsAnalysisTransport=(safety,intent=analysisIntent)=>intent&&(intent.instanceId
+    ?safety?.observerInstanceId===intent.instanceId:safety?.observerGeneration===intent.generation);
   const ratingsOnly=()=>analysisIntent?.purpose==='ratings_only';
   function matchesRatingsHold(safety,incidentId,observerGeneration){
     return safety?.state==='paused' && safety.ready===false
@@ -197,33 +198,126 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function endRatings(){
     cancel();analysisIntent=null;running=false;forecastRefreshPending=false;lastForecast=null;state='safety_paused';
   }
-  function ratingsDataState(safety){
-    const market=safety?.ratingsOnlyMarket,prior=analysisIntent.market;
+  function ratingsDataState(safety,intent=analysisIntent){
+    const market=safety?.ratingsOnlyMarket,prior=intent.market;
     if((stateStore?.supported && !persistence.available)
-      || !matchesRatingsHold(safety,analysisIntent.incidentId,analysisIntent.generation) || !ownsAnalysisTransport(safety))return null;
+      || !matchesRatingsHold(safety,intent.incidentId,intent.generation) || !ownsAnalysisTransport(safety,intent))return null;
+    if(intent.inherited)return inheritedMarketState(safety,intent);
     const end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
     const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
     if(!market)return safety.ratingsOnlyWindowGap===true && inBoundary?'rollover':null;
     const same=sameRatingsMarket(prior,market);
     const adjacent=market.start===prior.end && Date.parse(market.end)===end+900000;
-    const bound=analysisIntent.successor || (same?prior:null);
+    const bound=intent.successor || (same?prior:null);
     if(bound && (!sameRatingsMarket(bound,market)||conflictingInstrument(bound,market)))return null;
     const observed=bound?.exchangeContractId!=null && market.exchangeContractId==null ? {...market,exchangeContractId:bound.exchangeContractId} : market;
     if(safety.ratingsOnlyReady && (same||adjacent && inBoundary)){
-      analysisIntent.market=observed;
-      analysisIntent.successor=null;
+      intent.market=observed;
+      intent.successor=null;
       return 'ready';
     }
     if(market.boundary && inBoundary && (same||adjacent)){
       // Keep the successor's identity separate from the admitted market that sets the original wait deadline.
-      if(adjacent)analysisIntent.successor=observed;
+      if(adjacent)intent.successor=observed;
       return 'rollover';
     }
     return null;
   }
+  function manualContinuationAllowed(body){
+    return !Object.hasOwn(body,'manualContinuation')||(body.manualContinuation===true&&body.action==='start'
+      &&body.newSession===true&&body.purpose===undefined&&settings.roundLimit>0);
+  }
+  function freshRatingsMarket(market,time){
+    const start=Date.parse(market?.start),end=Date.parse(market?.end),capture=Date.parse(market?.capturedAt);
+    return market?.boundary===false&&typeof market.roundKey==='string'&&market.roundKey.length>0&&start%900000===0
+      &&end-start===900000&&time>=start&&time<end&&capture>=start&&capture<=time&&time-capture<5000;
+  }
+  const inertReasons=new Set(['execution_uncertain','round_unverified','round_expired','event_missing','event_stale','btc_missing',
+    'btc_stale','quotes_missing','quotes_stale','capture_unpaired','source_unverified','transport_disconnected']);
+  function inheritedHoldAllowed(safety){
+    return safety?.persistence==='durable'&&Array.isArray(safety.reasons)&&safety.reasons.includes('execution_uncertain')
+      &&safety.reasons.every(reason=>inertReasons.has(reason))&&(!stateStore?.supported||persistence.available);
+  }
+  function inheritedMarketState(safety,intent){
+    const time=now(),prior=intent.market,end=Date.parse(prior.end),ready=safety.ratingsOnlyReady===true;
+    if(time<intent.checkedAt||time<Date.parse(prior.start)||time>=end+120000||!inheritedHoldAllowed(safety))return null;
+    intent.checkedAt=time;
+    let market=safety.ratingsOnlyMarket;
+    if(ready&&!freshRatingsMarket(market,time))return null;
+    if(!market){
+      // A missing capture may keep an existing countdown idle. A conflicting visible contract revokes it.
+      let o;try{o=readContext(settings)?.current?.observation;}catch{return 'rollover';}
+      if(o?.conflicts?.length)return null;
+      if(!o?.window)return o?.exchangeContractId||o?.roundKey?null:'rollover';
+      market={roundKey:o.roundKey,start:o.window.start,end:o.window.end,exchangeContractId:o.exchangeContractId};
+    }
+    const same=market.start===prior.start&&market.end===prior.end;
+    const next=market.start===prior.end&&Date.parse(market.end)===end+900000&&time>=end;
+    if(!same&&!next||same&&intent.successor)return null;
+    const bound=same?prior:intent.successor;
+    if(bound&&(bound.roundKey&&market.roundKey&&market.roundKey!==bound.roundKey||conflictingInstrument(bound,market)))return null;
+    const observed={...market,roundKey:market.roundKey??bound?.roundKey,exchangeContractId:market.exchangeContractId??bound?.exchangeContractId};
+    if(ready){intent.market=observed;intent.successor=null;return 'ready';}
+    if(next)intent.successor=observed;
+    else if(prior.exchangeContractId==null&&observed.exchangeContractId!=null)prior.exchangeContractId=observed.exchangeContractId;
+    return 'rollover';
+  }
+  function rememberManualMarket(packet,safety){
+    if(!analysisIntent?.manualContinuation||!running||safety?.ready!==true||!packet?.current?.liveUsable)return;
+    const o=packet.current.observation,prior=analysisIntent.market;
+    if(!ownsAnalysisTransport(safety)||safety.observerGeneration!==analysisIntent.generation||!o?.roundKey
+      ||o.acquisition?.generation!==analysisIntent.generation||o.acquisition.status!=='paired')return;
+    const market={roundKey:o.roundKey,start:o.window.start,end:o.window.end,exchangeContractId:o.exchangeContractId??null};
+    if(prior?.start===market.start){
+      if(!sameRatingsMarket(prior,market)||conflictingInstrument(prior,market)){analysisIntent.manualContinuation=false;return;}
+      market.exchangeContractId??=prior.exchangeContractId;
+    }
+    analysisIntent.market=market;
+  }
+  function retainManualPause(safety){
+    const original=analysisIntent,market=safety?.ratingsOnlyMarket,anchorStart=analysisSession.anchorStart,limit=settings.roundLimit;
+    if(!running||!original?.manualContinuation||!original.market||analysisSession.phase!=='active'||!limit||!inheritedHoldAllowed(safety)
+      ||!matchesRatingsHold(safety,safety?.incidentId,original.generation)||!ownsAnalysisTransport(safety,original)
+      ||safety.ratingsOnlyReady!==true||!freshRatingsMarket(market,now())||!sameRatingsMarket(original.market,market)
+      ||conflictingInstrument(original.market,market))return;
+    const proof={ratingsIncidentId:safety.incidentId,observerGeneration:original.generation,observerInstanceId:original.instanceId,
+      roundKey:market.roundKey,windowStart:market.start,windowEnd:market.end,anchorStart,deadline:new Date(Date.parse(anchorStart)+limit*900000).toISOString(),limit};
+    manualRatingsPause={proof,intent:{inherited:true,checkedAt:now(),purpose:'ratings_only',startedAt:original.startedAt,generation:original.generation,
+      instanceId:original.instanceId,incidentId:safety.incidentId,market:{...market,exchangeContractId:market.exchangeContractId??original.market.exchangeContractId}}};
+  }
+  function checkManualPause(safety){
+    if(!manualRatingsPause)return;
+    const {proof,intent}=manualRatingsPause,time=now();
+    if(time>=Date.parse(proof.windowEnd)+120000||time>=Date.parse(proof.deadline)
+      ||analysisSession.phase!=='active'||analysisSession.anchorStart!==proof.anchorStart||settings.roundLimit!==proof.limit
+      ||!ratingsDataState(safety,intent)){manualRatingsPause=null;return;}
+  }
+  function continueManualRatings(body){
+    const safety=enforceSafety(),pause=manualRatingsPause;
+    if(!pause||!key||running||busy||analysisIntent||forecastRefreshPending)return status();
+    const {proof,intent}=pause,market=safety?.ratingsOnlyMarket,successor=body.successor;
+    if(Object.keys(body).length!==Object.keys(proof).length+3||!Object.keys(proof).every(k=>body[k]===proof[k])
+      ||safety?.ratingsOnlyReady!==true||!freshRatingsMarket(market,now())||market.start!==proof.windowEnd||market.roundKey===proof.roundKey
+      ||typeof market.exchangeContractId!=='string'||!market.exchangeContractId
+      ||!successor||typeof successor!=='object'||Array.isArray(successor)||Object.keys(successor).length!==4
+      ||!['roundKey','start','end','exchangeContractId'].every(k=>Object.hasOwn(successor,k)&&successor[k]===market[k]))return status();
+    let packet;
+    try{packet=readContext(settings);}catch{return status();}
+    const o=packet?.current?.observation;
+    if(!packet?.current?.liveUsable||!ratingsPublishReady(packet))return status();
+    if(o?.roundKey!==market.roundKey||o.window?.start!==market.start||o.window.end!==market.end||o.exchangeContractId!==market.exchangeContractId
+      ||conflictingInstrument(intent.market,o)
+      ||o.acquisition?.generation!==proof.observerGeneration||o.acquisition.status!=='paired'||o.acquisition.capturedAt!==market.capturedAt){
+      manualRatingsPause=null;return status();
+    }
+    manualRatingsPause=null;analysisIntent=intent;running=true;state='running';waitUntil=null;
+    bindRatingsObservation(o);
+    return status();
+  }
   function enforceSafety() {
     reconcileSession(null);
     let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
+    checkManualPause(safety);
     if(ratingsOnly()){
       const current=ratingsDataState(safety);
       if(current==='ready'){
@@ -247,6 +341,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       }else {analysisIntent=null;state='safety_paused';}
     }
     if(!safety||safety.ready){lastSafetyBlock=null;failureState();return safety;}
+    retainManualPause(safety);
     const block=JSON.stringify([safety.state,safety.incidentId,safety.reasons]);
     if(block!==lastSafetyBlock&&(running||lastForecast||controller)){cancel();lastSafetyBlock=block;}
     lastForecast=null;
@@ -269,6 +364,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const start=Date.parse(analysisSession.anchorStart);
     const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
     if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
+      manualRatingsPause=null;
       analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
       if(ratingsOnly())lastForecast=null;
       analysisIntent=null;
@@ -355,6 +451,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function configure(body) {
     if (!validKey(body?.key) || (body.remember !== undefined && typeof body.remember !== 'boolean')) throw Error('invalid provider configuration');
     if (!command(body)) return status();
+    manualRatingsPause=null;
     if (body.remember) {
       if (!credentialStore?.supported) { savedKey = {supported:false,saved:false,reason:'unsupported'}; throw Error('credential storage unavailable'); }
       try { credentialStore.save(body.key); savedKey = {supported:true,saved:true,reason:'saved'}; }
@@ -366,13 +463,15 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function forget(body) {
     if (!command(body)) return status();
+    manualRatingsPause=null;
     if (!credentialStore?.supported) throw Error('credential storage unavailable');
     try { credentialStore.forget(); savedKey = {supported:true,saved:false,reason:'not_saved'}; }
     catch { savedKey = {...savedKey,reason:'forget_failed'}; throw Error('credential storage unavailable'); }
     return status();
   }
   function control(body) {
-    if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
+    if (!['start', 'stop', 'disconnect', 'wait_next_cycle','continue_manual_ratings'].includes(body.action)) throw Error('invalid control');
+    if(!manualContinuationAllowed(body))throw Error('invalid Manual continuation');
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if(body.purpose!==undefined&&(body.action!=='start'||body.purpose!=='ratings_only'))throw Error('invalid analysis purpose');
     const scoped=Object.hasOwn(body,'manualPublicFeedResume');
@@ -381,6 +480,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       if(scoped)throw Error('superseded public feed start');
       return status();
     }
+    if(body.action==='continue_manual_ratings')return continueManualRatings(body);
+    manualRatingsPause=null;
     if(body.action==='stop'||body.action==='disconnect'){if(ratingsOnly())lastForecast=null;clearFailure();analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){
       if(scoped&&!manualFeedIdle())throw Error('public feed start unavailable');
@@ -395,6 +496,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
       if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
+        ...(body.manualContinuation===true&&safety?.observerInstanceId&&safety?.observerGeneration?{manualContinuation:true}:{}),
         ...(research?{purpose:'ratings_only',incidentId:safety.incidentId,market:safety.ratingsOnlyMarket}:{})};
       if(lastError){clearFailure();lastStartedAt=-Infinity;lastForecast=null;state=running?'running':state;}
     }
@@ -418,13 +520,14 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(body.action==='stop')void captureCostBoundary('end');
     return status();
   }
-  function stop() { if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
+  function stop() { manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
     const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
       decisionCosts:body.decisionCosts===undefined?{...settings.decisionCosts}:body.decisionCosts};
     if (!validSettings(next)) throw Error('invalid settings');
     if(ratingsOnly()&&next.roundLimit!==settings.roundLimit)throw Error('active ratings countdown is fixed');
+    if(analysisIntent?.manualContinuation&&next.roundLimit!==settings.roundLimit)analysisIntent.manualContinuation=false;
     const costsChanged=Object.keys(UNKNOWN_DECISION_COSTS).some(name=>next.decisionCosts[name]!==settings.decisionCosts[name]);
     settings = structuredClone(next);
     if(costsChanged){cancel();lastForecast=null;lastRequestedCapture=null;}
@@ -443,6 +546,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     try { current = readContext(settings);contextFailure=null; } catch(error) { contextFailure=contextReason(error); }
     if(ratingsOnly() && safety?.ratingsOnlyReady===true && current?.current?.usable)bindRatingsObservation(current.current.observation);
     const sessionStatus = reconcileSession(current);
+    rememberManualMarket(current,safety);
     const screenshot = screenshotStatus(current);
     const active = state==='running'||state==='requesting';
     // The next capture can be pending while the previous recorded pair is still fresh enough for display.
@@ -466,6 +570,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(ratingsOnly()?['ratings_only']:[]),...(eligibleRecommendation?.reasonCodes || []),
     ];
     return {configured:!!key, running, purpose:ratingsOnly()?'ratings_only':null,
+      ...(manualRatingsPause?{manualRatingsPause:{...manualRatingsPause.proof}}:{}),
+      ...(ratingsOnly()&&analysisIntent.inherited&&running&&state==='waiting_for_current_data'&&!lastForecast&&!safety?.ratingsOnlyReady?{ratingsRolloverWaiting:true}:{}),
       ratingsOnlyInstrumentId:ratingsOnly()?analysisIntent.market.exchangeContractId??null:null,
       requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
       lastError:lastError?{...lastError}:null,retryAt:lastError?.retryAt??null,
@@ -495,6 +601,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       return {status:'context_unavailable',reason:contextFailure};
     }
     reconcileSession(packet);
+    rememberManualMarket(packet,safety);
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
     if(waitUntil!==null){state='waiting_for_next_cycle';return {status:state};}

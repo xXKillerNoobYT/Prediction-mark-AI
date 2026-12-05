@@ -356,6 +356,119 @@ test('a prior-market Manual provider Start keeps its source-only acknowledgement
   }
 });
 
+function continuityMarket(now,quarter,withExchangeIdentity=false){
+  const at=new Date(now).toISOString(),clocks=['6:30','6:45','7:00','7:15'],from=clocks[quarter],to=clocks[quarter+1];
+  const title=`BTC 15 min · ${from}–${to} PM EST`;
+  const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${to} PM EST on November 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${from} PM EST on November 14, 2026, then the market resolves to Yes.`,title,null);
+  const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
+  const sourceUrl='https://robinhood.com/events/synthetic-continuity-'+quarter;
+  const quoteEvidence={kind:'companion-public-book',sourceUrl,roundKey:Market.roundKey(terms.window,'100.00',sourceUrl),
+    eventId:'11111111-1111-4111-8111-111111111111',instrumentId:'22222222-2222-4222-8222-'+String(quarter).padStart(12,'0'),
+    symbol:'KXBTC15M-SYNTHETIC-'+quarter,receivedAt:at,sourceUpdatedAt:at,validatedAt:at,identityVerifiedAt:at,metadataReceivedAt:at};
+  const observation=PublicRecords.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
+    acquisition:{generation:'same',cycleId:quarter+1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
+    pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:40,ask:42,observedAt:at,
+      ...(withExchangeIdentity?{provenance:quoteEvidence.kind,quoteEvidence}:{})}))});
+  return {observation,spot};
+}
+
+function manualContinuationFixture(options={}){
+  const end=Date.parse('2026-11-14T23:45:00Z');
+  let now=end-9000,market=continuityMarket(now,0,true),calls=0,held=false;
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
+  const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:require('../companion/incident-store.cjs').emptyState,save(){}}});
+  const connection={connected:true,instanceId:'worker',generation:'same'},override={},origin=market.observation.roundKey;
+  const safety=()=>({...supervisor.observe({connection,collectorStopped:false,executionUncertain:held,executionIssueRound:held?origin:undefined,
+    snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),...override});
+  const provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>history.packet(market.observation,market.spot,now,s),
+    appendForecast:options.appendForecast||(()=>{}),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  function at(time,quarter,source){
+    now=time;market=continuityMarket(now,quarter,true);
+    if(source==='missing')market.observation=null;
+    if(source==='unpaired')market.observation={...market.observation,acquisition:null};
+  }
+  const start=(optIn=true,limit=5)=>{
+    provider.configure({key:'synthetic-offline-key',commandId:1});
+    provider.updateSettings({...provider.status().settings,roundLimit:limit,intervalSeconds:30});
+    return provider.control({action:'start',newSession:true,...(optIn?{manualContinuation:true}:{}),commandId:2});
+  };
+  const successor=()=>{
+    const {roundKey,window,exchangeContractId}=market.observation;
+    return {roundKey,start:window.start,end:window.end,exchangeContractId};
+  };
+  return {provider,start,end,at,connection,override,successor,calls:()=>calls,hold(){held=true;provider.reconcileContext();return provider.status();}};
+}
+
+test('Manual execution hold continues ratings only in the adjacent quarter on the original countdown and cadence',async()=>{
+  const {provider,start,end,at,hold,successor,calls}=manualContinuationFixture();
+  try{
+    const started=start();
+    assert.equal((await provider.tick()).status,'forecast_recorded');
+    const paused=hold(),proof=paused.manualRatingsPause;
+    assert.ok(proof,'the active Manual clock must retain its public research continuation');
+    assert.equal(proof.anchorStart,started.analysisSession.anchorStart);assert.equal(proof.deadline,started.analysisSession.deadline);
+    for(const field of ['running','requestInFlight','analysisResumePending','forecastRefreshPending'])assert.equal(paused[field],false);
+    const resume={action:'continue_manual_ratings',...proof};
+    assert.equal(provider.control({...resume,successor:successor(),commandId:3}).running,false,'same market is ineligible');
+    at(end-7000,0,'unpaired');assert.deepEqual(provider.status().manualRatingsPause,proof);
+    at(end+200,1,'missing');assert.deepEqual(provider.status().manualRatingsPause,proof);
+    assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),1);
+    at(end+1000,1);
+    const match=successor();
+    for(const [i,wrong] of [{...match,roundKey:'wrong-round'},{...match,exchangeContractId:'wrong-instrument'},{...match,end:match.start}].entries()){
+      assert.equal(provider.control({...resume,successor:wrong,commandId:4+i}).running,false);
+      assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),1);
+    }
+    const continued=provider.control({...resume,successor:match,commandId:7});
+    assert.equal(continued.running,true);assert.equal(continued.purpose,'ratings_only');assert.equal(continued.safety.ready,false);
+    assert.equal(continued.manualRatingsPause,undefined);assert.equal(continued.lastForecast,null);
+    assert.equal(continued.analysisSession.deadline,proof.deadline);assert.equal(continued.analysisSession.anchorStart,proof.anchorStart);
+    assert.equal((await provider.tick()).status,'not_due');assert.equal(calls(),1);
+    at(end+21000,1);
+    assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(calls(),2);assert.equal(provider.status().recommendation,null);
+    at(end+895000,1,'unpaired');
+    assert.equal(provider.status().ratingsRolloverWaiting,true);assert.equal(provider.status().lastForecast,null);
+    at(end+901000,2,'missing');assert.equal(provider.status().ratingsRolloverWaiting,true);
+    assert.equal((await provider.tick()).status,'waiting_for_current_data');assert.equal(calls(),2);
+    at(end+902000,2);assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(calls(),3);
+    assert.equal(provider.status().analysisSession.deadline,proof.deadline);
+    at(Date.parse(proof.deadline),2);assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),3);
+  }finally{provider.stop();}
+});
+
+for(const fault of ['stop','disconnect','key','new session','changed generation','changed instance','changed incident',
+  'mixed safety','persistence','past grace','backward time','different market','wrong receipt','wrong limit','ordinary','in-flight']){
+  test('Manual execution hold denies continuation after '+fault,async()=>{
+    const gate=pendingForecastIo();
+    const {provider,start,end,at,hold,successor,calls,connection,override}=manualContinuationFixture(fault==='in-flight'?{appendForecast:()=>gate.promise}:{});
+    let pending;
+    try{
+      start(fault!=='ordinary'&&fault!=='wrong limit',fault==='wrong limit'?0:5);
+      if(fault==='in-flight'){pending=provider.tick();await flushForecastIo();}
+      const proof=hold().manualRatingsPause;
+      if(fault==='ordinary'||fault==='wrong limit'){assert.equal(proof,undefined);return;}
+      assert.ok(proof);
+      const body={action:'continue_manual_ratings',...proof,commandId:4};
+      if(fault==='stop')provider.control({action:'stop',commandId:3});
+      if(fault==='disconnect')provider.control({action:'disconnect',commandId:3});
+      if(fault==='key')provider.configure({key:'replacement-test-key',commandId:3});
+      if(fault==='new session')provider.control({action:'start',newSession:true,commandId:3});
+      if(fault==='changed generation')connection.generation='replacement';
+      if(fault==='changed instance')connection.instanceId='replacement';
+      if(fault==='changed incident')override.incidentId='other';
+      if(fault==='mixed safety')override.reasons=['execution_uncertain','archive_unavailable'];
+      if(fault==='persistence')override.persistence='unavailable';
+      if(fault==='wrong receipt')body.anchorStart=proof.windowStart+'x';
+      const time=fault==='past grace'?end+120000:fault==='backward time'?end-10000:end+1000;
+      at(time,fault==='different market'?2:1);
+      const resumed=provider.control({...body,successor:successor()});
+      assert.equal(resumed.running,false);assert.notEqual(resumed.purpose,'ratings_only');
+      assert.equal(calls(),fault==='in-flight'?1:0);
+      if(fault!=='wrong receipt'&&fault!=='in-flight')assert.equal(resumed.manualRatingsPause,undefined);
+    }finally{gate.resolve();if(pending)await pending;provider.stop();}
+  });
+}
+
 test('R2 actual safety provider and workflow preserve bounded and legacy rollover intent in both modes',async()=>{
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),Workflow=require('../extension/workflow-session.js');
   const boundary=Date.parse('2026-11-14T23:45:00Z'),worker='11111111-1111-4111-8111-111111111111';
@@ -363,13 +476,7 @@ test('R2 actual safety provider and workflow preserve bounded and legacy rollove
   try{for(const mode of ['manual','auto'])for(const kind of ['next_first','crosses','user_stop','expired','old_later']){
     let now=boundary-60000,current,command=1,calls=0,arms=0,auto={state:'disarmed',recoveryPending:false};const commands=[],history=createHistory();
     function input(quarter,bad=false){
-      const at=new Date(now).toISOString(),clocks=['6:30','6:45','7:00','7:15'],from=clocks[quarter],to=clocks[quarter+1];
-      const title=`BTC 15 min · ${from}–${to} PM EST`;
-      const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${to} PM EST on November 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${from} PM EST on November 14, 2026, then the market resolves to Yes.`,title,null);
-      const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
-      const observation=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-continuity-'+quarter,title,terms,window:terms.window,observedAt:at,sourceHealth:health,
-        acquisition:{generation:'same',cycleId:quarter+1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
-        pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:40,ask:42,observedAt:at}))});
+      const {observation,spot}=continuityMarket(now,quarter),at=observation.observedAt;
       const snapshot=PublicRecords.snapshot(observation,spot,false,'recording',now);
       if(bad){snapshot.liveUsable=false;snapshot.liveMissing=['event source freshness unverified'];}
       current={observation,spot};history.ingest({type:'observation',at,evidenceReceivedAt:at,observation});
