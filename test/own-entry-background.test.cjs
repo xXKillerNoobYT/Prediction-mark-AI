@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture'}={}){
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',reviewChange,refusalTransform=value=>value}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -58,9 +58,11 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
         if(pauseOrder!==undefined)return {status:{kind:'OFF',reason:'user_pause',generation:1},order:pauseOrder};
         return {...nativeReply(),status:{kind:'OFF',reason:'user_pause',generation:1}};}
       if(message.event==='PREPARE')await controller.prepare(message.proposal,tab);
+      if(message.event==='COMMIT'&&reviewChange)Object.assign(review,reviewChange);
       const submitted=message.event==='COMMIT'?await controller.submit(message.reviewId,tab,message.ownPermit,message.commandId):null;
       const response=nativeReply();if(message.event==='READ'&&message.ownReadTargets)response.ownedReads=message.ownReadTargets.map(target=>({attemptId:target.attemptId,...(readReceipt?{kind:'receipt',receipt:{...readReceipt,observedAt:now,receivedAt:now}}:{kind:'unobserved'})}));
       if(submitted?.receiptDiagnostic)response.receiptDiagnostic=submitted.receiptDiagnostic;
+      if(submitted?.preClickRefusal)return refusalTransform({...response,preClickRefusal:submitted.preClickRefusal});
       return response;}},runtime:{id:'fixture',getURL:p=>'chrome-extension://fixture/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...args){super(...(args.length?args:[now]));}static now(){return now;}}
   const WorkflowSession={create(options){const status=()=>({state:workflowState,mode,reason:null,startBlocker:null,stopPending:false,recoveryPending:false,cycleLimit:5,remainingCycles:5,limits,automatic:options.automatic.status()});return {
@@ -220,6 +222,38 @@ test('explicit Manual pending Stop recovery retains a previous unresolved submis
   }
   assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
   assert.equal(f.clicks(),0);assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+});
+
+test('a next-cycle Manual handoff fences trading before acknowledging native preparation pause',async()=>{
+  const original=fixture({lostReply:true,feed:true});
+  await original.ready();
+  const reviewId=await original.prepare();
+  await original.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(original.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
+  const observation=original.state.observation,journal=structuredClone(original.state.appOwnedEntryJournal);
+  const pause={roundKey:observation.roundKey,windowStart:observation.window.start,windowEnd:observation.window.end,observerGeneration:'fixture'};
+  const initialState={appOwnedEntryJournal:journal,appOwnedEntryEnrollment:original.state.appOwnedEntryEnrollment};
+  for(const [kind,changed,accepted] of [['SUBMITTING',false,false],['UNKNOWN',true,false],['UNKNOWN',false,true]]){
+    const next=fixture({offset:900000,feed:true,initialState,pauseOrder:{kind,reason:'user_pause',paused:true},
+      pauseHook:()=>{if(changed)next.changes({collectorCommandId:{oldValue:1,newValue:2}});}});
+    await next.capture();
+    next.context.originalPause=pause;
+    const captured=next.state.observation;
+    next.context.successor={roundKey:captured.roundKey,...captured.window,exchangeContractId:captured.exchangeContractId};
+    for(const [field,value] of [['roundKey','other-quarter'],['exchangeContractId','other-instrument']]){
+      next.context.wrongSuccessor={...next.context.successor,[field]:value};
+      assert.equal(await vm.runInContext('prepareManualContinuation(originalPause,wrongSuccessor,()=>true)',next.context),false);
+      assert.equal(next.events.filter(event=>event.event==='PAUSE').length,0);
+    }
+    const resumed=await vm.runInContext('prepareManualContinuation(originalPause,successor,()=>true)',next.context);
+    assert.equal(resumed,accepted);
+    assert.equal(next.state.manualRatingsOrderHold,true);
+    assert.equal(next.events.filter(event=>event.event==='PAUSE').length,1);
+    for(const event of ['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT'])
+      assert.equal((await next.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+    assert.equal(next.clicks(),0);
+    assert.deepEqual(next.state.appOwnedEntryJournal,journal);
+  }
 });
 test('Auto BUY shares actual background durable boundary with the raw broker book still UNKNOWN',async()=>{
   const f=fixture();await f.ready('auto');await vm.runInContext('autoSession.tick()',f.context);
@@ -599,6 +633,33 @@ test('journal-independent Stop still rejects an UNKNOWN native pause receipt',as
     assert.equal(f.provider.running,false);assert.equal(f.events.some(e=>e.event==='COMMIT'||e.event==='CANCEL'),false);
   }finally{release();await pending;}
 });
+test('a changed native BUY review proves no click only for the original dispatched permit',async()=>{
+  const proof=(key,value)=>response=>({...response,preClickRefusal:{...response.preClickRefusal,[key]:value(response.preClickRefusal[key])}});
+  for(const [mode,refusalTransform] of [
+    ['matched',response=>response],['missing',response=>({...response,preClickRefusal:undefined})],
+    ['wrong attempt',proof('attemptId',()=> 'other-attempt')],
+    ['wrong command',proof('generation',n=>n+1)],
+    ['wrong request',proof('submitRequestId',()=> 'other-request')],
+    ['wrong review',proof('reviewId',()=> 'other-review')],
+    ['late proof',proof('observedAt',n=>n+5000)],['early proof',proof('observedAt',n=>n-1)],
+    ['wrong document',response=>({...response,snapshot:{...response.snapshot,binding:{...response.snapshot.binding,documentId:'other-doc'}}})]
+  ]){
+    const f=fixture({reviewChange:{expiration:'Changed synthetic cutoff'},refusalTransform});await f.ready();
+    const reviewId=await f.prepare();
+    const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(f.clicks(),0,mode);
+    assert.equal(f.events.filter(event=>event.event==='COMMIT').length,1,mode);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,mode==='matched'?'NO_CLICK':'UNKNOWN',mode);
+    assert.equal(reply.order.kind,mode==='matched'?'PAUSED':'UNKNOWN',mode);
+    assert.equal(reply.order.reason,mode==='matched'?'review_changed':'own_submission_unresolved',mode);
+    assert.equal(reply.order.noClickConfirmed,mode==='matched'?true:undefined,mode);
+    assert.equal(Object.hasOwn(reply,'preClickRefusal'),false,mode);
+    const passive=await f.call({type:'privateTicket',event:'READ'});
+    assert.equal(Object.hasOwn(passive,'preClickRefusal'),false,mode);
+    assert.equal(f.events.filter(event=>event.event==='COMMIT').length,1,mode);
+  }
+});
+
 test('actual native opening fees enforce the same positive reviewed trading value for Manual and Auto initial BUY',async()=>{
   const A=require('../extension/auto-policy.js');
   for(const [reviewFees,expectedNet]of [[2,42],[44,0],[45,-1]])for(const mode of ['manual','auto']){

@@ -34,6 +34,23 @@ function b3Contract(offer){
   return {observation,legacy,current:{...offer.context.binding,contractFingerprint:require('../extension/public-records.js').contractFingerprint(observation)}};
 }
 
+test('a paused Manual handoff requires an exact held order in the still-open run',async()=>{
+  const f=fixture();
+  await f.init();
+  const {review,context}=f.offer();
+  const market={roundKey:context.binding.roundKey,windowStart:context.marketWindow.start,windowEnd:context.marketWindow.end};
+  const permit=await f.store.reserveForCommit(review,context);
+  assert.equal(await f.store.heldManualRunForMarket(market),null);
+  await f.store.recordNativeOutcome(permit.attemptId,{kind:'unknown'});
+  const stored=f.data();
+  assert.equal(await f.store.heldManualRunForMarket(market),'run1');
+  assert.equal(await f.store.heldManualRunForMarket({...market,roundKey:'unrelated-market'}),null);
+  assert.equal(await f.store.heldManualRunForMarket({...market,windowEnd:iso(Date.parse(market.windowEnd)+900000)}),null);
+  assert.deepEqual(f.data(),stored);
+  await f.store.stopRun({runId:'run1'});
+  assert.equal(await f.store.heldManualRunForMarket(market),null);
+});
+
 test('receipt evidence describes only unresolved submissions across all app rounds',async()=>{
   const f=fixture();await f.init();
   const first=f.offer(),one=await f.store.reserveForCommit(first.review,first.context);
