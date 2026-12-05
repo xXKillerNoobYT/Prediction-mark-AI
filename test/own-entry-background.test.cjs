@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture'}={}){
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture'}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -76,7 +76,8 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
   }
   const context=vm.createContext({chrome,Market:M,Date:Clock,crypto:require('node:crypto').webcrypto,console,AbortController,AbortSignal,setTimeout,clearTimeout,
     ...(feed?{WebSocket:PublicSocket,Acquisition:require('../extension/acquisition.js'),PublicSettlementProof:require('../extension/public-settlement-proof.js')}:{}),
-    OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,WorkflowSession:realWorkflow?require('../extension/workflow-session.js'):WorkflowSession,TextEncoder,
+    OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,
+    WorkflowSession:realWorkflow?{create:options=>require('../extension/workflow-session.js').create({...options,delay:workflowDelay})}:WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
       if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
@@ -100,7 +101,8 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
           if(control.action==='stop')Object.assign(provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
           if(control.action==='start'&&control.purpose===undefined){
-            provider.running=true;if(feed)await capture();
+            if(resumeSafety)provider.safety=resumeSafety(control.acknowledgedIncidentId,control.manualPublicFeedResume);
+            provider.running=!resumeSafety||provider.safety.ready===true;if(feed)await capture();
           }
         }
         return new Response(JSON.stringify(provider));}
@@ -288,6 +290,78 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
+for(const archiveFault of [false,true])test('a later-market Manual Start rechecks a recovered public incident after journal persistence (archive fault: '+archiveFault+')',async()=>{
+  const marketAt=T+900000,saved=await pastUnknown(T);
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+  const supervisor=createSafetySupervisor({now:()=>marketAt,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt,workflowDelay:async()=>{},
+    beforeWrite:count=>{
+      if(!archiveFault||count!==1)return;
+      supervisor.observe({snapshot:{...snapshot,logStatus:'unavailable'},connection});
+      f.provider.safety=supervisor.observe({snapshot,connection});
+      assert.equal(f.provider.safety.incidentId,recovered.incidentId);assert.equal(f.provider.safety.resumeAvailable,true);
+      assert.ok(f.provider.safety.reasons.includes('archive_unavailable'));
+    },
+    resumeSafety:(id,proof)=>{assert.equal(supervisor.resume(id,proof),true);return supervisor.status();}});
+  stoppedPriorRun(f);
+  const connection={connected:true,generation:'fixture',instanceId:'original-worker'};
+  const snapshot=P.snapshot(f.state.observation,f.state.spot,false,'recording',marketAt);
+  assert.equal(supervisor.observe({snapshot,connection}).ready,true);
+  const stale=structuredClone(snapshot);stale.observedAt=iso(marketAt-6000);stale.spotContext.observedAt=stale.observedAt;
+  for(const quote of Object.values(stale.quoteStatus))quote.observedAt=stale.observedAt;
+  assert.equal(supervisor.observe({snapshot:stale,connection:{...connection,connected:false}}).state,'paused');
+  f.provider.safety=supervisor.observe({snapshot,connection,executionUncertain:false});
+  const recovered=f.provider.safety;
+  assert.equal(recovered.resumeAvailable,true);assert.equal(recovered.ratingsOnlyReady,false);assert.equal(recovered.ready,false);
+  assert.ok(['transport_disconnected','quotes_stale','btc_stale','event_stale'].every(reason=>recovered.reasons.includes(reason)));
+  await f.capture();
+  const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  if(archiveFault){
+    assert.notEqual(started.state,'running');assert.equal(f.provider.running,false);
+    assert.equal(supervisor.status().incidentId,recovered.incidentId);assert.equal(supervisor.status().acknowledged,false);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,saved.initialState.appOwnedEntryJournal.ledger.attempts);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,saved.initialState.appOwnedEntryJournal.contexts);
+    assert.equal(f.clicks(),0);return;
+  }
+  assert.equal(started.state,'running',JSON.stringify(started));
+  assert.equal(started.automatic.state,'disarmed');assert.equal(started.deadline,iso(Date.parse(snapshot.window.start)+5*900000));
+  const starts=f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body)).filter(c=>c.action==='start');
+  assert.equal(starts.length,1);assert.equal(starts[0].newSession,true);assert.equal(starts[0].purpose,undefined);
+  assert.equal(starts[0].acknowledgedIncidentId,recovered.incidentId);assert.ok(Number.isSafeInteger(starts[0].commandId));
+  assert.deepEqual(starts[0].manualPublicFeedResume,P.publicFeedResumeProof(recovered));
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.equal(supervisor.status().ready,true);
+  const after=f.state.appOwnedEntryJournal,before=saved.initialState.appOwnedEntryJournal;
+  assert.deepEqual(after.ledger.attempts,before.ledger.attempts);assert.deepEqual(after.contexts,before.contexts);
+  assert.equal(OwnOrders.summarize(after.ledger).reservedCents,before.ledger.attempts[0].reservedCents);assert.equal(f.clicks(),0);
+});
+test('a recovered public incident cannot admit Auto, an unverified market, a mixed hold, or a refused provider Start',async()=>{
+  const saved=await pastUnknown(T);
+  const safety={state:'paused',ready:false,resumeAvailable:true,ratingsOnlyReady:false,persistence:'durable',
+    incidentId:'public-gap',observerGeneration:'fixture',reasons:['transport_disconnected','event_stale']};
+  const cases=[
+    {name:'auto',mode:'auto'},{name:'same market',marketAt:T},{name:'no fresh exchange proof',feed:'dom-only'},
+    {name:'wrong generation',change:{observerGeneration:'other'}},{name:'still stale',change:{resumeAvailable:false}},
+    {name:'no incident',change:{incidentId:null}},{name:'unknown reasons',change:{reasons:[]}},
+    {name:'memory only',change:{persistence:'memory'}},
+    ...['execution_uncertain','archive_unavailable','round_unverified','unknown'].map(reason=>({name:reason,change:{reasons:[...safety.reasons,reason]}})),
+    {name:'provider rejects acknowledgement',refused:true}
+  ];
+  for(const {name,mode='manual',marketAt=T+900000,feed=true,change={},refused=false} of cases){
+    const f=fixture({...saved,realWorkflow:true,marketAt,feed,workflowDelay:async()=>{},
+      resumeSafety:()=>({...safety,resumeAvailable:false})});
+    stoppedPriorRun(f);f.provider.safety={...safety,...change};await f.capture();
+    const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+    assert.notEqual(started.state,'running',name);
+    const starts=f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start');
+    assert.equal(starts.length,refused?1:0,name);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false,name);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,saved.initialState.appOwnedEntryJournal.ledger.attempts,name);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,saved.initialState.appOwnedEntryJournal.contexts,name);
+    assert.equal(f.clicks(),0,name);assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed',name);
+  }
+});
 test('a deliberate funded Start admits a verified later BTC quarter after a receipt-less prior submission',async()=>{
   const oldAt=Date.parse('2027-01-01T04:59:00Z'),saved=await pastUnknown(oldAt),marketAt=Date.parse('2027-01-01T05:03:00Z');
   const journal=saved.initialState.appOwnedEntryJournal,oldAttempt=structuredClone(journal.ledger.attempts[0]),oldContext=structuredClone(journal.contexts[0]);

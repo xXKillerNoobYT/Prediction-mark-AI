@@ -238,7 +238,7 @@
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
-    function start(options,requestedPurpose=null,recoveredStart=null){
+    function start(options,requestedPurpose=null,recoveredStart=null,manualPublicFeedResume=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
       // The panel's Start button only starts a stopped run; switching an active run needs Stop first (#28).
@@ -282,6 +282,10 @@
             if(!startSent){
               if(provider.configured===false||provider.state==='not_connected'){stageAt('provider_start');return startStop('jev_not_connected','provider_not_connected');}
               const safety=provider.safety;
+              if(manualPublicFeedResume!==null&&(mode!=='manual'||ratingsOnly||keepSession||options.requireStopped!==true
+                ||!providerOff(provider)||!publicRecords.matchesPublicFeedResume(safety,manualPublicFeedResume))){
+                stageAt('source_wait');return startStop('startup_data_unavailable','source_unavailable');
+              }
               if(ratingsOnly&&safety?.ratingsOnlyReady===true&&typeof safety.incidentId==='string'&&safety.incidentId
                 &&typeof safety.observerGeneration==='string'&&safety.observerGeneration)
                 ratingsBinding={ratingsIncidentId:safety.incidentId,observerGeneration:safety.observerGeneration};
@@ -289,7 +293,8 @@
               if(provider.configured===true&&canStart){
                 if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
-                  ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{})});
+                  ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
+                  ...(manualPublicFeedResume===null?{}:{manualPublicFeedResume})});
                 if(!valid())return status();
               }else reason='startup_waiting_for_sources';
             }

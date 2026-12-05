@@ -128,7 +128,8 @@ async function authorizePriorMarketStart(attempt,book,current){
   const provider=await workflowProvider();
   if(!current()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
-  if(provider.safety.ready!==true){
+  const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
+  if(provider.safety.ready!==true&&!manualPublicFeedResume){
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId)return null;
     const authorized=await workflowPost('/safety/prior-order-start',{incidentId:provider.safety.incidentId,
       observerGeneration:provider.safety.observerGeneration,roundKey:proof.binding.roundKey,
@@ -140,7 +141,7 @@ async function authorizePriorMarketStart(attempt,book,current){
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!current()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
     ||!samePublicContract(latest.identity,proof.identity)||latest.observation.acquisition.generation!==proof.observation.acquisition.generation)return null;
-  return {book:scoped,proof:latest};
+  return {book:scoped,proof:latest,manualPublicFeedResume};
 }
 function matchesOlderAppReview(book,order){
   const review=order?.review,binding=review?.binding;
@@ -200,7 +201,7 @@ function startPanelWorkflow(message){
     if(!valid())return workflow.status();
     if(!admissionCurrent())return {status:'observations_not_ready',reason:'collector_changed'};
     const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
-    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart);
+    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
       return workflow.stop('paused','source_or_safety_paused');
     if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
@@ -259,6 +260,7 @@ async function prepareOwnedWorkflow(attempt,valid){
     await ownExecution.beginRun({runId:attempt.provisionalRunId,mode:message.mode,maxSpendCents:message.limits.maxSpendCents,
       maxContractsPerCycle:message.limits.maxContractsPerCycle,maxPriceCents:message.limits.maxPriceCents,quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing)},priorMarket?.proof);
     if(!current())return workflow.status();
+    attempt.manualPublicFeedResume=priorMarket?.manualPublicFeedResume??null;
     priorMarketEntryRun=priorMarket?{runId:attempt.provisionalRunId,mode:message.mode}:null;
   }catch(error){const reason=['own_submission_unresolved','legacy_own_submission_unresolved'].includes(error.message)?'execution_uncertain'
     :ownStartReasons.has(error.message)?error.message:'own_ledger_unavailable';

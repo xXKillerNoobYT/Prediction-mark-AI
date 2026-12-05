@@ -2,6 +2,7 @@
 const {randomUUID}=require('node:crypto');
 const {emptyState,validState,matchesRoundWindow,DELIVERY}=require('./incident-store.cjs');
 const Market=require('../extension/market.js');
+const {matchesPublicFeedResume}=require('../extension/public-records.js');
 const SettlementProof=require('../extension/public-settlement-proof.js');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
@@ -303,7 +304,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     try{store.save(next);}catch{storeFailed=true;return false;}
     state=next;rememberHealthy();return true;
   }
-  function resume(id){if(lastInput)observe(lastInput);const i=active();
+  function resume(id,manualPublicFeedResume){if(lastInput)observe(lastInput);const i=active();
+    if(manualPublicFeedResume!==undefined&&(id!==manualPublicFeedResume?.incidentId||!matchesPublicFeedResume(status(),manualPublicFeedResume)))return false;
     if(!lastAssessment?.ready||storeFailed)return false;
     if(i){if(id!==i.id&&!i.acknowledged)return false;if(id===i.id&&!acknowledge(id))return false;
       i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';state.activeId=null;persist();}

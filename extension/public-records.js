@@ -486,7 +486,26 @@ function sanitizePauseRoute(value){
   return {stage:value.stage,failure:value.failure,cancel:value.cancel};
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute};
+const publicFeedReasons=new Set(['event_missing','event_stale','btc_missing','btc_stale','quotes_missing','quotes_stale',
+  'capture_unpaired','source_unverified','round_expired','transport_disconnected']);
+function publicFeedResumeProof(safety){
+  if(safety?.state!=='paused'||safety.ready!==false||safety.resumeAvailable!==true||safety.ratingsOnlyReady!==false
+    ||safety.persistence!=='durable'||typeof safety.incidentId!=='string'||!safety.incidentId
+    ||typeof safety.observerGeneration!=='string'||!safety.observerGeneration
+    ||!Array.isArray(safety.reasons)||!safety.reasons.length||safety.reasons.length>publicFeedReasons.size
+    ||new Set(safety.reasons).size!==safety.reasons.length||![...safety.reasons].every(reason=>publicFeedReasons.has(reason)))return null;
+  return {incidentId:safety.incidentId,observerGeneration:safety.observerGeneration,reasons:[...safety.reasons].sort()};
+}
+function matchesPublicFeedResume(safety,proof){
+  const current=publicFeedResumeProof(safety);
+  return !!current&&!!proof&&typeof proof==='object'&&!Array.isArray(proof)
+    &&Object.keys(proof).sort().join(',')==='incidentId,observerGeneration,reasons'
+    &&proof.incidentId===current.incidentId&&proof.observerGeneration===current.observerGeneration
+    &&Array.isArray(proof.reasons)&&proof.reasons.length===current.reasons.length
+    &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);
+}
+
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

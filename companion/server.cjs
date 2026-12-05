@@ -194,7 +194,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   provider = timing.measure('provider_create',()=>createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
     onAcceptedForecast:()=>advanceShadow(),
     getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
-    getSafety:safetyStatus,resumeSafety:id=>safety.resume(id),recoverSafetyData:value=>safety.recoverData(value),
+    getSafety:safetyStatus,resumeSafety:(id,proof)=>safety.resume(id,proof),recoverSafetyData:value=>safety.recoverData(value),
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
     // Issuing a capture does not invalidate the previous fresh paired capture for display.
     ratingsPublishReady:packet=>packet.current?.liveUsable===true&&observerTransport.acceptsRecord(packet.current?.observation?.acquisition),
