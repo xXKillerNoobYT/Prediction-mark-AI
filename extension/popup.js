@@ -61,7 +61,7 @@ if (globalThis.chrome?.storage) {
     return {manual,title,detail:`${providerFailureLabels[value.code]} · ${value.code}. Last failure ${new Date(value.at).toISOString()} · ${value.consecutiveFailures} consecutive.`
       +(manual?' Requests are held. Review the cause, then explicitly retry Jev.':` Retry no earlier than ${new Date(value.retryAt).toISOString()}, while this run and fresh inputs remain valid.`)};
   }
-  let entryStatus = null;
+  let entryStatus = null,entryStatusRead = null;
   let entryGeneration=0,entryChange=null,entryAuthority=null;
   let providerGeneration = 0;
   let panelBusy = false;
@@ -940,11 +940,29 @@ if (globalThis.chrome?.storage) {
     if(entryChange)entryChange.postConfirmed=view.confirmed===true;
     acceptEntry(view.entry,generation);if(view.blocked)entryStatus=null;
   }
+  function refreshResearchEntry(){
+    const current=read=>read&&read.roundKey===state.observation?.roundKey&&read.entryGeneration===entryGeneration
+      &&read.collectorCommandId===state.collectorCommandId&&read.eventTabId===state.eventTabId&&read.providerGeneration===providerGeneration;
+    if(current(entryStatusRead))return entryStatusRead.task;
+    const read=entryStatusRead={roundKey:state.observation?.roundKey,entryGeneration,providerGeneration,
+      collectorCommandId:state.collectorCommandId,eventTabId:state.eventTabId};
+    read.task=(async()=>{
+      try{
+        const view=await chrome.runtime.sendMessage({type:'RESEARCH_ENTRY_STATUS',roundKey:read.roundKey});
+        if(entryStatusRead===read&&current(read))acceptResearchEntry(view,read.entryGeneration);
+      }catch{
+        if(entryStatusRead===read&&current(read)){entryStatus=null;invalidateEntryIntent();}
+      }finally{
+        if(entryStatusRead===read){entryStatusRead=null;render();}
+      }
+    })();
+    return read.task;
+  }
   async function refreshCompanion() {
     if (refreshing) return;
     refreshing = true;
     const generation = providerGeneration;
-    const entryReadGeneration=entryGeneration;
+    let entryTask;
     try {
       const response = await fetch('http://127.0.0.1:8765/snapshot', {
         cache:'no-store', signal:AbortSignal.timeout(3000),
@@ -960,7 +978,7 @@ if (globalThis.chrome?.storage) {
             acceptProviderStatus(value);
           }
         } else providerReachable = false;
-        acceptResearchEntry(await chrome.runtime.sendMessage({type:'RESEARCH_ENTRY_STATUS',roundKey:state.observation?.roundKey}),entryReadGeneration);
+        if(generation===providerGeneration)entryTask=refreshResearchEntry();
       } catch { providerReachable = false; }
     } catch {
       companion = null;
@@ -972,6 +990,8 @@ if (globalThis.chrome?.storage) {
       render();
       void reconcileDependency();
     }
+    // The ticket refresh waits for entry status. Public polling can already read the next forecast.
+    await entryTask;
   }
 
   async function providerPost(route, value) {
@@ -1052,10 +1072,12 @@ if (globalThis.chrome?.storage) {
     }
   }
   async function visiblePanelTick() {
-    if (!isPanel || document.visibilityState !== 'visible' || panelBusy) return;
+    if (!isPanel || document.visibilityState !== 'visible') return;
+    const companionRefresh=refreshCompanion();
+    if(panelBusy)return;
     panelBusy = true;
     try {
-      await refreshCompanion();
+      await companionRefresh;
       if (!stopRequested && currentMarketReady() && providerStatus?.running && providerStatus.settings?.screenshotEnabled
         && providerStatus.screenshot?.requested && !providerStatus.screenshot.available && !providerBusy) {
         providerBusy=true;
@@ -1371,7 +1393,14 @@ if (globalThis.chrome?.storage) {
     if(binding&&binding===receiptDisplayBinding(privateSnapshot?.binding))executionAttempt.receiptDisplay={binding};
     manualStatus={...manualStatus,kind:'SUBMITTING'};render();
   }
+  function pendingNativeOrderNotice(value){
+    return value?.snapshot==null&&value?.status?.kind==='PAUSED'&&value.status.reason==='native_order_pending';
+  }
   function acceptPrivate(value,fromCommit=false){
+    if(!fromCommit&&pendingNativeOrderNotice(value)){
+      privateStatus=value.status;
+      return;
+    }
     if(value?.snapshot){privateSnapshot=value.snapshot;acceptExecutionBook(value.executionBook||null);}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
@@ -1439,6 +1468,7 @@ if (globalThis.chrome?.storage) {
     try{
       await privateRequest('PAUSE');if(!privateOperationCurrent(mutation))return;
       const value=await privateRequest('READ');if(!privateOperationCurrent(mutation))return;
+      if(pendingNativeOrderNotice(value)){privateSnapshot=null;acceptPrivate(value);return;}
       const unverified=!value?.snapshot||value.status?.kind==='UNKNOWN'||['UNKNOWN','SUBMITTING'].includes(value.order?.kind);
       privateSnapshot=unverified?null:value.snapshot;acceptPrivate(unverified?{...value,snapshot:null}:value);
       if(unverified){if(!['UNKNOWN','SUBMITTING'].includes(manualStatus.kind))manualStatus={kind:'UNKNOWN',reason:'private_read_unverified'};return;}
