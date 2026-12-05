@@ -1292,6 +1292,14 @@ function requestPrivate(message,manualUi=false,onPauseFailure){
     }
     privateRequests.add(record);
     const readObsolete=()=>read&&(record.roleInvalidated||record.commandId<lastTicketMutation||Date.now()>=record.expiresAt);
+    const obsoleteRead=()=>{
+      const unavailable=readUnavailable();
+      if(record.roleInvalidated||Date.now()>=record.expiresAt)return unavailable;
+      const current=privateRounds.get(record.originalObservation?.roundKey);
+      // Keep the current reservation visible without returning or retaining the stale native snapshot.
+      return current?.commandId>record.commandId&&current.order?.kind==='SUBMITTING'
+        ?{...unavailable,order:current.order}:unavailable;
+    };
     const publish=value=>{endManualRouting?.();privateRequests.delete(record);reply(value);};
     async function cancel(pauseFailure){
       if(read)return readUnavailable();
@@ -1431,11 +1439,11 @@ function requestPrivate(message,manualUi=false,onPauseFailure){
       const {receiptDiagnostic,...withoutDiagnostic}=response||{};
       const value=receiptDiagnostic===undefined?response:withoutDiagnostic;
       if(pausing)record.terminal=true;
-      if(readObsolete()||read&&value?.status?.reason==='private_read_unavailable')return publish(readUnavailable());
+      if(readObsolete()||read&&value?.status?.reason==='private_read_unavailable')return publish(obsoleteRead());
       if(record.roleInvalidated){const stopped=record.submissionReserved?await cancel():{status:{kind:'PAUSED',reason:'observer_tab_changed'},order:{kind:'PAUSED',reason:'observer_tab_changed'}};
         return publish(record.ownPermit?await ownPrivateResponse(stopped,record):stopped);}
       const owned=ownExecution&&!pausing?await ownPrivateResponse(value,record):value;
-      if(readObsolete())return publish(readUnavailable());
+      if(readObsolete())return publish(obsoleteRead());
       const retained=retainPrivateReply(owned,record.commandId,record.originalObservation);
       if(message.event==='PREPARE'&&record.entry&&record.dispatched&&retained?.order?.kind==='REVIEW_READY'){
         const prior=privateRounds.get(retained.snapshot?.binding?.roundKey);
