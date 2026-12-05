@@ -4,7 +4,7 @@ const {validState,validSettings,UNKNOWN_DECISION_COSTS} = require('./provider-st
 const {requestForecast, recommendation, fingerprint,ForecastFailure} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
-const {inputExpiryMs,contractFingerprint} = require('../extension/public-records.js');
+const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume} = require('../extension/public-records.js');
 const {createKeyCostStudy}=require('./key-cost-study.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
@@ -97,6 +97,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
     &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0&&!ratingsOnly()
+    &&(!Object.hasOwn(body,'manualPublicFeedResume')||matchesManualFeedStart(body,getSafety()))
     &&(body.purpose===undefined||body.purpose==='ratings_only'&&!busy&&!running&&matchesRatingsStart(getSafety(),body));}
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
@@ -172,6 +173,12 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       && (!stateStore?.supported || persistence.available)
       && matchesRatingsHold(safety,body.ratingsIncidentId,body.observerGeneration);
   }
+  function matchesManualFeedStart(body,safety){
+    return body.action==='start'&&body.newSession===true&&body.purpose===undefined&&!!key&&manualFeedIdle()
+      &&body.acknowledgedIncidentId===body.manualPublicFeedResume?.incidentId
+      &&matchesPublicFeedResume(safety,body.manualPublicFeedResume);
+  }
+  function manualFeedIdle(){return !analysisIntent&&!busy&&!running&&!forecastRefreshPending;}
   function conflictingInstrument(left,right){
     return left.exchangeContractId!=null && right.exchangeContractId!=null && left.exchangeContractId!==right.exchangeContractId;
   }
@@ -368,16 +375,23 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if (!['start', 'stop', 'disconnect', 'wait_next_cycle'].includes(body.action)) throw Error('invalid control');
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if(body.purpose!==undefined&&(body.action!=='start'||body.purpose!=='ratings_only'))throw Error('invalid analysis purpose');
-    if (!command(body)) return status();
+    const scoped=Object.hasOwn(body,'manualPublicFeedResume');
+    if(scoped&&(body.action!=='start'||body.newSession!==true||body.purpose!==undefined))throw Error('invalid public feed start');
+    if (!command(body)){
+      if(scoped)throw Error('superseded public feed start');
+      return status();
+    }
     if(body.action==='stop'||body.action==='disconnect'){if(ratingsOnly())lastForecast=null;clearFailure();analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){
+      if(scoped&&!manualFeedIdle())throw Error('public feed start unavailable');
       if(ratingsOnly())return status();
       const safety=enforceSafety();
       const research=body.purpose==='ratings_only';
       if(research && (busy||running))return status();
+      if(scoped&&!matchesManualFeedStart(body,safety))throw Error('public feed start unavailable');
       if(research
         ? !matchesRatingsStart(safety,body)
-        : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId))){
+        : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId,body.manualPublicFeedResume))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
       if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,

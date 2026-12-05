@@ -306,6 +306,56 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('a prior-market Manual provider Start keeps its source-only acknowledgement bound across the usage read and final safety check',async()=>{
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+  for(const change of ['unchanged','archive','execution','extra public reason','different incident','different observer','newer Stop','at final resume']){
+    const f=fixture(),at=new Date(f.now()).toISOString(),usage=pendingForecastIo(),reading=pendingForecastIo();
+    const supervisor=createSafetySupervisor({now:f.now,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
+    const input={connection:{connected:true,generation:'original'},executionUncertain:false,snapshot:{...f.current(),
+      spotContext:{observedAt:at},acquisition:{generation:'original'},liveUsable:true,logStatus:'recording',
+      quoteStatus:{YES:{status:'fresh',ask:40,observedAt:at}}}};
+    const disconnect=()=>supervisor.observe({...input,connection:{...input.connection,connected:false}});
+    const archiveFault=()=>{supervisor.observe({...input,snapshot:{...input.snapshot,logStatus:'unavailable'}});supervisor.observe(input);};
+    assert.equal(supervisor.observe(input).ready,true);disconnect();const prior=supervisor.observe(input);
+    const proof={incidentId:prior.incidentId,observerGeneration:'original',reasons:['capture_unpaired','transport_disconnected']};
+    assert.deepEqual(PublicRecords.publicFeedResumeProof(prior),proof);
+    const control={action:'start',newSession:true,commandId:2,manualPublicFeedResume:proof,acknowledgedIncidentId:prior.incidentId};
+    let resumeCalls=0;
+    const provider=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>supervisor.status(),
+      resumeSafety:(id,bound)=>{resumeCalls++;if(change==='at final resume')archiveFault();return supervisor.resume(id,bound);},
+      appendForecast:()=>assert.fail('unexpected forecast'),fetchImpl:()=>assert.fail('unexpected forecast request'),
+      usageFetchImpl:()=>{reading.resolve();return usage.promise;}});
+    provider.configure({key:'synthetic-key-only',commandId:1});
+    if(change==='unchanged'){
+      for(const invalid of [null,false,{},[],{...proof,observerGeneration:null},{...proof,reasons:[]},{...proof,extra:true}]){
+        assert.equal(provider.canCaptureCostStart({...control,manualPublicFeedResume:invalid}),false);
+      }
+      assert.equal(provider.canCaptureCostStart({...control,purpose:'ratings_only'}),false);
+      assert.equal(provider.canCaptureCostStart({...control,acknowledgedIncidentId:'other'}),false);
+    }
+    assert.equal(provider.canCaptureCostStart(control),true,change);
+    const waiting=provider.captureCostBoundary('start','2');await reading.promise;
+    if(change==='archive')archiveFault();
+    if(change==='execution'){supervisor.observe({...input,executionUncertain:true});supervisor.observe(input);}
+    if(change==='extra public reason'){
+      supervisor.observe({...input,snapshot:{...input.snapshot,observedAt:new Date(f.now()-6000).toISOString()}});supervisor.observe(input);
+    }
+    if(change==='different incident'){assert.equal(supervisor.resume(prior.incidentId),true);disconnect();supervisor.observe(input);}
+    if(change==='different observer')supervisor.observe({...input,connection:{connected:true,generation:'replacement'},
+      snapshot:{...input.snapshot,acquisition:{generation:'replacement'}}});
+    if(change==='newer Stop')provider.control({action:'stop',commandId:3});
+    usage.resolve(new Response(JSON.stringify({data:{usage:1}})));await waiting;
+    if(change==='unchanged')assert.equal(provider.control(control).running,true,change);
+    else if(change==='at final resume')assert.equal(provider.control(control).running,false,change);
+    else assert.throws(()=>provider.control(control),/public feed start/,change);
+    assert.equal(resumeCalls,['unchanged','at final resume'].includes(change)?1:0,change);
+    assert.equal(supervisor.status().incidentId===null,change==='unchanged',change);
+    if(change!=='unchanged'){
+      assert.equal(supervisor.status().acknowledged,false,change);assert.equal(provider.status().running,false,change);
+    }
+  }
+});
+
 test('R2 actual safety provider and workflow preserve bounded and legacy rollover intent in both modes',async()=>{
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),Workflow=require('../extension/workflow-session.js');
   const boundary=Date.parse('2026-11-14T23:45:00Z'),worker='11111111-1111-4111-8111-111111111111';

@@ -101,7 +101,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
           if(control.action==='stop')Object.assign(provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
           if(control.action==='start'&&control.purpose===undefined){
-            if(resumeSafety)provider.safety=resumeSafety(control.acknowledgedIncidentId);
+            if(resumeSafety)provider.safety=resumeSafety(control.acknowledgedIncidentId,control.manualPublicFeedResume);
             provider.running=!resumeSafety||provider.safety.ready===true;if(feed)await capture();
           }
         }
@@ -290,12 +290,19 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
-test('a later-market Manual Start acknowledges a recovered public incident with the old submission still reserved',async()=>{
+for(const archiveFault of [false,true])test('a later-market Manual Start rechecks a recovered public incident after journal persistence (archive fault: '+archiveFault+')',async()=>{
   const marketAt=T+900000,saved=await pastUnknown(T);
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
   const supervisor=createSafetySupervisor({now:()=>marketAt,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
   const f=fixture({...saved,feed:true,realWorkflow:true,marketAt,workflowDelay:async()=>{},
-    resumeSafety:id=>{assert.equal(supervisor.resume(id),true);return supervisor.status();}});
+    beforeWrite:count=>{
+      if(!archiveFault||count!==1)return;
+      supervisor.observe({snapshot:{...snapshot,logStatus:'unavailable'},connection});
+      f.provider.safety=supervisor.observe({snapshot,connection});
+      assert.equal(f.provider.safety.incidentId,recovered.incidentId);assert.equal(f.provider.safety.resumeAvailable,true);
+      assert.ok(f.provider.safety.reasons.includes('archive_unavailable'));
+    },
+    resumeSafety:(id,proof)=>{assert.equal(supervisor.resume(id,proof),true);return supervisor.status();}});
   stoppedPriorRun(f);
   const connection={connected:true,generation:'fixture',instanceId:'original-worker'};
   const snapshot=P.snapshot(f.state.observation,f.state.spot,false,'recording',marketAt);
@@ -309,11 +316,20 @@ test('a later-market Manual Start acknowledges a recovered public incident with 
   assert.ok(['transport_disconnected','quotes_stale','btc_stale','event_stale'].every(reason=>recovered.reasons.includes(reason)));
   await f.capture();
   const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  if(archiveFault){
+    assert.notEqual(started.state,'running');assert.equal(f.provider.running,false);
+    assert.equal(supervisor.status().incidentId,recovered.incidentId);assert.equal(supervisor.status().acknowledged,false);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,saved.initialState.appOwnedEntryJournal.ledger.attempts);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,saved.initialState.appOwnedEntryJournal.contexts);
+    assert.equal(f.clicks(),0);return;
+  }
   assert.equal(started.state,'running',JSON.stringify(started));
   assert.equal(started.automatic.state,'disarmed');assert.equal(started.deadline,iso(Date.parse(snapshot.window.start)+5*900000));
   const starts=f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body)).filter(c=>c.action==='start');
   assert.equal(starts.length,1);assert.equal(starts[0].newSession,true);assert.equal(starts[0].purpose,undefined);
   assert.equal(starts[0].acknowledgedIncidentId,recovered.incidentId);assert.ok(Number.isSafeInteger(starts[0].commandId));
+  assert.deepEqual(starts[0].manualPublicFeedResume,P.publicFeedResumeProof(recovered));
   assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
   assert.equal(supervisor.status().ready,true);
   const after=f.state.appOwnedEntryJournal,before=saved.initialState.appOwnedEntryJournal;
