@@ -316,6 +316,7 @@ async function pauseReadRig(){
   });
   await relayFlush();
   return {r,trace,get blockedLookups(){return blockedLookups;},get blockedStorage(){return blockedStorage;},holdLookup:gate=>lookupGates.push(gate),holdStorage:gate=>storageGates.push(gate),
+    receiverOrder:(event,commandId,extra={})=>new Promise(resolve=>listener({type:'privateTicket',event,commandId,tabId:1,expiresAt:T+2000,...extra},{id:'owned'},resolve)),
     receiverReady:message=>new Promise(resolve=>listener({type:'observerStartupStatus',...message},{id:'owned'},resolve)),
     location,
     holdAck:gate=>ackGates.push(gate),holdReads:value=>holdReads=value,cancelReply:value=>cancelReply=value,
@@ -449,6 +450,59 @@ test('S3 relay releases PAUSE and OFF before an immediate follow-up READ is publ
   }
 });
 
+test('an expired passive native READ does not send a cancellation command',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();
+  x.holdLookup(gate);
+  const read=x.request('READ');
+  await relayUntil(()=>x.blockedLookups===1);
+  await x.advance(1000);
+  gate.resolve();
+  const unavailable=await read;
+  assert.equal(x.r.events.some(value=>value.event==='CANCEL'),false);
+  assert.equal(unavailable.status.kind,'UNKNOWN');
+  assert.equal(unavailable.status.reason,'private_read_unavailable');
+  assert.equal(unavailable.snapshot,undefined);
+  const recovered=await x.request('READ');
+  assert.equal(recovered.snapshot.orders.state,'known');
+});
+
+test('the native receiver resumes passive reads after an overlapping COMMIT finishes',async()=>{
+  const x=await pauseReadRig();
+  x.holdReads(true);
+  const earlier=x.receiverOrder('READ',T);
+  await relayFlush();
+  const commit=x.receiverOrder('COMMIT',T+1,{reviewId:'no-review'});
+  const later=await x.receiverOrder('READ',T+2);
+  assert.equal(later.status.reason,'private_read_unavailable');
+  assert.equal(later.snapshot,undefined);
+  x.releaseReads();
+  const obsolete=await earlier;
+  assert.equal(obsolete.status.reason,'private_read_unavailable');
+  assert.equal(obsolete.snapshot,undefined);
+  assert.ok((await commit).order);
+  const deliveredLate=await x.receiverOrder('READ',T);
+  assert.equal(deliveredLate.status.reason,'private_read_unavailable');
+  const recovered=await x.receiverOrder('READ',T+3);
+  assert.equal(recovered.snapshot.orders.state,'known');
+});
+
+test('an unsent PREPARE expires at its own deadline without starving reads after Stop',async()=>{
+  const x=await pauseReadRig(),gate=relayGate();
+  assert.equal((await x.start('manual')).state,'running');
+  x.holdLookup(gate);
+  const preparing=x.r.privateRequest({event:'PREPARE',proposal:x.r.proposal});
+  await relayUntil(()=>x.blockedLookups===1);
+  await x.advance(7999);
+  assert.equal((await x.request('READ')).status.reason,'native_order_pending');
+  await x.advance(1);
+  assert.equal((await preparing).status.reason,'request_timeout');
+  assert.equal((await x.request('PAUSE')).status.reason,'user_pause');
+  assert.equal((await x.request('READ')).snapshot.orders.state,'known');
+  gate.resolve();
+  await relayFlush();
+  assert.equal(x.r.events.some(value=>value.event==='PREPARE'||value.event==='CANCEL'),false);
+});
+
 test('S3 relay all overlapping PAUSE and OFF records retain the read barrier independently',async()=>{
   const x=await pauseReadRig(),first=relayGate(),second=relayGate();x.holdAck(first);const pause=x.request('PAUSE');await relayUntil(()=>x.trace.some(v=>v.event==='PAUSE'));
   x.holdAck(second);const off=x.request('OFF');await relayUntil(()=>x.trace.some(v=>v.event==='OFF'));
@@ -457,10 +511,11 @@ test('S3 relay all overlapping PAUSE and OFF records retain the read barrier ind
   second.resolve();await off;await read;const fresh=await x.request('READ');assert.equal(fresh.snapshot.orders.state,'known');assert.equal(x.r.events.filter(v=>v.event==='READ').length,1);
 });
 
-test('S3 relay older READ timeout cancellation remains below the accepted PAUSE sequence',async()=>{
+test('S3 relay older READ timeout stays passive after an accepted PAUSE',async()=>{
   const x=await pauseReadRig();x.holdReads(true);const read=x.request('READ');await relayUntil(()=>x.r.events.some(v=>v.event==='READ'));
   const paused=await x.request('PAUSE');assert.equal(paused.status.reason,'user_pause');await x.advance(1500);const timedOut=await read;
-  assert.equal(timedOut.status.reason,'user_pause');const pause=x.r.events.find(v=>v.event==='PAUSE');assert.ok(x.r.events.filter(v=>v.event==='CANCEL').every(v=>v.commandId<pause.commandId));
+  assert.equal(timedOut.status.reason,'private_read_unavailable');assert.equal(timedOut.snapshot,undefined);
+  assert.equal(x.r.events.some(v=>v.event==='CANCEL'),false);
   x.releaseReads();await relayFlush();const current=await x.request('READ');assert.equal(current.snapshot.position.state,'none');
 });
 
@@ -600,7 +655,9 @@ test('PAUSE uses the existing two-second caller budget at exact dispatch boundar
   for(const [event,delay,lifetime] of [['READ',1000,2000],['PAUSE',500,500]]){
     const r=rig();r.tabRead(()=>{r.advance(delay);});r.nativeReply(m=>m.event==='CANCEL'?cancelAck():undefined);
     const result=await r.invoke({type:'privateTicket',event,expiresAt:T+lifetime});
-    assert.equal(result.status.reason,'request_timeout');assert.equal(r.events.some(m=>m.event===event),false);
+    assert.equal(result.status.reason,event==='READ'?'private_read_unavailable':'request_timeout');
+    assert.equal(r.events.some(m=>m.event===event),false);
+    assert.equal(r.events.some(m=>m.event==='CANCEL'),event==='PAUSE');
   }
 });
 

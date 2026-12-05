@@ -14,6 +14,7 @@ let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorRoute=co
 function beginCollectorNavigation(){navigationStartedAt=Date.now();navigationPending=true;}
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
 let liveEnvironment={},liveTabId=null,liveSequence=0,liveExecutionBook=null;
+let pendingOrderCommand=null;
 const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),readPublic:()=>liveEnvironment});
 const liveSync=ticketAdapter&&globalThis.LiveSync?.create({read:()=>ticketAdapter.read(liveTabId),write:ticketAdapter.write});
 const orderController=ticketAdapter&&globalThis.OrderController?.create({adapter:ticketAdapter,readExecutionBook:()=>liveExecutionBook});
@@ -534,6 +535,10 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     const event=message.event;
     if(!['READ','ARM','UPDATE','PAUSE','OFF','CANCEL','PREPARE','COMMIT','PREPARE_CANCEL'].includes(event))return false;
     const mutation=event!=='READ',sequence=message.commandId,generation=liveSync.status().generation;
+    const readSequence=liveSequence;
+    const readUnavailable=()=>({status:{kind:'UNKNOWN',reason:'private_read_unavailable'}});
+    const readObsolete=()=>!mutation&&(!Number.isSafeInteger(sequence)||sequence<=liveSequence||readSequence!==liveSequence
+      ||pendingOrderCommand?.sequence===liveSequence&&Date.now()<pendingOrderCommand.expiresAt);
     if(event==='CANCEL'){
       if(Number.isSafeInteger(sequence)&&sequence>=liveSequence){liveSequence=sequence;liveSync.pause('request_timeout');orderController?.pause('request_timeout');}
       reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;
@@ -544,11 +549,16 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
       orderController?.pause('user_pause');
       reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;
     }
+    if(readObsolete()){reply(readUnavailable());return false;}
+    const orderCommand=['PREPARE','COMMIT','PREPARE_CANCEL'].includes(event)?{sequence,expiresAt:message.expiresAt}:null;
+    if(orderCommand)pendingOrderCommand=orderCommand;
     Promise.resolve().then(()=>chrome.storage.local.get(['enabled','observation','spot','collectorCommandId','liveSyncEnabled','strengthThreshold','jevRunning','orderSizing','safetyState'])).then(async env=>{
       if(mutation&&sequence!==liveSequence||liveSync.status().generation!==generation&&event!=='READ')return {status:liveSync.status()};
-      if(!Number.isFinite(message.expiresAt)||Date.now()>=message.expiresAt)return {status:liveSync.pause('request_expired')};
+      if(readObsolete())return readUnavailable();
+      if(!Number.isFinite(message.expiresAt)||Date.now()>=message.expiresAt)
+        return mutation?{status:liveSync.pause('request_expired')}:readUnavailable();
       liveEnvironment=env;liveTabId=message.tabId;liveExecutionBook=message.executionBook||null;liveSync.setEnabled(env.liveSyncEnabled===true);
-      if(['PREPARE','COMMIT','PREPARE_CANCEL'].includes(event)){
+      if(orderCommand){
         if(env.safetyState==='paused'){orderController?.pause('safety_paused');return {status:liveSync.pause('safety_paused'),order:orderController?.status()};}
         if(!orderController||env.enabled!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'observer_or_controller_unavailable'}};
         if(event==='PREPARE'&&message.proposal?.action!=='CLOSE'&&env.jevRunning!==true)return {status:liveSync.status(),order:{kind:'PAUSED',reason:'jev_paused'}};
@@ -571,11 +581,12 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
       if(event==='READ'&&Array.isArray(message.ownReadTargets)&&message.ownReadTargets.length<=1000&&ticketAdapter.readOwned)
         result.ownedReads=message.ownReadTargets.map(target=>({attemptId:target.attemptId,...ticketAdapter.readOwned(target)}));
       return result;
-    }).then(reply,async error=>{
+    }).catch(async error=>{
+      if(!mutation)return readUnavailable();
       await handleCollectionError(error);
       orderController?.pause('context_unavailable');
-      return reply({status:liveSync.pause('context_unavailable'),...(orderController?{order:orderController.status()}:{})});
-    });
+      return {status:liveSync.pause('context_unavailable'),...(orderController?{order:orderController.status()}:{})};
+    }).finally(()=>{if(pendingOrderCommand===orderCommand)pendingOrderCommand=null;}).then(reply);
     return true;
   }
   if (message.type !== 'collectNow') return false;
