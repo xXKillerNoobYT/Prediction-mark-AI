@@ -146,8 +146,16 @@
         &&Number.isSafeInteger(executionGeneration)&&permit.binding?.generation===executionGeneration
         &&Number.isFinite(permit.issuedAt)&&permit.issuedAt<=now()&&permit.issuedAt<permit.expiresAt&&typeof adapter.submitOwned==='function';
       const error=validate(intent,s,permit)||S.reviewError(intent,s.orderSizing,current)||reviewedEntryProblem(intent,current)||!permitVerified&&'own_permit_unverified';
-      if(error||identity(s.binding)!==identity(review.binding)||!current?.verified||reviewFingerprint(current)!==review.fingerprint||!app&&capacity(s)!==reviewCapacity){
-        abandonReview(error||'review_changed');return status();
+      const sameDocument=identity(s.binding)===identity(review.binding);
+      const changedReview=reviewFingerprint(current)!==review.fingerprint;
+      if(error||!sameDocument||!current?.verified||changedReview||!app&&capacity(s)!==reviewCapacity){
+        const observedAt=now(),preClickRefusal=app&&!error&&sameDocument&&current?.verified===true&&changedReview
+          &&identity(current.binding)===identity(review.binding)
+          &&observedAt>=permit.issuedAt&&observedAt<permit.expiresAt
+          ?{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId,generation:executionGeneration,observedAt}:null;
+        abandonReview(error||'review_changed');
+        // Return proof only to the command that verified the changed review before a click.
+        return preClickRefusal?{...status(),preClickRefusal}:status();
       }
       submitted.add(reviewId);suspended=null;state={kind:'SUBMITTING',reason:null,review};
       let receiptDiagnostic;

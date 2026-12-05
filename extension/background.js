@@ -267,7 +267,8 @@ async function prepareOwnedWorkflow(attempt,valid){
     return {status:'app_entry_blocked',reason};}
 }
 async function ownPrivateResponse(value,record){
-  let result=value||{},book;
+  const {preClickRefusal,...payload}=value||{};
+  let result=payload,book,reviewChangedBeforeClick=false;
   if(record.ownReadTargets){
     const b=result.snapshot?.binding,rows=Array.isArray(result.ownedReads)?result.ownedReads:[];
     const matched=b?.tabId===record.tabId&&b.collectorCommandId===record.collectorCommandId
@@ -293,10 +294,21 @@ async function ownPrivateResponse(value,record){
   if(record.ownPermit){
     const native=result.order?.nativeOutcome,review=record.ownReview,permit=record.ownPermit;
     const currentBinding={documentId:permit.binding.documentId,collectorCommandId:permit.binding.collectorCommandId,generation:permit.binding.generation};
+    const receivedAt=Date.now(),binding=result.snapshot?.binding;
+    reviewChangedBeforeClick=!!preClickRefusal&&native===undefined&&result.order?.kind==='PAUSED'&&result.order.reason==='review_changed'
+      &&record.event==='COMMIT'&&record.dispatched===true&&!record.terminal
+      &&preClickRefusal.attemptId===permit.attemptId&&preClickRefusal.submitRequestId===permit.submitRequestId
+      &&preClickRefusal.reviewId===permit.reviewId&&preClickRefusal.generation===currentBinding.generation
+      &&['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].every(key=>binding?.[key]===permit.binding[key])
+      &&Number.isSafeInteger(preClickRefusal.observedAt)&&preClickRefusal.observedAt>=record.ownStartedAt
+      &&receivedAt>=preClickRefusal.observedAt&&receivedAt<permit.expiresAt;
     let outcome={kind:'unknown'};
     if(native?.clicked===false&&Number.isFinite(native.observedAt)&&Number.isFinite(native.receivedAt))outcome={kind:'no-click',permit,
       proof:{kind:'affirmed-no-click',clicked:false,dispatched:record.dispatched===true,accountScope:record.ownPool,
         contractFingerprint:review.binding.contractFingerprint,reviewFingerprint:review.fingerprint,observedAt:native.observedAt,receivedAt:native.receivedAt}};
+    if(reviewChangedBeforeClick)outcome={kind:'no-click',permit,
+      proof:{kind:'affirmed-no-click',clicked:false,dispatched:true,accountScope:record.ownPool,
+        contractFingerprint:review.binding.contractFingerprint,reviewFingerprint:review.fingerprint,observedAt:preClickRefusal.observedAt,receivedAt}};
     const r=native?.receipt;
     if(native?.clicked===true&&r&&r.side===review.side&&r.quantity===review.quantity&&r.limitCents===review.limitCents)outcome={kind:'receipt',permit,currentBinding,
       receipt:{attemptId:permit.attemptId,brokerOrderId:r.brokerOrderId,accountScope:record.ownPool,contractFingerprint:review.binding.contractFingerprint,
@@ -314,8 +326,9 @@ async function ownPrivateResponse(value,record){
     const items=book.currentRound?.ownOrders?.items||[],matched=record.ownPermit?items.filter(item=>item.id===value?.order?.nativeOutcome?.receipt?.brokerOrderId):items;
     if(matched.length===1&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(matched[0].status))
       result={...result,order:{kind:matched[0].status,reason:null,review:record.ownReview||result.order?.review,result:matched[0],scope:'app-owned-entry'}};
-    else if(record.ownPermit&&book.state==='ready'&&value?.order?.nativeOutcome?.clicked===false)
-      result={...result,order:{kind:'PAUSED',reason:'submission_not_started',review:record.ownReview,noClickConfirmed:true,scope:'app-owned-entry'}};
+    else if(record.ownPermit&&book.state==='ready'&&(reviewChangedBeforeClick||value?.order?.nativeOutcome?.clicked===false))
+      result={...result,order:{kind:'PAUSED',reason:reviewChangedBeforeClick?'review_changed':'submission_not_started',
+        review:record.ownReview,noClickConfirmed:true,scope:'app-owned-entry'}};
     else if(book.state==='ready'&&book.readTargets?.some(target=>target.reviewFingerprint===result.order?.review?.fingerprint
       &&target.roundKey!==book.currentRound?.roundKey&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state)))
       result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};

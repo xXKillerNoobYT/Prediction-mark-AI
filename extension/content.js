@@ -568,7 +568,8 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
           if(event==='PREPARE')await orderController.prepare(message.proposal,liveTabId);
           else if(event==='PREPARE_CANCEL')await orderController.prepareCancel(message.orderId,liveTabId);
           else {
-            const {receiptDiagnostic}=await orderController.submit(message.reviewId,liveTabId,message.ownPermit||null,message.commandId);
+            const {receiptDiagnostic,preClickRefusal}=await orderController.submit(message.reviewId,liveTabId,message.ownPermit||null,message.commandId);
+            if(preClickRefusal)return {...privateReply(),preClickRefusal};
             if(receiptDiagnostic)return {...privateReply(),receiptDiagnostic};
           }
           return privateReply();
