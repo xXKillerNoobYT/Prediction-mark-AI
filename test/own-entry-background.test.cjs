@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',reviewChange,refusalTransform=value=>value}={}){
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -88,6 +88,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
         const body=JSON.parse(options.body);
         assert.deepEqual(body,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
           contractFingerprint:binding.contractFingerprint,eventId:evidence.eventId,instrumentId:evidence.instrumentId,symbol:evidence.symbol,priorOrderMarkets:[priorMarket]});
+        if(priorAckFailures>0){priorAckFailures--;return new Response('{}',{status:409});}
         const reply={ready:true,state:'healthy',reasons:[],incidentId:null,observerGeneration:priorAckGeneration};
         if(priorAckGeneration===body.observerGeneration)provider.safety=reply;
         return new Response(JSON.stringify(reply));
@@ -100,7 +101,7 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
       if(url.endsWith('/provider/control')||url.endsWith('/safety/issue')){
         if(realWorkflow&&url.endsWith('/provider/control')){
           const control=JSON.parse(options.body);
-          if(control.action==='stop')Object.assign(provider,{running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
+          if(control.action==='stop')Object.assign(provider,{purpose:undefined,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
           if(control.action==='start'&&control.purpose===undefined){
             if(resumeSafety)provider.safety=resumeSafety(control.acknowledgedIncidentId,control.manualPublicFeedResume);
@@ -307,16 +308,16 @@ test('Stop and changed collector ownership during durable writes prevent dispatc
 });
 const journalState=f=>({appOwnedEntryJournal:structuredClone(f.state.appOwnedEntryJournal),appOwnedEntryEnrollment:structuredClone(f.state.appOwnedEntryEnrollment)});
 
-async function pastUnknown(marketAt){
+async function pastUnknown(marketAt,side='NO'){
   const old=fixture({lostReply:true,marketAt});await old.ready();
-  old.provider.lastForecast.probabilityYes=.1;old.provider.lastForecast.modelAction='NO';
-  const reviewId=await old.prepare({side:'NO'});
+  if(side==='NO')Object.assign(old.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  const reviewId=await old.prepare({side});
   assert.equal((await old.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'UNKNOWN');
   await old.call({type:'WORKFLOW_STOP'});await new Promise(setImmediate);
   const journal=old.state.appOwnedEntryJournal;
   assert.equal(journal.ledger.attempts[0].state,'UNKNOWN');
   assert.notEqual(journal.ledger.runs[0].closedAt,null);
-  return {initialState:{...journalState(old),manualRatingsOrderHold:true},
+  return {initialState:{...journalState(old),manualRatingsOrderHold:true},priorReview:old.controller.status().review,
     priorMarket:{roundKey:old.state.observation.roundKey,...old.state.observation.window}};
 }
 
@@ -324,6 +325,82 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
+test('Manual Stop acknowledges only a verified historical app review and keeps its reservation',async()=>{
+  const saved=await pastUnknown(T,'YES'),original=structuredClone(saved.initialState.appOwnedEntryJournal);
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true};
+  for(const [name,offset,feed,patch,acknowledged] of [
+    ['historical review',900000,true,{},true],
+    ['same market',0,true,{},false],
+    ['foreign review',900000,true,{review:{...saved.priorReview,fingerprint:'foreign-review'}},false],
+    ['missing review',900000,true,{review:undefined},false],
+    ['unproved market',900000,'dom-only',{},false],
+    ['submitting',900000,true,{kind:'SUBMITTING'},false]
+  ]){
+    const pauseOrder={kind:'UNKNOWN',reason:'user_pause',paused:true,review:saved.priorReview};
+    const f=fixture({...saved,feed,realWorkflow:true,offset,pauseOrder});stoppedPriorRun(f);
+    const research=await f.call(start);
+    assert.equal(research.state,'running',name);assert.equal(research.purpose,'ratings_only',name);
+    Object.assign(pauseOrder,patch);
+    await f.capture();
+    const stopped=await f.call({type:'WORKFLOW_STOP'});
+    assert.equal(stopped.stopPending,!acknowledged,name);
+    assert.equal(stopped.state,acknowledged?'stopped':'paused',name);
+    assert.equal(f.provider.running,false,name);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original.ledger.attempts,name);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,original.contexts,name);
+    assert.equal(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,original.ledger.attempts[0].reservedCents,name);
+    assert.equal(f.clicks(),0,name);
+    if(!acknowledged)continue;
+    Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+    const started=await f.call(start);
+    assert.equal(started.mode,'manual');assert.equal(started.state,'running',JSON.stringify(started));
+    assert.equal(started.purpose,undefined);assert.equal(started.automatic.state,'disarmed');
+    const reviewId=await f.prepare({side:'NO'});
+    const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(result.order.kind,'FILLED');assert.equal(result.order.result.side,'NO');
+    assert.equal(f.clicks(),1);assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts[0],original.ledger.attempts[0]);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts[0],original.contexts[0]);
+    assert.equal(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,original.ledger.attempts[0].reservedCents);
+  }
+});
+
+test('Manual Stop requires historical review proof before the original PAUSE expiry',async()=>{
+  const saved=await pastUnknown(T,'YES'),original=saved.initialState.appOwnedEntryJournal;
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true};
+  for(const [proofDelay,acknowledged] of [[1999,true],[2000,false]]){
+    let stopping=false,delayJournalRead=false,appliedDelay=false;
+    const f=fixture({...saved,feed:true,realWorkflow:true,offset:900000,
+      pauseOrder:{kind:'UNKNOWN',reason:'user_pause',paused:true,review:saved.priorReview},
+      pauseHook:()=>{if(stopping&&!appliedDelay)delayJournalRead=true;},
+      beforeJournalRead:async()=>{
+        if(!delayJournalRead)return;
+        delayJournalRead=false;appliedDelay=true;f.advance(proofDelay);
+      }});
+    stoppedPriorRun(f);
+    const research=await f.call(start);
+    assert.equal(research.state,'running');assert.equal(research.purpose,'ratings_only');
+    await f.capture();
+    stopping=true;
+    const stopped=await f.call({type:'WORKFLOW_STOP'});
+    assert.equal(appliedDelay,true,'the clock advanced during the post-PAUSE journal read');
+    assert.equal(stopped.stopPending,!acknowledged,`proof after ${proofDelay} ms`);
+    assert.equal(stopped.state,acknowledged?'stopped':'paused');
+    assert.equal(f.provider.running,false);assert.equal(f.clicks(),0);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original.ledger.attempts);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,original.contexts);
+  }
+});
+
+test('an explicit Manual Start rechecks a transient later-market receipt hold before ratings-only',async()=>{
+  const saved=await pastUnknown(T),f=fixture({...saved,feed:true,realWorkflow:true,offset:900000,priorAckFailures:1});
+  stoppedPriorRun(f);await f.capture();
+  const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(started.state,'running',JSON.stringify(started));assert.equal(started.purpose,undefined);
+  assert.equal(started.automatic.state,'disarmed');assert.equal(f.clicks(),0);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,saved.initialState.appOwnedEntryJournal.ledger.attempts);
+  assert.equal(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,saved.initialState.appOwnedEntryJournal.ledger.attempts[0].reservedCents);
+});
+
 for(const archiveFault of [false,true])test('a later-market Manual Start rechecks a recovered public incident after journal persistence (archive fault: '+archiveFault+')',async()=>{
   const marketAt=T+900000,saved=await pastUnknown(T);
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
