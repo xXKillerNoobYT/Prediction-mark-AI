@@ -1393,7 +1393,14 @@ if (globalThis.chrome?.storage) {
     if(binding&&binding===receiptDisplayBinding(privateSnapshot?.binding))executionAttempt.receiptDisplay={binding};
     manualStatus={...manualStatus,kind:'SUBMITTING'};render();
   }
+  function pendingNativeOrderNotice(value){
+    return value?.snapshot==null&&value?.status?.kind==='PAUSED'&&value.status.reason==='native_order_pending';
+  }
   function acceptPrivate(value,fromCommit=false){
+    if(!fromCommit&&pendingNativeOrderNotice(value)){
+      privateStatus=value.status;
+      return;
+    }
     if(value?.snapshot){privateSnapshot=value.snapshot;acceptExecutionBook(value.executionBook||null);}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
@@ -1461,6 +1468,7 @@ if (globalThis.chrome?.storage) {
     try{
       await privateRequest('PAUSE');if(!privateOperationCurrent(mutation))return;
       const value=await privateRequest('READ');if(!privateOperationCurrent(mutation))return;
+      if(pendingNativeOrderNotice(value)){privateSnapshot=null;acceptPrivate(value);return;}
       const unverified=!value?.snapshot||value.status?.kind==='UNKNOWN'||['UNKNOWN','SUBMITTING'].includes(value.order?.kind);
       privateSnapshot=unverified?null:value.snapshot;acceptPrivate(unverified?{...value,snapshot:null}:value);
       if(unverified){if(!['UNKNOWN','SUBMITTING'].includes(manualStatus.kind))manualStatus={kind:'UNKNOWN',reason:'private_read_unverified'};return;}

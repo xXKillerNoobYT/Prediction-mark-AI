@@ -247,7 +247,8 @@ test('a delayed pre-submit READ cannot restore a review while its submission is 
   releaseRead(clone(prepared));const stale=await reading;
   assert.equal(stale.order.kind,'SUBMITTING','the late reply must return the active reservation instead of its obsolete review');
   assert.equal(stale.order.review.id,reviewId);
-  assert.equal(stale.status.reason,'private_read_unavailable');
+  assert.equal(stale.status.kind,'PAUSED');
+  assert.equal(stale.status.reason,'native_order_pending');
   assert.equal(stale.snapshot,undefined);
   const duplicate=f.invoke('COMMIT',{reviewId});await new Promise(resolve=>setImmediate(resolve));
   const count=f.forwarded.filter(message=>message.event==='COMMIT').length;

@@ -1298,7 +1298,7 @@ function requestPrivate(message,manualUi=false,onPauseFailure){
       const current=privateRounds.get(record.originalObservation?.roundKey);
       // Keep the current reservation visible without returning or retaining the stale native snapshot.
       return current?.commandId>record.commandId&&current.order?.kind==='SUBMITTING'
-        ?{...unavailable,order:current.order}:unavailable;
+        ?{status:{kind:'PAUSED',reason:'native_order_pending'},order:current.order}:unavailable;
     };
     const publish=value=>{endManualRouting?.();privateRequests.delete(record);reply(value);};
     async function cancel(pauseFailure){

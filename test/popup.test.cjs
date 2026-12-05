@@ -2874,6 +2874,25 @@ test('incident repair requires explicit Resume acknowledgement and cannot auto-r
 });
 
 
+test('a reservation read from another view cannot replace or report this view\'s submission',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitOutcome:{kind:'FILLED',reason:'own_fill'}};
+  const f=await harness(options);await f.click('checkTicket');await f.click('yesSelectBUY');await f.flush();
+  const orderStatus=()=>f.elements.get('manualOrderStatus').textContent;
+  const reports=()=>f.providerRequests.filter(r=>r.url.endsWith('/safety/issue')).map(r=>r.body.active);
+  const filled=orderStatus();assert.match(filled,/FILLED/);assert.deepEqual(reports(),[false]);
+  for(const order of [{kind:'SUBMITTING'},null]){
+    options.readReply={status:{kind:'PAUSED',reason:'native_order_pending'},...(order?{order}:{})};
+    await f.click('checkTicket');await f.flush();
+    assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED · native order pending/);
+    assert.deepEqual(reports(),[false],'a read-only reservation cannot publish an execution incident');
+    assert.equal(orderStatus(),filled);
+  }
+  await f.click('yesSelectBUY');await f.flush();
+  assert.deepEqual(reports(),[false]);assert.equal(orderStatus(),filled);
+  assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+});
+
 test('only actual uncertain submission reports an execution incident; unreadable initial position does not',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitOutcome:{kind:'UNKNOWN',reason:'submission_response_lost'}});
