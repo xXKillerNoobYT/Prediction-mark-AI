@@ -117,6 +117,13 @@ async function ownBook(observation){
   return proof&&(priorMarketEntryRun!==run||book.activeRun?.runId!==run?.runId)
     ?ownExecution.readBook(binding):book;
 }
+const publicFeedReasons=new Set(['event_missing','event_stale','btc_missing','btc_stale','quotes_missing','quotes_stale',
+  'capture_unpaired','source_unverified','round_expired','transport_disconnected']);
+function canResumePublicFeed(mode,safety){
+  return mode==='manual'&&safety.state==='paused'&&safety.ready===false&&safety.resumeAvailable===true
+    &&safety.ratingsOnlyReady===false&&safety.persistence==='durable'&&typeof safety.incidentId==='string'&&safety.incidentId.length>0
+    &&Array.isArray(safety.reasons)&&safety.reasons.length>0&&safety.reasons.every(reason=>publicFeedReasons.has(reason));
+}
 async function authorizePriorMarketStart(attempt,book,current){
   if(!attempt.message.requireStopped||[...privateRequests].some(record=>financialCommand(record.event))
     ||['armed','submitting'].includes(autoSession?.status().state))return null;
@@ -128,7 +135,8 @@ async function authorizePriorMarketStart(attempt,book,current){
   const provider=await workflowProvider();
   if(!current()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
-  if(provider.safety.ready!==true){
+  // Ordinary Manual Start acknowledges a recovered public incident through provider control.
+  if(provider.safety.ready!==true&&!canResumePublicFeed(attempt.message.mode,provider.safety)){
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId)return null;
     const authorized=await workflowPost('/safety/prior-order-start',{incidentId:provider.safety.incidentId,
       observerGeneration:provider.safety.observerGeneration,roundKey:proof.binding.roundKey,
