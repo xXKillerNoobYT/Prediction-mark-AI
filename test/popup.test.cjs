@@ -563,6 +563,52 @@ test('Manual ratings show both fresh public entry values with buying locked in t
   }
 });
 
+test('second-quarter Manual ratings refresh while the previous research entry read is pending',async()=>{
+  const fixture=candidateFixture('YES'),first=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const deadline=new Date(Date.parse(first.window.start)+5*900000).toISOString();
+  const ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
+  const safety=o=>({state:'paused',ready:false,ratingsOnlyReady:true,incidentId:ratingsBinding.ratingsIncidentId,
+    observerGeneration:'fixture',ratingsOnlyMarket:{roundKey:o.roundKey,start:o.window.start,end:o.window.end,boundary:false}});
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:5,remainingCycles:5,
+    deadline,stopPending:false,recoveryPending:false};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:5,deadline},safety:safety(first)};
+  const base={...fixture,proposals:true,workflowStatus,providerStatus};
+  const sidebarOptions={...base,panel:true},sidebar=await harness(sidebarOptions);
+  await sidebar.click('openCompact');
+  const compactOptions={...base,pageUrl:sidebar.windowCreates[0].url},compact=await harness(compactOptions);
+  const title='BTC 15 min · 6:45–7:00 PM EST',at='2026-11-14T23:45:01.000Z';
+  const about=first.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
+    .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If ');
+  const terms=Market.parseAbout(about,title,null),spot=spotObservation(at);
+  const next=PublicRecords.sanitizeObservation(pairedObservation({...first,title,terms,window:terms.window,observedAt:at,
+    pairs:first.pairs.map(pair=>({...pair,observedAt:at}))}));
+  const forecast={...fixture.providerStatus.lastForecast,roundKey:next.roundKey,contractFingerprint:PublicRecords.contractFingerprint(next),
+    inputObservation:{...next,spotContext:spot},inputFingerprint:PublicRecords.marketFingerprint(next,spot),
+    modelAction:'WAIT',inputAsOf:at,expiresAt:'2026-11-14T23:45:31.000Z'};
+  const values=view=>['yes','no'].map(side=>view.elements.get(side+'ActionStrength').textContent);
+  for(const [view,options] of [[sidebar,sidebarOptions],[compact,compactOptions]]){
+    view.render();await view.flush();
+    assert.deepEqual(values(view),['10','1']);
+    view.setNow(Date.parse(first.window.end)-500);
+    options.entryStatus={roundKey:first.roundKey,state:'filled',hold:true,origin:'user',researchRunning:true,asOf:first.observedAt};
+    const oldRead=deferred();options.entryGate=oldRead;view.render();await view.flush();
+    options.entryGate=null;
+    view.setNow(Date.parse(at));view.updateWorkflow({remainingCycles:4});
+    const binding={collectorCommandId:1,eventTabId:1,sourceUrl:next.sourceUrl,roundKey:next.roundKey};
+    await view.setStorage({observation:next,spot,observationBinding:binding});
+    assert.deepEqual(values(view),['—','—'],'the old forecast is invalid in the new market');
+    options.entryStatus={roundKey:next.roundKey,state:'none',hold:false,origin:'user',researchRunning:true,asOf:at};
+    view.updateProvider({safety:safety(next),lastForecast:forecast});view.render();await view.flush();
+    assert.deepEqual(values(view),['10','1'],'a fresh matching forecast is visible before the old read finishes');
+    oldRead.resolve();await view.flush();
+    assert.match(view.elements.get('entryGate').textContent,/none · hold false/,'the earlier reply cannot replace the new market acknowledgement');
+    for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+    await view.setStorage({observationBinding:{...binding,roundKey:first.roundKey}});
+    assert.deepEqual(values(view),['—','—'],'an unrelated collector binding still withholds both scores');
+    assertPassivePanel(view);
+  }
+});
+
 test('Manual ratings withdraw both scores when any known same-quarter exchange contract differs',async()=>{
   const fixture=candidateFixture('YES'),o=fixture.state.observation,current=PublicRecords.sanitizeObservation(o);
   const idA='22222222-2222-4222-8222-222222222222',idB='33333333-3333-4333-8333-333333333333';
