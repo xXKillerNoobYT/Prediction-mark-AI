@@ -49,6 +49,7 @@ const privateRounds=new Map();
 let ownEpoch=0;
 let pendingWorkflowStart=null;
 let priorMarketEntryRun=null;
+let manualContinuationRun=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
 const ratingsFenceKey='manualRatingsOrderHold';
 let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
@@ -56,6 +57,7 @@ const ratingsFenceBoot=chrome.storage.local.get(ratingsFenceKey).then(value=>{
   ratingsFence=value[ratingsFenceKey]!==undefined&&value[ratingsFenceKey]!==false;
 }).catch(()=>{ratingsFence=true;});
 const ratingsHold=()=>ratingsFence&&(!ordinaryRunAdmitted||workflow?.status().state!=='running');
+const manualPriorOrderScope=()=>manualContinuationRun!==null||priorMarketEntryRun?.mode==='manual';
 const financialCommand=event=>['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT'].includes(event);
 const ratingsLocked=()=>({status:{kind:'PAUSED',reason:'own_submission_unresolved'},order:{kind:'PAUSED',reason:'own_submission_unresolved'}});
 const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
@@ -71,11 +73,15 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
 function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
+  const heldRun=manualContinuationRun;
+  manualContinuationRun=null;
   priorMarketEntryRun=null;
   revokeSettlementAuthority();revokeOwnExecution();
   const previousRunAdmitted=ordinaryRunAdmitted;ordinaryRunAdmitted=false;
-  void ratingsFenceBoot.then(()=>{if(!ratingsFence||previousRunAdmitted)
-    return ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId}));}).catch(()=>{});
+  void ratingsFenceBoot.then(()=>{
+    if(heldRun)return ownExecution.stopRun({runId:heldRun});
+    if(!ratingsFence||previousRunAdmitted)return ownBook(null).then(book=>book.activeRun&&ownExecution.stopRun({runId:book.activeRun.runId}));
+  }).catch(()=>{});
 }
 async function collectorDependencyCurrent(collectorCommandId){
   const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
@@ -99,6 +105,11 @@ function entryMarketProof(state){
   }catch{return null;}
 }
 const samePublicContract=(a,b)=>!!a&&!!b&&['sourceUrl','eventId','instrumentId','symbol'].every(key=>a[key]===b[key]);
+const priorOrderStartProof=(proof,book,incidentId)=>({
+  incidentId,observerGeneration:proof.observation.acquisition.generation,roundKey:proof.binding.roundKey,
+  contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
+  symbol:proof.identity.symbol,priorOrderMarkets:book.priorOrderMarkets
+});
 async function priorRunEntryMarket(observation){
   const run=priorMarketEntryRun,status=workflow?.status();
   if(!run||!observation||!status||status.mode!==run.mode||status.stopPending
@@ -138,10 +149,7 @@ async function authorizePriorMarketStart(attempt,book,current){
   const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId)return null;
-    const authorized=await workflowPost('/safety/prior-order-start',{incidentId:provider.safety.incidentId,
-      observerGeneration:provider.safety.observerGeneration,roundKey:proof.binding.roundKey,
-      contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
-      symbol:proof.identity.symbol,priorOrderMarkets:scoped.priorOrderMarkets});
+    const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(proof,scoped,provider.safety.incidentId));
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
   }
@@ -213,6 +221,7 @@ function startPanelWorkflow(message){
       return workflow.stop('paused','source_or_safety_paused');
     if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
       &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
+      manualContinuationRun=null;
       if(ratingsFence)ordinaryRunAdmitted=true;
       attempt.provisionalRunId=null;
     }
@@ -405,7 +414,8 @@ function mutateResearchEntry(message){
     publishEntry(entryMutation?.roundKey||change.roundKey);return entryMutation===change?entryView(change.roundKey):revokedEntry(authority);
   });entryQueue=task;return task;
 }
-const automaticRequest=(event,proposal,extra={},onPauseFailure,onPauseDispatch)=>requestPrivate({type:'privateTicket',event,proposal,...extra,
+const automaticRequest=(event,proposal,extra={},onPauseFailure,onPauseDispatch)=>manualPriorOrderScope()&&financialCommand(event)
+  ?Promise.resolve(ratingsLocked()):requestPrivate({type:'privateTicket',event,proposal,...extra,
   commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure,onPauseDispatch);
 async function automaticUnavailable(reason,observation=null){
   const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
@@ -500,7 +510,8 @@ const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:
   }});
 function automaticStatus(){
   const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
-  return {...status,canArm:(!ratingsFence||ordinaryRunAdmitted)&&status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
+  return {...status,canArm:!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
+    &&status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
 let workflowCommandId=0;
 function workflowError(error){
@@ -539,17 +550,17 @@ async function historicalManualPause(order,route,valid){
   return current()&&!!latest&&proof.binding.contractFingerprint===latest.binding.contractFingerprint
     &&proof.observation.acquisition.generation===latest.observation.acquisition.generation&&samePublicContract(proof.identity,latest.identity);
 }
-async function pauseWorkflowActions(purpose,valid=()=>false){
+async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment){
   let pauseRoute,dispatch;
-  const recordDispatch=purpose==='manual_historical_stop'?route=>{dispatch=route;}:undefined;
+  const recordDispatch=purpose==='manual_historical_stop'||observeContainment?route=>{dispatch=route;}:undefined;
   const value=await automaticRequest('PAUSE',undefined,{},route=>{pauseRoute=route;},recordDispatch),status=value?.status,order=value?.order;
   const research=purpose==='ratings_only',unknown=order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause';
   const nativePaused=['OFF','PAUSED'].includes(status?.kind)&&status.reason==='user_pause'
     &&Number.isSafeInteger(status.generation)&&status.generation>=0;
   const remaining=dispatch?dispatch.expiresAt-Date.now():0;
-  const historicalPause=nativePaused&&unknown&&(priorMarketEntryRun
+  const historicalPause=nativePaused&&unknown&&(!observeContainment&&priorMarketEntryRun
     &&matchesOlderAppReview(await ownBook((await chrome.storage.local.get('observation')).observation),order)
-    ||purpose==='manual_historical_stop'&&remaining>0&&await messageDeadline(historicalManualPause(order,dispatch,valid),remaining).catch(()=>false)
+    ||remaining>0&&await messageDeadline(historicalManualPause(order,dispatch,valid),remaining).catch(()=>false)
       &&Date.now()>=dispatch.sentAt&&Date.now()<dispatch.expiresAt);
   // This acknowledges pausing native preparations, never cancellation of broker orders.
   if(research&&(!ratingsHold()||!order||[...privateRequests].some(record=>financialCommand(record.event)))
@@ -561,6 +572,8 @@ async function pauseWorkflowActions(purpose,valid=()=>false){
       ||!Number.isSafeInteger(status.generation)||status.generation<0?'invalid_pause_ack':'order_pause_unconfirmed';
     throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:code,pauseRoute});
   }
+  observeContainment?.(!!dispatch&&Date.now()>=dispatch.sentAt&&Date.now()<dispatch.expiresAt
+    &&(!!historicalPause||order.kind==='PAUSED'&&order.reason==='user_pause'));
   return true;
 }
 async function prepareManualContinuation(pause,successor,valid){
@@ -578,14 +591,45 @@ async function prepareManualContinuation(pause,successor,valid){
   if(!quiet()||!matches(market))return false;
   const bindingVersion=collectorBindingVersion,nav=tabNavigationVersions.get(before.eventTabId);
   const current=()=>quiet()&&collectorBindingVersion===bindingVersion&&tabNavigationVersions.get(before.eventTabId)===nav;
+  const successorProof=async()=>{
+    const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+    return current()&&matches(proof)&&proof.binding.contractFingerprint===market.binding.contractFingerprint
+      &&samePublicContract(market.identity,proof.identity)?proof:null;
+  };
+  manualContinuationRun=heldRun;
+  autoSession?.disarm('mode_changed');
   ratingsFence=true;ordinaryRunAdmitted=false;ratingsGeneration++;
   revokeSettlementAuthority();revokeOwnExecution();
   await chrome.storage.local.set({[ratingsFenceKey]:true});
   if(!current()||(await chrome.storage.local.get(ratingsFenceKey))[ratingsFenceKey]!==true||!current())return false;
-  if(await pauseWorkflowActions('ratings_only').catch(()=>false)!==true||!current())return false;
+  let contained=false;
+  if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;}).catch(()=>false)!==true||!current())return false;
   if(await ownExecution.heldManualRunForMarket(pause)!==heldRun||!current())return false;
-  const after=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  return current()&&matches(after)&&samePublicContract(market.identity,after.identity);
+  const after=await successorProof();
+  if(!after)return false;
+  if(!contained)return true;
+
+  const epoch=ownEpoch;
+  const scopedForRun=book=>book.state==='ready'&&book.activeRun?.runId===heldRun&&book.activeRun.mode==='manual'
+    &&book.priorMarketSubmissionHeld===true&&book.currentRound?.initialBuyBlockedReason===null
+    &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
+  const book=await ownExecution.readBook(after.binding,after);
+  if(!current()||epoch!==ownEpoch)return false;
+  if(!scopedForRun(book))return true;
+  if(!(await successorProof())||epoch!==ownEpoch)return false;
+  return {
+    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId),
+    async accept(){
+      const proof=await successorProof();
+      if(!proof||epoch!==ownEpoch)return false;
+      const latest=await ownExecution.readBook(proof.binding,proof);
+      if(!scopedForRun(latest)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision
+        ||!(await successorProof())||epoch!==ownEpoch)return false;
+      priorMarketEntryRun={runId:heldRun,mode:'manual'};
+      ordinaryRunAdmitted=true;
+      return true;
+    }
+  };
 }
 async function ensureWorkflowObservations(valid,bindDocuments=false){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
@@ -1313,7 +1357,7 @@ function connectObserver(){
       const priorRun=priorMarketEntryRun;
       if(priorRun?.mode==='auto'&&message.safety?.ready===true&&message.jevRunning===true
         &&!entryMarketProof(await chrome.storage.local.get(entryMarketKeys).catch(()=>({}))))return;
-      if(epoch===connectionEpoch&&message.safety?.ready===true&&message.jevRunning===true
+      if(epoch===connectionEpoch&&!manualPriorOrderScope()&&message.safety?.ready===true&&message.jevRunning===true
         &&(autoSession?.status().state==='armed'||autoSession?.status().recoveryPending))void autoSession.tick();
     });
   };
@@ -1606,7 +1650,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
       if(message.type==='AUTO_ARM'){
         await ratingsFenceBoot;
-        if(ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
+        if(manualPriorOrderScope()||ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
         revokeSettlementAuthority();await autoSession.arm(message.limits);
       }
       else if(!['armed','submitting'].includes(autoSession.status().state)

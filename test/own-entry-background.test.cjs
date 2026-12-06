@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value}={}){
+function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -94,13 +94,14 @@ function fixture({writeFault=false,lostReply=false,receiptDiagnostic,diagnosticD
         return new Response(JSON.stringify(reply));
       }
       if(url.endsWith('/entry'))return new Response(JSON.stringify({roundKey:observation.roundKey,state:'none',hold:false}));
-      if(url.endsWith('/provider/status'))return new Response(JSON.stringify(provider));
+      if(url.endsWith('/provider/status')){await beforeProviderStatus?.();return new Response(JSON.stringify(provider));}
       if(realWorkflow&&url.endsWith('/provider/settings')){Object.assign(provider.settings,JSON.parse(options.body));
-        provider.analysisSession.limit=provider.settings.roundLimit;provider.analysisSession.deadline=provider.settings.roundLimit?iso(Date.parse(terms.window.start)+provider.settings.roundLimit*900000):null;
+        provider.analysisSession.limit=provider.settings.roundLimit;provider.analysisSession.deadline=provider.settings.roundLimit?iso(Date.parse(provider.analysisSession.anchorStart)+provider.settings.roundLimit*900000):null;
         return new Response(JSON.stringify(provider));}
       if(url.endsWith('/provider/control')||url.endsWith('/safety/issue')){
         if(realWorkflow&&url.endsWith('/provider/control')){
           const control=JSON.parse(options.body);
+          if(control.action==='continue_manual_ratings'&&continueManual)return new Response(JSON.stringify(await continueManual(control,provider)));
           if(control.action==='stop')Object.assign(provider,{purpose:undefined,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
           if(control.action==='start'&&control.purpose===undefined){
@@ -401,6 +402,97 @@ test('an explicit Manual Start rechecks a transient later-market receipt hold be
   assert.equal(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,saved.initialState.appOwnedEntryJournal.ledger.attempts[0].reservedCents);
 });
 
+test('Manual rollover reads the same open ledger before enabling entry with an earlier receipt still held',async()=>{
+  const saved=await pastUnknown(T,'YES');
+  const old=saved.initialState.appOwnedEntryJournal,oldMarket=saved.priorMarket;
+  const marketAt=Date.parse(oldMarket.end)+1000;
+  for(const scenario of ['verified','deferred Auto arm','foreign native review','ledger revision changed','explicit Stop']){
+    const pauseOrder={kind:'PAUSED',reason:'user_pause'},mode='manual';
+    let f,stopTask,deferredArm,waitForArmStatus=false;
+    const armStarted=Promise.withResolvers(),armReady=Promise.withResolvers();
+    f=fixture({feed:true,realWorkflow:true,marketAt,pauseOrder,beforeProviderStatus:async()=>{
+      if(!waitForArmStatus)return;
+      waitForArmStatus=false;armStarted.resolve();await armReady.promise;
+    },continueManual(control,provider){
+      if(scenario==='foreign native review'){
+        assert.equal(control.priorOrderStart,undefined);
+        Object.assign(provider,{running:true,purpose:'ratings_only'});
+        return provider;
+      }
+      const proof=control.priorOrderStart,current=f.state.observation;
+      assert.equal(proof.incidentId,'held-rollover');assert.equal(proof.observerGeneration,'fixture');
+      assert.equal(proof.roundKey,current.roundKey);assert.equal(proof.instrumentId,current.exchangeContractId);
+      assert.deepEqual(proof.priorOrderMarkets,[oldMarket]);
+      if(scenario==='ledger revision changed')f.state.appOwnedEntryJournal.ledger.revision++;
+      if(scenario==='explicit Stop')stopTask=f.call({type:'WORKFLOW_STOP'});
+      if(stopTask)return stopTask.then(()=>provider);
+      Object.assign(provider,{running:true,purpose:null,safety:{state:'healthy',ready:true,incidentId:null,
+        observerGeneration:'fixture',observerInstanceId:'owned-worker'}});
+      return {...provider,manualEntryContinuation:control.successor};
+    }});
+    Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+    f.provider.analysisSession.anchorStart=oldMarket.start;
+    await f.capture();
+    await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+    assert.equal(started.state,'running',scenario);
+    const journal=f.state.appOwnedEntryJournal;
+    journal.ledger.createdAt=old.ledger.createdAt;
+    journal.ledger.runs[0].openedAt=old.ledger.runs[0].openedAt;
+    journal.ledger.attempts=[{...structuredClone(old.ledger.attempts[0]),runId:journal.ledger.runs[0].runId,accountScope:journal.ledger.accountScope}];
+    journal.contexts=structuredClone(old.contexts);
+    journal.contexts[0].attempt.accountScope=journal.ledger.accountScope;
+    assert.equal(OwnOrders.validate(journal.ledger),true);
+    if(scenario==='deferred Auto arm'){
+      waitForArmStatus=true;
+      deferredArm=f.call({type:'AUTO_ARM',limits});
+      await Promise.race([armStarted.promise,deferredArm.then(()=>assert.fail('Auto arm never reached its deferred read'))]);
+    }
+    const savedJournal=structuredClone(journal),current=f.state.observation;
+    const hold={state:'paused',ready:false,incidentId:'held-rollover',observerGeneration:'fixture',observerInstanceId:'owned-worker',ratingsOnlyReady:true,
+      reasons:['execution_uncertain'],ratingsOnlyMarket:{roundKey:current.roundKey,start:current.window.start,end:current.window.end,
+        exchangeContractId:current.exchangeContractId,capturedAt:current.acquisition.capturedAt,boundary:false}};
+    const marker={ratingsIncidentId:'held-rollover',observerGeneration:'fixture',observerInstanceId:'owned-worker',
+      roundKey:oldMarket.roundKey,windowStart:oldMarket.start,windowEnd:oldMarket.end,anchorStart:oldMarket.start,deadline:started.deadline,limit:5};
+    Object.assign(f.provider,{running:false,safety:hold,manualRatingsPause:marker});
+    Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:scenario==='foreign native review'?{...saved.priorReview,fingerprint:'foreign'}:saved.priorReview});
+    await f.capture();
+    const result=await f.call({type:'WORKFLOW_STATUS'});
+    const commands=f.publicRequests.filter(request=>request.url.endsWith('/provider/control')).map(request=>JSON.parse(request.body));
+    assert.equal(commands.filter(command=>command.action==='start').length,1,scenario);
+    assert.equal(commands.filter(command=>command.action==='continue_manual_ratings').length,1,`${scenario} ${JSON.stringify(result)}`);
+    assert.equal(f.publicRequests.some(request=>request.url.endsWith('/safety/prior-order-start')),false,scenario);
+    assert.equal(result.deadline,started.deadline,scenario);
+    assert.equal(result.remainingCycles,4,scenario);
+    if(scenario==='verified'||scenario==='deferred Auto arm'){
+      assert.equal(result.state,'running',scenario);
+      assert.equal(result.purpose,undefined);
+      const read=await f.call({type:'privateTicket',event:'READ'});
+      assert.equal(read.executionBook.state,'ready');
+      assert.equal(read.executionBook.priorMarketSubmissionHeld,true);
+      assert.equal(read.executionBook.activeRun.runId,savedJournal.ledger.runs[0].runId);
+      assert.equal(read.executionBook.budget.reservedCents,savedJournal.ledger.attempts[0].reservedCents);
+      if(deferredArm){
+        armReady.resolve();
+        assert.equal((await deferredArm).state,'disarmed');
+      }
+      Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+      assert.equal(typeof await f.prepare({side:'NO'}),'string');
+    }else if(scenario==='foreign native review'){
+      assert.equal(result.state,'running',scenario);
+      assert.equal(result.purpose,'ratings_only');
+    }else{
+      assert.notEqual(result.state,'running',scenario);
+      assert.equal(f.provider.running,false,scenario);
+      if(scenario==='explicit Stop')assert.notEqual(f.state.appOwnedEntryJournal.ledger.runs[0].closedAt,null);
+    }
+    assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false,scenario);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,savedJournal.ledger.attempts,scenario);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,savedJournal.contexts,scenario);
+    assert.equal(f.clicks(),0,scenario);
+  }
+});
+
 for(const archiveFault of [false,true])test('a later-market Manual Start rechecks a recovered public incident after journal persistence (archive fault: '+archiveFault+')',async()=>{
   const marketAt=T+900000,saved=await pastUnknown(T);
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
@@ -479,6 +571,7 @@ test('a deliberate funded Start admits a verified later BTC quarter after a rece
   assert.equal(oldContext.receipt,null);
   for(const mode of ['manual','auto'])for(const reviewFees of [2,44]){
     const f=fixture({...saved,feed:true,realWorkflow:true,marketAt,reviewFees});stoppedPriorRun(f);await f.capture();
+    if(mode==='auto')vm.runInContext("manualContinuationRun='completed-manual-run'",f.context);
     assert.equal(f.state.observation.acquisition.generation,'fixture');
     assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed');
     assert.equal(f.clicks(),0);

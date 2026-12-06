@@ -184,6 +184,68 @@ test('Stop during Manual continuation containment cannot dispatch a late provide
   assert.deepEqual(f.controls.map(body=>body.action),['start','stop']);
 });
 
+test('verified Manual entry continuation rechecks Buy at rollover without replacing the countdown or arming Auto',async()=>{
+  for(const outcome of ['matched','wrong successor','worker refusal']){
+    let accepts=0;
+    const proof={scope:'synthetic-prior-order-proof'};
+    const f=await continuationFixture(()=>({priorOrderStart:proof,accept:async()=>{accepts++;return outcome!=='worker refusal';}}));
+    const oldReview={...f.review(),id:'old-review'};
+    assert.equal(f.flow.reserve(oldReview,f.pause.windowEnd),null);
+    const original=f.flow.status();
+    f.makeReady();
+    f.continuationHook(()=>{
+      const {observerGeneration,observerInstanceId}=f.pause;
+      Object.assign(f.provider,{purpose:null,state:'running',manualEntryContinuation:outcome==='wrong successor'
+        ? {...f.successorIdentity,exchangeContractId:'foreign-instrument'} : f.successorIdentity,
+        safety:{state:'healthy',ready:true,incidentId:null,observerGeneration,observerInstanceId}});
+      delete f.provider.manualRatingsPause;
+    });
+    const result=await f.flow.refresh();
+    assert.deepEqual(f.controls[1],{action:'continue_manual_ratings',...f.pause,successor:f.successorIdentity,priorOrderStart:proof},outcome);
+    assert.equal(accepts,outcome==='wrong successor'?0:1,outcome);
+    assert.equal(f.events.includes('arm'),false,outcome);
+    const entry={action:'BUY',roundKey:f.successor.roundKey,quantity:1,limits:{recommendedCents:40}};
+    if(outcome==='matched'){
+      assert.equal(result.state,'running');assert.equal(result.purpose,undefined);
+      assert.equal(f.flow.check(entry),null);assert.equal(f.flow.check({...entry,roundKey:f.pause.roundKey}),'cycle_action_limit_reached');
+      assert.equal(result.remainingCycles,4);assert.equal(result.deadline,original.deadline);assert.equal(result.spentCents,original.spentCents);
+      assert.deepEqual(result.limits,original.limits);assert.equal(f.controls.some(v=>v.action==='start'&&v!==f.controls[0]),false);
+      const nextPause={...f.pause,ratingsIncidentId:'second-hold',roundKey:f.successor.roundKey,
+        windowStart:f.successor.start,windowEnd:f.successor.end};
+      f.advance(900000);
+      Object.assign(f.provider,{running:false,state:'safety_paused',manualRatingsPause:nextPause,
+        safety:{...f.provider.safety,state:'paused',ready:false,incidentId:nextPause.ratingsIncidentId,ratingsOnlyReady:true,
+          ratingsOnlyMarket:{roundKey:'third-quarter',start:nextPause.windowEnd,end:iso(BASE+2640000),
+            exchangeContractId:'third-instrument',capturedAt:nextPause.windowEnd,boundary:false}}});
+      f.continuationHook(()=>{
+        const {roundKey,start,end,exchangeContractId}=f.provider.safety.ratingsOnlyMarket;
+        f.provider.manualEntryContinuation={roundKey,start,end,exchangeContractId};
+        Object.assign(f.provider.safety,{state:'healthy',ready:true,incidentId:null});
+        f.provider.state='running';delete f.provider.manualRatingsPause;
+      });
+      const second=await f.flow.refresh();
+      assert.equal(second.state,'running');assert.equal(second.remainingCycles,3);assert.equal(second.deadline,original.deadline);
+      assert.equal(second.spentCents,original.spentCents);assert.equal(accepts,2);
+    }else{
+      assert.notEqual(result.state,'running',outcome);assert.notEqual(f.flow.check(entry),null,outcome);
+      assert.equal(f.controls.at(-1).action,'stop',outcome);
+    }
+  }
+});
+
+test('an explicit Manual Stop supersedes a late eligible continuation acknowledgement',async()=>{
+  let releases,acks=0;
+  const f=await continuationFixture(()=>({priorOrderStart:{scope:'synthetic'},accept:()=>{acks++;return true;}}));
+  f.makeReady();
+  f.continuationHook(()=>new Promise(resolve=>{releases=resolve;}));
+  const pending=f.flow.refresh();await new Promise(setImmediate);
+  assert.equal(typeof releases,'function');
+  assert.equal((await f.flow.stop()).reason,'user_stopped');
+  releases();assert.equal((await pending).reason,'user_stopped');
+  assert.equal(acks,0);assert.equal(f.events.includes('arm'),false);
+  assert.notEqual(f.flow.check({action:'BUY',roundKey:f.successor.roundKey,quantity:1}),null);
+});
+
 test('Manual continuation requires a deliberate start, an exact marker and fresh adjacent market proof',async()=>{
   for(const [name,options,change,shouldWait] of [
     ['not deliberately started',{requireStopped:false},()=>{},false],

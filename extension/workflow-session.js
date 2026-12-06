@@ -245,11 +245,14 @@
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
-    function continuationSessionMatches(provider,pause){
-      const session=provider?.analysisSession,safety=provider?.safety;
+    function continuationCountdownMatches(provider,pause){
+      const session=provider?.analysisSession;
       return session?.phase==='active'&&session.anchorStart===pause.anchorStart&&session.deadline===pause.deadline&&session.limit===pause.limit
-        &&safety?.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId
-        &&safety.observerGeneration===pause.observerGeneration&&safety.observerInstanceId===pause.observerInstanceId;
+        &&provider.safety?.observerGeneration===pause.observerGeneration&&provider.safety.observerInstanceId===pause.observerInstanceId;
+    }
+    function continuationSessionMatches(provider,pause){
+      const safety=provider?.safety;
+      return continuationCountdownMatches(provider,pause)&&safety.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId;
     }
     function originalManualPause(provider){
       const pause=provider?.manualRatingsPause;
@@ -282,12 +285,26 @@
       if(!valid())return null;
       scope.attempts++;scope.lastAttemptAt=attemptedAt;
       const successor={roundKey:market.roundKey,start:market.start,end:market.end,exchangeContractId:market.exchangeContractId};
-      try{if(await prepareManualContinuation({...pause},successor,valid)!==true||!valid())return null;}
+      let prepared;
+      try{prepared=await prepareManualContinuation({...pause},successor,valid);}
       catch{return null;}
+      if(!prepared||!valid())return null;
+      const entry=prepared!==true?prepared:null;
       let resumed;
-      try{resumed=await controlProvider({action:'continue_manual_ratings',...pause,successor});}
+      try{resumed=await controlProvider({action:'continue_manual_ratings',...pause,successor,...(entry?{priorOrderStart:entry.priorOrderStart}:{})});}
       catch{if(current())await stop('paused','source_or_safety_paused');return null;}
       if(!current())return null;
+      if(entry&&resumed?.running===true&&resumed.purpose===null){
+        const confirmed=resumed.manualEntryContinuation,safety=resumed.safety;
+        const keys=Object.keys(successor);
+        const admitted=valid()&&continuationCountdownMatches(resumed,pause)&&safety.state==='healthy'&&safety.ready===true
+          &&safety.incidentId===null&&confirmed&&typeof confirmed==='object'&&!Array.isArray(confirmed)&&Object.keys(confirmed).length===keys.length
+          &&keys.every(key=>confirmed[key]===successor[key])&&await Promise.resolve().then(()=>entry.accept()).catch(()=>false)===true;
+        if(!current())return null;
+        if(!admitted||!valid()){await stop('paused','source_or_safety_paused');return null;}
+        manualContinuation={observerGeneration:scope.observerGeneration,observerInstanceId:scope.observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
+        return resumed;
+      }
       const acceptedMarket=continuationMarket(resumed,pause,now());
       if(resumed?.running!==true||resumed.purpose!=='ratings_only'||!continuationSessionMatches(resumed,pause)
         ||!acceptedMarket||Object.keys(successor).some(key=>acceptedMarket[key]!==successor[key])){
