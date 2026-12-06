@@ -38,9 +38,6 @@ async function harness(options = {}) {
       removeAttribute(name){delete this.attributes[name];},
       click() { return this.handlers.click?.(); }});
   }
-  const ratingInput=elements.get('autoSessionRating');if(ratingInput){
-    ratingInput.labels=[{textContent:html.match(/<label for="autoSessionRating">([^<]+)<\/label>/)?.[1]}];
-    ratingInput.help={textContent:''};ratingInput.closest=()=>({querySelector:()=>ratingInput.help});}
   const budgetTable=elements.get('researchBudgetRows');if(budgetTable){budgetTable.children=[];
     budgetTable.appendChild=function(value){this.children.push(value);};budgetTable.replaceChildren=function(){this.children=[];};}
   const state = {eventTabId:1,collectorCommandId:1,collectorReadyCommandId:1,...options.state};
@@ -64,6 +61,7 @@ async function harness(options = {}) {
     blocked:entryPending||epoch!==entryEpoch||entry?.origin==='user'&&entry.hold===true,confirmed,entry});
   const changes = [];
   const listeners = [];
+  const delayedPreferenceChanges=[];
   const tabs = new Map();
   const created = [];
   const commands = [],diagnosticRequests=[],clockReads=[];
@@ -166,16 +164,22 @@ async function harness(options = {}) {
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k => [k, state[k]])); },
       async set(values) {
-        if(values.workflowPreferences&&options.workflowSaveGate)await options.workflowSaveGate.promise;
-        if(values.workflowPreferences&&options.failedWorkflowSave)throw Error('fixture preferences unavailable');
+        if(Object.hasOwn(values,'strengthThreshold')&&workflowStatus.state==='running'){
+          if(options.workflowBindingSaveGate)await options.workflowBindingSaveGate.promise;
+          if(options.failedWorkflowBindingSave)throw Error('fixture run threshold binding unavailable');
+        }
         if(values.workflowPreferences?.cycleLimit===1){
           if(options.delayCyclesStorage)await options.delayCyclesStorage.promise;
           if(options.failCyclesStorage)throw Error('fixture countdown storage unavailable');
         }
         changes.push(values);
         const change = {};
-        for (const [key, value] of Object.entries(values)) { change[key] = {newValue:value}; state[key] = value; }
-        for (const listener of listeners) listener(change, 'local');
+        for (const [key, value] of Object.entries(values)) { change[key] = {oldValue:state[key],newValue:value}; state[key] = value; }
+        if(options.delayWorkflowPreferenceNotifications&&change.workflowPreferences){
+          delayedPreferenceChanges.push({workflowPreferences:change.workflowPreferences});
+          delete change.workflowPreferences;
+        }
+        if(Object.keys(change).length)for(const listener of listeners)listener(change,'local');
       },
       async remove(keys) { for (const key of keys) delete state[key]; },
     }, onChanged:{addListener(listener) { listeners.push(listener); }}},
@@ -314,6 +318,9 @@ async function harness(options = {}) {
     focus(id){context.document.activeElement=elements.get(id);},blur(){context.document.activeElement=null;},
     edit(id,value,checkbox=false){elements.get(id)[checkbox?'checked':'value']=value;elements.get(id).handlers.input?.();},
     setStorage(value){return chrome.storage.local.set(value);},
+    deliverPreferenceChanges(){
+      for(const change of delayedPreferenceChanges.splice(0))for(const listener of listeners)listener(change,'local');
+    },
     cancelOrder(index=0){return elements.get('openOrderList').children[index].children.find(child=>child.tagName==='BUTTON').click();},
     click(id) { return elements.get(id).click(); }};
 }
@@ -1980,7 +1987,8 @@ test('Manual action threshold follows the active frozen limit instead of the leg
     await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'9');
     assert.equal(f.elements.get('yesSelectBUY').disabled,disabled);
     assert.match(f.elements.get('yesFillState').textContent,new RegExp(`9/10.*minimum ${active}/10`));
-    assert.equal(f.elements.get('autoSessionRating').value,active);
+    assert.equal(f.elements.get('manualSessionRating').value,active);
+    assert.equal(f.elements.get('autoSessionRating').value,saved);
   }
 });
 
@@ -2946,11 +2954,13 @@ test('a recovering run retains frozen limits and countdown without starting or p
     await f.click('checkTicket');
     assert.match(f.elements.get('workflowStatus').textContent,/Paused.*recovering data; resumes automatically/);
     assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');assert.equal(f.elements.get('workflowCycles').value,2);
-    assert.equal(f.elements.get('autoSessionRating').value,7);assert.equal(f.elements.get('autoSessionBudget').value,'2.00');
+    assert.equal(f.elements.get('manualSessionRating').value,mode==='manual'?7:5);
+    assert.equal(f.elements.get('autoSessionRating').value,mode==='auto'?7:5);
+    assert.equal(f.elements.get('autoSessionBudget').value,'2.00');
     assert.equal(f.elements.get('workflowStart').textContent,'Recovering…');assert.equal(f.elements.get('workflowStart').disabled,true);
     assert.equal(f.elements.get('workflowStop').disabled,false);assert.equal(f.elements.get('toggleJev').disabled,true);
     assert.match(f.elements.get('jevStatus').textContent,/Paused.*recovering/);assert.doesNotMatch(f.elements.get('recommendationTitle').textContent,/Stopped/);
-    for(const id of ['workflowManual','workflowAuto','workflowCycles','workflowUnlimited','workflowCountdown','autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','saveWorkflowLimits'])assert.equal(f.elements.get(id).disabled,true,id);
+    for(const id of ['workflowManual','workflowAuto','workflowCycles','workflowUnlimited','workflowCountdown','autoSessionBudget','autoSessionContracts','autoMaxPrice','manualSessionRating','autoSessionRating','autoRunningCost','saveWorkflowLimits'])assert.equal(f.elements.get(id).disabled,true,id);
     if(mode==='auto')assert.match(f.elements.get('automaticStatus').textContent,/PAUSED.*RECOVERING.*resumes automatically/);
     const before=f.changes.length;
     await f.click('workflowStart');await f.click('workflowAuto');await f.click('workflowManual');await f.click('workflowUnlimited');await f.click('saveWorkflowLimits');await f.click('settingsStartJev');
@@ -3424,12 +3434,119 @@ test('Apply Jev settings validates locally, reports next to the button and never
   assert.equal('roundLimit' in body,false);assert.equal(body.intervalSeconds,20);assert.equal(body.missingScanThreshold,3);
   assert.match(f.elements.get('providerSettingsStatus').textContent,/^Saved\./);
 });
-test('Live Sync and the run share one minimum strength threshold',async()=>{
+test('Live Sync follows the verified run or saved mode without a third threshold',async()=>{
   const f=await harness({settings:true,state:{liveSyncEnabled:true,strengthThreshold:9,workflowPreferences:{mode:'manual',cycleLimit:0,limits:{minRating:5}}}});
   await f.flush();assert.equal(f.state.strengthThreshold,5,'a stale separate Live Sync threshold is aligned to the run preference');
   assert.equal(f.elements.has('strengthThreshold'),false,'the duplicate threshold input is gone');
-  f.edit('autoSessionRating','6');await f.click('saveWorkflowLimits');assert.equal(f.state.strengthThreshold,6);
+  f.edit('manualSessionRating','6');await f.click('saveWorkflowLimits');assert.equal(f.state.strengthThreshold,6);
   await f.click('saveLiveSync');assert.match(f.elements.get('liveSyncSettingsStatus').textContent,/minimum entry EV score 6\/10/);
+  const active=await harness({settings:true,state:{liveSyncEnabled:true,strengthThreshold:9,
+    workflowPreferences:{mode:'auto',autoMinRating:10,limits:{minRating:6}}},
+    workflowStatus:{state:'running',mode:'manual',limits:{minRating:7}}});
+  await active.flush();
+  assert.equal(active.state.strengthThreshold,7);
+  assert.equal(active.elements.get('manualSessionRating').value,7);
+  assert.equal(active.elements.get('autoSessionRating').value,10);
+});
+
+test('legacy entry EV persists for both modes until Auto saves its own score',async()=>{
+  const state={workflowPreferences:{mode:'manual',limits:{minRating:8}}};
+  const f=await harness({settings:true,state});
+  assert.equal(f.elements.get('manualSessionRating').value,8);
+  assert.equal(f.elements.get('autoSessionRating').value,8);
+  f.edit('autoMaxPrice','75');await f.click('saveWorkflowLimits');
+  assert.equal(Object.hasOwn(f.state.workflowPreferences,'autoMinRating'),false);
+  f.edit('autoSessionRating','11');await f.click('saveWorkflowLimits');
+  assert.equal(Object.hasOwn(f.state.workflowPreferences,'autoMinRating'),false);
+  f.edit('autoSessionRating','9');await f.click('saveWorkflowLimits');
+  assert.equal(f.state.workflowPreferences.limits.minRating,8);
+  assert.equal(f.state.workflowPreferences.autoMinRating,9);
+  const reopened=await harness({panel:true,state:{workflowPreferences:structuredClone(f.state.workflowPreferences)}});
+  assert.equal(reopened.elements.get('manualSessionRating').value,8);
+  assert.equal(reopened.elements.get('autoSessionRating').value,9);
+  assert.equal(reopened.elements.get('autoMaxPrice').value,75);
+});
+
+test('an EV 8 Manual NO passes its saved 7 while confirmed Auto uses its own 9',async()=>{
+  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+  snapshot.binding.side='NO';
+  fixture.providerStatus.lastForecast.probabilityYes=.30;
+  fixture.state.workflowPreferences={mode:'manual',limits:{minRating:7},autoMinRating:9};
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{state:'stopped'}});
+  await f.click('workflowStart');
+  const manual=f.panelMessages.find(message=>message.type==='WORKFLOW_START');
+  assert.equal(manual.mode,'manual');assert.equal(manual.limits.minRating,7);
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('noActionStrength').textContent,'8');
+  assert.equal(f.elements.get('noSelectBUY').disabled,false);
+  await f.click('noSelectBUY');
+  const proposal=f.panelMessages.find(message=>message.event==='PREPARE').proposal;
+
+  await f.click('workflowStop');await f.click('workflowAuto');await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/minimum entry EV score 9\/10/);
+  assert.equal(f.panelMessages.filter(message=>message.type==='WORKFLOW_START').length,1);
+  await f.click('workflowStart');
+  const auto=f.panelMessages.filter(message=>message.type==='WORKFLOW_START').at(-1);
+  assert.equal(auto.mode,'auto');assert.equal(auto.limits.minRating,9);
+  assert.equal(f.state.workflowPreferences.limits.minRating,7);
+  const {publicEligible}=require('../extension/auto-policy.js');
+  assert.equal(publicEligible(proposal,manual.limits,fixture.now),true);
+  assert.equal(publicEligible(proposal,auto.limits,fixture.now),false);
+});
+
+test('a changed Auto score invalidates the displayed confirmation',async()=>{
+  const f=await harness({settings:true,state:{workflowPreferences:{mode:'auto',limits:{minRating:7},autoMinRating:9}}});
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/minimum entry EV score 9\/10/);
+  await f.setStorage({workflowPreferences:{...f.state.workflowPreferences,autoMinRating:8}});
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/minimum entry EV score 8\/10/);
+  assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'),false);
+  await f.click('workflowStart');
+  assert.equal(f.panelMessages.find(message=>message.type==='WORKFLOW_START').limits.minRating,8);
+});
+
+test('Auto confirmation compares persisted limits even before the storage notification arrives',async()=>{
+  const f=await harness({settings:true,delayWorkflowPreferenceNotifications:true,
+    state:{workflowPreferences:{mode:'auto',limits:{minRating:7},autoMinRating:8}}});
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/minimum entry EV score 8\/10/);
+  await f.setStorage({workflowPreferences:{...f.state.workflowPreferences,autoMinRating:9}});
+  assert.equal(f.elements.get('autoSessionRating').value,8);
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/Auto limits changed/);
+  assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'),false);
+  f.deliverPreferenceChanges();
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/minimum entry EV score 9\/10/);
+  await f.click('workflowStart');
+  assert.equal(f.panelMessages.find(message=>message.type==='WORKFLOW_START').limits.minRating,9);
+});
+
+test('a reported Auto score change invalidates confirmation even if the score changes back',async()=>{
+  const f=await harness({settings:true,delayWorkflowPreferenceNotifications:true,
+    state:{workflowPreferences:{mode:'auto',limits:{minRating:7},autoMinRating:8}}});
+  await f.click('workflowStart');
+  await f.setStorage({workflowPreferences:{...f.state.workflowPreferences,autoMinRating:9}});
+  await f.setStorage({workflowPreferences:{...f.state.workflowPreferences,autoMinRating:8}});
+  f.deliverPreferenceChanges();
+  assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
+  await f.click('workflowStart');
+  assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'),false);
+  assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+});
+
+test('a Manual header Start acknowledgement preserves newer Auto settings',async()=>{
+  const gate=deferred(),f=await harness({settings:true,workflowStartGate:gate,
+    state:{workflowPreferences:{mode:'manual',limits:{minRating:7},autoMinRating:8}}});
+  const starting=f.click('workflowStart');
+  await f.flush();
+  assert.equal(f.panelMessages.find(message=>message.type==='WORKFLOW_START').limits.minRating,7);
+  await f.setStorage({workflowPreferences:{...f.state.workflowPreferences,autoMinRating:9}});
+  gate.resolve();await starting;
+  assert.equal(f.state.workflowPreferences.autoMinRating,9);
+  assert.equal(f.state.strengthThreshold,7);
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
 });
 test('tabs follow the ARIA tabs pattern with arrow, Home and End keys',async()=>{
   const f=await harness({panel:true});
@@ -3548,10 +3665,14 @@ test('typed app-entry preflight rejection gives an actionable reason without acc
 });
 
 
-test('VR2 Settings relabels the linked threshold and accessible name as entry EV',async()=>{
-  const f=await harness({settings:true});const input=f.elements.get('autoSessionRating');
-  assert.equal(input.labels[0].textContent,'Minimum entry EV score');assert.equal(input.attributes['aria-label'],'Minimum entry EV score');
-  assert.match(input.help.textContent,/7 means at least 3¢ net per contract/);assert.match(input.help.textContent,/Jev strength is informational/);
+test('all settings views label both entry EV scores for their mode',async()=>{
+  for(const surface of [{},{panel:true},{settings:true}]){
+    const f=await harness(surface);
+    assert.match(f.html,/<label for="manualSessionRating">Manual minimum entry EV score<\/label>/);
+    assert.match(f.html,/<label for="autoSessionRating">Auto minimum entry EV score<\/label>/);
+    assert.match(f.html,/7 means at least 3¢ net per contract/);
+    assert.match(f.html,/Jev strength is informational/);
+  }
 });
 
 
@@ -3622,7 +3743,7 @@ test('P1 provider and workflow status alone cannot supersede local Stop intent',
 });
 
 test('P1 failed malformed pending and already-active Start acknowledgements preserve Stop intent',async()=>{
-  const cases=[{failedWorkflowStart:true},{failedWorkflowSave:true},{failedWorkflowStop:true},
+  const cases=[{failedWorkflowStart:true},{failedWorkflowBindingSave:true},{failedWorkflowStop:true},
     {workflowStartResult:{status:'companion_not_ready'}},{workflowStartResult:{mode:null}},{workflowStartResult:{mode:'auto'}},{workflowStartResult:{cycleLimit:1}},
     {workflowStartResult:{limits:{minRating:1}}},{workflowStartResult:{state:'starting'}},{workflowStartResult:{state:'paused'}},
     {workflowStartResult:{reason:'run_already_active'}},{workflowStartResult:{stopPending:true}},{workflowStartResult:{recoveryPending:true}},
@@ -3650,10 +3771,10 @@ test('P1 pending explicit Start does not supersede Stop before its acknowledged 
 });
 
 test('P1 new Stop or disconnect during either Start await wins over the late acknowledgement',async()=>{
-  for(const wait of ['acknowledgement','preferences'])for(const stop of ['workflowStop','settingsStopJev','disconnectJev']){
+  for(const wait of ['acknowledgement','threshold binding'])for(const stop of ['workflowStop','settingsStopJev','disconnectJev']){
     const fixture=candidateFixture('YES'),gate=deferred(),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
     const f=await harness(options);await f.click('toggleJev');
-    options[wait==='acknowledgement'?'workflowStartGate':'workflowSaveGate']=gate;
+    options[wait==='acknowledgement'?'workflowStartGate':'workflowBindingSaveGate']=gate;
     const starting=f.click('workflowStart');await f.flush();
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
     await f.click(stop);gate.resolve();await starting;
