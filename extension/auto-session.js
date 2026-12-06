@@ -26,7 +26,7 @@
     const actionAllowed=p=>policy==='managed'||policy==='buy_hold'&&p?.action==='BUY';
     const holding=s=>policy==='buy_hold'&&s?.position?.state==='held';
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
-    let recoveryPending=false,settlementWaiting=false;
+    let recoveryPending=false,settlementWaiting=false,ownedHold=null;
     // Retry pacing is per action class so entry misses never delay an exit.
     const retryAt={entry:0,close:0};
     const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
@@ -125,12 +125,12 @@
     function status(context){
       if(context)lastContext=context;
       const armContext=settlementWaitAllowed(lastContext)?{...lastContext,ready:true}:lastContext;
-      return {state,reason,recoveryPending,settlementWaiting,canArm:!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(armContext),
+      return {state,reason,recoveryPending,settlementWaiting,canArm:!ownedHold&&!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(armContext),
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null};
     }
     function stop(next,why){
       const active=state==='armed'||state==='submitting',code=reasonCode(why);
-      generation++;recoveryPending=false;settlementWaiting=false;state=next;reason=code;
+      generation++;ownedHold=null;recoveryPending=false;settlementWaiting=false;state=next;reason=code;
       if(active)Promise.resolve().then(()=>request('PAUSE',undefined,{reason:code})).catch(()=>{});
       const completedGeneration=generation;
       if(active&&next==='completed')Promise.resolve().then(()=>{
@@ -139,6 +139,26 @@
       return status();
     }
     function disarm(why='user_disarmed'){return stop('disarmed',why);}
+    function retainOwnedRollover(result,context,token){
+      const hold=result?.ownedRolloverHold,start=Date.parse(hold?.windowStart),end=Date.parse(hold?.windowEnd),at=now();
+      if(token!==generation||policy!=='buy_hold'||state!=='submitting'||!hold||result.order?.kind!=='UNKNOWN'
+        ||result.executionBook?.reason!=='own_submission_unresolved'||result.executionBook.currentRound?.roundKey!==context.roundKey
+        ||hold.roundKey!==context.roundKey||hold.roundKey!==session.roundKey||hold.windowEnd!==context.roundEnd
+        ||typeof hold.attemptId!=='string'||!hold.attemptId||typeof hold.runId!=='string'||!hold.runId
+        ||start%900000!==0||end-start!==900000||at<start||at>=end||end>=session.deadline||at<lastClock)return false;
+      uncertain(hold.roundKey);stop('paused','execution_uncertain');ownedHold=Object.freeze({...hold});return true;
+    }
+    function ownedRolloverHold(){
+      const at=now();
+      return ownedHold&&state==='paused'&&at>=lastClock&&at<session.deadline&&at<Date.parse(ownedHold.windowEnd)+120000?ownedHold:null;
+    }
+    function resumeOwnedRollover(hold,successor){
+      const start=Date.parse(successor?.start),end=Date.parse(successor?.end),at=now();
+      if(!hold||ownedRolloverHold()!==hold||busy||pending||hold.windowEnd!==successor?.start
+        ||end-start!==900000||at<start||at>=end||typeof successor.roundKey!=='string'||!successor.roundKey
+        ||successor.roundKey===hold.roundKey||typeof successor.exchangeContractId!=='string'||!successor.exchangeContractId)return false;
+      ownedHold=null;state='armed';reason=null;return true;
+    }
     function pauseRecovery(){
       if(state==='submitting'){uncertain(lastContext?.roundKey);return stop('paused','execution_uncertain');}
       if(state!=='armed'&&!recoveryPending)return status();
@@ -154,7 +174,7 @@
       return !privateProblem(c,{pendingReceipt:!!pending,review:c.privateReply?.order?.kind==='REVIEW_READY'});
     }
     async function arm(value){
-      if(recoveryPending||busy||state==='armed'||state==='submitting')return status();
+      if(ownedHold||recoveryPending||busy||state==='armed'||state==='submitting')return status();
       if(!policy){state='paused';reason='automatic_policy_invalid';return status();}
       if(!validLimits(value)){reason='limits_required';return status();}
       const requested=clone(value);
@@ -369,6 +389,7 @@
         const result=await request('COMMIT',frozen,{reviewId:r.id});
         progress.spentCents+=reserved;progress.reservedCents=0;
         // An attempted submission stays charged before its uncertain reply revokes authority.
+        if(retainOwnedRollover(result,c,token))return status();
         if(haltUncertainty(result,token,c.roundKey))return status();
         const kind=result?.order?.kind;
         if(!['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED','PENDING','PARTIALLY_FILLED','PAUSED'].includes(kind)){
@@ -397,7 +418,7 @@
       }
     }
     function tick(){if(busy)return busy;busy=run().finally(()=>{busy=null;});return busy;}
-    return {arm,disarm,tick,status,pauseRecovery};
+    return {arm,disarm,tick,status,pauseRecovery,ownedRolloverHold,resumeOwnedRollover};
   }
   const api={create,validLimits};if(typeof module!=='undefined')module.exports=api;root.AutoSession=api;
 })(globalThis);

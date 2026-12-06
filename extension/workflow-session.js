@@ -254,14 +254,15 @@
       const safety=provider?.safety;
       return continuationCountdownMatches(provider,pause)&&safety.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId;
     }
-    function originalManualPause(provider){
+    function originalManualPause(provider,autoHold){
       const pause=provider?.manualRatingsPause;
-      if(!manualContinuation||ratingsOnly||mode!=='manual'||stopIntent||deadline===null||provider?.running!==false
+      if(!manualContinuation||ratingsOnly||mode==='auto'&&!autoHold||stopIntent||deadline===null||provider?.running!==false
         ||provider.purpose==='ratings_only'||!pause||typeof pause!=='object'||Array.isArray(pause)||Object.keys(pause).length!==pauseFields.length
         ||!pauseFields.every(key=>Object.hasOwn(pause,key))||typeof pause.ratingsIncidentId!=='string'||!pause.ratingsIncidentId
         ||typeof pause.roundKey!=='string'||!pause.roundKey||pause.observerGeneration!==manualContinuation.observerGeneration
         ||pause.observerInstanceId!==manualContinuation.observerInstanceId||pause.anchorStart!==anchor||pause.deadline!==new Date(deadline).toISOString()
         ||pause.limit!==cycleLimit||!continuationSessionMatches(provider,pause)
+        ||autoHold&&(pause.roundKey!==autoHold.roundKey||pause.windowStart!==autoHold.windowStart||pause.windowEnd!==autoHold.windowEnd)
         ||manualContinuation.pause&&pauseFields.some(key=>manualContinuation.pause[key]!==pause[key]))return null;
       const start=Date.parse(pause.windowStart),end=Date.parse(pause.windowEnd),at=now();
       return Number.isFinite(start)&&start%quarterMs===0&&end===start+quarterMs&&pause.windowStart===new Date(start).toISOString()
@@ -274,39 +275,43 @@
         &&market.roundKey!==pause.roundKey&&start===Date.parse(pause.windowEnd)&&Date.parse(market.end)===start+quarterMs
         &&at>=start&&at<start+manualRolloverMs&&captured>=start&&at>=captured&&at-captured<5000?market:null;
     }
-    async function continueManualRatings(provider,pause,token){
+    async function continueManualRatings(provider,pause,token,autoHold){
       const scope=manualContinuation;scope.pause??={...pause};
       state='paused';reason='pending_next_cycle';recoveryPending=true;
       const attemptedAt=now(),market=continuationMarket(provider,pause,attemptedAt);
       if(!market||!providerOff(provider)||scope.attempts>=nativePausePolicy.attempts
         ||scope.lastAttemptAt!==null&&attemptedAt-scope.lastAttemptAt<nativePausePolicy.intervalMs)return null;
-      const current=()=>{expire();return token===generation&&scope===manualContinuation&&!stopIntent&&state==='paused'&&reason==='pending_next_cycle';};
+      const current=()=>{expire();return token===generation&&scope===manualContinuation&&!stopIntent&&state==='paused'&&reason==='pending_next_cycle'
+        &&(!autoHold||automatic.ownedRolloverHold?.()===autoHold);};
       const valid=()=>current()&&!!continuationMarket(provider,pause,now());
       if(!valid())return null;
       scope.attempts++;scope.lastAttemptAt=attemptedAt;
       const successor={roundKey:market.roundKey,start:market.start,end:market.end,exchangeContractId:market.exchangeContractId};
       let prepared;
-      try{prepared=await prepareManualContinuation({...pause},successor,valid);}
+      try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold);}
       catch{return null;}
-      if(!prepared||!valid())return null;
+      if(!prepared||autoHold&&prepared===true||!valid())return null;
       const entry=prepared!==true?prepared:null;
       let resumed;
-      try{resumed=await controlProvider({action:'continue_manual_ratings',...pause,successor,...(entry?{priorOrderStart:entry.priorOrderStart}:{})});}
+      try{resumed=await controlProvider({action:'continue_manual_ratings',...pause,successor,...(autoHold?{autoContinuation:true}:{}),
+        ...(entry?{priorOrderStart:entry.priorOrderStart}:{})});}
       catch{if(current())await stop('paused','source_or_safety_paused');return null;}
       if(!current())return null;
       if(entry&&resumed?.running===true&&resumed.purpose===null){
-        const confirmed=resumed.manualEntryContinuation,safety=resumed.safety;
+        const confirmed=autoHold?resumed.autoEntryContinuation:resumed.manualEntryContinuation,safety=resumed.safety;
         const keys=Object.keys(successor);
         const admitted=valid()&&continuationCountdownMatches(resumed,pause)&&safety.state==='healthy'&&safety.ready===true
           &&safety.incidentId===null&&confirmed&&typeof confirmed==='object'&&!Array.isArray(confirmed)&&Object.keys(confirmed).length===keys.length
           &&keys.every(key=>confirmed[key]===successor[key])&&await Promise.resolve().then(()=>entry.accept()).catch(()=>false)===true;
         if(!current())return null;
-        if(!admitted||!valid()){await stop('paused','source_or_safety_paused');return null;}
+        if(!admitted||!valid()||autoHold&&automatic.resumeOwnedRollover?.(autoHold,successor)!==true){
+          await stop('paused','source_or_safety_paused');return null;
+        }
         manualContinuation={observerGeneration:scope.observerGeneration,observerInstanceId:scope.observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
         return resumed;
       }
       const acceptedMarket=continuationMarket(resumed,pause,now());
-      if(resumed?.running!==true||resumed.purpose!=='ratings_only'||!continuationSessionMatches(resumed,pause)
+      if(autoHold||resumed?.running!==true||resumed.purpose!=='ratings_only'||!continuationSessionMatches(resumed,pause)
         ||!acceptedMarket||Object.keys(successor).some(key=>acceptedMarket[key]!==successor[key])){
         await stop('paused','session_changed');return null;
       }
@@ -327,7 +332,7 @@
       ratingsBinding=null;
       manualContinuation=null;
       inheritedRatings=false;
-      const allowContinuation=options.mode==='manual'&&!ratingsOnly&&!keepSession&&options.requireStopped===true&&options.cycleLimit>0;
+      const allowContinuation=!ratingsOnly&&!keepSession&&options.requireStopped===true&&options.cycleLimit>0;
       const record=activeDiagnostic=newDiagnostic('start');let stage='observations';
       const stageAt=value=>{stage=value;};
       const startStop=(why,code)=>{failDiagnostic(record,stage,code);return stop('paused',why,record);};
@@ -374,7 +379,7 @@
                 if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
-                  ...(allowContinuation?{manualContinuation:true}:{}),
+                  ...(allowContinuation?mode==='auto'?{autoContinuation:true}:{manualContinuation:true}:{}),
                   ...(manualPublicFeedResume===null?{}:{manualPublicFeedResume})});
                 if(!valid())return status();
               }else reason='startup_waiting_for_sources';
@@ -419,8 +424,10 @@
         if(stopIntent)return reconcileStop();
         const before=now();let provider=await readProvider();if(token!==generation)return status();
         if(now()<before){return stop('paused','clock_changed');}if(now()-before>=3000)throw Error('stale_status');
-        const pause=originalManualPause(provider);
-        if(pause){provider=await continueManualRatings(provider,pause,token);if(!provider)return status();}
+        const autoHold=mode==='auto'&&manualContinuation?automatic.ownedRolloverHold?.():null;
+        const pause=originalManualPause(provider,autoHold);
+        if(pause){provider=await continueManualRatings(provider,pause,token,autoHold);if(!provider)return status();}
+        else if(autoHold){state='paused';reason='pending_next_cycle';recoveryPending=true;return status();}
         if(!accept(provider))return status();
         if(ratingsOnly){
           recoveryPending=acquisitionWaiting;state=recoveryPending?'paused':'running';reason=recoveryPending?'source_recovery_wait':null;

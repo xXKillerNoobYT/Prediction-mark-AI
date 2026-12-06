@@ -102,7 +102,7 @@ test('workflow diagnostics attribute an Auto arm rejection to its own stage and 
   assert.equal(value.diagnostic.stage,'automatic_arm');assert.equal(value.diagnostic.code,'unavailable');assert.equal(value.stopPending,false);
   assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.controls.filter(v=>v.action==='stop').length,1);
 });
-function fixture({prepareManualContinuation}={}){
+function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollover}={}){
   let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null,continuationHook=null;const controls=[],events=[];
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
@@ -115,7 +115,8 @@ function fixture({prepareManualContinuation}={}){
     controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();
       if(body.action==='continue_manual_ratings'&&continuationHook)await continuationHook();
       if(body.action==='stop'&&stopHook)return stopHook();provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}return structuredClone(provider);},
-    automatic:{status:()=>({...auto}),arm:async()=>{events.push('arm');auto=armHook?await armHook():{state:'armed'};return auto;},
+    automatic:{status:()=>({...auto}),ownedRolloverHold,resumeOwnedRollover,
+      arm:async()=>{events.push('arm');auto=armHook?await armHook():{state:'armed'};return auto;},
       pauseRecovery:()=>{if(auto.state==='submitting'){auto={state:'paused',reason:'execution_uncertain',recoveryPending:false};}
         else if(auto.state==='armed'||auto.recoveryPending)auto={...auto,state:'paused',reason:'source_recovery_wait',recoveryPending:true};},
       disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
@@ -244,6 +245,57 @@ test('an explicit Manual Stop supersedes a late eligible continuation acknowledg
   releases();assert.equal((await pending).reason,'user_stopped');
   assert.equal(acks,0);assert.equal(f.events.includes('arm'),false);
   assert.notEqual(f.flow.check({action:'BUY',roundKey:f.successor.roundKey,quantity:1}),null);
+});
+
+test('Auto resumes the original armed run only after exact next-cycle proof and keeps its independent EV limit',async()=>{
+  for(const scenario of ['eligible','disarmed before reply','Manual acknowledgement']){
+    const start=iso(BASE-60000),end=iso(BASE+840000),third=iso(BASE+1740000);
+    const window={roundKey:'quarter',windowStart:start,windowEnd:end};
+    const originalHold={...window,attemptId:'attempt-auto-old',runId:'run-auto'};
+    let liveHold=null,finishes=0,resumes=0;
+    const proof={scope:'synthetic'};
+    const f=fixture({ownedRolloverHold:()=>liveHold,resumeOwnedRollover(held,next){
+      assert.equal(held,originalHold);assert.equal(next.start,end);assert.equal(next.roundKey,'next-quarter');
+      resumes++;liveHold=null;f.auto({state:'armed'});return true;
+    },prepareManualContinuation(pause,successor,valid,mode,hold){
+      assert.equal(pause.roundKey,window.roundKey);assert.equal(successor.start,end);
+      assert.equal(mode,'auto');assert.equal(hold,originalHold);assert.equal(valid(),true);
+      return {priorOrderStart:proof,accept:async()=>{finishes++;return true;}};
+    }});
+    const transport={observerGeneration:'original-pair',observerInstanceId:'worker-1'};
+    Object.assign(f.provider.safety,transport);
+    const original=await f.flow.start({mode:'auto',cycleLimit:5,limits:{...defaults,minRating:9},requireStopped:true});
+    assert.equal(original.state,'running');assert.equal(original.limits.minRating,9);
+    assert.deepEqual(f.controls[0],{action:'start',newSession:true,autoContinuation:true});
+    liveHold=originalHold;
+    f.auto({state:'paused',reason:'execution_uncertain'});
+    const awaitingProvider=await f.flow.refresh();
+    assert.equal(awaitingProvider.state,'paused',scenario);
+    assert.equal(awaitingProvider.recoveryPending,true,scenario);
+    assert.deepEqual(f.controls.map(v=>v.action),['start'],scenario);
+    f.advance(840000);
+    const pause={ratingsIncidentId:'own-submit-hold',...transport,...window,anchorStart:start,deadline:original.deadline,limit:5};
+    const next={roundKey:'next-quarter',start:end,end:third,exchangeContractId:'next-instrument'};
+    Object.assign(f.provider,{running:false,state:'safety_paused',manualRatingsPause:pause,
+      safety:{...transport,state:'paused',ready:false,ratingsOnlyReady:true,incidentId:pause.ratingsIncidentId,
+        ratingsOnlyMarket:{...next,capturedAt:end,boundary:false},reasons:['execution_uncertain']}});
+    f.continuationHook(()=>{
+      if(scenario==='disarmed before reply'){liveHold=null;f.auto({state:'disarmed'});}
+      const acknowledgement=scenario==='Manual acknowledgement'?'manualEntryContinuation':'autoEntryContinuation';
+      Object.assign(f.provider,{purpose:null,state:'running',[acknowledgement]:next,safety:{...transport,state:'healthy',ready:true,incidentId:null}});
+      delete f.provider.manualRatingsPause;
+    });
+    const result=await f.flow.refresh();
+    assert.equal(f.events.filter(v=>v==='arm').length,1,scenario);
+    if(scenario==='eligible'){
+      assert.equal(result.state,'running');assert.equal(result.automatic.state,'armed');
+      assert.deepEqual(result.limits,original.limits);assert.equal(result.deadline,original.deadline);
+      assert.equal(result.remainingCycles,4);assert.equal(finishes,1);assert.equal(resumes,1);
+      assert.deepEqual(f.controls[1],{action:'continue_manual_ratings',...pause,successor:next,priorOrderStart:proof,autoContinuation:true});
+    }else{
+      assert.notEqual(result.state,'running',scenario);assert.equal(finishes,0,scenario);assert.equal(resumes,0,scenario);
+    }
+  }
 });
 
 test('Manual continuation requires a deliberate start, an exact marker and fresh adjacent market proof',async()=>{
