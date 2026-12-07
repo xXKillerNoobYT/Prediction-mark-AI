@@ -1805,7 +1805,7 @@ test('real provider results reach the panel and resume after a blocked context w
   }finally{session.stop();}
 });
 
-test('real provider history survives data gaps without repopulating current cards or action authority',async()=>{
+test('real provider gaps keep only labeled prior scores and never restore action authority',async()=>{
   const {createHistory}=require('../companion/market-context.cjs');
   const {createProviderSession}=require('../companion/provider-session.cjs');
   const fixture=candidateFixture('YES'),history=createHistory();
@@ -1840,10 +1840,11 @@ test('real provider history survives data gaps without repopulating current card
       f.updatePrivate(privateFixture({now,state:{observation:current}}));
       f.updateProvider(session.status());f.render();await f.flush();
     };
-    const inactive=()=>{
+    const inactive=(lastScores=null)=>{
       assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
       for(const side of ['yes','no']){
-        assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
+        assert.equal(f.elements.get(side+'ActionStrength').textContent,lastScores?.[side]??'—');
+        if(lastScores)assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing/i);
         for(const field of ['Minimum','Recommended','Maximum'])assert.equal(f.elements.get(side+field).textContent,'—');
         for(const action of ['BUY','BUY_MORE','CLOSE'])assert.equal(f.elements.get(side+'Select'+action).disabled,true);
       }
@@ -1853,10 +1854,11 @@ test('real provider history survives data gaps without repopulating current card
     assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     const originalTargets=f.elements.get('yesHistoricalLimits').textContent;
+    const lastScores=Object.fromEntries(['yes','no'].map(side=>[side,f.elements.get(side+'ActionStrength').textContent]));
 
     safety={state:'syncing',ready:false,acquisitionGrace:true,reasons:['quotes_stale']};session.reconcileContext();
     advance(1000);safety={state:'healthy',ready:true,resumeAvailable:true};
-    assert.equal((await session.tick()).status,'not_due');await sync();inactive();
+    assert.equal((await session.tick()).status,'not_due');await sync();inactive(lastScores);
     assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for next forecast');
     assert.match(f.elements.get('signal').textContent,/waiting for next fresh forecast; previous result is historical only/);
     assert.match(f.elements.get('lastSuccess').textContent,/Last forecast 2026-11-14T23:34:00.*historical only/);
@@ -1866,12 +1868,12 @@ test('real provider history survives data gaps without repopulating current card
     assert.match(f.elements.get('forecastDetails').textContent,/Historical only.*pYES 0\.64/);
     assert.equal(calls,1);
 
-    blocked=true;assert.equal((await session.tick()).status,'context_unavailable');await sync();inactive();
+    blocked=true;assert.equal((await session.tick()).status,'context_unavailable');await sync();inactive(lastScores);
     assert.equal(f.elements.get('recommendationTitle').textContent,'Waiting for usable input');
     assert.ok(f.elements.get('lastSuccess').textContent.includes(original.inputAsOf));
-    blocked=false;assert.equal((await session.tick()).status,'not_due');await sync();inactive();
+    blocked=false;assert.equal((await session.tick()).status,'not_due');await sync();inactive(lastScores);
     assert.ok(f.elements.get('estimateState').textContent.includes(original.expiresAt));
-    advance(30000);await sync();inactive();
+    advance(30000);await sync();inactive(lastScores);
     assert.match(f.elements.get('estimateState').textContent,/expired/);
     assert.equal(session.status().lastSuccessfulForecast.expiresAt,original.expiresAt);
 
