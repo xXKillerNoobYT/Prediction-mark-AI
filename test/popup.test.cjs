@@ -3642,8 +3642,73 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   await f.setStorage({observation:{...fixture.state.observation,pairs:fixture.state.observation.pairs.map(p=>({...p,bid:p.side==='YES'?84:9,ask:p.side==='YES'?85:10}))}});
   assert.equal(f.elements.get('yesActionStrength').textContent,'3');assert.equal(f.elements.get('noActionStrength').textContent,'8');
   assert.equal(f.elements.get('noSelectBUY').disabled,false);assert.equal(JSON.stringify(fixture.providerStatus.lastForecast),original);
-  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('yesActionStrength').textContent,'—');
-  assert.equal(f.elements.get('noActionStrength').textContent,'—');assert.equal(f.elements.get('noSelectBUY').disabled,true);
+  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('yesActionStrength').textContent,'3');
+  assert.equal(f.elements.get('noActionStrength').textContent,'8');assert.equal(f.elements.get('noSelectBUY').disabled,true);
+  assert.match(f.elements.get('noActionName').textContent,/last rated/i);
+});
+test('entry cards keep the last rated YES and NO display through same-market refresh only',async()=>{
+  for(const boundary of ['Stop','rollover','age','changed forecast identity','legacy quote age','different owned run','remote Start']){
+    const fixture=candidateFixture('YES'),original=fixture.state.observation;
+    Object.assign(fixture.providerStatus.lastForecast,{modelAction:'WAIT',probabilityYes:.8});
+    Object.assign(original.pairs[0],{bid:59,ask:60});Object.assign(original.pairs[1],{bid:29,ask:30});
+    const snapshot=privateFixture(fixture),book=boundary==='different owned run'?ownedBookFixture(fixture,snapshot):null;
+    if(book)book.activeRun.runId='original-run';
+    const workflowStatus=boundary==='remote Start'?{diagnostic:{operation:'start',sequence:1}}:undefined;
+    const f=await harness({...fixture,panel:boundary!=='legacy quote age',proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus});
+    await f.click('checkTicket');
+    const scores=()=>['yes','no'].map(side=>f.elements.get(side+'ActionStrength').textContent);
+    assert.deepEqual(scores(),['10','1'],boundary);
+
+    f.setNow(fixture.now+1000);
+    if(['rollover','age','legacy quote age'].includes(boundary))await f.setStorage({observation:{...original,pairs:[]}});
+    else f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});
+    f.render();await f.flush();
+    assert.deepEqual(scores(),['10','1'],boundary);
+    for(const side of ['yes','no']){
+      assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing/i,boundary);
+      assert.match(f.elements.get(side+'StrengthGauge').attributes['aria-valuetext'],/last rated/i,boundary);
+      assert.equal(f.elements.get(side+'Recommended').textContent,'—',boundary);
+      assert.equal(f.elements.get(side+'SelectBUY').disabled,true,boundary);
+      await f.click(side+'SelectBUY');
+    }
+    assert.equal(f.panelMessages.some(message=>['PREPARE','COMMIT','UPDATE'].includes(message.event)),false,boundary);
+
+    if(boundary==='age'||boundary==='legacy quote age'){
+      f.setNow(fixture.now+59999);f.render();await f.flush();
+      assert.deepEqual(scores(),['10','1'],boundary);
+      f.setNow(fixture.now+60000);f.render();await f.flush();
+    }else if(boundary==='rollover'){
+      const at='2026-11-14T23:45:01.000Z',title='BTC 15 min · 6:45–7:00 PM EST';
+      const about=original.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
+        .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If ');
+      const terms=Market.parseAbout(about,title,null);
+      const next=PublicRecords.sanitizeObservation(pairedObservation({...original,title,terms,window:terms.window,observedAt:at,
+        pairs:original.pairs.map(pair=>({...pair,observedAt:at}))}));
+      f.setNow(Date.parse(at));
+      await f.setStorage({observation:next,spot:spotObservation(at),observationBinding:{collectorCommandId:f.state.collectorCommandId,
+        eventTabId:f.state.eventTabId,sourceUrl:next.sourceUrl,roundKey:next.roundKey}});
+      f.render();await f.flush();
+    }else if(boundary==='changed forecast identity'){
+      f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,contractFingerprint:'other-contract'},state:'running'});
+      f.render();await f.flush();
+    }else if(book){
+      book.activeRun.runId='successor-run';
+      await f.click('checkTicket');
+    }else if(boundary==='remote Start'){
+      f.updateWorkflow({diagnostic:{operation:'start',sequence:3}});f.render();await f.flush();f.render();await f.flush();
+    }else{
+      f.setNow(fixture.now+2000);
+      f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,probabilityYes:.2},state:'running'});
+      f.render();await f.flush();
+      assert.deepEqual(scores(),['1','10']);
+      assert.doesNotMatch(f.elements.get('noActionName').textContent,/last rated/i);
+      f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});f.render();await f.flush();
+      assert.deepEqual(scores(),['1','10']);
+      await f.click('workflowStop');
+    }
+    assert.deepEqual(scores(),['—','—'],boundary);
+    for(const side of ['yes','no'])assert.equal(f.elements.get(side+'SelectBUY').disabled,true,boundary);
+  }
 });
 test('VR2 startup blockers show safe concrete reasons and never promise automatic recovery for a stopped attempt',async()=>{
   for(const [code,phrase]of [['private_state_unverified','position and orders'],['execution_uncertain','uncertain'],['forecast_unavailable_or_changed','forecast'],['automatic_context_unavailable','transport'],['limits_required','limits'],

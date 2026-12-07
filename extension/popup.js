@@ -94,6 +94,8 @@ if (globalThis.chrome?.storage) {
   }
   let manualUiView=null,manualUiSequence=0,manualUiReport=null,manualUiAttempted=0,manualUiPublishing=false;
   let retainedPosition=null;
+  let entryRatingDisplay=null;
+  const entryRatingDisplayMs=60000;
   let executionAttempt=null,executionSafetyReported=null;
   const receiptDiagnosticText=new Map([
     ['review_still_visible','Original review stayed visible after the click.'],
@@ -456,6 +458,26 @@ if (globalThis.chrome?.storage) {
       runningCostEstimate:providerStatus?.runningCostEstimate,settlementFeeCents:providerStatus?.settings?.decisionCosts?.settlementFeeCents},Date.now());
     return {...model,sides:Object.fromEntries(Object.entries(model.sides).map(([side,values])=>[side,values.map(p=>['BUY','BUY_MORE'].includes(p.action)?{...p,entryAuthority}:p)]))};
   }
+  function entryRatingScope(at){
+    if(!currentMarketReady()||workflowStatus.state!=='running'&&!(workflowStatus.state==='paused'&&workflowStatus.recoveryPending===true)
+      ||workflowStatus.stopPending===true||workflowStopUnconfirmed||stopRequested||pendingJevAction
+      ||providerStatus?.running!==true||providerStatus.configured!==true||providerStatus.analysisSession?.phase==='completed'
+      ||[workflowStatus.deadline,providerStatus.analysisSession?.deadline].some(end=>end!=null&&at>=(typeof end==='number'?end:Date.parse(end))))return null;
+    let observation;
+    try{observation=PublicRecords.sanitizeObservation(state.observation);}catch{return null;}
+    if(!currentObservationBound(observation)||providerStatus.safety?.state==='paused'&&!ratingsRun(observation))return null;
+    const forecast=providerStatus.lastForecast,fingerprint=PublicRecords.contractFingerprint(observation);
+    const observedInstrument=observation.exchangeContractId,forecastInstrument=forecast?.inputObservation?.exchangeContractId;
+    if(forecast&&(forecast.roundKey!==observation.roundKey||(forecast.contractFingerprint||PublicRecords.contractFingerprint(forecast.inputObservation))!==fingerprint)
+      ||observedInstrument&&forecastInstrument&&observedInstrument!==forecastInstrument)return null;
+    const run=executionBook?.scope==='app-owned-entry'?executionBook.activeRun:null;
+    const diagnostic=workflowStatus.diagnostic;
+    return {key:JSON.stringify([state.eventTabId,state.collectorCommandId,fingerprint,workflowGeneration,workflowStatus.mode,workflowStatus.purpose,
+      workflowStatus.deadline,providerStatus.analysisSession?.anchorStart]),
+      instrumentId:observedInstrument||forecastInstrument||null,
+      runId:run?.closedAt===null&&typeof run.runId==='string'&&run.runId?run.runId:null,
+      startSequence:diagnostic?.operation==='start'&&Number.isSafeInteger(diagnostic.sequence)?diagnostic.sequence:null};
+  }
   function renderDecisionMath(){
     const math=providerStatus?.decisionMath,age=Date.now()-Date.parse(math?.asOf);
     let roundKey=null;try{roundKey=PublicRecords.sanitizeObservation(state.observation).roundKey;}catch{}
@@ -543,6 +565,12 @@ if (globalThis.chrome?.storage) {
   function renderActions(renderAt){
     const buy={YES:null,NO:null};
     const model=actionProposals();
+    const scope=entryRatingScope(renderAt);
+    if(!scope)entryRatingDisplay=null;
+    else if(entryRatingDisplay?.key!==scope.key||['instrumentId','runId','startSequence'].some(key=>scope[key]!=null
+      &&entryRatingDisplay[key]!=null&&scope[key]!==entryRatingDisplay[key]))
+      entryRatingDisplay={...scope,sides:{}};
+    else for(const key of ['instrumentId','runId','startSequence'])if(scope[key]!=null)entryRatingDisplay[key]=scope[key];
     setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. In Manual, choosing an eligible card fills and submits its verified limit order.`);
     setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
     const position=model?.position;
@@ -554,8 +582,14 @@ if (globalThis.chrome?.storage) {
       const prefix=side.toLowerCase(),options=model?.sides[side]||[];
       const action=selectedIntent?.side===side?selectedIntent.action:options.some(p=>p.action==='HOLD')?'HOLD':'BUY';
       const p=options.find(value=>value.action===action)||options[0];
-      renderStrengthGauge(prefix,p?.strength,p?.ratingLabel);
-      setText(prefix+'ActionName',p?.strength==null?'Current action estimate unavailable':`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
+      if(entryRatingDisplay&&workflowFresh()&&p?.action==='BUY'&&p.publicInputsReady===true&&p.quoteKind==='observed'
+        &&p.quoteStateVerified!==false&&validEntryRating(p.strength))entryRatingDisplay.sides[side]={score:p.strength,at:renderAt};
+      const last=entryRatingDisplay?.sides[side];
+      if(last&&(renderAt<last.at||renderAt-last.at>=entryRatingDisplayMs))delete entryRatingDisplay.sides[side];
+      const recent=action==='BUY'&&!validEntryRating(p?.strength)?entryRatingDisplay?.sides[side]:null;
+      renderStrengthGauge(prefix,recent?.score??p?.strength,recent?'Last rated entry EV; refreshing':p?.ratingLabel);
+      setText(prefix+'ActionName',recent?'Last rated · refreshing entry EV':p?.strength==null?'Current action estimate unavailable'
+        :`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
       if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
       const block=manualActionBlock(p);
@@ -1128,6 +1162,7 @@ if (globalThis.chrome?.storage) {
       ||value.recoveryPending!==undefined&&typeof value.recoveryPending!=='boolean'
       ||value.cycleLimit===0&&value.remainingCycles!==null||value.cycleLimit>0&&(!Number.isInteger(value.remainingCycles)||value.remainingCycles<0||value.remainingCycles>value.cycleLimit))throw Error('workflow_status_unverified');
     workflowStatus=value;workflowCheckedAt=Date.now();
+    if(value.stopPending===true||['stopped','starting','completed'].includes(value.state))entryRatingDisplay=null;
     if(value.stopPending===true)workflowStopUnconfirmed=true;
     else if(value.stopPending===false&&['stopped','paused','completed'].includes(value.state)&&value.recoveryPending!==true)workflowStopUnconfirmed=false;
     if(value.automatic)acceptAutomation(value.automatic);
@@ -1328,6 +1363,7 @@ if (globalThis.chrome?.storage) {
     const previousUnconfirmed=workflowStopUnconfirmed,providerToken=providerGeneration;
     const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;
     if(executionAttempt)delete executionAttempt.receiptDisplay;
+    if(entryRatingDisplay)renderActions(Date.now());
     renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
     const dependency=origin==='collector_dependency';
