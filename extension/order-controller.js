@@ -11,6 +11,10 @@
   function reviewFingerprint(r){
     return JSON.stringify([identity(r?.binding),r?.action,r?.side,r?.quantity,r?.limitCents,r?.feesCents,r?.timeInForce,r?.expiration,r?.orderId]);
   }
+  function ownedReviewTarget(book,review){
+    return typeof review?.id==='string'?book?.readTargets?.find(target=>target.reviewId===review.id
+      &&target.reviewFingerprint===review.fingerprint&&target.roundKey===review.binding?.roundKey):null;
+  }
   function reviewedEntryProblem(proposal,review){
     if(proposal?.action!=='BUY'||proposal.eligibilityScope!=='app-owned-entry')return null;
     const reserve=proposal.exitFeeReserveCents;
@@ -97,8 +101,8 @@
       return null;
     }
     async function prepare(p,tabId){
-      const book=readExecutionBook(),prior=book?.readTargets?.find(target=>target.reviewFingerprint===state.review?.fingerprint
-        &&target.roundKey===state.review?.binding?.roundKey&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state));
+      const book=readExecutionBook(),target=ownedReviewTarget(book,state.review);
+      const prior=target&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state);
       const oldBinding=state.review?.binding;
       const historical=state.kind==='UNKNOWN'&&book?.priorOwnedRounds?.some(row=>earlierAppAttempt(book,row,now())
         &&row.roundKey===oldBinding?.roundKey&&row.sourceUrl===oldBinding.sourceUrl
@@ -173,7 +177,7 @@
     function reconcile(tabId){
       const snapshot=adapter.readAccount(tabId);
       if(intent?.eligibilityScope==='app-owned-entry'&&state.review){
-        const book=readExecutionBook(),target=book?.readTargets?.find(item=>item.reviewFingerprint===state.review.fingerprint&&item.roundKey===state.review.binding.roundKey);
+        const book=readExecutionBook(),target=ownedReviewTarget(book,state.review);
         if(book?.scope==='app-owned-entry'&&Number.isFinite(book.validatedAt)&&now()>=book.validatedAt&&now()-book.validatedAt<5000
           &&target?.lastReceipt&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state))
           state={...state,kind:target.state,reason:null,result:{id:target.brokerOrderId,action:'BUY',side:target.side,quantity:target.quantity,limitCents:target.limitCents,

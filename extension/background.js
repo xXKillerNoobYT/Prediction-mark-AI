@@ -348,14 +348,19 @@ async function ownPrivateResponse(value,record){
   if(['own_submission_unresolved','own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))result={...result,order:{kind:'UNKNOWN',reason:book.reason,scope:'app-owned-entry'}};
   else if(matchesOlderAppReview(book,result.order))result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};
   else if(record.ownPermit||result.order?.review?.eligibilityScope==='app-owned-entry'||result.snapshot&&book.currentRound?.ownOrders?.items?.length){
-    const items=book.currentRound?.ownOrders?.items||[],matched=record.ownPermit?items.filter(item=>item.id===value?.order?.nativeOutcome?.receipt?.brokerOrderId):items;
+    const items=book.currentRound?.ownOrders?.items||[],review=result.order?.review;
+    const target=typeof review?.id==='string'?book.readTargets?.find(row=>row.reviewId===review.id
+      &&row.reviewFingerprint===review.fingerprint&&row.roundKey===review.binding?.roundKey):null;
+    const orderId=record.ownPermit?value?.order?.nativeOutcome?.receipt?.brokerOrderId:target?.brokerOrderId;
+    // Review terms can match an earlier zero-fill order. Only its exact Review ID can inherit a receipt.
+    const matched=record.ownPermit||review?items.filter(item=>item.id===orderId):items;
     if(matched.length===1&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(matched[0].status))
       result={...result,order:{kind:matched[0].status,reason:null,review:record.ownReview||result.order?.review,result:matched[0],scope:'app-owned-entry'}};
     else if(record.ownPermit&&book.state==='ready'&&(reviewChangedBeforeClick||value?.order?.nativeOutcome?.clicked===false))
       result={...result,order:{kind:'PAUSED',reason:reviewChangedBeforeClick?'review_changed':'submission_not_started',
         review:record.ownReview,noClickConfirmed:true,scope:'app-owned-entry'}};
-    else if(book.state==='ready'&&book.readTargets?.some(target=>target.reviewFingerprint===result.order?.review?.fingerprint
-      &&target.roundKey!==book.currentRound?.roundKey&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state)))
+    else if(book.state==='ready'&&target&&target.roundKey!==book.currentRound?.roundKey
+      &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state))
       result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};
   }
   return {...result,executionBook:book};

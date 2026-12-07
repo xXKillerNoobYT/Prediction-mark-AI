@@ -88,7 +88,7 @@
           ...(priorIds.has(a.attemptId)?{contractFingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,reviewFingerprint:a.reviewFingerprint}:{}),
           reservedCents:a.reservedCents,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt})),
         readTargets:value.contexts.filter(c=>c.receipt!==null).map(c=>{const a=all.find(item=>item.attemptId===c.attempt.attemptId);return {
-          attemptId:a.attemptId,brokerOrderId:a.brokerOrderId,accountScope:a.accountScope,contractFingerprint:a.contractFingerprint,reviewFingerprint:a.reviewFingerprint,
+          attemptId:a.attemptId,reviewId:a.reviewId,brokerOrderId:a.brokerOrderId,accountScope:a.accountScope,contractFingerprint:a.contractFingerprint,reviewFingerprint:a.reviewFingerprint,
           quantity:a.quantity,adapterId:c.attempt.adapterId,roundKey:a.roundKey,sourceUrl:a.sourceUrl,action:'BUY',side:a.side,limitCents:a.limitCents,state:a.state,lastReceipt:copy(c.receipt)};})});
     }
     const blocked=reason=>freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:'blocked',reason,validatedAt:now(),currentRound:null});

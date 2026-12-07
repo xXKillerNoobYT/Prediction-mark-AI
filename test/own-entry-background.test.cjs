@@ -41,8 +41,10 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
       clicks++;if(lostReply)throw Error('synthetic response lost');
       if(receiptDiagnostic!==undefined){now+=diagnosticDelay;return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};}
-      return {clicked:true,receipt:{brokerOrderId:offset?'own-broker-next':'own-broker-1',status:nativeStatus,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
-        filledQuantity:nativeStatus==='FILLED'?r.quantity:0,remainingQuantity:nativeStatus==='FILLED'?0:r.quantity,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
+       const status=typeof nativeStatus==='function'?nativeStatus(clicks):nativeStatus;
+       const brokerOrderId=offset?'own-broker-next':'own-broker-'+clicks;
+       return {clicked:true,receipt:{brokerOrderId,status,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
+         filledQuantity:status==='FILLED'?r.quantity:0,remainingQuantity:status==='PENDING'?r.quantity:0,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
   const controller=Controller.create({adapter,readExecutionBook:()=>book,now:()=>now});
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
@@ -62,7 +64,10 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       if(message.event==='COMMIT'&&reviewChange)Object.assign(review,reviewChange);
       const submitted=message.event==='COMMIT'?await controller.submit(message.reviewId,tab,message.ownPermit,message.commandId):null;
       if(transportLost&&message.event==='COMMIT')throw Error('synthetic native transport lost after dispatch');
-      const response=nativeReply();if(message.event==='READ'&&message.ownReadTargets)response.ownedReads=message.ownReadTargets.map(target=>({attemptId:target.attemptId,...(readReceipt?{kind:'receipt',receipt:{...readReceipt,observedAt:now,receivedAt:now}}:{kind:'unobserved'})}));
+       const response=nativeReply();if(message.event==='READ'&&message.ownReadTargets)response.ownedReads=message.ownReadTargets.map(target=>{
+         const value=typeof readReceipt==='function'?readReceipt(target):readReceipt;
+         return {attemptId:target.attemptId,...(value?{kind:'receipt',receipt:{...value,observedAt:now,receivedAt:now}}:{kind:'unobserved'})};
+       });
       if(forgedNativeHold&&message.event==='COMMIT')response.ownedRolloverHold={attemptId:'native-forgery',runId:'foreign-run',
         roundKey:observation.roundKey,windowStart:observation.window.start,windowEnd:observation.window.end};
       if(submitted?.receiptDiagnostic)response.receiptDiagnostic=submitted.receiptDiagnostic;
@@ -130,11 +135,12 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
     assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
   function moveTo(next){
+    const rollover=observation.roundKey!==next.state.observation.roundKey;
     observation=structuredClone(next.state.observation);spot=structuredClone(next.state.spot);now=Date.parse(observation.observedAt);
     sourceUrl=observation.sourceUrl;binding={...binding,roundKey:observation.roundKey,sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
     Object.assign(state,{observation,spot,observationBinding:structuredClone(next.state.observationBinding)});
     Object.assign(forecast,structuredClone(next.provider.lastForecast));provider.lastForecast=forecast;
-    provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);provider.analysisSession.elapsedWindows++;
+    provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);if(rollover)provider.analysisSession.elapsedWindows++;
   }
   return {state,provider,events,writes,publicRequests,call,ready,prepare,controller,capture,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 }
@@ -301,6 +307,64 @@ test('Auto BUY shares actual background durable boundary with the raw broker boo
   const f=fixture();await f.ready('auto');await vm.runInContext('autoSession.tick()',f.context);
   assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'FILLED');
   assert.equal(f.events.filter(e=>e.event==='COMMIT').length,1);
+});
+test('Auto retries same-price BUY after a verified terminal zero-fill with separate review and receipt identities',async()=>{
+  for(const firstStatus of ['REJECTED','EXPIRED','CANCELED','PENDING']){
+    const f=fixture({feed:true,realWorkflow:true,nativeStatus:click=>click===1?firstStatus:'PENDING'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();await f.ready('auto');
+    const started=await f.call({type:'WORKFLOW_STATUS'});
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const attempts=()=>f.state.appOwnedEntryJournal.ledger.attempts;
+    const refresh=offset=>f.moveTo(fixture({feed:true,marketAt:T+offset}));
+    await tick();
+    const first=attempts()[0];assert.equal(first.state,firstStatus);
+    assert.equal(first.brokerOrderId,'own-broker-1');
+    let terminalAt=0;
+    if(firstStatus==='PENDING'){
+      refresh(121000);await tick();
+      assert.equal(f.clicks(),1);assert.equal(attempts()[0].state,'PENDING');
+      assert.equal(f.events.some(event=>event.event==='PREPARE_CANCEL'),false);
+      terminalAt=122000;refresh(terminalAt);
+      f.readReceipt(target=>target.brokerOrderId===first.brokerOrderId?{
+        brokerOrderId:first.brokerOrderId,side:first.side,quantity:first.quantity,limitCents:first.limitCents,
+        status:'CANCELED',filledQuantity:0,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+terminalAt
+      }:null);
+      await tick();f.readReceipt(null);
+    }
+    const terminal=structuredClone(attempts()[0]);
+    assert.equal(terminal.state,firstStatus==='PENDING'?'CANCELED':firstStatus);
+    assert.equal(terminal.filledQuantity,0);assert.equal(terminal.confirmedFeeCents,2);
+    refresh(terminalAt+9999);await tick();assert.equal(f.clicks(),1);
+    refresh(terminalAt+10000);await tick();
+    assert.equal(f.clicks(),2,firstStatus+' permits one new submission after the cooldown');
+    const second=attempts()[1];
+    assert.deepEqual(attempts()[0],terminal,'the first receipt is preserved exactly');
+    assert.equal(second.brokerOrderId,'own-broker-2');
+    assert.equal(second.reviewFingerprint,terminal.reviewFingerprint,'matching terms do not establish receipt ownership');
+    assert.notEqual(second.reviewId,terminal.reviewId);
+    assert.equal(second.runId,terminal.runId);
+    assert.equal(second.roundKey,terminal.roundKey);
+    assert.equal(second.state,'PENDING');
+    await tick();
+    const pending=await f.call({type:'privateTicket',event:'READ'});
+    assert.equal(pending.order.kind,'PENDING');
+    assert.equal(pending.order.result.id,second.brokerOrderId);
+    assert.equal(pending.order.review.id,second.reviewId);
+    assert.equal(pending.executionBook.budget.debitedCents,terminal.confirmedFeeCents+second.confirmedFeeCents);
+    refresh(terminalAt+11000);
+    f.readReceipt(target=>target.brokerOrderId===second.brokerOrderId?{
+      brokerOrderId:second.brokerOrderId,side:second.side,quantity:second.quantity,limitCents:second.limitCents,
+      status:'FILLED',filledQuantity:second.quantity,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+terminalAt+11000
+    }:null);
+    await tick();
+    assert.equal(attempts()[1].state,'FILLED');
+    assert.deepEqual(attempts()[0],terminal,'the later fill can update only its own receipt');
+    const check=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(check.deadline,started.deadline);
+    assert.equal(check.remainingCycles,started.remainingCycles);
+    assert.equal(f.events.filter(event=>event.event==='COMMIT').length,2);
+  }
 });
 test('storage failure blocks before native submit and an unknown reply preserves a durable hold',async()=>{
   const failed=fixture({writeFault:true});await failed.ready();const id=await failed.prepare();await failed.call({type:'privateTicket',event:'COMMIT',reviewId:id});assert.equal(failed.clicks(),0);
