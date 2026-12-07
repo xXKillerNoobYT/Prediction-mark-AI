@@ -147,6 +147,35 @@ test('Manual BUY persists and reads back own reservation before one native dispa
   await f.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(f.clicks(),1);
 });
 
+test('Manual can prepare NO in the next cycle after a confirmed YES fill without settlement',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  await f.capture();
+  await f.ready();
+  const started=await f.call({type:'WORKFLOW_STATUS'});
+  const oldMarket=f.state.observation;
+  const reviewId=await f.prepare();
+  const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(result.order.kind,'FILLED');
+  assert.equal(f.clicks(),1);
+  const previous=structuredClone(f.state.appOwnedEntryJournal);
+
+  f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.window.end)+1000}));
+  Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  await f.capture();
+  const current=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(current.state,'running');
+  assert.equal(current.deadline,started.deadline);
+  assert.equal(current.remainingCycles,4);
+  const read=await f.call({type:'privateTicket',event:'READ'});
+  assert.equal(read.executionBook.state,'ready');
+  assert.equal(read.executionBook.currentRound.ownPosition.state,'none');
+  assert.equal(read.executionBook.priorOwnedRounds[0].state,'FILLED');
+  assert.equal(read.executionBook.budget.debitedCents,result.executionBook.budget.debitedCents);
+  assert.equal(typeof await f.prepare({side:'NO'}),'string');
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal,previous);
+});
+
 test('a prior Manual ratings hold survives a missing owned-order module on restart',async()=>{
   const f=fixture({executionModule:null,initialState:{manualRatingsOrderHold:true}});
   for(const mode of ['manual','auto']){

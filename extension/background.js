@@ -475,7 +475,8 @@ async function automaticContext(statusOnly=false){
       &&!unresolvedOrder(privateReply?.order)&&privateContext?.binding?.roundKey===o?.roundKey
       &&Number.isFinite(Date.parse(privateContext?.observedAt))&&at>=Date.parse(privateContext.observedAt)&&at-Date.parse(privateContext.observedAt)<5000;
     const priors=privateContext?.previousRounds||[];
-    const settlementWait=settlementContextReady&&priors.length>0&&priors.every(item=>item.status==='settlement_pending'&&item.identityVerified===true);
+    const settlementPending=settlementContextReady&&priors.length>0&&priors.every(item=>item.status==='settlement_pending'&&item.identityVerified===true);
+    const settlementWait=settlementPending&&!ownsSettlingPositions(priors,appContext,latest);
     if(settlementWait)reason='settlement_pending';
     if(!reason&&!proposals.current&&!waitingForNextCycle)reason='forecast_unavailable_or_changed';
     if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
@@ -490,7 +491,7 @@ async function automaticContext(statusOnly=false){
       sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle?[]:Object.values(proposals.sides).flat().map(p=>entryAction(p)
         ?{...p,entryAuthority:entryState.authority,...(entryState.blocked?{eligible:false,syncEligible:false,reasons:[...(p.reasons||[]),'research_entry_changed']}:{} )}:p),privateReply,waitingForNextCycle,
       workflowCycle:workflow?.cycleStatus(o?.roundKey),settlementContextReady,settlementWait};
-    if(settlementWait)queueSettlementProof(value,latest);
+    if(settlementPending)queueSettlementProof(value,latest);
     automaticRead=value;automaticReadAt=at;return value;
   }catch{return automaticUnavailable('automatic_context_unavailable');}
 }
@@ -728,6 +729,33 @@ function knownOrdersClear(orders){return orders?.state==='known'
   &&(orders.items||[]).every(item=>['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.status));}
 function heldCanSettle(item){return item?.position?.state==='held'&&Number.isSafeInteger(item.position.quantity)&&item.position.quantity>0
   &&knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)&&!!item.publicIdentity&&!item.publicIdentityConflict;}
+function ownsSettlingPositions(priors,app,collector){
+  const book=app?.book,run=book?.activeRun,observation=collector.observation,start=Date.parse(observation?.window?.start);
+  if(book?.state!=='ready'||book.reason!==null||book.currentRound.initialBuyBlockedReason!==null||app.position?.state!=='none'
+    ||!knownOrdersClear(app.orders)||run?.mode!=='auto'||run.closedAt!==null||run.quantitySettingsFingerprint!==OrderSizing.fingerprint(collector.orderSizing)
+    ||!Number.isSafeInteger(book.budget?.availableDeclaredCents)||book.budget.availableDeclaredCents<=0||!Number.isFinite(start)
+    ||app.binding.tabId!==collector.eventTabId||app.binding.collectorCommandId!==collector.collectorCommandId
+    ||app.binding.sourceUrl!==observation.sourceUrl||app.binding.contractFingerprint!==PublicRecords.contractFingerprint(observation))return false;
+  return priors.every(prior=>{
+    const item=privateRounds.get(prior.roundKey),identity=item?.publicIdentity;
+    if(!heldCanSettle(item)||item.contractFingerprint!==item.publicContractFingerprint||!(Date.parse(identity.window.end)<=start))return false;
+    const visibleFills=(item.orders.items||[]).filter(order=>order.filledQuantity>0);
+    const retainedFill=item.order.kind==='FILLED'&&item.order.scope==='app-owned-entry'?item.order.result:null;
+    const filled=visibleFills.length||!retainedFill?visibleFills:[retainedFill];
+    if(filled.reduce((sum,order)=>sum+order.filledQuantity,0)!==item.position.quantity
+      ||new Set(filled.map(order=>order.id)).size!==filled.length)return false;
+    return filled.every(order=>{
+      if(!order.id||order.status!=='FILLED'||order.action!=='BUY'||order.roundKey!==prior.roundKey||order.side!==item.position.side
+        ||!Number.isSafeInteger(order.quantity)||order.quantity<1||order.filledQuantity!==order.quantity||order.remainingQuantity!==0)return false;
+      const target=book.readTargets?.find(row=>row.brokerOrderId===order.id),receipt=target?.lastReceipt;
+      return target?.state==='FILLED'&&target.roundKey===prior.roundKey&&target.sourceUrl===identity.sourceUrl
+        &&target.contractFingerprint===item.contractFingerprint&&target.action===order.action&&target.side===order.side
+        &&target.quantity===order.quantity&&target.limitCents===order.limitCents
+        &&receipt?.status==='FILLED'&&receipt.filledQuantity===order.quantity&&receipt.remainingQuantity===0
+        &&Number.isSafeInteger(receipt.feeCents)&&receipt.feeCents>=0&&receipt.feeUnit==='cents';
+    });
+  });
+}
 function privateBlockers(key){
   const prior=[...privateRounds.values(),...(privateOverflow?[privateOverflow]:[])].filter(item=>item.roundKey!==key
     &&(unresolvedOrder(item.order)||!knownOrdersClear(item.orders)||!['none','held'].includes(item.position?.state)
@@ -760,11 +788,11 @@ function retainPrivateReply(value,commandId,observation){
   const signature=JSON.stringify([snapshot.binding,value.order||previous?.order,snapshot.position,snapshot.orders]);
   const item=previous||{roundKey:key,version:0,proofNextAt:0};
   if(item.signature!==signature){item.version++;item.signature=signature;}
-  Object.assign(item,{documentId:snapshot.binding.documentId,order:value.order||previous?.order,orders:snapshot.orders,
+  Object.assign(item,{documentId:snapshot.binding.documentId,contractFingerprint:snapshot.binding.contractFingerprint,order:value.order||previous?.order,orders:snapshot.orders,
     position:snapshot.position,commandId,observedAt:snapshot.observedAt,orderIds:unresolvedOrder(previous?.order)?previous.orderIds:(snapshot.orders?.items||[]).map(order=>order.id).filter(Boolean)});
   if(identity){
     if(item.publicIdentity&&JSON.stringify(item.publicIdentity)!==JSON.stringify(identity))item.publicIdentityConflict=true;
-    else if(!item.publicIdentity)item.publicIdentity=identity;
+    else if(!item.publicIdentity){item.publicIdentity=identity;item.publicContractFingerprint=snapshot.binding.contractFingerprint;}
   }
   if(!privateRounds.has(key)&&privateRounds.size>=11){
     const safe=[...privateRounds.values()].find(old=>old.roundKey!==key&&safeToArchive(old));
