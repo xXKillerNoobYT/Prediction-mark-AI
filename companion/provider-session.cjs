@@ -8,6 +8,7 @@ const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume} = require('../
 const {createKeyCostStudy}=require('./key-cost-study.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
+const RATINGS_REFRESH_MS=5000;
 
 function planningCosts(settings, estimate) {
   const decisionCosts={...settings.decisionCosts};
@@ -203,13 +204,22 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if((stateStore?.supported && !persistence.available)
       || !matchesRatingsHold(safety,intent.incidentId,intent.generation) || !ownsAnalysisTransport(safety,intent))return null;
     if(intent.inherited)return inheritedMarketState(safety,intent);
-    const end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
+    const start=Date.parse(prior.start),end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
+    const refreshing=intent.sameMarketRefreshStartedAt;
+    if(refreshing!=null&&(time<refreshing||time-refreshing>=RATINGS_REFRESH_MS))return null;
+    const inMarket=time>=start&&time<end;
     const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
-    if(!market)return safety.ratingsOnlyWindowGap===true && inBoundary?'rollover':null;
-    const same=sameRatingsMarket(prior,market);
-    const adjacent=market.start===prior.end && Date.parse(market.end)===end+900000;
-    const bound=intent.successor || (same?prior:null);
+    const same=!!market&&sameRatingsMarket(prior,market);
+    const adjacent=market?.start===prior.end && Date.parse(market.end)===end+900000;
+    const bound=market&&(intent.successor || (same?prior:null));
     if(bound && (!sameRatingsMarket(bound,market)||conflictingInstrument(bound,market)))return null;
+    const publicGap=market?same&&market.boundary===true:safety.ratingsOnlyWindowGap===true;
+    if(inMarket&&publicGap&&safety.ratingsOnlyReady===false&&!intent.successor){
+      intent.sameMarketRefreshStartedAt??=time;
+      return 'refresh';
+    }
+    intent.sameMarketRefreshStartedAt=null;
+    if(!market)return publicGap&&inBoundary?'rollover':null;
     const observed=bound?.exchangeContractId!=null && market.exchangeContractId==null ? {...market,exchangeContractId:bound.exchangeContractId} : market;
     if(safety.ratingsOnlyReady && (same||adjacent && inBoundary)){
       intent.market=observed;
@@ -353,7 +363,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       if(current==='ready'){
         if(state==='waiting_for_current_data')state='running';
         failureState();
-      }else if(current==='rollover'){
+      }else if(current==='rollover'||current==='refresh'){
         if(state!=='waiting_for_current_data')cancel();
         lastForecast=null;state='waiting_for_current_data';
       }else{

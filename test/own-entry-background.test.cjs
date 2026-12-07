@@ -94,9 +94,9 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
       if(url.endsWith('/public-book')||url.endsWith('/public-btc'))return new Response('{}');
       if(url.endsWith('/safety/prior-order-start')){
-        const body=JSON.parse(options.body);
+        const body=JSON.parse(options.body),currentEvidence=observation.pairs[0].quoteEvidence;
         assert.deepEqual(body,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
-          contractFingerprint:binding.contractFingerprint,eventId:evidence.eventId,instrumentId:evidence.instrumentId,symbol:evidence.symbol,priorOrderMarkets:[priorMarket]});
+          contractFingerprint:binding.contractFingerprint,eventId:currentEvidence.eventId,instrumentId:currentEvidence.instrumentId,symbol:currentEvidence.symbol,priorOrderMarkets:[priorMarket]});
         if(priorAckFailures>0){priorAckFailures--;return new Response('{}',{status:409});}
         const reply={ready:true,state:'healthy',reasons:[],incidentId:null,observerGeneration:priorAckGeneration};
         if(priorAckGeneration===body.observerGeneration)provider.safety=reply;
@@ -122,7 +122,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       throw Error('Unexpected synthetic route '+url);
     }});
   vm.runInContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),context);
-  const call=(message,sender={id:'fixture',url:'chrome-extension://fixture/sidepanel.html'})=>new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('synthetic handler timeout')),3000);const used=listener(message,sender,value=>{clearTimeout(timer);resolve(value);});if(used===false){clearTimeout(timer);reject(Error('synthetic unsupported handler'));}});
+  const call=(message,sender={id:'fixture',url:'chrome-extension://fixture/sidepanel.html'})=>new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('synthetic handler timeout')),message.type==='WORKFLOW_START'?7000:3000);const used=listener(message,sender,value=>{clearTimeout(timer);resolve(value);});if(used===false){clearTimeout(timer);reject(Error('synthetic unsupported handler'));}});
   async function ready(runMode='manual'){
     const enrolled=await call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});assert.equal(enrolled.state,'ready');
     const started=await call({type:'WORKFLOW_START',mode:runMode,cycleLimit:5,limits});assert.equal(started.state,'running');
@@ -442,7 +442,7 @@ test('Manual Stop acknowledges only a verified historical app review and keeps i
     ['submitting',900000,true,{kind:'SUBMITTING'},false]
   ]){
     const pauseOrder={kind:'UNKNOWN',reason:'user_pause',paused:true,review:saved.priorReview};
-    const f=fixture({...saved,feed,realWorkflow:true,offset,pauseOrder});stoppedPriorRun(f);
+    const f=fixture({...saved,feed,realWorkflow:true,offset,pauseOrder,priorAckFailures:2});stoppedPriorRun(f);await f.capture();
     const research=await f.call(start);
     assert.equal(research.state,'running',name);assert.equal(research.purpose,'ratings_only',name);
     Object.assign(pauseOrder,patch);
@@ -474,14 +474,14 @@ test('Manual Stop requires historical review proof before the original PAUSE exp
   const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true};
   for(const [proofDelay,acknowledged] of [[1999,true],[2000,false]]){
     let stopping=false,delayJournalRead=false,appliedDelay=false;
-    const f=fixture({...saved,feed:true,realWorkflow:true,offset:900000,
+    const f=fixture({...saved,feed:true,realWorkflow:true,offset:900000,priorAckFailures:2,
       pauseOrder:{kind:'UNKNOWN',reason:'user_pause',paused:true,review:saved.priorReview},
       pauseHook:()=>{if(stopping&&!appliedDelay)delayJournalRead=true;},
       beforeJournalRead:async()=>{
         if(!delayJournalRead)return;
         delayJournalRead=false;appliedDelay=true;f.advance(proofDelay);
       }});
-    stoppedPriorRun(f);
+    stoppedPriorRun(f);await f.capture();
     const research=await f.call(start);
     assert.equal(research.state,'running');assert.equal(research.purpose,'ratings_only');
     await f.capture();
@@ -813,7 +813,8 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
       }
     }else{
       const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
-      if(mode==='manual')assert.equal(started.purpose,'ratings_only');else assert.equal(started.reason,'execution_uncertain');
+      if(mode==='manual'&&scenario==='disconnected'){assert.equal(started.status,'app_entry_blocked');assert.equal(started.reason,'own_ledger_unavailable');}
+      else if(mode==='manual')assert.equal(started.purpose,'ratings_only');else assert.equal(started.reason,'execution_uncertain');
       assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,scenario==='mismatch-ack'?1:0,scenario);
     }
     assert.equal(f.clicks(),0);
@@ -1033,4 +1034,99 @@ test('actual native opening fees enforce the same positive reviewed trading valu
     assert.equal(f.clicks(),net>0?1:0,mode+' opening fee '+reviewFees);assert.equal(f.events.filter(e=>e.event==='COMMIT').length,net>0?1:0);
     assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,net>0?1:0,'rejected Review cannot reserve or submit');
   }
+});
+
+
+test('PR75 Manual Start waits within its admission window for the later public market proof',async()=>{
+  const oldAt=Date.parse('2027-01-01T04:49:00Z'),marketAt=Date.parse('2027-01-01T05:31:00Z');
+  const saved=await pastUnknown(oldAt);
+  for(const previousPair of [false,true]){
+    const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:previousPair?oldAt:marketAt});
+    stoppedPriorRun(f);if(previousPair){await f.capture();f.advance(marketAt-oldAt);}
+    const send=f.context.fetch;
+    f.context.fetch=(url,options={})=>{
+      if(url.endsWith('/provider/control')&&JSON.parse(options.body).newSession===true){
+        const anchorStart=f.state.observation.window.start,limit=f.provider.settings.roundLimit;
+        Object.assign(f.provider.analysisSession,{anchorStart,limit,deadline:iso(Date.parse(anchorStart)+limit*900000)});
+      }
+      return send(url,options);
+    };
+    const original=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    const waits=[],nativeTimer=f.context.setTimeout;
+    f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
+    const flush=async()=>{for(let n=0;n<30;n++)await new Promise(setImmediate);};
+    const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+    await flush();assert.equal(waits.length,1);
+    for(let n=0;n<2;n++){f.advance(500);waits.shift()();await flush();}
+    const starts=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start');
+    assert.equal(starts().length,0,'missing first paired proof must not start a permanently ratings-only run after 1000ms');
+    assert.equal(waits.length,1);
+    const oldObservation=structuredClone(f.state.observation);
+    f.moveTo(fixture({feed:true,marketAt:marketAt+1500}));await f.capture();
+    f.changes({observation:{oldValue:oldObservation,newValue:structuredClone(f.state.observation)},
+      jevRunning:{oldValue:true,newValue:false},safetyState:{oldValue:'healthy',newValue:'paused'}});
+    waits.shift()();
+    const started=await pending;
+    assert.equal(started.state,'running',JSON.stringify(started));assert.notEqual(started.purpose,'ratings_only',JSON.stringify({previousPair,started}));
+    assert.equal(started.deadline,iso(Date.parse(f.state.observation.window.start)+5*900000));
+    assert.equal(started.remainingCycles,5);assert.equal(started.automatic.state,'disarmed');
+    const book=await f.call({type:'OWN_POOL_STATUS'});
+    assert.equal(book.state,'ready');assert.equal(book.reason,null);assert.equal(book.priorMarketSubmissionHeld,true);
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,1);assert.equal(f.clicks(),0);
+    assert.equal(f.events.some(e=>e.event==='PREPARE'||e.event==='COMMIT'),false);
+  }
+});
+
+test('PR75 Stop wins while a later-market Start is waiting for its first paired proof',async()=>{
+  const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z'));
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:Date.parse('2027-01-01T05:31:00Z')});
+  stoppedPriorRun(f);const original=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  const waits=[],nativeTimer=f.context.setTimeout;
+  f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
+  const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  for(let n=0;n<30;n++)await new Promise(setImmediate);
+  assert.equal(waits.length,1);
+  const stopped=await f.call({type:'WORKFLOW_STOP'});assert.equal(stopped.state,'stopped');assert.equal(stopped.reason,'user_stopped');
+  await f.capture();f.advance(500);waits.shift()();await pending;
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'stopped');
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,0);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,0);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original);assert.equal(f.clicks(),0);
+});
+
+
+test('PR75 a first current proof at the original admission deadline cannot start or alter the old reservation',async()=>{
+  const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z')),marketAt=Date.parse('2027-01-01T05:31:00Z');
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt});stoppedPriorRun(f);
+  const original=structuredClone(f.state.appOwnedEntryJournal),waits=[],nativeTimer=f.context.setTimeout;
+  f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
+  const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  for(let n=0;n<30;n++)await new Promise(setImmediate);
+  assert.equal(waits.length,1);f.moveTo(fixture({feed:true,marketAt:marketAt+5000}));await f.capture();waits.shift()();
+  const result=await pending;assert.equal(result.state,'stopped');
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,0);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,0);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+});
+
+
+test('PR75 a collector change after verified market authorization cannot use a new epoch',async()=>{
+  const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z'));
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:Date.parse('2027-01-01T05:31:00Z')});
+  stoppedPriorRun(f);await f.capture();const original=structuredClone(f.state.appOwnedEntryJournal);
+  const send=f.context.fetch;let changed=false;
+  f.context.fetch=async(url,options)=>{
+    const response=await send(url,options);
+    if(url.endsWith('/safety/prior-order-start')){
+      changed=true;f.state.collectorCommandId=2;
+      f.changes({collectorCommandId:{oldValue:1,newValue:2}});
+    }
+    return response;
+  };
+  const result=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(changed,true);assert.equal(result.state,'stopped');
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,0);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
 });

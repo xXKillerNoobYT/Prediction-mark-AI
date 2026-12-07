@@ -774,13 +774,14 @@ if (globalThis.chrome?.storage) {
     setText('recommendationTitle', pendingLabel ? pendingLabel
       : recovering && !contextWaiting ? 'Paused — recovering data' : stopped ? 'Stopped — waiting for Jev' : stopRequested ? 'Stop not confirmed' : providerFailure ? providerFailure.title : contextWaiting ? 'Waiting for usable input' : findingMarket ? 'Finding current market' : entryCandidate ? `BUY ${entryCandidate}` : issued ? 'WAIT' : displayForecast ? 'Waiting for next forecast' : 'No prediction');
     const safety=providerStatus?.safety,latched=!!safety?.incidentId&&safety.state==='paused';
+    const manualRepair=manualRepairAvailable();
     const startLabel=latched?'Resume Jev after repair':providerFailure?.manual?'Retry Jev recommendations':'Start Jev recommendations';
     setText('toggleJev',pendingJevAction==='stop'?'Pausing Jev recommendations…':stopUnconfirmed?'Retry Jev pause':recovering?'Recovering Jev…':providerFailure?.manual?startLabel:pendingJevAction==='start'||providerStatus?.running ? 'Pause Jev recommendations' : startLabel);
     for(const id of ['toggleJev','startJev','settingsStartJev']){
       if(id!=='toggleJev')setText(id,recovering?'Recovering Jev…':latched?'Resume Jev after repair':'Start Jev');
-      if(byId(id))byId(id).disabled=keyBusy||recovering||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable&&!(id==='toggleJev'&&ratings);
+      if(byId(id))byId(id).disabled=keyBusy||recovering||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable&&!manualRepair&&!(id==='toggleJev'&&ratings);
     }
-    setText('safetyStatus',workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?'Manual ratings are running. Buying is locked while an earlier app order is unverified.':recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
+    setText('safetyStatus',workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?'Manual ratings are running. Buying is locked while an earlier app order is unverified.':recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${manualRepair?'Current inputs are ready. Resume rechecks order eligibility for Manual.':safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
       :safety?.state==='syncing'?'Waiting for verified current market inputs.':'');
     if(byId('safetyStatus'))byId('safetyStatus').hidden=!recovering&&!latched&&safety?.state!=='syncing';
     setText('toggleObservations',observationAction==='start'?'Starting observations…':observationAction==='stop'?'Pausing observations…':state.enabled===true?'Pause observations':'Start observations');
@@ -1037,6 +1038,15 @@ if (globalThis.chrome?.storage) {
     if (!response.ok) throw Object.assign(Error('provider operation unavailable'),{status:response.status});
     return response.json();
   }
+  function manualRepairAvailable(){
+    const safety=providerStatus?.safety,age=Date.now()-providerCheckedAt;
+    return !isSettings&&stateLoaded&&workflowFresh()&&!workflowBusy&&!countdownEditsPending()&&!limitEditsPending()
+      &&['paused','stopped'].includes(workflowStatus.state)&&workflowStatus.recoveryPending===false&&workflowMode()==='manual'
+      &&workflowStatus.automatic?.state==='disarmed'&&workflowStatus.automatic.recoveryPending!==true
+      &&workflowStatus.stopPending===false&&!stopUnconfirmed&&!workflowStopUnconfirmed
+      &&providerReachable&&age>=0&&age<3000&&providerStatus.configured===true&&providerOff(providerStatus)
+      &&safety?.state==='paused'&&!!safety.incidentId&&safety.ratingsOnlyReady===true;
+  }
   async function providerControl(action, stopOrigin) {
     const dependency=stopOrigin==='collector_dependency';
     if(action==='start'&&companionStartupMessage()){await retryCompanionStartup();return;}
@@ -1049,11 +1059,12 @@ if (globalThis.chrome?.storage) {
       jevControlError='Manual research is already running. New orders require verification of the earlier app order.';render();return;
     }
     if(action==='start'&&(sourceRecoveryWaiting()||workflowRecovering())){jevControlError='This run is recovering and resumes automatically.';render();return;}
-    if(action==='start'&&(!workflowFresh()||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain'
-      ||workflowStatus.automatic?.reason==='execution_uncertain')){jevControlError='Run status or native execution is unverified. Use Stop and reconcile before starting.';render();return;}
+    const manualRepair=action==='start'&&manualRepairAvailable();
+    if(action==='start'&&(!workflowFresh()||!manualRepair&&(workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain'
+      ||workflowStatus.automatic?.reason==='execution_uncertain'))){jevControlError='Run status or native execution is unverified. Use Stop and reconcile before starting.';render();return;}
     if(action==='start'&&workflowOwnsRun()&&workflowStatus.cycleLimit>0&&(workflowStatus.remainingCycles<=0||Date.now()>=Date.parse(workflowStatus.deadline))){jevControlError='Countdown complete. Stop the completed run before starting a new one.';render();return;}
     const incident=providerStatus?.safety?.state==='paused'?providerStatus.safety.incidentId:null;
-    if(action==='start'&&incident&&!providerStatus.safety.resumeAvailable){jevControlError='Waiting for healthy inputs before Resume.';render();return;}
+    if(action==='start'&&incident&&!providerStatus.safety.resumeAvailable&&!manualRepair){jevControlError='Waiting for healthy inputs before Resume.';render();return;}
     if(action!=='start'&&!dependency&&globalThis.Proposals){privateUiGeneration++;manualStatus={kind:'PAUSED',reason:'jev_paused'};void privateRequest('PAUSE');}
     const generation = ++providerGeneration;
     const previousStopRequested=stopRequested,previousStopUnconfirmed=stopUnconfirmed,previousControlError=jevControlError;
@@ -1077,7 +1088,9 @@ if (globalThis.chrome?.storage) {
       if(action==='start'&&!workflowOwnsRun()){
         if(workflowBusy)return;
         autoConfirmation=null;
-        await startWorkflow('manual',{...workflowPreferences(),mode:'manual',cycleLimit:5,countdownCycles:5},true);
+        const preferences=workflowPreferences();
+        if(manualRepair)await startWorkflow('manual',preferences);
+        else await startWorkflow('manual',{...preferences,mode:'manual',cycleLimit:5,countdownCycles:5},true);
         if(generation===providerGeneration)await refreshCompanion();
         return;
       }

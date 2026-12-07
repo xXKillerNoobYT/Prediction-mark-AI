@@ -129,17 +129,30 @@ async function ownBook(observation){
   return proof&&(priorMarketEntryRun!==run||book.activeRun?.runId!==run?.runId)
     ?ownExecution.readBook(binding):book;
 }
+function entryMarketPairPending(state){
+  if(!globalThis.PublicSettlementProof)return false;
+  const observation=state.observation,binding=state.observationBinding,at=Date.now();
+  const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end);
+  return !Number.isFinite(start)||!Number.isFinite(end)||at<start||at>=end
+    ||observation?.acquisition?.status!=='paired'||observerSocket?.readyState!==1||!connectionGeneration
+    ||state.collectorReadyCommandId!==state.collectorCommandId
+    ||observation?.acquisition?.generation!==connectionGeneration
+    ||binding?.eventTabId!==state.eventTabId||binding?.collectorCommandId!==state.collectorCommandId
+    ||binding?.roundKey!==observation?.roundKey||binding?.sourceUrl!==observation?.sourceUrl;
+}
+async function waitForEntryMarket(attempt,current){
+  let pair=await chrome.storage.local.get(entryMarketKeys);
+  for(let retry=0;!entryMarketProof(pair)&&current()&&(retry<2||entryMarketPairPending(pair));retry++){
+    await new Promise(resolve=>setTimeout(resolve,Math.min(500,attempt.admissionExpiresAt-Date.now())));
+    if(!current())return;
+    pair=await chrome.storage.local.get(entryMarketKeys);
+  }
+}
 async function authorizePriorMarketStart(attempt,book,current){
   const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
     &&!['armed','submitting'].includes(autoSession?.status().state);
   if(!attempt.message.requireStopped||!quiet())return null;
-  let proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  // A deliberate Manual Start can arrive before the observer has published the first paired quote.
-  for(let retry=0;!proof&&quiet()&&attempt.message.mode==='manual'&&retry<2;retry++){
-    await new Promise(resolve=>setTimeout(resolve,500));
-    if(!quiet())return null;
-    proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  }
+  const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!proof||!quiet())return null;
   const scoped=await ownExecution.readBook(proof.binding,proof);
   if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
@@ -212,6 +225,7 @@ function startPanelWorkflow(message){
     }
     const admissionCurrent=()=>valid()&&(!confirmOriginal||receivers.current());
     let admission;
+    attempt.admissionStartedAt=Date.now();attempt.admissionExpiresAt=attempt.admissionStartedAt+5000;
     try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,admissionCurrent),5000);}
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
@@ -246,9 +260,21 @@ async function prepareOwnedWorkflow(attempt,valid){
     await ratingsFenceBoot;
     return ratingsFence?{status:'app_entry_blocked',reason:'own_ledger_unavailable'}:undefined;
   }
-  revokeOwnExecution();const epoch=ownEpoch,current=()=>valid()&&epoch===ownEpoch;
+  revokeOwnExecution();let checkedAt=attempt.admissionStartedAt,clockInvalid=false;
+  const withinStart=()=>{
+    const at=Date.now();if(!Number.isFinite(at)||at<checkedAt||at>=attempt.admissionExpiresAt)clockInvalid=true;
+    checkedAt=at;return valid()&&!clockInvalid;
+  };
   try{
-    await ratingsFenceBoot;if(!current())return workflow.status();
+    await ratingsFenceBoot;if(!withinStart())return workflow.status();
+    if(message.mode==='manual'&&message.requireStopped===true){
+      const mutation=lastTicketMutation,quiet=()=>withinStart()&&lastTicketMutation===mutation
+        &&![...privateRequests].some(record=>financialCommand(record.event))&&!['armed','submitting'].includes(autoSession?.status().state);
+      const before=await ownBook(null);if(!quiet())return workflow.status();
+      if(before.reason==='own_submission_unresolved')await waitForEntryMarket(attempt,quiet);
+      if(!quiet())return workflow.status();
+    }
+    const epoch=ownEpoch,current=()=>withinStart()&&epoch===ownEpoch;
     let book=await ownBook(null);if(!current())return workflow.status();
     let priorMarket=null;
     if(book.reason==='own_submission_unresolved'){

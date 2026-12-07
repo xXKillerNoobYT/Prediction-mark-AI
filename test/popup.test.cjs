@@ -2882,7 +2882,31 @@ test('incident repair requires explicit Resume acknowledgement and cannot auto-r
   await f.click('toggleJev');assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').at(-1).mode,'manual');
   assert.equal(f.panelMessages.filter(value=>value.type==='WORKFLOW_START').at(-1).cycleLimit,5);
 });
-
+test('Manual Resume with an earlier execution hold rechecks eligibility through the saved countdown',async()=>{
+  const safety={state:'paused',ready:false,incidentId:'synthetic-execution-incident',reasons:['execution_uncertain'],
+    ratingsOnlyReady:true,resumeAvailable:false};
+  for(const panel of [true,false]){
+    const f=await harness({panel,state:{enabled:true,workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}},
+      providerStatus:{configured:true,running:false,safety},workflowStatus:{state:'paused',reason:'session_changed'}});
+    assert.equal(f.elements.get('toggleJev').disabled,false);
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+    await f.click('toggleJev');
+    const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+    assert.equal(starts.length,1);
+    assert.deepEqual([starts[0].mode,starts[0].cycleLimit,starts[0].requireStopped],['manual',3,true]);
+    assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+    assert.equal(f.providerRequests.some(r=>r.body?.action==='start'),false);
+  }
+  for(const control of [{workflowStatus:{stopPending:true}},{workflowStatus:{state:'completed'}},
+    {automaticStatus:{state:'armed'}},{state:{enabled:true,workflowPreferences:{mode:'auto'}}}]){
+    const f=await harness({panel:true,state:{enabled:true},workflowStatus:{state:'paused',reason:'session_changed'},
+      providerStatus:{configured:true,running:false,safety},...control});
+    assert.equal(f.elements.get('toggleJev').disabled,true);
+    await f.click('toggleJev');
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+    assert.equal(f.providerRequests.some(r=>r.body?.action==='start'),false);
+  }
+});
 
 test('a reservation read from another view cannot replace or report this view\'s submission',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);

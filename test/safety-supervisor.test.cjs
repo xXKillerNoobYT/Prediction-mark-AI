@@ -318,6 +318,71 @@ function manualRatingsRun(initialTime=start+60000,initialQuarter=0){
     at(time,index,missing=false,instrumentId=null){now=time;input=verifiedWorkerInput(now,index,'first',instrumentId);if(missing){input.observation=null;input.snapshot=Public.snapshot(null,input.spot,false,'recording',now);}return input;}};
 }
 
+for(const missing of [false,true])test(`Explicit Manual ratings recover a same-quarter ${missing?'event':'quote'} refresh`,async()=>{
+  const r=manualRatingsRun(),held=r.safety(),at=start+3*900000+60000;
+  const initial=r.at(at,3,false,firstInstrument);
+  r.provider.updateSettings({...r.provider.status().settings,intervalSeconds:30});
+  const admitted=await r.start();
+  assert.equal(admitted.state,'running');assert.equal(admitted.remainingCycles,5);
+  assert.equal((await r.provider.tick()).status,'forecast_recorded');
+
+  const gap=r.at(at+26000,3,missing,firstInstrument);
+  if(!missing)for(const quote of Object.values(gap.snapshot.quoteStatus))
+    Object.assign(quote,{status:'stale',bidStatus:'stale',askStatus:'stale'});
+  const waiting=r.provider.status();
+  assert.equal(waiting.running,true);assert.equal(waiting.purpose,'ratings_only');
+  assert.equal(waiting.state,'waiting_for_current_data');
+  assert.equal(waiting.ratingsRolloverWaiting,undefined);
+  assert.equal(waiting.lastForecast,null);assert.equal(waiting.recommendation,null);
+  assert.equal(waiting.safety.ratingsOnlyReady,false);assert.equal(waiting.safety.incidentId,held.incidentId);
+  const paused=await r.flow.refresh();
+  assert.equal(paused.state,'paused');assert.equal(paused.reason,'source_recovery_wait');
+  assert.equal(paused.deadline,admitted.deadline);assert.equal(paused.remainingCycles,5);
+  assert.equal(r.flow.check({action:'BUY'}),'own_submission_unresolved');
+  assert.equal((await r.provider.tick()).status,'waiting_for_current_data');assert.equal(r.calls(),1);
+
+  const fresh=r.at(at+30999,3,false,firstInstrument),cycleId=initial.observation.acquisition.cycleId+1;
+  fresh.observation.acquisition.cycleId=cycleId;fresh.snapshot.acquisition.cycleId=cycleId;
+  assert.equal((await r.provider.tick()).status,'forecast_recorded');
+  const current=r.provider.status(),resumed=await r.flow.refresh();
+  assert.equal(r.calls(),2);assert.equal(r.accepted(),2);
+  assert.equal(current.lastForecast.inputAsOf,new Date(at+30999).toISOString());
+  assert.equal(current.safety.incidentId,held.incidentId);assert.equal(current.safety.ready,false);
+  assert.equal(current.recommendation,null);assert.equal(current.estimateValidity.eligible,false);
+  assert.equal(resumed.state,'running');assert.equal(resumed.purpose,'ratings_only');
+  assert.equal(resumed.deadline,admitted.deadline);assert.equal(resumed.remainingCycles,5);
+  assert.equal(r.flow.check({action:'BUY'}),'own_submission_unresolved');assert.deepEqual(r.commands,['start']);
+  await r.flow.stop();
+});
+
+test('Explicit Manual ratings refresh expires without renewal and rejects Stop or changed authority',async()=>{
+  for(const failure of ['cap','stop','instrument','worker','archive']){
+    const r=manualRatingsRun(),at=start+3*900000+60000;
+    r.safety();
+    r.at(at,3,false,firstInstrument);
+    assert.equal((await r.start()).state,'running',failure);
+    assert.equal((await r.provider.tick()).status,'forecast_recorded',failure);
+    r.at(at+26000,3,true);
+    assert.equal((await r.flow.refresh()).reason,'source_recovery_wait',failure);
+    r.at(at+30999,3,true);
+    assert.equal((await r.provider.tick()).status,'waiting_for_current_data',failure);
+    assert.equal(r.provider.status().state,'waiting_for_current_data',failure);
+    if(failure==='stop')await r.flow.stop();
+    else if(failure==='instrument')r.at(at+30999,3,false,secondInstrument);
+    else if(failure==='worker')r.at(at+30999,3,true).connection.instanceId='22222222-2222-4222-8222-222222222222';
+    else if(failure==='archive')r.at(at+30999,3,true).snapshot.logStatus='restore_partial';
+    else r.at(at+31000,3,false,firstInstrument);
+    await r.flow.refresh();await new Promise(setImmediate);
+    const stopped=await r.flow.refresh();
+    assert.equal(stopped.reason,failure==='stop'?'user_stopped':'session_changed',failure);
+    r.at(at+32000,3,false,firstInstrument);
+    const status=r.provider.status();
+    assert.equal(status.running,false,failure);assert.equal(status.purpose,null,failure);
+    assert.equal(status.lastForecast,null,failure);assert.equal((await r.provider.tick()).status,'not_started',failure);
+    assert.equal(r.calls(),1,failure);assert.deepEqual(r.commands,['start','stop'],failure);
+  }
+});
+
 test('Manual ratings remember the first identified adjacent market throughout bounded waits and publication',async()=>{
   const end=start+900000;
   for(const [scenario,firstSeen,interim,final,expected] of [
@@ -430,6 +495,10 @@ test('only a scoped ratings run can wait on a missing event and only until its o
       if(fault==='foreign_worker')input.connection.instanceId='22222222-2222-4222-8222-222222222222';
       if(fault==='contradiction')input.snapshot.quoteStatus.NO.status='conflicting';
       if(fault==='foreign_event')input.snapshot.eventUrl='https://robinhood.com/events/another-market';
+      if(fault==='early_gap'){
+        assert.equal((await r.provider.tick()).status,'waiting_for_current_data',fault);
+        r.at(end+4999,0,true);
+      }
       if(['expired','skip_quarter','user_stop'].includes(fault)){
         assert.equal((await r.provider.tick()).status,'waiting_for_current_data',fault);
         if(fault==='expired'){
