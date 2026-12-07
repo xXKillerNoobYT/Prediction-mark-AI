@@ -97,7 +97,7 @@ test('workflow header controls and labeled run defaults fit sidebar and settings
       const result=await page.evaluate(()=>{
         const settings=document.querySelector('#settingsPane');if(settings)settings.hidden=false;
         const ids=[...document.querySelectorAll('[id]')].map(node=>node.id);
-        const fields=['autoSessionBudget','autoSessionContracts','autoMaxPrice','autoSessionRating','autoRunningCost','roundRunningCost','settlementFee'];
+        const fields=['autoSessionBudget','autoSessionContracts','autoMaxPrice','manualSessionRating','autoSessionRating','autoRunningCost','roundRunningCost','settlementFee'];
         return {controls:[...document.querySelectorAll('.header-run,.mode-toggle,.cycle-toggle,.workflow-controls')].map(node=>{const r=node.getBoundingClientRect();return {left:r.left,right:r.right,width:node.clientWidth,scroll:node.scrollWidth};}),unique:ids.length===new Set(ids).size,inputs:fields.map(id=>{const node=document.getElementById(id),rect=node.getBoundingClientRect();return {id,label:document.querySelector(`label[for="${id}"]`)?.textContent,value:node.value,left:rect.left,right:rect.right};}),
           armDisabled:document.querySelector('#workflowStart').disabled,disarm:document.querySelector('#workflowStop').textContent,header:document.querySelector('#workflowManual').closest('header')!==null,belowHeader:document.querySelector('header').nextElementSibling.classList.contains('workflow-controls'),width:innerWidth};
       });

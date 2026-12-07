@@ -167,6 +167,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   }
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain,executionIssueRound,identityConflict:latest?.conflicts?.length>0});}
+  function scopePriorOrderStart(proof){
+    safetyStatus();
+    if(!safety.scopePriorOrderStart(proof,latest,observerTransport?.acceptsRecord(latest?.acquisition)))return false;
+    executionUncertain=null;executionIssueRound=undefined;
+    return true;
+  }
   try {
     const archive=timing.measure('archive_read',()=>readArchive(logFile,now()));archiveMetadata=archive.metadata;
     if (archive.metadata.archivePartial) logStatus='restore_partial';
@@ -194,7 +200,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   provider = timing.measure('provider_create',()=>createProviderSession({getContext:context, fetchImpl,usageFetchImpl, now, credentialStore, stateStore,requireLive:true,
     onAcceptedForecast:()=>advanceShadow(),
     getRunningCost:at=>runningCosts.estimate(at),onUsage:(kind,event)=>runningCosts[kind](event),
-    getSafety:safetyStatus,resumeSafety:(id,proof)=>safety.resume(id,proof),recoverSafetyData:value=>safety.recoverData(value),
+    getSafety:safetyStatus,resumeSafety:(id,proof)=>safety.resume(id,proof),recoverSafetyData:value=>safety.recoverData(value),scopePriorOrderStart,
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
     // Issuing a capture does not invalidate the previous fresh paired capture for display.
     ratingsPublishReady:packet=>packet.current?.liveUsable===true&&observerTransport.acceptsRecord(packet.current?.observation?.acquisition),
@@ -408,9 +414,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if(req.url==='/safety/prior-order-start'){
           const stopped=provider.status();
           if(stopped.running!==false||stopped.requestInFlight!==false||stopped.analysisResumePending!==false||stopped.forecastRefreshPending!==false)return reply(409,safetyStatus());
-          safetyStatus();
-          if(!safety.scopePriorOrderStart(incoming,latest,observerTransport?.acceptsRecord(latest?.acquisition)))return reply(409,safetyStatus());
-          executionUncertain=null;executionIssueRound=undefined;
+          if(!scopePriorOrderStart(incoming))return reply(409,safetyStatus());
           const scoped=safetyStatus();
           return reply(scoped.ready===true&&scoped.state==='healthy'&&scoped.incidentId===null&&scoped.observerGeneration===incoming.observerGeneration?200:409,scoped);
         }

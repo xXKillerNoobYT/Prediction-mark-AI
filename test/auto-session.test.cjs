@@ -315,6 +315,131 @@ test('unknown or lost commit outcome pauses, reports only round identity, and ca
     assert.doesNotMatch(JSON.stringify(f.engine.status())+JSON.stringify(f.issues),/PRIVATE_CANARY/);
   }
 });
+
+function ownedRolloverFixture(){
+  const f=withClock(engineFixture()),limits={...LIMITS,minRating:9,roundLimit:2};
+  const marker={attemptId:'attempt-owned-1',runId:'run-owned-1',roundKey:'round-1',
+    windowStart:'2026-11-16T01:00:00.000Z',windowEnd:'2026-11-16T01:15:00.000Z'};
+  const successor={roundKey:'round-2',start:marker.windowEnd,end:'2026-11-16T01:30:00.000Z',
+    exchangeContractId:'contract-2'};
+  Object.assign(f.context,{roundLimit:2,sessionDeadline:successor.end});
+  const unknown={order:{kind:'UNKNOWN',reason:'own_submission_unresolved'},ownedRolloverHold:marker,
+    executionBook:{state:'blocked',scope:'app-owned-entry',reason:'own_submission_unresolved',currentRound:{roundKey:marker.roundKey}}};
+  f.commit(()=>unknown);
+  const next=(strength=9)=>{
+    f.advance(Date.parse(successor.start)+2000-f.now());
+    const at=new Date(f.now()).toISOString();
+    Object.assign(f.context,{roundKey:successor.roundKey,roundEnd:successor.end,elapsedRounds:2,
+      runningCostEstimate:{status:'assumed',value:2,roundStart:successor.start,asOf:at}});
+    f.context.privateReply.order={kind:'IDLE'};
+    f.context.privateReply.snapshot.binding.roundKey=successor.roundKey;
+    Object.assign(f.proposal,{id:'next-market-entry',roundKey:successor.roundKey,side:'NO',strength,inputAsOf:at,
+      expiresAt:new Date(f.now()+30000).toISOString()});
+  };
+  return {...f,limits,marker,successor,unknown,next};
+}
+
+test('Auto owned rollover preserves the charged run, then applies the same EV trigger in the next market',async()=>{
+  const f=ownedRolloverFixture();
+  await f.engine.arm(f.limits);await f.engine.tick();
+  const hold=f.engine.ownedRolloverHold?.();
+  assert.deepEqual(hold,f.marker);
+  assert.equal(Object.isFrozen(hold),true);
+  assert.equal(f.engine.status().state,'paused');
+  assert.deepEqual(f.issues,[{roundKey:'round-1'}]);
+  const charged={spentCents:90,reservedCents:0,contracts:2,submittedOrders:1,elapsedRounds:1};
+  assert.deepEqual(f.engine.status().progress,charged);
+  f.next(8);
+  await f.engine.tick();
+  assert.equal(f.commits().length,1,'new quotes alone cannot authorize continuation');
+  const before=f.events.length;
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),true);
+  assert.equal(f.engine.status().state,'armed');
+  assert.deepEqual(f.engine.status().limits,f.limits);
+  assert.deepEqual(f.engine.status().progress,charged);
+  assert.equal(f.events.length,before,'resuming does not prepare or submit an order');
+  assert.equal(f.engine.ownedRolloverHold(),null);
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),false,'the held attempt cannot authorize a second resume');
+  f.commit(null);
+  await f.engine.tick();
+  assert.equal(f.prepares().length,1,'the next market still requires Auto EV 9');
+  f.proposal.strength=9;
+  await f.engine.tick();
+  assert.deepEqual(f.commits().map(({p})=>[p.roundKey,p.side]),[['round-1','YES'],['round-2','NO']]);
+  assert.deepEqual(f.engine.status().progress,{spentCents:180,reservedCents:0,contracts:4,submittedOrders:2,elapsedRounds:2});
+});
+
+test('Auto owned rollover rejects foreign, same, skipped, premature, and expired successor evidence',async()=>{
+  const f=ownedRolloverFixture();
+  await f.engine.arm(f.limits);await f.engine.tick();
+  const hold=f.engine.ownedRolloverHold?.();
+  assert.deepEqual(hold,f.marker);
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),false,'the successor is not yet open');
+  f.next();
+  assert.equal(f.engine.resumeOwnedRollover({...hold,attemptId:'other-attempt'},f.successor),false);
+  for(const successor of [{...f.successor,roundKey:f.marker.roundKey},
+    {...f.successor,start:f.successor.end,end:'2026-11-16T01:45:00.000Z'},
+    {...f.successor,end:'2026-11-16T01:45:00.000Z'},
+    {...f.successor,exchangeContractId:''}]){
+    assert.equal(f.engine.resumeOwnedRollover(hold,successor),false,JSON.stringify(successor));
+  }
+  assert.deepEqual(f.engine.ownedRolloverHold(),f.marker,'invalid evidence did not consume the live hold');
+  f.advance(Date.parse(f.context.sessionDeadline)-f.now());
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),false);
+  await f.engine.tick();
+  assert.equal(f.commits().length,1);
+  assert.equal(f.engine.status().progress.spentCents,90);
+});
+
+test('Auto owned rollover leaves generic UNKNOWN, SUBMITTING, and mismatched ledger evidence terminal',async()=>{
+  for(const fault of ['missing marker','submitting','wrong ledger round']){
+    const f=ownedRolloverFixture();
+    if(fault==='missing marker')delete f.unknown.ownedRolloverHold;
+    if(fault==='submitting')f.unknown.order.kind='SUBMITTING';
+    if(fault==='wrong ledger round')f.unknown.executionBook.currentRound.roundKey='different-round';
+    await f.engine.arm(f.limits);await f.engine.tick();
+    assert.equal(f.engine.ownedRolloverHold?.(),null,fault);
+    f.next();
+    assert.equal(f.engine.resumeOwnedRollover(f.marker,f.successor),false,fault);
+    await f.engine.tick();
+    assert.equal(f.engine.status().state,'paused',fault);
+    assert.equal(f.engine.status().reason,'execution_uncertain',fault);
+    assert.equal(f.commits().length,1,fault);
+    assert.equal(f.engine.status().progress.spentCents,90,fault);
+  }
+});
+
+test('Auto owned rollover cannot restore authority after Disarm or a late COMMIT callback',async()=>{
+  const held=ownedRolloverFixture();
+  await held.engine.arm(held.limits);await held.engine.tick();
+  const hold=held.engine.ownedRolloverHold?.();
+  assert.deepEqual(hold,held.marker);
+  held.engine.disarm('user_disarmed');
+  held.next();
+  assert.equal(held.engine.ownedRolloverHold(),null);
+  assert.equal(held.engine.resumeOwnedRollover(hold,held.successor),false);
+  await held.engine.tick();
+  assert.equal(held.engine.status().state,'disarmed');
+  assert.equal(held.engine.status().progress.spentCents,90);
+
+  const late=ownedRolloverFixture();
+  let resolve;
+  late.commit(()=>new Promise(done=>{resolve=done;}));
+  await late.engine.arm(late.limits);
+  const tick=late.engine.tick();
+  await new Promise(setImmediate);
+  assert.equal(late.engine.status().progress.reservedCents,90);
+  late.engine.disarm('user_disarmed');
+  resolve(late.unknown);
+  await tick;
+  late.next();
+  assert.equal(late.engine.ownedRolloverHold(),null);
+  assert.equal(late.engine.resumeOwnedRollover(late.marker,late.successor),false);
+  await late.engine.tick();
+  assert.equal(late.engine.status().state,'disarmed');
+  assert.equal(late.engine.status().progress.spentCents,90);
+  assert.equal(late.commits().length,1);
+});
 test('verified pending receipt waits without another commit and exact filled receipt continues the same session',async()=>{
   const f=managedFixture();const result={id:'native-order',status:'PENDING',side:'YES',action:'BUY',quantity:2,limitCents:40};
   f.commit(()=>{f.context.privateReply.order={kind:'PENDING',result};return structuredClone(f.context.privateReply);});

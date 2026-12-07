@@ -190,18 +190,22 @@
       const contexts=previous.contexts.map(value=>value===context?{...value,receipt:nextReceipt}:value);
       const saved=await persist(previous,{schema:SCHEMA,ledger,contexts});return book(saved,{roundKey:s.attempts[index].roundKey,contractFingerprint:s.attempts[index].contractFingerprint});
     });}
-    function heldManualRunForMarket({roundKey,windowStart,windowEnd}){
+    function heldRunForMarket({roundKey,windowStart,windowEnd,attemptId,reviewFingerprint,ledgerId},mode){
       return enqueue(async()=>{
         const {ledger,contexts}=await load();
         const run=ledger.runs.find(value=>value.closedAt===null);
-        if(run?.mode!=='manual'||ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state)))return null;
+        if(run?.mode!==mode||ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state))
+          ||mode==='auto'&&(!text(attemptId)||!text(reviewFingerprint)||ledgerId!==ledger.ledgerId))return null;
         const held=ledger.attempts.some(order=>order.runId===run.runId&&order.roundKey===roundKey&&order.state==='UNKNOWN'
+          &&(mode==='manual'||order.attemptId===attemptId&&order.reviewFingerprint===reviewFingerprint)
           &&contexts.some(context=>context.attempt.attemptId===order.attemptId
             &&context.marketWindow.start===windowStart&&context.marketWindow.end===windowEnd));
         return held?run.runId:null;
       }).catch(()=>null);
     }
-    return {enrollDeclaredPool,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,revoke};
+    const heldManualRunForMarket=market=>heldRunForMarket(market,'manual');
+    const heldAutoRunForMarket=marker=>heldRunForMarket(marker,'auto');
+    return {enrollDeclaredPool,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,revoke};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

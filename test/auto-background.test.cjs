@@ -2,11 +2,14 @@ const test=require('node:test'),assert=require('node:assert/strict'),vm=require(
 const AutoSession=require('../extension/auto-session.js');
 const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
+const Proposals=require('../extension/proposals.js'),OwnOrders=require('../extension/own-orders.js'),OwnExecution=require('../extension/own-execution.js');
+const OwnOrderReceipt=require('../extension/own-order-receipt.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
 function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
+  let executionBook=null;
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
   const state={enabled:true,jevRunning:true,safetyState:'healthy',eventTabId:1,spotTabId:2,collectorCommandId:1,collectorReadyCommandId:1,observationBinding:{...binding,eventTabId:1},
@@ -34,7 +37,8 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     state.observationBinding={...binding,eventTabId:1};Object.assign(p,binding);
     assert.ok(Proof.captureIdentity(state.observation,binding,T),'the fixture must supply real public original identity');
   }
-  const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'}});
+  const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'},
+    ...(executionBook?{executionBook:structuredClone(executionBook)}:{})});
   const chrome={storage:{local:{async get(keys){if(storageReadHook)await storageReadHook(keys);return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
     tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
@@ -62,8 +66,8 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const context=vm.createContext({chrome,Date:Clock,Market,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
-    OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes)},
-    Proposals:{build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
+    OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
+    Proposals:{appContext:Proposals.appContext,build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
     fetch:async(url,options)=>{
       if(workflowFetch){const intercepted=await workflowFetch(url,options);if(intercepted!==undefined)return intercepted;}
       if(url.endsWith('/public-settlement')){const body=JSON.parse(options.body);proofRequests.push(body);return new Response(JSON.stringify(await proofReply(body)));}
@@ -93,7 +97,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     privateLookupPending:()=>vm.runInContext('privateRequests.size>0',context),
     health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
-    automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,
+    automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,executionBook:value=>{executionBook=value;},
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
       observedAt:iso(now),resolutionTime:identity.window.end,settlementTime:identity.window.end,value:'100.00',winner:'YES',source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'}};},
     nextCycle:()=>{now=T+840000;Object.assign(binding,{roundKey:'next-round'});account.observedAt=iso(now);account.position={state:'none'};
@@ -721,6 +725,68 @@ test('holding through official settlement waits without stopping and enters the 
   r.provider.lastForecast={};await r.tick();
   assert.equal(r.events.filter(event=>event.event==='COMMIT').length,2);assert.equal(r.status().progress.spentCents,92);
   assert.equal(r.writes.filter(write=>write.body.action==='start').length,1);assert.equal(r.writes.some(write=>write.body.action==='stop'),false);
+});
+
+test('a confirmed owned prior fill allows current Auto evaluation while settlement proof still runs',async()=>{
+  for(const scenario of ['owned fill','retained owned fill','foreign order','changed native identity','unknown fees','covered quantity mismatch','exhausted pool']){
+    const r=rig({workflowWrites:true,settlement:true});
+    assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+    await r.tick();
+    const old={...r.account.binding},oldWindow={...r.state.observation.window};
+    const clear={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0,items:[]};
+    const brokerOrderId='synthetic-receipt-BUY';
+    const nativeFill={id:scenario==='foreign order'?'other-order':brokerOrderId,action:'BUY',status:'FILLED',
+      side:'YES',quantity:1,filledQuantity:1,remainingQuantity:0,limitCents:40,roundKey:old.roundKey};
+    if(scenario==='retained owned fill')r.order({kind:'FILLED',scope:'app-owned-entry',result:nativeFill});
+    else r.account.orders={...clear,filledEntryQuantity:1,items:[nativeFill]};
+    if(scenario==='covered quantity mismatch')r.account.position.quantity=2;
+    await r.automaticContext();
+    if(scenario==='changed native identity'){
+      old.contractFingerprint=r.account.binding.contractFingerprint='other-old-contract';
+      await r.automaticContext();
+    }
+    r.nextCycle();r.account.orders=clear;r.order({kind:'IDLE'});
+    r.account.binding.contractFingerprint=Public.contractFingerprint(r.state.observation);
+    const at=Date.parse(r.account.observedAt),feeCents=scenario==='unknown fees'?null:2;
+    const accountScope='fixture-account',createdAt=T,attemptId='first-entry',runId='owned-auto-run',reviewFingerprint='review-fingerprint';
+    let ledger=OwnOrders.initialize({ledgerId:'owned-ledger',accountScope,declaredCapCents:scenario==='exhausted pool'?42:200,at:T});
+    ledger=OwnOrders.beginRun(ledger,{runId,mode:'auto',maxSpendCents:200,maxContractsPerCycle:1,maxPriceCents:99,
+      quantitySettingsFingerprint:'sizing',at:T,expectedRevision:ledger.revision});
+    ledger=OwnOrders.reserveAttempt(ledger,{...old,attemptId,reviewId:'review-id',runId,accountScope,reviewFingerprint,action:'BUY',side:'YES',quantity:1,limitCents:40,
+      feesCents:2,reservedCents:42,quantitySettingsFingerprint:'sizing',at:T,expectedRevision:ledger.revision});
+    ledger=OwnOrders.markDispatched(ledger,{attemptId,at:T,expectedRevision:ledger.revision});
+    const receipt={attemptId,brokerOrderId,accountScope,contractFingerprint:old.contractFingerprint,reviewFingerprint,receiptSequence:1,status:'FILLED',
+      filledQuantity:1,remainingQuantity:0,ownership:'native-submit-correlated',observedAt:T,receivedAt:T,sourceUpdatedAt:T,feeCents,feeUnit:feeCents===null?null:'cents'};
+    ledger=OwnOrders.applyOwnedReceipt(ledger,{...receipt,at:T,expectedRevision:ledger.revision});
+    const journal={schema:'app-owned-execution-store/v1',ledger,contexts:[{receipt,marketWindow:oldWindow,attempt:{attemptId,accountScope,
+      contractFingerprint:old.contractFingerprint,reviewFingerprint,quantity:1,createdAt,expiresAt:T+1000,
+      binding:{documentId:old.documentId,collectorCommandId:old.collectorCommandId,generation:1},adapterId:'fixture-adapter',submitRequestId:'first-submit'}}]};
+    const store=OwnExecution.create({storage:{read:async()=>journal,write:async()=>assert.fail('read-only journal')},
+      core:OwnOrders,receipts:OwnOrderReceipt,now:()=>at,noKnownLegacyOwnUnresolved:()=>true});
+    const book=await store.readBook(r.account.binding);
+    assert.equal(book.state,scenario==='unknown fees'?'blocked':'ready',scenario);
+    assert.equal(book.readTargets[0].lastReceipt.status,'FILLED',scenario);
+    r.executionBook(book);
+    const owned=scenario==='owned fill'||scenario==='retained owned fill';
+    if(owned){
+      const forecast=r.provider.lastForecast;
+      r.provider.lastForecast=null;
+      await r.tick();
+      assert.equal(r.status().state,'armed',scenario);
+      assert.equal(r.status().reason,'forecast_unavailable_or_changed',scenario);
+      assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1,scenario);
+      r.provider.lastForecast=forecast;
+    }
+    const context=await r.automaticContext();
+    await new Promise(setImmediate);
+    assert.equal(context.ready,owned,scenario);
+    assert.equal(context.settlementWait,!owned,scenario);
+    assert.deepEqual(Object.keys(r.proofRequests[0]),['identity'],scenario);
+    assert.equal(r.proofRequests.length,1,scenario);
+    assert.equal(r.status().progress.spentCents,46,scenario);
+    assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1,scenario);
+    assert.equal(r.retained().find(item=>item.roundKey===old.roundKey).terminalContractProof,undefined,scenario);
+  }
 });
 
 async function heldRollover(){

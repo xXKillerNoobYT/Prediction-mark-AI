@@ -381,22 +381,35 @@ function manualContinuationFixture(options={}){
   const safety=()=>({...supervisor.observe({connection,collectorStopped:false,executionUncertain:held,executionIssueRound:held?origin:undefined,
     snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),...override});
   const provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>history.packet(market.observation,market.spot,now,s),
+    scopePriorOrderStart:proof=>{
+      options.onScope?.(proof);
+      if(!options.scopePriorOrders||!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;
+      held=false;
+      return true;
+    },
     appendForecast:options.appendForecast||(()=>{}),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
   function at(time,quarter,source){
     now=time;market=continuityMarket(now,quarter,true);
     if(source==='missing')market.observation=null;
     if(source==='unpaired')market.observation={...market.observation,acquisition:null};
   }
-  const start=(optIn=true,limit=5)=>{
+  const start=(optIn=true,limit=5,mode='manual')=>{
     provider.configure({key:'synthetic-offline-key',commandId:1});
     provider.updateSettings({...provider.status().settings,roundLimit:limit,intervalSeconds:30});
-    return provider.control({action:'start',newSession:true,...(optIn?{manualContinuation:true}:{}),commandId:2});
+    const continuation=mode==='auto'?{autoContinuation:true}:{manualContinuation:true};
+    return provider.control({action:'start',newSession:true,...(optIn?continuation:{}),commandId:2});
   };
   const successor=()=>{
     const {roundKey,window,exchangeContractId}=market.observation;
     return {roundKey,start:window.start,end:window.end,exchangeContractId};
   };
-  return {provider,start,end,at,connection,override,successor,calls:()=>calls,hold(){held=true;provider.reconcileContext();return provider.status();}};
+  const priorOrderStart=pause=>{
+    const o=market.observation,{eventId,instrumentId,symbol}=o.pairs[0].quoteEvidence;
+    return {incidentId:pause.ratingsIncidentId,observerGeneration:pause.observerGeneration,roundKey:o.roundKey,
+      contractFingerprint:PublicRecords.contractFingerprint(o),eventId,instrumentId,symbol,
+      priorOrderMarkets:[{roundKey:pause.roundKey,start:pause.windowStart,end:pause.windowEnd}]};
+  };
+  return {provider,start,end,at,connection,override,successor,priorOrderStart,calls:()=>calls,hold(){held=true;provider.reconcileContext();return provider.status();}};
 }
 
 test('Manual execution hold continues ratings only in the adjacent quarter on the original countdown and cadence',async()=>{
@@ -434,6 +447,75 @@ test('Manual execution hold continues ratings only in the adjacent quarter on th
     assert.equal(provider.status().analysisSession.deadline,proof.deadline);
     at(Date.parse(proof.deadline),2);assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),3);
   }finally{provider.stop();}
+});
+
+test('Manual continuation scopes an earlier order only for the exact successor and keeps its original cadence',async()=>{
+  for(const fault of ['none','foreign event','wrong historical order','wrong successor','explicit Stop']){
+    const scopeCalls=[];
+    const f=manualContinuationFixture({scopePriorOrders:true,onScope:value=>scopeCalls.push(value)});
+    const {provider,start,end,at,hold,successor,priorOrderStart,calls}=f;
+    try{
+      const original=start();
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      const pause=hold().manualRatingsPause;
+      assert.ok(pause);
+      if(fault==='explicit Stop')provider.control({action:'stop',commandId:3});
+      at(end+1000,1);
+      const next=successor(),proof=priorOrderStart(pause);
+      if(fault==='foreign event')proof.eventId='11111111-1111-4111-8111-111111111112';
+      if(fault==='wrong historical order')proof.priorOrderMarkets[0].roundKey='foreign-round';
+      const result=provider.control({action:'continue_manual_ratings',...pause,commandId:4,priorOrderStart:proof,
+        successor:fault==='wrong successor'?{...next,exchangeContractId:'foreign-instrument'}:next});
+      assert.equal(scopeCalls.length,['none','foreign event'].includes(fault)?1:0,fault);
+      assert.equal(result.running,['none','foreign event'].includes(fault),fault);
+      if(fault==='none'){
+        assert.equal(result.purpose,null);assert.equal(result.safety.ready,true);assert.equal(result.safety.incidentId,null);
+        assert.deepEqual(result.manualEntryContinuation,next);
+        assert.equal(result.analysisSession.anchorStart,original.analysisSession.anchorStart);
+        assert.equal(result.analysisSession.deadline,original.analysisSession.deadline);
+        assert.equal(result.analysisSession.limit,original.analysisSession.limit);
+        assert.equal(result.settings.intervalSeconds,30);
+        assert.equal((await provider.tick()).status,'not_due');assert.equal(calls(),1);
+        at(end+21000,1);assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(calls(),2);
+        assert.equal(provider.status().analysisSession.deadline,original.analysisSession.deadline);
+      }else{
+        assert.equal(result.manualEntryContinuation,undefined,fault);assert.equal(result.safety.ready,false,fault);
+        assert.equal(result.purpose,fault==='foreign event'?'ratings_only':null,fault);
+      }
+    }finally{provider.stop();}
+  }
+});
+
+test('Auto provider continuation requires scoped order proof and retains its original countdown',async()=>{
+  for(const fault of ['none','Manual mode request','missing proof','foreign proof','prior Stop']){
+    const scopeCalls=[];
+    const {provider,start,end,at,hold,successor,priorOrderStart,calls}=manualContinuationFixture({scopePriorOrders:true,onScope:value=>scopeCalls.push(value)});
+    try{
+      const original=start(true,5,'auto');
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      const pause=hold().manualRatingsPause;
+      assert.ok(pause,fault);
+      assert.equal(pause.autoContinuation,undefined);
+      if(fault==='prior Stop')provider.control({action:'stop',commandId:3});
+      at(end+1000,1);
+      const next=successor(),proof=priorOrderStart(pause);
+      if(fault==='foreign proof')proof.eventId='11111111-1111-4111-8111-111111111112';
+      const resumed=provider.control({action:'continue_manual_ratings',...pause,commandId:4,successor:next,
+        ...(fault==='Manual mode request'?{}:{autoContinuation:true}),...(fault==='missing proof'?{}:{priorOrderStart:proof})});
+      assert.equal(scopeCalls.length,['none','foreign proof'].includes(fault)?1:0,fault);
+      assert.equal(resumed.running,fault==='none',fault);
+      assert.equal(resumed.purpose,null,fault);
+      assert.equal(resumed.manualEntryContinuation,undefined,fault);
+      if(fault==='none'){
+        assert.deepEqual(resumed.autoEntryContinuation,next);
+        assert.equal(resumed.safety.ready,true);assert.equal(resumed.safety.incidentId,null);
+        assert.equal(resumed.analysisSession.anchorStart,original.analysisSession.anchorStart);
+        assert.equal(resumed.analysisSession.deadline,original.analysisSession.deadline);
+        assert.equal(resumed.analysisSession.limit,original.analysisSession.limit);
+        assert.equal((await provider.tick()).status,'not_due');assert.equal(calls(),1);
+      }else assert.equal(resumed.autoEntryContinuation,undefined,fault);
+    }finally{provider.stop();}
+  }
 });
 
 for(const fault of ['stop','disconnect','key','new session','changed generation','changed instance','changed incident',
