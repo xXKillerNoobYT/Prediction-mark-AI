@@ -894,6 +894,81 @@ test('real background uncertainty remains a hard hold through public and private
   assert.equal(ordinary.events.filter(event=>event.event==='COMMIT').length,1,'ordinary source recovery still proceeds without an uncertainty latch');
 });
 
+test('Auto source readiness waits for fresh matching current quotes without stopping or duplicating an entry',async()=>{
+  for(const source of ['stale','incomplete']){
+    const r=rig({workflowWrites:true,settlement:true});
+    assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+    const deadline=r.provider.analysisSession.deadline;
+    r.state.collectorReadyCommandId=null;
+    if(source==='stale')r.stale();else for(const side of ['YES','NO'])r.quotes[side].askStatus='unknown';
+    assert.equal((await r.automaticContext()).reason,'fresh_observed_quotes_required');
+    for(let i=0;i<2;i++){
+      await r.tick();assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'fresh_observed_quotes_required');
+      assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'running');
+    }
+    assert.equal(r.events.filter(e=>e.event==='COMMIT').length,0);
+    assert.equal(r.writes.filter(w=>w.url.endsWith('/provider/control')&&w.body.action==='stop').length,0);
+    r.fresh();for(const side of ['YES','NO'])r.quotes[side].askStatus='fresh';r.state.collectorReadyCommandId=1;
+    await r.tick();await r.tick();
+    assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'holding_to_settlement');
+    assert.equal(r.events.filter(e=>e.event==='COMMIT').length,1);
+    assert.equal(r.provider.analysisSession.deadline,deadline);
+  }
+});
+
+test('Auto source readiness does not soften changed or incomplete current market identity',async()=>{
+  for(const fault of ['source','round','collector','tab','native fingerprint','missing binding','expired window']){
+    const r=rig({workflowWrites:true,settlement:true});
+    assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+    const original=structuredClone(r.state.observationBinding),fingerprint=r.account.binding.contractFingerprint,window=structuredClone(r.state.observation.window);
+    r.stale();r.state.collectorReadyCommandId=null;
+    if(fault==='source')r.state.observationBinding.sourceUrl='https://robinhood.com/events/other';
+    if(fault==='round')r.state.observationBinding.roundKey='other';
+    if(fault==='collector')r.state.observationBinding.collectorCommandId=2;
+    if(fault==='tab')r.state.observationBinding.eventTabId=2;
+    if(fault==='native fingerprint')r.account.binding.contractFingerprint='other';
+    if(fault==='missing binding')r.state.observationBinding=null;
+    if(fault==='expired window')r.state.observation.window={start:iso(T-960000),end:iso(T-60000)};
+    assert.equal((await r.automaticContext()).reason,'current_market_unverified',fault);
+    await r.tick();assert.equal(r.status().state,'paused',fault);assert.equal(r.status().reason,'current_market_unverified',fault);
+    r.state.observationBinding=original;r.account.binding.contractFingerprint=fingerprint;r.state.observation.window=window;
+    r.fresh();r.state.collectorReadyCommandId=1;await r.tick();
+    assert.equal(r.status().state,'paused',fault);assert.equal(r.events.filter(e=>e.event==='COMMIT').length,0,fault);
+  }
+});
+
+test('Auto source readiness preserves explicit Stop and own uncertainty through quote recovery',async()=>{
+  for(const fault of ['Stop','UNKNOWN']){
+    const r=rig({workflowWrites:true,settlement:true});
+    assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+    r.stale();r.state.collectorReadyCommandId=null;
+    if(fault==='UNKNOWN'){r.order({kind:'UNKNOWN',reason:'submission_response_lost'});r.account.orders.submissionPendingQuantity=1;}
+    await r.tick();
+    if(fault==='UNKNOWN'){assert.equal(r.status().state,'paused');assert.equal(r.status().reason,'execution_uncertain');}
+    else{const stopped=await r.invoke({type:'WORKFLOW_STOP'});assert.equal(stopped.state,'stopped');assert.equal(stopped.reason,'user_stopped');}
+    r.fresh();r.state.collectorReadyCommandId=1;await r.tick();
+    assert.equal(r.status().state,fault==='Stop'?'disarmed':'paused');assert.equal(r.events.filter(e=>e.event==='COMMIT').length,0);
+  }
+});
+
+test('Auto source readiness keeps the original rollover horizon and waits for a verified successor',async()=>{
+  const r=rig({workflowWrites:true,settlement:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits})).state,'running');
+  const deadline=r.provider.analysisSession.deadline;
+  r.advance(840000);r.account.observedAt=iso(T+840000);r.stale();r.state.collectorReadyCommandId=null;
+  Object.assign(r.provider.safety,{ready:false,state:'syncing',boundaryGrace:true,recoveryDeadline:iso(T+960000)});
+  await r.tick();assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'rollover_wait');
+  r.nextCycle();const o=r.state.observation;o.terms={...o.terms,window:{...o.window}};o.roundKey=Market.roundKey(o.window,o.terms.threshold,o.sourceUrl);
+  Object.assign(r.account.binding,{roundKey:o.roundKey,contractFingerprint:Public.contractFingerprint(o)});
+  r.state.observationBinding.roundKey=o.roundKey;Object.assign(r.proposal,{roundKey:o.roundKey,contractFingerprint:r.account.binding.contractFingerprint});
+  Object.assign(r.provider.safety,{ready:true,state:'healthy',boundaryGrace:false});
+  await r.tick();assert.equal(r.status().state,'armed');assert.equal(r.status().reason,'fresh_observed_quotes_required');
+  assert.equal(r.events.filter(e=>e.event==='COMMIT').length,0);
+  r.fresh();r.state.collectorReadyCommandId=1;await r.tick();await r.tick();
+  assert.equal(r.status().state,'armed');assert.equal(r.events.filter(e=>e.event==='COMMIT').length,1);
+  assert.equal(r.provider.analysisSession.deadline,deadline);assert.equal(r.provider.safety.recoveryDeadline,iso(T+960000));
+});
+
 test('actual background preparation uncertainty cannot become an automatic retry',async()=>{
   for(const evidence of ['UNKNOWN','SUBMITTING','submission quantity','ordinary miss']){
     let injected=false;

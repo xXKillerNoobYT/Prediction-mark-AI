@@ -26,7 +26,7 @@
     const actionAllowed=p=>policy==='managed'||policy==='buy_hold'&&p?.action==='BUY';
     const holding=s=>policy==='buy_hold'&&s?.position?.state==='held';
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
-    let recoveryPending=false,settlementWaiting=false,ownedHold=null;
+    let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null;
     // Retry pacing is per action class so entry misses never delay an exit.
     const retryAt={entry:0,close:0};
     const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
@@ -160,8 +160,10 @@
       ownedHold=null;state='armed';reason=null;return true;
     }
     function pauseRecovery(){
-      if(state==='submitting'){uncertain(lastContext?.roundKey);return stop('paused','execution_uncertain');}
-      if(state!=='armed'&&!recoveryPending)return status();
+      if(state==='submitting'&&cancelUnsentCommit?.()!==true){
+        uncertain(lastContext?.roundKey);return stop('paused','execution_uncertain');
+      }
+      if(!['armed','submitting'].includes(state)&&!recoveryPending)return status();
       if(!recoveryPending){const token=++generation;Promise.resolve().then(()=>requestPrivate('PAUSE',undefined,{reason:'source_recovery_wait'},token,session?.roundKey)).catch(()=>{});}
       state='paused';recoveryPending=true;reason='source_recovery_wait';return status();
     }
@@ -301,6 +303,7 @@
       if(state!=='armed'&&!recoveryPending)return status();const token=generation;let c,submitted=false;
       try{
         c=await readContext(token);if(token!==generation)return status();
+        if(recoveryPending&&c.reason==='native_pause_pending')return status();
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
         if(recovering(c)){lastClock=now();return pauseRecovery();}
         if(!pending&&c.boundaryGrace===true&&c.sessionId===session.id&&c.sizingFingerprint===session.sizing
@@ -382,11 +385,22 @@
         if(!actionAllowed(frozen)||!actionAllowed(current))return skip('automatic_action_not_allowed',c,token,frozen);
         const record={roundKey:c.roundKey,isClose,quantity:frozen.quantity,limitCents:r.limitCents,reserved,runningCost,exitCredit,
           exitReservePerContract:exitReserve,previousEntryAttempted:currentCycle.entryAttempted};
+        const beforeCommit={progress:{...progress},cycle:{...currentCycle}};
         consumed.add(frozen.id);progress.reservedCents=reserved;if(!isClose)progress.contracts+=frozen.quantity;progress.submittedOrders++;
         if(isClose){currentCycle.closeAttempted=true;currentCycle.exitReserveCents-=exitCredit;}
         else{currentCycle.entryAttempted=true;currentCycle.entryContracts+=frozen.quantity;currentCycle.exitReserveCents+=exitReserve*frozen.quantity;currentCycle.runningCostCharged=true;}
         state='submitting';reason=null;submitted=true;
-        const result=await request('COMMIT',frozen,{reviewId:r.id});
+        let canceledForRecovery=false;
+        const result=await request('COMMIT',frozen,{reviewId:r.id},cancelBeforeReservation=>{
+          cancelUnsentCommit=()=>{
+            if(token!==generation||cancelBeforeReservation()!==true)return false;
+            canceledForRecovery=true;
+            progress=beforeCommit.progress;
+            Object.assign(currentCycle,beforeCommit.cycle);
+            return true;
+          };
+        });
+        if(canceledForRecovery)return status();
         progress.spentCents+=reserved;progress.reservedCents=0;
         // An attempted submission stays charged before its uncertain reply revokes authority.
         if(retainOwnedRollover(result,c,token))return status();
@@ -415,7 +429,7 @@
         if(submitted){progress.spentCents+=progress.reservedCents;progress.reservedCents=0;uncertain(c?.roundKey);}
         if(token===generation)stop('paused',submitted?'execution_uncertain':'context_unavailable');
         return status();
-      }
+      }finally{cancelUnsentCommit=null;}
     }
     function tick(){if(busy)return busy;busy=run().finally(()=>{busy=null;});return busy;}
     return {arm,disarm,tick,status,pauseRecovery,ownedRolloverHold,resumeOwnedRollover};
