@@ -267,7 +267,7 @@ async function prepareOwnedWorkflow(attempt,valid){
   };
   try{
     await ratingsFenceBoot;if(!withinStart())return workflow.status();
-    if(message.mode==='manual'&&message.requireStopped===true){
+    if(message.requireStopped===true){
       const mutation=lastTicketMutation,quiet=()=>withinStart()&&lastTicketMutation===mutation
         &&![...privateRequests].some(record=>financialCommand(record.event))&&!['armed','submitting'].includes(autoSession?.status().state);
       const before=await ownBook(null);if(!quiet())return workflow.status();
@@ -281,7 +281,7 @@ async function prepareOwnedWorkflow(attempt,valid){
       const checkedAt=Date.now();
       try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch(error){
         const elapsed=Date.now()-checkedAt;
-        if(message.mode==='manual'&&error.httpStatus===409&&current()&&elapsed>=0&&elapsed<1000){
+        if(error.httpStatus===409&&current()&&elapsed>=0&&elapsed<1000){
           await new Promise(resolve=>setTimeout(resolve,500));
           if(current())try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch{}
         }
