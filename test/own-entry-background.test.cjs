@@ -894,6 +894,7 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
     }
     const f=fixture({...seed,feed:scenario==='no-book'?'dom-only':true,realWorkflow:true,marketAt,priorAckGeneration:scenario==='mismatch-ack'?'old-generation':'fixture'});stoppedPriorRun(f);
     if(scenario!=='disconnected')await f.capture();
+    else{const timer=f.context.setTimeout;f.context.setTimeout=(callback,ms,...args)=>ms===500?setImmediate(()=>{f.advance(5000);callback(...args);}):timer(callback,ms,...args);}
     if(scenario==='unfunded'){
       // Reuse the actual prior reservation and give the new run only one cent.
       const cap=1,started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits:{...limits,maxSpendCents:cap},requireStopped:true});
@@ -905,7 +906,7 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
       }
     }else{
       const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
-      if(mode==='manual'&&scenario==='disconnected'){assert.equal(started.status,'app_entry_blocked');assert.equal(started.reason,'own_ledger_unavailable');}
+      if(scenario==='disconnected')assert.equal(started.state,'stopped');
       else if(mode==='manual')assert.equal(started.purpose,'ratings_only');else assert.equal(started.reason,'execution_uncertain');
       assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,scenario==='mismatch-ack'?1:0,scenario);
     }
@@ -1129,7 +1130,7 @@ test('actual native opening fees enforce the same positive reviewed trading valu
 });
 
 
-test('PR75 Manual Start waits within its admission window for the later public market proof',async()=>{
+for(const mode of ['manual','auto'])test('DEC08 '+mode+' first paired later market remains inside the original admission',async()=>{
   const oldAt=Date.parse('2027-01-01T04:49:00Z'),marketAt=Date.parse('2027-01-01T05:31:00Z');
   const saved=await pastUnknown(oldAt);
   for(const previousPair of [false,true]){
@@ -1147,7 +1148,7 @@ test('PR75 Manual Start waits within its admission window for the later public m
     const waits=[],nativeTimer=f.context.setTimeout;
     f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
     const flush=async()=>{for(let n=0;n<30;n++)await new Promise(setImmediate);};
-    const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+    const pending=f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
     await flush();assert.equal(waits.length,1);
     for(let n=0;n<2;n++){f.advance(500);waits.shift()();await flush();}
     const starts=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start');
@@ -1161,7 +1162,7 @@ test('PR75 Manual Start waits within its admission window for the later public m
     const started=await pending;
     assert.equal(started.state,'running',JSON.stringify(started));assert.notEqual(started.purpose,'ratings_only',JSON.stringify({previousPair,started}));
     assert.equal(started.deadline,iso(Date.parse(f.state.observation.window.start)+5*900000));
-    assert.equal(started.remainingCycles,5);assert.equal(started.automatic.state,'disarmed');
+    assert.equal(started.remainingCycles,5);assert.equal(started.automatic.state,mode==='auto'?'armed':'disarmed');
     const book=await f.call({type:'OWN_POOL_STATUS'});
     assert.equal(book.state,'ready');assert.equal(book.reason,null);assert.equal(book.priorMarketSubmissionHeld,true);
     assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
@@ -1171,13 +1172,13 @@ test('PR75 Manual Start waits within its admission window for the later public m
   }
 });
 
-test('PR75 Stop wins while a later-market Start is waiting for its first paired proof',async()=>{
+for(const mode of ['manual','auto'])test('DEC08 '+mode+' Stop wins during the first pair wait',async()=>{
   const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z'));
   const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:Date.parse('2027-01-01T05:31:00Z')});
   stoppedPriorRun(f);const original=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
   const waits=[],nativeTimer=f.context.setTimeout;
   f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
-  const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  const pending=f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
   for(let n=0;n<30;n++)await new Promise(setImmediate);
   assert.equal(waits.length,1);
   const stopped=await f.call({type:'WORKFLOW_STOP'});assert.equal(stopped.state,'stopped');assert.equal(stopped.reason,'user_stopped');
@@ -1189,12 +1190,12 @@ test('PR75 Stop wins while a later-market Start is waiting for its first paired 
 });
 
 
-test('PR75 a first current proof at the original admission deadline cannot start or alter the old reservation',async()=>{
+for(const mode of ['manual','auto'])test('DEC08 '+mode+' the admission deadline retains the old reservation',async()=>{
   const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z')),marketAt=Date.parse('2027-01-01T05:31:00Z');
   const f=fixture({...saved,feed:true,realWorkflow:true,marketAt});stoppedPriorRun(f);
   const original=structuredClone(f.state.appOwnedEntryJournal),waits=[],nativeTimer=f.context.setTimeout;
   f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
-  const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  const pending=f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
   for(let n=0;n<30;n++)await new Promise(setImmediate);
   assert.equal(waits.length,1);f.moveTo(fixture({feed:true,marketAt:marketAt+5000}));await f.capture();waits.shift()();
   const result=await pending;assert.equal(result.state,'stopped');
@@ -1204,7 +1205,7 @@ test('PR75 a first current proof at the original admission deadline cannot start
 });
 
 
-test('PR75 a collector change after verified market authorization cannot use a new epoch',async()=>{
+for(const mode of ['manual','auto'])test('DEC08 '+mode+' a post-proof collector change cannot reacquire an epoch',async()=>{
   const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z'));
   const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:Date.parse('2027-01-01T05:31:00Z')});
   stoppedPriorRun(f);await f.capture();const original=structuredClone(f.state.appOwnedEntryJournal);
@@ -1217,8 +1218,45 @@ test('PR75 a collector change after verified market authorization cannot use a n
     }
     return response;
   };
-  const result=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  const result=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
   assert.equal(changed,true);assert.equal(result.state,'stopped');
   assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,0);
   assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+});
+
+
+for(const scenario of ['transient-409','http-503','repeated-409','slow-409','mismatched-ack','Stop','collector-change','deadline'])test('DEC08 Auto prior-market retry '+scenario,async()=>{
+  const saved=await pastUnknown(Date.parse('2027-01-01T04:09:00Z'));
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:Date.parse('2027-01-01T07:31:00Z'),priorAckGeneration:scenario==='mismatched-ack'?'old-generation':'fixture'});
+  stoppedPriorRun(f);await f.capture();
+  const original=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts),send=f.context.fetch,timer=f.context.setTimeout;
+  let posts=0;
+  f.context.fetch=async(url,options)=>{
+    if(url.endsWith('/safety/prior-order-start')){
+      posts++;
+      if(posts===1||scenario==='repeated-409'){
+        if(scenario==='slow-409')f.advance(1000);
+        return new Response('{}',{status:scenario==='http-503'?503:409});
+      }
+    }
+    return send(url,options);
+  };
+  f.context.setTimeout=(callback,ms,...args)=>ms===500?setImmediate(async()=>{
+    if(scenario==='Stop')await f.call({type:'WORKFLOW_STOP'});
+    if(scenario==='collector-change'){f.state.collectorCommandId=2;f.changes({collectorCommandId:{oldValue:1,newValue:2}});}
+    f.moveTo(fixture({feed:true,marketAt:Date.parse('2027-01-01T07:31:00Z')+(scenario==='deadline'?5000:500)}));callback(...args);
+  }):timer(callback,ms,...args);
+  const started=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:5,limits,requireStopped:true});
+  if(scenario==='transient-409'){
+    assert.equal(started.state,'running',JSON.stringify(started));assert.equal(started.purpose,undefined);
+    assert.equal(started.automatic.state,'armed');assert.equal(started.remainingCycles,5);
+    assert.equal(started.deadline,'2027-01-01T08:45:00.000Z');
+  }else{
+    assert.notEqual(started.state,'running',scenario);
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'stopped');
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,0);
+  }
+  assert.equal(posts,['transient-409','repeated-409','mismatched-ack'].includes(scenario)?2:1,scenario);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original);
+  assert.equal(f.clicks(),0);assert.equal(f.events.some(e=>e.event==='PREPARE'||e.event==='COMMIT'),false);
 });
