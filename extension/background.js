@@ -447,9 +447,9 @@ function mutateResearchEntry(message){
     publishEntry(entryMutation?.roundKey||change.roundKey);return entryMutation===change?entryView(change.roundKey):revokedEntry(authority);
   });entryQueue=task;return task;
 }
-const automaticRequest=(event,proposal,extra={},onPauseFailure,onPauseDispatch)=>manualPriorOrderScope()&&financialCommand(event)
+const automaticRequest=(event,proposal,extra={},onPauseFailure,onPauseDispatch,registerCommitAbort)=>manualPriorOrderScope()&&financialCommand(event)
   ?Promise.resolve(ratingsLocked()):requestPrivate({type:'privateTicket',event,proposal,...extra,
-  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure,onPauseDispatch);
+  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure,onPauseDispatch,registerCommitAbort);
 async function automaticUnavailable(reason,observation=null){
   const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
   automaticRead={ready:false,reason,...(executionBook?{privateReply:{executionBook}}:{})};automaticReadAt=Date.now();return automaticRead;
@@ -469,6 +469,9 @@ async function automaticContext(statusOnly=false){
       if(provider.running!==true||provider.safety?.ready!==true)return automaticUnavailable('jev_or_safety_paused',state.observation);
     }
     const privateReply=await automaticRequest('READ');
+    if(privateReply?.status?.kind==='PAUSED'&&privateReply.status.reason==='native_pause_pending'&&!privateReply.snapshot){
+      return automaticUnavailable('native_pause_pending',state.observation);
+    }
     const latest=await chrome.storage.local.get(keys);
     const statusResponse=await fetch('http://127.0.0.1:8765/provider/status',
       {cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
@@ -484,6 +487,16 @@ async function automaticContext(statusOnly=false){
     const quotes=PublicRecords.quoteStatuses(o,at,5000),binding=latest.observationBinding,session=provider.analysisSession;
     const privateContext=privateReply?.snapshot,held=privateContext?.position;
     const appContext=globalThis.Proposals?.appContext?.(privateReply,at);
+    const nativeBinding=privateContext?.binding;
+    const freshnessWait=latest.collectorReadyCommandId!==latest.collectorCommandId
+      &&Number.isSafeInteger(latest.collectorCommandId)&&Number.isSafeInteger(latest.eventTabId)
+      &&typeof o?.roundKey==='string'&&o.roundKey.trim()&&typeof o?.sourceUrl==='string'&&o.sourceUrl.trim()
+      &&o.terms&&Date.parse(o.window?.start)<=at&&at<Date.parse(o.window?.end)
+      &&Date.parse(o.window.end)-Date.parse(o.window.start)===900000
+      &&nativeBinding?.tabId===latest.eventTabId&&nativeBinding?.collectorCommandId===latest.collectorCommandId
+      &&nativeBinding?.roundKey===o.roundKey&&nativeBinding?.sourceUrl===o.sourceUrl
+      &&typeof nativeBinding?.contractFingerprint==='string'&&nativeBinding.contractFingerprint.trim()
+      &&nativeBinding.contractFingerprint===PublicRecords.contractFingerprint(o);
     const entrySourcesReady=['YES','NO'].some(side=>quotes[side]?.askStatus==='fresh');
     const heldBid=quotes[held?.side],closeSourceReady=held?.state==='held'&&privateContext?.orders?.state==='known'
       &&heldBid?.bidStatus==='fresh'&&Number.isFinite(heldBid.bid)&&Math.floor(heldBid.bid)>=1;
@@ -492,10 +505,10 @@ async function automaticContext(statusOnly=false){
     else if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId
       ||latest.observation?.roundKey!==state.observation?.roundKey)reason='observation_session_changed';
     else if(binding?.collectorCommandId!==latest.collectorCommandId||binding?.eventTabId!==latest.eventTabId
-      ||binding?.roundKey!==o?.roundKey||binding?.sourceUrl!==o?.sourceUrl||latest.collectorReadyCommandId!==latest.collectorCommandId)reason='current_market_unverified';
+      ||binding?.roundKey!==o?.roundKey||binding?.sourceUrl!==o?.sourceUrl||latest.collectorReadyCommandId!==latest.collectorCommandId&&!freshnessWait)reason='current_market_unverified';
     else if(provider.running!==true||provider.safety?.ready!==true||latest.jevRunning!==true||latest.safetyState!=='healthy')reason='jev_or_safety_paused';
     else if(session?.phase!=='active'||!session.anchorStart)reason='analysis_session_inactive';
-    else if(!snapshot.liveUsable||!entrySourcesReady&&!closeSourceReady)reason='fresh_observed_quotes_required';
+    else if(freshnessWait||!snapshot.liveUsable||!entrySourcesReady&&!closeSourceReady)reason='fresh_observed_quotes_required';
     const cost=provider.runningCostEstimate,runningCostEstimate=cost?{status:cost.status,value:cost.value,roundStart:cost.roundStart,asOf:cost.asOf}:null;
     const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
     const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
@@ -526,7 +539,8 @@ async function automaticContext(statusOnly=false){
     automaticRead=value;automaticReadAt=at;return value;
   }catch{return automaticUnavailable('automatic_context_unavailable');}
 }
-const autoSession=globalThis.AutoSession?.create({read:automaticContext,request:automaticRequest,now:Date.now,executionPolicy:'buy_hold',
+const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date.now,executionPolicy:'buy_hold',
+  request:(event,proposal,extra,registerCommitAbort)=>automaticRequest(event,proposal,extra,undefined,undefined,registerCommitAbort),
   onComplete:async()=>{
     if(autoSession?.status().reason==='spending_limit_reached'&&workflow?.status().state!=='stopped'){
       if(workflow.status().state!=='completed')await workflow.stop('completed','spending_limit_reached');
@@ -1465,7 +1479,7 @@ async function ownedAutoRolloverProof(record,reply){
   if(await ownExecution.heldAutoRunForMarket(hold)!==hold.runId||!matching(await chrome.storage.local.get(entryMarketKeys)))return null;
   return hold;
 }
-function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch){
+function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,registerCommitAbort){
   const fenceGeneration=ratingsGeneration;
   if(financialCommand(message.event)&&ratingsHold())return Promise.resolve(ratingsLocked());
   const read=message.event==='READ';
@@ -1505,6 +1519,14 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch){
         ?{status:{kind:'PAUSED',reason:'native_order_pending'},order:current.order}:unavailable;
     };
     const publish=value=>{endManualRouting?.();privateRequests.delete(record);reply(value);};
+    let commitPhase='routing';
+    if(message.event==='COMMIT')registerCommitAbort?.(()=>{
+      if(commitPhase!=='routing'||record.terminal||record.roleInvalidated||record.dispatched||Date.now()>=record.expiresAt)return false;
+      commitPhase='canceled';
+      record.terminal=true;
+      publish({order:{kind:'PAUSED',reason:'source_recovery_wait',noClickConfirmed:true}});
+      return true;
+    });
     async function cancel(pauseFailure){
       if(read)return readUnavailable();
       if(record.submissionReserved){
@@ -1573,6 +1595,8 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch){
         if(entryAction(prior.order.review)){
           record.entry=true;record.entryAuthority=prior.entryAuthority?.reviewId===message.reviewId?prior.entryAuthority.stamp:null;
         }
+        // From this point on the workflow or journal can hold a reservation.
+        commitPhase='reserving';
         if(prior.order.review?.action!=='CANCEL'){
           const failure=workflow?.reserve(prior.order.review,publicState.observation?.window?.end);
           if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
@@ -1645,11 +1669,13 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch){
     const outcome=pausing?messageDeadline(routing,remaining,pauseDeadline)
       :manual?Promise.race([routing,messageDeadline(manualRouting,remaining,pauseDeadline).then(()=>routing)]):routing;
     outcome.catch(error=>{
+      if(commitPhase==='canceled')return;
       if(pausing||manual)record.terminal=true;
       if(!onPauseFailure)return cancel();
       const route={stage:pauseStage,failure:error===pauseDeadline?'deadline':'rejected',cancel:'no_target'};
       return cancel(route).then(response=>{onPauseFailure(route);return response;});
     }).then(async response=>{
+      if(commitPhase==='canceled')return;
       const {receiptDiagnostic,ownedRolloverHold,...value}=response||{};
       if(pausing)record.terminal=true;
       if(readObsolete()||read&&value?.status?.reason==='private_read_unavailable')return publish(obsoleteRead());

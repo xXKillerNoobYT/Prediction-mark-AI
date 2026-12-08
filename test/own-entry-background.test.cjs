@@ -6,7 +6,7 @@ const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('.
 const OwnExecution=require('../extension/own-execution.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value}={}){
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -39,7 +39,8 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     async submitOwned(r,tab,permit,check){assert.equal(check(),true);const attempts=state.appOwnedEntryJournal?.ledger.attempts;
       const attempt=attempts.at(-1);assert.equal(attempt.state,'DISPATCHED');assert.equal(attempt.reviewId,r.id);
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
-      clicks++;if(lostReply)throw Error('synthetic response lost');
+      clicks++;if(afterMockNativeClick)await afterMockNativeClick();
+      if(lostReply)throw Error('synthetic response lost');
       if(receiptDiagnostic!==undefined){now+=diagnosticDelay;return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};}
        const status=typeof nativeStatus==='function'?nativeStatus(clicks):nativeStatus;
        const brokerOrderId=offset?'own-broker-next':'own-broker-'+clicks;
@@ -56,7 +57,9 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
         ...(tab===1?{observation}:{spot})};
       events.push(structuredClone(message));
       if(message.executionBook)book=message.executionBook;
-      if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){controller.pause('user_pause');if(pauseHook)pauseHook();
+      if(message.event==='PAUSE'||message.event==='OFF'||message.event==='CANCEL'){
+        if(message.event==='PAUSE'&&beforeNativePause)await beforeNativePause();
+        controller.pause('user_pause');if(pauseHook)pauseHook();
         if(pauseUnknown)return {status:{kind:'UNKNOWN',reason:'pause_unconfirmed'},order:{kind:'UNKNOWN',reason:'pause_unconfirmed'}};
         if(pauseOrder!==undefined)return {status:{kind:'OFF',reason:'user_pause',generation:1},order:pauseOrder};
         return {...nativeReply(),status:{kind:'OFF',reason:'user_pause',generation:1}};}
@@ -594,6 +597,95 @@ test('Manual rollover reads the same open ledger before enabling entry with an e
     assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,savedJournal.ledger.attempts,scenario);
     assert.deepEqual(f.state.appOwnedEntryJournal.contexts,savedJournal.contexts,scenario);
     assert.equal(f.clicks(),0,scenario);
+  }
+});
+
+test('Auto keeps its countdown when feed recovery interrupts an unsent COMMIT',async()=>{
+  for(const stage of ['before_reserve','during_reserve','after_native_click','user_stop']){
+    let f,entered,release,releasePause,used=false,clock;
+    const reached=new Promise(resolve=>{entered=resolve;});
+    const wait=new Promise(resolve=>{release=resolve;});
+    const pauseReply=new Promise(resolve=>{releasePause=resolve;});
+    const gate=async()=>{if(used)return;used=true;entered();await wait;};
+    const early=['before_reserve','user_stop'].includes(stage);
+    f=fixture({feed:true,realWorkflow:true,
+      ...(stage==='before_reserve'?{beforeNativePause:()=>used?pauseReply:undefined}:{}),
+      ...(early?{beforeJournalRead:async()=>{
+        if(f&&vm.runInContext('autoSession.status().state',f.context)==='submitting')await gate();
+      }}:stage==='during_reserve'?{beforeWrite:async count=>{if(count===3)await gate();}}:{afterMockNativeClick:gate})});
+    Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const started=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:5,limits,requireStopped:true});
+    assert.equal(started.state,'running',stage);
+    const original=structuredClone(f.state.appOwnedEntryJournal);
+    const tick=vm.runInContext('autoSession.tick()',f.context);
+    try{
+      clock=setTimeout(()=>entered(),3500);
+      await reached;
+      assert.equal(used,true,'the relay reached '+stage);
+      assert.equal(f.clicks(),stage==='after_native_click'?1:0,stage);
+      Object.assign(f.provider.safety,{state:'syncing',ready:false,acquisitionGrace:true});
+      await f.capture();
+      const current=vm.runInContext('autoSession.status()',f.context);
+      assert.equal(current.recoveryPending,early,stage);
+      if(early){
+        const waiting=await f.call({type:'WORKFLOW_STATUS'});
+        assert.equal(waiting.deadline,started.deadline,stage);
+        assert.equal(waiting.remainingCycles,5,stage);
+        assert.equal(current.progress.submittedOrders,0,stage);
+        assert.equal(current.progress.contracts,0,stage);
+        assert.equal(current.progress.spentCents,0,stage);
+        assert.equal(current.progress.reservedCents,0,stage);
+        assert.deepEqual(f.state.appOwnedEntryJournal,original,stage);
+        if(stage==='user_stop')await f.call({type:'WORKFLOW_STOP'});
+      }
+    }finally{clearTimeout(clock);release();await tick;}
+    assert.equal(f.events.filter(event=>event.event==='COMMIT').length,stage==='after_native_click'?1:0,stage);
+    const issues=f.publicRequests.filter(x=>x.url.endsWith('/safety/issue'));
+    assert.equal(issues.length>0,!early,stage);
+    if(!early){
+      assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,1,stage);
+      assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,stage==='during_reserve'?'RESERVED':'UNKNOWN',stage);
+      assert.ok(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents>0,stage);
+      continue;
+    }
+    const old=f.state.observation;
+    Object.assign(f.provider.safety,{state:'healthy',ready:true,acquisitionGrace:false});
+    if(stage==='before_reserve'){
+      try{
+        f.moveTo(fixture({feed:true,marketAt:T+500}));
+        await f.capture();
+        const pending=await vm.runInContext('autoSession.tick()',f.context);
+        assert.equal(pending.recoveryPending,true,'fresh data arrived before native Pause confirmation');
+        assert.equal(f.clicks(),0);
+      }finally{releasePause();}
+      await new Promise(setImmediate);
+      await f.capture();
+      assert.equal((await vm.runInContext('autoSession.tick()',f.context)).state,'armed');
+      assert.equal(f.clicks(),1,'fresh first market can submit once after pause acknowledgment');
+    }
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(old.window.end)+1000,offset:1}));
+    await f.capture();
+    await vm.runInContext('autoSession.tick()',f.context);
+    await f.capture();
+    await vm.runInContext('autoSession.tick()',f.context);
+    const next=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(f.clicks(),stage==='user_stop'?0:2,stage);
+    if(stage==='user_stop'){
+      assert.equal(next.automatic.state,'disarmed');
+      continue;
+    }
+    assert.equal(next.state,'running');
+    assert.equal(next.automatic.state,'armed');
+    assert.equal(next.deadline,started.deadline);
+    assert.equal(next.remainingCycles,4);
+    assert.equal(next.automatic.progress.submittedOrders,2);
+    const ledger=f.state.appOwnedEntryJournal.ledger;
+    assert.equal(ledger.runs.length,1);
+    assert.equal(ledger.runs[0].runId,original.ledger.runs[0].runId);
+    assert.deepEqual(ledger.attempts.map(attempt=>attempt.roundKey),[old.roundKey,f.state.observation.roundKey]);
+    assert.ok(ledger.attempts.every(attempt=>attempt.state==='FILLED'));
   }
 });
 
