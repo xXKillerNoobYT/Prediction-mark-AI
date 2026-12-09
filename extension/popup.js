@@ -570,7 +570,8 @@ if (globalThis.chrome?.storage) {
     'order_pending','research_entry_held','previous_round_unresolved','pending_next_cycle','source_recovery_wait','native_pause_pending',
     'market_closed','quote_stale','quote_unavailable','book_inactive','forecast_unavailable','forecast_expired','proposal_changed',
     'unsupported_execution_scope','observations_stopped','jev_or_safety_paused','live_inputs_unavailable',
-    'current_market_unverified','native_pause_unconfirmed','automatic_not_ready',
+    'current_market_unverified','native_pause_unconfirmed','automatic_not_ready','waiting_for_market','provider_busy',
+    'checking_order_proof','prior_order_proof_refused','proof_expired',
     'model_action_unverified','forecast_unavailable_or_changed','fresh_observed_quote_required','opposite_position_held',
     'ask_above_maximum','limit_unavailable','sizing_settings_invalid','sizing_quote_unavailable','auto_sizing_not_configured',
     'quantity_outside_budget','sizing_settings_changed','entry_quantity_invalid','entry_quantity_changed','opposite_entry_fill_unresolved']);
@@ -580,7 +581,7 @@ if (globalThis.chrome?.storage) {
     const trigger=workflowStatus.limits?.minRating;
     const prefix=validEntryRating(trigger)?`Auto trigger ${trigger}/10`:'Auto trigger unverified';
     if(workflowStatus.entryRecoveryPending===true){
-      const reason=workflowStatus.entryHoldReason;
+      const reason=workflowStatus.entryDiagnosticReason??workflowStatus.entryHoldReason;
       return `${prefix} · Entry on hold${autoEntryReasons.has(reason)?' · '+reason.replaceAll('_',' '):''}.`;
     }
     if(workflowStatus.purpose==='ratings_only')return null;
@@ -608,6 +609,7 @@ if (globalThis.chrome?.storage) {
     try{observation=PublicRecords.sanitizeObservation(state.observation);}catch{}
     const fingerprint=PublicRecords.contractFingerprint(observation);
     const scope=entryRatingScope(renderAt,observation,fingerprint);
+    const quotes=PublicRecords.quoteStatuses(observation,renderAt,5000);
     if(!scope)entryRatingDisplay=null;
     else if(entryRatingDisplay?.key!==scope.key||['runId','startSequence'].some(key=>scope[key]!=null
       &&entryRatingDisplay[key]!=null&&scope[key]!==entryRatingDisplay[key]))
@@ -630,13 +632,13 @@ if (globalThis.chrome?.storage) {
       const action=selectedIntent?.side===side?selectedIntent.action:options.some(p=>p.action==='HOLD')?'HOLD':'BUY';
       const p=options.find(value=>value.action===action)||options[0];
       if(entryRatingDisplay&&workflowFresh()&&p?.action==='BUY'&&p.publicInputsReady===true&&p.quoteKind==='observed'
-        &&p.quoteStateVerified!==false&&validEntryRating(p.strength))entryRatingDisplay.sides[side]={score:p.strength,at:renderAt};
+        &&p.quoteStateVerified!==false&&validEntryRating(p.strength))entryRatingDisplay.sides[side]={score:p.strength,at:renderAt,quoteAt:p.currentQuoteObservedAt??p.quoteObservedAt};
       const last=entryRatingDisplay?.sides[side];
       if(last&&(renderAt<last.at||renderAt-last.at>=entryRatingDisplayMs))delete entryRatingDisplay.sides[side];
       const recent=action==='BUY'&&!validEntryRating(p?.strength)?entryRatingDisplay?.sides[side]:null;
       const advisory=workflowMode()==='auto'&&p?.action==='BUY'&&p.strength!=null;
       renderStrengthGauge(prefix,recent?.score??p?.strength,recent?'Advisory only. Last rated entry EV; refreshing':advisory?'Advisory entry EV':p?.ratingLabel);
-      setText(prefix+'ActionName',recent?'Last rated · refreshing entry EV (advisory only)':p?.strength==null?waitingFirst?'Waiting for first forecast':'Current action estimate unavailable'
+      setText(prefix+'ActionName',recent?'Last rated · refreshing entry EV (advisory only) · quote '+ageLabel(recent.quoteAt):p?.strength==null?waitingFirst?'Waiting for first forecast':'Current action estimate unavailable'
         :advisory?'Advisory entry EV'
         :`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
       if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
@@ -648,6 +650,10 @@ if (globalThis.chrome?.storage) {
         setText(prefix+'FillState',`${entryValueText(p)} Quote ${p.quoteObservedAt}. Forecast expires ${p.expiresAt}. Buying is locked until the earlier order is verified.`);
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
+      if(action==='BUY'&&currentMarketReady()&&quotes[side]?.askStatus==='unavailable'){
+        const status=byId(prefix+'FillState');
+        if(status)status.textContent+=' '+side+' executable ask unavailable.';
+      }
       setText(prefix+'ActionReason',block?`${actionBlockText(block)}. ${actionRatingText(p)}. Ratings are not fill probabilities.`
         :p?.action==='CLOSE'?'Close uses verified available contracts and the current bid. Auto also requires current positive hold-versus-exit value; native fees must pass review.'
           :p?`Eligible at your ${p.threshold}/10 entry EV threshold. ${p.quoteKind} quotes; actual fees must pass review.`:'No fresh proposal.');

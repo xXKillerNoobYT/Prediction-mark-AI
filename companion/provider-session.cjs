@@ -213,6 +213,11 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(refreshing!=null&&(time<refreshing||!inBoundary&&time-refreshing>=RATINGS_REFRESH_MS))return null;
     const same=!!market&&sameRatingsMarket(prior,market);
     const adjacent=market?.start===prior.end && Date.parse(market.end)===end+900000;
+    if(market?.boundary===true&&market.capturedAt===null){
+      // A retained expired label can sustain an existing wait, but supplies no acquisition proof.
+      return safety.ratingsOnlyReady===false&&state==='waiting_for_current_data'&&inBoundary&&same&&!intent.successor
+        &&typeof prior.exchangeContractId==='string'&&!!prior.exchangeContractId&&!conflictingInstrument(prior,market)?'rollover':null;
+    }
     const bound=market&&(intent.successor || (same?prior:null));
     if(bound && (!sameRatingsMarket(bound,market)||conflictingInstrument(bound,market)))return null;
     const publicGap=market?same&&market.boundary===true:safety.ratingsOnlyWindowGap===true;
@@ -258,6 +263,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(time<intent.checkedAt||time<Date.parse(prior.start)||time>=end+120000||!inheritedHoldAllowed(safety))return null;
     intent.checkedAt=time;
     let market=safety.ratingsOnlyMarket;
+    if(market?.boundary===true&&market.capturedAt===null)market=null;
     if(ready&&!freshRatingsMarket(market,time))return null;
     if(!market){
       // A missing capture may keep an existing countdown idle. A conflicting visible contract revokes it.

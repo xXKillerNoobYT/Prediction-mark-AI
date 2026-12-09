@@ -36,7 +36,7 @@
     pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
-    let acquisitionWaiting=false,startBlocker=null;
+    let acquisitionWaiting=false,startBlocker=null,rolloverMarkers=null;
     let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false,entryRecovery=null;
     let recoveryPending=false;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null;
@@ -77,12 +77,25 @@
       if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
       ...(ratingsOnly?{purpose:'ratings_only',ratingsBinding:ratingsBinding&&{...ratingsBinding}}:{}),
-      ...(entryRecovery?{entryRecoveryPending:true,entryHoldReason:entryRecovery.reason}:{}),
+      ...(entryRecovery?{entryRecoveryPending:true,entryHoldReason:entryRecovery.reason,
+        ...(entryRecovery.diagnosticReason?{entryDiagnosticReason:entryRecovery.diagnosticReason}:{})}:{}),
       deadline:deadline===null?null:new Date(deadline).toISOString(),limits:clone(limits),spentCents,automatic:automatic.status(),
       ...(publishedDiagnostic?{diagnostic:clone(publishedDiagnostic.value)}:{})};}
-    function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
-      recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline,
-      ...(s.diagnostic?{diagnostic:s.diagnostic}:{})};}
+    function publicStatus(){
+      const s=status(),auto=s.mode==='auto'?s.automatic:null,evaluation=auto?.entryEvaluation;
+      const check=side=>{
+        const value=evaluation?.sides?.[side];
+        if(value?.blocker==='strength_below_entry_threshold')return 'below_threshold';
+        if(value?.blocker==='fresh_observed_quote_required')return 'fresh_quote_required';
+        return value?.blocker===null?'eligible':'other_gate';
+      };
+      const entry=publicRecords.sanitizeEntryDiagnostics({phase:entryRecovery?.phase,
+        reason:entryRecovery?.diagnosticReason??entryRecovery?.reason,threshold:evaluation?.minRating,
+        YES:check('YES'),NO:check('NO'),lastSubmission:auto?.lastSubmissionStage});
+      return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
+        recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline,
+        ...(rolloverMarkers?{rollover:{...rolloverMarkers}}:{}),...(entry?{entry}:{}),...(s.diagnostic?{diagnostic:s.diagnostic}:{})};
+    }
     function confirmStop(intent,provider,confirmedAt){
       if(stopIntent!==intent||intent.nativePause.clockInvalid)return false;
       const checkedAt=confirmedAt??now();
@@ -223,6 +236,8 @@
     function accept(provider,origin=null){
       const reject=why=>{if(origin)failDiagnostic(origin,'session_validation',why);void stop('paused',why,origin);return false;};
       const session=provider?.analysisSession;
+      if(ratingsOnly&&provider?.safety)rolloverMarkers={windowGap:provider.safety.ratingsOnlyWindowGap===true,
+        marketBoundary:provider.safety.ratingsOnlyMarket?.boundary===true,providerWait:provider.ratingsRolloverWaiting===true};
       if(transportProof!==null&&transport(provider?.safety)!==transportProof||readRecovery&&transportProof===null)return reject('session_changed');
       if(session?.phase==='completed'&&session.anchorStart===anchor&&deadline!==null&&now()>=deadline){void stop('completed','countdown_complete');return false;}
       const boundary=ratingsOnly&&provider?.running===true&&provider.state==='waiting_for_current_data'
@@ -337,8 +352,11 @@
       if(!continuationCountdownMatches(provider,intent))return stop('paused','session_changed');
       const attemptedAt=now();
       if(pending.lastAttemptAt!==null&&attemptedAt-pending.lastAttemptAt<entryRetryMs)return status();
+      pending.diagnosticReason=null;
       if(pending.phase==='forecast'){
-        if(acquisitionWaiting||safety.ready!==true||provider.estimateValidity?.forecastCurrent!==true)return status();
+        if(acquisitionWaiting||safety.ready!==true||provider.estimateValidity?.forecastCurrent!==true){
+          pending.diagnosticReason='forecast_unavailable_or_changed';return status();
+        }
         pending.lastAttemptAt=attemptedAt;
         if(mode==='auto'){
           const armed=await automatic.arm(limits);
@@ -353,35 +371,41 @@
         entryRecovery=null;state='running';reason=null;recoveryPending=false;readRecovery=false;
         return status();
       }
-      if(acquisitionWaiting||safety.ratingsOnlyReady!==true||safety.ratingsOnlyMarket?.boundary!==false
-        ||provider.requestInFlight!==false||provider.analysisResumePending!==false||provider.forecastRefreshPending!==false)return status();
+      if(acquisitionWaiting||safety.ratingsOnlyReady!==true||safety.ratingsOnlyMarket?.boundary!==false){
+        pending.diagnosticReason='waiting_for_market';return status();
+      }
+      if(provider.requestInFlight!==false||provider.analysisResumePending!==false||provider.forecastRefreshPending!==false){
+        pending.diagnosticReason='provider_busy';return status();
+      }
+      pending.diagnosticReason='checking_order_proof';
       pending.lastAttemptAt=attemptedAt;
       const valid=()=>current()&&now()>=attemptedAt&&now()-attemptedAt<entryProofMs;
       let prepared,admitted=false;
       try{
         const result=await prepareRatingsEntry(intent,valid);
         if(result?.priorOrderStart)prepared=result;
-        if(!valid())return status();
+        if(!valid()){pending.diagnosticReason='proof_expired';return status();}
         if(!prepared){
+          pending.diagnosticReason=null;
           pending.reason=entryProofBlockers.has(result?.blocker)?result.blocker:'own_submission_unresolved';
           return status();
         }
         const {anchorStart,deadline,limit,incidentId,observerGeneration,observerInstanceId}=intent;
         const promoted=await controlProvider({action:'promote_ratings_entry',mode:intent.mode,anchorStart,deadline,limit,incidentId,
           observerGeneration,observerInstanceId,priorOrderStart:prepared.priorOrderStart});
-        if(!valid())return status();
-        if(promoted?.purpose==='ratings_only')return status();
+        if(!valid()){pending.diagnosticReason='proof_expired';return status();}
+        if(promoted?.purpose==='ratings_only'){pending.diagnosticReason='prior_order_proof_refused';return status();}
         if(promoted?.purpose!==null||promoted.running!==true||!continuationCountdownMatches(promoted,intent)
           ||promoted.safety?.ready!==true||promoted.safety.incidentId!==null)return stop('paused','session_changed');
         if(!await prepared.accept()||!valid())return current()?stop('paused','source_or_safety_paused'):status();
         admitted=true;
         ratingsOnly=false;ratingsBinding=null;inheritedRatings=false;
         state='paused';recoveryPending=true;reason='startup_waiting_for_forecast';
-        pending.phase='forecast';pending.reason='forecast_unavailable_or_changed';pending.lastAttemptAt=null;
+        pending.phase='forecast';pending.reason='forecast_unavailable_or_changed';pending.diagnosticReason=null;pending.lastAttemptAt=null;
         accept(promoted);
         return status();
       }catch{
-        if(current())pending.reason='own_ledger_unavailable';
+        if(current()){pending.diagnosticReason=null;pending.reason='own_ledger_unavailable';}
         return status();
       }finally{
         if(prepared&&!admitted)await Promise.resolve().then(()=>prepared.discard()).catch(()=>{});
@@ -401,6 +425,7 @@
       manualContinuation=null;
       inheritedRatings=false;
       entryRecovery=null;
+      rolloverMarkers=null;
       const allowContinuation=!ratingsOnly&&!keepSession&&options.requireStopped===true&&options.cycleLimit>0;
       const record=activeDiagnostic=newDiagnostic('start');let stage='observations';
       const stageAt=value=>{stage=value;};

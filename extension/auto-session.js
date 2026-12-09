@@ -26,7 +26,7 @@
     const actionAllowed=p=>policy==='managed'||policy==='buy_hold'&&p?.action==='BUY';
     const holding=s=>policy==='buy_hold'&&s?.position?.state==='held';
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
-    let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null,entryEvaluation=null;
+    let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null,entryEvaluation=null,lastSubmissionStage=null;
     // Retry pacing is per action class so entry misses never delay an exit.
     const retryAt={entry:0,close:0};
     const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
@@ -127,10 +127,13 @@
       const armContext=settlementWaitAllowed(lastContext)?{...lastContext,ready:true}:lastContext;
       return {state,reason,recoveryPending,settlementWaiting,canArm:!ownedHold&&!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(armContext),
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null,
+        ...(lastSubmissionStage?{lastSubmissionStage}:{}),
         ...(entryEvaluation&&now()>=entryEvaluation.evaluatedAt&&now()<entryEvaluation.expiresAt?{entryEvaluation:clone(entryEvaluation)}:{})};
     }
     function stop(next,why){
       const active=state==='armed'||state==='submitting',code=reasonCode(why);
+      if(code==='mode_changed')lastSubmissionStage=null;
+      else if(code==='execution_uncertain'&&state==='submitting'&&lastSubmissionStage==='commit_requested')lastSubmissionStage='execution_uncertain';
       generation++;ownedHold=null;recoveryPending=false;settlementWaiting=false;entryEvaluation=null;state=next;reason=code;
       if(active)Promise.resolve().then(()=>request('PAUSE',undefined,{reason:code})).catch(()=>{});
       const completedGeneration=generation;
@@ -186,7 +189,7 @@
       if(token!==generation)return status();lastContext=c;
       const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
-      limits=requested;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;
+      limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
       session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
         roundKey:c.roundKey,roundEnd:c.roundEnd,binding:binding(privateView(c).binding),
@@ -424,12 +427,13 @@
         consumed.add(frozen.id);progress.reservedCents=reserved;if(!isClose)progress.contracts+=frozen.quantity;progress.submittedOrders++;
         if(isClose){currentCycle.closeAttempted=true;currentCycle.exitReserveCents-=exitCredit;}
         else{currentCycle.entryAttempted=true;currentCycle.entryContracts+=frozen.quantity;currentCycle.exitReserveCents+=exitReserve*frozen.quantity;currentCycle.runningCostCharged=true;}
-        state='submitting';reason=null;submitted=true;
+        state='submitting';reason=null;submitted=true;lastSubmissionStage='commit_requested';
         let canceledForRecovery=false;
         const result=await request('COMMIT',frozen,{reviewId:r.id},cancelBeforeReservation=>{
           cancelUnsentCommit=()=>{
             if(token!==generation||cancelBeforeReservation()!==true)return false;
             canceledForRecovery=true;
+            lastSubmissionStage='not_clicked';
             progress=beforeCommit.progress;
             Object.assign(currentCycle,beforeCommit.cycle);
             return true;
@@ -450,14 +454,17 @@
             action:frozen.action==='CLOSE'?'CLOSE':'BUY',quantity:frozen.quantity,limitCents:r.limitCents,
             deadline:restingDeadline(c.roundEnd)};
           if(!receiptMatches(result.order,expected)){uncertain(c.roundKey);return stop('paused','execution_uncertain');}
+          lastSubmissionStage=kind==='PENDING'?'pending_receipt':'partial_receipt';
           pending={...expected,...record,orderId:result.order.result.id};state='armed';reason='order_pending';return status();
         }
         state='armed';
         if(kind==='PAUSED'){
           if(result?.executionBook&&result.order.noClickConfirmed!==true){uncertain(c.roundKey);return stop('paused','execution_uncertain');}
           // The native submit was never clicked, so nothing traded: return the reservation and retry after a cooldown.
+          lastSubmissionStage=result.order.noClickConfirmed===true?'not_clicked':null;
           release(record,0);return skip('submission_not_confirmed',c,token,frozen);
         }
+        lastSubmissionStage=kind==='FILLED'?'filled_receipt':'terminal_receipt';
         release(record,filledOf(result.order,record.quantity));
         reason=['FILLED','SETTLED'].includes(kind)?holding(privateView({privateReply:result}))?'holding_to_settlement':null:'order_'+kind.toLowerCase();return status();
       }catch{

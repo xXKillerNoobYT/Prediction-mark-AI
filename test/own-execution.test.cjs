@@ -533,3 +533,69 @@ test('a late original receipt or expired public proof fences the current unused 
     assert.equal(f.data().ledger.attempts[1].state,'DISPATCHED');assert.equal(f.store.claimPermit(p),null);
   }
 });
+
+
+async function duplicateHistoricalAttempts(mode){
+  const f=fixture({at:Date.parse('2026-11-29T00:58:00Z')});await f.init({mode});
+  const first=datedTicket(f,'first','NO'),one=await f.store.reserveForCommit(first.review,first.context);
+  assert.ok(f.store.claimPermit(one));f.advance(1);
+  await f.store.recordNativeOutcome(one.attemptId,f.packet(one,'CANCELED',0,0));
+  const retry=datedTicket(f,'retry','NO'),two=await f.store.reserveForCommit(retry.review,retry.context);
+  assert.ok(f.store.claimPermit(two));f.advance(1);await f.store.recordNativeOutcome(two.attemptId,{kind:'missing'});
+  f.advance(1);const conflicting=f.packet(one,'FILLED',1,0,2,{kind:'own_order_read'});
+  conflicting.receipt.brokerOrderId='unrelated-synthetic-order';await f.store.recordNativeOutcome(one.attemptId,conflicting);
+  assert.deepEqual(f.data().ledger.attempts.map(a=>a.state),['UNKNOWN','UNKNOWN']);
+  assert.equal(Core.summarize(f.data().ledger).liabilityCents,84);
+  return {f,first};
+}
+
+for(const mode of ['manual','auto'])test('ROLLOVER proof coalesces identical historical markets without coalescing '+mode+' attempts or liabilities',async()=>{
+  const {f,first}=await duplicateHistoricalAttempts(mode),Public=require('../extension/public-records.js');
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+  const {emptyState,validState}=require('../companion/incident-store.cjs');
+  let saved=emptyState();const supervisor=createSafetySupervisor({now:f.now,store:{supported:true,load:()=>saved,save:value=>{assert.equal(validState(value),true);saved=clone(value);}}});
+  const input=ticket=>{const at=iso(f.now()),spot={price:'$101.00',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+    return {connection:{connected:true,generation:'fixture',instanceId:'11111111-1111-4111-8111-111111111111',disconnectSequence:0,hardDisconnectSequence:0},
+      collectorStopped:false,executionUncertain:true,executionIssueRound:first.context.binding.roundKey,
+      snapshot:Public.snapshot(ticket.context.entryMarket.observation,spot,false,'recording',f.now())};};
+  const incident=supervisor.observe(input(first));
+  await f.store.stopRun({runId:'run1'});const stopped=f.data();f.advance(900000);
+  const next=datedTicket(f,'next'),store=OwnExecution.create(f.options),m=next.context.entryMarket;
+  assert.equal(supervisor.observe(input(next)).ratingsOnlyReady,true);
+  const writes=f.writes.length,book=await store.readBook(next.context.binding,m);
+  const prior={roundKey:first.context.binding.roundKey,...first.context.marketWindow};
+  assert.equal(book.state,'ready');assert.deepEqual(book.priorOrderMarkets,[prior]);
+  assert.equal(book.priorOwnedRounds.length,2);assert.equal(book.budget.reservedCents,82);assert.equal(book.budget.debitedCents,2);
+  const {eventId,instrumentId,symbol}=m.observation.pairs[0].quoteEvidence;
+  const proof={eventId,instrumentId,symbol,incidentId:incident.incidentId,observerGeneration:'fixture',
+    roundKey:m.binding.roundKey,contractFingerprint:m.binding.contractFingerprint,priorOrderMarkets:book.priorOrderMarkets};
+  assert.equal(supervisor.scopePriorOrderStart({...proof,priorOrderMarkets:[prior,prior]},m.observation,true),false);
+  assert.equal(supervisor.scopePriorOrderStart(proof,m.observation,true),true);
+  assert.deepEqual(f.data(),stopped);assert.equal(f.writes.length,writes);
+  await store.beginRun({runId:'next',mode,maxSpendCents:200,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'},m);
+  next.context.runId='next';const permit=await store.reserveForCommit(next.review,next.context);assert.ok(store.claimPermit(permit));
+  await store.recordNativeOutcome(permit.attemptId,{kind:'missing'});
+  assert.equal((await store.readBook(next.context.binding,m)).reason,'own_submission_unresolved');
+  await assert.rejects(store.reserveForCommit(next.review,next.context),/review_already_used/);
+  const blocked=datedTicket(f,'same');blocked.context.runId='next';await assert.rejects(store.reserveForCommit(blocked.review,blocked.context),/own_submission_unresolved/);
+  assert.deepEqual(f.data().ledger.attempts.slice(0,2),stopped.ledger.attempts);assert.deepEqual(f.data().contexts.slice(0,2),stopped.contexts);
+  await store.stopRun({runId:'next'});const later=f.data();f.advance(900000);
+  const third=datedTicket(f,'third'),restarted=OwnExecution.create(f.options);
+  const latest=await restarted.readBook(third.context.binding,third.context.entryMarket);
+  assert.equal(latest.state,'ready');assert.deepEqual(latest.priorOrderMarkets,[prior,{roundKey:next.context.binding.roundKey,...next.context.marketWindow}]);
+  assert.equal(latest.priorOwnedRounds.length,3);assert.equal(latest.budget.reservedCents+latest.budget.debitedCents,126);
+  assert.deepEqual(f.data(),later);
+});
+
+for(const mode of ['manual','auto'])test('ROLLOVER proof refuses conflicting '+mode+' identities in the same historical window without rewriting history',async()=>{
+  const {f}=await duplicateHistoricalAttempts(mode),Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
+  const before=f.data(),attempt=before.ledger.attempts[1],context=before.contexts[1],original=JSON.parse(attempt.contractFingerprint);
+  const sourceUrl=attempt.sourceUrl+'-different',roundKey=Market.roundKey(context.marketWindow,original.threshold,sourceUrl);
+  const fingerprint=Public.contractFingerprint({...original,roundKey,sourceUrl});
+  Object.assign(attempt,{roundKey,sourceUrl,contractFingerprint:fingerprint});context.attempt.contractFingerprint=fingerprint;
+  f.setData(before);f.advance(900000);const next=datedTicket(f,'next'),writes=f.writes.length,store=OwnExecution.create(f.options);
+  const book=await store.readBook(next.context.binding,next.context.entryMarket);
+  assert.equal(book.state,'blocked');assert.equal(book.reason,'own_contract_conflict');assert.equal(book.priorOrderMarkets,undefined);
+  assert.equal(book.currentRound.initialBuyBlockedReason,'own_contract_conflict');assert.equal(book.priorOwnedRounds.length,2);
+  assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
+});

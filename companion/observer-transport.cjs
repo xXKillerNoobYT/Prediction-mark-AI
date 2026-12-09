@@ -1,7 +1,7 @@
 'use strict';
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
-const {sanitizePauseRoute}=require('../extension/public-records.js');
+const {sanitizePauseRoute,sanitizeEntryDiagnostics,sanitizeRolloverMarkers}=require('../extension/public-records.js');
 
 function workflowDiagnostic(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
@@ -31,11 +31,11 @@ function workflowHealth(value){
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain','blocked'];
   const deadline=typeof value.deadline==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value.deadline)
     &&Number.isFinite(Date.parse(value.deadline))?value.deadline:null;
-  const diagnostic=workflowDiagnostic(value.diagnostic);
+  const diagnostic=workflowDiagnostic(value.diagnostic),entry=sanitizeEntryDiagnostics(value.entry),rollover=sanitizeRolloverMarkers(value.rollover);
   return {state:['starting','running','paused','stopped','completed'].includes(value.state)?value.state:null,
     mode:['manual','auto'].includes(value.mode)?value.mode:null,reason:value.reason===null?null:reasons.includes(value.reason)?value.reason:'blocked',
     recoveryPending:flag('recoveryPending'),stopPending:flag('stopPending'),cycleLimit:count('cycleLimit'),remainingCycles:count('remainingCycles'),deadline,
-    ...(diagnostic?{diagnostic}:{})};
+    ...(diagnostic?{diagnostic}:{}),...(entry?{entry}:{}),...(rollover?{rollover}:{})};
 }
 function captureDiagnostics(value) {
   if (!value || typeof value!=='object' || Array.isArray(value)) return null;
@@ -53,7 +53,7 @@ function captureDiagnostics(value) {
 }
 
 function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
-  const sockets = new WebSocketServer({noServer:true, maxPayload:1024, perMessageDeflate:false});
+  const sockets = new WebSocketServer({noServer:true, maxPayload:1536, perMessageDeflate:false});
   let client=null, generation=null, instanceId=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
   let lastDisconnectReason=null,lastDisconnectedAt=null,disconnectSequence=0,hardDisconnectSequence=0;
   const issued=new Map(),closeReasons=new WeakMap();
