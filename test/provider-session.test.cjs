@@ -1152,7 +1152,7 @@ test('a late old-generation Retry-After cannot inhibit a newer explicitly starte
 });
 
 
-function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true}={}){
+function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true,promotion={}}={}){
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
   let now=Date.parse('2026-11-14T23:44:59Z'),market=continuityMarket(now,0,withExchangeIdentity),held=true,calls=0,scopes=0;
   const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same',hardDisconnectSequence:0};
@@ -1160,9 +1160,19 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
   const safety=()=>supervisor.observe({connection:{...connection},collectorStopped:false,executionUncertain:held,executionIssueRound:held?original.roundKey:undefined,
     snapshot:mutateSnapshot(PublicRecords.snapshot(market.observation,market.spot,false,'recording',now))});
   safety();now+=2000;market=continuityMarket(now,1,withExchangeIdentity);const heldSafety=safety();
-  const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>history.packet(market.observation,market.spot,now,s),
-    scopePriorOrderStart:proof=>{scopes++;if(!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;held=false;return true;},
-    getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>{
+      if(promotion.contextUnavailable)throw Error('synthetic context unavailable');
+      return history.packet(market.observation,market.spot,now,s);
+    },ratingsPublishReady:()=>promotion.publishReady!==false,
+    scopePriorOrderStart:(proof,reportRefusal)=>{
+      scopes++;
+      if(promotion.scopeRefusal){reportRefusal?.(promotion.scopeRefusal);return false;}
+      if(promotion.confirmationFailed)return true;
+      if(!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;held=false;return true;
+    },
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),fetchImpl:async()=>{
+      calls++;if(promotion.fetchWait)await promotion.fetchWait;return new Response(JSON.stringify(response()));
+    }});
   provider.configure({key:'synthetic-offline-key',commandId:1});provider.updateSettings({...provider.status().settings,roundLimit:limit,intervalSeconds:30});
   const started=provider.control({action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:heldSafety.incidentId,observerGeneration:'same',commandId:2});
   assert.equal(started.purpose,'ratings_only');assert.equal(started.running,true);
@@ -1191,6 +1201,55 @@ test('ENTRY promotion preserves the original countdown and cadence and restores 
     assert.equal(held.manualRatingsPause.anchorStart,before.analysisSession.anchorStart);assert.equal(held.manualRatingsPause.deadline,before.analysisSession.deadline);
     f.provider.stop();
   }
+});
+
+test('PROMOTION refusal codes are response-only and preserve guard and scope effects',()=>{
+  for(const [fault,expected,scopeCalls] of [
+    ['superseded','promotion_superseded',0],['inactive','promotion_inactive',0],
+    ['session','promotion_session_mismatch',0],['market','promotion_market_unverified',0],
+    ['context','promotion_context_unavailable',0],['proof','promotion_proof_mismatch',0],
+    ['confirmation','promotion_confirmation_failed',1],
+    ...['promotion_scope_refused','promotion_scope_incident','promotion_scope_capture','promotion_scope_market',
+      'promotion_scope_history','promotion_scope_persistence'].map(code=>[code,code,1]),
+    ['PRIVATE_CANARY','promotion_scope_refused',1]
+  ]){
+    const promotion={},f=ratingsEntryFixture(5,{promotion}),body=f.body('manual');
+    try{
+      if(fault==='superseded')body.commandId=2;
+      if(fault==='inactive'){f.provider.control({action:'stop',commandId:4});body.commandId=5;}
+      if(fault==='session')body.anchorStart='2026-11-14T23:30:00.000Z';
+      if(fault==='market')promotion.publishReady=false;
+      if(fault==='context')promotion.contextUnavailable=true;
+      if(fault==='proof')body.priorOrderStart.roundKey=f.original.roundKey;
+      if(fault==='confirmation')promotion.confirmationFailed=true;
+      if(fault.startsWith('promotion_scope_')||fault==='PRIVATE_CANARY')promotion.scopeRefusal=fault;
+      const before=f.provider.status(),result=f.provider.control(body),{promotionRefusal,...state}=result;
+      assert.equal(promotionRefusal,expected,fault);
+      assert.deepEqual(state,before,fault);
+      assert.equal(f.scopes(),scopeCalls,fault);assert.equal(f.calls(),0,fault);
+      assert.equal(Object.hasOwn(f.provider.status(),'promotionRefusal'),false,fault);
+      assert.doesNotMatch(JSON.stringify(result),/PRIVATE_CANARY/,fault);
+    }finally{f.provider.stop();}
+  }
+});
+
+test('PROMOTION busy refusal does not scope or cancel the existing request and success has no refusal',async()=>{
+  let release;const promotion={fetchWait:new Promise(resolve=>{release=resolve;})},f=ratingsEntryFixture(5,{promotion});
+  const body=f.body('auto'),pending=f.provider.tick();
+  try{
+    for(let turn=0;turn<100&&!f.calls();turn++)await new Promise(setImmediate);
+    assert.equal(f.calls(),1,'the ratings request reached the mocked provider');
+    const result=f.provider.control(body);
+    assert.equal(result.promotionRefusal,'promotion_busy');assert.equal(result.requestInFlight,true);
+    assert.equal(result.running,true);assert.equal(result.purpose,'ratings_only');assert.equal(f.scopes(),0);
+  }finally{release();}
+  try{
+    assert.equal((await pending).status,'forecast_recorded');
+    const promoted=f.provider.control({...body,commandId:4});
+    assert.equal(promoted.purpose,null);assert.equal(promoted.running,true);assert.equal(f.scopes(),1);
+    assert.equal(Object.hasOwn(promoted,'promotionRefusal'),false);
+    assert.equal(Object.hasOwn(f.provider.status(),'promotionRefusal'),false);
+  }finally{f.provider.stop();}
 });
 
 test('ENTRY promotion rejects session identity, limits, current proof, unknown shape and earlier Stop without scope writes',()=>{

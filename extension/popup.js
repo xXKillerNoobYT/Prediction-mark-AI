@@ -575,6 +575,22 @@ if (globalThis.chrome?.storage) {
     'model_action_unverified','forecast_unavailable_or_changed','fresh_observed_quote_required','opposite_position_held',
     'ask_above_maximum','limit_unavailable','sizing_settings_invalid','sizing_quote_unavailable','auto_sizing_not_configured',
     'quantity_outside_budget','sizing_settings_changed','entry_quantity_invalid','entry_quantity_changed','opposite_entry_fill_unresolved']);
+  const promotionHoldLabels={
+    promotion_superseded:'An earlier-order check was replaced by a newer request',
+    promotion_inactive:'The companion could not verify the active ratings session',
+    promotion_busy:'Waiting for Jev to finish its current request',
+    promotion_session_mismatch:'The companion could not match this run to the earlier-order check',
+    promotion_market_unverified:'Waiting for a verified current market',
+    promotion_context_unavailable:'The companion could not read current market context',
+    promotion_proof_mismatch:'The worker proof does not match the current market',
+    promotion_scope_refused:'The companion could not verify the earlier order',
+    promotion_scope_incident:'The saved hold could not be matched to an earlier incident',
+    promotion_scope_capture:'The companion could not verify the current capture',
+    promotion_scope_market:'The market identity in the proof does not match',
+    promotion_scope_history:'The submitted proof did not match the market recorded on the earlier hold',
+    promotion_scope_persistence:'The companion could not verify or save the incident record',
+    promotion_confirmation_failed:'The companion could not confirm that order checks passed',
+  };
   function autoEntryStatus(observation,fingerprint,side,at,waitingFirst){
     if(!workflowOwnsRun()||workflowStatus.mode!=='auto'||workflowStatus.stopPending||workflowStopUnconfirmed||stopRequested||pendingJevAction)return null;
     const automatic=workflowStatus.automatic,evaluation=automatic?.entryEvaluation;
@@ -582,7 +598,8 @@ if (globalThis.chrome?.storage) {
     const prefix=validEntryRating(trigger)?`Auto trigger ${trigger}/10`:'Auto trigger unverified';
     if(workflowStatus.entryRecoveryPending===true){
       const reason=workflowStatus.entryDiagnosticReason??workflowStatus.entryHoldReason;
-      return `${prefix} · Entry on hold${autoEntryReasons.has(reason)?' · '+reason.replaceAll('_',' '):''}.`;
+      const text=promotionHoldLabels[PublicRecords.sanitizePromotionRefusal(reason)]??(autoEntryReasons.has(reason)?reason.replaceAll('_',' '):null);
+      return `${prefix} · Entry on hold${text?' · '+text:''}.`;
     }
     if(workflowStatus.purpose==='ratings_only')return null;
     const entry=evaluation?.sides?.[side];
@@ -648,6 +665,10 @@ if (globalThis.chrome?.storage) {
         :`${block?'Fill blocked · '+actionBlockText(block):'Fill eligible'} · ${actionRatingText(p)}.`);
       if(model?.purpose==='ratings_only'&&p?.strength!=null)
         setText(prefix+'FillState',`${entryValueText(p)} Quote ${p.quoteObservedAt}. Forecast expires ${p.expiresAt}. Buying is locked until the earlier order is verified.`);
+      const manualHold=workflowOwnsRun()&&workflowStatus.mode==='manual'&&workflowStatus.entryRecoveryPending===true
+        &&!workflowStatus.stopPending&&!workflowStopUnconfirmed&&!stopRequested&&!pendingJevAction
+        ?promotionHoldLabels[PublicRecords.sanitizePromotionRefusal(workflowStatus.entryDiagnosticReason)]:null;
+      if(manualHold)setText(prefix+'FillState','Buying locked · '+manualHold+'.');
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
       if(action==='BUY'&&currentMarketReady()&&quotes[side]?.askStatus==='unavailable'){
@@ -1277,8 +1298,9 @@ if (globalThis.chrome?.storage) {
     const native=['not_requested','pending','acknowledged','unavailable','timeout','native_pause_unconfirmed','invalid_pause_ack','order_pause_unconfirmed',
       'owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
     const elapsed=n=>n===null||Number.isSafeInteger(n)&&n>=0&&n<=60000;
+    const entryRefusal=value?.operation==='stop'?promotionHoldLabels[PublicRecords.sanitizePromotionRefusal(value.entryRefusal)]:null;
     if(!value||typeof value!=='object'||Array.isArray(value)||!['start','stop'].includes(value.operation)||!Number.isSafeInteger(value.sequence)||value.sequence<1
-      ||!stages.includes(value.stage)||!codes.includes(value.code)||!elapsed(value.elapsedMs)||!elapsed(value.pauseElapsedMs)
+      ||!stages.includes(value.stage)||(!codes.includes(value.code)&&!(value.code===null&&entryRefusal))||!elapsed(value.elapsedMs)||!elapsed(value.pauseElapsedMs)
       ||!provider.includes(value.providerStop)||!native.includes(value.nativePause)||!['valid','reversed','unknown'].includes(value.clock))return '';
     const route=PublicRecords.sanitizePauseRoute(value.pauseRoute);
     let detail='';
@@ -1289,7 +1311,8 @@ if (globalThis.chrome?.storage) {
       detail=` Pause ${route.failure==='deadline'?'timed out':'failed'} while ${stage}. ${cancel}`;
       if(stopPending)detail+=route.stage==='state_lookup'?' Reopen the observer, then click Stop.':' Open the current BTC event, wait for fresh observations, then click Stop.';
     }
-    return `Last ${value.operation==='start'?'Start':'Stop'} check #${value.sequence}: ${value.stage.replaceAll('_',' ')} [${value.code}]${value.elapsedMs===null?'':` (${value.elapsedMs} ms)`}.`
+    if(entryRefusal)detail+=` Entry recovery stopped: ${entryRefusal}.`;
+    return `Last ${value.operation==='start'?'Start':'Stop'} check #${value.sequence}: ${value.stage.replaceAll('_',' ')}${value.code===null?'':` [${value.code}]`}${value.elapsedMs===null?'':` (${value.elapsedMs} ms)`}.`
       +` Stop replies: provider ${value.providerStop.replaceAll('_',' ')}, native ${value.nativePause.replaceAll('_',' ')}.${value.clock==='reversed'?' Clock moved backwards.':''}${detail}`;
   }
   function renderWorkflow(){

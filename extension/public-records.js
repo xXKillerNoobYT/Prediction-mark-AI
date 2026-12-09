@@ -231,6 +231,11 @@ function inputExpiryMs(observation, spot, asOf, image = null) {
     image ? Date.parse(image.capturedAt)+15000 : Infinity);
 }
 
+const promotionRefusals=new Set(['promotion_superseded','promotion_inactive','promotion_busy',
+  'promotion_session_mismatch','promotion_market_unverified','promotion_context_unavailable','promotion_proof_mismatch',
+  'promotion_scope_refused','promotion_confirmation_failed','promotion_scope_incident','promotion_scope_capture',
+  'promotion_scope_market','promotion_scope_history','promotion_scope_persistence']);
+const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
   'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
   'native_pause_unconfirmed','prior_order_proof_refused','proof_expired','forecast_unavailable_or_changed',
@@ -243,7 +248,7 @@ function sanitizeEntryDiagnostics(value) {
   const result={};
   if (['held','forecast'].includes(value.phase)) {
     result.phase=value.phase;
-    result.reason=entryDiagnosticReasons.has(value.reason)?value.reason:'other_gate';
+    result.reason=sanitizePromotionRefusal(value.reason)??(entryDiagnosticReasons.has(value.reason)?value.reason:'other_gate');
   }
   if (Number.isInteger(value.threshold)&&value.threshold>=1&&value.threshold<=10
     &&entryChecks.has(value.YES)&&entryChecks.has(value.NO)) {
@@ -532,7 +537,7 @@ function matchesPublicFeedResume(safety,proof){
     &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

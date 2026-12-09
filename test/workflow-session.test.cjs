@@ -467,6 +467,35 @@ for(const mode of ['manual','auto'])test(mode+' resumes entry on verified later-
   assert.equal(checks.length,2);assert.deepEqual(checks[0],checks[1]);
 });
 
+test('promotion diagnostics distinguish a continuing hold from a terminal refusal for both modes',async()=>{
+  for(const mode of ['manual','auto']){
+    let accepted=0,discarded=0;
+    const f=fixture({prepareRatingsEntry:async()=>({priorOrderStart:{},accept:()=>{accepted++;return true;},discard:()=>discarded++})});
+    f.provider.safety={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair',
+      observerInstanceId:'worker-1',ratingsOnlyMarket:{boundary:false}};
+    f.provider.running=false;
+    f.startHook(()=>{f.provider.purpose='ratings_only';});
+    const started=await f.flow.start({mode,cycleLimit:5,limits:defaults,requireStopped:true},'ratings_only');
+    f.promoteHook(async()=>({...f.provider,promotionRefusal:'promotion_scope_history'}));
+    assert.equal((await f.flow.refresh()).entryDiagnosticReason,'promotion_scope_history');
+    assert.deepEqual(f.flow.publicStatus().entry,{phase:'held',reason:'promotion_scope_history'});
+    f.advance(2000);
+    f.promoteHook(async()=>({...f.provider,promotionRefusal:'PRIVATE_CANARY'}));
+    assert.equal((await f.flow.refresh()).entryDiagnosticReason,'prior_order_proof_refused');
+    f.advance(2000);
+    f.promoteHook(async()=>({...f.provider,purpose:null,running:false,promotionRefusal:'promotion_scope_persistence'}));
+    const stopped=await f.flow.refresh();
+    assert.equal(stopped.reason,'session_changed');
+    assert.equal(stopped.diagnostic.entryRefusal,'promotion_scope_persistence');
+    assert.equal(f.flow.publicStatus().diagnostic.entryRefusal,'promotion_scope_persistence');
+    assert.equal(stopped.deadline,started.deadline);
+    assert.equal(f.events.includes('arm'),false);
+    assert.equal(accepted,0);
+    assert.equal(discarded,3);
+    assert.equal((await f.flow.stop()).diagnostic.entryRefusal,undefined);
+  }
+});
+
 test('Stop revokes a late ratings promotion and discards only its provisional authority',async()=>{
   let promoted,admitted=0,discarded=0;
   const f=fixture({prepareRatingsEntry:async()=>({

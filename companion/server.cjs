@@ -167,9 +167,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   }
   function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain,executionIssueRound,identityConflict:latest?.conflicts?.length>0});}
-  function scopePriorOrderStart(proof){
+  function scopePriorOrderStart(proof,reportRefusal){
     safetyStatus();
-    if(!safety.scopePriorOrderStart(proof,latest,observerTransport?.acceptsRecord(latest?.acquisition)))return false;
+    if(!safety.scopePriorOrderStart(proof,latest,observerTransport?.acceptsRecord(latest?.acquisition),reportRefusal))return false;
     executionUncertain=null;executionIssueRound=undefined;
     return true;
   }
