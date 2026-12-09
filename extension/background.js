@@ -289,7 +289,7 @@ async function prepareOwnedWorkflow(attempt,valid){
       if(!current())return workflow.status();
       if(priorMarket)book=priorMarket.book;
     }
-    if(!priorMarket&&message.mode==='manual'&&message.requireStopped===true&&book.reason==='own_submission_unresolved'
+    if(!priorMarket&&message.requireStopped===true&&book.reason==='own_submission_unresolved'
       &&book.priorOwnedRounds?.some(order=>order.state==='UNKNOWN')
       &&!book.priorOwnedRounds.some(order=>['RESERVED','DISPATCHED'].includes(order.state))
       &&![...privateRequests].some(record=>financialCommand(record.event))&&autoSession?.status().state!=='submitting'){
