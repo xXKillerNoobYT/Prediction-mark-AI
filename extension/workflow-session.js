@@ -95,7 +95,7 @@
     function pauseClockCurrent(intent,at){
       return observeStopClock(intent,at)&&(intent.nativePause.firstEligibleAt===null||at-intent.nativePause.firstEligibleAt<nativePausePolicy.windowMs);
     }
-    const pauseForStop=(intent,current)=>intent.manualHistorical?pauseActions('manual_historical_stop',current):pauseActions();
+    const pauseForStop=(intent,current)=>intent.historicalStop?pauseActions('manual_historical_stop',current):pauseActions();
     function reconcileNativePause(intent,at){
       const budget=intent.nativePause;
       if(stopIntent!==intent||!pauseClockCurrent(intent,at))return;
@@ -178,7 +178,7 @@
       manualContinuation=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
-      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),manualHistorical:mode==='manual'&&why==='user_stopped',
+      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),historicalStop:why==='user_stopped',
         nativePause:{firstEligibleAt:null,lastAttemptAt:null,lastObservedAt:null,attempts:0,clockInvalid:false}};
       const record=carried||newDiagnostic('stop');record.generation=generation;record.intent=intent;intent.diagnostic=record;
       activeDiagnostic=record;publishedDiagnostic=record;record.value.providerStop='pending';record.value.nativePause='pending';
@@ -328,7 +328,8 @@
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
-      ratingsOnly=requestedPurpose==='ratings_only'&&options.mode==='manual';
+      ratingsOnly=requestedPurpose==='ratings_only';
+      const armOnStart=options.mode==='auto'&&!ratingsOnly;
       ratingsBinding=null;
       manualContinuation=null;
       inheritedRatings=false;
@@ -389,8 +390,8 @@
               if(provider.running!==true){accept(provider,record);return status();}
               const accepted=accept(provider,record);if(!valid())return status();
               if(accepted&&(ratingsOnly||provider.safety?.ready===true)){
-                if(mode!=='auto'||provider.estimateValidity?.forecastCurrent===true){
-                  if(mode==='auto'){
+                if(!armOnStart||provider.estimateValidity?.forecastCurrent===true){
+                  if(armOnStart){
                     stageAt('automatic_arm');
                     const armed=await automatic.arm(limits);if(!valid()){automatic.disarm('start_superseded');return status();}
                     if(armed.state!=='armed'){startBlocker=startBlockers.has(armed.reason)?armed.reason:'unknown_startup_blocker';return startStop('automatic_not_ready','unavailable');}

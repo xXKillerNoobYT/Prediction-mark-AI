@@ -194,7 +194,7 @@ test('a prior Manual ratings hold survives a missing owned-order module on resta
   assert.equal(f.publicRequests.length,0);assert.equal(f.clicks(),0);
 });
 
-test('explicit Manual ratings preserve a held app journal and block all trading, including after a worker restart',async()=>{
+for(const mode of ['manual','auto'])test('PARITY '+mode+' ratings preserve the held journal and block trading through restart',async()=>{
   const prior=fixture({lostReply:true});await prior.ready();const reviewId=await prior.prepare();
   assert.equal((await prior.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'UNKNOWN');
   const saved=structuredClone(prior.state),journal=JSON.stringify(saved.appOwnedEntryJournal);
@@ -202,10 +202,10 @@ test('explicit Manual ratings preserve a held app journal and block all trading,
     const f=fixture({realWorkflow:true,initialState:saved});
     f.provider.safety={state:'paused',ready:false,incidentId:'old-submit',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']};
     f.provider.running=false;
-    const options={type:'WORKFLOW_START',mode:'manual',cycleLimit,requireStopped:true,limits:{...limits,roundLimit:cycleLimit}};
-    assert.equal((await f.call({...options,mode:'auto'})).reason,'execution_uncertain');
+    const options={type:'WORKFLOW_START',mode,cycleLimit,requireStopped:true,limits:{...limits,roundLimit:cycleLimit}};
     const started=await f.call(options);
     assert.equal(started.state,'running',JSON.stringify(started));assert.equal(started.purpose,'ratings_only');
+    assert.equal(started.mode,mode);assert.equal(started.automatic.state,'disarmed');
     assert.equal(started.cycleLimit,cycleLimit);assert.equal(started.remainingCycles,cycleLimit||null);
     assert.equal(started.deadline,cycleLimit?iso(Date.parse(f.state.observation.window.start)+cycleLimit*900000):null);
     assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'running');assert.equal(f.provider.safety.ready,false);
@@ -226,10 +226,10 @@ test('explicit Manual ratings preserve a held app journal and block all trading,
   }
 });
 
-test('Manual ratings require a contained native controller and an app-owned unknown, and never certify an aggregate uncertain Stop',async()=>{
+for(const mode of ['manual','auto'])test('PARITY '+mode+' ratings require native containment and retain an uncertain Stop',async()=>{
   const prior=fixture({lostReply:true});await prior.ready();
   const reviewId=await prior.prepare();await prior.call({type:'privateTicket',event:'COMMIT',reviewId});
-  const options={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,requireStopped:true,limits};
+  const options={type:'WORKFLOW_START',mode,cycleLimit:5,requireStopped:true,limits};
   for(const [order,shouldStart] of [[null,false],[{kind:'SUBMITTING',reason:'user_pause',paused:true},false],
     [{kind:'UNKNOWN',reason:'timeout',paused:true},false],[{kind:'UNKNOWN',reason:'user_pause',paused:false},false],
     [{kind:'UNKNOWN',reason:'user_pause',paused:true},true]]){
@@ -433,9 +433,9 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
-test('Manual Stop acknowledges only a verified historical app review and keeps its reservation',async()=>{
+for(const mode of ['manual','auto'])test('PARITY '+mode+' Stop acknowledges only the verified historical review and keeps its reservation',async()=>{
   const saved=await pastUnknown(T,'YES'),original=structuredClone(saved.initialState.appOwnedEntryJournal);
-  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true};
+  const start={type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true};
   for(const [name,offset,feed,patch,acknowledged] of [
     ['historical review',900000,true,{},true],
     ['same market',0,true,{},false],
@@ -461,11 +461,17 @@ test('Manual Stop acknowledges only a verified historical app review and keeps i
     if(!acknowledged)continue;
     Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
     const started=await f.call(start);
-    assert.equal(started.mode,'manual');assert.equal(started.state,'running',JSON.stringify(started));
-    assert.equal(started.purpose,undefined);assert.equal(started.automatic.state,'disarmed');
-    const reviewId=await f.prepare({side:'NO'});
-    const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
-    assert.equal(result.order.kind,'FILLED');assert.equal(result.order.result.side,'NO');
+    assert.equal(started.mode,mode);assert.equal(started.state,'running',JSON.stringify(started));
+    assert.equal(started.purpose,undefined);assert.equal(started.automatic.state,mode==='auto'?'armed':'disarmed');
+    if(mode==='manual'){
+      const reviewId=await f.prepare({side:'NO'});
+      const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+      assert.equal(result.order.kind,'FILLED');assert.equal(result.order.result.side,'NO');
+    }else{
+      await vm.runInContext('autoSession.tick()',f.context);
+      assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.at(-1).state,'FILLED');
+      assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.at(-1).side,'NO');
+    }
     assert.equal(f.clicks(),1);assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts[0],original.ledger.attempts[0]);
     assert.deepEqual(f.state.appOwnedEntryJournal.contexts[0],original.contexts[0]);
     assert.equal(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,original.ledger.attempts[0].reservedCents);
@@ -907,7 +913,7 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
     }else{
       const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
       if(scenario==='disconnected')assert.equal(started.state,'stopped');
-      else if(mode==='manual')assert.equal(started.purpose,'ratings_only');else assert.equal(started.reason,'execution_uncertain');
+      else{assert.equal(started.state,'running');assert.equal(started.purpose,'ratings_only');assert.equal(started.automatic.state,'disarmed');}
       assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,scenario==='mismatch-ack'?1:0,scenario);
     }
     assert.equal(f.clicks(),0);
@@ -964,7 +970,7 @@ test('durable own uncertainty survives restart, stale public data and an idle na
   const armed=await vm.runInContext('autoSession.arm('+JSON.stringify(limits)+')',restart.context);assert.equal(armed.reason,'execution_uncertain');
   restart.state.spot.sourceStatus='fresh';await vm.runInContext('autoSession.tick()',restart.context);
   assert.equal(vm.runInContext('autoSession.status().state',restart.context),'paused');assert.equal(restart.clicks(),0);
-  const blocked=await restart.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits});assert.equal(blocked.status,'app_entry_blocked');assert.equal(blocked.reason,'execution_uncertain');
+  for(const mode of ['manual','auto']){const blocked=await restart.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits});assert.equal(blocked.status,'app_entry_blocked');assert.equal(blocked.reason,'execution_uncertain');}
   const clean=fixture();await clean.ready('auto');clean.state.spot.sourceStatus='stale';await vm.runInContext('autoSession.tick()',clean.context);
   assert.equal(clean.clicks(),0);assert.equal(vm.runInContext('autoSession.status().state',clean.context),'armed');
   clean.state.spot.sourceStatus='fresh';await vm.runInContext('autoSession.tick()',clean.context);assert.equal(clean.clicks(),1);
@@ -1251,6 +1257,11 @@ for(const scenario of ['transient-409','http-503','repeated-409','slow-409','mis
     assert.equal(started.state,'running',JSON.stringify(started));assert.equal(started.purpose,undefined);
     assert.equal(started.automatic.state,'armed');assert.equal(started.remainingCycles,5);
     assert.equal(started.deadline,'2027-01-01T08:45:00.000Z');
+  }else if(['http-503','repeated-409','slow-409','mismatched-ack'].includes(scenario)){
+    assert.equal(started.state,'running');assert.equal(started.purpose,'ratings_only');assert.equal(started.automatic.state,'disarmed');
+    assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+    assert.equal((await f.call({type:'privateTicket',event:'PREPARE'})).order.reason,'own_submission_unresolved');
+    await vm.runInContext('autoSession.tick()',f.context);
   }else{
     assert.notEqual(started.state,'running',scenario);
     assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'stopped');

@@ -368,15 +368,17 @@ test('one Start waits for paired data, coalesces clicks and preserves a custom 3
   assert.equal(f.controls[0].acknowledgedIncidentId,'synthetic-source-incident');assert.equal(f.provider.settings.intervalSeconds,30);
 });
 
-test('Manual ratings start binds the public incident and transport without acknowledging the order or arming Auto',async()=>{
-  for(const failure of ['incident_changed','observer_changed','unhealthy_public','foreign_inherited_gap','missing_purpose','read_error','deadline','explicit_stop']){
+test('Manual and Auto ratings-only starts bind the incident without acknowledging the order or allowing entry',async()=>{
+  for(const mode of ['manual','auto'])for(const failure of ['incident_changed','observer_changed','unhealthy_public','foreign_inherited_gap','missing_purpose','read_error','deadline','explicit_stop']){
     const f=fixture(),unlimited=failure==='explicit_stop',limit=unlimited?0:5;
-    const options={mode:'manual',cycleLimit:limit,limits:{...defaults,roundLimit:limit},requireStopped:true};
+    const options={mode,cycleLimit:limit,limits:{...defaults,roundLimit:limit},requireStopped:true};
     f.provider.safety={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair',reasons:['execution_uncertain']};
     f.provider.running=false;
+    f.provider.estimateValidity.forecastCurrent=false;
     f.startHook(()=>{f.provider.purpose='ratings_only';});
     const running=await f.flow.start(options,'ratings_only');
-    assert.equal(running.state,'running');assert.equal(running.purpose,'ratings_only');
+    assert.equal(running.state,'running',mode);assert.equal(running.mode,mode);assert.equal(running.purpose,'ratings_only');
+    assert.equal(running.automatic.state,'disarmed');
     assert.deepEqual(f.controls,[{action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'old-submit',observerGeneration:'public-pair'}]);
     assert.equal(f.flow.check({action:'CLOSE'}),'own_submission_unresolved');
     assert.equal(f.flow.reserve(f.review(),iso(BASE+10000)),'own_submission_unresolved');
@@ -401,10 +403,10 @@ test('Manual ratings start binds the public incident and transport without ackno
   }
 });
 
-test('Manual ratings carry the original countdown through a verified public rollover and resume with the same order hold',async()=>{
+for(const mode of ['manual','auto'])test(mode+' ratings-only carries the original countdown through a verified public rollover',async()=>{
   const f=fixture(),scope={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair'};
   f.provider.safety={...scope};f.provider.running=false;f.startHook(()=>{f.provider.purpose='ratings_only';});
-  const started=await f.flow.start({mode:'manual',cycleLimit:5,limits:defaults,requireStopped:true},'ratings_only');
+  const started=await f.flow.start({mode,cycleLimit:5,limits:defaults,requireStopped:true},'ratings_only');
   f.advance(840000);
   f.provider.safety={...scope,ratingsOnlyReady:false,ratingsOnlyMarket:{boundary:true}};
   f.provider.state='waiting_for_current_data';f.provider.lastForecast=null;
@@ -414,6 +416,7 @@ test('Manual ratings carry the original countdown through a verified public roll
   f.advance(1200);f.provider.state='running';f.provider.safety={...scope};
   const resumed=await f.flow.refresh();assert.equal(resumed.state,'running');assert.equal(resumed.recoveryPending,false);
   assert.equal(resumed.deadline,started.deadline);assert.equal(resumed.remainingCycles,4);assert.equal(f.controls.length,1);
+  assert.equal(resumed.automatic.state,'disarmed');assert.equal(f.events.includes('arm'),false);
   assert.equal(f.flow.check(f.review()),'own_submission_unresolved');
 });
 

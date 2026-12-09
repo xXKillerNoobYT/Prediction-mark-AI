@@ -430,7 +430,7 @@ if (globalThis.chrome?.storage) {
     const market=safety?.ratingsOnlyMarket;
     const knownContracts=[o?.exchangeContractId,status?.lastForecast?.inputObservation?.exchangeContractId,market?.exchangeContractId,status?.ratingsOnlyInstrumentId]
       .filter(id=>id!=null);
-    return workflowStatus.purpose==='ratings_only'&&workflowFresh()&&workflowStatus.mode==='manual'&&workflowStatus.state==='running'
+    return workflowStatus.purpose==='ratings_only'&&workflowFresh()&&workflowStatus.state==='running'
         &&status?.purpose==='ratings_only'&&status.running===true&&status.configured===true&&providerReachable&&Date.now()>=providerCheckedAt&&Date.now()-providerCheckedAt<3000
         &&!stopRequested&&!pendingJevAction&&workflowStatus.stopPending===false&&workflowStatus.recoveryPending===false
         &&safety?.state==='paused'&&safety.ready===false&&safety.ratingsOnlyReady===true&&market?.boundary===false
@@ -718,6 +718,7 @@ if (globalThis.chrome?.storage) {
     const marketReady=currentMarketReady(),quoteDisplayBound=currentObservationBound(observation);
     const findingMarket=state.enabled===true&&!quoteDisplayBound;
     const ratings=ratingsRun(observation);
+    const ratingsMode=workflowStatus.mode==='auto'?'Auto':'Manual';
     const valid = !pendingJevAction && !stopRequested && marketReady && quoteDisplayBound && providerStatus?.running && providerStatus?.configured
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.liveUsable
       && (ratings||providerStatus?.safety?.state!=='paused') && localMatch && Date.now() < Date.parse(issued.expiresAt);
@@ -781,7 +782,7 @@ if (globalThis.chrome?.storage) {
       if(id!=='toggleJev')setText(id,recovering?'Recovering Jev…':latched?'Resume Jev after repair':'Start Jev');
       if(byId(id))byId(id).disabled=keyBusy||recovering||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable&&!manualRepair&&!(id==='toggleJev'&&ratings);
     }
-    setText('safetyStatus',workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?'Manual ratings are running. Buying is locked while an earlier app order is unverified.':recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${manualRepair?'Current inputs are ready. Resume rechecks order eligibility for Manual.':safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
+    setText('safetyStatus',workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?`${ratingsMode} ratings are running. Buying is locked while an earlier app order is unverified.`:recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${manualRepair?'Current inputs are ready. Resume rechecks order eligibility for Manual.':safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
       :safety?.state==='syncing'?'Waiting for verified current market inputs.':'');
     if(byId('safetyStatus'))byId('safetyStatus').hidden=!recovering&&!latched&&safety?.state!=='syncing';
     setText('toggleObservations',observationAction==='start'?'Starting observations…':observationAction==='stop'?'Pausing observations…':state.enabled===true?'Pause observations':'Start observations');
@@ -860,7 +861,7 @@ if (globalThis.chrome?.storage) {
       : stopped ? 'Stopped — waiting for Jev'
       : stopRequested ? 'Stop not confirmed; new requests are blocked in this panel.'
       : findingMarket ? 'Finding current market; Jev is waiting for a verified current BTC window.'
-      : ratings?'Manual research is running. Buying is locked until the earlier app order is verified.'
+      : ratings?`${ratingsMode} research is running. Buying is locked until the earlier app order is verified.`
       : entryCandidate
       ? `BUY ${entryCandidate} · recommended target ${cents(recommendedTarget)} · ${entryProposal?entryProposal.strength+'/10 entry EV heuristic':'Jev advisory only'}`
       : `WAIT · ${waitReason}`);
@@ -1174,6 +1175,8 @@ if (globalThis.chrome?.storage) {
       ||!Number.isInteger(value.cycleLimit)||value.cycleLimit<0||value.cycleLimit>20
       ||value.recoveryPending!==undefined&&typeof value.recoveryPending!=='boolean'
       ||value.cycleLimit===0&&value.remainingCycles!==null||value.cycleLimit>0&&(!Number.isInteger(value.remainingCycles)||value.remainingCycles<0||value.remainingCycles>value.cycleLimit))throw Error('workflow_status_unverified');
+    if(value.mode==='auto'&&value.purpose==='ratings_only'
+      &&(value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==false))throw Error('workflow_status_unverified');
     workflowStatus=value;workflowCheckedAt=Date.now();
     if(value.stopPending===true||['stopped','starting','completed'].includes(value.state))entryRatingDisplay=null;
     if(value.stopPending===true)workflowStopUnconfirmed=true;
@@ -1248,13 +1251,16 @@ if (globalThis.chrome?.storage) {
       ?Object.hasOwn(startupMessages,workflowStatus.startBlocker)?workflowStatus.startBlocker:'unknown_startup_blocker':null;
     const wait=workflowStatus.reason==='pending_next_cycle'||workflowStatus.automatic?.reason==='pending_next_cycle';
     const autoReason=mode==='auto'&&workflowStatus.automatic?.state==='armed'&&typeof workflowStatus.automatic.reason==='string'?workflowStatus.automatic.reason:null;
-    const autoNote=autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
+    const autoRatings=mode==='auto'&&workflowStatus.purpose==='ratings_only';
+    const autoNote=autoRatings?' · ratings only':autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
     setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
     setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
     setText('workflowHelp',blocker?recovering?'This run is recovering automatically; entry actions remain blocked.':workflowStatus.stopPending?'Stop confirmation is pending. Entry actions remain blocked.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.':mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
-    if(known&&workflowStatus.state==='running'&&workflowStatus.purpose==='ratings_only')setText('workflowHelp','Jev rates YES and NO for this Manual session. The earlier app order still needs verification before buying can resume.');
+    if(known&&workflowStatus.state==='running'&&workflowStatus.purpose==='ratings_only')setText('workflowHelp',autoRatings
+      ?'Jev rates YES and NO. Auto orders are disarmed while the earlier app order is unverified.'
+      :'Jev rates YES and NO for this Manual session. The earlier app order still needs verification before buying can resume.');
     const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic,workflowStatus.stopPending):'';
     if(diagnostic)setText('workflowHelp',diagnostic);
     setText('workflowStart',recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
@@ -1367,7 +1373,9 @@ if (globalThis.chrome?.storage) {
         &&!stopUnconfirmed&&!workflowStopUnconfirmed&&!['stop','disconnect'].includes(pendingJevAction))stopRequested=false;
       for(const id of LIMIT_INPUTS)dirtyInputs.delete(id);
       const startup=Object.hasOwn(startupMessages,value.startBlocker)?value.startBlocker:'unknown_startup_blocker';
-      setText('workflowControlResult',value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
+      const autoRatings=value.state==='running'&&mode==='auto'&&value.purpose==='ratings_only';
+      setText('workflowControlResult',autoRatings?'Auto started for ratings only. Auto orders are disarmed while the earlier app order is unverified.'
+        :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
     finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
   }

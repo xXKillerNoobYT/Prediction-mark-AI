@@ -541,21 +541,28 @@ async function compactMirror(side='YES'){
   return {fixture,snapshot,book,provider,workflow,controls,initialControls,attempts,reads,views,sidebar,compact,open,tick,setPauseReady(value){pauseReady=value;}};
 }
 
-test('Manual ratings show both fresh public entry values with buying locked in the sidebar and compact view',async()=>{
+for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public entry values with buying locked in the sidebar and compact view`,async()=>{
   const fixture=candidateFixture('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
-  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:0,remainingCycles:null,
-    deadline:null,stopPending:false,recoveryPending:false};
   const current=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const deadline=new Date(Date.parse(current.window.start)+5*900000).toISOString();
+  const workflowStatus={mode,state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:5,remainingCycles:5,
+    deadline,stopPending:false,recoveryPending:false};
   const ratingsOnlyMarket={roundKey:current.roundKey,start:current.window.start,end:current.window.end,boundary:false};
-  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:0,deadline:null},
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:5,deadline},
     safety:{state:'paused',ready:false,ratingsOnlyReady:true,ratingsOnlyMarket,incidentId:ratingsBinding.ratingsIncidentId,observerGeneration:'fixture'}};
-  const options={...fixture,proposals:true,providerStatus,workflowStatus};
+  const options={...fixture,proposals:true,providerStatus,workflowStatus,automaticStatus:{state:'disarmed',recoveryPending:false}};
   const sidebar=await harness({...options,panel:true});await sidebar.click('openCompact');
   const floating=await harness({...options,pageUrl:sidebar.windowCreates[0].url});
   for(const f of [sidebar,floating]){
     f.render();await f.flush();f.render();await f.flush();
     assert.equal(f.elements.get('yesActionStrength').textContent,'10');
     assert.equal(f.elements.get('noActionStrength').textContent,'1');
+    assert.equal(f.elements.get('workflowRemaining').textContent,'5 cycles left');
+    if(mode==='auto'){
+      assert.equal(f.elements.get('workflowStatus').textContent,'Auto running · ratings only');
+      assert.match(f.elements.get('workflowHelp').textContent,/Auto orders are disarmed/);
+      assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);
+    }
     assert.match(f.elements.get('yesFillState').textContent,/\+15\.00¢ per contract/);
     assert.match(f.elements.get('noFillState').textContent,/-28\.00¢ per contract/);
     for(const side of ['yes','no']){
@@ -563,11 +570,38 @@ test('Manual ratings show both fresh public entry values with buying locked in t
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
       await f.click(side+'SelectBUY');
     }
-    assert.equal(f.panelMessages.some(m=>['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
+    assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
     f.updateProvider({safety:{...providerStatus.safety,observerGeneration:'replacement'}});
     f.render();await f.flush();f.render();await f.flush();
     for(const side of ['yes','no'])assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
+    if(mode==='auto'){
+      f.updateProvider({safety:providerStatus.safety});
+      f.updateAutomatic({state:'disarmed',recoveryPending:true});
+      f.render();await f.flush();f.render();await f.flush();
+      assert.equal(f.elements.get('workflowStatus').textContent,'Run status unverified');
+      for(const side of ['yes','no']){
+        assert.equal(f.elements.get(side+'ActionStrength').textContent,'—');
+        assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+      }
+    }
   }
+});
+
+test('explicit Auto confirmation retains the preset EV trigger and reports a disarmed ratings session',async()=>{
+  const fixture=candidateFixture('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
+  fixture.state.workflowPreferences={mode:'auto',cycleLimit:5,countdownCycles:5,autoMinRating:8};
+  const view=await harness({...fixture,panel:true,workflowStatus:{mode:'auto',state:'stopped'},
+    workflowStartResult:{purpose:'ratings_only',ratingsBinding},automaticStatus:{state:'disarmed',recoveryPending:false}});
+  const starts=()=>view.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+  await view.click('workflowStart');
+  assert.equal(starts().length,0);
+  assert.equal(view.elements.get('workflowStart').textContent,'Confirm Start Auto');
+  assert.match(view.elements.get('workflowControlResult').textContent,/8\/10/);
+  await view.click('workflowStart');
+  assert.deepEqual(starts().map(({mode,cycleLimit,limits})=>[mode,cycleLimit,limits.minRating]),[['auto',5,8]]);
+  assert.match(view.elements.get('workflowControlResult').textContent,/Auto started for ratings only. Auto orders are disarmed/);
+  assert.equal(view.elements.get('workflowStart').disabled,true);
+  assert.equal(view.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
 });
 
 test('second-quarter Manual ratings refresh while the previous research entry read is pending',async()=>{
