@@ -190,7 +190,7 @@
         finally{if(intent.startCheck===current)delete intent.startCheck;}
       };
     }
-    function stop(next='stopped',why='user_stopped',origin=null){
+    function stop(next='stopped',why='user_stopped',origin=null,entryRefusal=null){
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
       manualContinuation=null;
@@ -201,6 +201,7 @@
         nativePause:{firstEligibleAt:null,lastAttemptAt:null,lastObservedAt:null,attempts:0,clockInvalid:false}};
       const record=carried||newDiagnostic('stop');record.generation=generation;record.intent=intent;intent.diagnostic=record;
       activeDiagnostic=record;publishedDiagnostic=record;record.value.providerStop='pending';record.value.nativePause='pending';
+      if(entryRefusal)record.value.entryRefusal=entryRefusal;
       // A newer Stop owns its own confirmation, even if an older request is still resolving.
       return stopTask?stopTask.then(()=>stopIntent===intent?attemptStop(intent):status()):attemptStop(intent);
     }
@@ -394,9 +395,12 @@
         const promoted=await controlProvider({action:'promote_ratings_entry',mode:intent.mode,anchorStart,deadline,limit,incidentId,
           observerGeneration,observerInstanceId,priorOrderStart:prepared.priorOrderStart});
         if(!valid()){pending.diagnosticReason='proof_expired';return status();}
-        if(promoted?.purpose==='ratings_only'){pending.diagnosticReason='prior_order_proof_refused';return status();}
+        const refusal=publicRecords.sanitizePromotionRefusal(promoted?.promotionRefusal);
+        if(promoted?.purpose==='ratings_only'){
+          pending.diagnosticReason=refusal??'prior_order_proof_refused';return status();
+        }
         if(promoted?.purpose!==null||promoted.running!==true||!continuationCountdownMatches(promoted,intent)
-          ||promoted.safety?.ready!==true||promoted.safety.incidentId!==null)return stop('paused','session_changed');
+          ||promoted.safety?.ready!==true||promoted.safety.incidentId!==null)return stop('paused','session_changed',null,refusal);
         if(!await prepared.accept()||!valid())return current()?stop('paused','source_or_safety_paused'):status();
         admitted=true;
         ratingsOnly=false;ratingsBinding=null;inheritedRatings=false;

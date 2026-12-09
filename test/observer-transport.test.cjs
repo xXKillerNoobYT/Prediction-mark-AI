@@ -20,6 +20,10 @@ test('workflow diagnostics public receipt retains only typed enums and original 
     assert.deepEqual(workflowHealth({...health,diagnostic:{...diagnostic,...change}}),health);
   }
   for(const invalid of [[],null,'PRIVATE_CANARY'])assert.deepEqual(workflowHealth({...health,diagnostic:invalid}),health);
+  const stopped={...diagnostic,operation:'stop',stage:'stop_confirmation',code:null};
+  const entryRefusal='promotion_scope_persistence';
+  assert.deepEqual(workflowHealth({...health,diagnostic:{...stopped,entryRefusal}}).diagnostic,{...stopped,entryRefusal});
+  assert.deepEqual(workflowHealth({...health,diagnostic:{...stopped,entryRefusal:'PRIVATE_CANARY'}}).diagnostic,stopped);
   const f=offlineTransport(),socket=f.connect(),cycle=socket.messages[0];
   socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received',diagnostics:{workflow:{...health,diagnostic}}})));
   assert.deepEqual(JSON.parse(JSON.stringify(f.transport.status().lastReceipt.diagnostics.workflow)),{...health,diagnostic});
@@ -33,6 +37,7 @@ test('entry diagnostics keep distinct rollover markers and strip order material 
   const health=workflowHealth(raw);
   assert.deepEqual(health.entry,entry);assert.deepEqual(health.rollover,rollover);
   assert.doesNotMatch(JSON.stringify(health),/PRIVATE_CANARY/);
+  assert.deepEqual(workflowHealth({entry:{phase:'held',reason:'promotion_scope_history'}}).entry,{phase:'held',reason:'promotion_scope_history'});
   assert.deepEqual(workflowHealth({entry:{phase:'held',reason:'PRIVATE_CANARY'}}).entry,{phase:'held',reason:'other_gate'});
   assert.equal(workflowHealth({entry:{threshold:11,YES:'eligible',NO:'eligible',lastSubmission:'PRIVATE_CANARY'}}).entry,undefined);
   assert.equal(workflowHealth({rollover:{...rollover,windowGap:'false'}}).rollover,undefined);

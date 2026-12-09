@@ -4,7 +4,7 @@ const {validState,validSettings,UNKNOWN_DECISION_COSTS} = require('./provider-st
 const {requestForecast, recommendation, fingerprint,ForecastFailure} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
-const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume} = require('../extension/public-records.js');
+const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume,sanitizePromotionRefusal} = require('../extension/public-records.js');
 const {createKeyCostStudy}=require('./key-cost-study.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
@@ -362,34 +362,40 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     bindRatingsObservation(o);
     return status();
   }
+  function refused(code){
+    const promotionRefusal=sanitizePromotionRefusal(code);
+    return {...status(),...(promotionRefusal?{promotionRefusal}:{})};
+  }
   function promoteRatingsEntry(body){
     const safety=enforceSafety(),intent=analysisIntent,time=now(),market=safety?.ratingsOnlyMarket,session=analysisSession;
-    if(!ratingsOnly()||intent.inherited||!key||!running||busy||forecastRefreshPending
-      ||Object.keys(body).sort().join(',')!=='action,anchorStart,commandId,deadline,incidentId,limit,mode,observerGeneration,observerInstanceId,priorOrderStart'
+    if(!ratingsOnly()||intent.inherited||!key||!running)return refused('promotion_inactive');
+    if(busy||forecastRefreshPending)return refused('promotion_busy');
+    if(Object.keys(body).sort().join(',')!=='action,anchorStart,commandId,deadline,incidentId,limit,mode,observerGeneration,observerInstanceId,priorOrderStart'
       ||!['manual','auto'].includes(body.mode)||body.anchorStart!==session.anchorStart||body.limit!==settings.roundLimit
       ||session.phase!=='active'||!Number.isInteger(body.limit)||body.limit<0
       ||body.deadline!==(body.limit===0?null:new Date(Date.parse(session.anchorStart)+body.limit*900000).toISOString())
       ||time<intent.startedAt||body.deadline!==null&&time>=Date.parse(body.deadline)||body.incidentId!==intent.incidentId
-      ||body.observerGeneration!==intent.generation||body.observerInstanceId!==intent.instanceId
-      ||safety?.ratingsOnlyReady!==true||!matchesRatingsHold(safety,intent.incidentId,intent.generation)
-      ||!ownsAnalysisTransport(safety,intent)||!freshRatingsMarket(market,time))return status();
+      ||body.observerGeneration!==intent.generation||body.observerInstanceId!==intent.instanceId)return refused('promotion_session_mismatch');
+    if(safety?.ratingsOnlyReady!==true||!matchesRatingsHold(safety,intent.incidentId,intent.generation)
+      ||!ownsAnalysisTransport(safety,intent)||!freshRatingsMarket(market,time))return refused('promotion_market_unverified');
     let packet;
-    try{packet=readContext(settings);}catch{return status();}
+    try{packet=readContext(settings);}catch{return refused('promotion_context_unavailable');}
     const o=packet?.current?.observation,entry=body.priorOrderStart;
     if(!packet?.current?.liveUsable||!ratingsPublishReady(packet)||o?.roundKey!==market.roundKey
       ||o.window?.start!==market.start||o.window.end!==market.end||o.exchangeContractId!==market.exchangeContractId
-      ||o.acquisition?.generation!==intent.generation||o.acquisition.status!=='paired'||o.acquisition.capturedAt!==market.capturedAt
-      ||!entry||typeof entry!=='object'||Array.isArray(entry)
+      ||o.acquisition?.generation!==intent.generation||o.acquisition.status!=='paired'||o.acquisition.capturedAt!==market.capturedAt)return refused('promotion_market_unverified');
+    if(!entry||typeof entry!=='object'||Array.isArray(entry)
       ||Object.keys(entry).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
       ||entry.incidentId!==intent.incidentId||entry.observerGeneration!==intent.generation||entry.roundKey!==market.roundKey
-      ||entry.instrumentId!==market.exchangeContractId||entry.contractFingerprint!==contractFingerprint(o))return status();
+      ||entry.instrumentId!==market.exchangeContractId||entry.contractFingerprint!==contractFingerprint(o))return refused('promotion_proof_mismatch');
     const token=generation;
-    if(scopePriorOrderStart(entry)!==true)return status();
+    let scopeRefusal='promotion_scope_refused';
+    if(scopePriorOrderStart(entry,reason=>{scopeRefusal=sanitizePromotionRefusal(reason)||'promotion_scope_refused';})!==true)return refused(scopeRefusal);
     const scoped=getSafety(),acceptedAt=now();
     if(analysisIntent!==intent||generation!==token||!running||busy||acceptedAt<time||body.deadline!==null&&acceptedAt>=Date.parse(body.deadline)
       ||session!==analysisSession||scoped?.state!=='healthy'||scoped.ready!==true||scoped.incidentId!==null
       ||scoped.observerGeneration!==intent.generation||!ownsAnalysisTransport(scoped,intent)
-      ||!freshRatingsMarket(market,acceptedAt))return status();
+      ||!freshRatingsMarket(market,acceptedAt))return refused('promotion_confirmation_failed');
     cancel();
     analysisIntent={startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:body.mode,market:{...market}};
     lastForecast=null;lastRequestedCapture=null;forecastRefreshPending=true;manualRatingsPause=null;state='running';waitUntil=null;
@@ -560,7 +566,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(scoped&&(body.action!=='start'||body.newSession!==true||body.purpose!==undefined))throw Error('invalid public feed start');
     if (!command(body)){
       if(scoped)throw Error('superseded public feed start');
-      return status();
+      return body.action==='promote_ratings_entry'?refused('promotion_superseded'):status();
     }
     if(body.action==='continue_manual_ratings')return continueManualRatings(body);
     if(body.action==='promote_ratings_entry')return promoteRatingsEntry(body);

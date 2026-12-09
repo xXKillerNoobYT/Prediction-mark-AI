@@ -106,6 +106,25 @@ test('prior-order Start rejects ambiguous, current, malformed or missing evidenc
   const f=priorOrderFixture();assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,false),false);
 });
 
+test('earlier-order scope reports a typed failure without touching the durable hold',()=>{
+  for(const [reason,change] of [
+    ['promotion_scope_incident',f=>{f.proof.incidentId='different';}],
+    ['promotion_scope_market',f=>{f.proof.instrumentId=firstInstrument;}],
+    ['promotion_scope_history',f=>{f.proof.priorOrderMarkets=[];}],
+    ['promotion_scope_capture',f=>{f.advance(5000);}],
+    ['promotion_scope_persistence',f=>f.saveFails()]
+  ]){
+    const f=priorOrderFixture(),codes=[];
+    const original=f.supervisor.incidents()[0];
+    change(f);
+    assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,true,code=>codes.push(code)),false);
+    assert.deepEqual(codes,[reason]);assert.deepEqual(f.supervisor.incidents()[0],original);
+  }
+  const f=priorOrderFixture(),codes=[];
+  assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,true,code=>codes.push(code)),true);
+  assert.deepEqual(codes,[]);
+});
+
 test('a new active issue in a different market remains ambiguous after restart even if the old journal proof is replayed',()=>{
   const f=priorOrderFixture();
   f.supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:f.current.snapshot.roundKey});

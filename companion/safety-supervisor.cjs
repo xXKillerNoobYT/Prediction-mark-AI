@@ -275,38 +275,44 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     return !i?.reasonCodes.includes('execution_uncertain')||hasCaptureAfterFault(i)&&
       (i.executionRoundKey===undefined?matchesRoundWindow(roundKey,i.window):i.executionRoundKey===roundKey);
   }
-  function scopePriorOrderStart(proof,observation,captureAccepted){
+  function scopePriorOrderStart(proof,observation,captureAccepted,reportRefusal=()=>{}){
     const issue=active(),s=lastInput?.snapshot,connection=lastInput?.connection,at=now();
+    const refuse=reason=>{reportRefusal(reason);return false;};
     if(!proof||Object.keys(proof).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
-      ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')||!hasCaptureAfterFault(issue)
-      ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r))
-      ||!store?.supported||storeFailed||!s||at<lastClock||at<Date.parse(issue.lastSeenAt)||lastAssessment?.stopped||lastAssessment?.recoveryBlocked||s.logStatus!=='recording'
-      ||lastAssessment.reasons.some(r=>r!=='execution_uncertain')||captureAccepted!==true||!connection?.instanceId||connection.connected!==true
-      ||!connection.generation||proof.observerGeneration!==connection.generation||s.acquisition?.generation!==connection.generation
-      ||s.liveUsable!==true||!fresh(s.observedAt,at)||!fresh(s.spotContext?.observedAt,at)||!freshPair(s,at)||btcSettlementSemantics(s)===null||proof.roundKey!==s.roundKey
-      ||!Array.isArray(proof.priorOrderMarkets)||!proof.priorOrderMarkets.length||proof.priorOrderMarkets.length>1000)return false;
+      ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')
+      ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r)))
+      return refuse('promotion_scope_incident');
+    if(!store?.supported||storeFailed)return refuse('promotion_scope_persistence');
+    if(!hasCaptureAfterFault(issue)||!s||at<lastClock||at<Date.parse(issue.lastSeenAt)||lastAssessment?.stopped||lastAssessment?.recoveryBlocked
+      ||s.logStatus!=='recording'||lastAssessment.reasons.some(r=>r!=='execution_uncertain')||captureAccepted!==true
+      ||!connection?.instanceId||connection.connected!==true||!connection.generation||proof.observerGeneration!==connection.generation
+      ||s.acquisition?.generation!==connection.generation||s.liveUsable!==true||!fresh(s.observedAt,at)
+      ||!fresh(s.spotContext?.observedAt,at)||!freshPair(s,at))return refuse('promotion_scope_capture');
+    if(btcSettlementSemantics(s)===null||proof.roundKey!==s.roundKey)return refuse('promotion_scope_market');
+    if(!Array.isArray(proof.priorOrderMarkets)||!proof.priorOrderMarkets.length||proof.priorOrderMarkets.length>1000)
+      return refuse('promotion_scope_history');
     const market=SettlementProof.captureIdentity(observation,{roundKey:s.roundKey,sourceUrl:s.eventUrl,contractFingerprint:proof.contractFingerprint},at);
     if(!market||market.instrumentId!==s.exchangeContractId||market.window.start!==s.window.start||market.window.end!==s.window.end
-      ||['eventId','instrumentId','symbol'].some(key=>typeof proof[key]!=='string'||proof[key]!==market[key]))return false;
+      ||['eventId','instrumentId','symbol'].some(key=>typeof proof[key]!=='string'||proof[key]!==market[key]))return refuse('promotion_scope_market');
     if(publicFault?.incidentId===issue.id&&!observation.pairs.every(pair=>{
       const evidence=pair?.quoteEvidence;
       if(evidence?.kind==='companion-public-book')return Date.parse(evidence.identityVerifiedAt)>publicFault.at&&Date.parse(evidence.metadataReceivedAt)>publicFault.at;
       return Date.parse(evidence?.domCorroboratedAt??evidence?.validatedAt)>publicFault.at;
-    }))return false;
+    }))return refuse('promotion_scope_capture');
     const windows=new Set();let matched=null;
     for(const row of proof.priorOrderMarkets){
       if(!row||Object.keys(row).sort().join(',')!=='end,roundKey,start'||!matchesRoundWindow(row.roundKey,row)
-        ||Date.parse(row.end)>Date.parse(market.window.start)||windows.has(row.start))return false;
+        ||Date.parse(row.end)>Date.parse(market.window.start)||windows.has(row.start))return refuse('promotion_scope_history');
       windows.add(row.start);
       if(row.start===issue.window.start&&row.end===issue.window.end)matched=row.roundKey;
     }
     if(!matched||(issue.executionRoundKey!==undefined&&issue.executionRoundKey!==matched)
-      ||(lastInput.executionUncertain===true&&lastInput.executionIssueRound!==matched))return false;
+      ||(lastInput.executionUncertain===true&&lastInput.executionIssueRound!==matched))return refuse('promotion_scope_history');
     // End the supervisor hold for this market. The original incident and the worker's order journal remain independent.
     const resolved={...issue,resolvedAt:new Date(at).toISOString(),delivery:{...issue.delivery}};
     if(!['running','launching'].includes(resolved.delivery.state))resolved.delivery.state='resolved';
     const next={...state,activeId:null,incidents:state.incidents.map(item=>item===issue?resolved:item)};
-    try{store.save(next);}catch{storeFailed=true;return false;}
+    try{store.save(next);}catch{storeFailed=true;return refuse('promotion_scope_persistence');}
     state=next;rememberHealthy();return true;
   }
   function resume(id,manualPublicFeedResume){if(lastInput)observe(lastInput);const i=active();
