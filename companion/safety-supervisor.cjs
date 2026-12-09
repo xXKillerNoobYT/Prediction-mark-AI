@@ -237,7 +237,12 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       && now()>=Date.parse(s.window?.start) && now()<Date.parse(s.window?.end) && btcSettlementSemantics(s)!==null;
     const freshSpot=ratingsHeld && s.spotContext?.sourceStatus==='fresh'
       && ['observedAt','lastSourceUpdateAt','lastReadAt'].every(key=>fresh(s.spotContext[key],now()));
-    const ratingsOnlyBoundary=boundCapture && !ratingsOnlyReady && a.window!==null && btcSettlementSemantics(s)!==null
+    const cutoff=Date.parse(s?.window?.end),at=now();
+    const expiredIdentityGap=freshSpot&&s.acquisition==null&&s.liveUsable===false&&!!s.observedAt
+      &&a.reasons.includes('round_expired')&&at>=cutoff&&at<cutoff+120000
+      &&Number.isSafeInteger(lastInput.connection.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0
+      &&lastInput.identityConflict!==true&&hasCaptureAfterFault(i);
+    const ratingsOnlyBoundary=(boundCapture||expiredIdentityGap) && !ratingsOnlyReady && a.window!==null && btcSettlementSemantics(s)!==null
       && a.reasons.every(reason=>reason==='execution_uncertain'||reason==='round_expired'||ACQUISITION_REASONS.has(reason))
       && freshSpot;
     // snapshot(null, spot) has no event identity. Only a previously admitted session can wait for its successor.
@@ -248,7 +253,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,ratingsOnlyReady,
       ...(ratingsOnlyWindowGap?{ratingsOnlyWindowGap:true}:{}),
       ratingsOnlyMarket:ratingsOnlyReady||ratingsOnlyBoundary?{roundKey:s.roundKey,exchangeContractId:s.exchangeContractId??null,start:s.window.start,end:s.window.end,
-        capturedAt:s.acquisition.capturedAt,boundary:ratingsOnlyBoundary}:null,
+        capturedAt:s.acquisition?.capturedAt??null,boundary:ratingsOnlyBoundary}:null,
       reasons:i?[...new Set([...i.reasonCodes,...a.reasons])]:a.reasons,incidentId:i?.id||null,
       firstSeenAt:i?.firstSeenAt||null,lastHealthyAt,resumeAvailable:a.ready&&!storeFailed&&resumeProof,
       acknowledged:i?.acknowledged||false,boundaryGrace:a.boundaryGrace,acquisitionGrace:a.acquisitionGrace===true,recoveryDeadline:a.recoveryDeadline||(origin?.rollover?new Date(origin.rollover.deadline).toISOString():null),

@@ -25,6 +25,19 @@ test('workflow diagnostics public receipt retains only typed enums and original 
   assert.deepEqual(JSON.parse(JSON.stringify(f.transport.status().lastReceipt.diagnostics.workflow)),{...health,diagnostic});
 });
 
+test('entry diagnostics keep distinct rollover markers and strip order material from observer receipts',()=>{
+  const {workflowHealth}=require('../companion/observer-transport.cjs');
+  const entry={phase:'held',reason:'prior_order_proof_refused',threshold:9,YES:'eligible',NO:'below_threshold',lastSubmission:'pending_receipt'};
+  const rollover={windowGap:false,marketBoundary:true,providerWait:false};
+  const raw={state:'paused',mode:'auto',entry:{...entry,orderId:'PRIVATE_CANARY'},rollover:{...rollover,market:'PRIVATE_CANARY'}};
+  const health=workflowHealth(raw);
+  assert.deepEqual(health.entry,entry);assert.deepEqual(health.rollover,rollover);
+  assert.doesNotMatch(JSON.stringify(health),/PRIVATE_CANARY/);
+  assert.deepEqual(workflowHealth({entry:{phase:'held',reason:'PRIVATE_CANARY'}}).entry,{phase:'held',reason:'other_gate'});
+  assert.equal(workflowHealth({entry:{threshold:11,YES:'eligible',NO:'eligible',lastSubmission:'PRIVATE_CANARY'}}).entry,undefined);
+  assert.equal(workflowHealth({rollover:{...rollover,windowGap:'false'}}).rollover,undefined);
+});
+
 function offlineTransport(){
   const vm=require('node:vm'),fs=require('node:fs'),{EventEmitter}=require('node:events');
   let now=Date.parse('2026-11-14T23:34:00Z'),sockets,advanceCycle;

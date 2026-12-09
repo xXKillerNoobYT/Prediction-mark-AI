@@ -357,7 +357,7 @@ test('a prior-market Manual provider Start keeps its source-only acknowledgement
 });
 
 function continuityMarket(now,quarter,withExchangeIdentity=false){
-  const at=new Date(now).toISOString(),clocks=['6:30','6:45','7:00','7:15'],from=clocks[quarter],to=clocks[quarter+1];
+  const at=new Date(now).toISOString(),clocks=['6:30','6:45','7:00','7:15','7:30'],from=clocks[quarter],to=clocks[quarter+1];
   const title=`BTC 15 min · ${from}–${to} PM EST`;
   const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${to} PM EST on November 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${from} PM EST on November 14, 2026, then the market resolves to Yes.`,title,null);
   const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},spot={price:'$101.00',observedAt:at,...health};
@@ -1152,14 +1152,14 @@ test('a late old-generation Retry-After cannot inhibit a newer explicitly starte
 });
 
 
-function ratingsEntryFixture(limit=5){
+function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true}={}){
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
-  let now=Date.parse('2026-11-14T23:44:59Z'),market=continuityMarket(now,0,true),held=true,calls=0,scopes=0;
-  const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same'};
+  let now=Date.parse('2026-11-14T23:44:59Z'),market=continuityMarket(now,0,withExchangeIdentity),held=true,calls=0,scopes=0;
+  const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same',hardDisconnectSequence:0};
   const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:require('../companion/incident-store.cjs').emptyState,save(){}}});
-  const safety=()=>supervisor.observe({connection,collectorStopped:false,executionUncertain:held,executionIssueRound:held?original.roundKey:undefined,
-    snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)});
-  safety();now+=2000;market=continuityMarket(now,1,true);const heldSafety=safety();
+  const safety=()=>supervisor.observe({connection:{...connection},collectorStopped:false,executionUncertain:held,executionIssueRound:held?original.roundKey:undefined,
+    snapshot:mutateSnapshot(PublicRecords.snapshot(market.observation,market.spot,false,'recording',now))});
+  safety();now+=2000;market=continuityMarket(now,1,withExchangeIdentity);const heldSafety=safety();
   const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>history.packet(market.observation,market.spot,now,s),
     scopePriorOrderStart:proof=>{scopes++;if(!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;held=false;return true;},
     getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
@@ -1171,8 +1171,8 @@ function ratingsEntryFixture(limit=5){
       incidentId:heldSafety.incidentId,observerGeneration:'same',observerInstanceId:'worker',priorOrderStart:{incidentId:heldSafety.incidentId,
         observerGeneration:'same',roundKey:o.roundKey,contractFingerprint:PublicRecords.contractFingerprint(o),eventId:e.eventId,instrumentId:e.instrumentId,symbol:e.symbol,priorOrderMarkets:[original]}};};
   return {provider,body,records,connection,original,scopes:()=>scopes,calls:()=>calls,
-    advance(ms,quarter=1){now+=ms;market=continuityMarket(now,quarter,true);},
-    at(time,quarter,missing=false){now=time;market=continuityMarket(now,quarter,true);if(missing)market.observation=null;},
+    advance(ms,quarter=1){now+=ms;market=continuityMarket(now,quarter,withExchangeIdentity);},
+    at(time,quarter,missing=false){now=time;market=continuityMarket(now,quarter,withExchangeIdentity);if(missing)market.observation=null;},
     hold(){held=true;provider.reconcileContext();return provider.status();}};
 }
 
@@ -1215,6 +1215,53 @@ test('ENTRY promotion rejects session identity, limits, current proof, unknown s
   }
 });
 
+
+test('DEC09 ratings wait retains the original session through a transient expired-market snapshot',async()=>{
+  const end=Date.parse('2026-11-15T00:00:00Z');
+  for(const variant of ['replay','last-millisecond','at-expiry','early-gap','foreign-worker','foreign-generation','hard-fault',
+    'changed-instrument','unknown-original-instrument','Stop','countdown-expired','nonadjacent']){
+    let dropPair=false;
+    const f=ratingsEntryFixture(variant==='countdown-expired'?1:10,{withExchangeIdentity:variant!=='unknown-original-instrument',
+      mutateSnapshot:s=>dropPair?{...s,acquisition:null,liveUsable:false,
+        ...(variant==='changed-instrument'?{exchangeContractId:'33333333-3333-4333-8333-333333333333'}:{})}:s});
+    try{
+      f.at(end-(variant==='early-gap'?5001:500),1);
+      const original=f.provider.status();assert.equal(original.running,true,variant);
+      f.at(end+36114,2,true);
+      const waiting=f.provider.status();
+      if(variant==='early-gap'||variant==='countdown-expired')assert.equal(waiting.running,false,variant);
+      else assert.deepEqual([waiting.running,waiting.purpose,waiting.state],[true,'ratings_only','waiting_for_current_data'],variant);
+      if(variant==='Stop')f.provider.control({action:'stop',commandId:3});
+      if(variant==='foreign-worker')f.connection.instanceId='replacement-worker';
+      if(variant==='foreign-generation')f.connection.generation='replacement-generation';
+      if(variant==='hard-fault')f.connection.hardDisconnectSequence=1;
+      f.at(end+42588,1);dropPair=true;
+      const transition=f.provider.status();
+      const retained=['replay','last-millisecond','at-expiry','nonadjacent'].includes(variant);
+      assert.equal(transition.running,retained,variant);
+      if(retained){
+        assert.deepEqual([transition.purpose,transition.state,transition.safety.ratingsOnlyReady,transition.lastForecast],
+          ['ratings_only','waiting_for_current_data',false,null],variant);
+        assert.equal(transition.safety.ratingsOnlyMarket?.boundary,true,variant);
+        assert.equal(transition.safety.ratingsOnlyMarket?.capturedAt,null,variant);
+        await f.provider.tick();
+      }
+      dropPair=false;f.at(end+49000,2,true);f.provider.status();
+      f.at(end+(variant==='last-millisecond'?119999:variant==='at-expiry'?120000:55199),variant==='nonadjacent'?3:2);
+      const after=f.provider.status(),resumed=['replay','last-millisecond'].includes(variant);
+      assert.equal(after.running,resumed,variant);
+      if(resumed){
+        assert.equal(after.purpose,'ratings_only',variant);
+        assert.equal(after.safety.ratingsOnlyReady,true,variant);
+        assert.equal(after.analysisSession.anchorStart,original.analysisSession.anchorStart,variant);
+        assert.equal(after.analysisSession.deadline,original.analysisSession.deadline,variant);
+        assert.equal(after.analysisSession.limit,10,variant);assert.equal(after.analysisSession.elapsedWindows,2,variant);
+      }
+      assert.deepEqual([f.calls(),f.records.length,f.scopes()],[0,0,0],variant);
+      if(resumed){assert.equal((await f.provider.tick()).status,'forecast_recorded',variant);assert.equal(f.calls(),1,variant);}
+    }finally{f.provider.stop();}
+  }
+});
 
 test('ENTRY ratings refresh straddles one cutoff only for a fresh exact successor on the original session',()=>{
   const end=Date.parse('2026-11-15T00:00:00Z');

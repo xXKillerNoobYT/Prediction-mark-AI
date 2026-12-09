@@ -231,6 +231,33 @@ function inputExpiryMs(observation, spot, asOf, image = null) {
     image ? Date.parse(image.capturedAt)+15000 : Infinity);
 }
 
+const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
+  'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
+  'native_pause_unconfirmed','prior_order_proof_refused','proof_expired','forecast_unavailable_or_changed',
+  'automatic_not_ready','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
+const entryChecks=new Set(['eligible','below_threshold','fresh_quote_required','other_gate']);
+const entrySubmissionStages=new Set(['commit_requested','not_clicked','pending_receipt','partial_receipt','filled_receipt',
+  'terminal_receipt','execution_uncertain']);
+function sanitizeEntryDiagnostics(value) {
+  if (!value || typeof value!=='object' || Array.isArray(value)) return null;
+  const result={};
+  if (['held','forecast'].includes(value.phase)) {
+    result.phase=value.phase;
+    result.reason=entryDiagnosticReasons.has(value.reason)?value.reason:'other_gate';
+  }
+  if (Number.isInteger(value.threshold)&&value.threshold>=1&&value.threshold<=10
+    &&entryChecks.has(value.YES)&&entryChecks.has(value.NO)) {
+    Object.assign(result,{threshold:value.threshold,YES:value.YES,NO:value.NO});
+  }
+  if (entrySubmissionStages.has(value.lastSubmission)) result.lastSubmission=value.lastSubmission;
+  return Object.keys(result).length?result:null;
+}
+function sanitizeRolloverMarkers(value) {
+  const keys=['windowGap','marketBoundary','providerWait'];
+  return value&&typeof value==='object'&&!Array.isArray(value)&&keys.every(key=>typeof value[key]==='boolean')
+    ?Object.fromEntries(keys.map(key=>[key,value[key]])):null;
+}
+
 const manualUiBlockers=new Set(['unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
   'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',
   'manual_run_unknown','manual_run_stopped','manual_run_paused','manual_run_starting','manual_run_completed',
@@ -505,7 +532,7 @@ function matchesPublicFeedResume(safety,proof){
     &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

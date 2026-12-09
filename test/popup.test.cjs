@@ -3778,7 +3778,8 @@ test('entry cards keep the last rated YES and NO display through same-market ref
     f.render();await f.flush();
     assert.deepEqual(scores(),['10','1'],boundary);
     for(const side of ['yes','no']){
-      assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing/i,boundary);
+      assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing.*quote [0-9]+s old/i,boundary);
+      if(boundary==='age')assert.match(f.elements.get(side+'FillState').textContent,/executable ask unavailable/i);
       assert.match(f.elements.get(side+'StrengthGauge').attributes['aria-valuetext'],/last rated/i,boundary);
       assert.equal(f.elements.get(side+'Recommended').textContent,'—',boundary);
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true,boundary);

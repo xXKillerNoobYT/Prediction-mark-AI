@@ -438,6 +438,8 @@ for(const mode of ['manual','auto'])test(mode+' resumes entry on verified later-
   const started=await f.flow.start(options,'ratings_only');
   assert.equal(started.entryRecoveryPending,true);
   assert.equal((await f.flow.refresh()).entryHoldReason,'current_market_unverified');
+  assert.deepEqual(f.flow.publicStatus().entry,{phase:'held',reason:'current_market_unverified'});
+  assert.deepEqual(f.flow.publicStatus().rollover,{windowGap:false,marketBoundary:false,providerWait:false});
   assert.equal(f.controls.some(body=>body.action==='promote_ratings_entry'),false);
   assert.equal(f.flow.check(f.review()),'own_submission_unresolved');
   assert.equal(f.events.includes('arm'),false);

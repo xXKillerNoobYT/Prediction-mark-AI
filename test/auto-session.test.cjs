@@ -306,6 +306,7 @@ test('an unaffordable addition preserves held management and a later close',asyn
 test('duplicate ticks and a consumed proposal produce exactly one commit with conservative spending',async()=>{
   const f=managedFixture();await f.engine.arm(LIMITS);await Promise.all([f.engine.tick(),f.engine.tick()]);
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().state,'armed');
+  assert.equal(f.engine.status().lastSubmissionStage,'filled_receipt');
   assert.deepEqual(f.engine.status().progress,{spentCents:90,reservedCents:0,contracts:2,submittedOrders:1,elapsedRounds:1});
   await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'pending_next_cycle');
 });

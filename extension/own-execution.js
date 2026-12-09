@@ -61,11 +61,16 @@
       const unresolved=all.filter(a=>uncertain.has(a.state));
       const withReference=unresolved.filter(a=>a.brokerOrderId!==null).length;
       const priorIds=new Set(summary.priorAttemptIds);
-      const priorOrderMarkets=summary.priorMarketSubmissionHeld?unresolved.filter(a=>priorIds.has(a.attemptId)).map(attempt=>{
+      const priorMarkets=new Map();let priorConflict=false;
+      if(summary.priorMarketSubmissionHeld)for(const attempt of unresolved.filter(a=>priorIds.has(a.attemptId))){
         const context=value.contexts.find(c=>c.attempt.attemptId===attempt.attemptId);
-        return {roundKey:attempt.roundKey,start:context.marketWindow.start,end:context.marketWindow.end};
-      }):null;
-      let reason=summary.blockedReason&&summary.blockedReason!=='own_order_pending'?summary.blockedReason:null;
+        const row={roundKey:attempt.roundKey,start:context.marketWindow.start,end:context.marketWindow.end};
+        const key=Date.parse(row.start),previous=priorMarkets.get(key);
+        if(previous&&['roundKey','start','end'].some(field=>previous[field]!==row[field]))priorConflict=true;
+        else if(!previous)priorMarkets.set(key,row);
+      }
+      const priorOrderMarkets=priorMarkets.size&&!priorConflict?[...priorMarkets.values()]:null;
+      let reason=priorConflict?'own_contract_conflict':summary.blockedReason&&summary.blockedReason!=='own_order_pending'?summary.blockedReason:null;
       if(!reason&&all.some(a=>pending.has(a.state)&&a.confirmedFeeCents===null))reason='own_fees_unknown';
       if(current.some(a=>a.contractFingerprint!==binding?.contractFingerprint))reason='own_contract_conflict';
       const fills={YES:0,NO:0};for(const a of current)if(a.state!=='SETTLED')fills[a.side]+=a.filledQuantity;
