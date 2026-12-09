@@ -481,11 +481,13 @@ test('Manual ratings discard a forecast that loses its market or expires during 
 
 test('only a scoped ratings run can wait on a missing event and only until its original recovery cutoff',async()=>{
   const end=start+900000;
-  for(const fault of ['early_gap','stale_prior','expired','stale_spot','stale_btc_source','stopped_collector','archive','disconnect','foreign_generation','foreign_worker','contradiction','foreign_event','skip_quarter','user_stop']){
+  for(const fault of ['early_gap','stale_prior','expired','straddling_expired','stale_spot','stale_btc_source','stopped_collector','archive','disconnect','foreign_generation','foreign_worker','contradiction','foreign_event','skip_quarter','user_stop']){
     const r=manualRatingsRun();
     try{
-      r.at(end-(fault==='stale_prior'?5001:1000),0);assert.equal((await r.start()).state,'running');
-      const input=r.at(fault==='early_gap'?end-1:end+1,0,true);
+      const gapAt=fault==='early_gap'?end-7000:fault==='straddling_expired'?end-4000:end+1;
+      const priorAt=fault==='early_gap'?end-8000:fault==='straddling_expired'?end-6000:fault==='stale_prior'?end-5001:end-1000;
+      r.at(priorAt,0);assert.equal((await r.start()).state,'running');
+      const input=r.at(gapAt,0,true);
       if(fault==='stale_spot')input.spot.observedAt=new Date(end-4999).toISOString();
       if(fault==='stale_btc_source')input.spot.lastSourceUpdateAt=new Date(end-4999).toISOString();
       if(fault==='stopped_collector')input.collectorStopped=true;
@@ -497,11 +499,11 @@ test('only a scoped ratings run can wait on a missing event and only until its o
       if(fault==='foreign_event')input.snapshot.eventUrl='https://robinhood.com/events/another-market';
       if(fault==='early_gap'){
         assert.equal((await r.provider.tick()).status,'waiting_for_current_data',fault);
-        r.at(end+4999,0,true);
+        r.at(gapAt+5000,0,true);
       }
-      if(['expired','skip_quarter','user_stop'].includes(fault)){
+      if(['expired','straddling_expired','skip_quarter','user_stop'].includes(fault)){
         assert.equal((await r.provider.tick()).status,'waiting_for_current_data',fault);
-        if(fault==='expired'){
+        if(fault==='expired'||fault==='straddling_expired'){
           r.at(end+119999,0,true);assert.equal((await r.provider.tick()).status,'waiting_for_current_data');
           r.at(end+120000,0,true);
         }
