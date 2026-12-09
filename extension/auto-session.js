@@ -26,7 +26,7 @@
     const actionAllowed=p=>policy==='managed'||policy==='buy_hold'&&p?.action==='BUY';
     const holding=s=>policy==='buy_hold'&&s?.position?.state==='held';
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
-    let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null;
+    let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null,entryEvaluation=null;
     // Retry pacing is per action class so entry misses never delay an exit.
     const retryAt={entry:0,close:0};
     const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
@@ -126,11 +126,12 @@
       if(context)lastContext=context;
       const armContext=settlementWaitAllowed(lastContext)?{...lastContext,ready:true}:lastContext;
       return {state,reason,recoveryPending,settlementWaiting,canArm:!ownedHold&&!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(armContext),
-        limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null};
+        limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null,
+        ...(entryEvaluation&&now()>=entryEvaluation.evaluatedAt&&now()<entryEvaluation.expiresAt?{entryEvaluation:clone(entryEvaluation)}:{})};
     }
     function stop(next,why){
       const active=state==='armed'||state==='submitting',code=reasonCode(why);
-      generation++;ownedHold=null;recoveryPending=false;settlementWaiting=false;state=next;reason=code;
+      generation++;ownedHold=null;recoveryPending=false;settlementWaiting=false;entryEvaluation=null;state=next;reason=code;
       if(active)Promise.resolve().then(()=>request('PAUSE',undefined,{reason:code})).catch(()=>{});
       const completedGeneration=generation;
       if(active&&next==='completed')Promise.resolve().then(()=>{
@@ -165,7 +166,7 @@
       }
       if(!['armed','submitting'].includes(state)&&!recoveryPending)return status();
       if(!recoveryPending){const token=++generation;Promise.resolve().then(()=>requestPrivate('PAUSE',undefined,{reason:'source_recovery_wait'},token,session?.roundKey)).catch(()=>{});}
-      state='paused';recoveryPending=true;reason='source_recovery_wait';return status();
+      state='paused';recoveryPending=true;entryEvaluation=null;reason='source_recovery_wait';return status();
     }
     function recovering(c){
       if(!session||!(c.acquisitionGrace===true||c.dataRecoveryPending===true||c.forecastRefreshPending===true)
@@ -193,20 +194,50 @@
       progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:c.elapsedRounds};
       state='armed';settlementWaiting=wait;reason=wait?'settlement_pending':null;return status();
     }
-    function eligible(p,c){
+    function actionBlock(p,c,at=now()){
       const s=privateView(c);
-      if(!actionAllowed(p)||!A.publicEligible(p,limits,now())||consumed.has(p.id)||p.roundKey!==c.roundKey)return false;
+      if(!p)return 'proposal_unavailable';
+      if(!actionAllowed(p))return 'automatic_action_not_allowed';
+      if(p.roundKey!==c.roundKey)return 'contract_changed';
+      if(p.quoteStateVerified===false)return 'quote_state_unverified';
+      if(p.action!=='CLOSE'&&Number.isInteger(p.strength)&&p.strength<limits.minRating
+        &&A.publicEligible(p,{minRating:1},at))return 'strength_below_entry_threshold';
+      if(!A.publicEligible(p,limits,at))return reasonCode(p.reasons?.[0]||'no_eligible_opportunity');
+      if(consumed.has(p.id))return 'entry_already_attempted';
       const current=cycle(c.roundKey);
-      if((p.action==='CLOSE'?current.closeRetries:current.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE||now()<retryAt[actionClass(p)])return false;
+      if((p.action==='CLOSE'?current.closeRetries:current.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE)return 'entry_limit_reached';
+      if(at<retryAt[actionClass(p)])return 'retry_cooldown';
       const shared=c.workflowCycle,entryUsed=current.entryAttempted||shared?.entryAttempted;
       const entryContracts=Math.max(current.entryContracts,shared?.entryContracts||0);
       if(p.action==='CLOSE'?current.closeAttempted||shared?.closeAttempted
-        :current.closeAttempted||shared?.closeAttempted||p.action==='BUY'&&entryUsed
-          ||entryContracts+p.quantity>(limits.maxContractsPerCycle??Number.MAX_SAFE_INTEGER)||entryLimit(p)||entryExceedsBudget(p,c))return false;
-      if(['tabId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].some(key=>p[key]!==s.binding[key]))return false;
+        :current.closeAttempted||shared?.closeAttempted||p.action==='BUY'&&entryUsed)return 'entry_already_attempted';
+      if(p.action!=='CLOSE'){
+        if(entryContracts+p.quantity>(limits.maxContractsPerCycle??Number.MAX_SAFE_INTEGER)||entryLimit(p))return 'entry_limit_reached';
+        if(entryExceedsBudget(p,c))return 'spending_limit_reached';
+      }
+      if(['tabId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].some(key=>p[key]!==s.binding[key]))return 'private_identity_unverified';
       if(p.action==='CLOSE')return s.position.state==='held'&&s.position.side===p.side&&positive(s.position.availableCloseQuantity)
-        &&p.quantity<=s.position.availableCloseQuantity&&p.quantity<=s.position.quantity;
-      return s.position.state==='none'&&p.action==='BUY'||s.position.state==='held'&&s.position.side===p.side&&p.action==='BUY_MORE';
+        &&p.quantity<=s.position.availableCloseQuantity&&p.quantity<=s.position.quantity?null:'position_needs_verification';
+      return (s.position.state==='none'&&p.action==='BUY'||s.position.state==='held'&&s.position.side===p.side&&p.action==='BUY_MORE')
+        ?null:'position_needs_verification';
+    }
+    const eligible=(p,c)=>actionBlock(p,c)===null;
+    function evaluatedEntry(c,decisions,selected,at){
+      const market=privateView(c)?.binding;
+      if(market?.roundKey!==c.roundKey||!market.contractFingerprint)return null;
+      const sides={YES:{score:null,blocker:'proposal_unavailable'},NO:{score:null,blocker:'proposal_unavailable'}};
+      let expiresAt=at+3000;
+      for(const {proposal,blocker} of decisions){
+        if(proposal.action!=='BUY'||!Object.hasOwn(sides,proposal.side)
+          ||proposal.roundKey!==c.roundKey||proposal.contractFingerprint!==market.contractFingerprint)continue;
+        const score=proposal.strength,expiry=Date.parse(proposal.expiresAt),quote=Date.parse(proposal.currentQuoteObservedAt??proposal.quoteObservedAt);
+        const current=Number.isInteger(score)&&score>=1&&score<=10&&expiry>at&&proposal.publicInputsReady===true;
+        if(current)expiresAt=Math.min(expiresAt,expiry,Number.isFinite(quote)?quote+5000:Infinity);
+        sides[proposal.side]={score:current?score:null,blocker};
+      }
+      return {roundKey:c.roundKey,contractFingerprint:market.contractFingerprint,instrumentId:c.instrumentId??null,
+        evaluatedAt:at,expiresAt,minRating:limits.minRating,
+        state:'evaluated',selectedSide:selected?.action==='BUY'?selected.side:null,sides};
     }
     function reviewProblem(r,p,before){
       return !r?.verified||typeof r.id!=='string'||!r.id||binding(r.binding)!==binding(before.privateReply.snapshot.binding)
@@ -303,6 +334,7 @@
       if(state!=='armed'&&!recoveryPending)return status();const token=generation;let c,submitted=false;
       try{
         c=await readContext(token);if(token!==generation)return status();
+        entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
         if(recovering(c)){lastClock=now();return pauseRecovery();}
@@ -340,7 +372,10 @@
           reason='pending_next_cycle';return status();
         }
         const proposals=Array.isArray(c.proposals)?c.proposals:[];
-        const p=A.select(proposals.filter(p=>eligible(p,c)),limits,now());
+        const evaluatedAt=now();
+        const decisions=proposals.map(proposal=>({proposal,blocker:actionBlock(proposal,c,evaluatedAt)}));
+        const p=A.select(decisions.filter(item=>item.blocker===null).map(item=>item.proposal),limits,evaluatedAt);
+        entryEvaluation=evaluatedEntry(c,decisions,p,evaluatedAt);
         if(!p){reason=proposals.some(value=>A.publicEligible(value,limits,now())&&now()<retryAt[actionClass(value)])?'retry_cooldown'
           :proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
           :(cycle(c.roundKey).entryAttempted||c.workflowCycle?.entryAttempted)&&privateView(c).position.state==='none'?'pending_next_cycle'

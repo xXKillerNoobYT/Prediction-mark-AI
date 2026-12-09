@@ -1150,3 +1150,109 @@ test('a late old-generation Retry-After cannot inhibit a newer explicitly starte
     }finally{s.stop();}
   }
 });
+
+
+function ratingsEntryFixture(limit=5){
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
+  let now=Date.parse('2026-11-14T23:44:59Z'),market=continuityMarket(now,0,true),held=true,calls=0,scopes=0;
+  const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same'};
+  const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:require('../companion/incident-store.cjs').emptyState,save(){}}});
+  const safety=()=>supervisor.observe({connection,collectorStopped:false,executionUncertain:held,executionIssueRound:held?original.roundKey:undefined,
+    snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)});
+  safety();now+=2000;market=continuityMarket(now,1,true);const heldSafety=safety();
+  const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>history.packet(market.observation,market.spot,now,s),
+    scopePriorOrderStart:proof=>{scopes++;if(!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;held=false;return true;},
+    getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  provider.configure({key:'synthetic-offline-key',commandId:1});provider.updateSettings({...provider.status().settings,roundLimit:limit,intervalSeconds:30});
+  const started=provider.control({action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:heldSafety.incidentId,observerGeneration:'same',commandId:2});
+  assert.equal(started.purpose,'ratings_only');assert.equal(started.running,true);
+  const body=mode=>{const status=provider.status(),o=market.observation,e=o.pairs[0].quoteEvidence;
+    return {action:'promote_ratings_entry',mode,commandId:3,anchorStart:status.analysisSession.anchorStart,deadline:status.analysisSession.deadline,limit,
+      incidentId:heldSafety.incidentId,observerGeneration:'same',observerInstanceId:'worker',priorOrderStart:{incidentId:heldSafety.incidentId,
+        observerGeneration:'same',roundKey:o.roundKey,contractFingerprint:PublicRecords.contractFingerprint(o),eventId:e.eventId,instrumentId:e.instrumentId,symbol:e.symbol,priorOrderMarkets:[original]}};};
+  return {provider,body,records,connection,original,scopes:()=>scopes,calls:()=>calls,
+    advance(ms,quarter=1){now+=ms;market=continuityMarket(now,quarter,true);},
+    at(time,quarter,missing=false){now=time;market=continuityMarket(now,quarter,true);if(missing)market.observation=null;},
+    hold(){held=true;provider.reconcileContext();return provider.status();}};
+}
+
+test('ENTRY promotion preserves the original countdown and cadence and restores later-order continuation for both modes',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=ratingsEntryFixture(),before=f.provider.status();assert.equal((await f.provider.tick()).status,'forecast_recorded');
+    const body=f.body(mode),promoted=f.provider.control(body);
+    assert.equal(promoted.running,true);assert.equal(promoted.purpose,null);assert.equal(promoted.safety.ready,true);
+    assert.equal(promoted.lastForecast,null);assert.equal(promoted.forecastRefreshPending,true);
+    assert.deepEqual(promoted.analysisSession,before.analysisSession);assert.equal(f.scopes(),1);assert.equal(f.calls(),1);
+    assert.equal((await f.provider.tick()).status,'not_due');assert.equal(f.calls(),1);
+    assert.equal(f.provider.control({...body,commandId:4}).purpose,null);assert.equal(f.scopes(),1);
+    f.advance(30000);assert.equal((await f.provider.tick()).status,'forecast_recorded');assert.equal(f.calls(),2);
+    const ordinary=f.provider.status();assert.equal(ordinary.forecastRefreshPending,false);assert.equal(ordinary.estimateValidity.forecastCurrent,true);
+    const held=f.hold();assert.equal(held.running,false);assert.ok(held.manualRatingsPause,'promoted '+mode+' retains existing next-quarter continuation');
+    assert.equal(held.manualRatingsPause.anchorStart,before.analysisSession.anchorStart);assert.equal(held.manualRatingsPause.deadline,before.analysisSession.deadline);
+    f.provider.stop();
+  }
+});
+
+test('ENTRY promotion rejects session identity, limits, current proof, unknown shape and earlier Stop without scope writes',()=>{
+  for(const fault of ['anchor','deadline','limit','incident','generation','instance','mode','extra','old-market','Stop','expired','clock-reversed']){
+    const f=ratingsEntryFixture(),body=f.body('auto');
+    if(fault==='anchor')body.anchorStart='2026-11-14T23:30:00.000Z';
+    if(fault==='deadline')body.deadline='2026-11-15T01:15:00.000Z';
+    if(fault==='limit')body.limit=6;
+    if(fault==='incident')body.incidentId='foreign';
+    if(fault==='generation')body.observerGeneration='foreign';
+    if(fault==='instance')body.observerInstanceId='foreign';
+    if(fault==='mode')body.mode='unknown';
+    if(fault==='extra')body.authority=true;
+    if(fault==='old-market')body.priorOrderStart.roundKey=f.original.roundKey;
+    if(fault==='Stop')f.provider.control({action:'stop',commandId:4});
+    if(fault==='expired')f.advance(5*900000);
+    if(fault==='clock-reversed')f.advance(-1000);
+    const result=f.provider.control(body);assert.equal(result.running&&result.purpose===null,false,fault+' cannot become ordinary');
+    assert.equal(f.scopes(),0,fault);assert.equal(f.calls(),0,fault);
+    if(['Stop','expired'].includes(fault))assert.equal(result.running,false,fault);
+    f.provider.stop();
+  }
+});
+
+
+test('ENTRY ratings refresh straddles one cutoff only for a fresh exact successor on the original session',()=>{
+  const end=Date.parse('2026-11-15T00:00:00Z');
+  for(const fault of ['none','same-expired','old-anchor','late-boundary','foreign-generation','Stop']){
+    const f=ratingsEntryFixture(),original=f.provider.status().analysisSession;
+    try{
+      const gap=fault==='same-expired'?end-30000:end-4000;
+      f.at(gap-(fault==='old-anchor'?8000:2000),1);assert.equal(f.provider.status().running,true,fault);
+      f.at(gap,1,true);const waiting=f.provider.status();
+      assert.equal(waiting.running,true,fault);assert.equal(waiting.state,'waiting_for_current_data',fault);
+      if(fault==='same-expired'){f.at(gap+5000,1,true);assert.equal(f.provider.status().running,false);continue;}
+      if(fault==='Stop')f.provider.control({action:'stop',commandId:4});
+      if(fault==='foreign-generation')f.connection.generation='replacement';
+      f.at(fault==='late-boundary'?end+120000:end+1000,2,true);
+      const boundary=f.provider.status();
+      if(fault==='none'){
+        assert.equal(boundary.running,true);assert.equal(boundary.purpose,'ratings_only');
+        assert.equal(boundary.state,'waiting_for_current_data');
+        f.at(end+2000,2);const successor=f.provider.status();
+        assert.equal(successor.running,true);assert.equal(successor.purpose,'ratings_only');assert.equal(successor.state,'running');
+        assert.equal(successor.analysisSession.anchorStart,original.anchorStart);assert.equal(successor.analysisSession.deadline,original.deadline);
+        assert.equal(successor.analysisSession.limit,5);assert.equal(successor.analysisSession.elapsedWindows,2);
+      }else assert.equal(boundary.running,false,fault);
+      assert.equal(f.scopes(),0);assert.equal(f.calls(),0);
+    }finally{f.provider.stop();}
+  }
+});
+
+
+test('ENTRY unlimited promotion preserves the exact null deadline without inventing a finite continuation grant',()=>{
+  for(const mode of ['manual','auto']){
+    const f=ratingsEntryFixture(0),before=f.provider.status();
+    try{
+      const result=f.provider.control(f.body(mode));
+      assert.equal(result.running,true);assert.equal(result.purpose,null);assert.equal(result.safety.ready,true);
+      assert.equal(result.analysisSession.limit,0);assert.equal(result.analysisSession.deadline,null);
+      assert.equal(result.analysisSession.anchorStart,before.analysisSession.anchorStart);assert.equal(f.scopes(),1);
+      const paused=f.hold();assert.equal(paused.running,false);assert.equal(paused.manualRatingsPause,undefined);
+    }finally{f.provider.stop();}
+  }
+});

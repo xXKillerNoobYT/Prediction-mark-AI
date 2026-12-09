@@ -597,11 +597,51 @@ test('explicit Auto confirmation retains the preset EV trigger and reports a dis
   assert.equal(starts().length,0);
   assert.equal(view.elements.get('workflowStart').textContent,'Confirm Start Auto');
   assert.match(view.elements.get('workflowControlResult').textContent,/8\/10/);
+  assert.match(view.elements.get('workflowControlResult').textContent,/only after checks pass in this same run\. Stop or replacing the run ends that permission/);
   await view.click('workflowStart');
   assert.deepEqual(starts().map(({mode,cycleLimit,limits})=>[mode,cycleLimit,limits.minRating]),[['auto',5,8]]);
   assert.match(view.elements.get('workflowControlResult').textContent,/Auto started for ratings only. Auto orders are disarmed/);
   assert.equal(view.elements.get('workflowStart').disabled,true);
   assert.equal(view.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('Auto cards report the worker score, trigger and blocker for the exact live market',async()=>{
+  const fixture=candidateFixture('YES'),observation=PublicRecords.sanitizeObservation(bindCandidateBook(fixture));
+  fixture.state.workflowPreferences={mode:'auto',cycleLimit:5,countdownCycles:5,autoMinRating:9};
+  const limits={maxSpendCents:500,maxContracts:5,maxOrders:5,minRating:7,runningCostCentsPerOrder:0,roundLimit:5};
+  const entryEvaluation={state:'evaluated',roundKey:observation.roundKey,contractFingerprint:PublicRecords.contractFingerprint(observation),
+    instrumentId:observation.exchangeContractId,evaluatedAt:fixture.now,expiresAt:fixture.now+2000,minRating:7,selectedSide:'NO',
+    sides:{YES:{score:6,blocker:'strength_below_entry_threshold'},NO:{score:9,blocker:null}}};
+  const options={...fixture,proposals:true,workflowStatus:{mode:'auto',state:'running',limits},
+    automaticStatus:{state:'armed',limits,entryEvaluation}};
+  const sidebar=await harness({...options,panel:true});await sidebar.click('openCompact');
+  const compact=await harness({...options,pageUrl:sidebar.windowCreates[0].url});
+  for(const view of [sidebar,compact]){
+    view.render();await view.flush();
+    const yes=()=>view.elements.get('yesFillState').textContent;
+    assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · strength below entry threshold.');
+    assert.equal(view.elements.get('noFillState').textContent,'Auto worker EV 9/10 · trigger 7/10 · Selected for review.');
+    assert.equal(view.elements.get('yesActionName').textContent,'Advisory entry EV');
+    assert.equal(view.elements.get('yesActionStrength').textContent,'10');
+    for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+    for(const mismatch of [{roundKey:'foreign'}, {contractFingerprint:'foreign'}, {instrumentId:null}, {minRating:8},
+      {evaluatedAt:fixture.now+1},{expiresAt:fixture.now}]){
+      view.updateAutomatic({entryEvaluation:{...entryEvaluation,...mismatch}});
+      await view.click('refreshAutomatic');view.render();await view.flush();
+      assert.equal(yes(),'Auto trigger 7/10 · Waiting for worker evaluation.');
+    }
+    view.updateAutomatic({entryEvaluation:{...entryEvaluation,sides:{...entryEvaluation.sides,YES:{score:6,blocker:'private_canary'}}}});
+    await view.click('refreshAutomatic');view.render();await view.flush();
+    assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · blocker unverified.');
+    view.updateAutomatic({entryEvaluation});
+    view.updateWorkflow({entryRecoveryPending:true,entryHoldReason:'execution_uncertain'});
+    await view.click('refreshAutomatic');view.render();await view.flush();
+    assert.equal(yes(),'Auto trigger 7/10 · Entry on hold · execution uncertain.');
+    assert.equal(view.elements.get('workflowStatus').textContent,'Auto waiting · orders on hold');
+    await view.click('workflowStop');
+    assert.doesNotMatch(yes(),/Auto worker EV|Auto trigger/);
+    assert.equal(view.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','PREPARE','COMMIT'].includes(m.event)),false);
+  }
 });
 
 test('second-quarter Manual ratings refresh while the previous research entry read is pending',async()=>{
@@ -1385,6 +1425,18 @@ function candidateFixture(side) {
     inputObservation:{...clean,spotContext:f.state.spot},inputFingerprint:PublicRecords.marketFingerprint(clean,f.state.spot),recommendation:rec});
   f.providerStatus.recommendation=rec;return f;
 }
+function withVerifiedBook(observation,instrumentId='22222222-2222-4222-8222-222222222222'){
+  const {observedAt:at,sourceUrl}=observation;
+  const roundKey=Market.roundKey(observation.window,observation.terms.threshold,sourceUrl);
+  const quoteEvidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',instrumentId,
+    symbol:'KXBTC15M-SYNTHETIC',sourceUrl,roundKey,sourceUpdatedAt:at,receivedAt:at,validatedAt:at,metadataReceivedAt:at,identityVerifiedAt:at};
+  return {...observation,exchangeContractId:instrumentId,pairs:observation.pairs.map(pair=>({...pair,observedAt:at,provenance:'companion-public-book',quoteEvidence}))};
+}
+function bindCandidateBook(fixture){
+  const observation=fixture.state.observation=withVerifiedBook(fixture.state.observation);
+  fixture.providerStatus.lastForecast.inputObservation={...observation,spotContext:fixture.state.spot};
+  return observation;
+}
 async function advancePublicCandidate(f,fixture,at,{strength=7,bid=50,observation=fixture.state.observation,commandId=f.state.collectorCommandId}={}){
   const spot=spotObservation(at,'$63,810.00'),current=PublicRecords.sanitizeObservation(pairedObservation({...observation,observedAt:at,
     pairs:observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side==='YES'?{bid,ask:bid+2}:{})}))}));
@@ -1843,14 +1895,14 @@ test('real provider gaps keep only labeled prior scores and never restore action
   const {createHistory}=require('../companion/market-context.cjs');
   const {createProviderSession}=require('../companion/provider-session.cjs');
   const fixture=candidateFixture('YES'),history=createHistory();
-  let now=fixture.now,current=fixture.state.observation,spot=fixture.state.spot,calls=0,blocked=false;
+  let now=fixture.now,current=bindCandidateBook(fixture),spot=fixture.state.spot,calls=0,blocked=false;
   let safety={state:'healthy',ready:true,resumeAvailable:true};
   const ingest=()=>{
     history.ingest({type:'observation',at:current.observedAt,evidenceReceivedAt:current.observedAt,observation:current});
     history.ingest({type:'spot',at:spot.observedAt,evidenceReceivedAt:spot.observedAt,spot});
   };
   const advance=ms=>{now+=ms;const at=new Date(now).toISOString();
-    current=PublicRecords.sanitizeObservation(pairedObservation({...current,observedAt:at,pairs:current.pairs.map(pair=>({...pair,observedAt:at}))}));
+    current=PublicRecords.sanitizeObservation(withVerifiedBook(pairedObservation({...current,observedAt:at})));
     spot=spotObservation(at);ingest();};
   ingest();
   const session=createProviderSession({now:()=>now,getSafety:()=>safety,getEligibility:()=>({state:'none',hold:false}),
@@ -3691,6 +3743,7 @@ test('entry cards expose the gated EV score and close cards identify an independ
 test('VR2 entry cards show independent current-ask EV and leave historical accuracy unrated',async()=>{
   const fixture=candidateFixture('YES');Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.8});
   Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});Object.assign(fixture.state.observation.pairs[1],{bid:29,ask:30});
+  bindCandidateBook(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});await f.click('checkTicket');
   assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
   assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00¢ per contract.*current ask.*assumed trading fees/);
@@ -3707,21 +3760,21 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   assert.match(f.elements.get('noActionName').textContent,/last rated/i);
 });
 test('entry cards keep the last rated YES and NO display through same-market refresh only',async()=>{
-  for(const boundary of ['Stop','rollover','age','changed forecast identity','legacy quote age','different owned run','remote Start']){
-    const fixture=candidateFixture('YES'),original=fixture.state.observation;
+  for(const boundary of ['Stop','rollover','age','changed forecast identity','missing instrument','changed instrument','different owned run','remote Start']){
+    const fixture=candidateFixture('YES'),original=bindCandidateBook(fixture);
     Object.assign(fixture.providerStatus.lastForecast,{modelAction:'WAIT',probabilityYes:.8});
     Object.assign(original.pairs[0],{bid:59,ask:60});Object.assign(original.pairs[1],{bid:29,ask:30});
     const snapshot=privateFixture(fixture),book=boundary==='different owned run'?ownedBookFixture(fixture,snapshot):null;
     if(book)book.activeRun.runId='original-run';
     const workflowStatus=boundary==='remote Start'?{diagnostic:{operation:'start',sequence:1}}:undefined;
-    const f=await harness({...fixture,panel:boundary!=='legacy quote age',proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus});
+    const f=await harness({...fixture,panel:boundary!=='missing instrument',proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus});
     await f.click('checkTicket');
     const scores=()=>['yes','no'].map(side=>f.elements.get(side+'ActionStrength').textContent);
     assert.deepEqual(scores(),['10','1'],boundary);
 
     f.setNow(fixture.now+1000);
-    if(['rollover','age','legacy quote age'].includes(boundary))await f.setStorage({observation:{...original,pairs:[]}});
-    else f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});
+    if(['age','rollover','missing instrument'].includes(boundary))await f.setStorage({observation:{...original,pairs:original.pairs.map(pair=>({...pair,bid:null,ask:null}))}});
+    f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});
     f.render();await f.flush();
     assert.deepEqual(scores(),['10','1'],boundary);
     for(const side of ['yes','no']){
@@ -3733,21 +3786,25 @@ test('entry cards keep the last rated YES and NO display through same-market ref
     }
     assert.equal(f.panelMessages.some(message=>['PREPARE','COMMIT','UPDATE'].includes(message.event)),false,boundary);
 
-    if(boundary==='age'||boundary==='legacy quote age'){
+    if(boundary==='age'){
       f.setNow(fixture.now+59999);f.render();await f.flush();
       assert.deepEqual(scores(),['10','1'],boundary);
       f.setNow(fixture.now+60000);f.render();await f.flush();
+    }else if(boundary==='missing instrument'||boundary==='changed instrument'){
+      const observation=boundary==='missing instrument'?{...original,pairs:[]}:withVerifiedBook(original,'33333333-3333-4333-8333-333333333333');
+      await f.setStorage({observation});f.render();await f.flush();
     }else if(boundary==='rollover'){
       const at='2026-11-14T23:45:01.000Z',title='BTC 15 min · 6:45–7:00 PM EST';
       const about=original.terms.condition.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM')
         .replace(/^If /,'Will the price of Bitcoin be at or above the $63,713.28 target price? If ');
       const terms=Market.parseAbout(about,title,null);
-      const next=PublicRecords.sanitizeObservation(pairedObservation({...original,title,terms,window:terms.window,observedAt:at,
-        pairs:original.pairs.map(pair=>({...pair,observedAt:at}))}));
+      const next=PublicRecords.sanitizeObservation(withVerifiedBook(pairedObservation({...original,title,terms,window:terms.window,observedAt:at}),
+        '33333333-3333-4333-8333-333333333333'));
       f.setNow(Date.parse(at));
       await f.setStorage({observation:next,spot:spotObservation(at),observationBinding:{collectorCommandId:f.state.collectorCommandId,
         eventTabId:f.state.eventTabId,sourceUrl:next.sourceUrl,roundKey:next.roundKey}});
       f.render();await f.flush();
+      assert.equal(f.elements.get('yesActionName').textContent,'Waiting for first forecast');
     }else if(boundary==='changed forecast identity'){
       f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,contractFingerprint:'other-contract'},state:'running'});
       f.render();await f.flush();

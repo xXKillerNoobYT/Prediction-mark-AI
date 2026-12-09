@@ -102,21 +102,22 @@ test('workflow diagnostics attribute an Auto arm rejection to its own stage and 
   assert.equal(value.diagnostic.stage,'automatic_arm');assert.equal(value.diagnostic.code,'unavailable');assert.equal(value.stopPending,false);
   assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.controls.filter(v=>v.action==='stop').length,1);
 });
-function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollover}={}){
-  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null,continuationHook=null;const controls=[],events=[];
+function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollover,prepareRatingsEntry}={}){
+  let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null,continuationHook=null,promoteHook=null;const controls=[],events=[];
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
   const flow=create({now:()=>now,delay:async ms=>{if(delayHook)await delayHook(ms);now+=ms;},ensureObservations:async()=>events.push('observations'),
-    prepareManualContinuation,
+    prepareManualContinuation,prepareRatingsEntry,
     pauseActions:async()=>pauseHook?pauseHook():true,
     readProvider:async()=>{if(readHook)await readHook();return structuredClone(provider);},
     configureProvider:async settings=>{provider.settings=settings;provider.analysisSession.limit=settings.roundLimit;
       provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
     controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();
       if(body.action==='continue_manual_ratings'&&continuationHook)await continuationHook();
+      if(body.action==='promote_ratings_entry'&&promoteHook)return promoteHook(body);
       if(body.action==='stop'&&stopHook)return stopHook();provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}return structuredClone(provider);},
     automatic:{status:()=>({...auto}),ownedRolloverHold,resumeOwnedRollover,
-      arm:async()=>{events.push('arm');auto=armHook?await armHook():{state:'armed'};return auto;},
+      arm:async limits=>{events.push('arm');auto=armHook?await armHook(limits):{state:'armed'};return auto;},
       pauseRecovery:()=>{if(auto.state==='submitting'){auto={state:'paused',reason:'execution_uncertain',recoveryPending:false};}
         else if(auto.state==='armed'||auto.recoveryPending)auto={...auto,state:'paused',reason:'source_recovery_wait',recoveryPending:true};},
       disarm:reason=>{auto={state:'disarmed',reason};events.push('disarm');}}});
@@ -124,7 +125,7 @@ function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollove
   const review=(action='BUY',quantity=1,price=40)=>({verified:true,binding:{roundKey:'quarter'},action,quantity,limitCents:price,feesCents:2*quantity});
   return {flow,start,provider,controls,events,review,advance:ms=>now+=ms,startHook:fn=>startHook=fn,readHook:fn=>readHook=fn,
     armHook:fn=>armHook=fn,stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn,
-    continuationHook:fn=>continuationHook=fn};
+    continuationHook:fn=>continuationHook=fn,promoteHook:fn=>promoteHook=fn};
 }
 
 async function continuationFixture(prepareManualContinuation,options={}){
@@ -418,6 +419,70 @@ for(const mode of ['manual','auto'])test(mode+' ratings-only carries the origina
   assert.equal(resumed.deadline,started.deadline);assert.equal(resumed.remainingCycles,4);assert.equal(f.controls.length,1);
   assert.equal(resumed.automatic.state,'disarmed');assert.equal(f.events.includes('arm'),false);
   assert.equal(f.flow.check(f.review()),'own_submission_unresolved');
+});
+
+for(const mode of ['manual','auto'])test(mode+' resumes entry on verified later-market proof in the original explicit countdown',async()=>{
+  let proofReady=false,admitted=0,discarded=0;
+  const proof={roundKey:'next-market',incidentId:'old-submit'},checks=[];
+  const f=fixture({prepareRatingsEntry:async(intent,current)=>{
+    assert.equal(current(),true);
+    checks.push(intent);
+    if(!proofReady)return {blocker:'current_market_unverified'};
+    return {priorOrderStart:proof,accept:async()=>{assert.equal(current(),true);admitted++;return true;},discard:()=>discarded++};
+  }});
+  const incident={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair',
+    observerInstanceId:'worker-1',ratingsOnlyMarket:{boundary:false}};
+  f.provider.safety=incident;f.provider.running=false;f.provider.estimateValidity.forecastCurrent=false;
+  f.startHook(()=>{f.provider.purpose='ratings_only';});
+  const options={mode,cycleLimit:5,limits:{...defaults,minRating:10},requireStopped:true};
+  const started=await f.flow.start(options,'ratings_only');
+  assert.equal(started.entryRecoveryPending,true);
+  assert.equal((await f.flow.refresh()).entryHoldReason,'current_market_unverified');
+  assert.equal(f.controls.some(body=>body.action==='promote_ratings_entry'),false);
+  assert.equal(f.flow.check(f.review()),'own_submission_unresolved');
+  assert.equal(f.events.includes('arm'),false);
+  f.advance(840100);proofReady=true;
+  f.promoteHook(async body=>{
+    assert.deepEqual(body,{action:'promote_ratings_entry',mode,anchorStart:f.provider.analysisSession.anchorStart,
+      deadline:started.deadline,limit:5,incidentId:'old-submit',observerGeneration:'public-pair',observerInstanceId:'worker-1',priorOrderStart:proof});
+    Object.assign(f.provider,{purpose:null,forecastRefreshPending:true,safety:{...incident,state:'healthy',ready:true,incidentId:null}});
+    return structuredClone(f.provider);
+  });
+  const checking=await f.flow.refresh();
+  assert.equal(checking.state,'paused');assert.equal(checking.automatic.state,'disarmed');
+  assert.equal(checking.remainingCycles,4);assert.equal(checking.deadline,started.deadline);
+  assert.equal(checking.entryHoldReason,'forecast_unavailable_or_changed');
+  assert.equal(admitted,1);assert.equal(discarded,0);
+  assert.equal(f.flow.check(f.review()),'workflow_not_running');
+  f.armHook(async limits=>{assert.equal(limits.minRating,10);return {state:'armed'};});
+  f.provider.forecastRefreshPending=false;f.provider.estimateValidity.forecastCurrent=true;
+  const ready=await f.flow.refresh();
+  assert.equal(ready.state,'running');assert.equal(ready.entryRecoveryPending,undefined);
+  assert.equal(ready.deadline,started.deadline);assert.equal(ready.remainingCycles,4);
+  assert.equal(f.events.filter(value=>value==='arm').length,mode==='auto'?1:0);
+  assert.equal(f.controls.filter(value=>value.action==='start').length,1);
+  assert.equal(f.flow.check({action:'BUY',roundKey:'next-market',quantity:1,limits:{recommendedCents:40}}),null);
+  assert.equal(checks.length,2);assert.deepEqual(checks[0],checks[1]);
+});
+
+test('Stop revokes a late ratings promotion and discards only its provisional authority',async()=>{
+  let promoted,admitted=0,discarded=0;
+  const f=fixture({prepareRatingsEntry:async()=>({
+    priorOrderStart:{roundKey:'later'},accept:()=>{admitted++;return true;},discard:()=>discarded++
+  })});
+  f.provider.safety={state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'old-submit',observerGeneration:'public-pair',
+    observerInstanceId:'worker-1',ratingsOnlyMarket:{boundary:false}};
+  f.provider.running=false;
+  f.startHook(()=>{f.provider.purpose='ratings_only';});
+  await f.flow.start({mode:'auto',cycleLimit:5,limits:defaults,requireStopped:true},'ratings_only');
+  f.promoteHook(()=>new Promise(resolve=>{promoted=resolve;}));
+  const refresh=f.flow.refresh();
+  while(!promoted)await new Promise(setImmediate);
+  const stopped=await f.flow.stop();
+  promoted({...f.provider,running:true,purpose:null,safety:{...f.provider.safety,ready:true,incidentId:null}});
+  await refresh;
+  assert.equal(stopped.state,'stopped');assert.equal(f.flow.status().entryRecoveryPending,undefined);
+  assert.equal(f.events.includes('arm'),false);assert.equal(admitted,0);assert.equal(discarded,1);
 });
 
 test('Stop while startup waits for sources cancels the pending Start and arm',async()=>{
@@ -814,13 +879,13 @@ test('a deliberate pending Stop recheck after passive expiry keeps the original 
   f.pauseHook(()=>{probes++;return false;});
   for(let i=0;i<3;i++){await f.flow.refresh();await settlePauseProbe();f.advance(1000);}
   assert.equal(probes,3);f.advance(30000);
-  const original=f.flow.status(),retry=f.flow.pendingStopForManualStart();
+  const original=f.flow.status(),retry=f.flow.pendingStopForStart();
   assert.equal(await retry(()=>true,()=>true),false);
   assert.equal(await retry(()=>true,()=>true),false,'the same user attempt cannot replay its native sample');
   for(let i=0;i<4;i++){await f.flow.refresh();await settlePauseProbe();f.advance(1000);}
   assert.equal(probes,4);assert.deepEqual(f.flow.status().diagnostic,original.diagnostic);
   f.pauseHook(()=>true);
-  assert.equal(await f.flow.pendingStopForManualStart()(()=>true,()=>true),true);
+  assert.equal(await f.flow.pendingStopForStart()(()=>true,()=>true),true);
   assert.equal(f.flow.status().reason,'workflow_start_failed');assert.equal(f.flow.status().stopPending,false);
   assert.equal(f.controls.filter(v=>v.action==='stop').length,2);assert.equal(f.controls.filter(v=>v.action==='start').length,0);
 });

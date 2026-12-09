@@ -206,9 +206,11 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(intent.inherited)return inheritedMarketState(safety,intent);
     const start=Date.parse(prior.start),end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
     const refreshing=intent.sameMarketRefreshStartedAt;
-    if(refreshing!=null&&(time<refreshing||time-refreshing>=RATINGS_REFRESH_MS))return null;
     const inMarket=time>=start&&time<end;
-    const inBoundary=captured>=end-5000 && captured<end && time>=end && time<end+120000;
+    const refreshBoundary=refreshing!=null&&refreshing>=end-RATINGS_REFRESH_MS&&refreshing<end
+      &&captured<=refreshing&&refreshing-captured<RATINGS_REFRESH_MS;
+    const inBoundary=(captured>=end-5000&&captured<end||refreshBoundary)&&time>=end&&time<end+120000;
+    if(refreshing!=null&&(time<refreshing||!inBoundary&&time-refreshing>=RATINGS_REFRESH_MS))return null;
     const same=!!market&&sameRatingsMarket(prior,market);
     const adjacent=market?.start===prior.end && Date.parse(market.end)===end+900000;
     const bound=market&&(intent.successor || (same?prior:null));
@@ -218,10 +220,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       intent.sameMarketRefreshStartedAt??=time;
       return 'refresh';
     }
-    intent.sameMarketRefreshStartedAt=null;
     if(!market)return publicGap&&inBoundary?'rollover':null;
     const observed=bound?.exchangeContractId!=null && market.exchangeContractId==null ? {...market,exchangeContractId:bound.exchangeContractId} : market;
     if(safety.ratingsOnlyReady && (same||adjacent && inBoundary)){
+      intent.sameMarketRefreshStartedAt=null;
       intent.market=observed;
       intent.successor=null;
       return 'ready';
@@ -352,6 +354,39 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     }
     manualRatingsPause=null;analysisIntent=intent;running=true;state='running';waitUntil=null;
     bindRatingsObservation(o);
+    return status();
+  }
+  function promoteRatingsEntry(body){
+    const safety=enforceSafety(),intent=analysisIntent,time=now(),market=safety?.ratingsOnlyMarket,session=analysisSession;
+    if(!ratingsOnly()||intent.inherited||!key||!running||busy||forecastRefreshPending
+      ||Object.keys(body).sort().join(',')!=='action,anchorStart,commandId,deadline,incidentId,limit,mode,observerGeneration,observerInstanceId,priorOrderStart'
+      ||!['manual','auto'].includes(body.mode)||body.anchorStart!==session.anchorStart||body.limit!==settings.roundLimit
+      ||session.phase!=='active'||!Number.isInteger(body.limit)||body.limit<0
+      ||body.deadline!==(body.limit===0?null:new Date(Date.parse(session.anchorStart)+body.limit*900000).toISOString())
+      ||time<intent.startedAt||body.deadline!==null&&time>=Date.parse(body.deadline)||body.incidentId!==intent.incidentId
+      ||body.observerGeneration!==intent.generation||body.observerInstanceId!==intent.instanceId
+      ||safety?.ratingsOnlyReady!==true||!matchesRatingsHold(safety,intent.incidentId,intent.generation)
+      ||!ownsAnalysisTransport(safety,intent)||!freshRatingsMarket(market,time))return status();
+    let packet;
+    try{packet=readContext(settings);}catch{return status();}
+    const o=packet?.current?.observation,entry=body.priorOrderStart;
+    if(!packet?.current?.liveUsable||!ratingsPublishReady(packet)||o?.roundKey!==market.roundKey
+      ||o.window?.start!==market.start||o.window.end!==market.end||o.exchangeContractId!==market.exchangeContractId
+      ||o.acquisition?.generation!==intent.generation||o.acquisition.status!=='paired'||o.acquisition.capturedAt!==market.capturedAt
+      ||!entry||typeof entry!=='object'||Array.isArray(entry)
+      ||Object.keys(entry).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
+      ||entry.incidentId!==intent.incidentId||entry.observerGeneration!==intent.generation||entry.roundKey!==market.roundKey
+      ||entry.instrumentId!==market.exchangeContractId||entry.contractFingerprint!==contractFingerprint(o))return status();
+    const token=generation;
+    if(scopePriorOrderStart(entry)!==true)return status();
+    const scoped=getSafety(),acceptedAt=now();
+    if(analysisIntent!==intent||generation!==token||!running||busy||acceptedAt<time||body.deadline!==null&&acceptedAt>=Date.parse(body.deadline)
+      ||session!==analysisSession||scoped?.state!=='healthy'||scoped.ready!==true||scoped.incidentId!==null
+      ||scoped.observerGeneration!==intent.generation||!ownsAnalysisTransport(scoped,intent)
+      ||!freshRatingsMarket(market,acceptedAt))return status();
+    cancel();
+    analysisIntent={startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:body.mode,market:{...market}};
+    lastForecast=null;lastRequestedCapture=null;forecastRefreshPending=true;manualRatingsPause=null;state='running';waitUntil=null;
     return status();
   }
   function enforceSafety() {
@@ -510,11 +545,11 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     return status();
   }
   function control(body) {
-    if (!['start', 'stop', 'disconnect', 'wait_next_cycle','continue_manual_ratings'].includes(body.action)) throw Error('invalid control');
+    if (!['start', 'stop', 'disconnect', 'wait_next_cycle','continue_manual_ratings','promote_ratings_entry'].includes(body.action)) throw Error('invalid control');
     if(!continuationAllowed(body))throw Error('invalid Manual continuation');
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if(body.purpose!==undefined&&(body.action!=='start'||body.purpose!=='ratings_only'))throw Error('invalid analysis purpose');
-    if(Object.hasOwn(body,'priorOrderStart')&&body.action!=='continue_manual_ratings')throw Error('invalid prior order continuation');
+    if(Object.hasOwn(body,'priorOrderStart')&&!['continue_manual_ratings','promote_ratings_entry'].includes(body.action))throw Error('invalid prior order continuation');
     const scoped=Object.hasOwn(body,'manualPublicFeedResume');
     if(scoped&&(body.action!=='start'||body.newSession!==true||body.purpose!==undefined))throw Error('invalid public feed start');
     if (!command(body)){
@@ -522,6 +557,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       return status();
     }
     if(body.action==='continue_manual_ratings')return continueManualRatings(body);
+    if(body.action==='promote_ratings_entry')return promoteRatingsEntry(body);
     manualRatingsPause=null;
     if(body.action==='stop'||body.action==='disconnect'){if(ratingsOnly())lastForecast=null;clearFailure();analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){

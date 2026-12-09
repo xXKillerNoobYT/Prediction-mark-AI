@@ -17,6 +17,10 @@
   const providerOff=value=>value?.running===false&&value.requestInFlight===false
     &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
   const quarterMs=900000,manualRolloverMs=120000;
+  const entryRetryMs=2000,entryProofMs=5000;
+  const entryProofBlockers=new Set(['own_submission_unresolved','current_market_unverified','own_ledger_unavailable',
+    'private_identity_unverified','native_pause_unconfirmed']);
+  const revokedAutoIntent=new Set(['user_stopped','user_disarmed','manual_intervention','manual_action']);
   const pauseFields=['ratingsIncidentId','observerGeneration','observerInstanceId','roundKey','windowStart','windowEnd','anchorStart','deadline','limit'];
   const bindingKey=value=>value&&Number.isInteger(value.tabId)&&typeof value.documentId==='string'&&value.documentId
     &&typeof value.contractFingerprint==='string'&&value.contractFingerprint&&Number.isSafeInteger(value.collectorCommandId)
@@ -28,12 +32,12 @@
     'provider_not_running','provider_not_connected','provider_safety_paused','countdown_unverified','session_changed','clock_changed','source_unavailable','forecast_unavailable','stop_unconfirmed']);
   const diagnosticCode=(value,fallback='unavailable')=>diagnosticCodes.has(value)?value:fallback;
   const defaults={maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-  function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,prepareManualContinuation=()=>false,
+  function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,prepareManualContinuation=()=>false,prepareRatingsEntry,
     pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false,startBlocker=null;
-    let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false;
+    let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false,entryRecovery=null;
     let recoveryPending=false;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null;
     let planningCosts=null;
@@ -73,6 +77,7 @@
       if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
       ...(ratingsOnly?{purpose:'ratings_only',ratingsBinding:ratingsBinding&&{...ratingsBinding}}:{}),
+      ...(entryRecovery?{entryRecoveryPending:true,entryHoldReason:entryRecovery.reason}:{}),
       deadline:deadline===null?null:new Date(deadline).toISOString(),limits:clone(limits),spentCents,automatic:automatic.status(),
       ...(publishedDiagnostic?{diagnostic:clone(publishedDiagnostic.value)}:{})};}
     function publicStatus(){const s=status();return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
@@ -138,8 +143,8 @@
       })();
       stopTask=task;task.finally(()=>{if(stopTask===task)stopTask=null;});return task;
     }
-    // Capture the old Stop before a deliberate Manual click begins restoring its observer tabs.
-    function pendingStopForManualStart(){
+    // Keep the existing Stop bound to the explicit click that restores its observer tabs.
+    function pendingStopForStart(){
       const intent=stopIntent,token=generation;
       if(!intent)return null;
       let consumed=false;
@@ -148,7 +153,7 @@
           &&(stopIntent===intent||stopIntent===null&&state===intent.next&&reason===intent.why);
         if(consumed||!current())return false;
         consumed=true;
-        intent.manualCheck=current;
+        intent.startCheck=current;
         try{
           if(stopTask)await stopTask;
           if(nativePauseTask?.intent===intent)await nativePauseTask.promise;
@@ -157,7 +162,7 @@
           if(!observeStopClock(intent,readAt))return false;
           const before=await readProvider(),requestedAt=now();
           if(!current()||!observeStopClock(intent,requestedAt)||requestedAt-readAt>=nativePausePolicy.statusMs||!providerOff(before))return false;
-          const paused=await (mode==='manual'?pauseActions('manual_historical_stop',current):pauseActions());
+          const paused=await pauseForStop(intent,current);
           if(paused!==true||!current())return false;
           const acknowledgedAt=now();
           if(!observeStopClock(intent,acknowledgedAt)||acknowledgedAt-requestedAt>=nativePausePolicy.replyMs)return false;
@@ -169,13 +174,14 @@
           intent.actionsPaused=true;
           return confirmStop(intent,provider,confirmedAt);
         }catch{return false;}
-        finally{if(intent.manualCheck===current)delete intent.manualCheck;}
+        finally{if(intent.startCheck===current)delete intent.startCheck;}
       };
     }
     function stop(next='stopped',why='user_stopped',origin=null){
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
       manualContinuation=null;
+      entryRecovery=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
       const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),historicalStop:why==='user_stopped',
@@ -204,14 +210,14 @@
     async function reconcileStop(){
       if(stopTask)await stopTask;
       const intent=stopIntent;if(!intent)return status();
-      if(intent.manualCheck?.()||!pauseClockCurrent(intent,now())||nativePauseTask?.intent===intent)return status();
+      if(intent.startCheck?.()||!pauseClockCurrent(intent,now())||nativePauseTask?.intent===intent)return status();
       try{const readAt=now(),provider=await readProvider(),receivedAt=now();
-        if(intent.manualCheck?.()||!pauseClockCurrent(intent,receivedAt)||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs)return status();
+        if(intent.startCheck?.()||!pauseClockCurrent(intent,receivedAt)||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs)return status();
         if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=providerOff(provider)?'off':'not_off';
         if(confirmStop(intent,provider))return status();
         if(stopIntent===intent&&intent.attempts>=2&&providerOff(provider))reconcileNativePause(intent,receivedAt);
       }catch(error){if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=diagnosticCode(error?.workflowCode);}
-      if(stopIntent===intent&&!intent.manualCheck?.()&&intent.attempts<2)return attemptStop(intent);
+      if(stopIntent===intent&&!intent.startCheck?.()&&intent.attempts<2)return attemptStop(intent);
       return status();
     }
     function accept(provider,origin=null){
@@ -320,6 +326,67 @@
       manualContinuation=null;
       return resumed;
     }
+    async function advanceRatingsEntry(provider,token){
+      const pending=entryRecovery,{intent}=pending,safety=provider.safety;
+      const current=()=>{
+        expire();
+        return entryRecovery===pending&&token===generation&&!stopIntent
+          &&!(mode==='auto'&&revokedAutoIntent.has(automatic.status().reason));
+      };
+      if(!current())return entryRecovery===pending&&token===generation&&!stopIntent?stop('paused','source_or_safety_paused'):status();
+      if(!continuationCountdownMatches(provider,intent))return stop('paused','session_changed');
+      const attemptedAt=now();
+      if(pending.lastAttemptAt!==null&&attemptedAt-pending.lastAttemptAt<entryRetryMs)return status();
+      if(pending.phase==='forecast'){
+        if(acquisitionWaiting||safety.ready!==true||provider.estimateValidity?.forecastCurrent!==true)return status();
+        pending.lastAttemptAt=attemptedAt;
+        if(mode==='auto'){
+          const armed=await automatic.arm(limits);
+          if(!current())return status();
+          if(armed.state!=='armed'){
+            pending.reason=startBlockers.has(armed.reason)?armed.reason:'automatic_not_ready';
+            return status();
+          }
+        }
+        if(intent.limit>0)manualContinuation={observerGeneration:intent.observerGeneration,observerInstanceId:intent.observerInstanceId,
+          pause:null,attempts:0,lastAttemptAt:null};
+        entryRecovery=null;state='running';reason=null;recoveryPending=false;readRecovery=false;
+        return status();
+      }
+      if(acquisitionWaiting||safety.ratingsOnlyReady!==true||safety.ratingsOnlyMarket?.boundary!==false
+        ||provider.requestInFlight!==false||provider.analysisResumePending!==false||provider.forecastRefreshPending!==false)return status();
+      pending.lastAttemptAt=attemptedAt;
+      const valid=()=>current()&&now()>=attemptedAt&&now()-attemptedAt<entryProofMs;
+      let prepared,admitted=false;
+      try{
+        const result=await prepareRatingsEntry(intent,valid);
+        if(result?.priorOrderStart)prepared=result;
+        if(!valid())return status();
+        if(!prepared){
+          pending.reason=entryProofBlockers.has(result?.blocker)?result.blocker:'own_submission_unresolved';
+          return status();
+        }
+        const {anchorStart,deadline,limit,incidentId,observerGeneration,observerInstanceId}=intent;
+        const promoted=await controlProvider({action:'promote_ratings_entry',mode:intent.mode,anchorStart,deadline,limit,incidentId,
+          observerGeneration,observerInstanceId,priorOrderStart:prepared.priorOrderStart});
+        if(!valid())return status();
+        if(promoted?.purpose==='ratings_only')return status();
+        if(promoted?.purpose!==null||promoted.running!==true||!continuationCountdownMatches(promoted,intent)
+          ||promoted.safety?.ready!==true||promoted.safety.incidentId!==null)return stop('paused','session_changed');
+        if(!await prepared.accept()||!valid())return current()?stop('paused','source_or_safety_paused'):status();
+        admitted=true;
+        ratingsOnly=false;ratingsBinding=null;inheritedRatings=false;
+        state='paused';recoveryPending=true;reason='startup_waiting_for_forecast';
+        pending.phase='forecast';pending.reason='forecast_unavailable_or_changed';pending.lastAttemptAt=null;
+        accept(promoted);
+        return status();
+      }catch{
+        if(current())pending.reason='own_ledger_unavailable';
+        return status();
+      }finally{
+        if(prepared&&!admitted)await Promise.resolve().then(()=>prepared.discard()).catch(()=>{});
+      }
+    }
     function start(options,requestedPurpose=null,recoveredStart=null,manualPublicFeedResume=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
@@ -333,6 +400,7 @@
       ratingsBinding=null;
       manualContinuation=null;
       inheritedRatings=false;
+      entryRecovery=null;
       const allowContinuation=!ratingsOnly&&!keepSession&&options.requireStopped===true&&options.cycleLimit>0;
       const record=activeDiagnostic=newDiagnostic('start');let stage='observations';
       const stageAt=value=>{stage=value;};
@@ -400,6 +468,12 @@
                   const {observerGeneration,observerInstanceId}=provider.safety;
                   if(allowContinuation&&typeof observerGeneration==='string'&&observerGeneration&&typeof observerInstanceId==='string'&&observerInstanceId)
                     manualContinuation={observerGeneration,observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
+                  if(prepareRatingsEntry&&ratingsOnly&&options.requireStopped===true&&!keepSession&&observerInstanceId){
+                    const intent=Object.freeze({mode,limits:Object.freeze(clone(limits)),anchorStart:anchor,
+                      deadline:provider.analysisSession.deadline,limit:cycleLimit,incidentId:ratingsBinding.ratingsIncidentId,
+                      observerGeneration,observerInstanceId});
+                    entryRecovery={intent,phase:'held',reason:'own_submission_unresolved',lastAttemptAt:null};
+                  }
                   state='running';reason=null;publishedDiagnostic=null;activeDiagnostic=null;return status();
                 }
                 reason='startup_waiting_for_forecast';
@@ -432,8 +506,9 @@
         if(!accept(provider))return status();
         if(ratingsOnly){
           recoveryPending=acquisitionWaiting;state=recoveryPending?'paused':'running';reason=recoveryPending?'source_recovery_wait':null;
-          return status();
+          return entryRecovery?advanceRatingsEntry(provider,token):status();
         }
+        if(entryRecovery)return advanceRatingsEntry(provider,token);
         const auto=automatic.status();
         if(provider.safety?.incidentId&&provider.safety.dataRecoveryEligible!==true)return stop('paused','source_or_safety_paused');
         if(mode==='auto'&&auto.state==='completed'&&auto.reason==='spending_limit_reached')return stop('completed','spending_limit_reached');
@@ -446,6 +521,9 @@
           :provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
         return status();
       }catch{if(token===generation){
+        if(entryRecovery){
+          state='paused';recoveryPending=true;reason='workflow_status_unavailable';return status();
+        }
         if(ratingsOnly)return stop('paused','workflow_status_unavailable');
         automatic.pauseRecovery?.();const auto=automatic.status();
         if(mode==='auto'&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
@@ -551,7 +629,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,pendingStopForManualStart,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
+    return {start,stop,stopForCollectorDependency,pendingStopForStart,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

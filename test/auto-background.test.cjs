@@ -170,31 +170,31 @@ test('workflow diagnostics actual heartbeat sender stays within the unchanged pa
 
 const relayFlush=async()=>{for(let i=0;i<8;i++)await new Promise(setImmediate);};
 const relayGate=()=>{let resolve;return {promise:new Promise(r=>resolve=r),resolve};};
-async function pendingManualStart(cycleLimit=4,workflowFetch=null){
+async function pendingWorkflowStart(cycleLimit=4,workflowFetch=null,mode='manual'){
   const r=rig({workflowWrites:true,workflowFetch});
   if(!cycleLimit)r.provider.analysisSession.deadline=null;
-  const options={type:'WORKFLOW_START',mode:'manual',cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
+  const options={type:'WORKFLOW_START',mode,cycleLimit,requireStopped:true,limits:{...r.limits,roundLimit:cycleLimit}};
   r.pauseReply({status:{kind:'UNKNOWN',reason:'request_timeout'}});
   assert.equal((await r.invoke({type:'WORKFLOW_STOP'})).stopPending,true);
   r.pauseReply(pauseAck());
   return {r,options,starts:()=>r.writes.filter(w=>w.body.action==='start').length};
 }
 
-test('explicit Manual Start can confirm one pending Stop and start the selected countdown or Unlimited once',async()=>{
-  for(const cycleLimit of [4,0]){
-    const {r,options,starts}=await pendingManualStart(cycleLimit);
+test('explicit Manual and Auto Start confirm one pending Stop and start the selected countdown or Unlimited once',async()=>{
+  for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
+    const {r,options,starts}=await pendingWorkflowStart(cycleLimit,null,mode);
     const [one,two]=await Promise.all([r.invoke(options),r.invoke(options)]);
     assert.equal(one.state,'running');assert.equal(two.state,'running');assert.equal(one.cycleLimit,cycleLimit);
     assert.equal(one.deadline,cycleLimit?r.provider.analysisSession.deadline:null);assert.equal(starts(),1);
     assert.equal(r.events.filter(e=>e.event==='PAUSE').length,3,'original Stop, explicit confirmation, independent Start admission');
-    assert.equal(r.writes.filter(w=>w.body.action==='stop').length,1);assert.equal(r.status().state,'disarmed');
+    assert.equal(r.writes.filter(w=>w.body.action==='stop').length,1);assert.equal(r.status().state,mode==='auto'?'armed':'disarmed');
     assert.ok(!r.events.some(e=>['PREPARE','COMMIT','ARM','PREPARE_CANCEL'].includes(e.event)));
   }
 });
 
 test('explicit Manual Start requires the original current documents, timely native acknowledgment and four fresh OFF flags',async()=>{
   for(const failure of ['unknown','late_pause','late_status','running','requestInFlight','analysisResumePending','forecastRefreshPending','event_document','spot_document']){
-    const {r,options,starts}=await pendingManualStart();
+    const {r,options,starts}=await pendingWorkflowStart();
     const send=r.tabs.sendMessage;let sampled=false;
     r.tabs.sendMessage=async(id,msg,...rest)=>{
       const value=await send(id,msg,...rest);
@@ -217,11 +217,10 @@ test('explicit Manual Start requires the original current documents, timely nati
   }
 });
 
-test('only explicit Manual can retry; a newer Stop during that retry wins without later Start',async()=>{
-  const {r,options,starts}=await pendingManualStart();
-  for(const message of [{...options,mode:'auto'},{...options,requireStopped:false}]){
-    assert.equal((await r.invoke(message)).stopPending,true);assert.equal(r.events.filter(e=>e.event==='PAUSE').length,1);
-  }
+for(const mode of ['manual','auto'])test(mode+' requires explicit Stop retry and a newer Stop wins without later Start',async()=>{
+  const {r,options,starts}=await pendingWorkflowStart(4,null,mode);
+  assert.equal((await r.invoke({...options,requireStopped:false})).stopPending,true);
+  assert.equal(r.events.filter(e=>e.event==='PAUSE').length,1);
   const gate=relayGate();let held=false;
   r.nativeReply(async msg=>{if(msg.event==='PAUSE'&&!held){held=true;await gate.promise;return pauseAck();}});
   const starting=r.invoke(options);await relayUntil(()=>held);
@@ -232,7 +231,7 @@ test('only explicit Manual can retry; a newer Stop during that retry wins withou
 });
 
 test('a changed selection during Manual Stop confirmation supersedes the click',async()=>{
-  const {r,options,starts}=await pendingManualStart();
+  const {r,options,starts}=await pendingWorkflowStart();
   const gate=relayGate();let held=false;
   r.nativeReply(async msg=>{if(msg.event==='PAUSE'&&!held){held=true;await gate.promise;return pauseAck();}});
   const starting=r.invoke(options);await relayUntil(()=>held);
@@ -244,7 +243,7 @@ test('recovered Manual Start keeps the same authorized documents and user select
   for(const stage of ['next_pause','before_configuration','configure','in_flight','unconfirmed_stop','changed_selection']){
     const afterDispatch=['in_flight','unconfirmed_stop','changed_selection'].includes(stage);
     const gate=relayGate();let reached=false,documentChanged=false,pauses=0,dispatches=0,reads=0;
-    const {r,options,starts}=await pendingManualStart(4,async(url,options)=>{
+    const {r,options,starts}=await pendingWorkflowStart(4,async(url,options)=>{
       const starting=url.endsWith('/provider/control')&&JSON.parse(options.body).action==='start';
       if(starting)dispatches++;
       const startupRead=url.endsWith('/provider/status')&&++reads===3;
@@ -277,7 +276,7 @@ test('recovered Manual Start keeps the same authorized documents and user select
 
 test('same original Stop confirmed passively during tab setup still needs a fresh Manual check; a newer Stop wins',async()=>{
   for(const newer of [false,true]){
-    const {r,options,starts}=await pendingManualStart();
+    const {r,options,starts}=await pendingWorkflowStart();
     const send=r.tabs.sendMessage,gate=relayGate();let held=false;
     r.tabs.sendMessage=async(id,msg,...rest)=>{
       if(msg.type==='observerStartupStatus'&&!held){held=true;await gate.promise;}

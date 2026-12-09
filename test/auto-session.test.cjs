@@ -30,6 +30,30 @@ function engineFixture(executionOptions={},replyTransform=reply=>reply){
 }
 function managedFixture(replyTransform){return engineFixture({executionPolicy:'managed'},replyTransform);}
 
+test('Auto publishes the evaluated entry score and frozen threshold for the same market',async()=>{
+  const f=engineFixture();f.context.instrumentId='market-instrument';
+  await f.engine.arm({...LIMITS,minRating:10});
+  const blocked=await f.engine.tick();
+  assert.deepEqual(blocked.entryEvaluation,{
+    roundKey:'round-1',contractFingerprint:'terms',instrumentId:'market-instrument',
+    evaluatedAt:BASE,expiresAt:BASE+3000,minRating:10,state:'evaluated',selectedSide:null,
+    sides:{YES:{score:9,blocker:'strength_below_entry_threshold'},NO:{score:null,blocker:'proposal_unavailable'}}
+  });
+  assert.equal(f.prepares().length,0);
+  f.advance(3000);
+  assert.equal(f.engine.status().entryEvaluation,undefined);
+  f.proposal.strength=10;
+  const accepted=await f.engine.tick();
+  assert.equal(accepted.entryEvaluation.selectedSide,'YES');
+  assert.deepEqual(accepted.entryEvaluation.sides.YES,{score:10,blocker:null});
+  assert.equal(f.commits().length,1);
+  const again=await f.engine.tick();
+  assert.equal(again.entryEvaluation.selectedSide,null);
+  assert.equal(again.entryEvaluation.sides.YES.blocker,'entry_already_attempted');
+  assert.equal(f.commits().length,1);
+  assert.equal(f.engine.disarm().entryEvaluation,undefined);
+});
+
 test('M4 raw default enters one BUY and holds the confirmed position through its original countdown',async()=>{
   const f=engineFixture();f.proposal.quantity=1;f.context.roundLimit=3;
   const deadline=f.context.sessionDeadline;
