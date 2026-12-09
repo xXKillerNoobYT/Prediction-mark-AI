@@ -1303,6 +1303,45 @@ async function ratingsNext(f,at=T+900000,probabilityYes){
   await f.capture();
 }
 
+for(const mode of ['manual','auto'])for(const pause of ['idle','exact review','foreign review'])
+  test('ENTRY worker '+mode+' handles '+pause+' after a verified earlier fill leaves its incident latched',async()=>{
+  const old=fixture();await old.ready();
+  const reviewId=await old.prepare();
+  assert.equal((await old.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'FILLED');
+  const review=old.controller.status().review;assert.ok(review);
+  await old.call({type:'WORKFLOW_STOP'});
+  const priorMarket={roundKey:old.state.observation.roundKey,...old.state.observation.window};
+  const initialState=journalState(old),previous=structuredClone(initialState.appOwnedEntryJournal);
+  const pauseOrder=pause==='idle'?undefined:{kind:'UNKNOWN',reason:'user_pause',paused:true,
+    review:pause==='exact review'?review:{...review,id:'foreign-review'}};
+  const f=fixture({initialState,priorMarket,feed:true,realWorkflow:true,offset:900000,pauseOrder,
+    resumeSafety:()=>f.provider.safety,workflowDelay:async()=>f.advance(1000)});
+  stoppedPriorRun(f);await f.capture();
+  const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
+  if(pause==='foreign review'){
+    assert.notEqual(started.state,'running');assert.equal(started.automatic.state,'disarmed');assert.equal(f.clicks(),0);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,previous.ledger.attempts);return;
+  }
+  assert.equal(started.state,'running',JSON.stringify(started));
+  assert.equal(started.purpose,undefined);
+  assert.equal(started.automatic.state,mode==='auto'?'armed':'disarmed');
+  let newReview;
+  if(mode==='auto')await vm.runInContext('autoSession.tick()',f.context);
+  else{
+    Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+    newReview=await f.prepare({side:'NO'});
+    assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId:newReview})).order.kind,'FILLED');
+  }
+  assert.equal(f.clicks(),1);
+  if(mode==='auto')await vm.runInContext('autoSession.tick()',f.context);
+  else await f.call({type:'privateTicket',event:'COMMIT',reviewId:newReview});
+  assert.equal(f.clicks(),1);
+  const journal=f.state.appOwnedEntryJournal;
+  assert.deepEqual(journal.ledger.attempts[0],previous.ledger.attempts[0]);
+  assert.deepEqual(journal.contexts[0],previous.contexts[0]);
+});
+
 for(const mode of ['manual','auto'])test('ENTRY worker '+mode+' promotes the original explicit ratings intent and submits once in each verified successor',async()=>{
   const {f,saved,started,promotions}=await ratingsEntryWorker(mode);
   const old=structuredClone(f.state.appOwnedEntryJournal);

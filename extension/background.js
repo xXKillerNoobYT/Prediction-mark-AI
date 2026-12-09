@@ -152,11 +152,12 @@ async function authorizePriorMarketStart(attempt,book,current){
   const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
     &&!['armed','submitting'].includes(autoSession?.status().state);
   if(!attempt.message.requireStopped||!quiet())return null;
+  const unresolved=book.reason==='own_submission_unresolved';
   const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!proof||!quiet())return null;
   const scoped=await ownExecution.readBook(proof.binding,proof);
   if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
-    ||scoped.priorMarketSubmissionHeld!==true||!scoped.priorOrderMarkets?.length)return null;
+    ||(unresolved&&scoped.priorMarketSubmissionHeld!==true)||!scoped.priorOrderMarkets?.length)return null;
   const provider=await workflowProvider();
   if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
@@ -166,7 +167,7 @@ async function authorizePriorMarketStart(attempt,book,current){
     const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(proof,scoped,provider.safety.incidentId));
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
-  }
+  }else if(!unresolved)return null;
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!quiet()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
     ||!samePublicContract(latest.identity,proof.identity)||latest.observation.acquisition.generation!==proof.observation.acquisition.generation)return null;
@@ -174,10 +175,14 @@ async function authorizePriorMarketStart(attempt,book,current){
 }
 function matchesOlderAppReview(book,order){
   const review=order?.review,binding=review?.binding;
-  return book?.state==='ready'&&book.priorMarketSubmissionHeld===true&&order?.kind==='UNKNOWN'&&!!book.currentRound
-    &&review?.eligibilityScope==='app-owned-entry'&&!!binding&&binding.roundKey!==book.currentRound.roundKey
-    &&book.priorOwnedRounds?.some(row=>['RESERVED','DISPATCHED','UNKNOWN'].includes(row.state)&&row.roundKey===binding.roundKey
-      &&row.sourceUrl===binding.sourceUrl&&row.contractFingerprint===binding.contractFingerprint&&row.reviewFingerprint===review.fingerprint);
+  if(book?.state!=='ready'||order?.kind!=='UNKNOWN'||!book.currentRound||review?.eligibilityScope!=='app-owned-entry'
+    ||!binding||binding.roundKey===book.currentRound.roundKey)return false;
+  const matches=row=>row.roundKey===binding.roundKey&&row.sourceUrl===binding.sourceUrl
+    &&row.contractFingerprint===binding.contractFingerprint&&row.reviewFingerprint===review.fingerprint;
+  if(book.priorMarketSubmissionHeld===true&&book.priorOwnedRounds?.some(row=>['RESERVED','DISPATCHED','UNKNOWN'].includes(row.state)&&matches(row)))return true;
+  return typeof review.id==='string'&&book.priorOrderMarkets?.some(row=>row.roundKey===binding.roundKey)
+    &&book.readTargets?.some(row=>row.reviewId===review.id&&matches(row)
+      &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(row.state));
 }
 const ownStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']);
 function startPanelWorkflow(message){
@@ -277,7 +282,8 @@ async function prepareOwnedWorkflow(attempt,valid){
     const epoch=ownEpoch,current=()=>withinStart()&&epoch===ownEpoch;
     let book=await ownBook(null);if(!current())return workflow.status();
     let priorMarket=null;
-    if(book.reason==='own_submission_unresolved'){
+    const hasOwnedReceipt=book.state==='ready'&&book.priorOwnedRounds?.some(order=>typeof order.brokerOrderId==='string');
+    if(book.reason==='own_submission_unresolved'||message.requireStopped===true&&hasOwnedReceipt){
       const checkedAt=Date.now();
       try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch(error){
         const elapsed=Date.now()-checkedAt;
@@ -698,7 +704,7 @@ async function prepareRatingsEntry(intent,valid){
     return current()&&proof&&proof.observation.acquisition.generation===intent.observerGeneration
       &&proof.binding.contractFingerprint===market.binding.contractFingerprint&&samePublicContract(proof.identity,market.identity)?proof:null;
   };
-  const admissible=book=>book.state==='ready'&&book.priorMarketSubmissionHeld===true&&book.priorOrderMarkets?.length>0
+  const admissible=book=>book.state==='ready'&&book.priorOrderMarkets?.length>0
     &&book.currentRound?.initialBuyBlockedReason===null;
   const initial=await ownExecution.readBook(market.binding,market);
   if(!current())return blocked('private_identity_unverified');

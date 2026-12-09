@@ -23,9 +23,9 @@
       ||![capture.eventReadAt,capture.spotReadAt,capture.capturedAt].every(t=>at>=Date.parse(t)&&at-Date.parse(t)<5000))return null;
     return Proof?.captureIdentity(market.observation,binding,at)??null;
   }
-  function expiredUnresolved(attempt,context,window,at){
+  function verifiedHistoricalAttempt(attempt,context,window,at){
     const saved=context?.attempt,old=context?.marketWindow;
-    if(!uncertain.has(attempt.state)||!old||!saved||!integer(saved.expiresAt,saved.createdAt+1,at)
+    if(!old||!saved||!integer(saved.expiresAt,saved.createdAt+1,at)
       ||['attemptId','contractFingerprint','reviewFingerprint','accountScope','quantity','createdAt'].some(k=>saved[k]!==attempt[k])
       ||!Market.validDestination(old,window,at))return false;
     const start=Date.parse(old.start),end=Date.parse(old.end);
@@ -42,16 +42,28 @@
       return attempt.contractFingerprint===Public.contractFingerprint(contract)||attempt.contractFingerprint===JSON.stringify(contract);
     }catch{return false;}
   }
-  function priorAttemptIds(s,binding,evidence,at){
-    const unresolved=s.attempts.filter(a=>uncertain.has(a.state));
-    if(!unresolved.length||!Array.isArray(evidence?.contexts)||evidence.contexts.length!==s.attempts.length)return null;
+  function matchedHistoricalReceipt(attempt,receipt){
+    return attempt.state!=='NO_CLICK'&&attempt.brokerOrderId!==null&&receipt?.status===attempt.state
+      &&receipt.ownership==='native-submit-correlated'&&receipt.feeCents===attempt.confirmedFeeCents
+      &&receipt.feeUnit===(receipt.feeCents===null?null:'cents')
+      &&['attemptId','brokerOrderId','accountScope','contractFingerprint','reviewFingerprint','receiptSequence',
+        'filledQuantity','remainingQuantity','observedAt','receivedAt','sourceUpdatedAt'].every(key=>receipt[key]===attempt[key]);
+  }
+  function priorAttempts(s,binding,evidence,at){
+    if(!s.attempts.length||!Array.isArray(evidence?.contexts)||evidence.contexts.length!==s.attempts.length)return null;
     const identity=currentEntryMarket(binding,evidence.market,at);
     if(!identity)return null;
     const contexts=new Map(evidence.contexts.map(c=>[c?.attempt?.attemptId,c]));
     if(!s.attempts.every(a=>contexts.has(a.attemptId)&&(contexts.get(a.attemptId).marketWindow?.start!==identity.window.start
         ||['sourceUrl','roundKey','contractFingerprint'].every(k=>a[k]===binding[k]))))return null;
-    const prior=unresolved.filter(a=>expiredUnresolved(a,contexts.get(a.attemptId),identity.window,at));
-    return prior.length?new Set(prior.map(a=>a.attemptId)):null;
+    const unresolved=new Set(),receipted=[];
+    for(const attempt of s.attempts){
+      const context=contexts.get(attempt.attemptId);
+      if(!verifiedHistoricalAttempt(attempt,context,identity.window,at))continue;
+      if(uncertain.has(attempt.state))unresolved.add(attempt.attemptId);
+      else if(matchedHistoricalReceipt(attempt,context.receipt))receipted.push(attempt.attemptId);
+    }
+    return {unresolved,receipted};
   }
   function amounts(a){
     const notional=a.filledQuantity*a.limitCents,overhead=a.reservedCents-a.quantity*a.limitCents,fee=a.confirmedFeeCents??0;
@@ -112,12 +124,13 @@
   function changed(s,e,update){const next=copy(s);update(next);next.revision++;next.updatedAt=e.at;return restore(next);}
   function entrySummary(s,binding,evidence,at){
     assertState(s);let reservedCents=0,debitedCents=0,ownedOpenQuantity=0;
-    const prior=evidence&&priorAttemptIds(s,binding,evidence,at);
+    const prior=evidence&&priorAttempts(s,binding,evidence,at);
     for(const a of s.attempts){const n=amounts(a);reservedCents+=n.reserved;debitedCents+=n.debit;if(a.state!=='SETTLED')ownedOpenQuantity+=a.filledQuantity;}
     return freeze({scope:'app-owned-entry',ledgerId:s.ledgerId,revision:s.revision,declaredCapCents:s.declaredCapCents,
       reservedCents,debitedCents,liabilityCents:reservedCents+debitedCents,availableDeclaredCents:Math.max(0,s.declaredCapCents-reservedCents-debitedCents),
-      ownedOpenQuantity,...(prior?{priorMarketSubmissionHeld:true,priorAttemptIds:[...prior]}:{}),
-      blockedReason:s.attempts.some(a=>uncertain.has(a.state)&&!prior?.has(a.attemptId))?'own_submission_unresolved'
+      ownedOpenQuantity,...(prior?.unresolved.size?{priorMarketSubmissionHeld:true,priorAttemptIds:[...prior.unresolved]}:{}),
+      ...(prior?.receipted.length?{priorReceiptAttemptIds:prior.receipted}:{}),
+      blockedReason:s.attempts.some(a=>uncertain.has(a.state)&&!prior?.unresolved.has(a.attemptId))?'own_submission_unresolved'
         :reservedCents+debitedCents>s.declaredCapCents?'declared_cap_exceeded'
         :s.runs.some(r=>liability(s.attempts.filter(a=>a.runId===r.runId))>r.maxSpendCents)?'run_cap_exceeded'
         :s.attempts.some(a=>terminal.has(a.state)&&a.state!=='NO_CLICK'&&a.confirmedFeeCents===null)?'own_fees_unknown'

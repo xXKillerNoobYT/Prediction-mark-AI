@@ -60,16 +60,22 @@
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const unresolved=all.filter(a=>uncertain.has(a.state));
       const withReference=unresolved.filter(a=>a.brokerOrderId!==null).length;
-      const priorIds=new Set(summary.priorAttemptIds);
+      const priorIds=new Set(summary.priorAttemptIds),receiptedIds=new Set(summary.priorReceiptAttemptIds);
       const priorMarkets=new Map();let priorConflict=false;
-      if(summary.priorMarketSubmissionHeld)for(const attempt of unresolved.filter(a=>priorIds.has(a.attemptId))){
+      for(const attempt of all){
+        const submissionHeld=priorIds.has(attempt.attemptId);
+        if(!submissionHeld&&!receiptedIds.has(attempt.attemptId))continue;
         const context=value.contexts.find(c=>c.attempt.attemptId===attempt.attemptId);
         const row={roundKey:attempt.roundKey,start:context.marketWindow.start,end:context.marketWindow.end};
         const key=Date.parse(row.start),previous=priorMarkets.get(key);
-        if(previous&&['roundKey','start','end'].some(field=>previous[field]!==row[field]))priorConflict=true;
-        else if(!previous)priorMarkets.set(key,row);
+        if(!previous||submissionHeld&&!previous.submissionHeld)priorMarkets.set(key,{row,submissionHeld});
+        else if(previous.row&&['roundKey','start','end'].some(field=>previous.row[field]!==row[field])){
+          if(submissionHeld)priorConflict=true;
+          else if(!previous.submissionHeld)previous.row=null;
+        }
       }
-      const priorOrderMarkets=priorMarkets.size&&!priorConflict?[...priorMarkets.values()]:null;
+      const verifiedRows=[...priorMarkets.values()].map(value=>value.row).filter(Boolean);
+      const priorOrderMarkets=verifiedRows.length&&!priorConflict?verifiedRows:null;
       let reason=priorConflict?'own_contract_conflict':summary.blockedReason&&summary.blockedReason!=='own_order_pending'?summary.blockedReason:null;
       if(!reason&&all.some(a=>pending.has(a.state)&&a.confirmedFeeCents===null))reason='own_fees_unknown';
       if(current.some(a=>a.contractFingerprint!==binding?.contractFingerprint))reason='own_contract_conflict';
@@ -83,7 +89,7 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
-        ...(priorOrderMarkets?{priorMarketSubmissionHeld:true,priorOrderMarkets}:{}),
+        ...(priorOrderMarkets?{priorOrderMarkets,...(summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{})}:{}),
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
           debitedCents:summary.debitedCents,availableDeclaredCents:summary.availableDeclaredCents},

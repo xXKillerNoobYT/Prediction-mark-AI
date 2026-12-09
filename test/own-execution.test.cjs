@@ -514,7 +514,10 @@ test('prior unknown cannot mask a terminal fee hold, a different run overrun or 
     await f.store.stopRun({runId:'run1'});f.advance(900000);const third=datedTicket(f,'third'),m=third.context.entryMarket;
     assert.equal(Core.summarize(f.data().ledger).blockedReason,'own_submission_unresolved');
     const projected=await f.store.readBook(third.context.binding,m);assert.equal(projected.reason,reason);
-    assert.equal(projected.priorMarketSubmissionHeld,true);assert.equal(projected.priorOrderMarkets.length,1);
+    assert.equal(projected.state,'blocked');assert.equal(projected.priorMarketSubmissionHeld,true);
+    assert.deepEqual(projected.priorOrderMarkets,f.data().contexts.map((context,index)=>({
+      roundKey:f.data().ledger.attempts[index].roundKey,...context.marketWindow})));
+    assert.equal(projected.currentRound.initialBuyBlockedReason,reason);
     await assert.rejects(f.store.beginRun({runId:'third',mode:'auto',maxSpendCents:200,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'},m),new RegExp(reason));
   }
 });
@@ -585,6 +588,108 @@ for(const mode of ['manual','auto'])test('ROLLOVER proof coalesces identical his
   assert.equal(latest.state,'ready');assert.deepEqual(latest.priorOrderMarkets,[prior,{roundKey:next.context.binding.roundKey,...next.context.marketWindow}]);
   assert.equal(latest.priorOwnedRounds.length,3);assert.equal(latest.budget.reservedCents+latest.budget.debitedCents,126);
   assert.deepEqual(f.data(),later);
+});
+
+test('ROLLOVER proof uses a matched historical receipt to name the incident market while other exposure stays reserved',async()=>{
+  const Public=require('../extension/public-records.js'),{createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+  const {emptyState}=require('../companion/incident-store.cjs');
+  for(const mode of ['manual','auto'])for(const unresolved of [false,true]){
+    const f=fixture({at:Date.parse('2026-11-29T00:58:00Z')});await f.init({mode});
+    const first=datedTicket(f,'first','NO'),one=await f.store.reserveForCommit(first.review,first.context);
+    assert.ok(f.store.claimPermit(one));f.advance(1);
+    await f.store.recordNativeOutcome(one.attemptId,f.packet(one,'ACKNOWLEDGED',0,1,1,{fee:null}));
+    const row=ticket=>({roundKey:ticket.context.binding.roundKey,...ticket.context.marketWindow});
+    const origin=row(first),connection={connected:true,generation:'fixture',instanceId:'fixture-worker',hardDisconnectSequence:0};
+    const snapshot=ticket=>{const at=iso(f.now()),spot={price:'$101.00',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+      return Public.snapshot(ticket.context.entryMarket.observation,spot,false,'recording',f.now());};
+    const supervisor=createSafetySupervisor({now:f.now,store:{supported:true,load:emptyState,save(){}}});
+    const observed=ticket=>supervisor.observe({connection,snapshot:snapshot(ticket),executionUncertain:true,executionIssueRound:origin.roundKey});
+    const incident=observed(datedTicket(f,'fresh-origin'));assert.ok(incident.incidentId);
+    await f.store.stopRun({runId:'run1'});f.advance(900000);
+    let another;
+    if(unresolved){
+      another=datedTicket(f,'another');another.context.runId='second';
+      await f.store.beginRun({runId:'second',mode,maxSpendCents:100,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'},another.context.entryMarket);
+      const two=await f.store.reserveForCommit(another.review,another.context);assert.ok(f.store.claimPermit(two));f.advance(1);
+      await f.store.recordNativeOutcome(two.attemptId,{kind:'missing'});await f.store.stopRun({runId:'second'});f.advance(900000);
+    }
+    const late=f.packet(one,'FILLED',1,0,2,{kind:'own_order_read',binding:{documentId:'fresh-doc',collectorCommandId:2,generation:2}});
+    late.proof.requestStartedAt=f.now();
+    const reconciled=await f.store.recordNativeOutcome(one.attemptId,late);
+    assert.equal(f.data().ledger.attempts[0].state,'FILLED');assert.equal(reconciled.currentRound.ownOrders.filledEntryQuantity,1);
+    const current=datedTicket(f,'current'),market=current.context.entryMarket,before=f.data(),writes=f.writes.length;
+    assert.equal(observed(current).ratingsOnlyReady,true);
+    const book=await OwnExecution.create(f.options).readBook(market.binding,market);
+    assert.equal(book.state,'ready');assert.equal(book.currentRound.initialBuyBlockedReason,null);
+    assert.equal(book.priorMarketSubmissionHeld,unresolved?true:undefined);
+    assert.equal(book.budget.debitedCents,42);assert.equal(book.budget.reservedCents,unresolved?42:0);
+    const {eventId,instrumentId,symbol}=market.observation.pairs[0].quoteEvidence;
+    const proof={eventId,instrumentId,symbol,incidentId:incident.incidentId,observerGeneration:'fixture',roundKey:market.binding.roundKey,
+      contractFingerprint:market.binding.contractFingerprint,priorOrderMarkets:book.priorOrderMarkets};
+    if(unresolved)assert.equal(supervisor.scopePriorOrderStart({...proof,priorOrderMarkets:[row(another)]},market.observation,true),false);
+    assert.deepEqual(book.priorOrderMarkets,unresolved?[origin,row(another)]:[origin]);
+    assert.equal(supervisor.scopePriorOrderStart(proof,market.observation,true),true);
+    assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
+    assert.equal((await f.store.readBook(market.binding)).priorOrderMarkets,undefined,'unscoped UI book carries no market proof');
+  }
+});
+
+test('historical market identity requires a canonical correlated receipt and never consumes a current-market hold',async()=>{
+  for(const kind of ['PENDING','NO_CLICK']){
+    const f=fixture({at:Date.parse('2026-11-29T00:58:00Z')});await f.init();
+    const old=datedTicket(f,'old'),permit=await f.store.reserveForCommit(old.review,old.context);
+    assert.ok(f.store.claimPermit(permit));f.advance(1);
+    if(kind==='PENDING')await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PENDING',0,1));
+    else{
+      const proof={kind:'affirmed-no-click',clicked:false,dispatched:true,accountScope:'profile1',contractFingerprint:old.context.binding.contractFingerprint,
+        reviewFingerprint:old.review.fingerprint,observedAt:f.now(),receivedAt:f.now()};
+      await f.store.recordNativeOutcome(permit.attemptId,{kind:'no-click',permit,proof});
+    }
+    assert.equal(f.data().ledger.attempts[0].state,kind);
+    const same=datedTicket(f,'same'),current=await f.store.readBook(same.context.binding,same.context.entryMarket);
+    assert.equal(current.priorOrderMarkets,undefined);
+    assert.equal(current.currentRound.initialBuyBlockedReason,kind==='PENDING'?'own_order_pending':null);
+    f.advance(900000);const next=datedTicket(f,'next'),market=next.context.entryMarket;
+    const later=await f.store.readBook(market.binding,market);
+    assert.equal(later.priorMarketSubmissionHeld,undefined);
+    if(kind==='NO_CLICK'){assert.equal(later.priorOrderMarkets,undefined);continue;}
+    assert.deepEqual(later.priorOrderMarkets,[{roundKey:old.context.binding.roundKey,...old.context.marketWindow}]);
+    assert.equal(later.budget.reservedCents,40);assert.equal(later.budget.debitedCents,2);
+    const invalidTerms=f.data();
+    invalidTerms.ledger.attempts[0].contractFingerprint=invalidTerms.contexts[0].attempt.contractFingerprint=
+      invalidTerms.contexts[0].receipt.contractFingerprint='malformed-contract';
+    f.setData(invalidTerms);
+    const malformed=await OwnExecution.create(f.options).readBook(market.binding,market);
+    assert.equal(malformed.priorOrderMarkets,undefined);assert.deepEqual(malformed.budget,later.budget);
+    const wrongReceipt=f.data();wrongReceipt.contexts[0].receipt.brokerOrderId='different-foreign-order';f.setData(wrongReceipt);
+    const foreign=await OwnExecution.create(f.options).readBook(market.binding,market);
+    assert.equal(foreign.reason,'own_ledger_unavailable');assert.equal(foreign.priorOrderMarkets,undefined);
+  }
+});
+
+test('ambiguous known receipts cannot displace the uniquely scoped unresolved market or block an unrelated current one',async()=>{
+  const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
+  for(const unresolved of [false,true]){
+    const f=fixture({at:Date.parse('2026-11-29T00:58:00Z')});await f.init();
+    const first=datedTicket(f,'first'),one=await f.store.reserveForCommit(first.review,first.context);
+    assert.ok(f.store.claimPermit(one));f.advance(1);
+    await f.store.recordNativeOutcome(one.attemptId,f.packet(one,'CANCELED',0,0));
+    const retry=datedTicket(f,'retry'),two=await f.store.reserveForCommit(retry.review,retry.context);
+    assert.ok(f.store.claimPermit(two));f.advance(1);
+    await f.store.recordNativeOutcome(two.attemptId,unresolved?{kind:'missing'}:f.packet(two));
+    const old=f.data(),attempt=old.ledger.attempts[0],context=old.contexts[0],original=JSON.parse(attempt.contractFingerprint);
+    const sourceUrl=attempt.sourceUrl+'-alternate',roundKey=Market.roundKey(context.marketWindow,original.threshold,sourceUrl);
+    const contractFingerprint=Public.contractFingerprint({...original,roundKey,sourceUrl});
+    Object.assign(attempt,{roundKey,sourceUrl,contractFingerprint});
+    context.attempt.contractFingerprint=context.receipt.contractFingerprint=contractFingerprint;
+    f.setData(old);f.advance(900000);const next=datedTicket(f,'next'),market=next.context.entryMarket;
+    const book=await OwnExecution.create(f.options).readBook(market.binding,market);
+    assert.equal(book.state,'ready');assert.equal(book.currentRound.initialBuyBlockedReason,null);
+    assert.deepEqual(book.priorOrderMarkets,unresolved?[{roundKey:retry.context.binding.roundKey,...retry.context.marketWindow}]:undefined);
+    assert.equal(book.priorMarketSubmissionHeld,unresolved?true:undefined);
+    assert.equal(book.budget.reservedCents,unresolved?42:0);assert.equal(book.budget.debitedCents,unresolved?2:44);
+    assert.deepEqual(f.data(),old);
+  }
 });
 
 for(const mode of ['manual','auto'])test('ROLLOVER proof refuses conflicting '+mode+' identities in the same historical window without rewriting history',async()=>{
