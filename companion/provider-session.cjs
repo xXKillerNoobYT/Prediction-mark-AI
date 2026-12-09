@@ -207,7 +207,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const start=Date.parse(prior.start),end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
     const refreshing=intent.sameMarketRefreshStartedAt;
     const inMarket=time>=start&&time<end;
-    const refreshBoundary=refreshing!=null&&refreshing>=start&&refreshing<end
+    const refreshBoundary=refreshing!=null&&refreshing>=end-RATINGS_REFRESH_MS&&refreshing<end
       &&captured<=refreshing&&refreshing-captured<RATINGS_REFRESH_MS;
     const inBoundary=(captured>=end-5000&&captured<end||refreshBoundary)&&time>=end&&time<end+120000;
     if(refreshing!=null&&(time<refreshing||!inBoundary&&time-refreshing>=RATINGS_REFRESH_MS))return null;
