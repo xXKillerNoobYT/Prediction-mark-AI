@@ -25,6 +25,8 @@
     return !Number.isFinite(value)?'reviewed_edge_unverified':value>0?null:'reviewed_edge_not_positive';
   }
   function earlierAppAttempt(book,attempt,now){
+    if(book?.activeRun?.mode==='manual'&&attempt?.historical===true)
+      return unresolvedAppEntry.has(attempt.state)&&attempt.roundKey!==book.currentRound?.roundKey;
     return book?.priorMarketSubmissionHeld===true&&unresolvedAppEntry.has(attempt?.state)
       &&attempt.roundKey!==book.currentRound?.roundKey&&typeof attempt.sourceUrl==='string'
       &&typeof attempt.contractFingerprint==='string'&&typeof attempt.reviewFingerprint==='string'
@@ -106,7 +108,8 @@
       const oldBinding=state.review?.binding;
       const historical=state.kind==='UNKNOWN'&&book?.priorOwnedRounds?.some(row=>earlierAppAttempt(book,row,now())
         &&row.roundKey===oldBinding?.roundKey&&row.sourceUrl===oldBinding.sourceUrl
-        &&row.contractFingerprint===oldBinding.contractFingerprint&&row.reviewFingerprint===state.review.fingerprint);
+        &&row.contractFingerprint===oldBinding.contractFingerprint&&row.reviewFingerprint===state.review.fingerprint
+        &&(row.historical!==true||row.reviewId===state.review.id));
       const priorOwned=p?.action==='BUY'&&p.eligibilityScope==='app-owned-entry'&&book?.state==='ready'
         &&book.currentRound?.roundKey===p.roundKey&&state.review?.eligibilityScope==='app-owned-entry'
         &&oldBinding?.roundKey!==p.roundKey&&!suspended&&(prior||historical);

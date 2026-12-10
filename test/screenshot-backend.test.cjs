@@ -93,12 +93,13 @@ test('image binding requires current exact event, verified terms, fresh spot and
   assert.throws(()=>validateImage(f.image(),f.getContext({}),f.now()));
 });
 
-test('multimodal envelope separates bounded JSON and image while ordinary text request remains unchanged',()=>{
+test('multimodal and text envelopes use the same bounded market projection',()=>{
   const f=fixture(),packet=f.getContext({}),image=validateImage(f.image(),packet,f.now());
   const request=forecastRequest(packet,image);
   assert.equal(request.state.length,2);assert.equal(JSON.parse(request.state[0]).schemaVersion,'btc-context/v1');
   assert.deepEqual(request.state[1],{type:'image_url',image_url:{url:image.dataUrl}});
-  assert.equal(forecastRequest(packet).state,packet);
+  assert.equal(JSON.stringify(forecastRequest(packet).state),request.state[0]);
+  assert.equal(forecastRequest(packet).state.priceHistory,undefined);
   assert.throws(()=>forecastRequest({...packet,tooMuch:'x'.repeat(49152)},image));
 });
 

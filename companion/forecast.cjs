@@ -1,8 +1,9 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
-const {marketFingerprint,quoteStatuses,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
+const {marketFingerprint,quoteStatuses,snapshot,sanitizeObservation,sanitizeSpot,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
+const {fitContextBudget,MAX_CONTEXT_BYTES} = require('./context-budget.cjs');
 
 function parseForecast(data) {
   const decision = parseDecision(data);
@@ -21,14 +22,51 @@ function parseForecast(data) {
     inputTokens:Number.isSafeInteger(data.usage?.input_tokens) ? data.usage.input_tokens : null};
 }
 
-function forecastRequest(packet, image = null) {
-  if (packet.schemaVersion !== 'btc-context/v1' || Buffer.byteLength(JSON.stringify(packet)) > 49152) {
+function publicFields(value, keys) {
+  return value && Object.fromEntries(keys.filter(key=>Object.hasOwn(value,key)).map(key=>[key,value[key]]));
+}
+
+function forecastState(packet) {
+  if (packet?.schemaVersion !== 'btc-context/v1' || !packet.current
+    || Buffer.byteLength(JSON.stringify(packet)) > MAX_CONTEXT_BYTES) {
     throw Error('invalid context');
   }
+  const current=packet.current,math=packet.decisionMath;
+  const observation=current.observation?sanitizeObservation(current.observation):null;
+  const spotContext=sanitizeSpot(current.spotContext);
+  const asOf=Date.parse(packet.asOf);
+  const state={
+    schemaVersion:packet.schemaVersion,asOf:packet.asOf,
+    current:{
+      ...publicFields(current,['status','usable','liveUsable','liveMissing','missing','liveQuoteFreshnessMs','selectedSide','units']),
+      observation,spotContext,
+      quoteStatus:snapshot(observation,spotContext,false,'unknown',asOf).quoteStatus,
+      ...(current.liveQuoteStatus?{liveQuoteStatus:quoteStatuses(observation,asOf,5000)}:{}),
+      derivedQuoteEstimates:current.derivedQuoteEstimates?.map(value=>publicFields(value,['side','bidCents','askCents',
+        'estimated','executable','liquidity','sourceSide','sourceObservedAt','sourceProvenance','method','meaning'])),
+    },
+    // Decision math contains computed statistics and hypothetical scenarios, with no source rows.
+    ...(math?{decisionMath:{
+      ...publicFields(math,['schemaVersion','roundKey','asOf','units','round','probability','costs','sides','comparison',
+        'skippedWindowProjection','limitations']),
+      movement:publicFields(math.movement,['status','coverage','volatility','speed','currentBand','remainingTimeBins']),
+    }}:{}),
+    candidateFacts:publicFields(packet.candidateFacts,['asOf','secondsToCutoff','contextRelation','movementStatus','coveredSeconds',
+      'conditionalContextProxy','settlementProbability','fillProbability','profitabilityVerified']),
+    planningCostBasis:publicFields(packet.planningCostBasis,['declaredSettlementFeeCents','effectiveSettlementFeeCents',
+      'minimumExitReserveCents','basis','actualFeeStatus']),
+    screenshot:packet.screenshot?.metadata?publicFields(packet.screenshot,
+      ['optedIn','available','reason','metadata','scope','researchOnly']):undefined,
+  };
+  return fitContextBudget({...state,packetBudget:{maxBytes:MAX_CONTEXT_BYTES,serializedBytes:0}});
+}
+
+function forecastRequest(packet, image = null) {
+  const state=forecastState(packet);
   if (image) validatePng(image.dataUrl);
   const request = {
     model:'~typesafe/jev-latest', state:image
-      ? [JSON.stringify(packet), {type:'image_url',image_url:{url:image.dataUrl}}] : packet,
+      ? [JSON.stringify(state), {type:'image_url',image_url:{url:image.dataUrl}}] : state,
     questions:{
       settlement_yes:{type:'noul',
         instructions:'Estimate whether this exact current contract will settle YES at its cutoff, using only this as-of packet. This is an uncalibrated experimental outcome forecast, not certainty.',
@@ -46,7 +84,7 @@ function forecastRequest(packet, image = null) {
   request.questions.action.instructions+=' YES or NO identifies a supported hypothetical entry or additional-exposure scenario. WAIT means this recommendation does not support either scenario. These labels are analytical outputs, not execution permissions. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
   request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Jev development and operating expense does not lower trading strength; trading-fee and settlement uncertainty still matter. Never raise a score to meet an opportunity quota.';
   for (const question of Object.values(request.questions)) question.instructions="Use the supplied numerical facts and scenario math to return research recommendations, strategic strength and uncertainty. Your outputs are advisory: they do not decide whether a transaction occurs, authorize transactions or place orders. A separate application controls any subsequent action. "+question.instructions;
-  if (Buffer.byteLength(JSON.stringify(request)) > MAX_IMAGE_BODY + 49152) throw Error('request budget exceeded');
+  if (Buffer.byteLength(JSON.stringify(request)) > MAX_IMAGE_BODY + MAX_CONTEXT_BYTES) throw Error('request budget exceeded');
   return request;
 }
 
@@ -173,4 +211,4 @@ function fingerprint(packet) {
   const o = packet.current.observation;
   return marketFingerprint(o, packet.current.spotContext);
 }
-module.exports = {parseForecast, forecastRequest, requestForecast, recommendation, fingerprint,ForecastFailure};
+module.exports = {parseForecast, forecastState, forecastRequest, requestForecast, recommendation, fingerprint,ForecastFailure};

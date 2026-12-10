@@ -8,6 +8,7 @@
   "host_permissions": ["https://robinhood.com/*", "http://127.0.0.1:8765/*"],
   "background": {"service_worker": "background.js"},
   "content_scripts": [
+    {"matches": ["https://robinhood.com/account/history*"], "js": ["predict-history.js"]},
     {"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*"], "js": ["public-quote-main.js"], "run_at":"document_start", "world":"MAIN"},
     {"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*"], "js": ["public-quote-feed.js"], "run_at":"document_start", "world":"ISOLATED"},
     {"matches": ["https://robinhood.com/prediction-markets*", "https://robinhood.com/events/*", "https://robinhood.com/crypto/BTC*"], "js": ["market.js", "public-records.js", "estimate.js", "collector-policy.js", "acquisition.js", "capture-region.js", "order-sizing.js", "auto-policy.js", "ticket.js", "live-sync.js", "order-controller.js", "content.js"]}

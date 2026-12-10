@@ -704,3 +704,63 @@ for(const mode of ['manual','auto'])test('ROLLOVER proof refuses conflicting '+m
   assert.equal(book.currentRound.initialBuyBlockedReason,'own_contract_conflict');assert.equal(book.priorOwnedRounds.length,2);
   assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
 });
+test('Predict history waits through three windows and journals only verified late updates once',async()=>{
+  for(const path of [
+    [['FILLED',1,0,2],['SETTLED',1,0,2]],
+    [['CANCELED',0,0,0]],
+    [['REJECTED',0,0,0]]
+  ]){
+    const f=fixture();await f.init({cap:100});
+    const {review,context}=f.offer();
+    const permit=await f.store.reserveForCommit(review,context);
+    assert.equal(f.store.claimPermit(permit),permit);
+    f.advance(1);await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'ACKNOWLEDGED',0,1,1,{fee:null}));
+    const initial=f.data(),sourceAt=f.now();
+    const read=(rows,opts={})=>f.store.reconcilePredictHistory({
+      rows,binding:{documentId:'history-doc',collectorCommandId:0,generation:1},requestId:'history-request',
+      requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true,...opts});
+    for(let quarter=1;quarter<=3;quarter++){
+      f.advance(900000);
+      const before=f.writes.length;
+      assert.equal(await read([]),0);
+      assert.equal(f.writes.length,before);
+      assert.equal((await f.store.readBook()).budget.availableDeclaredCents,58);
+      assert.deepEqual(f.data(),initial);
+    }
+    for(const [status,filledQuantity,remainingQuantity,feeCents] of path){
+      const row={brokerOrderId:'order'+permit.attemptId,sourceUrl:context.binding.sourceUrl,side:review.side,
+        quantity:review.quantity,limitCents:review.limitCents,status,filledQuantity,remainingQuantity,feeCents,feeUnit:'cents',sourceUpdatedAt:f.now()-1};
+      const before=f.data(),writes=f.writes.length;
+      for(const rows of [[{...row,sourceUrl:'https://robinhood.com/events/unrelated'}],[row,row],
+        [{...row,sourceUpdatedAt:sourceAt-1}],[{...row,brokerOrderId:'unrelated-order'}]]){
+        assert.equal(await read(rows),0);
+        assert.deepEqual(f.data(),before);
+      }
+      assert.equal(await read([row],{isCurrent:()=>false}),null);
+      assert.equal(await read([row]),1);
+      assert.equal(f.data().ledger.attempts[0].state,status);
+      assert.equal(f.data().ledger.revision,before.ledger.revision+1);
+      assert.equal(f.writes.length,writes+1);
+      assert.deepEqual(f.data().contexts[0].attempt,initial.contexts[0].attempt);
+      f.advance(1);
+      assert.equal(await read([row]),0);
+      assert.equal(f.writes.length,writes+1);
+    }
+    const status=path.at(-1)[0],budget=(await f.store.readBook()).budget;
+    assert.equal(budget.availableDeclaredCents,status==='SETTLED'?58:100);
+  }
+});
+
+test('Predict history cannot invent a first receipt for an unattributed attempt',async()=>{
+  const f=fixture();await f.init();const {review,context}=f.offer();
+  const permit=await f.store.reserveForCommit(review,context);
+  await f.store.recordNativeOutcome(permit.attemptId,{kind:'unknown'});
+  f.advance(2700000);
+  const row={brokerOrderId:'same-visible-order',sourceUrl:context.binding.sourceUrl,side:review.side,quantity:1,
+    limitCents:40,status:'FILLED',filledQuantity:1,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:f.now()-1};
+  const before=f.data();
+  assert.equal(await f.store.reconcilePredictHistory({rows:[row],binding:{documentId:'history-doc',collectorCommandId:0,generation:0},
+    requestId:'history-request',requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true}),0);
+  assert.deepEqual(f.data(),before);
+  assert.equal((await f.store.readBook()).budget.reservedCents,42);
+});
