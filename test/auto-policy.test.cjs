@@ -23,12 +23,18 @@ test('public scenarios share live price math without manufacturing private order
   for(const side of ['YES','NO'])for(const key of ['id','limits','strength','scenarioEdgeCents','quantity','probability','publicInputsReady'])assert.deepEqual(live.sides[side][0][key],publicModel.sides[side][0][key]);
   assert.equal(A.select(publicModel.sides.YES,{minRating:7},T).action,'BUY');
   assert.equal(publicModel.sides.YES[0].eligibilityScope,'public-scenario');
-  assert.equal(publicModel.sides.YES[0].limits.recommendedCents<publicModel.sides.YES[0].askCents,true,'candidate limit may rest; no fill is asserted');
+  assert.equal(publicModel.sides.YES[0].limits.recommendedCents,publicModel.sides.YES[0].askCents,'ask is the limit; no fill is asserted');
   const unknown=Live.build({...f,collectorCommandId:1,tabId:1,entry:{state:'none',hold:false}},T);
   assert.equal(unknown.sides.YES[0].eligible,false);assert.ok(unknown.sides.YES[0].reasons.includes('position_state_unknown'));
   assert.equal('privateContext' in publicModel,false);assert.equal('filled' in publicModel.sides.YES[0],false);
 });
 
+test('reviewed fee break-even is exactly zero for either action and a decimal side probability',()=>{
+  assert.equal(A.marginalValue({action:'BUY',probability:.07,priceCents:5,quantity:1,feesCents:2}),0);
+  assert.equal(A.marginalValue({action:'CLOSE',probability:.07,priceCents:9,quantity:1,feesCents:2}),0);
+  const f=fixture();f.forecast.probabilityYes=.42;const no=A.buildScenarios(f,T).sides.NO[0];assert.equal(no.probability,.58);
+  assert.equal(A.marginalValue({action:'BUY',probability:no.probability,priceCents:54,quantity:1,feesCents:4}),0);
+});
 test('current positive exit value is selectable independently of Jev entry confidence',()=>{
   for(const strength of [4,10]){
     const f=fixture();Object.assign(f.forecast,{strength,probabilityYes:.3});
@@ -53,10 +59,10 @@ test('entry EV and positive after-trading-fee value govern entries independently
   f.forecast.strength=7;f.forecast.probabilityYes=.64;const unprofitable=A.buildScenarios(f,T).sides.YES[0];
   assert.equal(unprofitable.entryTradingNetCents,0);assert.equal(A.select([unprofitable],{minRating:7},T),null);
 });
-test('entry defaults to a bid limit across a wide spread without assuming a fill',()=>{
+test('entry uses the executable ask limit across a wide spread without assuming a fill',()=>{
   const f=fixture();f.observation.pairs[0].bid=40;f.observation.pairs[0].ask=60;
   const p=A.buildScenarios(f,T).sides.YES[0];
-  assert.equal(p.bidCents,40);assert.equal(p.askCents,60);assert.equal(p.limits.recommendedCents,40);
+  assert.equal(p.bidCents,40);assert.equal(p.askCents,60);assert.equal(p.limits.recommendedCents,60);
   assert.equal(p.entryPlanningNetCents,14,'eligibility remains conservative at the ask including fees and running costs');
   assert.equal('filled' in p,false);
 });
@@ -83,9 +89,9 @@ test('positive trading edge survives high or unknown Jev expense while all-in re
 test('actual reviewed trade fees can veto positive hypothetical entry and unknown fees never become zero',()=>{
   const f=fixture(),base=A.buildScenarios(f,T).sides.YES[0];
   const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
-  const privateContext={observedAt:iso(T),binding:{side:'YES',mode:'BUY'},position:{state:'none'},orders,
+  const privateContext={observedAt:iso(T),binding:{side:'YES',mode:'BUY',roundKey:f.observation.roundKey,contractFingerprint:P.contractFingerprint(f.observation),sourceUrl:f.observation.sourceUrl,collectorCommandId:1},position:{state:'none'},orders,
     ticket:{verified:true,quantity:1,limitCents:base.limits.recommendedCents,feesCents:100}};
-  const p=Live.build({...f,privateContext,entry:{state:'none',hold:false}},T).sides.YES[0];
+  const p=Live.build({...f,privateContext,collectorCommandId:1,entry:{state:'none',hold:false}},T).sides.YES[0];
   assert.ok(p.reviewedTradingNetCents<0);assert.equal(A.publicEligible(p,{minRating:7},T),false);
   for(const fee of [null,undefined,NaN,-1])assert.equal(A.marginalValue({action:'BUY',quantity:1,priceCents:60,probability:.8,feesCents:fee}),null);
 });
@@ -174,7 +180,7 @@ test('VR2 independent entry EV gates ignore advisory strength and valid model di
   }
 });
 test('VR2 entry EV thresholds stay conservative and invalid protocol never gains authority',()=>{
-  for(const [ev,score]of [[-1,5],[0,6],[2.999,6],[3,7],[6,8],[9,9],[12,10]]){
+  for(const [ev,score]of [[-1,4],[0,5],[2.999,6],[3,7],[6,8],[9,9],[12,10]]){
     const f=fixture();f.forecast.probabilityYes=.8;f.observation.pairs[0].ask=76-ev;
     const p=A.buildScenarios(f,T).sides.YES[0];assert.equal(p.strength,score,String(ev));assert.equal(!!A.select([p],{minRating:7},T),ev>=3,String(ev));
   }
@@ -190,8 +196,42 @@ test('VR2 R2 exact decimal EV bands are symmetric and never round a below-bounda
     Object.assign(f.observation.pairs.find(p=>p.side===side),{bid:50,ask:51});const p=A.buildScenarios(f,T).sides[side][0];
     assert.equal(p.strength,score,side+' '+yesProbability);assert.equal(p.entryTradingNetCents,score===6&&side==='YES'?2.99999999999998:net);assert.equal(A.publicEligible(p,{minRating:7},T),score>=7);
   }
-  for(const [ask,fee,net,score]of [[51.5,2,3,7],[51,2.5,3,7],[51,2.500000000000001,2.999999999999999,6]]){
+  for(const [ask,fee,net,score]of [[51.5,2,2.5,6],[51,2.5,3,7],[51,2.500000000000001,2.999999999999999,6]]){
     const f=fixture();f.forecast.probabilityYes=.585;f.settlementFeeCents=fee;Object.assign(f.observation.pairs[0],{bid:50,ask});
     const p=A.buildScenarios(f,T).sides.YES[0];assert.equal(p.askCents,ask);assert.equal(p.strength,score);assert.equal(p.entryTradingNetCents,net);
   }
+});
+
+test('both entry triggers use one exact side decision and respect marketable whole-cent limits',()=>{
+  for(const side of ['YES','NO']){
+    const f=fixture(),q=f.observation.pairs.find(pair=>pair.side===side);
+    Object.assign(q,{bid:11,ask:35.2}); f.forecast.probabilityYes=side==='YES'?.49:.51;
+    const binding={roundKey:f.observation.roundKey,sourceUrl:f.observation.sourceUrl,collectorCommandId:1,contractFingerprint:P.contractFingerprint(f.observation)};
+    const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
+    const privateContext={observedAt:iso(T),binding,position:{state:'none'},orders};
+    const args={...f,privateContext,collectorCommandId:1,tabId:1,entry:{state:'none',hold:false}};
+    const make=threshold=>Live.build({...args,threshold},T).sides[side][0];
+    const p=make(10),manual=Live.entryDecision(p,7,T),auto=Live.entryDecision(p,9,T);
+    assert.deepEqual(manual,auto);
+    assert.equal(manual.side,side);assert.equal(manual.score,9);assert.equal(manual.limitCents,36);
+    assert.equal(manual.baseEligible,true);assert.equal(manual.eligible,true);assert.equal(manual.blocker,null);
+    assert.equal(manual.quantity,1);assert.equal(manual.roundKey,binding.roundKey);assert.equal(manual.contractFingerprint,binding.contractFingerprint);
+    assert.equal(manual.expiresAt,f.forecast.expiresAt);assert.equal(p.entryTradingNetCents,9);
+    assert.equal(Live.entryDecision(make(7),10,T).baseEligible,true);assert.equal(Live.entryDecision(make(7),10,T).blocker,'strength_below_entry_threshold');
+    assert.equal(Live.entryDecision(p,7,T+5000).eligible,false);
+    const late=Live.build({...args,privateContext:{...privateContext,observedAt:iso(T-5000)}},T).sides[side][0];
+    assert.equal(Live.entryDecision(late,7,T).baseEligible,false);
+    const advisory=Live.ratings(args,T).sides[side][0];assert.equal(Live.entryDecision(advisory,1,T).baseEligible,false);
+    const publicOnly=A.buildScenarios(f,T).sides[side][0];assert.equal(Live.entryDecision(publicOnly,1,T).eligible,false);
+  }
+});
+test('entry decisions retain fee and book vetoes even at the lowest configured threshold',()=>{
+  const f=fixture(),binding={side:'YES',mode:'BUY',roundKey:f.observation.roundKey,sourceUrl:f.observation.sourceUrl,collectorCommandId:1,contractFingerprint:P.contractFingerprint(f.observation)};
+  const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
+  const privateContext={binding,observedAt:iso(T),position:{state:'none'},orders,ticket:{verified:true,quantity:1,limitCents:60,feesCents:18}};
+  const args={...f,privateContext,collectorCommandId:1,tabId:1,entry:{state:'none',hold:false}};
+  const p=Live.build(args,T).sides.YES[0];assert.equal(p.eligible,false);assert.equal(p.reviewedTradingNetCents,0);
+  assert.equal(Live.entryDecision(p,1,T).blocker,'reviewed_edge_not_positive');
+  const stale=Live.build({...args,privateContext:{...privateContext,observedAt:iso(T-5000)}},T).sides.YES[0];
+  assert.equal(stale.feeCents,null);assert.equal(Live.entryDecision(stale,1,T).eligible,false);
 });

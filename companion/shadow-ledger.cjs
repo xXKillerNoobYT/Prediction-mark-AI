@@ -29,7 +29,7 @@ function policy(costs={},estimate=null,id=Auto.POLICY){
     settlementFeeCents:cost(costs?.settlementFeeCents),runningCostEstimate};
 }
 function cleanPolicy(value){
-  if(!['price-aware-action-v1','ev-entry-action-v2'].includes(value?.id)||value.version!==1||value.minRating!==7||value.quantity!==1||value.entryFeeCents!==2||value.exitFeeCents!==2)return null;
+  if(!['price-aware-action-v1','ev-entry-action-v2','ev-entry-action-v3'].includes(value?.id)||value.version!==1||value.minRating!==7||value.quantity!==1||value.entryFeeCents!==2||value.exitFeeCents!==2)return null;
   return policy(value,value.runningCostEstimate,value.id);
 }
 function cleanCoverage(value,start,end){
@@ -240,6 +240,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
       if(!order||order.fill)return;
       const q=quotes[order.side],value=order.action==='BUY'?q?.ask:q?.bid,source=Date.parse(q?.observedAt);
       if((order.action==='BUY'?q?.askStatus:q?.bidStatus)!=='fresh'||!Number.isFinite(value)||source<Date.parse(order.quoteSourceAt)||source>Date.parse(observation.observedAt)
+        ||order.action==='BUY'&&(at<=Date.parse(order.preparedAt)||source<=Date.parse(order.quoteSourceAt))
         ||at>Date.parse(order.preparedAt)&&source<=Date.parse(order.quoteSourceAt)
         ||at-source>=5000||order.action==='BUY'&&value>order.limitCents||order.action==='CLOSE'&&value<order.limitCents)return;
       order.fill={at:stamp(at),sourceAt:stamp(source),quoteCents:value,priceCents:order.limitCents,quantity:1,
@@ -268,7 +269,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     const values=ended.map(r=>economics(r,at)),sum=key=>values.length&&values.every(v=>v[key]!==null)?values.reduce((n,v)=>n+v[key],0):null;
     return {version:1,mode:'shadow',status:error?'blocked':closed?'closed':!cohort?'waiting':cohort.deadline&&at>=Date.parse(cohort.deadline)?'completed':'recording',
       reason:error||(!cohort?'waiting_for_running_session':null),asOf:Number.isFinite(at)?stamp(at):null,policy:current.at(-1)?.policy||ended.at(-1)?.policy||cohort?.policy||policy(),
-      assumptions:['Hypothetical reference policy, not actual holdings, orders or fills','One entry per round; passive limit fills require a later observed quote crossing',
+      assumptions:['Hypothetical reference policy, not actual holdings, orders or fills','One entry per round; modeled entry fills require a later fresh ask within the limit; queue and depth unknown',
         'Each quarter freezes its prior-three-round average or the declared 2 cent baseline; skipped, unfilled and paused quarters are charged once; actual provider charges are separate',
         'No queue priority, depth, guaranteed execution or exact armed-session parity'],
       metrics:{netAfterAllCostsCents:sum('netAfterAllCostsCents'),grossPnlCents:sum('grossPnlCents'),feesCents:sum('feesCents'),runningCostCents:sum('runningCostCents'),

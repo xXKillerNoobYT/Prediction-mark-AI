@@ -70,7 +70,7 @@ test('entry scores show independent current-ask EV while Jev strength remains in
   assert.equal(p.sides.YES[0].strength,10);assert.equal(p.sides.NO[0].strength,1);
   assert.equal(p.sides.YES[0].eligible,true);assert.equal(p.sides.NO[0].eligible,false);
   assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
-  assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'ev-entry-action-v2');
+  assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'ev-entry-action-v3');
 });
 test('valid model advice does not veto entries while unknown protocol blocks entries and preserves close',()=>{
   for(const action of ['WAIT',undefined,'NO']){
