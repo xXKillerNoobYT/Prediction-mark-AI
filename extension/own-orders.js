@@ -243,6 +243,12 @@
   function decreaseCap(s,e){checked(s,e);if(!integer(e.declaredCapCents,1,MAX_CENTS)||e.declaredCapCents>s.declaredCapCents)fail('cap_increase_forbidden');
     if(e.declaredCapCents<liability(s.attempts))fail('cap_below_liability');if(e.declaredCapCents===s.declaredCapCents)return s;
     return changed(s,e,next=>{next.declaredCapCents=e.declaredCapCents;});}
-  const api={initialize,restore,validate,beginRun,stopRun,entryAdmission,reserveAttempt,markDispatched,markUnknown,applyNoClick,applyOwnedReceipt,decreaseCap,summarize,entrySummary,currentEntryMarket,MAX_ATTEMPTS};
+  function updateDeclaredCap(s,e){
+    checked(s,e);
+    if(!integer(e.declaredCapCents,1,MAX_CENTS))fail('working_budget_amount_invalid');
+    if(e.declaredCapCents===s.declaredCapCents)return s;
+    return changed(s,e,next=>{next.declaredCapCents=e.declaredCapCents;});
+  }
+  const api={initialize,restore,validate,beginRun,stopRun,entryAdmission,reserveAttempt,markDispatched,markUnknown,applyNoClick,applyOwnedReceipt,decreaseCap,updateDeclaredCap,summarize,entrySummary,currentEntryMarket,MAX_ATTEMPTS};
   if(typeof module!=='undefined')module.exports=api;root.OwnOrders=api;
 })(globalThis);

@@ -1515,3 +1515,67 @@ test('Predict history panel reads the open authorized tab and reconciles the exa
   assert.equal(f.clicks(),1,'only the explicit synthetic commit reached the order adapter');
   await assert.rejects(f.call({type:'OWN_HISTORY_READ'},{id:'fixture',url:historyUrl}),/unsupported handler|handler timeout/);
 });
+
+test('working budget edit requires an existing stopped pool and persists across worker restart',async()=>{
+  const change=declaredCapCents=>({type:'OWN_POOL_UPDATE',declaredCapCents});
+  const f=fixture();
+  assert.equal((await f.call(change(200))).reason,'declared_pool_required');
+  await f.ready();
+  const before=structuredClone(f.state.appOwnedEntryJournal);
+  assert.equal((await f.call(change(200))).reason,'working_budget_not_stopped');
+  assert.deepEqual(f.state.appOwnedEntryJournal,before);
+  await f.call({type:'WORKFLOW_STOP'});
+  for(let i=0;i<20&&f.state.appOwnedEntryJournal.ledger.runs[0].closedAt===null;i++)await new Promise(setImmediate);
+  const stopped=structuredClone(f.state.appOwnedEntryJournal);
+  assert.notEqual(stopped.ledger.runs[0].closedAt,null);
+  f.events.length=0;
+  const saved=await f.call(change(250));
+  assert.equal(saved.saved,true);
+  assert.equal(saved.book.budget.declaredCapCents,250);
+  const {ledger,contexts}=f.state.appOwnedEntryJournal;
+  assert.deepEqual({...ledger,declaredCapCents:stopped.ledger.declaredCapCents,revision:stopped.ledger.revision,updatedAt:stopped.ledger.updatedAt},stopped.ledger);
+  assert.deepEqual(contexts,stopped.contexts);
+  assert.deepEqual(f.events,[]);
+  assert.equal(f.clicks(),0);
+  const restarted=fixture({initialState:f.state});
+  assert.equal((await restarted.call({type:'OWN_POOL_STATUS'})).budget.declaredCapCents,250);
+});
+
+test('working budget serializes with Start and preserves the old cap on storage failure',async()=>{
+  let entered,release;
+  const writing=new Promise(resolve=>{entered=resolve;}),blocked=new Promise(resolve=>{release=resolve;});
+  const f=fixture({async beforeWrite(count){if(count===2){entered();await blocked;}}});
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const pending=f.call({type:'OWN_POOL_UPDATE',declaredCapCents:200});
+  await Promise.race([writing,pending.then(()=>{throw Error('save did not reach storage');})]);
+  try{
+    const starting=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits});
+    assert.equal(starting.reason,'working_budget_save_pending');
+  }finally{release();}
+  assert.equal((await pending).saved,true);
+  const failing=fixture({async beforeWrite(count){if(count===2)throw Error('synthetic cap save storage failure');}});
+  await failing.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const failed=await failing.call({type:'OWN_POOL_UPDATE',declaredCapCents:200});
+  assert.equal(failed.saved,false);
+  assert.equal(failed.reason,'own_ledger_unavailable');
+  assert.equal(failing.state.appOwnedEntryJournal.ledger.declaredCapCents,500);
+  assert.equal(failing.clicks(),0);
+});
+
+test('working budget refuses an in-flight submission even after Stop starts',async()=>{
+  let sent,release;
+  const submitted=new Promise(resolve=>{sent=resolve;}),nativeReply=new Promise(resolve=>{release=resolve;});
+  const f=fixture({afterMockNativeClick:async()=>{sent();await nativeReply;}});
+  await f.ready();
+  const id=await f.prepare();
+  const pending=f.call({type:'privateTicket',event:'COMMIT',reviewId:id});
+  await Promise.race([submitted,pending.then(()=>{throw Error('submission did not reach adapter');})]);
+  try{
+    await f.call({type:'WORKFLOW_STOP'});
+    const saved=await f.call({type:'OWN_POOL_UPDATE',declaredCapCents:400});
+    assert.equal(saved.saved,false);
+    assert.equal(saved.reason,'working_budget_not_stopped');
+    assert.equal(f.state.appOwnedEntryJournal.ledger.declaredCapCents,500);
+  }finally{release();await pending;}
+  assert.equal(f.clicks(),1);
+});

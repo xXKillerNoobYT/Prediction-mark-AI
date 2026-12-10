@@ -129,6 +129,16 @@
       const ledger=core.initialize({ledgerId:input.ledgerId,accountScope:input.accountScope,declaredCapCents:input.declaredCapCents,at:now()});
       const saved=await persist(null,{schema:SCHEMA,ledger,contexts:[]});if(token!==epoch||!legacyClear())fail('execution_revoked');return book(saved,null);
     });}
+    function updateDeclaredPoolCap(declaredCapCents,stoppedState){
+      return enqueue(async()=>{
+        const previous=await load(),state=stoppedState();
+        if(!['stopped','completed'].includes(state)
+          ||state==='stopped'&&previous.ledger.runs.some(run=>run.closedAt===null))fail('working_budget_not_stopped');
+        const ledger=core.updateDeclaredCap(previous.ledger,{declaredCapCents,expectedRevision:previous.ledger.revision,at:now()});
+        const saved=ledger===previous.ledger?previous:await persist(previous,{...previous,ledger});
+        return book(saved,null);
+      });
+    }
     function beginRun(input,entryMarket){
       input=copy(input);const market=entryMarket?freeze({...copy(entryMarket),mode:entryMarket.mode===input.mode?input.mode:null}):null;
       return enqueue(async()=>{
@@ -260,7 +270,7 @@
     }
     const heldManualRunForMarket=market=>heldRunForMarket(market,'manual');
     const heldAutoRunForMarket=marker=>heldRunForMarket(marker,'auto');
-    return {enrollDeclaredPool,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,revoke};
+    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,revoke};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);
