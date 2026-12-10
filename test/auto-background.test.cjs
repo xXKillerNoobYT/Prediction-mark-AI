@@ -17,7 +17,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   if(coldStart)Object.assign(state,{enabled:false,eventTabId:null,spotTabId:null,collectorReadyCommandId:null,observationBinding:null});
   const account={binding,observedAt:iso(T),position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,
     pendingCloseQuantity:0,filledEntryQuantity:0,filledCloseQuantity:0}};
-  const p={...binding,id:'decision',action:'BUY',side:'YES',eligible:true,publicInputsReady:true,entryTradingNetCents:36,entryPlanningNetCents:34,quantity:1,limits:{recommendedCents:40},probability:.8,
+  const p={...binding,id:'decision',action:'BUY',side:'YES',eligibilityScope:'verified-private-context',validFrom:T,eligible:true,publicInputsReady:true,entryTradingNetCents:36,entryPlanningNetCents:34,quantity:1,limits:{recommendedCents:40},probability:.8,
     strength:8,scenarioEdgeCents:38,inputFingerprint:'input',inputAsOf:iso(T),expiresAt:iso(T+15000)};
   const provider={configured:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy',observerInstanceId:'worker-1'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
     deadline:iso(T+3540000),limit:4,elapsedWindows:1}};
@@ -67,7 +67,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
-    Proposals:{appContext:Proposals.appContext,build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,eligible:input.entry?.hold===false}],NO:[]}})},
+    Proposals:{appContext:Proposals.appContext,build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,validUntil:p.validUntil??Date.parse(p.expiresAt),eligible:input.entry?.hold===false}],NO:[]}})},
     fetch:async(url,options)=>{
       if(workflowFetch){const intercepted=await workflowFetch(url,options);if(intercepted!==undefined)return intercepted;}
       if(url.endsWith('/public-settlement')){const body=JSON.parse(options.body);proofRequests.push(body);return new Response(JSON.stringify(await proofReply(body)));}
@@ -766,7 +766,8 @@ test('a confirmed owned prior fill allows current Auto evaluation while settleme
     assert.equal(book.state,scenario==='unknown fees'?'blocked':'ready',scenario);
     assert.equal(book.readTargets[0].lastReceipt.status,'FILLED',scenario);
     r.executionBook(book);
-    const owned=scenario==='owned fill'||scenario==='retained owned fill';
+    // All four cases have a verified old contract and funded current book, regardless of who filled the old ticket.
+    const owned=['owned fill','retained owned fill','foreign order','covered quantity mismatch'].includes(scenario);
     if(owned){
       const forecast=r.provider.lastForecast;
       r.provider.lastForecast=null;
