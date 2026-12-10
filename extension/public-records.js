@@ -267,7 +267,8 @@ function sanitizeRolloverMarkers(value) {
     ?Object.fromEntries(keys.map(key=>[key,value[key]])):null;
 }
 
-const manualUiBlockers=new Set(['unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
+const manualUiBlockers=new Set(['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid',
+  'own_quarter_identity_changed','current_entry_already_attempted','unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
   'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',
   'manual_run_unknown','manual_run_stopped','manual_run_paused','manual_run_starting','manual_run_completed',
   'not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete','pending_next_cycle','user_stopped',
