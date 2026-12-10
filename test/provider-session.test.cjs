@@ -1426,3 +1426,29 @@ test('ENTRY unlimited promotion preserves the exact null deadline without invent
     }finally{f.provider.stop();}
   }
 });
+
+test('first retained expired label waits without spending and recovers the exact fresh successor',async()=>{
+  const end=Date.parse('2026-11-15T00:00:00Z');
+  for(const fault of ['none','changed instrument','unknown original','hard disconnect','expired wait','Stop']){
+    let unpaired=false;
+    const f=ratingsEntryFixture(3,{withExchangeIdentity:fault!=='unknown original',mutateSnapshot:s=>!unpaired?s:{...s,acquisition:null,liveUsable:false,
+      ...(fault==='changed instrument'?{exchangeContractId:'33333333-3333-4333-8333-333333333333'}:{})}});
+    try{
+      f.at(end-500,1);const original=f.provider.status().analysisSession;
+      if(fault==='hard disconnect')f.connection.hardDisconnectSequence=1;
+      f.at(end+1000,1);unpaired=true;const pending=f.provider.status();
+      const scoped=['none','expired wait','Stop'].includes(fault);
+      assert.equal(pending.running,scoped,fault);
+      assert.equal(pending.lastForecast,null);assert.equal(f.calls(),0);
+      if(scoped)assert.equal(pending.state,'waiting_for_current_data');
+      if(fault==='Stop')f.provider.control({action:'stop',commandId:3});
+      f.at(end+(fault==='expired wait'?120000:40000),2);unpaired=false;const next=f.provider.status();
+      assert.equal(next.running,fault==='none',fault);
+      assert.equal(next.analysisSession.anchorStart,original.anchorStart);assert.equal(next.analysisSession.deadline,original.deadline);
+      if(fault==='none'){assert.equal(next.purpose,'ratings_only');assert.equal(next.analysisSession.elapsedWindows,2);
+        assert.equal((await f.provider.tick()).status,'forecast_recorded');assert.equal(f.calls(),1);}
+      else assert.equal((await f.provider.tick()).status,'not_started');
+      assert.equal(f.scopes(),0);
+    }finally{f.provider.stop();}
+  }
+});

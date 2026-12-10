@@ -1,7 +1,7 @@
 'use strict';
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
-const {sanitizePauseRoute,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeRolloverMarkers}=require('../extension/public-records.js');
+const {sanitizePauseRoute,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers}=require('../extension/public-records.js');
 
 function workflowDiagnostic(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
@@ -19,6 +19,8 @@ function workflowDiagnostic(value){
   const diagnostic=Object.fromEntries(['operation','sequence','stage','code','elapsedMs','providerStop','nativePause','pauseElapsedMs','clock'].map(key=>[key,value[key]]));
   const route=sanitizePauseRoute(value.pauseRoute);
   if(route)diagnostic.pauseRoute=route;
+  const transition=sanitizeTransitionReason(value.transitionReason);
+  if(transition)diagnostic.transitionReason=transition;
   const refusal=sanitizePromotionRefusal(value.entryRefusal);
   if(value.operation==='stop'&&refusal)diagnostic.entryRefusal=refusal;
   return diagnostic;

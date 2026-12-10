@@ -235,6 +235,10 @@ const promotionRefusals=new Set(['promotion_superseded','promotion_inactive','pr
   'promotion_session_mismatch','promotion_market_unverified','promotion_context_unavailable','promotion_proof_mismatch',
   'promotion_scope_refused','promotion_confirmation_failed','promotion_scope_incident','promotion_scope_capture',
   'promotion_scope_market','promotion_scope_history','promotion_scope_persistence']);
+const transitionReasons=new Set(['observer_replaced','observer_generation_changed','provider_purpose_changed','incident_changed',
+  'ratings_binding_unverified','ratings_inputs_unavailable','countdown_anchor_changed','countdown_deadline_changed','countdown_limit_changed',
+  'countdown_phase_changed','successor_contract_unverified','provider_transition_unverified','provider_status_timeout']);
+const sanitizeTransitionReason=value=>transitionReasons.has(value)?value:null;
 const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
   'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
@@ -537,7 +541,7 @@ function matchesPublicFeedResume(safety,proof){
     &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

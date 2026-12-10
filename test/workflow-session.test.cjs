@@ -1071,3 +1071,40 @@ test('native Stop reconciliation preserves user Stop, cycle reservations and com
     f.provider.running=true;assert.equal((await f.flow.refresh()).state,result.state);
   }
 });
+
+test('session changes keep the first bounded diagnosis after the native Stop acknowledgment',async()=>{
+  for(const [field,value,cause] of [
+    ['observerInstanceId','other','observer_replaced'],['anchorStart',iso(BASE-960000),'countdown_anchor_changed'],
+    ['phase','idle','countdown_phase_changed'],['limit',4,'countdown_limit_changed'],['deadline',iso(BASE+100000),'countdown_deadline_changed'],
+    ['purpose','ratings_only','provider_purpose_changed']]){
+    const f=fixture();await f.start('manual',3);
+    if(field==='observerInstanceId')f.provider.safety[field]=value;
+    else if(field==='purpose')f.provider.purpose=value;
+    else f.provider.analysisSession[field]=value;
+    await f.flow.refresh();await new Promise(setImmediate);await f.flow.refresh();
+    const s=f.flow.publicStatus();assert.equal(s.state,'paused');assert.equal(s.stopPending,false);
+    assert.equal(s.diagnostic.nativePause,'acknowledged');assert.equal(s.diagnostic.transitionReason,cause,field);
+  }
+});
+test('owned ratings countdown survives a short status read outage but cannot cross replacement, Stop or outage deadline',async()=>{
+  for(const fault of ['none','worker','incident','generation','timeout','late reply','stop']){
+    const f=fixture();Object.assign(f.provider,{running:false,estimateValidity:{forecastCurrent:false},
+      safety:{state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'held',observerGeneration:'same',observerInstanceId:'worker'}});
+    f.startHook(()=>{f.provider.purpose='ratings_only';});
+    const started=await f.flow.start({mode:'manual',cycleLimit:3,limits:{...defaults,roundLimit:3},requireStopped:true},'ratings_only');
+    let down=true;f.readHook(()=>{if(down)throw Error('offline');});const wait=await f.flow.refresh();
+    assert.equal(wait.recoveryPending,true,fault);assert.equal(wait.reason,'workflow_status_unavailable');assert.equal(wait.deadline,started.deadline);
+    assert.equal(f.flow.check({action:'BUY'}),'own_submission_unresolved');assert.equal(f.controls.length,1);
+    if(fault==='worker')f.provider.safety.observerInstanceId='changed';
+    if(fault==='generation')f.provider.safety.observerGeneration='replaced';
+    if(fault==='incident')f.provider.safety.incidentId='changed';
+    if(fault==='stop')await f.flow.stop();
+    f.advance(['timeout','late reply'].includes(fault)?5000:4999);down=fault==='timeout';
+    await f.flow.refresh();await new Promise(setImmediate);const end=f.flow.status();
+    assert.equal(end.state,fault==='none'?'running':fault==='stop'?'stopped':'paused',fault);
+    assert.equal(end.recoveryPending,false,fault);assert.equal(end.deadline,started.deadline);assert.equal(f.events.includes('arm'),false);
+    if(fault!=='none'&&fault!=='stop')assert.equal(end.diagnostic.transitionReason,({timeout:'provider_status_timeout','late reply':'provider_status_timeout',
+      incident:'incident_changed',generation:'observer_generation_changed',worker:'observer_replaced'})[fault]);
+    assert.equal(f.controls.filter(c=>c.action==='start').length,1);
+  }
+});
