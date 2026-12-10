@@ -3,10 +3,11 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const M=require('../extension/market.js'),P=require('../extension/public-records.js'),S=require('../extension/order-sizing.js');
 const Proposals=require('../extension/proposals.js'),AutoSession=require('../extension/auto-session.js'),Controller=require('../extension/order-controller.js');
 const OwnOrders=require('../extension/own-orders.js'),OwnOrderReceipt=require('../extension/own-order-receipt.js');
-const OwnExecution=require('../extension/own-execution.js');
+const OwnExecution=require('../extension/own-execution.js'),PredictHistory=require('../extension/predict-history.js');
+const historyUrl='https://robinhood.com/account/history?type=eventContracts';
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value}={}){
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -50,7 +51,14 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
-    tabs:{async get(id){return {id,url:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
+    tabs:{...(historyRead?{async query(){return [{id:3,url:historyUrl}];}}:{}),async get(id){return {id,url:id===3?historyUrl:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
+      if(tab===3&&message.type==='predictHistoryRead'){
+        const rows=historyRead(message.orderIds);
+        const response={type:'PREDICT_HISTORY_RESULT',requestId:message.requestId,observedAt:now,rows};
+        listener(response,{id:'fixture',tab:{id:3},frameId:1,documentId:'wrong-frame',url:historyUrl},()=>{});
+        listener(response,{id:'fixture',tab:{id:3},frameId:0,documentId:'history-doc',url:historyUrl},()=>{});
+        return {acknowledged:true};
+      }
       if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',documentId:'doc-'+tab,sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
       if(message.type==='capturePair')return {status:'captured',kind:tab===1?'event':'spot',documentId:'doc-'+tab,
         generation:message.generation,cycleId:message.cycleId,readAt:iso(now),sourceUrl:tab===1?sourceUrl:'https://robinhood.com/crypto/BTC',
@@ -90,7 +98,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   }
   const context=vm.createContext({chrome,Market:M,Date:Clock,crypto:require('node:crypto').webcrypto,console,AbortController,AbortSignal,setTimeout,clearTimeout,
     ...(feed?{WebSocket:PublicSocket,Acquisition:require('../extension/acquisition.js'),PublicSettlementProof:require('../extension/public-settlement-proof.js')}:{}),
-    OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,
+    OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,PredictHistory,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,
     WorkflowSession:realWorkflow?{create:options=>require('../extension/workflow-session.js').create({...options,delay:workflowDelay})}:WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
@@ -922,6 +930,68 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
   }
 });
 
+
+test('PMAI-12 unattributed historical reservations allow only a funded fresh Manual review',async()=>{
+  const original=await pastUnknown(T);
+  for(const {side,cycles,scenario} of [
+    {side:'YES',cycles:2,scenario:'funded'},
+    {side:'NO',cycles:3,scenario:'funded'},
+    {side:'YES',cycles:2,scenario:'unfunded'},
+    {side:'NO',cycles:2,scenario:'in-flight'},
+    {side:'YES',cycles:0,scenario:'current'},
+    {side:'NO',cycles:2,scenario:'execution-incident'}
+  ]){
+    const saved=structuredClone(original),journal=saved.initialState.appOwnedEntryJournal;
+    const attempt=journal.ledger.attempts[0],context=journal.contexts[0];
+    if(scenario!=='current'){
+      attempt.contractFingerprint='unattributed-historical';
+      context.attempt.contractFingerprint=attempt.contractFingerprint;
+    }
+    if(scenario==='unfunded')journal.ledger.declaredCapCents=attempt.reservedCents;
+    if(scenario==='in-flight'){
+      attempt.state='DISPATCHED';
+      context.attempt.expiresAt=T+cycles*900000+3000;
+    }
+    const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:T+cycles*900000});
+    stoppedPriorRun(f);
+    if(!['execution-incident','current'].includes(scenario))f.provider.safety={state:'healthy',ready:true,incidentId:null,observerGeneration:'fixture'};
+    if(side==='NO')Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+    await f.capture();
+    if(scenario==='funded'){
+      const scoped=await vm.runInContext('chrome.storage.local.get(entryMarketKeys).then(entryMarketProof).then(proof=>ownExecution.readBook(proof.binding,{...proof,mode:"manual"}))',f.context);
+      assert.equal(scoped.state,'ready',scoped.reason);
+    }
+    const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+    if(scenario==='funded'){
+      assert.equal(start.state,'running',JSON.stringify(start));
+      assert.notEqual(start.purpose,'ratings_only');
+      const before=await f.call({type:'privateTicket',event:'READ'});
+      assert.equal(before.executionBook.budget.reservedCents,attempt.reservedCents);
+      assert.equal(before.executionBook.historicalAwaitingVerification,1);
+      const reviewId=await f.prepare({side});
+      assert.equal(f.clicks(),0,'preparing a review must not submit it');
+      const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+      assert.equal(reply.order.kind,'FILLED',JSON.stringify(reply));
+      assert.equal(f.clicks(),1);
+    }else if(scenario==='unfunded'){
+      const before=await f.call({type:'privateTicket',event:'READ'});
+      assert.equal(before.executionBook.budget.availableDeclaredCents,0);
+      const proposal=Proposals.build({forecast:f.provider.lastForecast,observation:f.state.observation,spot:f.state.spot,running:true,jevRunning:true,
+        privateContext:before.snapshot,executionBook:before.executionBook,collectorCommandId:1,tabId:1,orderSizing:f.state.orderSizing,
+        entry:{state:'none',hold:false},threshold:7,runningCostEstimate:f.provider.runningCostEstimate,settlementFeeCents:0},T+cycles*900000).sides[side].find(p=>p.action==='BUY');
+      assert.equal(proposal.eligible,false);
+      assert.ok(proposal.reasons.includes('declared_cap_exceeded'));
+    }else{
+      assert.ok(start.state!=='running'||start.purpose==='ratings_only',JSON.stringify(start));
+      assert.equal(f.clicks(),0);
+    }
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,0,scenario);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts[0],attempt);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts[0],context);
+    assert.notEqual(start.automatic?.state,'armed');
+  }
+});
+
 test('past market permission requires deliberate Auto rearm and honors the selected entry rating',async()=>{
   const saved=await pastUnknown(T),f=fixture({...saved,feed:true,realWorkflow:true,marketAt:T+900000});
   const selectedLimits={...limits,minRating:10};
@@ -1416,4 +1486,32 @@ test('ENTRY worker promotion holds on same market, absent proof, native uncertai
     assert.equal(promotions(),['Stop','post-proof-round','journal-failure','write-time-Stop'].includes(fault)?1:0,fault);
     assert.equal(f.events.some(e=>e.event==='COMMIT'),false,fault);
   }
+});
+
+test('Predict history panel reads the open authorized tab and reconciles the exact app order without dispatch',async()=>{
+  let next=[];
+  const f=fixture({historyRead:orderIds=>{assert.equal(orderIds.length,1);return next;}});
+  await f.ready();
+  const reviewId=await f.prepare();
+  const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(result.order.kind,'FILLED');
+  assert.equal(f.clicks(),1);
+  const order=f.state.appOwnedEntryJournal.ledger.attempts[0];
+  for(let cycle=0;cycle<3;cycle++){
+    f.advance(900000);
+    const revision=f.state.appOwnedEntryJournal.ledger.revision;
+    const checked=await f.call({type:'OWN_HISTORY_READ'});
+    assert.equal(checked.status,'history_checked');
+    assert.equal(checked.updated,0);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.revision,revision);
+  }
+  next=[{brokerOrderId:order.brokerOrderId,sourceUrl:order.sourceUrl,side:order.side,quantity:order.quantity,limitCents:order.limitCents,
+    status:'SETTLED',filledQuantity:1,remainingQuantity:0,feeCents:order.confirmedFeeCents,feeUnit:'cents',sourceUpdatedAt:order.sourceUpdatedAt+1}];
+  const settled=await f.call({type:'OWN_HISTORY_READ'});
+  assert.equal(settled.status,'history_checked');
+  assert.equal(settled.updated,1);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'SETTLED');
+  assert.equal((await f.call({type:'OWN_HISTORY_READ'})).status,'no_known_receipts');
+  assert.equal(f.clicks(),1,'only the explicit synthetic commit reached the order adapter');
+  await assert.rejects(f.call({type:'OWN_HISTORY_READ'},{id:'fixture',url:historyUrl}),/unsupported handler|handler timeout/);
 });

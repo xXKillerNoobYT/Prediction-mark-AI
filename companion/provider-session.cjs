@@ -1,7 +1,7 @@
 'use strict';
 const crypto = require('node:crypto');
 const {validState,validSettings,UNKNOWN_DECISION_COSTS} = require('./provider-state-store.cjs');
-const {requestForecast, recommendation, fingerprint,ForecastFailure} = require('./forecast.cjs');
+const {requestForecast, forecastState, recommendation, fingerprint,ForecastFailure} = require('./forecast.cjs');
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume,sanitizePromotionRefusal} = require('../extension/public-records.js');
@@ -727,7 +727,6 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const signature = fingerprint(packet);
     const contractSignature=contractFingerprint(observation);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
-    const inputHash = crypto.createHash('sha256').update(JSON.stringify(packet)).digest('hex');
     if(lastError?.recovery==='cooldown')episodeFailures=0;
     busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
     if(ratingsOnly() && stateStore?.supported && !persistence.available){
@@ -752,6 +751,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         discarded++; return {status:'discarded'};
       }
       const at = new Date(now()).toISOString();
+      const inputHash = crypto.createHash('sha256').update(JSON.stringify(forecastState(packet))).digest('hex');
       const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
         modelAction:result.choice,actionConfidence:result.confidence, strength:result.strength, model:result.model,
         strengthEvidence:result.strengthEvidence,
@@ -763,18 +763,18 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       const reference = crypto.createHash('sha256').update(observation.roundKey + '|' + at).digest('hex');
       const record = {type:'forecast', at, reference, forecast};
       try{await appendForecast(record);}catch{throw new ForecastFailure('archive_append_failed');}
-      if(ratingsOnly()){
-        const latestSafety=enforceSafety();
-        if(token===generation && running){
-          const latest=readContext(settings);
-          bindRatingsObservation(latest.current.observation);
-          if(!latestSafety?.ratingsOnlyReady || now()>=expiry || !latest.current.usable || !ratingsPublishReady(latest)
-            || latest.current.observation?.roundKey!==observation.roundKey || contractFingerprint(latest.current.observation)!==contractSignature){
-            discarded++;return {status:'discarded'};
-          }
-        }
+      const latestSafety=enforceSafety();
+      if (token !== generation || !running || now()>=expiry) { discarded++; return {status:'discarded'}; }
+      const latest=readContext(settings);
+      if(ratingsOnly())bindRatingsObservation(latest.current.observation);
+      if(token!==generation || !running || now()>=expiry
+        || (!latest.current.usable&&!researchOnly)
+        || (ratingsOnly()&&(!latestSafety?.ratingsOnlyReady||!ratingsPublishReady(latest)))
+        || (researchOnly&&!eligibleImageContext(latest))
+        || latest.current.observation?.roundKey!==observation.roundKey
+        || contractFingerprint(latest.current.observation)!==contractSignature){
+        discarded++;return {status:'discarded'};
       }
-      if (token !== generation || !running) { discarded++; return {status:'discarded'}; }
       clearFailure();lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
       lastSuccessfulForecast = structuredClone(forecast);
       try{onAcceptedForecast(simulationState());}catch{}

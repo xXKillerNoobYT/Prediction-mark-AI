@@ -403,7 +403,7 @@ if (globalThis.chrome?.storage) {
   }
   function sourceRecoveryWaiting(){return providerStatus?.safety?.acquisitionGrace===true||providerStatus?.analysisResumePending===true||providerStatus?.forecastRefreshPending===true;}
   function actionBlockText(reason){return reason==='declared_pool_required'?'Set the app working budget in Settings'
-    :reason==='own_submission_unresolved'?'Earlier app order unverified. Buying is locked'
+    :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
   function manualActionBlock(proposal,freshPosition=true){
     if(privateMutation)return 'order_action_in_progress';
@@ -560,7 +560,10 @@ if (globalThis.chrome?.storage) {
     }
     const executionHeld=workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only'
       ||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain';
-    return isOwnSubmissionUnknown(manualStatus)||executionHeld?unavailable:'';
+    if(isOwnSubmissionUnknown(manualStatus)||executionHeld)return unavailable;
+    return Number.isSafeInteger(book?.historicalAwaitingVerification)&&book.historicalAwaitingVerification>0
+      ?'Prior app orders are awaiting Robinhood history verification. Their costs remain reserved.':'';
+
   }
   const autoEntryReasons=new Set(['proposal_unavailable','automatic_action_not_allowed','contract_changed','quote_state_unverified',
     'strength_below_entry_threshold','no_eligible_opportunity','entry_already_attempted','entry_limit_reached','retry_cooldown',
@@ -1613,6 +1616,25 @@ if (globalThis.chrome?.storage) {
     catch{acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});}
     finally{ownPoolBusy=false;render();}
   }
+  async function checkPredictHistory(){
+    const button=byId('checkPredictHistory');
+    if(!button||button.disabled)return;
+    button.disabled=true;
+    setText('predictHistoryStatus','Checking Predict history for matching receipts…');
+    try{
+      const result=await chrome.runtime.sendMessage({type:'OWN_HISTORY_READ'});
+      const status=result?.status;
+      const message=status==='history_checked'
+        ?result.updated>0?`Verified updates for ${result.updated} app order${result.updated===1?'':'s'}.`:'No new matching broker evidence. Unverified commitments stay reserved.'
+        :status==='submission_pending'?'Wait for the active submission to finish before checking history.'
+        :status==='history_tab_required'?'Open one Robinhood Predict order history tab and try again.'
+        :status==='no_known_receipts'?'No app receipts are ready for a history check. Unverified commitments stay reserved.'
+        :'Predict history could not be verified. Commitments are unchanged.';
+      setText('predictHistoryStatus',message);
+      if(status==='history_checked'&&result.updated>0)await refreshOwnPool();
+    }catch{setText('predictHistoryStatus','Predict history could not be verified. Retry the history check.');}
+    finally{button.disabled=false;}
+  }
   async function enrollOwnPool(){
     if(ownPoolBusy||workflowOwnsRun())return;
     const raw=byId('ownPoolBudget')?.value?.trim();
@@ -1783,6 +1805,7 @@ if (globalThis.chrome?.storage) {
   on('saveWorkflowLimits','click',saveWorkflowLimits);
   on('refreshAutomatic','click',()=>refreshWorkflow());
   on('ownPoolEnroll','click',enrollOwnPool);
+  on('checkPredictHistory','click',checkPredictHistory);
   function showTab(selected) {
     for (const [tab,pane,button] of [['predictions','overview','overviewTab'],['observations','observationsPane','observationsTab'],
       ['executions','executionsPane','executionsTab'],['settings','settingsPane','openSettings'],['activity','activity','activityTab']]) {

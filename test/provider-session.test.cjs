@@ -372,6 +372,69 @@ function continuityMarket(now,quarter,withExchangeIdentity=false){
   return {observation,spot};
 }
 
+test('Jev sends the successor contract and aggregate history without old market or order rows',async()=>{
+  const boundary=Date.parse('2026-11-14T23:45:00Z');
+  let now=boundary-35000,market=continuityMarket(now,0,true),context;
+  const history=createHistory(),requests=[],accepted=[];
+  const oldRound=market.observation.roundKey;
+  history.ingest({type:'observation',observation:market.observation},market.observation.observedAt);
+  for(let i=0;i<30;i++){
+    const at=new Date(now-i*5000).toISOString();
+    history.ingest({type:'spot',evidenceReceivedAt:at,spot:{...market.spot,
+      price:'$'+(110+i%3).toFixed(2),observedAt:at,lastReadAt:at,lastSourceUpdateAt:at}});
+  }
+  const s=createProviderSession({now:()=>now,requireLive:true,getContext:settings=>{
+    context=history.packet(market.observation,market.spot,now,settings);
+    return {...context,ownOrders:[{id:'prior-order-sentinel'}]};
+  },appendForecast:record=>history.ingest({...record,evidenceReceivedAt:record.at}),
+  onAcceptedForecast:value=>accepted.push(value.forecast.roundKey),
+  fetchImpl:async(_url,options)=>{
+    requests.push(JSON.parse(options.body));
+    return new Response(JSON.stringify(response()));
+  }});
+  enable(s);
+  try{
+    assert.equal((await s.tick()).status,'forecast_recorded');
+    now=boundary+1000;market=continuityMarket(now,1,true);
+    assert.equal((await s.tick()).status,'forecast_recorded');
+    const [oldRequest,newRequest]=requests;
+    assert.equal(oldRequest.state.current.observation.roundKey,oldRound);
+    assert.equal(newRequest.state.current.observation.roundKey,market.observation.roundKey);
+    assert.deepEqual(accepted,[oldRound,market.observation.roundKey]);
+    assert.equal(context.roundHistory.priorObservedRounds[0].roundKey,oldRound);
+    assert.equal(context.roundHistory.forecastsAtIssuance[0].roundKey,oldRound);
+    assert.ok(context.priceHistory.hourMinuteBars.values.length>0);
+    assert.deepEqual(newRequest.state.decisionMath.movement.volatility,context.decisionMath.movement.volatility);
+    assert.ok(newRequest.state.decisionMath.movement.volatility.logSigmaPerSqrtSecond>0);
+    const wire=JSON.stringify(newRequest);
+    assert.ok(!wire.includes(oldRound));
+    assert.doesNotMatch(wire,/synthetic-continuity-0|prior-order-sentinel|forecastsAtIssuance|laterOutcomes|priorObservedRounds|lastMinuteSamples|hourMinuteBars|previous_response_id|conversation/);
+    assert.equal(newRequest.state.packetBudget.serializedBytes,Buffer.byteLength(JSON.stringify(newRequest.state)));
+  }finally{s.stop();}
+});
+
+test('ordinary forecast cannot publish after the market rolls while its archive write is pending',async()=>{
+  const boundary=Date.parse('2026-11-14T23:45:00Z');
+  let now=boundary-1000,market=continuityMarket(now,0,true);
+  const history=createHistory(),archive=pendingForecastIo(),appended=[],published=[];
+  const s=createProviderSession({now:()=>now,requireLive:true,getContext:settings=>history.packet(market.observation,market.spot,now,settings),
+    fetchImpl:async()=>new Response(JSON.stringify(response())),
+    appendForecast(record){appended.push(record.forecast.roundKey);if(appended.length===1)return archive.promise;},
+    onAcceptedForecast:value=>published.push(value.forecast.roundKey)});
+  enable(s);const pending=s.tick();
+  try{
+    await flushForecastIo();
+    assert.deepEqual(appended,[market.observation.roundKey]);assert.deepEqual(published,[]);
+    now=boundary+5000;market=continuityMarket(now,1,true);
+    archive.resolve();
+    assert.equal((await pending).status,'discarded');assert.deepEqual(published,[]);
+    assert.equal(s.status().lastForecast,null);
+    now=boundary+31000;market=continuityMarket(now,1,true);
+    assert.equal((await s.tick()).status,'forecast_recorded');
+    assert.deepEqual(published,[market.observation.roundKey]);
+  }finally{archive.resolve();await pending;s.stop();}
+});
+
 function manualContinuationFixture(options={}){
   const end=Date.parse('2026-11-14T23:45:00Z');
   let now=end-9000,market=continuityMarket(now,0,true),calls=0,held=false;
@@ -727,7 +790,7 @@ test('candidate facts use only their as-of math and the final state budget count
   exact.padding+='x';assert.throws(()=>forecastRequest(exact),/invalid context/);s.stop();
 });
 
-test('near-limit history still reaches Jev after final evidence is added, without altering current facts',async()=>{
+test('near-limit raw context stays local while Jev receives current facts and aggregate math',async()=>{
   const f=fixture(),base=f.getContext({});let request,calls=0;
   base.priceHistory.lastMinuteSamples=Array.from({length:100},(_,i)=>({observedAt:new Date(BASE-100000+i*1000).toISOString(),priceUsd:63800,padding:'x'.repeat(200)}));
   base.priceHistory.lastMinuteSamples[0].padding+='x'.repeat(49000-Buffer.byteLength(JSON.stringify(base)));
@@ -737,10 +800,11 @@ test('near-limit history still reaches Jev after final evidence is added, withou
   enable(s);assert.equal((await s.tick()).status,'forecast_recorded');assert.equal(calls,1);
   const packet=request.state;assert.ok(Buffer.byteLength(JSON.stringify(packet))<=49152);
   assert.equal(packet.packetBudget.serializedBytes,Buffer.byteLength(JSON.stringify(packet)));
-  assert.deepEqual(packet.current,original.current);assert.deepEqual(packet.decisionMath,original.decisionMath);
-  assert.ok(packet.candidateFacts);assert.ok(packet.contextRetention.droppedOldest.lastMinuteSamples>0);
-  assert.equal(packet.priceHistory.lastMinuteSamples.at(-1).observedAt,original.priceHistory.lastMinuteSamples.at(-1).observedAt);
-  assert.equal(packet.priceHistory.lastMinuteCoverage.sampleCount,packet.priceHistory.lastMinuteSamples.length);
+  assert.deepEqual(packet.current.observation,original.current.observation);
+  assert.deepEqual(packet.current.quoteStatus,original.current.quoteStatus);
+  assert.deepEqual(packet.decisionMath,original.decisionMath);
+  assert.ok(packet.candidateFacts);assert.equal(packet.contextRetention,undefined);
+  assert.equal(packet.priceHistory,undefined);assert.equal(packet.roundHistory,undefined);
   assert.deepEqual(base,original,'retention never mutates the history owner');s.stop();
 });
 
