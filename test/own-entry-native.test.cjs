@@ -268,8 +268,16 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
           else if(mode==='REPLACED_INNER_RESULT')resultScope.replaceWith(Object.assign(document.createElement('div'),{innerHTML:resultMarkup()}));
           else if(mode==='SIBLING_RESULT')resultScope.insertAdjacentHTML('afterend','<div>'+resultMarkup()+'</div>');
           else if(mode==='SIBLING_AFTER_BODY_CLEAR'){resultScope.innerHTML='<p>Submitted</p>';resultScope.insertAdjacentHTML('afterend','<div>'+resultMarkup()+'</div>');}
-          else resultScope.innerHTML=resultMarkup();
-          setTimeout(()=>{tick=base+200;},0);
+          else if(mode.endsWith('_REMOUNT')){
+            const markup=resultMarkup();
+            resultScope.innerHTML=markup.replace('<dt>Filled contracts</dt><dd>0</dd>','');
+            setTimeout(()=>{
+              const successor=document.createElement('div');successor.innerHTML=mode==='WRONG_ID_REMOUNT'?markup.replace('owned-result-one','other-id'):markup;
+              resultScope.replaceWith(successor);
+              if(mode==='AMBIGUOUS_SLOT_REMOUNT')successor.after(document.createElement('aside'));
+            },0);
+          } else resultScope.innerHTML=resultMarkup();
+          setTimeout(()=>{tick=base+200;},mode.endsWith('_REMOUNT')?180:0);
         });
       }
       function bindEntry(){form.querySelector('#review').addEventListener('click',()=>renderReview());}
@@ -614,6 +622,18 @@ test('M8 recognized annotation does not bypass final node, economics, binding or
     for(const condition of ['FINAL_CLONE','FEE_CHANGED','INFO_CHANGED','BINDING_CHANGED','STOP_BEFORE']){
       const r=await m8Scenario(browser,{condition});assert.equal(r.prepared.kind,'REVIEW_READY',condition);assert.equal(r.clicks,0,condition);
       assert.equal(r.submitted.kind,'PAUSED',condition);assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,1);
+    }
+  }finally{await browser.close();}
+});
+
+test('remounted native receipt requires the new ID first seen in the original owned Review and the same form slot',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const mode of ['BOUND_REMOUNT','WRONG_ID_REMOUNT','AMBIGUOUS_SLOT_REMOUNT','REPLACED_INNER_RESULT']){
+      const result=await scenario(browser,mode,true);
+      assert.equal(result.prepared.kind,'REVIEW_READY',mode);assert.equal(result.clicks,1,mode);
+      const receipt=result.submitted.nativeOutcome.receipt;
+      if(mode==='BOUND_REMOUNT'){assert.equal(receipt?.brokerOrderId,'owned-result-one',mode);assert.equal(receipt.status,'PENDING');}
+      else assert.equal(receipt,undefined,mode);
     }
   }finally{await browser.close();}
 });
