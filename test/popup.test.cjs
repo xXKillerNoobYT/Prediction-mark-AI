@@ -74,6 +74,7 @@ async function harness(options = {}) {
       async sendMessage(message){
         panelMessages.push(message);
         if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
+        if(message.type==='OWN_POOL_UPDATE')return options.updateBudget?.(message);
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
           const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'
@@ -4085,4 +4086,28 @@ test('S3 a newer Stop or disconnect wins over a late pending Stop Start reply',a
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(v=>v.type==='WORKFLOW_START').length,1);
     assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
   }
+});
+
+test('working budget settings save reads back the cap and keeps verified values on failure',async()=>{
+  const budget={kind:'user-declared',declaredCapCents:500,reservedCents:42,debitedCents:50,availableDeclaredCents:408};
+  const book={scope:'app-owned-entry',state:'ready',reason:null,budget};
+  const f=await harness({settings:true,executionBook:book,updateBudget:({declaredCapCents})=>
+    declaredCapCents===100?{saved:true,book:{...book,budget:{...budget,declaredCapCents,availableDeclaredCents:8}}}
+      :{saved:false,reason:'own_ledger_unavailable'}});
+  await f.flush();
+  const save=f.elements.get('ownPoolSave'),status=f.elements.get('ownPoolStatus'),result=f.elements.get('ownPoolSaveStatus');
+  assert.equal(save.hidden,false);
+  assert.equal(save.disabled,false);
+  assert.equal(f.elements.get('ownPoolBudget').value,'5.00');
+  f.edit('ownPoolBudget','1.00');
+  await f.click('ownPoolSave');
+  assert.match(result.textContent,/Working budget saved/);
+  assert.match(status.textContent,/pool \$1\.00 · committed \$0\.92 · available \$0\.08/);
+  f.edit('ownPoolBudget','2.00');
+  await f.click('ownPoolSave');
+  f.render();
+  assert.match(result.textContent,/Failed to verify/);
+  assert.match(status.textContent,/Last verified: App working pool \$1\.00/);
+  assert.deepEqual(f.panelMessages.filter(m=>m.type==='OWN_POOL_UPDATE').map(m=>m.declaredCapCents),[100,200]);
+  assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.event==='PREPARE'||m.event==='COMMIT'),false);
 });

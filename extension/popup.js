@@ -87,8 +87,12 @@ if (globalThis.chrome?.storage) {
   let privateSnapshot=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'};
   let receiptBookReadAt=null;
+  let lastOwnPoolBudget=null,ownPoolSaveResult='',shownOwnPoolCap=null;
   function acceptExecutionBook(book){
+    if(book?.ledgerId&&book.ledgerId===executionBook?.ledgerId&&Number.isSafeInteger(book.revision)
+      &&Number.isSafeInteger(executionBook.revision)&&book.revision<executionBook.revision)return;
     executionBook=book;
+    if(book?.budget?.kind==='user-declared')lastOwnPoolBudget=book.budget;
     // A timestamp that was in the future when the book arrived never becomes historical evidence.
     receiptBookReadAt=book?.receiptEvidence?Date.now():null;
   }
@@ -764,15 +768,27 @@ if (globalThis.chrome?.storage) {
   }
 
   function render() {
-    const pool=executionBook?.budget;
+    const livePool=executionBook?.budget,pool=livePool||lastOwnPoolBudget;
     const receiptNotice=heldReceiptNotice(executionBook);
     setText('heldReceiptStatus',receiptNotice);
     if(byId('heldReceiptStatus'))byId('heldReceiptStatus').hidden=!receiptNotice;
     const poolStatus=ownPoolBusy?'Checking the declared app pool…':pool?.kind==='user-declared'
-      ?`App working pool $${(pool.declaredCapCents/100).toFixed(2)} · committed $${((pool.reservedCents+pool.debitedCents)/100).toFixed(2)} · available $${(pool.availableDeclaredCents/100).toFixed(2)}${executionBook.reason?' · '+executionBook.reason.replaceAll('_',' '):''}. This is not a broker balance.`
+      ?`${livePool?'':'Last verified: '}App working pool $${(pool.declaredCapCents/100).toFixed(2)} · committed $${((pool.reservedCents+pool.debitedCents)/100).toFixed(2)} · available $${(pool.availableDeclaredCents/100).toFixed(2)}${executionBook.reason?' · '+executionBook.reason.replaceAll('_',' '):''}. This is not a broker balance.`
       :executionBook?.reason==='declared_pool_required'?'Set the app working budget in Settings. This does not verify broker funds.':executionBook?.reason==='own_ledger_unavailable'?'App order history needs repair. Re-enrollment cannot clear existing commitments.':executionBook?.reason?`App orders held: ${executionBook.reason.replaceAll('_',' ')}.`:'App working pool has not been checked.';
     setText('ownPoolStatus',receiptNotice&&!ownPoolBusy?poolStatus+' '+receiptNotice:poolStatus);
+    if(byId('ownPoolEnrollment'))byId('ownPoolEnrollment').hidden=!!pool;
     if(byId('ownPoolEnroll'))byId('ownPoolEnroll').disabled=ownPoolBusy||!!pool||workflowOwnsRun();
+    if(byId('ownPoolSave')){
+      byId('ownPoolSave').hidden=!pool;
+      byId('ownPoolSave').disabled=ownPoolBusy||!livePool||!workingBudgetStopped();
+    }
+    if(pool&&shownOwnPoolCap!==pool.declaredCapCents){
+      const input=byId('ownPoolBudget');
+      if(input&&(!input.value||shownOwnPoolCap!==null&&input.value===(shownOwnPoolCap/100).toFixed(2)))input.value=(pool.declaredCapCents/100).toFixed(2);
+      shownOwnPoolCap=pool.declaredCapCents;
+    }
+    setText('ownPoolSaveStatus',ownPoolSaveResult);
+    if(byId('ownPoolSaveStatus'))byId('ownPoolSaveStatus').hidden=!ownPoolSaveResult;
     renderAutomation();
     renderShadow();
     renderResearch();
@@ -1613,6 +1629,38 @@ if (globalThis.chrome?.storage) {
     catch{acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});}
     finally{ownPoolBusy=false;render();}
   }
+  function workingBudgetStopped(){
+    return workflowFresh()&&['stopped','completed'].includes(workflowStatus.state)&&!workflowStatus.stopPending&&!workflowStatus.recoveryPending;
+  }
+  async function saveWorkingBudget(){
+    if(ownPoolBusy||!executionBook?.budget||!workingBudgetStopped())return;
+    const raw=byId('ownPoolBudget')?.value?.trim();
+    const [whole,fraction='']=(raw||'').split('.'),declaredCapCents=Number(whole)*100+Number(fraction.padEnd(2,'0'));
+    if(!/^\d+(?:\.\d{1,2})?$/.test(raw||'')||!Number.isSafeInteger(declaredCapCents)||declaredCapCents<1||declaredCapCents>2000000000){
+      ownPoolSaveResult='Enter a positive amount with up to two decimal places.';render();return;
+    }
+    const errors={
+      working_budget_amount_invalid:'Enter a positive amount with up to two decimal places.',
+      working_budget_not_stopped:'Stop the countdown and wait for any submission to finish before saving.',
+      working_budget_save_pending:'A working budget save is already in progress.',
+      declared_pool_required:'Set the working budget before editing it.'
+    };
+    ownPoolBusy=true;ownPoolSaveResult='Saving working budget…';render();
+    try{
+      const result=await chrome.runtime.sendMessage({type:'OWN_POOL_UPDATE',declaredCapCents});
+      if(result?.saved===true&&result.book?.scope==='app-owned-entry'&&result.book.budget?.declaredCapCents===declaredCapCents){
+        acceptExecutionBook(result.book);byId('ownPoolBudget').value=(declaredCapCents/100).toFixed(2);
+        ownPoolSaveResult='Working budget saved.';
+      }else{
+        const message=Object.hasOwn(errors,result?.reason)?errors[result.reason]:null;
+        if(!message)throw Error('budget_save_unverified');
+        ownPoolSaveResult=message;
+      }
+    }catch{
+      acceptExecutionBook({scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'});
+      ownPoolSaveResult='Failed to verify the working budget save. Reopen Settings to check the current cap.';
+    }finally{ownPoolBusy=false;render();}
+  }
   async function enrollOwnPool(){
     if(ownPoolBusy||workflowOwnsRun())return;
     const raw=byId('ownPoolBudget')?.value?.trim();
@@ -1783,6 +1831,7 @@ if (globalThis.chrome?.storage) {
   on('saveWorkflowLimits','click',saveWorkflowLimits);
   on('refreshAutomatic','click',()=>refreshWorkflow());
   on('ownPoolEnroll','click',enrollOwnPool);
+  on('ownPoolSave','click',saveWorkingBudget);
   function showTab(selected) {
     for (const [tab,pane,button] of [['predictions','overview','overviewTab'],['observations','observationsPane','observationsTab'],
       ['executions','executionsPane','executionsTab'],['settings','settingsPane','openSettings'],['activity','activity','activityTab']]) {

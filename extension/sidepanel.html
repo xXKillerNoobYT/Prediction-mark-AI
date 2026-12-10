@@ -120,9 +120,13 @@
       <h2 id="ownPoolHeading">App working budget</h2>
       <p class="detail-copy">Manual and Auto share this budget for orders placed by this app. Existing commitments remain counted after Stop or reload.</p>
       <div class="field"><label for="ownPoolBudget">Declared budget ($)</label><input id="ownPoolBudget" type="number" min="0.01" max="20000000" step="0.01" inputmode="decimal" placeholder="Enter your working budget"></div>
-      <label class="toggle-row" for="ownPoolConfirm"><span>I have checked any earlier orders from this app; none has an unconfirmed submission.</span><input id="ownPoolConfirm" type="checkbox"></label>
-      <p class="mini">This confirmation cannot clear an order the app already knows is unconfirmed.</p>
-      <button id="ownPoolEnroll" type="button">Set working budget</button>
+      <div id="ownPoolEnrollment">
+        <label class="toggle-row" for="ownPoolConfirm"><span>I have checked any earlier orders from this app; none has an unconfirmed submission.</span><input id="ownPoolConfirm" type="checkbox"></label>
+        <p class="mini">This confirmation cannot clear an order the app already knows is unconfirmed.</p>
+        <button id="ownPoolEnroll" type="button">Set working budget</button>
+      </div>
+      <button id="ownPoolSave" type="button" hidden>Save working budget</button>
+      <p id="ownPoolSaveStatus" class="mini" role="status" aria-live="polite" hidden></p>
       <p id="ownPoolStatus" class="mini" role="status" aria-live="polite">Set a working budget before using Buy &amp; submit.</p>
     </section>
     <section class="section"><h2>Contract quantity</h2><div class="field"><label for="sizingMode">Quantity preset</label><select id="sizingMode"><option value="manual">Fixed contracts</option><option value="auto">Budget-based</option></select></div><div class="field"><label for="manualContracts">Fixed contracts per buy</label><input id="manualContracts" type="number" min="1" step="1" value="1"></div><div class="field"><label for="autoBudget">Budget per order ($), including fees</label><input id="autoBudget" type="number" min="0.01" step="0.01"></div><div class="field"><label for="autoMaxContracts">Budget-based maximum contracts per buy</label><input id="autoMaxContracts" type="number" min="1" step="1"></div><p class="mini">Budget-based sizing calculates quantity from fresh observed prices within your budget and cap. Actual fees and total must fit at review; an over-budget review is refused. It does not submit automatically or use your account balance. Close uses verified available contracts.</p><button id="saveOrderSizing">Save quantity preset</button><p id="orderSizingStatus" role="status" class="mini">Default: fixed, one contract per buy. The run mode (Manual or Auto) is chosen in the header.</p></section>

@@ -48,6 +48,7 @@ let privateRelaySequence=0;
 const privateRounds=new Map();
 let ownEpoch=0;
 let pendingWorkflowStart=null;
+let workingBudgetSavePending=false,automaticArmPending=0;
 let priorMarketEntryRun=null;
 let manualContinuationRun=null;
 let autoContinuationRun=null;
@@ -1547,6 +1548,7 @@ async function ownedAutoRolloverProof(record,reply){
 }
 function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,registerCommitAbort){
   const fenceGeneration=ratingsGeneration;
+  if(message.event==='COMMIT'&&workingBudgetSavePending)return Promise.resolve({status:{kind:'PAUSED',reason:'working_budget_save_pending'}});
   if(financialCommand(message.event)&&ratingsHold())return Promise.resolve(ratingsLocked());
   const read=message.event==='READ';
   if(read){
@@ -1791,7 +1793,25 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     readResearchEntry(message.roundKey).then(reply,()=>reply({...entryView(message.roundKey),blocked:true,entry:null}));return true;
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
-    &&['OWN_POOL_STATUS','OWN_POOL_ENROLL'].includes(message.type)){
+    &&['OWN_POOL_STATUS','OWN_POOL_ENROLL','OWN_POOL_UPDATE'].includes(message.type)){
+    if(message.type==='OWN_POOL_UPDATE'){
+      if(!ownExecution){reply({saved:false,reason:'own_ledger_unavailable'});return false;}
+      if(workingBudgetSavePending){reply({saved:false,reason:'working_budget_save_pending'});return false;}
+      const stoppedState=()=>{
+        const status=workflow?.status();
+        return ['stopped','completed'].includes(status?.state)&&!status.stopPending&&!status.recoveryPending
+          &&!pendingWorkflowStart&&!automaticArmPending&&!['armed','submitting'].includes(autoSession?.status().state)
+          &&![...privateRequests].some(record=>record.event==='COMMIT')?status.state:null;
+      };
+      if(!stoppedState()){reply({saved:false,reason:'working_budget_not_stopped'});return false;}
+      workingBudgetSavePending=true;
+      ownExecution.updateDeclaredPoolCap(message.declaredCapCents,stoppedState).then(
+        book=>({saved:true,book}),
+        error=>({saved:false,reason:['declared_pool_required','working_budget_amount_invalid','working_budget_not_stopped'].includes(error.message)
+          ?error.message:'own_ledger_unavailable'})
+      ).finally(()=>{workingBudgetSavePending=false;}).then(reply);
+      return true;
+    }
     (async()=>{
       const state=await chrome.storage.local.get('observation');
       if(message.type==='OWN_POOL_ENROLL'){
@@ -1804,6 +1824,9 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){
+    if(message.type==='WORKFLOW_START'&&workingBudgetSavePending){
+      reply({...workflow?.status(),reason:'working_budget_save_pending'});return false;
+    }
     const dependencyStop=message.type==='WORKFLOW_STOP'&&message.origin==='collector_dependency';
     if(message.type==='WORKFLOW_STOP'){
       const keys=dependencyStop?['type','origin','collectorCommandId']:['type'];
@@ -1839,9 +1862,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(!autoSession)return automaticStatus();
       if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
       if(message.type==='AUTO_ARM'){
-        await ratingsFenceBoot;
-        if(manualPriorOrderScope()||ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
-        revokeSettlementAuthority();await autoSession.arm(message.limits);
+        if(workingBudgetSavePending)return {...automaticStatus(),state:'paused',reason:'working_budget_save_pending',canArm:false};
+        automaticArmPending++;
+        try{
+          await ratingsFenceBoot;
+          if(manualPriorOrderScope()||ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
+          revokeSettlementAuthority();await autoSession.arm(message.limits);
+        }finally{automaticArmPending--;}
       }
       else if(!['armed','submitting'].includes(autoSession.status().state)
         &&(Date.now()-automaticReadAt>=1000||Date.now()<automaticReadAt))await automaticContext(true);

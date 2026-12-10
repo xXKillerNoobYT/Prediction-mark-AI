@@ -704,3 +704,36 @@ for(const mode of ['manual','auto'])test('ROLLOVER proof refuses conflicting '+m
   assert.equal(book.currentRound.initialBuyBlockedReason,'own_contract_conflict');assert.equal(book.priorOwnedRounds.length,2);
   assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
 });
+
+test('working budget cap retains pending reservations, receipts and later reconciliation',async()=>{
+  const f=fixture();await f.init();
+  const {review,context}=f.offer();
+  const permit=await f.store.reserveForCommit(review,context);
+  f.store.claimPermit(permit);f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PENDING',0,1));
+  const update=(amount)=>f.store.updateDeclaredPoolCap(amount,()=> 'stopped');
+  await assert.rejects(update(10),/working_budget_not_stopped/);
+  await f.store.stopRun({runId:'run1'});
+  const savedBefore=f.data();
+  const reserved=await update(10);
+  assert.equal(reserved.budget.reservedCents+reserved.budget.debitedCents,42);
+  assert.equal(reserved.budget.availableDeclaredCents,0);
+  assert.deepEqual(f.data().contexts,savedBefore.contexts);
+  assert.deepEqual(f.data().ledger.attempts,savedBefore.ledger.attempts);
+  f.advance(1);
+  const later=f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED',1,0,2,{kind:'own_order_read'}));
+  const edited=update(11);
+  await later;
+  const view=await edited;
+  assert.equal(view.budget.declaredCapCents,11);
+  assert.equal(view.budget.debitedCents,42);
+  assert.equal(view.budget.availableDeclaredCents,0);
+  assert.equal(f.data().contexts[0].receipt.brokerOrderId,savedBefore.contexts[0].receipt.brokerOrderId);
+  assert.equal(f.data().contexts[0].receipt.status,'FILLED');
+  assert.deepEqual(f.data().ledger.runs,savedBefore.ledger.runs);
+  assert.equal(f.data().ledger.attempts[0].reservedCents,savedBefore.ledger.attempts[0].reservedCents);
+  assert.equal((await OwnExecution.create(f.options).readBook()).budget.availableDeclaredCents,0);
+  const increased=await update(50);
+  assert.equal(increased.budget.debitedCents,42);
+  assert.equal(increased.budget.availableDeclaredCents,8);
+});
