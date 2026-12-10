@@ -119,7 +119,7 @@ test('compact math reaches the provider packet without future records or unsuppo
   const packet=h.packet(o,spot(),NOW,{decisionCosts:costs}),text=JSON.stringify(packet);
   assert.equal(packet.decisionMath.schemaVersion,'decision-math/v1');assert.ok(Buffer.byteLength(text)<=49152);
   assert.ok(Buffer.byteLength(JSON.stringify(packet.decisionMath))<10000);
-  const request=forecastRequest(packet);assert.equal(request.state.decisionMath,packet.decisionMath);
+  const request=forecastRequest(packet);assert.deepEqual(request.state.decisionMath,packet.decisionMath);
   assert.match(request.questions.settlement_yes.instructions,/not the final-sixty-second/);
   assert.match(request.questions.strength.instructions,/confidence separate from settlement probability/);
   h.ingest({type:'spot',at:iso(NOW+1000),evidenceReceivedAt:iso(NOW+1000),spot:sample(NOW+900,1)});

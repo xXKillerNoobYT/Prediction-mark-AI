@@ -79,7 +79,7 @@ test('full dense-history provider path refreshes on a second capture and retains
  assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(requests.length,1);
  const originalSession=provider.status().analysisSession;assert.equal(originalSession.anchorStart,'2026-11-14T23:30:00.000Z');assert.equal(originalSession.deadline,'2026-11-15T00:45:00.000Z');
  assert.equal(requests[0].state.packetBudget.serializedBytes,bytes(requests[0].state));assert.ok(bytes(requests[0].state)<=49152);
- assert.equal(requests[0].state.roundHistory.forecastsAtIssuance.length,10);assert.ok(requests[0].state.candidateFacts);
+ assert.equal(requests[0].state.roundHistory,undefined);assert.ok(requests[0].state.candidateFacts);
  f.advance();assert.equal((await provider.tick()).status,'forecast_recorded');assert.equal(requests.length,2);assert.equal(requests[1].state.asOf,'2026-11-14T23:34:31.000Z');
  overflow=true;f.advance();assert.deepEqual(await provider.tick(),{status:'context_unavailable',reason:'context_budget_exceeded'});
  const blocked=provider.status();assert.equal(blocked.state,'waiting_for_current_data');assert.equal(blocked.lastForecast,null);assert.equal(blocked.requestInFlight,false);assert.equal(requests.length,2);assert.equal(blocked.analysisSession.deadline,originalSession.deadline);assert.equal(blocked.running,true);

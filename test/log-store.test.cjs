@@ -46,8 +46,9 @@ test('raw fractional score evidence survives append restore and export without e
   assert.deepEqual(loaded.records[0].forecast.strengthEvidence,strengthEvidence);
   assert.doesNotMatch(ExportData.jsonl(loaded),/PRIVATE_CANARY|privateValue/);
   const history=createHistory();for(const value of archive.restoreRecords)history.ingest(value);
-  const request=forecastRequest(history.packet(null,null,T+1000));
-  assert.equal(request.state.roundHistory.forecastsAtIssuance.length,1);
+  const context=history.packet(null,null,T+1000),request=forecastRequest(context);
+  assert.equal(context.roundHistory.forecastsAtIssuance.length,1);
+  assert.equal(request.state.roundHistory,undefined);
   assert.doesNotMatch(JSON.stringify(request.state),/strengthEvidence|"probabilities"/);
 });
 
