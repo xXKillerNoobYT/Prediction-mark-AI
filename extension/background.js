@@ -1872,15 +1872,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(workingBudgetSavePending){reply({saved:false,reason:'working_budget_save_pending'});return false;}
       const stoppedState=()=>{
         const status=workflow?.status();
-        return ['stopped','completed'].includes(status?.state)&&!status.stopPending&&!status.recoveryPending
-          &&!pendingWorkflowStart&&!automaticArmPending&&!['armed','submitting'].includes(autoSession?.status().state)
-          &&![...privateRequests].some(record=>record.event==='COMMIT')?status.state:null;
+        if(!['stopped','completed'].includes(status?.state)||status.stopPending||status.recoveryPending
+          ||pendingWorkflowStart||automaticArmPending||['armed','submitting'].includes(autoSession?.status().state)
+          ||[...privateRequests].some(record=>record.event==='COMMIT'))return null;
+        return status.state==='stopped'&&status.reason==='user_stopped'?'confirmed_stopped':status.state;
       };
       if(!stoppedState()){reply({saved:false,reason:'working_budget_not_stopped'});return false;}
       workingBudgetSavePending=true;
       ownExecution.updateDeclaredPoolCap(message.declaredCapCents,stoppedState).then(
         book=>({saved:true,book}),
-        error=>({saved:false,reason:['declared_pool_required','working_budget_amount_invalid','working_budget_not_stopped'].includes(error.message)
+        error=>({saved:false,reason:['declared_pool_required','working_budget_amount_invalid','working_budget_not_stopped','working_budget_submission_pending'].includes(error.message)
           ?error.message:'own_ledger_unavailable'})
       ).finally(()=>{workingBudgetSavePending=false;}).then(reply);
       return true;

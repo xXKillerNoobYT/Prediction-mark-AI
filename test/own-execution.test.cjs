@@ -766,6 +766,19 @@ test('Predict history cannot invent a first receipt for an unattributed attempt'
   assert.equal((await f.store.readBook()).budget.reservedCents,42);
 });
 
+test('working budget save rechecks Stop at the write and preserves edit access after a refusal',async()=>{
+  const f=fixture();await f.init();
+  const previous=f.data();
+  let reads=0,state='confirmed_stopped';
+  f.controls.beforeRead=()=>{if(++reads===2)state=null;};
+  await assert.rejects(f.store.updateDeclaredPoolCap(100,()=>state),/working_budget_not_stopped/);
+  assert.deepEqual(f.data(),previous);
+  const saved=await f.store.updateDeclaredPoolCap(100,()=> 'confirmed_stopped');
+  assert.equal(saved.budget.declaredCapCents,100);
+  assert.equal(saved.activeRun,null);
+  assert.deepEqual(f.data().contexts,previous.contexts);
+});
+
 test('working budget cap retains pending reservations, receipts and later reconciliation',async()=>{
   const f=fixture();await f.init();
   const {review,context}=f.offer();

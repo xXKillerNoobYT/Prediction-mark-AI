@@ -1550,6 +1550,61 @@ test('working budget edit requires an existing stopped pool and persists across 
   assert.equal((await restarted.call({type:'OWN_POOL_STATUS'})).budget.declaredCapCents,250);
 });
 
+test('confirmed Stop after a worker restart retires the orphan run and permits a budget edit',async()=>{
+  const original=fixture({feed:true,realWorkflow:true});await original.capture();await original.ready();
+  const initialState=structuredClone(original.state);initialState.manualRatingsOrderHold=true;
+  const fresh=fixture({initialState,feed:true,realWorkflow:true});await fresh.capture();
+  const edit={type:'OWN_POOL_UPDATE',declaredCapCents:300},runId=initialState.appOwnedEntryJournal.ledger.runs[0].runId;
+  assert.equal((await fresh.call(edit)).saved,false,'cold worker alone cannot retire an open run');
+  const confirmed=await fresh.call({type:'WORKFLOW_STOP'});
+  assert.equal(confirmed.state,'stopped');assert.equal(confirmed.stopPending,false);
+  const result=await fresh.call(edit);
+  assert.equal(result.saved,true,result.reason);
+  assert.equal(result.book.budget.declaredCapCents,300);
+  const {ledger,contexts}=fresh.state.appOwnedEntryJournal;
+  assert.ok(Number.isSafeInteger(ledger.runs.find(r=>r.runId===runId).closedAt));
+  assert.deepEqual(ledger.attempts,initialState.appOwnedEntryJournal.ledger.attempts);
+  assert.deepEqual(contexts,initialState.appOwnedEntryJournal.contexts);
+  const reopened=fixture({initialState:fresh.state});
+  assert.equal((await reopened.call({type:'OWN_POOL_STATUS'})).budget.declaredCapCents,300);
+  assert.equal(fresh.clicks(),0);
+});
+
+test('budget edit sees an outstanding dispatch in the journal after a worker restart',async()=>{
+  let sent,finish;
+  const dispatched=new Promise(resolve=>{sent=resolve;}),nativeReply=new Promise(resolve=>{finish=resolve;});
+  const original=fixture({afterMockNativeClick:async()=>{sent();await nativeReply;}});
+  await original.ready();const reviewId=await original.prepare();
+  const command=original.call({type:'privateTicket',event:'COMMIT',reviewId});
+  await Promise.race([dispatched,command.then(()=>{throw Error('fixture did not reach synthetic dispatch');})]);
+  try{
+    const fresh=fixture({initialState:structuredClone(original.state),feed:true,realWorkflow:true});await fresh.capture();
+    const confirmed=await fresh.call({type:'WORKFLOW_STOP'});
+    assert.equal(confirmed.state,'stopped');assert.equal(confirmed.stopPending,false);
+    const before=structuredClone(fresh.state.appOwnedEntryJournal);
+    assert.equal(before.ledger.attempts[0].state,'DISPATCHED');
+    assert.ok(Date.parse(fresh.state.observation.observedAt)<before.contexts[0].attempt.expiresAt);
+    const result=await fresh.call({type:'OWN_POOL_UPDATE',declaredCapCents:300});
+    assert.equal(result.saved,false);
+    assert.equal(result.reason,'working_budget_submission_pending');
+    const {ledger,contexts}=fresh.state.appOwnedEntryJournal;
+    assert.equal(ledger.declaredCapCents,before.ledger.declaredCapCents);
+    assert.deepEqual(ledger.attempts,before.ledger.attempts);assert.deepEqual(contexts,before.contexts);
+    fresh.advance(3000);
+    assert.equal((await fresh.call({type:'OWN_POOL_UPDATE',declaredCapCents:300})).reason,'working_budget_submission_pending',
+      'permit expiry alone cannot recall a dispatched request');
+    finish();await command;
+    fresh.advance(2*900000);
+    const later=await fresh.call({type:'OWN_POOL_UPDATE',declaredCapCents:20});
+    assert.equal(later.saved,true,later.reason);
+    assert.equal(later.book.budget.reservedCents,before.ledger.attempts[0].reservedCents);
+    assert.equal(later.book.budget.availableDeclaredCents,0);
+    assert.deepEqual(fresh.state.appOwnedEntryJournal.ledger.attempts,before.ledger.attempts);
+    assert.deepEqual(fresh.state.appOwnedEntryJournal.contexts,contexts);
+    assert.equal(fresh.clicks(),0);
+  }finally{finish();await command;}
+});
+
 test('working budget serializes with Start and preserves the old cap on storage failure',async()=>{
   let entered,release;
   const writing=new Promise(resolve=>{entered=resolve;}),blocked=new Promise(resolve=>{release=resolve;});
