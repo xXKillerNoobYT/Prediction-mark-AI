@@ -9,7 +9,7 @@ const Estimates = require('../extension/estimate.js');
 
 function deferred() {
   let resolve;
-  return {promise:new Promise(done => { resolve = done; }), resolve:() => resolve()};
+  return {promise:new Promise(done => { resolve = done; }), resolve:value => resolve(value)};
 }
 function freshSource(at) {
   return {lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
@@ -73,7 +73,7 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
-        if(message.type==='OWN_POOL_STATUS')return options.executionBook||{status:'unsupported-fixture'};
+        if(message.type==='OWN_POOL_STATUS')return options.readBudget?options.readBudget():options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_UPDATE')return options.updateBudget?.(message);
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
@@ -2501,7 +2501,7 @@ test('Settings keeps only a verified receipt result as a dated observation after
       assert.ok(status().includes('Last checked '+new Date(now).toISOString()+' (current status unverified)'),caseName);
       assert.match(status(),expected);
     }else assert.doesNotMatch(status(),/Last checked|matching Robinhood order reference was saved|no matched receipt saved/,caseName);
-    assert.equal(f.panelMessages.filter(m=>m.type==='OWN_POOL_STATUS').length,1,caseName);
+    assert.equal(f.panelMessages.filter(m=>m.type==='OWN_POOL_STATUS').length,caseName==='invalid book'?2:1,caseName);
     assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.type==='privateTicket'),false,caseName);
   }
 });
@@ -4167,6 +4167,98 @@ test('working budget settings save reads back the cap and keeps verified values 
   assert.match(status.textContent,/Last verified: App working pool \$1\.00/);
   assert.deepEqual(f.panelMessages.filter(m=>m.type==='OWN_POOL_UPDATE').map(m=>m.declaredCapCents),[100,200]);
   assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+});
+
+for(const page of ['settings','panel','popup'])test('working budget recovers on '+page+' and preserves a typed draft until the stopped save',async()=>{
+  let now=Date.parse('2026-12-10T09:00:00Z'),reads=0;
+  const replies=[],initial={kind:'user-declared',declaredCapCents:500,reservedCents:42,debitedCents:50,availableDeclaredCents:408};
+  let current={scope:'app-owned-entry',ledgerId:'test-pool',revision:2,budget:initial};
+  const options={settings:page==='settings',panel:page==='panel',now,
+    readBudget:()=>++reads===1?{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'}:structuredClone(current),
+    updateBudget:({declaredCapCents})=>{
+      replies.push(declaredCapCents);current={...current,revision:3,budget:{...initial,declaredCapCents,availableDeclaredCents:declaredCapCents-92}};
+      return {saved:true,book:structuredClone(current)};
+    }};
+  const f=await harness(options),save=f.elements.get('ownPoolSave'),field=f.elements.get('ownPoolBudget');
+  const tick=async delta=>{f.setNow(now+=delta);f.render();await f.flush();};
+  await f.flush();assert.equal(save.hidden,true);f.edit('ownPoolBudget','3.57');
+  for(let i=0;i<4;i++)await tick(1000);
+  assert.equal(reads,1);await tick(1000);assert.equal(reads,2);assert.equal(save.hidden,false);
+  assert.equal(save.disabled,false);assert.equal(field.value,'3.57');
+  f.updateWorkflow({state:'running'});await tick(1000);assert.equal(save.disabled,true);
+  f.updateWorkflow({state:'stopped',stopPending:true});await tick(1000);assert.equal(save.disabled,true);
+  f.updateWorkflow({state:'stopped',stopPending:false});await tick(1000);assert.equal(save.disabled,false);
+  await f.click('ownPoolSave');assert.deepEqual(replies,[357]);assert.equal(field.value,'3.57');
+  assert.match(f.elements.get('ownPoolStatus').textContent,/pool \$3\.57 · committed \$0\.92 · available \$2\.65/);
+  const reopened=await harness({...options,now});await reopened.flush();
+  assert.equal(reopened.elements.get('ownPoolBudget').value,'3.57');assert.match(reopened.elements.get('ownPoolStatus').textContent,/committed \$0\.92/);
+  assert.equal(reopened.elements.get('ownPoolSave').disabled,false);
+  for(const view of [f,reopened])assert.equal(view.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||['PREPARE','COMMIT'].includes(m.event)),false);
+});
+test('working budget ignores a stale read after Save and preserves edits made while waiting for its response',async()=>{
+  const now=Date.parse('2026-12-10T09:00:00Z'),before={scope:'app-owned-entry',ledgerId:'test-pool',revision:1,
+    budget:{kind:'user-declared',declaredCapCents:500,reservedCents:42,debitedCents:50,availableDeclaredCents:408}};
+  const stale=deferred(),saving=deferred();let reads=0,saves=0;
+  const f=await harness({settings:true,now,readBudget:()=>++reads===1?before:stale.promise,updateBudget:()=>{saves++;return saving.promise;}});await f.flush();
+  await f.setStorage({appOwnedEntryJournal:{revision:2}});f.render();await f.flush();assert.equal(reads,2);
+  f.edit('ownPoolBudget','3.00');assert.equal(f.elements.get('ownPoolSave').disabled,false);
+  const result=f.click('ownPoolSave');await f.flush();assert.equal(saves,1);
+  f.edit('ownPoolBudget','4.00');
+  saving.resolve({saved:true,book:{...before,revision:2,budget:{...before.budget,declaredCapCents:300,availableDeclaredCents:208}}});
+  await result;stale.resolve(before);await f.flush();
+  assert.equal(f.elements.get('ownPoolBudget').value,'4.00');assert.match(f.elements.get('ownPoolStatus').textContent,/pool \$3\.00 · committed \$0\.92 · available \$2\.08/);
+  assert.match(f.elements.get('ownPoolSaveStatus').textContent,/current edit is unsaved/);
+  assert.equal(f.panelMessages.filter(m=>m.type==='OWN_POOL_UPDATE').length,1);
+});
+test('working budget rereads the latest storage revision when another page saves during a read',async()=>{
+  const now=Date.parse('2026-12-10T09:00:00Z');
+  const before={scope:'app-owned-entry',ledgerId:'test-pool',revision:1,
+    budget:{kind:'user-declared',declaredCapCents:500,reservedCents:42,debitedCents:50,availableDeclaredCents:408}};
+  const latest={...before,revision:3,budget:{...before.budget,declaredCapCents:400,availableDeclaredCents:308}};
+  const pending=deferred();let reads=0;
+  const f=await harness({settings:true,now,readBudget:()=>[before,pending.promise,latest][reads++]});
+  await f.flush();f.edit('ownPoolBudget','2.50');
+  await f.setStorage({appOwnedEntryJournal:{revision:2}});f.render();await f.flush();
+  await f.setStorage({appOwnedEntryJournal:{revision:3}});pending.resolve(before);await f.flush();
+  f.setNow(now+1000);f.render();await f.flush();
+  assert.equal(reads,3);assert.equal(f.elements.get('ownPoolBudget').value,'2.50');
+  assert.match(f.elements.get('ownPoolStatus').textContent,/pool \$4\.00 · committed \$0\.92 · available \$3\.08/);
+  assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_UPDATE'),false);
+});
+test('working budget reports an in-flight submission and recovers a lost save reply by reading the cap once',async()=>{
+  let now=Date.parse('2026-12-10T09:00:00Z'),n=0;
+  let current={scope:'app-owned-entry',ledgerId:'test-pool',revision:1,budget:{kind:'user-declared',declaredCapCents:500,reservedCents:91,debitedCents:1,availableDeclaredCents:408}};
+  const f=await harness({settings:true,now,readBudget:()=>current,updateBudget:({declaredCapCents})=>{
+    if(++n===1)return {saved:false,reason:'working_budget_submission_pending'};
+    current={...current,revision:2,budget:{...current.budget,declaredCapCents,availableDeclaredCents:declaredCapCents-92}};
+    throw Error('synthetic response lost');
+  }});await f.flush();f.edit('ownPoolBudget','3.00');await f.click('ownPoolSave');
+  assert.match(f.elements.get('ownPoolSaveStatus').textContent,/submission is still in flight/);assert.equal(f.elements.get('ownPoolBudget').value,'3.00');
+  assert.equal(f.elements.get('ownPoolSave').disabled,false);await f.click('ownPoolSave');
+  assert.equal(f.elements.get('ownPoolSave').disabled,true);assert.match(f.elements.get('ownPoolSaveStatus').textContent,/Failed to verify/);
+  f.setNow(now+5000);f.render();await f.flush();assert.equal(f.elements.get('ownPoolSave').disabled,false);
+  assert.match(f.elements.get('ownPoolSaveStatus').textContent,/Working budget verified/);
+  assert.match(f.elements.get('ownPoolStatus').textContent,/pool \$3\.00 · committed \$0\.92/);
+  assert.equal(f.panelMessages.filter(m=>m.type==='OWN_POOL_UPDATE').length,2);
+});
+
+test('working budget retains the stored cap and commitments after an invalid save reply and reopening Settings',async()=>{
+  const persisted={scope:'app-owned-entry',ledgerId:'test-pool',revision:1,
+    budget:{kind:'user-declared',declaredCapCents:500,reservedCents:60,debitedCents:32,availableDeclaredCents:408}};
+  const now=Date.parse('2026-12-10T09:00:00Z');
+  const options={settings:true,now,readBudget:()=>structuredClone(persisted),updateBudget:({declaredCapCents})=>
+    ({saved:true,book:{...persisted,budget:{kind:'user-declared',declaredCapCents}}})};
+  const f=await harness(options);await f.flush();f.edit('ownPoolBudget','2.50');await f.click('ownPoolSave');
+  assert.match(f.elements.get('ownPoolSaveStatus').textContent,/Failed to verify/);
+  assert.match(f.elements.get('ownPoolStatus').textContent,/Last verified: App working pool \$5\.00/);
+  f.setNow(now+5000);f.render();await f.flush();
+  assert.match(f.elements.get('ownPoolSaveStatus').textContent,/requested change was not confirmed/);
+  assert.equal(f.elements.get('ownPoolBudget').value,'2.50');
+  assert.equal(f.elements.get('ownPoolSave').disabled,false);
+  const reopened=await harness(options);await reopened.flush();
+  assert.equal(reopened.elements.get('ownPoolBudget').value,'5.00');
+  assert.match(reopened.elements.get('ownPoolStatus').textContent,/committed \$0\.92 · available \$4\.08/);
+  assert.equal(reopened.panelMessages.some(m=>['OWN_POOL_ENROLL','OWN_POOL_UPDATE'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
 });
 
 function separateBuyReview(fixture, snapshot, side='YES') {
