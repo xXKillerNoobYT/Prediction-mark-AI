@@ -325,7 +325,7 @@
       scope.attempts++;scope.lastAttemptAt=attemptedAt;
       const successor={roundKey:market.roundKey,start:market.start,end:market.end,exchangeContractId:market.exchangeContractId};
       let prepared;
-      try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold);}
+      try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold,provider.safety.priorExecutionWindowStart);}
       catch{return null;}
       if(!prepared||autoHold&&prepared===true||!valid())return null;
       const entry=prepared!==true?prepared:null;
@@ -401,7 +401,7 @@
       const valid=()=>current()&&now()>=attemptedAt&&now()-attemptedAt<entryProofMs;
       let prepared,admitted=false;
       try{
-        const result=await prepareRatingsEntry(intent,valid);
+        const result=await prepareRatingsEntry(intent,valid,safety.priorExecutionWindowStart);
         if(result?.priorOrderStart)prepared=result;
         if(!valid()){pending.diagnosticReason='proof_expired';return status();}
         if(!prepared){

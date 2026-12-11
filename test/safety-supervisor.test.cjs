@@ -65,6 +65,16 @@ function priorOrderFixture({restore=false,legacy=false,disk=null}={}){
     admit:()=>supervisor.scopePriorOrderStart(proof,next.observation,true)};
 }
 
+test('prior incident window for a bounded history lookup survives restart and legacy records',()=>{
+  for(const options of [{},{restore:true},{legacy:true}]){
+    const f=priorOrderFixture(options);
+    assert.equal(f.supervisor.status().priorExecutionWindowStart,f.row.start);
+    assert.deepEqual(f.proof.priorOrderMarkets,[f.row]);
+    assert.equal(f.admit(),true);
+    assert.equal(f.supervisor.status().priorExecutionWindowStart,undefined);
+  }
+});
+
 test('explicit prior-order Start retires only the old dated market supervisor hold across years and restart',()=>{
   for(const options of [{},{restore:true},{legacy:true}]){
     const f=priorOrderFixture(options),before=f.supervisor.incidents()[0];

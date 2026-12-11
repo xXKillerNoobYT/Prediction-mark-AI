@@ -122,11 +122,16 @@ function currentEntryAudit(proof,book){
   return {schema:'current-entry-audit/v1',roundKey:round.roundKey,contractFingerprint:round.contractFingerprint,
     coverageStartedAt:book.coverageStartedAt,validatedAt:book.validatedAt};
 }
-const priorOrderStartProof=(proof,book,incidentId,audit)=>({
-  incidentId,observerGeneration:proof.observation.acquisition.generation,roundKey:proof.binding.roundKey,
-  contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
-  symbol:proof.identity.symbol,priorOrderMarkets:book.priorOrderMarkets??[],...(audit?{currentEntryAudit:audit}:{})
-});
+function priorOrderStartProof(proof,book,incidentId,audit,incidentStart,pausedStart){
+  // The ledger has already checked every commitment and identified conflicting windows.
+  // The companion checks the incident window and, at rollover, the paused run's window.
+  const history=book.priorOrderMarkets??[];
+  const rows=incidentStart||pausedStart?history.filter(row=>row.start===incidentStart||row.start===pausedStart)
+    :history.length===1?history:[];
+  return {incidentId,observerGeneration:proof.observation.acquisition.generation,roundKey:proof.binding.roundKey,
+    contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
+    symbol:proof.identity.symbol,priorOrderMarkets:rows,...(audit?{currentEntryAudit:audit}:{})};
+}
 async function currentRunEntryMarket(observation){
   const run=entryEvidenceRun,status=workflow?.status();
   if(!run||!observation||!status||status.mode!==run.mode||status.stopPending
@@ -186,7 +191,7 @@ async function authorizePriorMarketStart(attempt,book,current){
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
     const checked=await ownExecution.readBook(captured.binding,{...captured,mode}),audit=currentEntryAudit(captured,checked);
     if(!quiet()||!audit||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
-    const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(captured,checked,provider.safety.incidentId,audit));
+    const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart));
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
   }else if(!unresolved&&!scoped.historicalAccounting)return null;
@@ -662,7 +667,7 @@ async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,a
     &&(!!historicalPause||order.kind==='PAUSED'&&order.reason==='user_pause'));
   return true;
 }
-async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold){
+async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold,incidentStart){
   const manual=mode==='manual';
   if(!manual&&(mode!=='auto'||!autoHold))return false;
   const quiet=()=>valid()&&!pendingWorkflowStart&&automaticQuiet(autoHold)
@@ -707,7 +712,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   if(!scopedForRun(book))return manual;
   if(!(await successorProof())||epoch!==ownEpoch)return false;
   return {
-    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId),
+    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId,null,incidentStart,pause.windowStart),
     async accept(){
       const proof=await successorProof();
       if(!proof||epoch!==ownEpoch)return false;
@@ -720,7 +725,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
     }
   };
 }
-async function prepareRatingsEntry(intent,valid){
+async function prepareRatingsEntry(intent,valid,incidentStart){
   const blocked=blocker=>({blocker});
   const quiet=()=>valid()&&!pendingWorkflowStart&&ratingsFence&&!ordinaryRunAdmitted
     &&automaticQuiet()&&![...privateRequests].some(record=>financialCommand(record.event));
@@ -751,7 +756,7 @@ async function prepareRatingsEntry(intent,valid){
   if(!(await freshProof())||epoch!==ownEpoch)return blocked('private_identity_unverified');
   let attempted=false,provisionalRunId=null;
   return {
-    priorOrderStart:priorOrderStartProof(proof,book,intent.incidentId,currentEntryAudit(proof,book)),
+    priorOrderStart:priorOrderStartProof(proof,book,intent.incidentId,currentEntryAudit(proof,book),incidentStart),
     async accept(){
       if(attempted)return false;attempted=true;
       const latestProof=await freshProof();

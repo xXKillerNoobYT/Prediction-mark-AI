@@ -276,6 +276,9 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       && a.reasons.includes('quotes_missing') && a.reasons.every(reason=>
         ['execution_uncertain','event_missing','round_unverified','quotes_missing','capture_unpaired'].includes(reason));
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,ratingsOnlyReady,
+      ...(ratingsOnlyReady&&i.window&&i.executionRoundKey!==null&&Date.parse(i.window.start)%900000===0
+        &&Date.parse(i.window.end)===Date.parse(i.window.start)+900000&&Date.parse(i.window.end)<=Date.parse(s.window.start)
+        ?{priorExecutionWindowStart:i.window.start}:{}),
       ...(ratingsOnlyReady&&priorIncidentBound(i,s,lastInput)?{boundPriorExecution:true}:{}),
       ...(ratingsOnlyWindowGap?{ratingsOnlyWindowGap:true}:{}),
       ratingsOnlyMarket:ratingsOnlyReady||ratingsOnlyBoundary?{roundKey:s.roundKey,exchangeContractId:s.exchangeContractId??null,start:s.window.start,end:s.window.end,
