@@ -43,9 +43,9 @@ function settled(identity,at,winner='YES'){
 }
 test('shadow records a public would-prepare, never a real holding, and resting limit needs a forward quote crossing',t=>{
   const f=fixture(t);let s=f.ledger.observe(input());assert.equal(s.status,'recording');assert.equal(current(s).entry.wouldPrepare,true);
-  assert.equal(current(s).entry.exactLiveSubmission,false);assert.equal(current(s).entry.limitCents,59);assert.equal(current(s).entry.fill,null);
+  assert.equal(current(s).entry.exactLiveSubmission,false);assert.equal(current(s).entry.limitCents,60);assert.equal(current(s).entry.fill,null);
   const bytes=fs.readFileSync(f.filePath,'utf8');s=f.ledger.observe(input());assert.equal(fs.readFileSync(f.filePath,'utf8'),bytes);
-  s=f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);assert.equal(current(s).phase,'held');assert.equal(current(s).entry.fill.priceCents,59);
+  s=f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);assert.equal(current(s).phase,'held');assert.equal(current(s).entry.fill.priceCents,60);assert.equal(current(s).entry.fill.quoteCents,59);
   assert.equal(current(s).entry.fill.at,iso(T+1000));assert.doesNotMatch(JSON.stringify(s)+fs.readFileSync(f.filePath,'utf8'),/private-secret|privateReply|"holdings"|privateCanary/);
   const restart=f.reopen();assert.deepEqual(restart.status(T+1000),s);restart.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
   assert.equal(current(restart.status(T+1000)).entry.quantity,1);
@@ -148,9 +148,9 @@ test('settlement uses exact saved identity and resolves only once; outcome and n
   let calls=0;const f=fixture(t,{settlementReader:{read:async identity=>{calls++;return settled(identity,f.now);}}});
   f.ledger.observe(input());f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59}),T+1000);
   f.setNow(Date.parse(input().observation.window.end)+2000);let s=await f.ledger.resolvePending();
-  assert.equal(s.metrics.settlementWins,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.netAfterAllCostsCents,37);
+  assert.equal(s.metrics.settlementWins,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.netAfterAllCostsCents,36);
   const expensive=roundEconomics({...s.rounds[0],policy:{...s.rounds[0].policy,runningCostPerRoundCents:50}},f.now);
-  assert.equal(expensive.settlementOutcome,'win');assert.equal(expensive.profitable,false);assert.equal(expensive.netAfterAllCostsCents,-11);
+  assert.equal(expensive.settlementOutcome,'win');assert.equal(expensive.profitable,false);assert.equal(expensive.netAfterAllCostsCents,-12);
   const development=fixture(t);assert.ok(current(development.ledger.observe(input(T,{runningCost:50}))).entry,
     'Jev development expense is reported separately and does not block a trading-fee-positive reference entry');
   const expensiveSettlement=fixture(t);assert.equal(current(expensiveSettlement.ledger.observe(input(T,{settlementFee:50}))).entry,null,
@@ -163,8 +163,8 @@ test('early close profit stays separate from a later losing settlement',async t=
   let s=f.ledger.observe(input(T+2000,{yesBid:75,yesAsk:76,p:.1,action:'WAIT',settlementFee:null}),T+2000);
   assert.equal(current(s).phase,'closed');assert.equal(current(s).exit.fill.priceCents,75);
   f.setNow(Date.parse(input().observation.window.end)+2000);s=await f.ledger.resolvePending();
-  assert.equal(s.metrics.settlementLosses,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.grossPnlCents,16);
-  assert.equal(s.metrics.feesCents,4);assert.equal(s.metrics.netAfterAllCostsCents,10,'unknown settlement fee is inapplicable after early close');
+  assert.equal(s.metrics.settlementLosses,1);assert.equal(s.metrics.profitableRounds,1);assert.equal(s.metrics.grossPnlCents,15);
+  assert.equal(s.metrics.feesCents,4);assert.equal(s.metrics.netAfterAllCostsCents,9,'unknown settlement fee is inapplicable after early close');
 });
 test('archive duplicates replay once, malformed or partial records block instead of resetting',t=>{
   const f=fixture(t);f.ledger.observe(input());const original=fs.readFileSync(f.filePath,'utf8');
@@ -246,7 +246,24 @@ test('running cost freezes per round, changes prospectively, and missing quarter
 });
 
 
-test('VR2 compatibility reopens immutable v1 records and starts a distinct v2 cohort without replaying old selection',t=>{
+test('VR3 compatibility preserves persisted v2 cohort terms without reselecting its entries',t=>{
+  const f=fixture(t);f.ledger.observe(input());
+  const hash=value=>require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const rows=fs.readFileSync(f.filePath,'utf8').trim().split(/\r?\n/).map(line=>JSON.parse(line));
+  const cohort=rows.find(row=>row.type==='cohort').value;
+  cohort.sessionKey=hash(['session','public-session','ev-entry-action-v2']);cohort.id=hash([cohort.sessionKey,cohort.startedAt]);
+  for(const {type,value} of rows){
+    value.policy.id='ev-entry-action-v2';
+    if(type==='round'){value.cohortId=cohort.id;value.id=hash([cohort.id,value.start]);}
+  }
+  const saved=rows.map(row=>JSON.stringify(row)+'\n').join('');
+  fs.writeFileSync(f.filePath,saved);const reopened=f.reopen(),before=reopened.status(T);
+  assert.equal(before.status,'recording');assert.equal(current(before).policy.id,'ev-entry-action-v2');
+  const next=reopened.observe(input(T+Q),T+Q);assert.equal(next.status,'recording');assert.equal(current(next).policy.id,'ev-entry-action-v3');
+  assert.notEqual(current(next).cohortId,current(before).cohortId);assert.ok(fs.readFileSync(f.filePath,'utf8').startsWith(saved));
+});
+
+test('VR2 compatibility reopens immutable v1 records and starts a distinct v3 cohort without replaying old selection',t=>{
   // Generated by the original ac30fe7 writer; CI needs no historical Git objects.
   const f=fixture(t),saved=fs.readFileSync(path.join(__dirname,'fixtures/legacy-shadow-v1.jsonl'),'utf8').replace(/\r\n/g,'\n');
   assert.equal(require('node:crypto').createHash('sha256').update(saved).digest('hex'),'586ad395c06e588f60bb97160c8ac6c49bbec7378d7fafc3ad6749b816828918');
@@ -256,7 +273,7 @@ test('VR2 compatibility reopens immutable v1 records and starts a distinct v2 co
   const pausedAt=T+Q,paused=reopened.observe({...input(pausedAt),jevRunning:false,observerRunning:false},pausedAt);
   assert.equal(fs.readFileSync(f.filePath,'utf8'),saved);assert.equal(paused.policy.id,'price-aware-action-v1');
   assert.deepEqual([...new Set(paused.rounds.map(r=>r.policy.id))],['price-aware-action-v1']);
-  const nextAt=pausedAt+1000,next=reopened.observe(input(nextAt),nextAt);assert.equal(next.status,'recording');assert.equal(next.policy.id,'ev-entry-action-v2');
+  const nextAt=pausedAt+1000,next=reopened.observe(input(nextAt),nextAt);assert.equal(next.status,'recording');assert.equal(next.policy.id,'ev-entry-action-v3');
   assert.equal(next.policy.version,1);assert.notEqual(current(next).cohortId,current(before).cohortId);assert.equal(current(next).entry.strength,10);
   assert.equal(fs.readFileSync(f.filePath,'utf8').startsWith(saved),true);assert.equal(current(before).policy.id,'price-aware-action-v1');
   f.setNow(nextAt);assert.deepEqual(f.reopen().status(nextAt),next);

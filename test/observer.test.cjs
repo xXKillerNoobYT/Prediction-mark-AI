@@ -44,6 +44,7 @@ test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves fini
   ].map(delta=>({...good,...delta}))])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
   const absent={...good,buy:{YES:null,NO:null}};assert.deepEqual(P.sanitizeManualUiDiagnostic(absent),absent);
   assert.equal(P.manualUiBlocker('own_run_unavailable'),'own_run_unavailable');assert.equal(P.manualUiBlocker('PRIVATE_STRING'),'unrecognized_blocker');
+  for(const reason of ['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid','own_quarter_identity_changed','current_entry_already_attempted'])assert.equal(P.manualUiBlocker(reason),reason);
 });
 
 for(const version of [1,2])test(`B1 Manual UI diagnostic v${version} actual route is RAM only, ordered, age bounded and cannot issue collector controls`,async t=>{

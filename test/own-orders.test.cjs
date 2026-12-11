@@ -145,15 +145,17 @@ test('malformed missing restored state stale revisions and extra persisted priva
   assert.equal(L.validate(s),true);assert.equal(L.validate(null),false);
 });
 
-test('bounded history holds instead of evicting used reviews or uncertain attempts',()=>{
+test('passing 256 attempts never drops a used review, receipt or commitment',()=>{
   const L=load();let s=setup();
-  for(let i=0;i<L.MAX_ATTEMPTS;i++){
+  for(let i=0;i<256;i++){
     s=apply(L,'reserveAttempt',s,attempt({attemptId:'a-'+i,reviewId:'r-'+i,quantity:1,reservedCents:44,at:T+2+i*2}));
     s=apply(L,'applyNoClick',s,noClick({attemptId:'a-'+i,observedAt:T+3+i*2,receivedAt:T+3+i*2,at:T+3+i*2}));
   }
-  assert.equal(s.attempts.length,L.MAX_ATTEMPTS);assert.equal(s.attempts[0].reviewId,'r-0');
-  assert.throws(()=>apply(L,'reserveAttempt',s,attempt({attemptId:'overflow',reviewId:'overflow',at:T+1000})),/ledger_capacity/);
-  assert.equal(L.summarize(s).liabilityCents,0);
+  const history=structuredClone(s.attempts);
+  s=apply(L,'reserveAttempt',s,attempt({attemptId:'overflow',reviewId:'overflow',at:T+1000}));
+  assert.equal(s.attempts.length,257);assert.deepEqual(s.attempts.slice(0,256),history);
+  assert.equal(L.summarize(s).liabilityCents,204);
+  assert.throws(()=>apply(L,'reserveAttempt',s,attempt({attemptId:'again',reviewId:'r-0',at:T+1001})),/review_already_used/);
 });
 
 test('quantity settings are frozen with the run and cannot change beneath its reviewed reservation',()=>{
@@ -400,4 +402,16 @@ test('prior pending with unknown cumulative fees cannot inherit the known-pendin
     const known=apply(L,'applyOwnedReceipt',s,proof({status,filledQuantity:partial?2:0,remainingQuantity:partial?3:5,receiptSequence:2,at:T+4,observedAt:T+4,receivedAt:T+4,sourceUpdatedAt:T+4}));
     assert.equal(L.entryAdmission(known,nextEntry()).allowed,true);assert.equal(known.attempts[0].confirmedFeeCents,0);
   }
+});
+
+test('a stopped unused run never consumes a lifetime start while referenced runs survive',()=>{
+  const L=load();let s=reserved();
+  s=apply(L,'applyOwnedReceipt',s,proof({status:'FILLED',filledQuantity:5,remainingQuantity:0}));
+  const a=s.attempts[0];
+  s=apply(L,'stopRun',s,{runId:'manual-1',at:T+3});
+  for(let i=0;i<70;i++){const runId='empty-'+i,at=T+4+i;
+    s=apply(L,'beginRun',s,run({runId,at}));s=apply(L,'stopRun',s,{runId,at});
+  }
+  assert.ok(s.runs.length<=32);assert.ok(s.runs.some(r=>r.runId==='manual-1'));
+  assert.deepEqual(s.attempts,[a]);assert.equal(L.summarize(s).liabilityCents,204);
 });

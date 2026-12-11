@@ -21,6 +21,9 @@ test('workflow diagnostics public receipt retains only typed enums and original 
   }
   for(const invalid of [[],null,'PRIVATE_CANARY'])assert.deepEqual(workflowHealth({...health,diagnostic:invalid}),health);
   const stopped={...diagnostic,operation:'stop',stage:'stop_confirmation',code:null};
+  for(const transitionReason of ['provider_purpose_changed','observer_replaced','countdown_anchor_changed'])
+    assert.deepEqual(workflowHealth({...health,diagnostic:{...stopped,transitionReason}}).diagnostic,{...stopped,transitionReason});
+  assert.deepEqual(workflowHealth({...health,diagnostic:{...stopped,transitionReason:'PRIVATE_CANARY'}}).diagnostic,stopped);
   const entryRefusal='promotion_scope_persistence';
   assert.deepEqual(workflowHealth({...health,diagnostic:{...stopped,entryRefusal}}).diagnostic,{...stopped,entryRefusal});
   assert.deepEqual(workflowHealth({...health,diagnostic:{...stopped,entryRefusal:'PRIVATE_CANARY'}}).diagnostic,stopped);

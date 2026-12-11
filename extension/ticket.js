@@ -503,11 +503,14 @@
         :['FILLED','SETTLED'].includes(status)?filledQuantity===quantity&&remainingQuantity===0
         :status==='REJECTED'?filledQuantity===0&&remainingQuantity===0
         :['CANCELED','EXPIRED'].includes(status)&&filledQuantity<quantity&&remainingQuantity===0;
-      if(!status||side!==review.side||value(scope,['Action'])!=='Buy'
-        ||quantity!==review.quantity||limitCents!==review.limitCents||!Number.isSafeInteger(filledQuantity)||!Number.isSafeInteger(remainingQuantity)
+      const matches=side===review.side&&value(scope,['Action'])==='Buy'&&quantity===review.quantity&&limitCents===review.limitCents;
+      const currentUpdate=Number.isFinite(sourceUpdatedAt)&&sourceUpdatedAt>=startedAt&&sourceUpdatedAt<=observedAt;
+      // Only the original owned component can establish this provisional ID after the click.
+      // It is not a receipt or permission to retry.
+      const reference=matches&&status&&currentUpdate?{orderId,sourceUpdatedAt}:null;
+      if(!reference||!Number.isSafeInteger(filledQuantity)||!Number.isSafeInteger(remainingQuantity)
         ||!quantitiesValid
-        ||feeText!==null&&(!Number.isSafeInteger(feeCents)||feeCents<0)
-        ||!Number.isFinite(sourceUpdatedAt)||sourceUpdatedAt<startedAt||sourceUpdatedAt>observedAt)return {diagnostic:'receipt_fields_unverified'};
+        ||feeText!==null&&(!Number.isSafeInteger(feeCents)||feeCents<0))return {diagnostic:'receipt_fields_unverified',reference};
       return {receipt:{brokerOrderId:orderId,status,side,quantity,limitCents,filledQuantity,remainingQuantity,feeCents,feeUnit:feeCents===null?null:'cents',
         observedAt,receivedAt:observedAt,sourceUpdatedAt}};
     }
@@ -519,18 +522,34 @@
       if(value(scope,['Order ID','Order number'])!==null)return noClick('owned_review_lineage_unverified');
       const existingIds=new Set(all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))).map(node=>text(node.nextElementSibling)).filter(Boolean));
       const button=reviewOwnership.summary?reviewOwnership.final:uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
+      const form=scope.closest('form'),parent=scope.parentElement;
+      const slot=form&&form!==scope&&parent&&form.contains(parent)
+        ?{form,parent,left:scope.previousElementSibling,right:scope.nextElementSibling,count:parent.childElementCount}:null;
       if(!button||!click(button,check))return noClick('submission_not_started');
-      // Only this exact owned Review component may establish the first result; global history is never scanned.
-      let receiptDiagnostic;
+      let receiptDiagnostic,reference=null,conflict=false;
       const receipt=await waitFor(()=>{
         if(now()>=permit.expiresAt)return null;
-        if(!scope.isConnected||!visible(scope)){receiptDiagnostic='review_gone';return null;}
-        const stillReview=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)))
-          ||summary&&all(scope,'span').some(node=>!node.children.length&&text(node)==='Order Summary');
+        let result=scope;
+        if(!scope.isConnected){
+          if(!reference||conflict||!slot?.form.isConnected||!slot.form.contains(slot.parent)
+            ||slot.parent.childElementCount!==slot.count){receiptDiagnostic='review_gone';return null;}
+          result=slot.left?slot.left.nextElementSibling:slot.parent.firstElementChild;
+          if(!result||result.parentElement!==slot.parent||result.closest('form')!==slot.form
+            ||result.previousElementSibling!==slot.left||result.nextElementSibling!==slot.right){receiptDiagnostic='review_gone';return null;}
+        }
+        if(!visible(result)){receiptDiagnostic='review_gone';return null;}
+        const stillReview=all(result,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)))
+          ||summary&&all(result,'span').some(node=>!node.children.length&&text(node)==='Order Summary');
         if(stillReview){receiptDiagnostic='review_still_visible';return null;}
-        const facts=ownedFacts(scope,review,startedAt);
-        if(facts.receipt&&!existingIds.has(facts.receipt.brokerOrderId))return facts.receipt;
-        receiptDiagnostic=facts.diagnostic||'receipt_id_unverified';return null;
+        const facts=ownedFacts(result,review,startedAt),receipt=facts.receipt;
+        const observed=receipt?{orderId:receipt.brokerOrderId,sourceUpdatedAt:receipt.sourceUpdatedAt}:facts.reference;
+        if(observed){
+          if(existingIds.has(observed.orderId)||reference&&(observed.orderId!==reference.orderId
+            ||observed.sourceUpdatedAt<reference.sourceUpdatedAt))conflict=true;
+          if(!conflict&&result===scope)reference=observed;
+          if(!conflict&&receipt&&reference?.orderId===observed.orderId)return receipt;
+        }
+        receiptDiagnostic=conflict?'receipt_id_unverified':facts.diagnostic||'receipt_id_unverified';return null;
       },()=>check()&&now()<permit.expiresAt);
       return {clicked:true,...(receipt?{receipt}:receiptDiagnostic?{receiptDiagnostic}:{}),observedAt:now(),receivedAt:now()};
     }

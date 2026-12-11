@@ -77,7 +77,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   // Display history is never a fallback for the current action forecast.
   let lastSuccessfulForecast = null;
   let contextFailure=null;
-  let lastSafetyBlock=null;
+  let lastSafetyBlock=null,ratingsStopReason=null;
   let calls = 0, discarded = 0, cost = 0,lastRequestedCapture=null,unknownBillingEvents=0;
   const keyCosts=createKeyCostStudy({now,readUsage:typeof usageFetchImpl==='function'?async()=>{
     if(!key)return {status:'unknown'};
@@ -191,12 +191,13 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(!ratingsOnly())return;
     const market=analysisIntent.market;
     if(!observation || observation.roundKey!==market.roundKey || conflictingInstrument(market,observation)){
-      endRatings();
+      endRatings('successor_contract_unverified');
     }else if(market.exchangeContractId==null && observation.exchangeContractId!=null){
       analysisIntent.market={...market,exchangeContractId:observation.exchangeContractId};
     }
   }
-  function endRatings(){
+  function endRatings(cause){
+    ratingsStopReason=cause;
     cancel();analysisIntent=null;running=false;forecastRefreshPending=false;lastForecast=null;state='safety_paused';
   }
   function ratingsDataState(safety,intent=analysisIntent){
@@ -214,8 +215,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const same=!!market&&sameRatingsMarket(prior,market);
     const adjacent=market?.start===prior.end && Date.parse(market.end)===end+900000;
     if(market?.boundary===true&&market.capturedAt===null){
-      // A retained expired label can sustain an existing wait, but supplies no acquisition proof.
-      return safety.ratingsOnlyReady===false&&state==='waiting_for_current_data'&&inBoundary&&same&&!intent.successor
+      // A matching expired label may arrive before the gap heartbeat. It can keep an already
+      // bound run idle until the original deadline; it never verifies the next market.
+      return safety.ratingsOnlyReady===false&&inBoundary&&same&&!intent.successor
         &&typeof prior.exchangeContractId==='string'&&!!prior.exchangeContractId&&!conflictingInstrument(prior,market)?'rollover':null;
     }
     const bound=market&&(intent.successor || (same?prior:null));
@@ -414,7 +416,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         if(state!=='waiting_for_current_data')cancel();
         lastForecast=null;state='waiting_for_current_data';
       }else{
-        endRatings();
+        const cause=!ownsAnalysisTransport(safety)?'observer_replaced'
+          :safety.observerGeneration!==analysisIntent.generation?'observer_generation_changed'
+          :safety.incidentId!==analysisIntent.incidentId?'incident_changed':'ratings_inputs_unavailable';
+        endRatings(cause);
       }
       return safety;
     }
@@ -598,6 +603,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       cancel();lastForecast=null;waitUntil=end;state='waiting_for_next_cycle';return status();
     }
     if (body.action === 'start' && running && body.newSession!==true) return status();
+    if(body.action==='start'&&key&&running)ratingsStopReason=null;
     if (body.action === 'start' && key && (body.newSession===true||['idle','completed'].includes(analysisSession.phase))) {
       forecastRefreshPending=false;
       analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
@@ -660,6 +666,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(ratingsOnly()?['ratings_only']:[]),...(eligibleRecommendation?.reasonCodes || []),
     ];
     return {configured:!!key, running, purpose:ratingsOnly()?'ratings_only':null,
+      ...(ratingsStopReason&&state==='safety_paused'?{ratingsStopReason}:{}),
       ...(manualRatingsPause?{manualRatingsPause:{...manualRatingsPause.proof}}:{}),
       ...(ratingsOnly()&&analysisIntent.inherited&&running&&state==='waiting_for_current_data'&&!lastForecast&&!safety?.ratingsOnlyReady?{ratingsRolloverWaiting:true}:{}),
       ratingsOnlyInstrumentId:ratingsOnly()?analysisIntent.market.exchangeContractId??null:null,

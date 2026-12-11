@@ -186,13 +186,13 @@ test('the real public shadow export flows through the adapter without private st
         inputObservation:{...o,spotContext:spot},inputAsOf:iso(at),expiresAt:iso(at+5000),roundKey:o.roundKey,inputFingerprint:P.marketFingerprint(o,spot)},privateReply:{holdings:'PRIVATE_CANARY'}};}
   ledger.observe(input(now,59));now+=1000;ledger.observe(input(now,58));now+=1000;ledger.observe(input(now,75,.1));
   now=T+Q+2000;const archived=ledger.export(now),result=evaluateResearch({shadow:archived});
-  assert.equal(result.performance.trading.netCents,12);assert.equal(result.performance.jev.planningExpenseCents,2);assert.equal(result.performance.allIn.netCents,10);
+  assert.equal(result.performance.trading.netCents,11);assert.equal(result.performance.jev.planningExpenseCents,2);assert.equal(result.performance.allIn.netCents,9);
   assert.equal(result.coverage.partialCycles,1);assert.equal(result.profitabilityVerified,false);assert.doesNotMatch(JSON.stringify(result),/PRIVATE_CANARY|holdings|privateReply/);ledger.close();
 });
 
 
 test('VR2 compatibility evaluates known policy cohorts separately and rejects unknown policy identities',()=>{
-  for(const id of ['price-aware-action-v1','ev-entry-action-v2']){
+  for(const id of ['price-aware-action-v1','ev-entry-action-v2','ev-entry-action-v3']){
     const original=row(0);original.policy.id=id;const saved=JSON.stringify(original),result=evaluate([original]);
     assert.equal(result.rejected.rounds,0);assert.equal(result.basis.policyId,id);assert.equal(result.basis.policyVersion,1);
     assert.equal(JSON.stringify(original),saved);assert.equal(result.performance.trading.netCents,16);
@@ -200,5 +200,5 @@ test('VR2 compatibility evaluates known policy cohorts separately and rejects un
   for(const [id,version]of [['unknown-future-policy',1],['ev-entry-action-v2',2]]){
     const r=row(0);Object.assign(r.policy,{id,version});assert.equal(evaluate([r]).rejected.rounds,1);
   }
-  const a=row(0),b=row(1);b.policy.id='ev-entry-action-v2';assert.throws(()=>evaluate([a,b]),/ambiguous_policy/);
+  const a=row(0),b=row(1);a.policy.id='ev-entry-action-v2';b.policy.id='ev-entry-action-v3';assert.throws(()=>evaluate([a,b]),/ambiguous_policy/);
 });

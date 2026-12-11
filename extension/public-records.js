@@ -235,6 +235,10 @@ const promotionRefusals=new Set(['promotion_superseded','promotion_inactive','pr
   'promotion_session_mismatch','promotion_market_unverified','promotion_context_unavailable','promotion_proof_mismatch',
   'promotion_scope_refused','promotion_confirmation_failed','promotion_scope_incident','promotion_scope_capture',
   'promotion_scope_market','promotion_scope_history','promotion_scope_persistence']);
+const transitionReasons=new Set(['observer_replaced','observer_generation_changed','provider_purpose_changed','incident_changed',
+  'ratings_binding_unverified','ratings_inputs_unavailable','countdown_anchor_changed','countdown_deadline_changed','countdown_limit_changed',
+  'countdown_phase_changed','successor_contract_unverified','provider_transition_unverified','provider_status_timeout']);
+const sanitizeTransitionReason=value=>transitionReasons.has(value)?value:null;
 const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
   'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
@@ -263,7 +267,8 @@ function sanitizeRolloverMarkers(value) {
     ?Object.fromEntries(keys.map(key=>[key,value[key]])):null;
 }
 
-const manualUiBlockers=new Set(['unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
+const manualUiBlockers=new Set(['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid',
+  'own_quarter_identity_changed','current_entry_already_attempted','unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
   'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',
   'manual_run_unknown','manual_run_stopped','manual_run_paused','manual_run_starting','manual_run_completed',
   'not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete','pending_next_cycle','user_stopped',
@@ -537,7 +542,7 @@ function matchesPublicFeedResume(safety,proof){
     &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

@@ -49,7 +49,7 @@ const privateRounds=new Map();
 let ownEpoch=0;
 let pendingWorkflowStart=null;
 let workingBudgetSavePending=false,automaticArmPending=0;
-let priorMarketEntryRun=null;
+let entryEvidenceRun=null;
 let manualContinuationRun=null;
 let autoContinuationRun=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
@@ -59,7 +59,7 @@ const ratingsFenceBoot=chrome.storage.local.get(ratingsFenceKey).then(value=>{
   ratingsFence=value[ratingsFenceKey]!==undefined&&value[ratingsFenceKey]!==false;
 }).catch(()=>{ratingsFence=true;});
 const ratingsHold=()=>ratingsFence&&(!ordinaryRunAdmitted||workflow?.status().state!=='running');
-const manualPriorOrderScope=()=>manualContinuationRun!==null||priorMarketEntryRun?.mode==='manual';
+const manualPriorOrderScope=()=>manualContinuationRun!==null||entryEvidenceRun?.mode==='manual'&&entryEvidenceRun.priorHold===true;
 const financialCommand=event=>['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT'].includes(event);
 const ratingsLocked=()=>({status:{kind:'PAUSED',reason:'own_submission_unresolved'},order:{kind:'PAUSED',reason:'own_submission_unresolved'}});
 const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
@@ -77,7 +77,7 @@ function revokeWorkflowStopAuthority(){
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   const heldRun=manualContinuationRun||autoContinuationRun||autoSession?.ownedRolloverHold?.()?.runId;
   manualContinuationRun=null;autoContinuationRun=null;
-  priorMarketEntryRun=null;
+  entryEvidenceRun=null;
   revokeSettlementAuthority();revokeOwnExecution();
   const previousRunAdmitted=ordinaryRunAdmitted;ordinaryRunAdmitted=false;
   void ratingsFenceBoot.then(()=>{
@@ -112,22 +112,22 @@ const priorOrderStartProof=(proof,book,incidentId)=>({
   contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
   symbol:proof.identity.symbol,priorOrderMarkets:book.priorOrderMarkets
 });
-async function priorRunEntryMarket(observation){
-  const run=priorMarketEntryRun,status=workflow?.status();
+async function currentRunEntryMarket(observation){
+  const run=entryEvidenceRun,status=workflow?.status();
   if(!run||!observation||!status||status.mode!==run.mode||status.stopPending
     ||!(['starting','running'].includes(status.state)||status.state==='paused'&&status.recoveryPending))return null;
   const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  return priorMarketEntryRun===run&&proof&&observation.acquisition?.generation===proof.observation.acquisition.generation
+  return entryEvidenceRun===run&&proof&&observation.acquisition?.generation===proof.observation.acquisition.generation
     &&samePublicContract(proof.identity,PublicSettlementProof.captureIdentity(observation,proof.binding,Date.now()))?{...proof,mode:run.mode}:null;
 }
 async function ownBook(observation){
   if(!ownExecution)return ownUnavailable();
-  const run=priorMarketEntryRun;
-  const proof=await priorRunEntryMarket(observation);
+  const run=entryEvidenceRun;
+  const proof=await currentRunEntryMarket(observation);
   const binding=observation?{roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,
     contractFingerprint:PublicRecords.contractFingerprint(observation)}:null;
   const book=await ownExecution.readBook(binding,proof);
-  return proof&&(priorMarketEntryRun!==run||book.activeRun?.runId!==run?.runId)
+  return proof&&(entryEvidenceRun!==run||book.activeRun?.runId!==run?.runId)
     ?ownExecution.readBook(binding):book;
 }
 function entryMarketPairPending(state){
@@ -159,7 +159,7 @@ async function authorizePriorMarketStart(attempt,book,current){
   const scoped=await ownExecution.readBook(proof.binding,{...proof,mode});
   if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
     ||(unresolved&&scoped.priorMarketSubmissionHeld!==true)
-    ||(!scoped.priorOrderMarkets?.length&&!(mode==='manual'&&scoped.manualHistoricalAccounting)))return null;
+    ||(!scoped.priorOrderMarkets?.length&&!scoped.historicalAccounting))return null;
   const provider=await workflowProvider();
   if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
@@ -169,7 +169,7 @@ async function authorizePriorMarketStart(attempt,book,current){
     const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(proof,scoped,provider.safety.incidentId));
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
-  }else if(!unresolved&&!(mode==='manual'&&scoped.manualHistoricalAccounting))return null;
+  }else if(!unresolved&&!scoped.historicalAccounting)return null;
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!quiet()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
     ||!samePublicContract(latest.identity,proof.identity)||latest.observation.acquisition.generation!==proof.observation.acquisition.generation)return null;
@@ -253,7 +253,7 @@ function startPanelWorkflow(message){
   };
   attempt.task=start().finally(()=>{
     // Queue retirement behind the original journal write and before a subsequent Start can enroll.
-    if(attempt.provisionalRunId&&priorMarketEntryRun?.runId===attempt.provisionalRunId)priorMarketEntryRun=null;
+    if(attempt.provisionalRunId&&entryEvidenceRun?.runId===attempt.provisionalRunId)entryEvidenceRun=null;
     if(attempt.provisionalRunId)void ownExecution.discardProvisionalRun(attempt.provisionalRunId).catch(()=>{});
     if(pendingWorkflowStart===attempt)pendingWorkflowStart=null;
   });
@@ -286,7 +286,7 @@ async function prepareOwnedWorkflow(attempt,valid){
     let book=await ownBook(null);if(!current())return workflow.status();
     let priorMarket=null;
     const hasOwnedReceipt=book.state==='ready'&&book.priorOwnedRounds?.some(order=>typeof order.brokerOrderId==='string');
-    const historicalAccountingHold=message.mode==='manual'&&['own_fees_unknown','run_cap_exceeded'].includes(book.reason);
+    const historicalAccountingHold=['own_fees_unknown','run_cap_exceeded'].includes(book.reason);
     if(book.reason==='own_submission_unresolved'||message.requireStopped===true&&(hasOwnedReceipt||historicalAccountingHold)){
       const checkedAt=Date.now();
       try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch(error){
@@ -322,7 +322,7 @@ async function prepareOwnedWorkflow(attempt,valid){
       maxContractsPerCycle:message.limits.maxContractsPerCycle,maxPriceCents:message.limits.maxPriceCents,quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing)},priorMarket?.proof);
     if(!current())return workflow.status();
     attempt.manualPublicFeedResume=priorMarket?.manualPublicFeedResume??null;
-    priorMarketEntryRun=priorMarket?{runId:attempt.provisionalRunId,mode:message.mode}:null;
+    entryEvidenceRun={runId:attempt.provisionalRunId,mode:message.mode,priorHold:!!priorMarket};
   }catch(error){const reason=['own_submission_unresolved','legacy_own_submission_unresolved'].includes(error.message)?'execution_uncertain'
     :ownStartReasons.has(error.message)?error.message:'own_ledger_unavailable';
     return {status:'app_entry_blocked',reason};}
@@ -380,7 +380,7 @@ async function ownPrivateResponse(value,record){
     try{book=await ownExecution.recordNativeOutcome(permit.attemptId,outcome);}catch{book=ownUnavailable();}
     if(result.order){const {nativeOutcome,...order}=result.order;result={...result,order};}
   }
-  if(!book||priorMarketEntryRun)book=await ownBook(record.originalObservation).catch(ownUnavailable);
+  if(!book||entryEvidenceRun)book=await ownBook(record.originalObservation).catch(ownUnavailable);
   if(['own_submission_unresolved','own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))result={...result,order:{kind:'UNKNOWN',reason:book.reason,scope:'app-owned-entry'}};
   else if(matchesOlderAppReview(book,result.order))result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};
   else if(record.ownPermit||result.order?.review?.eligibilityScope==='app-owned-entry'||result.snapshot&&book.currentRound?.ownOrders?.items?.length){
@@ -457,9 +457,10 @@ function mutateResearchEntry(message){
     publishEntry(entryMutation?.roundKey||change.roundKey);return entryMutation===change?entryView(change.roundKey):revokedEntry(authority);
   });entryQueue=task;return task;
 }
+const entryExpiry=(value)=>{const at=typeof value==='number'?value:Date.parse(value);return Number.isFinite(at)?at:Infinity;};
 const automaticRequest=(event,proposal,extra={},onPauseFailure,onPauseDispatch,registerCommitAbort)=>manualPriorOrderScope()&&financialCommand(event)
   ?Promise.resolve(ratingsLocked()):requestPrivate({type:'privateTicket',event,proposal,...extra,
-  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure,onPauseDispatch,registerCommitAbort);
+  commandId:automaticSequence=Math.max(automaticSequence+1,Date.now()),expiresAt:event==='COMMIT'&&proposal?.action==='BUY'?Math.min(Date.now()+2000,entryExpiry(proposal.validUntil),entryExpiry(proposal.expiresAt),entryExpiry(proposal.sessionDeadline)):Date.now()+(event==='PREPARE'?8000:2000)},false,onPauseFailure,onPauseDispatch,registerCommitAbort);
 async function automaticUnavailable(reason,observation=null){
   const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
   automaticRead={ready:false,reason,...(executionBook?{privateReply:{executionBook}}:{})};automaticReadAt=Date.now();return automaticRead;
@@ -530,12 +531,16 @@ async function automaticContext(statusOnly=false){
       &&Number.isFinite(Date.parse(privateContext?.observedAt))&&at>=Date.parse(privateContext.observedAt)&&at-Date.parse(privateContext.observedAt)<5000;
     const priors=privateContext?.previousRounds||[];
     const settlementPending=settlementContextReady&&priors.length>0&&priors.every(item=>item.status==='settlement_pending'&&item.identityVerified===true);
-    const settlementWait=settlementPending&&!ownsSettlingPositions(priors,appContext,latest);
+    const settlementWait=settlementPending&&!settlingPositionsAreHistorical(priors,appContext,latest);
     if(settlementWait)reason='settlement_pending';
     if(!reason&&!proposals.current&&!waitingForNextCycle)reason='forecast_unavailable_or_changed';
     if(!reason&&(proposals.orders.state!=='known'||!['none','held'].includes(proposals.position.state)))reason='private_state_unverified';
     if(!reason&&!appContext&&privateContext?.previousRounds?.length)reason='previous_round_unresolved';
-    const value={ready:!reason,reason,boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
+    const priorTicket=nativeBinding&&nativeBinding.roundKey!==o?.roundKey;
+    const successorProof=priorTicket&&provider.running===true&&provider.safety?.ready===true&&latest.safetyState==='healthy'
+      &&entryMarketProof(latest);
+    const value={ready:!reason,reason,verifiedSuccessorTicketWait:!!successorProof&&successorProof.binding.roundKey===o.roundKey,
+      boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
       acquisitionGrace:provider.running===true&&provider.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId,
       dataRecoveryPending:provider.analysisResumePending===true&&provider.safety?.dataRecoveryEligible===true,
@@ -617,7 +622,7 @@ async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,a
   const nativePaused=['OFF','PAUSED'].includes(status?.kind)&&status.reason==='user_pause'
     &&Number.isSafeInteger(status.generation)&&status.generation>=0;
   const remaining=dispatch?dispatch.expiresAt-Date.now():0;
-  const historicalPause=nativePaused&&unknown&&(!observeContainment&&priorMarketEntryRun
+  const historicalPause=nativePaused&&unknown&&(!observeContainment&&entryEvidenceRun
     &&matchesOlderAppReview(await ownBook((await chrome.storage.local.get('observation')).observation),order)
     ||remaining>0&&await messageDeadline(historicalManualPause(order,dispatch,valid,autoHold),remaining).catch(()=>false)
       &&Date.now()>=dispatch.sentAt&&Date.now()<dispatch.expiresAt);
@@ -687,7 +692,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
       const latest=await ownExecution.readBook(proof.binding,{...proof,mode});
       if(!scopedForRun(latest)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision
         ||!(await successorProof())||epoch!==ownEpoch)return false;
-      priorMarketEntryRun={runId:heldRun,mode};
+      entryEvidenceRun={runId:heldRun,mode,priorHold:true};
       ordinaryRunAdmitted=true;
       return true;
     }
@@ -745,7 +750,7 @@ async function prepareRatingsEntry(intent,valid){
       const readback=await ownExecution.readBook(finalProof.binding,{...finalProof,mode:intent.mode});
       if(!current()||epoch!==ownEpoch||!admissible(readback)||readback.activeRun?.runId!==provisionalRunId
         ||readback.activeRun.mode!==intent.mode||readback.ledgerId!==book.ledgerId||!(await freshProof())||epoch!==ownEpoch)return false;
-      priorMarketEntryRun={runId:provisionalRunId,mode:intent.mode};ordinaryRunAdmitted=true;provisionalRunId=null;
+      entryEvidenceRun={runId:provisionalRunId,mode:intent.mode,priorHold:true};ordinaryRunAdmitted=true;provisionalRunId=null;
       return true;
     },
     async discard(){
@@ -844,31 +849,18 @@ function knownOrdersClear(orders){return orders?.state==='known'
   &&(orders.items||[]).every(item=>['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.status));}
 function heldCanSettle(item){return item?.position?.state==='held'&&Number.isSafeInteger(item.position.quantity)&&item.position.quantity>0
   &&knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)&&!!item.publicIdentity&&!item.publicIdentityConflict;}
-function ownsSettlingPositions(priors,app,collector){
+function settlingPositionsAreHistorical(priors,app,collector){
   const book=app?.book,run=book?.activeRun,observation=collector.observation,start=Date.parse(observation?.window?.start);
   if(book?.state!=='ready'||book.reason!==null||book.currentRound.initialBuyBlockedReason!==null||app.position?.state!=='none'
     ||!knownOrdersClear(app.orders)||run?.mode!=='auto'||run.closedAt!==null||run.quantitySettingsFingerprint!==OrderSizing.fingerprint(collector.orderSizing)
     ||!Number.isSafeInteger(book.budget?.availableDeclaredCents)||book.budget.availableDeclaredCents<=0||!Number.isFinite(start)
     ||app.binding.tabId!==collector.eventTabId||app.binding.collectorCommandId!==collector.collectorCommandId
     ||app.binding.sourceUrl!==observation.sourceUrl||app.binding.contractFingerprint!==PublicRecords.contractFingerprint(observation))return false;
+  // Historical identity disjoins these positions from this ticket. The app ledger still charges their exposure.
   return priors.every(prior=>{
     const item=privateRounds.get(prior.roundKey),identity=item?.publicIdentity;
-    if(!heldCanSettle(item)||item.contractFingerprint!==item.publicContractFingerprint||!(Date.parse(identity.window.end)<=start))return false;
-    const visibleFills=(item.orders.items||[]).filter(order=>order.filledQuantity>0);
-    const retainedFill=item.order.kind==='FILLED'&&item.order.scope==='app-owned-entry'?item.order.result:null;
-    const filled=visibleFills.length||!retainedFill?visibleFills:[retainedFill];
-    if(filled.reduce((sum,order)=>sum+order.filledQuantity,0)!==item.position.quantity
-      ||new Set(filled.map(order=>order.id)).size!==filled.length)return false;
-    return filled.every(order=>{
-      if(!order.id||order.status!=='FILLED'||order.action!=='BUY'||order.roundKey!==prior.roundKey||order.side!==item.position.side
-        ||!Number.isSafeInteger(order.quantity)||order.quantity<1||order.filledQuantity!==order.quantity||order.remainingQuantity!==0)return false;
-      const target=book.readTargets?.find(row=>row.brokerOrderId===order.id),receipt=target?.lastReceipt;
-      return target?.state==='FILLED'&&target.roundKey===prior.roundKey&&target.sourceUrl===identity.sourceUrl
-        &&target.contractFingerprint===item.contractFingerprint&&target.action===order.action&&target.side===order.side
-        &&target.quantity===order.quantity&&target.limitCents===order.limitCents
-        &&receipt?.status==='FILLED'&&receipt.filledQuantity===order.quantity&&receipt.remainingQuantity===0
-        &&Number.isSafeInteger(receipt.feeCents)&&receipt.feeCents>=0&&receipt.feeUnit==='cents';
-    });
+    return prior.roundKey!==observation.roundKey&&heldCanSettle(item)&&item.contractFingerprint===item.publicContractFingerprint
+      &&Date.parse(identity.window.end)<=start;
   });
 }
 function privateBlockers(key){
@@ -1504,7 +1496,7 @@ function connectObserver(){
       if(epoch===connectionEpoch)await workflow?.refresh();
       // During a public rollover no current order can be prepared. Wait for proof before
       // asking the automatic session to interpret the ledger's deliberately unscoped read.
-      const priorRun=priorMarketEntryRun;
+      const priorRun=entryEvidenceRun;
       if(priorRun?.mode==='auto'&&message.safety?.ready===true&&message.jevRunning===true
         &&!entryMarketProof(await chrome.storage.local.get(entryMarketKeys).catch(()=>({}))))return;
       if(epoch===connectionEpoch&&!manualPriorOrderScope()&&message.safety?.ready===true&&message.jevRunning===true
@@ -1664,6 +1656,8 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         checkManualRouting();
         if(prior?.order?.kind!=='REVIEW_READY'||prior.order.review?.id!==message.reviewId)return {order:unresolvedOrder(prior?.order)?prior.order:{kind:'PAUSED',reason:'review_not_current'}};
         if(entryAction(prior.order.review)){
+          record.expiresAt=Math.min(record.expiresAt,entryExpiry(publicState.observation?.window?.end),entryExpiry(workflow?.status().deadline));
+          checkManualRouting();
           record.entry=true;record.entryAuthority=prior.entryAuthority?.reviewId===message.reviewId?prior.entryAuthority.stamp:null;
         }
         // From this point on the workflow or journal can hold a reservation.
@@ -1678,10 +1672,10 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         if(prior.order.review.action==='BUY'&&ownExecution){
           const review=prior.order.review,epoch=ownEpoch,nav=tabNavigationVersions.get(state.eventTabId)||0,issuedAt=Date.now();
           if(review.eligibilityScope!=='app-owned-entry'||executionBook.state!=='ready'||!executionBook.activeRun)throw Error('own_entry_unverified');
-          const scopedEntry=executionBook.priorMarketSubmissionHeld===true||executionBook.manualHistoricalAccounting===true;
-          const entryMarket=scopedEntry?await priorRunEntryMarket(publicState.observation):null;
+          const scopedEntry=executionBook.priorMarketSubmissionHeld===true||executionBook.historicalAccounting===true;
+          const entryMarket=scopedEntry?await currentRunEntryMarket(publicState.observation):null;
           checkManualRouting();
-          if(scopedEntry&&(!entryMarket||executionBook.activeRun.runId!==priorMarketEntryRun?.runId))throw Error('own_entry_unverified');
+          if(scopedEntry&&(!entryMarket||executionBook.activeRun.runId!==entryEvidenceRun?.runId))throw Error('own_entry_unverified');
           const isCurrent=()=>!record.terminal&&epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt&&Date.now()<record.expiresAt
             &&entryCurrent(record.entryAuthority,publicState.observation.roundKey)&&workflow?.status().state==='running'
             &&workflow.status().stopPending===false&&workflow.status().recoveryPending===false&&!record.roleInvalidated;
@@ -1696,12 +1690,12 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
           if(!isCurrent()||latest.eventTabId!==state.eventTabId||latest.collectorCommandId!==state.collectorCommandId||latest.enabled!==true||latest.jevRunning!==true
             ||latest.safetyState!=='healthy'||PublicRecords.contractFingerprint(latest.observation)!==review.binding.contractFingerprint)throw Error('own_execution_revoked');
           executionBook=await ownBook(latest.observation);
-          const dispatchMarket=entryMarket?await priorRunEntryMarket(latest.observation):null;
+          const dispatchMarket=entryMarket?await currentRunEntryMarket(latest.observation):null;
           checkManualRouting();
           if(entryMarket&&(!dispatchMarket||!samePublicContract(dispatchMarket.identity,entryMarket.identity)
             ||dispatchMarket.observation.acquisition.generation!==entryMarket.observation.acquisition.generation
-            ||!(executionBook.priorMarketSubmissionHeld===true||executionBook.manualHistoricalAccounting===true)
-            ||executionBook.activeRun?.runId!==priorMarketEntryRun?.runId)
+            ||!(executionBook.priorMarketSubmissionHeld===true||executionBook.historicalAccounting===true)
+            ||executionBook.activeRun?.runId!==entryEvidenceRun?.runId)
             ||!isCurrent()||!ownExecution.claimPermit(record.ownPermit))throw Error('own_execution_revoked');
           record.ownStartedAt=Date.now();
           record.ownTransport={...record.ownPermit,reviewFingerprint:review.fingerprint,action:review.action,side:review.side,quantity:review.quantity,
@@ -1790,23 +1784,33 @@ async function readPredictHistory(){
   const tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&PredictHistory.isHistoryUrl(tab.url)&&!tab.discarded&&!tab.frozen);
   if(tabs.length!==1)return {status:'history_tab_required'};
-  const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0,requestId=crypto.randomUUID();
-  const requestStartedAt=Date.now();
-  let receipt;
-  const pending=new Promise((resolve,reject)=>{
-    predictHistoryRequests.set(requestId,{tabId:tab.id,url:tab.url,resolve});
-    chrome.tabs.sendMessage(tab.id,{type:'predictHistoryRead',requestId,orderIds},{frameId:0}).catch(reject);
-  });
-  try{receipt=await messageDeadline(pending,2000);}
-  finally{predictHistoryRequests.delete(requestId);}
-  const {result,documentId,receivedAt}=receipt,after=await chrome.tabs.get(tab.id);
-  const isCurrent=()=>quiet()&&navigation===(tabNavigationVersions.get(tab.id)||0)&&after.url===tab.url&&!after.discarded&&!after.frozen;
-  if(!isCurrent()||result?.requestId!==requestId||!Number.isSafeInteger(result.observedAt)||!Array.isArray(result.rows)
-    ||result.rows.length>orderIds.length||!result.rows.every(row=>orderIds.includes(row?.brokerOrderId)))return {status:'history_unverified'};
-  const binding={documentId,collectorCommandId:0,generation:navigation};
-  const updated=await ownExecution.reconcilePredictHistory({rows:result.rows,binding,requestId,requestStartedAt,
-    observedAt:result.observedAt,receivedAt,isCurrent});
-  return updated===null?{status:'history_unverified'}:{status:'history_checked',updated};
+  const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0;
+  const sameTab=()=>navigation===(tabNavigationVersions.get(tab.id)||0);
+  let document=null,updated=0;
+  // The bridge accepts at most 256 exact, already-owned IDs per read. Each batch
+  // has a separate deadline, navigation check and ledger write. Absence carries no outcome.
+  for(let offset=0;offset<orderIds.length;offset+=256){
+    if(!quiet()||!sameTab())return {status:'history_unverified',updated};
+    const batch=orderIds.slice(offset,offset+256),requestId=crypto.randomUUID(),requestStartedAt=Date.now();
+    let receipt;
+    const pending=new Promise((resolve,reject)=>{
+      predictHistoryRequests.set(requestId,{tabId:tab.id,url:tab.url,resolve});
+      chrome.tabs.sendMessage(tab.id,{type:'predictHistoryRead',requestId,orderIds:batch},{frameId:0}).catch(reject);
+    });
+    try{receipt=await messageDeadline(pending,2000);}
+    finally{predictHistoryRequests.delete(requestId);}
+    const {result,documentId,receivedAt}=receipt,after=await chrome.tabs.get(tab.id);
+    const isCurrent=()=>quiet()&&sameTab()&&after.url===tab.url&&!after.discarded&&!after.frozen;
+    if(!isCurrent()||document!==null&&document!==documentId||result?.requestId!==requestId||!Number.isSafeInteger(result.observedAt)
+      ||!Array.isArray(result.rows)||result.rows.length>batch.length||!result.rows.every(row=>batch.includes(row?.brokerOrderId)))
+      return {status:'history_unverified',updated};
+    document=documentId;
+    const count=await ownExecution.reconcilePredictHistory({rows:result.rows,binding:{documentId,collectorCommandId:0,generation:navigation},
+      requestId,requestStartedAt,observedAt:result.observedAt,receivedAt,isCurrent});
+    if(count===null)return {status:'history_unverified',updated};
+    updated+=count;
+  }
+  return {status:'history_checked',updated};
 }
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(message.type==='PREDICT_HISTORY_RESULT'){

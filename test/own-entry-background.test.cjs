@@ -892,7 +892,7 @@ test('a deliberate funded Start admits a verified later BTC quarter after a rece
     assert.deepEqual(after.ledger.attempts[0],oldAttempt);assert.deepEqual(after.contexts[0],oldContext);
     const balance=OwnOrders.summarize(after.ledger);
     assert.equal(balance.reservedCents,oldAttempt.reservedCents);
-    assert.equal(balance.debitedCents,expectedClicks*(39+reviewFees));
+    assert.equal(balance.debitedCents,expectedClicks*(40+reviewFees));
     assert.equal(balance.availableDeclaredCents,500-balance.reservedCents-balance.debitedCents);
   }
 });
@@ -1451,7 +1451,7 @@ for(const mode of ['manual','auto'])test('ENTRY worker '+mode+' promotes the ori
   assert.deepEqual(after.ledger.attempts[0],saved.initialState.appOwnedEntryJournal.ledger.attempts[0]);
   assert.deepEqual(after.contexts[0],saved.initialState.appOwnedEntryJournal.contexts[0]);
   assert.equal(OwnOrders.summarize(after.ledger).reservedCents,old.ledger.attempts[0].reservedCents);
-  assert.equal(OwnOrders.summarize(after.ledger).debitedCents,82);
+  assert.equal(OwnOrders.summarize(after.ledger).debitedCents,2*(40+2));
   const controls=f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body));
   assert.equal(controls.filter(c=>c.action==='start').length,1);assert.equal(controls.filter(c=>c.action==='promote_ratings_entry').length,1);
 });
@@ -1578,4 +1578,85 @@ test('working budget refuses an in-flight submission even after Stop starts',asy
     assert.equal(f.state.appOwnedEntryJournal.ledger.declaredCapCents,500);
   }finally{release();await pending;}
   assert.equal(f.clicks(),1);
+});
+
+for (const [firstSide, nextSide, firstReceipt] of [
+  ['YES', 'NO', 'PENDING'],
+  ['NO', 'YES', 'FILLED']
+]) test(`DEC10 ordinary Manual ${firstSide} then ${nextSide} can submit once per cycle while the first receipt is unsettled`, async () => {
+  const f = fixture({feed:true, realWorkflow:true, nativeStatus: n => n === 1 ? firstReceipt : 'FILLED'});
+  await f.capture();
+  await f.ready('manual');
+  const started = await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(started.state, 'running');
+  assert.equal(started.automatic.state, 'disarmed');
+  const firstMarket = f.state.observation;
+  const selectSide = side => Object.assign(f.provider.lastForecast, {modelAction:side, probabilityYes:side === 'YES' ? .9 : .1});
+  const commit = reviewId => f.call({type:'privateTicket', event:'COMMIT', reviewId});
+  const read = () => f.call({type:'privateTicket', event:'READ'});
+  const journal = () => f.state.appOwnedEntryJournal;
+  selectSide(firstSide);
+  const firstReview = await f.prepare({side:firstSide});
+  assert.equal(f.clicks(), 0);
+  const first = await commit(firstReview);
+  assert.equal(first.order.kind, firstReceipt);
+  const originalAttempt = structuredClone(journal().ledger.attempts[0]);
+  assert.equal(originalAttempt.side, firstSide);
+  assert.equal(originalAttempt.state, firstReceipt);
+  assert.equal(originalAttempt.roundKey, firstMarket.roundKey);
+  assert.ok(originalAttempt.brokerOrderId);
+  assert.equal(journal().ledger.runs.length, 1);
+  const firstBudget = first.executionBook.budget;
+  assert.ok(firstBudget.availableDeclaredCents < firstBudget.declaredCapCents);
+  const same = await read();
+  assert.equal(same.executionBook.currentRound.initialBuyBlockedReason,
+    firstReceipt === 'PENDING' ? 'own_order_pending' : 'own_cycle_entry_consumed');
+  await commit(firstReview);
+  assert.equal(f.clicks(), 1, 'a repeated click in the first cycle cannot dispatch again');
+
+  f.moveTo(fixture({feed:true, marketAt:Date.parse(firstMarket.window.end) + 1000}));
+  const successor = f.state.observation;
+  selectSide(nextSide);
+  f.changes({observation:{oldValue:firstMarket, newValue:successor}});
+  await f.capture();
+  const resumed = await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(resumed.state, 'running', JSON.stringify(resumed));
+  assert.equal(resumed.remainingCycles, started.remainingCycles - 1);
+  assert.equal(resumed.deadline, started.deadline);
+  assert.equal(resumed.automatic.state, 'disarmed');
+  assert.equal(f.provider.running, true);
+  assert.equal(f.provider.lastForecast.roundKey, successor.roundKey);
+  assert.equal(Date.parse(successor.window.start), Date.parse(firstMarket.window.end));
+  const fresh = await read();
+  assert.equal(fresh.executionBook.state, 'ready');
+  assert.equal(fresh.executionBook.currentRound.initialBuyBlockedReason, null);
+  assert.deepEqual(fresh.executionBook.budget, firstBudget);
+  assert.equal(fresh.executionBook.priorOwnedRounds.find(x => x.attemptId === originalAttempt.attemptId)?.state, firstReceipt);
+  assert.deepEqual(journal().ledger.attempts[0], originalAttempt);
+  assert.equal(f.clicks(), 1, 'fresh observations alone do not submit in Manual');
+  const obsolete = await commit(firstReview);
+  assert.notEqual(obsolete.order?.kind, 'FILLED');
+  assert.equal(f.clicks(), 1, 'the first-cycle review cannot be reused on the successor');
+
+  const nextReview = await f.prepare({side:nextSide});
+  assert.notEqual(nextReview, firstReview);
+  assert.equal(f.clicks(), 1, 'native Review is still only preparation');
+  const second = await commit(nextReview);
+  assert.equal(second.order.kind, 'FILLED', JSON.stringify(second.order));
+  assert.equal(f.clicks(), 2);
+  const [previous, current] = journal().ledger.attempts;
+  assert.deepEqual(previous, originalAttempt);
+  assert.equal(current.side, nextSide);
+  assert.equal(current.roundKey, successor.roundKey);
+  assert.equal(current.state, 'FILLED');
+  assert.ok(current.brokerOrderId);
+  assert.notEqual(current.brokerOrderId, previous.brokerOrderId);
+  assert.equal(current.runId, previous.runId);
+  assert.equal(journal().ledger.runs.length, 1);
+  assert.equal(current.filledQuantity, 1);
+  await commit(nextReview);
+  assert.equal(f.clicks(), 2);
+  assert.equal(journal().ledger.attempts.length, 2);
+  assert.equal(f.events.filter(x => x.event === 'COMMIT').length, 2);
+  assert.deepEqual(f.publicRequests.filter(x => x.url.endsWith('/provider/control')).map(x => JSON.parse(x.body).action), ['start']);
 });

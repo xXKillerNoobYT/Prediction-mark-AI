@@ -692,7 +692,7 @@ test('ambiguous known receipts cannot displace the uniquely scoped unresolved ma
   }
 });
 
-for(const mode of ['manual','auto'])test('ROLLOVER proof refuses conflicting '+mode+' identities in the same historical window without rewriting history',async()=>{
+for(const mode of ['manual','auto'])test('ROLLOVER omits conflicting '+mode+' prior identity proof but reserves both historical exposures',async()=>{
   const {f}=await duplicateHistoricalAttempts(mode),Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
   const before=f.data(),attempt=before.ledger.attempts[1],context=before.contexts[1],original=JSON.parse(attempt.contractFingerprint);
   const sourceUrl=attempt.sourceUrl+'-different',roundKey=Market.roundKey(context.marketWindow,original.threshold,sourceUrl);
@@ -700,8 +700,8 @@ for(const mode of ['manual','auto'])test('ROLLOVER proof refuses conflicting '+m
   Object.assign(attempt,{roundKey,sourceUrl,contractFingerprint:fingerprint});context.attempt.contractFingerprint=fingerprint;
   f.setData(before);f.advance(900000);const next=datedTicket(f,'next'),writes=f.writes.length,store=OwnExecution.create(f.options);
   const book=await store.readBook(next.context.binding,next.context.entryMarket);
-  assert.equal(book.state,'blocked');assert.equal(book.reason,'own_contract_conflict');assert.equal(book.priorOrderMarkets,undefined);
-  assert.equal(book.currentRound.initialBuyBlockedReason,'own_contract_conflict');assert.equal(book.priorOwnedRounds.length,2);
+  assert.equal(book.state,'ready');assert.equal(book.reason,null);assert.equal(book.priorOrderMarkets,undefined);
+  assert.equal(book.currentRound.initialBuyBlockedReason,null);assert.equal(book.priorOwnedRounds.length,2);
   assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
 });
 test('Predict history waits through three windows and journals only verified late updates once',async()=>{
@@ -796,4 +796,50 @@ test('working budget cap retains pending reservations, receipts and later reconc
   const increased=await update(50);
   assert.equal(increased.budget.debitedCents,42);
   assert.equal(increased.budget.availableDeclaredCents,8);
+});
+
+test('the same last confirmed fill repairs UNKNOWN after a conflicting read exactly once',async()=>{
+  const f=fixture();await f.init();
+  const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);
+  f.store.claimPermit(permit);f.advance(1);
+  const ack=f.packet(permit,'FILLED',1,0);await f.store.recordNativeOutcome(permit.attemptId,ack);
+  const last=f.data().contexts[0].receipt,good=await f.store.readBook();
+  f.advance(1);
+  const wrong=f.packet(permit,'CANCELED',0,0,2,{kind:'own_order_read'});
+  await f.store.recordNativeOutcome(permit.attemptId,wrong);
+  assert.equal(f.data().ledger.attempts[0].state,'UNKNOWN');assert.deepEqual(f.data().contexts[0].receipt,last);
+  const row={brokerOrderId:last.brokerOrderId,sourceUrl:context.binding.sourceUrl,side:review.side,quantity:review.quantity,
+    limitCents:review.limitCents,status:last.status,filledQuantity:1,remainingQuantity:0,feeCents:last.feeCents,feeUnit:last.feeUnit,sourceUpdatedAt:last.sourceUpdatedAt};
+  f.advance(2700000);const restored=OwnExecution.create(f.options);
+  const read=rows=>restored.reconcilePredictHistory({rows,binding:{documentId:'history',collectorCommandId:0,generation:1},requestId:'r-history',
+    requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true});
+  assert.equal(await read([]),0);assert.equal(await read([row,row]),0);assert.equal(await read([row]),1);
+  assert.equal(f.data().ledger.attempts[0].state,'FILLED');assert.deepEqual((await restored.readBook()).budget,good.budget);
+  const saved=f.data();assert.equal(await read([row]),0);assert.deepEqual(f.data(),saved);
+});
+
+test('both modes keep an expired unattributed receipt reserved without blocking a distinct funded contract',async()=>{
+  for(const mode of ['manual','auto'])for(const elapsed of [2,3]){
+    const f=fixture();await f.init({mode});const old=datedTicket(f,'old'),permit=await f.store.reserveForCommit(old.review,old.context);
+    await f.store.recordNativeOutcome(permit.attemptId,{kind:'unknown'});
+    const retained=f.data();retained.ledger.attempts[0].contractFingerprint=retained.contexts[0].attempt.contractFingerprint='incomplete-legacy-identity';f.setData(retained);
+    f.advance(elapsed*900000);const m=datedTicket(f,'next').context.entryMarket;
+    const book=await OwnExecution.create(f.options).readBook(m.binding,{...m,mode});
+    assert.equal(book.reason,null,mode);assert.equal(book.currentRound.initialBuyBlockedReason,null);assert.equal(book.historicalAwaitingVerification,1);
+    assert.equal(book.priorOrderMarkets,undefined);assert.equal(book.budget.reservedCents,42);assert.equal(book.budget.availableDeclaredCents,158);
+    assert.deepEqual(f.data(),retained);
+  }
+});
+
+test('current-quarter relabeling blocks both the card projection and reservation before dispatch',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture({at:Date.parse('2026-11-29T00:58:00Z')});await f.init({mode});
+    const old=f.offer('old','alternate-round'),one=await f.store.reserveForCommit(old.review,old.context);
+    assert.ok(f.store.claimPermit(one));f.advance(1);await f.store.recordNativeOutcome(one.attemptId,f.packet(one,'PENDING',0,1));
+    const next=datedTicket(f,'new'),market={...next.context.entryMarket,mode};next.context.entryMarket=market;
+    const book=await f.store.readBook(market.binding,market);
+    assert.equal(book.currentRound.initialBuyBlockedReason,'own_quarter_identity_changed',mode);
+    await assert.rejects(f.store.reserveForCommit(next.review,next.context),/own_quarter_identity_changed/);
+    assert.equal(f.data().ledger.attempts.length,1);assert.equal(book.budget.reservedCents+book.budget.debitedCents,42);
+  }
 });

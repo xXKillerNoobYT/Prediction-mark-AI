@@ -283,9 +283,13 @@ async function harness(options = {}) {
     throw Error('unexpected URL');
   };
   class ClockDate extends Date { constructor(...args){super(...(args.length?args:[now]));} static now(){const value=options.readClock?options.readClock(now,clockReads.length):now;clockReads.push(value);return value;} }
+  // Modules imported by the harness run in Node, while the panel runs in a VM with its own clock.
+  const proposals = require('../extension/proposals.js');
   const context = {
     crypto:options.diagnostics?require('node:crypto').webcrypto:undefined,
-    Market, PublicRecords, ExportData, Estimates, OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?require('../extension/proposals.js'):undefined,
+    Market, PublicRecords, ExportData, Estimates, AutoPolicy:require('../extension/auto-policy.js'), OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?{
+      ...proposals, entryDecision:(proposal, threshold, at=ClockDate.now()) => proposals.entryDecision(proposal, threshold, at),
+    }:undefined,
     ResearchReview:{...require('../extension/research-review.js'),budgetComparison(...args){budgetCalculations++;return require('../extension/research-review.js').budgetComparison(...args);}},chrome, fetch, Blob, AbortSignal, Date:ClockDate,
     document:{
       visibilityState:'visible',
@@ -1593,11 +1597,13 @@ test('M3 UPDATE is exclusive and a superseding PAUSE rejects its late reply',asy
 
 test('M3 separate Submit needs REVIEW_READY and ignores an older READ while committing',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),commit=deferred();
-  const review={id:'separate-synthetic-review',action:'BUY',side:'YES',quantity:1,limitCents:50,feesCents:2,timeInForce:'Good till date',binding:snapshot.binding};
+  const review=separateBuyReview(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review},commitGate:commit};
   const f=await harness(options);await f.click('submitManualOrder');assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
   await f.click('checkTicket');const read=deferred();options.readGate=read;options.readReply={snapshot,status:{kind:'OFF'},order:{kind:'IDLE'}};
-  f.render();await f.flush();const submitting=f.click('submitManualOrder');await f.flush();
+  f.render();await f.flush();
+  options.readGate=null;options.readReply=null;
+  const submitting=f.click('submitManualOrder');await f.flush();
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTING/);read.resolve();await f.flush();
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTING/);assert.equal(f.elements.get('submitManualOrder').disabled,true);
   await f.click('submitManualOrder');assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
@@ -1629,7 +1635,7 @@ test('M3 late first PAUSE cannot release or overwrite a second pending PAUSE',as
 test('M3 late separate Submit completion cannot release the superseding PAUSE lock',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),commit=deferred();
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitGate:commit,
-    privateOrder:{kind:'REVIEW_READY',review:{id:'separate-submit',action:'BUY',side:'YES',quantity:1,limitCents:50,feesCents:2,binding:snapshot.binding}}};
+    privateOrder:{kind:'REVIEW_READY',review:separateBuyReview(fixture,snapshot)}};
   const f=await harness(options);await f.click('checkTicket');const submitting=f.click('submitManualOrder');await f.flush();
   const pause=deferred();options.pauseGate=pause;options.privateReplies={PAUSE:{snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED'}}};
   const pausing=f.click('pauseLiveSync');commit.resolve();await submitting;
@@ -1663,7 +1669,7 @@ test('delayed private READ leaves each public forecast refresh live through the 
     await advancePublicCandidate(f,fixture,at,{strength:6+second,bid:49+second});
     assert.equal(f.snapshotReads.length,initialReads+second,'public status refresh must not wait for the private READ');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+`${6+second}/10`+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,`${49+second}¢`);
+    assert.equal(f.elements.get('yesRecommended').textContent,`${51+second}¢`);
     assert.match(f.elements.get('lastSuccess').textContent,new RegExp(at.replace('.000Z','')));
     assert.equal(f.elements.get('yesSelectBUY').disabled,true,'pending private verification still blocks actions');
     assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1,'coalesce private reads while one is pending');
@@ -1671,7 +1677,7 @@ test('delayed private READ leaves each public forecast refresh live through the 
   assert.equal(f.fireTimeout(3000),true);await f.flush();
   assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN.*ticket timeout stop unconfirmed/);
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   readGate.resolve();await f.flush();
   assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN/,'a response after timeout cannot restore private authority');
@@ -1684,12 +1690,12 @@ test('delayed private READ resolution preserves the latest forecast without over
   await advancePublicCandidate(f,fixture,'2026-11-14T23:34:01.000Z');
   await advancePublicCandidate(f,fixture,'2026-11-14T23:34:02.000Z',{strength:9,bid:51});
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'51¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'53¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
   readGate.resolve();await f.flush();
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'51¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'53¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false,'a resolved current private read can restore an eligible manual action');
   assert.equal(f.fireTimeout(3000),false);
   assertPassivePanel(f);
@@ -1708,13 +1714,13 @@ test('public polling stays fresh when a private READ resolves within its timeout
     await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
     assert.equal(f.snapshotReads.length,initialReads+second,'a READ pending for less than three seconds cannot starve public polling');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+    assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   }
   f.setNow(fixture.now+4200);readGate.resolve();await f.flush();
   assert.equal(f.fireTimeout(3000),false,'the READ resolved after 2700ms, before its production timeout');
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
   assertPassivePanel(f);
 });
 test('a pending public capture cannot hold the panel status refresh lock or duplicate captures',async()=>{
@@ -1727,12 +1733,12 @@ test('a pending public capture cannot hold the panel status refresh lock or dupl
     await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
     assert.equal(f.snapshotReads.length,initialReads+second,'an unresolved optional capture cannot starve public polling');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+    assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
     assert.equal(f.panelMessages.filter(message=>message.type==='captureFallback').length,1);
   }
   captureGate.resolve();await f.flush();
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
   assertPassivePanel(f);
 });
 test('late private READ after Stop cannot restore the stopped run or authorize actions',async()=>{
@@ -1759,7 +1765,7 @@ for(const change of ['collector command','market rollover'])test(`late private R
   }
   await advancePublicCandidate(f,fixture,at,{observation,commandId});
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
   readGate.resolve();await f.flush();
   assert.match(f.elements.get('positionStatus').textContent,/position or relevant order state unknown/);
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
@@ -1770,7 +1776,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
   await f.click('checkTicket');
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'45¢');
   assert.equal(f.elements.get('yesMaximum').textContent,'57¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:00/);
@@ -1793,7 +1799,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   await f.setStorage({observation:fresh,spot});
   f.updateProvider({state:'running',contextStatus:{status:'ready',reason:null},lastForecast:forecast,recommendation});f.render();await f.flush();
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
   assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:02/);
@@ -1864,7 +1870,7 @@ test('real provider results reach the panel and resume after a blocked context w
     const f=await harness({...fixture,panel:true,proposals:true,providerStatus:session.status(),privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:1}}});
     await f.click('checkTicket');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
+    assert.equal(f.elements.get('yesRecommended').textContent,'45¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
 
     blocked=true;now+=1000;assert.equal((await session.tick()).status,'context_unavailable');
@@ -1883,7 +1889,7 @@ test('real provider results reach the panel and resume after a blocked context w
     f.setNow(now);await f.setStorage({observation:current,spot});f.updatePrivate(privateFixture({now,state:{observation:current}}));
     f.updateProvider(session.status());f.render();await f.flush();
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,'50¢');
+    assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
     assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:31/);
@@ -1931,14 +1937,15 @@ test('real provider gaps keep only labeled prior scores and never restore action
       assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
       for(const side of ['yes','no']){
         assert.equal(f.elements.get(side+'ActionStrength').textContent,lastScores?.[side]??'—');
-        if(lastScores)assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing/i);
+        if(lastScores)assert.match(f.elements.get(side+'ActionName').textContent,
+          now>=Date.parse(original.expiresAt)?/historical.*forecast expired/i:/last rated.*refreshing/i);
         for(const field of ['Minimum','Recommended','Maximum'])assert.equal(f.elements.get(side+field).textContent,'—');
         for(const action of ['BUY','BUY_MORE','CLOSE'])assert.equal(f.elements.get(side+'Select'+action).disabled,true);
       }
     };
     await f.click('checkTicket');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,'40¢');
+    assert.equal(f.elements.get('yesRecommended').textContent,'45¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     const originalTargets=f.elements.get('yesHistoricalLimits').textContent;
     const lastScores=Object.fromEntries(['yes','no'].map(side=>[side,f.elements.get(side+'ActionStrength').textContent]));
@@ -2557,7 +2564,7 @@ test('both companion book quotes display their verified source and retain observ
 });
 
 test('current candidate limit follows eligible YES and NO quotes while original forecast targets stay historical',async()=>{
-  for(const [side,original,initial,moves]of [['YES',42,40,[36,48]],['NO',57,55,[50,65]]]){
+  for(const [side,original,initial,moves]of [['YES',42,45,[36,48]],['NO',57,60,[50,65]]]){
     const fixture=candidateFixture(side),commitGate=deferred(),prefix=side.toLowerCase();
     const forecast=JSON.stringify(fixture.providerStatus.lastForecast);
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate,
@@ -2575,15 +2582,15 @@ test('current candidate limit follows eligible YES and NO quotes while original 
       f.setNow(now);f.updatePrivate(privateFixture({now,state:{observation:current}}));
       await f.setStorage({observation:current,spot:spotObservation(at)});f.render();await f.flush();await f.click('checkTicket');
       assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
-      assert.equal(f.elements.get('proposalLimit').textContent,bid+'¢');
-      assert.equal(f.elements.get(prefix+'Recommended').textContent,bid+'¢');
+      assert.equal(f.elements.get('proposalLimit').textContent,(bid+2)+'¢');
+      assert.equal(f.elements.get(prefix+'Recommended').textContent,(bid+2)+'¢');
       assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
       assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
     }
     const chosen=f.click(prefix+'SelectBUY');await f.flush();
     const prepared=f.panelMessages.filter(message=>message.type==='privateTicket'&&message.event==='PREPARE');
     assert.equal(prepared.length,1);assert.equal(prepared[0].proposal.side,side);
-    const final=moves.at(-1);
+    const final=moves.at(-1)+2;
     assert.equal(prepared[0].proposal.limits.recommendedCents,final);assert.equal(prepared[0].proposal.quantity,1);
     assert.equal(f.elements.get('proposalLimit').textContent,final+'¢');
     assert.equal(f.elements.get(prefix+'Recommended').textContent,final+'¢');
@@ -2602,7 +2609,7 @@ test('current candidate limit clears when no entry is eligible and stale or unkn
     const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});
     await f.click('checkTicket');
-    assert.equal(f.elements.get('proposalLimit').textContent,'40¢');
+    assert.equal(f.elements.get('proposalLimit').textContent,'45¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     if(reason==='unaffordable')await f.setStorage({observation:{...fixture.state.observation,
       pairs:fixture.state.observation.pairs.map(pair=>({...pair,bid:98,ask:99}))}});
@@ -3758,7 +3765,12 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   assert.equal(f.elements.get('noSelectBUY').disabled,false);assert.equal(JSON.stringify(fixture.providerStatus.lastForecast),original);
   f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('yesActionStrength').textContent,'3');
   assert.equal(f.elements.get('noActionStrength').textContent,'8');assert.equal(f.elements.get('noSelectBUY').disabled,true);
-  assert.match(f.elements.get('noActionName').textContent,/last rated/i);
+  for(const side of ['yes','no']){
+    assert.match(f.elements.get(side+'ActionName').textContent,/historical.*forecast expired.*quote 31s old/i);
+    assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+    await f.click(side+'SelectBUY');
+  }
+  assertPassivePanel(f);
 });
 test('entry cards keep the last rated YES and NO display through same-market refresh only',async()=>{
   for(const boundary of ['Stop','rollover','age','changed forecast identity','missing instrument','changed instrument','different owned run','remote Start']){
@@ -4110,4 +4122,76 @@ test('working budget settings save reads back the cap and keeps verified values 
   assert.match(status.textContent,/Last verified: App working pool \$1\.00/);
   assert.deepEqual(f.panelMessages.filter(m=>m.type==='OWN_POOL_UPDATE').map(m=>m.declaredCapCents),[100,200]);
   assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+});
+
+function separateBuyReview(fixture, snapshot, side='YES') {
+  const o=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const proposal=require('../extension/proposals.js').build({forecast:fixture.providerStatus.lastForecast,
+    observation:o, spot:PublicRecords.sanitizeSpot(fixture.state.spot), running:true, jevRunning:true, privateContext:snapshot, tabId:1,
+    collectorCommandId:1, threshold:7, orderSizing:fixture.state.orderSizing, entry:{state:'none',hold:false,roundKey:o.roundKey},
+    runningCostEstimate:fixture.providerStatus.runningCostEstimate, settlementFeeCents:fixture.providerStatus.settings?.decisionCosts?.settlementFeeCents},fixture.now).sides[side].find(p=>p.action==='BUY');
+  assert.ok(proposal.limits,JSON.stringify({reasons:proposal.reasons,limits:proposal.limits,quote:proposal.askCents}));
+  return {id:'separate-synthetic-review',verified:true,proposalId:proposal.id,fingerprint:'original-native-fingerprint',
+    action:'BUY',side,quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',
+    expiration:'Synthetic cutoff',preparedAt:new Date(fixture.now).toISOString(),binding:{...snapshot.binding,side}};
+}
+for (const fault of ['valid YES','valid NO','no proposal ID','different proposal','stale snapshot','wrong binding','changed limit',
+  'changed fee','cost consumed by fees','changed quantity','changed side','changed threshold','different run','stopped','unknown submit','review expires','read unavailable']) {
+  test('DEC10 secondary Manual Buy reacquires the current review: '+fault, async()=>{
+    const side=fault==='valid NO'?'NO':'YES',fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    snapshot.binding.side=side;
+    const review=separateBuyReview(fixture,snapshot,side), options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review}};
+    // Make the native review's lifetime the tightest bound on this synthetic opportunity.
+    review.preparedAt=new Date(fixture.now-4500).toISOString();
+    if(fault==='no proposal ID')delete review.proposalId;
+    if(fault==='different proposal')review.proposalId='another forecast';
+    if(fault==='cost consumed by fees')review.feesCents=50;
+    const f=await harness(options);await f.click('checkTicket');
+    const next=structuredClone(review), fresh=structuredClone(snapshot);
+    if(fault==='stale snapshot')fresh.observedAt=new Date(fixture.now-5000).toISOString();
+    if(fault==='wrong binding')fresh.binding.documentId='replacement-document';
+    if(fault==='changed limit')next.limitCents++;
+    if(fault==='changed fee')next.feesCents++;
+    if(fault==='changed quantity')next.quantity++;
+    if(fault==='changed side')next.side=side==='YES'?'NO':'YES';
+    if(fault==='changed threshold'){
+      // The same contract and executable ask remain fresh. The user's raised EV floor controls Manual admission.
+      const softer={...fixture.providerStatus.lastForecast,probabilityYes:.52};
+      f.updateProvider({lastForecast:softer});f.render();await f.flush();
+      f.updateWorkflow({limits:{minRating:10}});
+    }
+    if(fault==='different run')f.updateWorkflow({cycleLimit:5,remainingCycles:5,deadline:new Date(fixture.now+300000).toISOString()});
+    if(fault==='stopped')f.updateWorkflow({state:'stopped',reason:'user_stopped'});
+    if(fault==='review expires')f.setNow(fixture.now+500);
+    options.readReply={snapshot:fault==='read unavailable'?null:fresh,status:{kind:'OFF'},order:{kind:fault==='unknown submit'?'UNKNOWN':'REVIEW_READY',review:next}};
+    const before=f.panelMessages.length;
+    await f.click('submitManualOrder'); const sent=f.panelMessages.slice(before);
+    const commits=sent.filter(m=>m.event==='COMMIT');
+    assert.equal(commits.length,fault.startsWith('valid')?1:0,fault);
+    assert.equal(sent.some(m=>m.event==='PREPARE'),false);
+    if(commits.length){
+      assert.equal(sent.some(m=>m.event==='READ'),true);
+      assert.equal(sent.some(m=>m.type==='WORKFLOW_STATUS'),true);
+      assert.equal(commits[0].reviewId,review.id);
+      assert.equal(commits[0].expiresAt,fixture.now+500);
+      // A late READ may still show the old review. It cannot replay a submitted review.
+      await f.click('checkTicket');await f.click('submitManualOrder');
+      assert.equal(f.panelMessages.slice(before).filter(m=>m.event==='COMMIT').length,1);
+    }
+  });
+}
+
+test('DEC10 secondary Manual Buy keeps an uncertain dispatch blocked through fresh-looking later reads',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot);
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review},
+    commitOutcome:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
+  const f=await harness(options);await f.click('checkTicket');await f.click('submitManualOrder');
+  const sent=()=>f.panelMessages.filter(m=>m.event==='COMMIT');
+  assert.equal(sent().length,1);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN/);
+  for(const id of [review.id,'later-review-in-same-contract']){
+    options.readReply={snapshot,status:{kind:'OFF'},order:{kind:'REVIEW_READY',review:{...review,id}}};
+    await f.click('checkTicket');assert.equal(f.elements.get('submitManualOrder').disabled,true);
+    await f.click('submitManualOrder');assert.equal(sent().length,1);
+  }
 });

@@ -50,7 +50,7 @@ function normalize(value,asOf){
   const start=time(value?.start),end=time(value?.end),at=time(value?.at),p=value?.policy;
   if(!Number.isFinite(start)||start%Q!==0||end-start!==Q||!Number.isFinite(at)||at<start||at>asOf
     ||!HEX.test(value.id||'')||!HEX.test(value.cohortId||'')||value.id!==hash([value.cohortId,stamp(start)])
-    ||!p||!['price-aware-action-v1','ev-entry-action-v2'].includes(p.id)||p.version!==1||p.quantity!==1||p.entryFeeCents!==2||p.exitFeeCents!==2||p.minRating!==7
+    ||!p||!['price-aware-action-v1','ev-entry-action-v2','ev-entry-action-v3'].includes(p.id)||p.version!==1||p.quantity!==1||p.entryFeeCents!==2||p.exitFeeCents!==2||p.minRating!==7
     ||typeof value.partialStart!=='boolean'||typeof value.hasGap!=='boolean'||typeof value.observedData!=='boolean')throw Error('invalid_or_future_round');
   const identity=value.identity===null?null:sanitizeIdentity(value.identity);
   if(value.identity!==null&&(!identity||time(identity.window.start)!==start||time(identity.window.end)!==end))throw Error('ambiguous_identity');
