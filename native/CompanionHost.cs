@@ -44,7 +44,6 @@ internal static class CompanionHost {
     private sealed class CompanionProcess {
         internal int Id;
         internal DateTime Created;
-        internal string Executable, CommandLine, Owner;
     }
     [StructLayout(LayoutKind.Sequential)]
     private struct TcpRow { internal uint State, LocalAddress, LocalPort, RemoteAddress, RemotePort, ProcessId; }
@@ -154,30 +153,43 @@ internal static class CompanionHost {
         try { string[] args = new string[count]; for (int i = 0; i < count; i++) args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(block, i * IntPtr.Size)); return args; }
         finally { LocalFree(block); }
     }
-    private static CompanionProcess Describe(ManagementObject process) {
-        object owner = process.InvokeMethod("GetOwnerSid", null, null);
-        ManagementBaseObject result = owner as ManagementBaseObject;
-        if (result == null || Convert.ToUInt32(result["ReturnValue"], CultureInfo.InvariantCulture) != 0) throw Failure("PORT_OWNER_UNVERIFIED");
-        return new CompanionProcess { Id = Convert.ToInt32(process["ProcessId"], CultureInfo.InvariantCulture), Executable = process["ExecutablePath"] as string,
-            CommandLine = process["CommandLine"] as string, Created = ManagementDateTimeConverter.ToDateTime((string)process["CreationDate"]).ToUniversalTime(), Owner = result["Sid"] as string };
+    private static string ReadOwner(ManagementObject process) {
+        using (ManagementBaseObject result = process.InvokeMethod("GetOwnerSid", null, null)) {
+            if (result == null || Convert.ToUInt32(result["ReturnValue"], CultureInfo.InvariantCulture) != 0) throw Failure("PORT_OWNER_UNVERIFIED");
+            return result["Sid"] as string;
+        }
     }
-    private static bool Matching(CompanionProcess process, Configuration config) {
-        if (process.Owner != config.OwnerSid || !String.Equals(process.Executable, config.Node, StringComparison.OrdinalIgnoreCase) || String.IsNullOrEmpty(process.CommandLine)) return false;
-        string[] args = Arguments(process.CommandLine);
+    private static bool MatchesArguments(string commandLine, Configuration config) {
+        string[] args = Arguments(commandLine);
         return args.Length == 4 && String.Equals(args[0], config.Node, StringComparison.OrdinalIgnoreCase)
             && String.Equals(args[1], Path.Combine(config.Root, "companion", "server.cjs"), StringComparison.OrdinalIgnoreCase)
             && args[2] == "--repo-root" && String.Equals(args[3], config.Root, StringComparison.OrdinalIgnoreCase);
+    }
+    private static bool MatchesCandidate(string executable, string commandLine, Configuration config, Func<string> readOwner) {
+        bool inspectable = !String.IsNullOrWhiteSpace(executable) && !String.IsNullOrWhiteSpace(commandLine);
+        if (inspectable && (!String.Equals(executable, config.Node, StringComparison.OrdinalIgnoreCase) || !MatchesArguments(commandLine, config))) return false;
+
+        // Only a definitively unrelated process can skip the WMI owner lookup.
+        string owner = readOwner();
+        if (String.IsNullOrWhiteSpace(owner)) throw Failure("PORT_OWNER_UNVERIFIED");
+        if (owner != config.OwnerSid) return false;
+        if (!inspectable) throw Failure("PORT_OWNER_UNVERIFIED");
+        return true;
     }
     private static List<CompanionProcess> Discover(Configuration config) {
         List<CompanionProcess> result = new List<CompanionProcess>();
         string name = Path.GetFileName(config.Node).Replace("'", "''");
         using (ManagementObjectSearcher search = new ManagementObjectSearcher("SELECT ProcessId,ExecutablePath,CommandLine,CreationDate FROM Win32_Process WHERE Name='" + name + "'")) {
             search.Options.EnsureLocatable = true;
-            foreach (ManagementObject row in search.Get()) {
+            using (ManagementObjectCollection rows = search.Get())
+            foreach (ManagementObject row in rows) {
                 using (row) {
-                    CompanionProcess process = Describe(row);
-                    if (process.Owner == config.OwnerSid && String.IsNullOrEmpty(process.CommandLine)) throw Failure("PORT_OWNER_UNVERIFIED");
-                    if (Matching(process, config)) result.Add(process);
+                    if (MatchesCandidate(row["ExecutablePath"] as string, row["CommandLine"] as string, config, () => ReadOwner(row))) {
+                        result.Add(new CompanionProcess {
+                            Id = Convert.ToInt32(row["ProcessId"], CultureInfo.InvariantCulture),
+                            Created = ManagementDateTimeConverter.ToDateTime((string)row["CreationDate"]).ToUniversalTime()
+                        });
+                    }
                 }
             }
         }
