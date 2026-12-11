@@ -687,6 +687,7 @@ test('ambiguous known receipts cannot displace the uniquely scoped unresolved ma
     assert.equal(book.state,'ready');assert.equal(book.currentRound.initialBuyBlockedReason,null);
     assert.deepEqual(book.priorOrderMarkets,unresolved?[{roundKey:retry.context.binding.roundKey,...retry.context.marketWindow}]:undefined);
     assert.equal(book.priorMarketSubmissionHeld,unresolved?true:undefined);
+    assert.equal(book.priorIdentityConflict,true);
     assert.equal(book.budget.reservedCents,unresolved?42:0);assert.equal(book.budget.debitedCents,unresolved?2:44);
     assert.deepEqual(f.data(),old);
   }
@@ -701,7 +702,7 @@ for(const mode of ['manual','auto'])test('ROLLOVER omits conflicting '+mode+' pr
   f.setData(before);f.advance(900000);const next=datedTicket(f,'next'),writes=f.writes.length,store=OwnExecution.create(f.options);
   const book=await store.readBook(next.context.binding,next.context.entryMarket);
   assert.equal(book.state,'ready');assert.equal(book.reason,null);assert.equal(book.priorOrderMarkets,undefined);
-  assert.equal(book.currentRound.initialBuyBlockedReason,null);assert.equal(book.priorOwnedRounds.length,2);
+  assert.equal(book.priorIdentityConflict,true);assert.equal(book.currentRound.initialBuyBlockedReason,null);assert.equal(book.priorOwnedRounds.length,2);
   assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
 });
 test('Predict history waits through three windows and journals only verified late updates once',async()=>{
@@ -763,6 +764,19 @@ test('Predict history cannot invent a first receipt for an unattributed attempt'
     requestId:'history-request',requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true}),0);
   assert.deepEqual(f.data(),before);
   assert.equal((await f.store.readBook()).budget.reservedCents,42);
+});
+
+test('working budget save rechecks Stop at the write and preserves edit access after a refusal',async()=>{
+  const f=fixture();await f.init();
+  const previous=f.data();
+  let reads=0,state='confirmed_stopped';
+  f.controls.beforeRead=()=>{if(++reads===2)state=null;};
+  await assert.rejects(f.store.updateDeclaredPoolCap(100,()=>state),/working_budget_not_stopped/);
+  assert.deepEqual(f.data(),previous);
+  const saved=await f.store.updateDeclaredPoolCap(100,()=> 'confirmed_stopped');
+  assert.equal(saved.budget.declaredCapCents,100);
+  assert.equal(saved.activeRun,null);
+  assert.deepEqual(f.data().contexts,previous.contexts);
 });
 
 test('working budget cap retains pending reservations, receipts and later reconciliation',async()=>{

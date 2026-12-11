@@ -65,6 +65,16 @@ function priorOrderFixture({restore=false,legacy=false,disk=null}={}){
     admit:()=>supervisor.scopePriorOrderStart(proof,next.observation,true)};
 }
 
+test('prior incident window for a bounded history lookup survives restart and legacy records',()=>{
+  for(const options of [{},{restore:true},{legacy:true}]){
+    const f=priorOrderFixture(options);
+    assert.equal(f.supervisor.status().priorExecutionWindowStart,f.row.start);
+    assert.deepEqual(f.proof.priorOrderMarkets,[f.row]);
+    assert.equal(f.admit(),true);
+    assert.equal(f.supervisor.status().priorExecutionWindowStart,undefined);
+  }
+});
+
 test('explicit prior-order Start retires only the old dated market supervisor hold across years and restart',()=>{
   for(const options of [{},{restore:true},{legacy:true}]){
     const f=priorOrderFixture(options),before=f.supervisor.incidents()[0];
@@ -984,4 +994,47 @@ test('fresh partial books preserve market observation health while all missing p
  p.executionUncertain=true;assert.equal(s.observe(p).ready,false);
  const empty=input(now);for(const q of Object.values(empty.snapshot.quoteStatus))Object.assign(q,{status:'unavailable',bid:null,ask:null});
  const other=createSafetySupervisor({now:()=>now});assert.equal(other.observe(empty).ready,false);assert.ok(other.status().reasons.includes('quotes_missing'));
+});
+
+function auditedPriorFixture(options={}){
+  const f=priorOrderFixture(options);
+  f.proof.currentEntryAudit={schema:'current-entry-audit/v1',roundKey:f.proof.roundKey,
+    contractFingerprint:f.proof.contractFingerprint,coverageStartedAt:Date.parse(f.row.start),validatedAt:Date.parse(f.current.snapshot.acquisition.capturedAt)};
+  f.proof.priorOrderMarkets=[];
+  return f;
+}
+test('durably bound historical execution can be scoped by a fresh funded current-entry audit before a matching history row appears',()=>{
+  for(const restore of [false,true])for(const delayed of [false,true]){
+    const f=auditedPriorFixture({restore}),before=f.supervisor.incidents()[0];
+    assert.equal(f.supervisor.status().boundPriorExecution,true);
+    if(delayed){
+      const other=verifiedWorkerInput(Date.parse(f.row.end)+1000,1,'other',secondInstrument);
+      f.proof.priorOrderMarkets=[{roundKey:other.snapshot.roundKey,...other.snapshot.window}];
+    }
+    assert.equal(f.admit(),true);
+    const after=f.supervisor.incidents()[0];assert.ok(after.resolvedAt);
+    for(const key of ['id','window','executionRoundKey','firstSeenAt','lastSeenAt','reasonCodes','acknowledged'])
+      assert.deepEqual(after[key],before[key]);
+    assert.equal(f.create().incidents()[0].resolvedAt,after.resolvedAt);
+  }
+});
+test('current-entry audit cannot scope a missing, ambiguous, current or contradictory incident, stale audit, or invalid history',()=>{
+  const cases={
+    'legacy incident has no bound key':()=>auditedPriorFixture({legacy:true}),
+    'missing audit':f=>{delete f.proof.currentEntryAudit;},'wrong type':f=>{f.proof.currentEntryAudit.schema='display-score';},
+    'uncovered historical liability':f=>{f.proof.currentEntryAudit.coverageStartedAt=Date.parse(f.row.start)+1;},
+    'newly enrolled ledger':f=>{f.proof.currentEntryAudit.coverageStartedAt=f.proof.currentEntryAudit.validatedAt;},
+    'missing coverage':f=>{delete f.proof.currentEntryAudit.coverageStartedAt;},'unexpected field':f=>{f.proof.currentEntryAudit.score=10;},'old ledger read':f=>{f.proof.currentEntryAudit.validatedAt-=5000;},
+    'future read':f=>{f.proof.currentEntryAudit.validatedAt++;},'different public fingerprint':f=>{f.proof.currentEntryAudit.contractFingerprint+='x';},
+    'different bound round':f=>{f.proof.currentEntryAudit.roundKey=f.row.roundKey;},'ambiguous signal':f=>{f.supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:null});},
+    'current signal':f=>{f.supervisor.observe({...f.current,executionUncertain:true,executionIssueRound:f.current.snapshot.roundKey});},
+    'same old window different target':f=>{f.proof.priorOrderMarkets=[{...f.row,roundKey:f.row.roundKey.replace(/\|[^|]+$/,'|51.23')}];},
+    'current row':f=>{f.proof.priorOrderMarkets=[{roundKey:f.current.snapshot.roundKey,...f.current.snapshot.window}];},
+    'duplicate history rows':f=>{f.proof.priorOrderMarkets=[f.row,f.row];},'malformed row':f=>{f.proof.priorOrderMarkets=[{}];},
+    'storage failure':f=>{f.saveFails();}
+  };
+  for(const [name,change] of Object.entries(cases)){
+    const original=auditedPriorFixture(),f=change(original)||original;
+    assert.equal(f.admit(),false,name);assert.equal(f.supervisor.incidents()[0].resolvedAt,null,name);
+  }
 });

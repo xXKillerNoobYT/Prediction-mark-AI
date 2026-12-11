@@ -7,6 +7,22 @@ const SettlementProof=require('../extension/public-settlement-proof.js');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
 const fresh=(value,now)=>{const n=age(value,now);return n!==null&&n>=0&&n<5000;};
+function priorStartProofShape(proof,at){
+  if(!proof||typeof proof!=='object'||Array.isArray(proof))return false;
+  const keys=Object.keys(proof).sort().join(',');
+  if(keys==='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol')return true;
+  const audit=proof.currentEntryAudit;
+  return keys==='contractFingerprint,currentEntryAudit,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
+    &&audit&&typeof audit==='object'&&!Array.isArray(audit)&&Object.keys(audit).sort().join(',')==='contractFingerprint,coverageStartedAt,roundKey,schema,validatedAt'
+    &&audit.schema==='current-entry-audit/v1'&&audit.roundKey===proof.roundKey&&audit.contractFingerprint===proof.contractFingerprint
+    &&Number.isSafeInteger(audit.coverageStartedAt)&&audit.coverageStartedAt>=0&&audit.coverageStartedAt<=audit.validatedAt
+    &&Number.isSafeInteger(audit.validatedAt)&&audit.validatedAt<=at&&at-audit.validatedAt<5000;
+}
+function priorIncidentBound(issue,snapshot,input){
+  return matchesRoundWindow(issue?.executionRoundKey,issue?.window)&&matchesRoundWindow(snapshot?.roundKey,snapshot?.window)
+    &&Date.parse(issue.window.end)<=Date.parse(snapshot.window.start)
+    &&(input?.executionUncertain!==true||input.executionIssueRound===issue.executionRoundKey);
+}
 const ACQUISITION_REASONS=new Set(['event_missing','event_stale','btc_missing','btc_stale','quotes_missing','quotes_stale','capture_unpaired','source_unverified']);
 const ANALYSIS_RECOVERY_REASONS=new Set([...ACQUISITION_REASONS,'round_expired','transport_disconnected']);
 const RECOVERABLE_DISCONNECTS=new Set(['capture_ack_timeout','socket_closed','socket_error','superseded']);
@@ -237,6 +253,15 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       && now()>=Date.parse(s.window?.start) && now()<Date.parse(s.window?.end) && btcSettlementSemantics(s)!==null;
     const freshSpot=ratingsHeld && s.spotContext?.sourceStatus==='fresh'
       && ['observedAt','lastSourceUpdateAt','lastReadAt'].every(key=>fresh(s.spotContext[key],now()));
+    // A live spot read can retain the same exchange update briefly at the quarter boundary.
+    // Keep an already verified ratings session idle; this never makes prices executable.
+    const updateAge=age(s?.spotContext?.lastSourceUpdateAt,now());
+    const recentSpotRead=boundCapture&&s.liveUsable===false&&s.spotContext?.sourceStatus==='fresh'
+      &&['observedAt','lastReadAt'].every(key=>{const elapsed=age(s.spotContext[key],now());return elapsed!==null&&elapsed>=0&&elapsed<30000;})
+      &&updateAge!==null&&updateAge>=0&&updateAge<30000&&lastInput.identityConflict!==true
+      &&(publicFault?.incidentId!==i.id||s.acquisition.cycleId>publicFault.cycle
+        &&s.acquisition.generation===publicFault.generation&&Date.parse(s.acquisition.capturedAt)>publicFault.at)
+      &&Number.isSafeInteger(lastInput.connection.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0;
     const cutoff=Date.parse(s?.window?.end),at=now();
     const expiredIdentityGap=freshSpot&&s.acquisition==null&&s.liveUsable===false&&!!s.observedAt
       &&a.reasons.includes('round_expired')&&at>=cutoff&&at<cutoff+120000
@@ -244,13 +269,17 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       &&lastInput.identityConflict!==true&&hasCaptureAfterFault(i);
     const ratingsOnlyBoundary=(boundCapture||expiredIdentityGap) && !ratingsOnlyReady && a.window!==null && btcSettlementSemantics(s)!==null
       && a.reasons.every(reason=>reason==='execution_uncertain'||reason==='round_expired'||ACQUISITION_REASONS.has(reason))
-      && freshSpot;
+      && (freshSpot||recentSpotRead);
     // snapshot(null, spot) has no event identity. Only a previously admitted session can wait for its successor.
     const ratingsOnlyWindowGap=freshSpot && s.status==='unavailable' && s.liveUsable===false && s.observedAt==null
       && s.acquisition==null && s.eventUrl==null && s.window==null && s.roundKey==null && s.terms==null && s.threshold==null && s.exchangeContractId==null
       && a.reasons.includes('quotes_missing') && a.reasons.every(reason=>
         ['execution_uncertain','event_missing','round_unverified','quotes_missing','capture_unpaired'].includes(reason));
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,ratingsOnlyReady,
+      ...(ratingsOnlyReady&&i.window&&i.executionRoundKey!==null&&Date.parse(i.window.start)%900000===0
+        &&Date.parse(i.window.end)===Date.parse(i.window.start)+900000&&Date.parse(i.window.end)<=Date.parse(s.window.start)
+        ?{priorExecutionWindowStart:i.window.start}:{}),
+      ...(ratingsOnlyReady&&priorIncidentBound(i,s,lastInput)?{boundPriorExecution:true}:{}),
       ...(ratingsOnlyWindowGap?{ratingsOnlyWindowGap:true}:{}),
       ratingsOnlyMarket:ratingsOnlyReady||ratingsOnlyBoundary?{roundKey:s.roundKey,exchangeContractId:s.exchangeContractId??null,start:s.window.start,end:s.window.end,
         capturedAt:s.acquisition?.capturedAt??null,boundary:ratingsOnlyBoundary}:null,
@@ -278,7 +307,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   function scopePriorOrderStart(proof,observation,captureAccepted,reportRefusal=()=>{}){
     const issue=active(),s=lastInput?.snapshot,connection=lastInput?.connection,at=now();
     const refuse=reason=>{reportRefusal(reason);return false;};
-    if(!proof||Object.keys(proof).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
+    if(!priorStartProofShape(proof,at)
       ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')
       ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r)))
       return refuse('promotion_scope_incident');
@@ -289,7 +318,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       ||s.acquisition?.generation!==connection.generation||s.liveUsable!==true||!fresh(s.observedAt,at)
       ||!fresh(s.spotContext?.observedAt,at)||!freshPair(s,at))return refuse('promotion_scope_capture');
     if(btcSettlementSemantics(s)===null||proof.roundKey!==s.roundKey)return refuse('promotion_scope_market');
-    if(!Array.isArray(proof.priorOrderMarkets)||!proof.priorOrderMarkets.length||proof.priorOrderMarkets.length>1000)
+    if(!Array.isArray(proof.priorOrderMarkets)||proof.priorOrderMarkets.length>1000)
       return refuse('promotion_scope_history');
     const market=SettlementProof.captureIdentity(observation,{roundKey:s.roundKey,sourceUrl:s.eventUrl,contractFingerprint:proof.contractFingerprint},at);
     if(!market||market.instrumentId!==s.exchangeContractId||market.window.start!==s.window.start||market.window.end!==s.window.end
@@ -306,6 +335,10 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       windows.add(row.start);
       if(row.start===issue.window.start&&row.end===issue.window.end)matched=row.roundKey;
     }
+    // A durable execution identity is independent of the delayed broker rows. The worker has
+    // rechecked every current entry and budget gate; this resolves only the old supervisor hold.
+    if(!matched&&proof.currentEntryAudit&&proof.currentEntryAudit.validatedAt>=Date.parse(s.window.start)
+      &&proof.currentEntryAudit.coverageStartedAt<=Date.parse(issue.window.start)&&priorIncidentBound(issue,s,lastInput))matched=issue.executionRoundKey;
     if(!matched||(issue.executionRoundKey!==undefined&&issue.executionRoundKey!==matched)
       ||(lastInput.executionUncertain===true&&lastInput.executionIssueRound!==matched))return refuse('promotion_scope_history');
     // End the supervisor hold for this market. The original incident and the worker's order journal remain independent.
@@ -347,4 +380,4 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   }
   return {observe,status,acknowledge,resume,recoverData,canClearExecutionIssue,scopePriorOrderStart,queued,updateDelivery,incidents:()=>clone(state.incidents)};
 }
-module.exports={assess,createSafetySupervisor};
+module.exports={assess,createSafetySupervisor,priorStartProofShape};

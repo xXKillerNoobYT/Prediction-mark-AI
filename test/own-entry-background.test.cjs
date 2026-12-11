@@ -106,8 +106,11 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       if(url.endsWith('/public-book')||url.endsWith('/public-btc'))return new Response('{}');
       if(url.endsWith('/safety/prior-order-start')){
         const body=JSON.parse(options.body),currentEvidence=observation.pairs[0].quoteEvidence;
-        assert.deepEqual(body,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
-          contractFingerprint:binding.contractFingerprint,eventId:currentEvidence.eventId,instrumentId:currentEvidence.instrumentId,symbol:currentEvidence.symbol,priorOrderMarkets:[priorMarket]});
+        const {currentEntryAudit,...marketProof}=body;
+        assert.deepEqual(currentEntryAudit,{schema:'current-entry-audit/v1',roundKey:observation.roundKey,contractFingerprint:binding.contractFingerprint,
+          coverageStartedAt:state.appOwnedEntryJournal.ledger.createdAt,validatedAt:now});
+        assert.deepEqual(marketProof,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
+          contractFingerprint:binding.contractFingerprint,eventId:currentEvidence.eventId,instrumentId:currentEvidence.instrumentId,symbol:currentEvidence.symbol,priorOrderMarkets:priorMarket?[priorMarket]:[]});
         if(priorAckFailures>0){priorAckFailures--;return new Response('{}',{status:409});}
         const reply={ready:true,state:'healthy',reasons:[],incidentId:null,observerGeneration:priorAckGeneration};
         if(priorAckGeneration===body.observerGeneration)provider.safety=reply;
@@ -1347,12 +1350,18 @@ for(const scenario of ['transient-409','http-503','repeated-409','slow-409','mis
 function ratingsMarket(f){const o=f.state.observation;return {roundKey:o.roundKey,start:o.window.start,end:o.window.end,
   exchangeContractId:o.exchangeContractId,capturedAt:o.acquisition.capturedAt,boundary:false};}
 async function ratingsEntryWorker(mode,options={}){
-  const saved=await pastUnknown(T,'YES');let promotions=0;
+  const saved=options.savedHistory??await pastUnknown(T,'YES');let promotions=0;
+  if(options.opaqueHistory){
+    const journal=saved.initialState.appOwnedEntryJournal;
+    journal.ledger.createdAt=Date.parse(saved.priorMarket.start)-1000;
+    journal.ledger.attempts[0].contractFingerprint=journal.contexts[0].attempt.contractFingerprint='legacy-entry-identity';
+  }
   const f=fixture({...saved,feed:true,realWorkflow:true,pauseOrder:{kind:'UNKNOWN',reason:'user_pause',paused:true,review:saved.priorReview},
     ...options,promoteRatings:async(control,provider)=>{
       promotions++;assert.equal(control.mode,mode);assert.equal(control.limit,5);assert.equal(control.observerInstanceId,'owned-worker');
       assert.equal(control.priorOrderStart.roundKey,f.state.observation.roundKey);
-      assert.deepEqual(control.priorOrderStart.priorOrderMarkets,[saved.priorMarket]);
+      assert.deepEqual(control.priorOrderStart.priorOrderMarkets,options.opaqueHistory?[]:[saved.priorMarket]);
+      assert.equal(control.priorOrderStart.currentEntryAudit.schema,'current-entry-audit/v1');
       await options.onPromote?.(f);
       const next={...provider,purpose:null,running:true,lastForecast:null,forecastRefreshPending:true,
         safety:{state:'healthy',ready:true,incidentId:null,observerGeneration:'fixture',observerInstanceId:'owned-worker'}};
@@ -1360,6 +1369,7 @@ async function ratingsEntryWorker(mode,options={}){
       return next;
     }});
   stoppedPriorRun(f);Object.assign(f.provider.safety,{observerInstanceId:'owned-worker',ratingsOnlyMarket:ratingsMarket(f)});
+  if(options.savedHistory)f.provider.safety.priorExecutionWindowStart=saved.priorMarket.start;
   const selectedLimits=mode==='auto'?{...limits,minRating:10}:limits;
   await f.capture();const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits:selectedLimits,requireStopped:true});
   assert.equal(started.state,'running');assert.equal(started.purpose,'ratings_only');assert.equal(started.automatic.state,'disarmed');
@@ -1541,6 +1551,61 @@ test('working budget edit requires an existing stopped pool and persists across 
   assert.equal((await restarted.call({type:'OWN_POOL_STATUS'})).budget.declaredCapCents,250);
 });
 
+test('confirmed Stop after a worker restart retires the orphan run and permits a budget edit',async()=>{
+  const original=fixture({feed:true,realWorkflow:true});await original.capture();await original.ready();
+  const initialState=structuredClone(original.state);initialState.manualRatingsOrderHold=true;
+  const fresh=fixture({initialState,feed:true,realWorkflow:true});await fresh.capture();
+  const edit={type:'OWN_POOL_UPDATE',declaredCapCents:300},runId=initialState.appOwnedEntryJournal.ledger.runs[0].runId;
+  assert.equal((await fresh.call(edit)).saved,false,'cold worker alone cannot retire an open run');
+  const confirmed=await fresh.call({type:'WORKFLOW_STOP'});
+  assert.equal(confirmed.state,'stopped');assert.equal(confirmed.stopPending,false);
+  const result=await fresh.call(edit);
+  assert.equal(result.saved,true,result.reason);
+  assert.equal(result.book.budget.declaredCapCents,300);
+  const {ledger,contexts}=fresh.state.appOwnedEntryJournal;
+  assert.ok(Number.isSafeInteger(ledger.runs.find(r=>r.runId===runId).closedAt));
+  assert.deepEqual(ledger.attempts,initialState.appOwnedEntryJournal.ledger.attempts);
+  assert.deepEqual(contexts,initialState.appOwnedEntryJournal.contexts);
+  const reopened=fixture({initialState:fresh.state});
+  assert.equal((await reopened.call({type:'OWN_POOL_STATUS'})).budget.declaredCapCents,300);
+  assert.equal(fresh.clicks(),0);
+});
+
+test('budget edit sees an outstanding dispatch in the journal after a worker restart',async()=>{
+  let sent,finish;
+  const dispatched=new Promise(resolve=>{sent=resolve;}),nativeReply=new Promise(resolve=>{finish=resolve;});
+  const original=fixture({afterMockNativeClick:async()=>{sent();await nativeReply;}});
+  await original.ready();const reviewId=await original.prepare();
+  const command=original.call({type:'privateTicket',event:'COMMIT',reviewId});
+  await Promise.race([dispatched,command.then(()=>{throw Error('fixture did not reach synthetic dispatch');})]);
+  try{
+    const fresh=fixture({initialState:structuredClone(original.state),feed:true,realWorkflow:true});await fresh.capture();
+    const confirmed=await fresh.call({type:'WORKFLOW_STOP'});
+    assert.equal(confirmed.state,'stopped');assert.equal(confirmed.stopPending,false);
+    const before=structuredClone(fresh.state.appOwnedEntryJournal);
+    assert.equal(before.ledger.attempts[0].state,'DISPATCHED');
+    assert.ok(Date.parse(fresh.state.observation.observedAt)<before.contexts[0].attempt.expiresAt);
+    const result=await fresh.call({type:'OWN_POOL_UPDATE',declaredCapCents:300});
+    assert.equal(result.saved,false);
+    assert.equal(result.reason,'working_budget_submission_pending');
+    const {ledger,contexts}=fresh.state.appOwnedEntryJournal;
+    assert.equal(ledger.declaredCapCents,before.ledger.declaredCapCents);
+    assert.deepEqual(ledger.attempts,before.ledger.attempts);assert.deepEqual(contexts,before.contexts);
+    fresh.advance(3000);
+    assert.equal((await fresh.call({type:'OWN_POOL_UPDATE',declaredCapCents:300})).reason,'working_budget_submission_pending',
+      'permit expiry alone cannot recall a dispatched request');
+    finish();await command;
+    fresh.advance(2*900000);
+    const later=await fresh.call({type:'OWN_POOL_UPDATE',declaredCapCents:20});
+    assert.equal(later.saved,true,later.reason);
+    assert.equal(later.book.budget.reservedCents,before.ledger.attempts[0].reservedCents);
+    assert.equal(later.book.budget.availableDeclaredCents,0);
+    assert.deepEqual(fresh.state.appOwnedEntryJournal.ledger.attempts,before.ledger.attempts);
+    assert.deepEqual(fresh.state.appOwnedEntryJournal.contexts,contexts);
+    assert.equal(fresh.clicks(),0);
+  }finally{finish();await command;}
+});
+
 test('working budget serializes with Start and preserves the old cap on storage failure',async()=>{
   let entered,release;
   const writing=new Promise(resolve=>{entered=resolve;}),blocked=new Promise(resolve=>{release=resolve;});
@@ -1659,4 +1724,96 @@ for (const [firstSide, nextSide, firstReceipt] of [
   assert.equal(journal().ledger.attempts.length, 2);
   assert.equal(f.events.filter(x => x.event === 'COMMIT').length, 2);
   assert.deepEqual(f.publicRequests.filter(x => x.url.endsWith('/provider/control')).map(x => JSON.parse(x.body).action), ['start']);
+});
+
+for(const mode of ['manual','auto'])test('explicit '+mode+' Start audits the verified current entry before an old incident history row is available',async()=>{
+  const saved=await pastUnknown(T,'YES'),journal=saved.initialState.appOwnedEntryJournal;
+  journal.ledger.createdAt=Date.parse(saved.priorMarket.start)-1000;
+    journal.ledger.attempts[0].contractFingerprint=journal.contexts[0].attempt.contractFingerprint='legacy-entry-identity';
+  const retained=structuredClone(journal),f=fixture({...saved,priorMarket:null,feed:true,realWorkflow:true,offset:2*86400000});
+  stoppedPriorRun(f);f.provider.safety.boundPriorExecution=true;await f.capture();
+  const start=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+  assert.equal(start.state,'running');assert.notEqual(start.purpose,'ratings_only');
+  assert.equal(start.automatic.state,mode==='auto'?'armed':'disarmed');
+  const requests=f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start'));
+  assert.equal(requests.length,1);const proof=JSON.parse(requests[0].body);
+  assert.deepEqual(proof.priorOrderMarkets,[]);
+  assert.deepEqual(proof.currentEntryAudit,{schema:'current-entry-audit/v1',roundKey:f.state.observation.roundKey,
+    contractFingerprint:P.contractFingerprint(f.state.observation),coverageStartedAt:retained.ledger.createdAt,validatedAt:T+2*86400000});
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,retained.ledger.attempts);
+  assert.deepEqual(f.state.appOwnedEntryJournal.contexts,retained.contexts);
+  assert.deepEqual(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,OwnOrders.summarize(retained.ledger).reservedCents);
+  assert.equal(f.clicks(),0);
+});
+
+for(const mode of ['manual','auto'])test(mode+' promotes the original ratings-only countdown with delayed identity history and a verified current-entry audit',async()=>{
+  const {f,started,promotions}=await ratingsEntryWorker(mode,{opaqueHistory:true,pauseOrder:{kind:'PAUSED',reason:'user_pause'}});
+  const retained=structuredClone(f.state.appOwnedEntryJournal);
+  await ratingsNext(f);const next=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(promotions(),1);assert.equal(next.purpose,undefined);assert.equal(next.remainingCycles,4);
+  assert.equal(next.deadline,started.deadline);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,retained.ledger.attempts);
+  assert.deepEqual(f.state.appOwnedEntryJournal.contexts,retained.contexts);
+  assert.equal(f.clicks(),0);
+});
+
+test('stopped Start and ratings promotion send the selected incident window with 52 retained markets',async()=>{
+  const saved=await pastUnknown(T,'YES'),journal=saved.initialState.appOwnedEntryJournal;
+  const {ledger,contexts}=journal,original=ledger.attempts[0],originalContext=contexts[0];
+  ledger.createdAt=T-52*900000;ledger.declaredCapCents=10000;
+  ledger.runs[0].openedAt=ledger.createdAt;ledger.runs[0].maxSpendCents=10000;
+  for(let i=1;i<=51;i++){
+    const at=T-i*900000,o=fixture({marketAt:at}).state.observation;
+    const shared={attemptId:'historical-'+i,createdAt:at,contractFingerprint:P.contractFingerprint(o),reviewFingerprint:'reviewed-'+i};
+    const a={...original,...shared,reviewId:'review-'+i,updatedAt:at,roundKey:o.roundKey};
+    const context={...originalContext,marketWindow:o.window,attempt:{...originalContext.attempt,...shared,expiresAt:at+2000,submitRequestId:'request-'+i}};
+    if(i%2){ledger.attempts.unshift(a);contexts.unshift(context);}else{ledger.attempts.push(a);contexts.push(context);}
+  }
+  const retained=structuredClone(journal);
+  function assertWire(f,url,field){
+    const request=f.publicRequests.find(r=>r.url.endsWith(url)&&(!field||JSON.parse(r.body).action==='promote_ratings_entry'));
+    assert.ok(request,'production worker emitted '+url);
+    const body=JSON.parse(request.body),proof=field?body[field]:body;
+    const all=ledger.attempts.map((a,i)=>({roundKey:a.roundKey,...contexts[i].marketWindow}));
+    const expanded={...proof,priorOrderMarkets:all};
+    assert.ok(Buffer.byteLength(JSON.stringify(field?{...body,[field]:expanded}:expanded))>8192);
+    assert.ok(Buffer.byteLength(request.body)<=8192);
+    assert.deepEqual(proof.priorOrderMarkets,[saved.priorMarket]);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,retained.ledger.attempts);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,retained.contexts);
+    assert.equal(f.clicks(),0);
+  }
+  const stopped=fixture({...saved,feed:true,realWorkflow:true,offset:900000});
+  stoppedPriorRun(stopped);stopped.provider.safety.priorExecutionWindowStart=saved.priorMarket.start;
+  await stopped.capture();
+  const scoped=await vm.runInContext('chrome.storage.local.get(entryMarketKeys).then(entryMarketProof).then(proof=>ownExecution.readBook(proof.binding,{...proof,mode:"manual"}))',stopped.context);
+  assert.equal(scoped.priorOrderMarkets.length,52,'the durable history projects every verified prior market');
+  const capture=await vm.runInContext('chrome.storage.local.get(entryMarketKeys).then(entryMarketProof)',stopped.context);
+  const build=vm.runInContext('priorOrderStartProof',stopped.context),paused=scoped.priorOrderMarkets[0];
+  assert.notEqual(paused.start,saved.priorMarket.start);
+  const continuation=build(capture,scoped,'held-original',null,saved.priorMarket.start,paused.start);
+  assert.deepEqual(structuredClone(continuation.priorOrderMarkets),[structuredClone(paused),saved.priorMarket]);
+  assert.deepEqual(structuredClone(build(capture,scoped,'held-original',null,paused.start,paused.start).priorOrderMarkets),[structuredClone(paused)]);
+  const started=await stopped.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(started.state,'running');assert.notEqual(started.purpose,'ratings_only');
+  assertWire(stopped,'/safety/prior-order-start');
+  const {f,promotions}=await ratingsEntryWorker('manual',{savedHistory:saved,pauseOrder:{kind:'PAUSED',reason:'user_pause'}});
+  await ratingsNext(f);const next=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(promotions(),1);assert.equal(next.purpose,undefined);
+  assertWire(f,'/provider/control','priorOrderStart');
+});
+
+test('a bound old incident cannot produce an audit across exhausted budget, current duplicate or still-live permit',async()=>{
+  for(const mode of ['manual','auto'])for(const block of ['no room','current duplicate','live permit']){
+    const seed=await pastUnknown(T,'YES'),ledger=seed.initialState.appOwnedEntryJournal.ledger,context=seed.initialState.appOwnedEntryJournal.contexts[0];
+    if(block==='no room')ledger.declaredCapCents=ledger.attempts[0].reservedCents;
+    if(block==='live permit'){ledger.attempts[0].state='DISPATCHED';context.attempt.expiresAt=T+1800000+1000;}
+    const f=fixture({...seed,feed:true,realWorkflow:true,offset:block==='current duplicate'?0:1800000});
+    stoppedPriorRun(f);f.provider.safety.boundPriorExecution=true;await f.capture();
+    const result=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+    assert.ok(result.state!=='running'||result.purpose==='ratings_only',block);
+    assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed',block);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false,block);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,ledger.attempts,block);assert.equal(f.clicks(),0);
+  }
 });

@@ -48,9 +48,10 @@
         const result=validate(value);if(!integer(now())||now()<result.ledger.updatedAt)fail('clock_invalid');loaded=true;return result;
       }catch(error){if(error.message!=='declared_pool_required')held='own_ledger_unavailable';throw error;}
     }
-    async function persist(previous,next){
+    async function persist(previous,next,canWrite){
       try{
         const current=await storage.read();if(stable(current??null)!==stable(previous??null))fail('own_revision_changed');
+        if(canWrite&&!canWrite())return null;
         validate(next);await storage.write(copy(next));const result=validate(await storage.read());
         if(stable(result)!==stable(next))fail('own_write_unverified');loaded=true;return result;
       }catch{held='own_ledger_unavailable';fail(held);}
@@ -65,13 +66,14 @@
         historicalIds=new Set(summary.historicalAttemptIds);
       const historicalAwaitingVerification=all.filter(a=>historicalIds.has(a.attemptId)
         &&(uncertain.has(a.state)||pending.has(a.state)||a.state!=='NO_CLICK'&&a.confirmedFeeCents===null)).length;
-      const priorMarkets=new Map();let priorConflict=false;
+      const priorMarkets=new Map();let priorConflict=false,auditConflict=false;
       for(const attempt of all){
         const submissionHeld=priorIds.has(attempt.attemptId);
         if(!submissionHeld&&!receiptedIds.has(attempt.attemptId))continue;
         const context=contextById.get(attempt.attemptId);
         const row={roundKey:attempt.roundKey,start:context.marketWindow.start,end:context.marketWindow.end};
         const key=Date.parse(row.start),previous=priorMarkets.get(key);
+        if(previous&&(!previous.row||['roundKey','start','end'].some(field=>previous.row[field]!==row[field])))auditConflict=true;
         if(!previous||submissionHeld&&!previous.submissionHeld)priorMarkets.set(key,{row,submissionHeld});
         else if(previous.row&&['roundKey','start','end'].some(field=>previous.row[field]!==row[field])){
           if(submissionHeld)priorConflict=true;
@@ -93,7 +95,7 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
-        ...(priorOrderMarkets?{priorOrderMarkets}:{}),
+        ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
@@ -132,11 +134,19 @@
     });}
     function updateDeclaredPoolCap(declaredCapCents,stoppedState){
       return enqueue(async()=>{
-        const previous=await load(),state=stoppedState();
-        if(!['stopped','completed'].includes(state)
-          ||state==='stopped'&&previous.ledger.runs.some(run=>run.closedAt===null))fail('working_budget_not_stopped');
-        const ledger=core.updateDeclaredCap(previous.ledger,{declaredCapCents,expectedRevision:previous.ledger.revision,at:now()});
-        const saved=ledger===previous.ledger?previous:await persist(previous,{...previous,ledger});
+        const previous=await load(),state=stoppedState(),at=now();
+        const openRun=previous.ledger.runs.find(run=>run.closedAt===null);
+        if(!['stopped','confirmed_stopped','completed'].includes(state)||state==='stopped'&&openRun)fail('working_budget_not_stopped');
+        const dispatches=new Map(previous.ledger.attempts.filter(a=>a.state==='RESERVED'||a.state==='DISPATCHED').map(a=>[a.attemptId,a.state]));
+        for(const {attempt,marketWindow} of previous.contexts){
+          const stage=dispatches.get(attempt.attemptId);
+          // A restarted worker loses its native reply listener. Permit expiry cannot recall an already dispatched request.
+          if(stage&&(at<attempt.expiresAt||stage==='DISPATCHED'&&at<Date.parse(marketWindow.end)))fail('working_budget_submission_pending');
+        }
+        const base=openRun?core.stopRun(previous.ledger,{runId:openRun.runId,expectedRevision:previous.ledger.revision,at}):previous.ledger;
+        const ledger=core.updateDeclaredCap(base,{declaredCapCents,expectedRevision:base.revision,at});
+        const saved=ledger===previous.ledger?previous:await persist(previous,{...previous,ledger},()=>stoppedState()===state);
+        if(!saved)fail('working_budget_not_stopped');
         return book(saved,null);
       });
     }

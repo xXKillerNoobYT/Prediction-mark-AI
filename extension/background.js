@@ -107,11 +107,31 @@ function entryMarketProof(state){
   }catch{return null;}
 }
 const samePublicContract=(a,b)=>!!a&&!!b&&['sourceUrl','eventId','instrumentId','symbol'].every(key=>a[key]===b[key]);
-const priorOrderStartProof=(proof,book,incidentId)=>({
-  incidentId,observerGeneration:proof.observation.acquisition.generation,roundKey:proof.binding.roundKey,
-  contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
-  symbol:proof.identity.symbol,priorOrderMarkets:book.priorOrderMarkets
-});
+function currentEntryAudit(proof,book){
+  const round=book?.currentRound,budget=book?.budget,orders=round?.ownOrders,at=Date.now();
+  if(!proof||book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
+    ||book.state!=='ready'||book.reason!==null||book.priorIdentityConflict===true
+    ||typeof book.ledgerId!=='string'||!book.ledgerId||!Number.isSafeInteger(book.revision)||book.revision<0
+    ||!Number.isSafeInteger(book.coverageStartedAt)||book.coverageStartedAt<0||book.coverageStartedAt>book.validatedAt
+    ||!Number.isSafeInteger(book.validatedAt)||book.validatedAt>at||at-book.validatedAt>=5000
+    ||round?.roundKey!==proof.binding.roundKey||round?.contractFingerprint!==proof.binding.contractFingerprint
+    ||round.initialBuyBlockedReason!==null||round.ownPosition?.state!=='none'||orders?.state!=='known'
+    ||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].every(k=>orders[k]===0)
+    ||budget?.kind!=='user-declared'||!['declaredCapCents','reservedCents','debitedCents','availableDeclaredCents'].every(k=>Number.isSafeInteger(budget[k])&&budget[k]>=0)
+    ||budget.availableDeclaredCents<=0||budget.availableDeclaredCents!==budget.declaredCapCents-budget.reservedCents-budget.debitedCents)return null;
+  return {schema:'current-entry-audit/v1',roundKey:round.roundKey,contractFingerprint:round.contractFingerprint,
+    coverageStartedAt:book.coverageStartedAt,validatedAt:book.validatedAt};
+}
+function priorOrderStartProof(proof,book,incidentId,audit,incidentStart,pausedStart){
+  // The ledger has already checked every commitment and identified conflicting windows.
+  // The companion checks the incident window and, at rollover, the paused run's window.
+  const history=book.priorOrderMarkets??[];
+  const rows=incidentStart||pausedStart?history.filter(row=>row.start===incidentStart||row.start===pausedStart)
+    :history.length===1?history:[];
+  return {incidentId,observerGeneration:proof.observation.acquisition.generation,roundKey:proof.binding.roundKey,
+    contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
+    symbol:proof.identity.symbol,priorOrderMarkets:rows,...(audit?{currentEntryAudit:audit}:{})};
+}
 async function currentRunEntryMarket(observation){
   const run=entryEvidenceRun,status=workflow?.status();
   if(!run||!observation||!status||status.mode!==run.mode||status.stopPending
@@ -158,15 +178,20 @@ async function authorizePriorMarketStart(attempt,book,current){
   if(!proof||!quiet())return null;
   const scoped=await ownExecution.readBook(proof.binding,{...proof,mode});
   if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
-    ||(unresolved&&scoped.priorMarketSubmissionHeld!==true)
-    ||(!scoped.priorOrderMarkets?.length&&!scoped.historicalAccounting))return null;
+    ||(unresolved&&scoped.priorMarketSubmissionHeld!==true))return null;
   const provider=await workflowProvider();
   if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
   const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
-    if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId||!scoped.priorOrderMarkets?.length)return null;
-    const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(proof,scoped,provider.safety.incidentId));
+    if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId
+      ||!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true)return null;
+    const captured=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+    if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
+      ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
+    const checked=await ownExecution.readBook(captured.binding,{...captured,mode}),audit=currentEntryAudit(captured,checked);
+    if(!quiet()||!audit||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
+    const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart));
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
   }else if(!unresolved&&!scoped.historicalAccounting)return null;
@@ -285,9 +310,11 @@ async function prepareOwnedWorkflow(attempt,valid){
     const epoch=ownEpoch,current=()=>withinStart()&&epoch===ownEpoch;
     let book=await ownBook(null);if(!current())return workflow.status();
     let priorMarket=null;
+    const stoppedSafetyHold=message.requireStopped===true&&book.state==='ready'&&
+      (ratingsFence||(await chrome.storage.local.get('safetyState')).safetyState==='paused');
     const hasOwnedReceipt=book.state==='ready'&&book.priorOwnedRounds?.some(order=>typeof order.brokerOrderId==='string');
     const historicalAccountingHold=['own_fees_unknown','run_cap_exceeded'].includes(book.reason);
-    if(book.reason==='own_submission_unresolved'||message.requireStopped===true&&(hasOwnedReceipt||historicalAccountingHold)){
+    if(book.reason==='own_submission_unresolved'||message.requireStopped===true&&(stoppedSafetyHold||hasOwnedReceipt||historicalAccountingHold)){
       const checkedAt=Date.now();
       try{priorMarket=await authorizePriorMarketStart(attempt,book,current);}catch(error){
         const elapsed=Date.now()-checkedAt;
@@ -640,7 +667,7 @@ async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,a
     &&(!!historicalPause||order.kind==='PAUSED'&&order.reason==='user_pause'));
   return true;
 }
-async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold){
+async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold,incidentStart){
   const manual=mode==='manual';
   if(!manual&&(mode!=='auto'||!autoHold))return false;
   const quiet=()=>valid()&&!pendingWorkflowStart&&automaticQuiet(autoHold)
@@ -677,7 +704,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   if(!contained)return manual;
 
   const epoch=ownEpoch;
-  const scopedForRun=book=>book.state==='ready'&&book.activeRun?.runId===heldRun&&book.activeRun.mode===mode
+  const scopedForRun=book=>book.state==='ready'&&book.priorIdentityConflict!==true&&book.activeRun?.runId===heldRun&&book.activeRun.mode===mode
     &&book.priorMarketSubmissionHeld===true&&book.currentRound?.initialBuyBlockedReason===null
     &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
   const book=await ownExecution.readBook(after.binding,{...after,mode});
@@ -685,7 +712,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   if(!scopedForRun(book))return manual;
   if(!(await successorProof())||epoch!==ownEpoch)return false;
   return {
-    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId),
+    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId,null,incidentStart,pause.windowStart),
     async accept(){
       const proof=await successorProof();
       if(!proof||epoch!==ownEpoch)return false;
@@ -698,7 +725,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
     }
   };
 }
-async function prepareRatingsEntry(intent,valid){
+async function prepareRatingsEntry(intent,valid,incidentStart){
   const blocked=blocker=>({blocker});
   const quiet=()=>valid()&&!pendingWorkflowStart&&ratingsFence&&!ordinaryRunAdmitted
     &&automaticQuiet()&&![...privateRequests].some(record=>financialCommand(record.event));
@@ -713,30 +740,29 @@ async function prepareRatingsEntry(intent,valid){
     return current()&&proof&&proof.observation.acquisition.generation===intent.observerGeneration
       &&proof.binding.contractFingerprint===market.binding.contractFingerprint&&samePublicContract(proof.identity,market.identity)?proof:null;
   };
-  const admissible=book=>book.state==='ready'&&book.priorOrderMarkets?.length>0
-    &&book.currentRound?.initialBuyBlockedReason===null;
+  const admissible=(book,proof)=>currentEntryAudit(proof,book)!==null;
   const initial=await ownExecution.readBook(market.binding,{...market,mode:intent.mode});
   if(!current())return blocked('private_identity_unverified');
-  if(!admissible(initial))return blocked(initial.reason==='own_ledger_unavailable'?'own_ledger_unavailable':'own_submission_unresolved');
+  if(!admissible(initial,market))return blocked(initial.reason==='own_ledger_unavailable'?'own_ledger_unavailable':'own_submission_unresolved');
   let contained=false;
   if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;}).catch(()=>false)!==true||!current()||!contained)
     return blocked('native_pause_unconfirmed');
   const epoch=ownEpoch,proof=await freshProof();
   if(!proof||epoch!==ownEpoch)return blocked('private_identity_unverified');
   const book=await ownExecution.readBook(proof.binding,{...proof,mode:intent.mode});
-  if(!current()||epoch!==ownEpoch||!admissible(book)||book.ledgerId!==initial.ledgerId||book.revision!==initial.revision)
+  if(!current()||epoch!==ownEpoch||!admissible(book,proof)||book.ledgerId!==initial.ledgerId||book.revision!==initial.revision)
     return blocked('own_submission_unresolved');
   const sizing=OrderSizing.fingerprint((await chrome.storage.local.get('orderSizing')).orderSizing);
   if(!(await freshProof())||epoch!==ownEpoch)return blocked('private_identity_unverified');
   let attempted=false,provisionalRunId=null;
   return {
-    priorOrderStart:priorOrderStartProof(proof,book,intent.incidentId),
+    priorOrderStart:priorOrderStartProof(proof,book,intent.incidentId,currentEntryAudit(proof,book),incidentStart),
     async accept(){
       if(attempted)return false;attempted=true;
       const latestProof=await freshProof();
       if(!latestProof||epoch!==ownEpoch)return false;
       const latest=await ownExecution.readBook(latestProof.binding,{...latestProof,mode:intent.mode});
-      if(!current()||epoch!==ownEpoch||!admissible(latest)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision)return false;
+      if(!current()||epoch!==ownEpoch||!admissible(latest,latestProof)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision)return false;
       const settings=await chrome.storage.local.get('orderSizing');
       if(!current()||epoch!==ownEpoch||OrderSizing.fingerprint(settings.orderSizing)!==sizing||!(await freshProof()))return false;
       if(latest.activeRun)await ownExecution.stopRun({runId:latest.activeRun.runId});
@@ -748,7 +774,7 @@ async function prepareRatingsEntry(intent,valid){
         maxContractsPerCycle:intent.limits.maxContractsPerCycle,maxPriceCents:intent.limits.maxPriceCents,quantitySettingsFingerprint:sizing},{...finalProof,mode:intent.mode});
       if(!current()||epoch!==ownEpoch)return false;
       const readback=await ownExecution.readBook(finalProof.binding,{...finalProof,mode:intent.mode});
-      if(!current()||epoch!==ownEpoch||!admissible(readback)||readback.activeRun?.runId!==provisionalRunId
+      if(!current()||epoch!==ownEpoch||!admissible(readback,finalProof)||readback.activeRun?.runId!==provisionalRunId
         ||readback.activeRun.mode!==intent.mode||readback.ledgerId!==book.ledgerId||!(await freshProof())||epoch!==ownEpoch)return false;
       entryEvidenceRun={runId:provisionalRunId,mode:intent.mode,priorHold:true};ordinaryRunAdmitted=true;provisionalRunId=null;
       return true;
@@ -1851,15 +1877,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(workingBudgetSavePending){reply({saved:false,reason:'working_budget_save_pending'});return false;}
       const stoppedState=()=>{
         const status=workflow?.status();
-        return ['stopped','completed'].includes(status?.state)&&!status.stopPending&&!status.recoveryPending
-          &&!pendingWorkflowStart&&!automaticArmPending&&!['armed','submitting'].includes(autoSession?.status().state)
-          &&![...privateRequests].some(record=>record.event==='COMMIT')?status.state:null;
+        if(!['stopped','completed'].includes(status?.state)||status.stopPending||status.recoveryPending
+          ||pendingWorkflowStart||automaticArmPending||['armed','submitting'].includes(autoSession?.status().state)
+          ||[...privateRequests].some(record=>record.event==='COMMIT'))return null;
+        return status.state==='stopped'&&status.reason==='user_stopped'?'confirmed_stopped':status.state;
       };
       if(!stoppedState()){reply({saved:false,reason:'working_budget_not_stopped'});return false;}
       workingBudgetSavePending=true;
       ownExecution.updateDeclaredPoolCap(message.declaredCapCents,stoppedState).then(
         book=>({saved:true,book}),
-        error=>({saved:false,reason:['declared_pool_required','working_budget_amount_invalid','working_budget_not_stopped'].includes(error.message)
+        error=>({saved:false,reason:['declared_pool_required','working_budget_amount_invalid','working_budget_not_stopped','working_budget_submission_pending'].includes(error.message)
           ?error.message:'own_ledger_unavailable'})
       ).finally(()=>{workingBudgetSavePending=false;}).then(reply);
       return true;
