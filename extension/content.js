@@ -59,6 +59,107 @@ function btcCategoryDestination(link) {
   } catch { return null; }
 }
 
+// Only inspect the editable buy form. A chart, order summary or history row can
+// repeat the same side, strike and quote while referring to a different action.
+function nativeEntryQuote(observation,at){
+  const shown=node=>visible(node)&&!node.closest('[hidden],[inert],[aria-hidden="true"]')
+    &&(!node.checkVisibility||node.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+  const controls=(node,selector)=>Array.from(node.querySelectorAll(selector)).filter(shown);
+  const review=controls(document,'form button, form [role="button"]').filter(node=>text(node)==='Review order');
+  if(review.length!==1)return null;
+  const form=review[0].closest('form');
+  if(!form||form.closest('[aria-disabled="true"],[disabled]'))return null;
+  const section=form.closest('section, [role="region"]');
+  const unrelated=/^(?:History|Your orders|Your positions|Order Summary|Review order|Chart)$/i;
+  if(section&&unrelated.test(section.getAttribute('aria-label')||text(section.querySelector('h2, h3, [role="heading"]'))))return null;
+  if(controls(form,'h2, h3, [role="heading"]').some(node=>unrelated.test(text(node))))return null;
+  const buttons=controls(form,'button, [role="button"], [role="tab"]');
+  if(buttons.some(node=>/^(Buy|Sell|Buy more|Close|Edit|Submit|Place order|Confirm|Done)$/i.test(text(node))))return null;
+  const selectors=buttons.filter(node=>/^Buy (Yes|No)$/.test(text(node)));
+  if(selectors.length!==2||new Set(selectors.map(text)).size!==2
+    ||selectors.some(node=>node.closest('[disabled],[aria-disabled="true"]')))return null;
+  const selected=selectors.filter(node=>['aria-selected','aria-pressed'].some(attr=>node.getAttribute(attr)==='true'));
+
+  const titles=controls(form,'header, h2, h3, [role="heading"], span, div, p').filter(node=>
+    /^(Yes|No) · \$[\d,.]+ (or above|or below)$/.test(text(node)));
+  const nested=new Set(titles.map(node=>node.parentElement));
+  const unique=titles.filter(node=>!nested.has(node));
+  if(unique.length!==1)return null;
+  const heading=text(unique[0]);
+  if(selected.length>1||selected.length===1&&!heading.startsWith(text(selected[0]).slice(4)+' · '))return null;
+
+  function fieldNames(input){
+    if(input.form!==form)return null;
+    const ids=(input.getAttribute('aria-labelledby')||'').trim().split(/\s+/).filter(Boolean);
+    const referenced=ids.map(id=>document.getElementById(id)),labels=Array.from(input.labels||[]);
+    if(new Set(ids).size!==ids.length||ids.some(id=>document.querySelectorAll('#'+CSS.escape(id)).length!==1)
+      ||[...referenced,...labels].some(node=>!node||!form.contains(node)||!shown(node)))return null;
+    const rendered=[referenced.map(text).join(' '),labels.map(text).join(' ')].filter(Boolean);
+    return {rendered,all:[...rendered,(input.getAttribute('aria-label')||'').trim()].filter(Boolean)};
+  }
+  const inputs=controls(form,'input').filter(input=>!input.readOnly&&!input.closest('[disabled],[aria-disabled="true"]'));
+  const fields=inputs.map(fieldNames);
+  if(fields.some(names=>!names))return null;
+  const contracts=/^Contracts(?: \d+ available)?$/i;
+  const quantity=fields.filter(names=>names.all.some(name=>contracts.test(name)));
+  if(quantity.length!==1||!quantity[0].all.every(name=>contracts.test(name)))return null;
+  const prices=fields.filter(names=>names.all.some(name=>/^Limit Price/i.test(name)));
+  if(prices.length!==1)return null;
+  const quoted=/^Limit Price(?: \([¢$]\))?\s*Bid\s+(\d+(?:\.\d+)?)¢\s*·\s*Ask\s+(\d+(?:\.\d+)?)¢$/i;
+  const match=prices[0].rendered.map(name=>quoted.exec(name)).find(Boolean);
+  if(!match||!prices[0].all.every(name=>{
+    if(/^Limit Price(?: \([¢$]\))?$/i.test(name))return true;
+    const other=quoted.exec(name);
+    return other&&Number(other[1])===Number(match[1])&&Number(other[2])===Number(match[2]);
+  }))return null;
+  const pair=Market.quoteValues(heading,Number(match[1]),Number(match[2]));
+  if(!pair||pair.threshold!==observation.terms.threshold)return null;
+  return {...pair,observedAt:new Date(at).toISOString(),provenance:'visible-dom'};
+}
+
+function sanitizeBook(observation,feed,selectedSide,witness=null){
+  const evidence={...feed.evidence,validatedAt:feed.sourceHealth.lastReadAt};
+  return PublicRecords.sanitizeObservation({...observation,observedAt:feed.sourceHealth.lastReadAt,
+    sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,selectedSide,
+    pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:witness&&pair.side===witness.side?{...evidence,nativeTicketQuote:witness}:evidence}))});
+}
+
+function captureVerifiedBook(observation,feed,at){
+  if(feed.evidence.kind!=='companion-public-book'||feed.evidence.quoteState!=='inactive')
+    return sanitizeBook(observation,feed,observation.selectedSide);
+  try{
+    const direct=nativeEntryQuote(observation,at);
+    const quoted=direct&&feed.pairs.find(pair=>pair.side===direct.side);
+    if(quoted&&direct.condition===quoted.condition&&direct.bid===quoted.bid&&direct.ask===quoted.ask){
+      const page=globalThis.PublicQuoteBridge?.read({...observation,pairs:[direct]},at,feed);
+      let agrees=true;
+      if(page?.status==='verified'){
+        const candidate=page.evidence,network=feed.evidence;
+        const same=['roundKey','sourceUrl','eventId','instrumentId','symbol'].every(key=>candidate[key]===network[key]);
+        const nonconflicting=feed.pairs.every(pair=>page.pairs.some(other=>other.side===pair.side&&other.condition===pair.condition
+          &&other.threshold===pair.threshold&&['bid','ask'].every(key=>pair[key]===null||other[key]===pair[key])));
+        const current=page.pairs.some(pair=>pair.side===direct.side&&pair.bid===direct.bid&&pair.ask===direct.ask);
+        agrees=same&&nonconflicting&&current&&candidate.kind==='public-marketdata'&&candidate.quoteState==='active'
+          &&candidate.domCorroboratedSide===direct.side;
+        const nonregressing=['sourceUpdatedAt','bidVenueTimestamp','askVenueTimestamp'].every(key=>
+          network[key]==null||Date.parse(candidate[key])>=Date.parse(network[key]));
+        if(agrees&&nonregressing){
+          const record=sanitizeBook(observation,page,direct.side);
+          if(!record.conflicts.length&&record.pairs.length===2&&record.pairs.every(pair=>pair.provenance==='page-public-feed'))return record;
+          agrees=false;
+        }
+      }else agrees=!page||page.status==='unavailable'&&(['metadata_not_matched','quote_missing','quote_stale'].includes(page.reason)
+        ||page.reason==='quote_identity_or_state'&&page.matchingInactiveBook===true);
+      if(agrees){
+        const witness={side:direct.side,bid:direct.bid,ask:direct.ask,observedAt:direct.observedAt,
+          roundKey:feed.evidence.roundKey,instrumentId:feed.evidence.instrumentId};
+        return sanitizeBook(observation,feed,direct.side,witness);
+      }
+    }
+  }catch{ /* An unavailable native ticket or page cache still leaves both network quotes observable. */ }
+  return sanitizeBook(observation,feed,observation.selectedSide);
+}
+
 async function inspect(recovery=null,emitDiagnostics=true,network=null) {
   const diagnostics={sourceUrl:location.origin+location.pathname,windowStart:null,windowEnd:null,
     titleRecognized:false,windowVerified:false,termsVerified:false,observedSideCount:null,
@@ -143,14 +244,12 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
   // current About identity before traversing the ticket's repeated quote text.
   if(identityObservation&&network?.publicBook&&globalThis.PublicQuoteFeed?.readNetwork&&globalThis.PublicRecords){
     try{
-      const feed=PublicQuoteFeed.readNetwork(identityObservation,network.publicBook,Date.now(),Market);
+      const readAt=Date.now(),feed=PublicQuoteFeed.readNetwork(identityObservation,network.publicBook,readAt,Market);
       if(feed?.status==='verified'&&feed.evidence?.kind==='companion-public-book'){
-        const candidate=PublicRecords.sanitizeObservation({...identityObservation,observedAt:feed.sourceHealth.lastReadAt,
-          sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
-          pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:feed.evidence}))});
-        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>pair.provenance==='companion-public-book')){
+        const candidate=captureVerifiedBook(identityObservation,feed,readAt);
+        if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['companion-public-book','page-public-feed'].includes(pair.provenance))){
           return {window,identityObservation,observation:candidate,usableQuote:true,diagnostics:{...diagnostics,phase:'event',
-            observedSideCount:0,pairedQuoteCount:2,currentControlCount:buttons.length,selectedSide:null,
+            observedSideCount:candidate.selectedSide?1:0,pairedQuoteCount:2,currentControlCount:buttons.length,selectedSide:candidate.selectedSide,
             publicFeedStatus:'verified',publicFeedReason:null}};
         }
       }
@@ -231,11 +330,8 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
       diagnostics.publicFeedReason=feed.status==='unavailable'&&reasons.includes(feed.reason)?feed.reason:'invalid_feed';
       if(feed.status==='verified'&&feed.sourceHealth?.sourceStatus==='fresh'&&feed.sourceHealth.lastReadAt===new Date(healthAt).toISOString()
         &&feed.sourceHealth.lastSourceUpdateAt===feed.evidence?.sourceUpdatedAt){
-        const quoteEvidence={...feed.evidence,validatedAt:feed.sourceHealth.lastReadAt};
         diagnostics.publicFeedReason='validation_failed';
-        const candidate=PublicRecords.sanitizeObservation({...observation,observedAt:feed.sourceHealth.lastReadAt,
-          sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,
-          pairs:feed.pairs.map(pair=>({...pair,quoteEvidence}))});
+        const candidate=captureVerifiedBook(observation,feed,healthAt);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['page-public-feed','companion-public-book'].includes(pair.provenance))){
           Object.assign(observation,candidate);diagnostics.publicFeedStatus='verified';diagnostics.publicFeedReason=null;
         }

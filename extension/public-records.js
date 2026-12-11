@@ -60,7 +60,15 @@ function publicStrings(values, pattern) {
     : [];
 }
 
-function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
+function sanitizeTicketQuote(witness,pair,evidence,window,validated){
+  if(!witness||witness.side!==pair.side||witness.roundKey!==evidence.roundKey||witness.instrumentId!==evidence.instrumentId
+    ||!Number.isFinite(pair.bid)||!Number.isFinite(pair.ask)||witness.bid!==pair.bid||witness.ask!==pair.ask)return null;
+  const seen=typeof witness.observedAt==='string'?Date.parse(witness.observedAt):NaN;
+  if(!(seen>=Date.parse(window.start)&&seen<Date.parse(window.end)&&seen<=validated&&validated-seen<5000))return null;
+  return {side:pair.side,bid:pair.bid,ask:pair.ask,observedAt:new Date(seen).toISOString(),roundKey:evidence.roundKey,instrumentId:evidence.instrumentId};
+}
+
+function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair){
   const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
   const network=value?.kind==='companion-public-book';
   if(!value||!['public-marketdata','companion-public-book'].includes(value.kind)||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
@@ -92,6 +100,10 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime){
         ||value.quoteState==='inactive'&&(!network||value.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
           ||value.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'))return null;
       optional.quoteState=value.quoteState;
+      if(network&&value.quoteState==='inactive'){
+        const witness=sanitizeTicketQuote(value.nativeTicketQuote,pair,value,window,validated);
+        if(witness)optional.nativeTicketQuote=witness;
+      }
       if(value.eventState!==undefined)optional.eventState=value.eventState;
       if(value.contractTradability!==undefined)optional.contractTradability=value.contractTradability;
     }else if(value.eventState!==undefined||value.contractTradability!==undefined)return null;
@@ -132,7 +144,7 @@ function sanitizeObservation(observation) {
     let pairTime;
     try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
     const publicFeed=['page-public-feed','companion-public-book'].includes(pair.provenance);
-    const quoteEvidence=publicFeed?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime):null;
+    const quoteEvidence=publicFeed?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime,parsed):null;
     if (Date.parse(pairTime) > Date.parse(observedAt)
       ||publicFeed&&(!quoteEvidence||(pair.provenance==='companion-public-book')!==(quoteEvidence.kind==='companion-public-book'))
       || (pair.provenance !== undefined && !['visible-dom','legacy-observation','page-public-feed','companion-public-book'].includes(pair.provenance))) {
