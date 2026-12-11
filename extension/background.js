@@ -551,6 +551,7 @@ async function automaticContext(statusOnly=false){
     const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
     const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
       jevRunning:provider.running,entry:entry?.roundKey===o?.roundKey?entry:null,privateContext,executionBook:privateReply?.executionBook,tabId:latest.eventTabId,collectorCommandId:latest.collectorCommandId,
+      preparedReview:privateReply?.order?.kind==='REVIEW_READY'?privateReply.order.review:null,
       orderSizing:latest.orderSizing,threshold:1,sessionDeadline:session?.deadline,runningCostEstimate,settlementFeeCents},at);
     const waitingForNextCycle=!reason&&workflow?.waitingForNextCycle(provider,o,privateContext)===true;
     const settlementContextReady=!reason&&privateContext?.position?.state==='none'&&knownOrdersClear(privateContext?.orders)

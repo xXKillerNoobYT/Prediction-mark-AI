@@ -178,7 +178,7 @@
       }
       bounded(books,record.value.instrumentId,record,32);return true;
     }
-    function read(observation,at=now()){
+    function read(observation,at=now(),network=null){
       const unavailable=reason=>{corroboration=null;return {status:'unavailable',reason};},M=typeof market==='function'?market():market;
       if(!M||!observation?.terms||!observation?.roundKey||!Number.isFinite(at))return unavailable('dom_binding_missing');
       const clockReversed=lastReadAt!==null&&at<lastReadAt;lastReadAt=at;
@@ -205,8 +205,22 @@
       const {event,contract,condition}=candidates[0],record=books.get(contract.id);
       if(!record||record.conflict)return unavailable(record?.conflict?'conflicting_quote':'quote_missing');
       const book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
-      if(book.symbol!==contract.symbol||book.state!=='active'||!networkBookStateAllowed(event,contract,book.state))return unavailable('quote_identity_or_state');
-      if(!(updated>=start&&updated<end&&at-updated>=0&&at-updated<5000&&at-received>=0&&at-received<5000))return unavailable('quote_stale');
+      if(book.symbol!==contract.symbol||!networkBookStateAllowed(event,contract,book.state))return unavailable('quote_identity_or_state');
+      const fresh=updated>=start&&updated<end&&at-updated>=0&&at-updated<5000&&at-received>=0&&at-received<5000;
+      if(book.state!=='active'){
+        const inactive=unavailable('quote_identity_or_state');
+        if(!network||book.state!=='inactive')return inactive;
+        if(!fresh)return unavailable('quote_stale');
+        // The page remains unavailable as an active feed. Distinguish an agreeing
+        // inactive copy from a contradictory book during native-ticket corroboration.
+        const evidence=network.evidence;
+        return {...inactive,matchingInactiveBook:evidence?.kind==='companion-public-book'&&evidence.quoteState==='inactive'
+          &&evidence.eventId===event.id&&evidence.instrumentId===contract.id&&evidence.symbol===contract.symbol
+          &&evidence.sourceUrl===observation.sourceUrl&&evidence.roundKey===observation.roundKey&&network.pairs.length===2
+          &&['YES','NO'].every(side=>network.pairs.some(pair=>pair.side===side&&pair.threshold===observation.terms.threshold&&pair.condition===condition
+            &&['bid','ask'].every(key=>pair[key]===null||book.book[side][key]===null||pair[key]===book.book[side][key])))};
+      }
+      if(!fresh)return unavailable('quote_stale');
       const direct=(observation.pairs||[]).filter(pair=>pair.provenance==='visible-dom');
       const price=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=100;
       if(!direct.length||direct.length>2||new Set(direct.map(pair=>pair.side)).size!==direct.length

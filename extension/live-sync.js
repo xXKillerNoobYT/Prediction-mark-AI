@@ -8,6 +8,7 @@
     function status(){return {...state,generation};}
     function setEnabled(value){enabled=value===true;if(!enabled){binding=null;lastWrite=null;lastProposal=null;pause('disabled');}return status();}
     function validate(p,s,initial=false) {
+      if(p?.initialBuyQuoteProof||p?.reviewOnlyId)return 'native_entry_quote_unverified';
       if(p?.sessionDeadline&&now()>=Date.parse(p.sessionDeadline))return 'analysis_session_complete';
       const currentQuoteAt=s?.currentQuoteObservedAt!==undefined?s.currentQuoteObservedAt:p?.currentQuoteObservedAt;
       if(currentQuoteAt!==undefined&&(!Number.isFinite(Date.parse(currentQuoteAt))

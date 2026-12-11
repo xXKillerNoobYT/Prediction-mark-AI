@@ -129,7 +129,7 @@
         const review=p.action==='CANCEL'?await adapter.prepareCancel(p.orderId,tabId,canContinue):await adapter.prepare(p,tabId,canContinue);
         if(token!==generation)return status();
         const after=adapter.readAccount(tabId);
-        const mismatch=validate(p,after)||S.reviewError(p,after.orderSizing,review)||reviewedEntryProblem(p,review)||!review?.verified||identity(review.binding)!==identity(before.binding)
+        const mismatch=validate(p,after)||!review?.verified||S.reviewError(p,after.orderSizing,review)||reviewedEntryProblem(p,review)||identity(review.binding)!==identity(before.binding)
           ||review.action!==p.action||p.action!=='CANCEL'&&(review.side!==p.side||review.quantity!==p.quantity||review.limitCents!==p.limits.recommendedCents
             ||!Number.isFinite(review.feesCents)||review.feesCents<0||review.timeInForce!=='Good till date')
           ||p.action==='CANCEL'&&review.orderId!==p.orderId;

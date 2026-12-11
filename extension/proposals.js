@@ -30,7 +30,15 @@
     const available=knownOrders&&held&&Number.isInteger(position.availableCloseQuantity)?Math.min(position.availableCloseQuantity,position.quantity-orders.pendingCloseQuantity):0;
     const model=A.buildScenarios({...args,position:app?appPosition:knownPosition?{...position,availableCloseQuantity:available}:{state:'unknown'}},now);
     const sides={YES:[],NO:[]};
-    for(const side of ['YES','NO'])for(const value of model.sides[side]){
+    for(const side of ['YES','NO'])for(const base of model.sides[side]){
+      const review=args.preparedReview,guard=privateContext?.preparedEntryQuote;
+      const applyingReview=privateFresh&&base.action==='BUY'&&base.quoteStateVerified===false&&review?.verified===true&&review.action==='BUY'
+        &&typeof review.id==='string'&&typeof base.id==='string'&&guard?.proposalId===base.id&&review.proposalId===base.id
+        &&review.side===side&&guard.proof?.side===side&&review.quantity===base.quantity&&review.limitCents===base.limits?.recommendedCents
+        &&['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].every(key=>review.binding?.[key]===privateContext.binding?.[key])
+        &&A.matchesEntryQuoteProof(observation,guard.proof,now);
+      const value=applyingReview?{...base,quoteStateVerified:true,reviewOnlyId:review.id,initialBuyQuoteProof:guard.proof,
+        reasons:base.reasons.filter(code=>code!=='quote_state_unverified'),automaticReasons:[]}:base;
       const {action,quantity,limits}=value,reasons=[...value.reasons];
       const appEntry=action==='BUY'&&args.executionBook?.scope==='app-owned-entry';
       if(appEntry){
@@ -58,10 +66,10 @@
       if(appEntry&&(availableDeclaredCents===null||Number.isInteger(limits?.recommendedCents)
         &&quantity*limits.recommendedCents+(fee??2*quantity)>availableDeclaredCents))reasons.push('declared_cap_exceeded');
       if(action==='BUY'&&fee!==null&&(reviewedTradingNetCents===null||reviewedTradingNetCents<=0))reasons.push('reviewed_edge_not_positive');
-      const validUntil=Math.min(Date.parse(value.expiresAt),Date.parse(value.currentQuoteObservedAt)+5000,Date.parse(privateContext?.observedAt)+5000,
+      const validUntil=Math.min(value.initialBuyQuoteProof?.validUntil??Infinity,Date.parse(value.expiresAt),Date.parse(value.currentQuoteObservedAt)+5000,Date.parse(privateContext?.observedAt)+5000,
         appEntry?(app?.book.validatedAt??-Infinity)+5000:Infinity,Date.parse(observation?.window?.end));
       sides[side].push(Object.freeze({...value,tabId,collectorCommandId,availableDeclaredCents,validFrom:now,validUntil:Number.isFinite(validUntil)?validUntil:null,eligibilityScope:appEntry?'app-owned-entry':'verified-private-context',reasons,eligible:reasons.length===0,
-        syncEligible:reasons.length===0&&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
+        syncEligible:!value.initialBuyQuoteProof&&reasons.length===0&&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
           &&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY'),feeCents:fee,reviewedTradingNetCents,
         netProfitCents:value.estimatedProceedsCents!==null&&value.entryCostCents!==null&&entryFees!==null&&fee!==null
           ?value.estimatedProceedsCents-value.entryCostCents-entryFees-fee:null}));

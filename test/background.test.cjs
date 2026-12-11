@@ -14,9 +14,7 @@ function rig(options={}){
     replace("Date.parse('2026-11-16T01:01:00Z')","Date.parse('2026-11-14T23:34:00Z')");
     replace('  let listener,providerReads=0','  const storageWrites=[];let entryChangeAt=0,readCount=0,entry=null,readChange=null,entryGateAt=0,entryCalls=0,entryGate=null,entryReached=null,postFailure=false,postGate=null,tabGate=null,tabReached=null,commitGate=null,commitReached=null;\n  let listener,providerReads=0');
     replace('async set(v){Object.assign(state,v);}','async set(v){storageWrites.push(structuredClone(v));Object.assign(state,v);}');
-    replace('const AutoSession=require','const EntryProposals=require(\'../extension/proposals.js\');\nconst AutoSession=require');
     replace("async sendMessage(id,m){events.push(m);","async sendMessage(id,m){events.push(m);if(m.event==='READ'&&++readCount===entryChangeAt){entry={roundKey:state.observation.roundKey,state:'unknown',hold:true,origin:'user',researchRunning:true,asOf:iso(now)};if(readChange)readChange();}");
-    replace("build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,validUntil:p.validUntil??Date.parse(p.expiresAt),eligible:input.entry?.hold===false}],NO:[]}})","build:input=>EntryProposals.build(input,now)");
     replace("return new Response(JSON.stringify({roundKey:state.observation.roundKey,state:'none',hold:false}));","const captured=JSON.stringify(entry||{roundKey:state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:iso(now)});if(++entryCalls===entryGateAt){entryReached();await entryGate;}return new Response(captured);");
     replace('      if(options.method){',"      if(options.method&&url.endsWith('/entry')){const body=JSON.parse(options.body);writes.push({url,body});if(postGate)await postGate;if(postFailure)throw Error('synthetic entry failure');if(entry?.state==='filled'&&body.state!=='filled')return new Response('{}',{status:409});entry={...body,origin:'user',researchRunning:true,asOf:iso(now)};return new Response(JSON.stringify(entry));}\n      if(options.method){");
     replace('tabs:{async get(id){return',"tabs:{async get(id){if(tabGate){const gate=tabGate;tabGate=null;tabReached();await gate;}return");
@@ -26,7 +24,7 @@ function rig(options={}){
     replace('  return {invoke,limits,events,writes,provider,account,state,quotes,',"  return {storageWrites,delayEntry:(n,gate,reached)=>{entryGateAt=n;entryGate=gate;entryReached=reached;},failEntry:v=>postFailure=v,delayPost:gate=>postGate=gate,delayTab:(gate,reached)=>{tabGate=gate;tabReached=reached;},delayCommit:(gate,reached)=>{commitGate=gate;commitReached=reached;},reserveMutation:message=>{context.probeMutation=message;vm.runInContext('const originalReserve=workflow.reserve;workflow.reserve=(...args)=>{const value=originalReserve(...args);void mutateResearchEntry(probeMutation);return value;}',context);},changeAt:(n,fn)=>{entryChangeAt=n;readChange=fn;},setEntry:v=>entry=v,invoke,limits,events,writes,provider,account,state,quotes,");
     return text;
   },'{rig}');
-  const r=create(options),f=publicFixture();Object.assign(r.account.binding,f.privateContext.binding);r.account.observedAt=iso(T);
+  const r=create({...options,buildProposals:Proposals.build}),f=publicFixture();Object.assign(r.account.binding,f.privateContext.binding);r.account.observedAt=iso(T);
   Object.assign(r.account.orders,f.privateContext.orders);r.account.position=f.privateContext.position;
   Object.assign(r.state,{observation:f.observation,spot:f.spot,orderSizing:undefined,collectorCommandId:2,collectorReadyCommandId:2,observationBinding:{...r.account.binding,eventTabId:1}});
   r.provider.lastForecast=f.forecast;
