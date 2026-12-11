@@ -384,15 +384,15 @@ if (globalThis.chrome?.storage) {
     const update=Number.isFinite(ages[1])&&ages[1]>=0?`${ageLabel(updated)} (${updated})`:`unverified${updated?` (${updated})`:''}`;
     return {status,update};
   }
-  function currentMarketReady() {
-    const o=state.observation,now=Date.now();
+  function currentMarketReady(now=Date.now()) {
+    const o=state.observation;
     return state.enabled===true && Number.isSafeInteger(state.collectorCommandId)
       && state.collectorReadyCommandId===state.collectorCommandId
       && /^BTC 15 min · /.test(o?.title || '') && !!o?.terms
       && Date.parse(o.window?.start)<=now && now<Date.parse(o.window?.end);
   }
-  function currentObservationBound(observation) {
-    const binding=state.observationBinding,now=Date.now();
+  function currentObservationBound(observation,now=Date.now()) {
+    const binding=state.observationBinding;
     const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end),captured=Date.parse(observation?.observedAt);
     return state.enabled===true&&Number.isSafeInteger(state.collectorCommandId)&&Number.isInteger(state.eventTabId)
       &&binding?.collectorCommandId===state.collectorCommandId&&binding.eventTabId===state.eventTabId
@@ -516,14 +516,20 @@ if (globalThis.chrome?.storage) {
     else{gauge?.setAttribute('aria-valuenow',String(value));gauge?.setAttribute('aria-valuetext',`${value} out of 10; ${ratingLabel||'Action score, not win probability'}`);}
     byId(prefix+'StrengthArc')?.setAttribute('stroke-dasharray',`${value===null?0:(value-1)/9*157} 157`);
   }
-  function captureManualUi(capturedAt,buy,model){
+  function captureManualUi(capturedAt,buy,observation){
     try{
       if(isSettings)return;
       manualUiView ||= globalThis.crypto.randomUUID();
       const object=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
       const complete=(value,keys)=>object(value)&&keys.every(key=>typeof value[key]==='string'&&value[key].trim().length>0);
       const fresh=value=>Number.isFinite(value)&&capturedAt>=value&&capturedAt-value<5000;
-      const binding=privateSnapshot?.binding,round=executionBook?.currentRound,current=model?.sides?.YES?.[0]||model?.sides?.NO?.[0];
+      const binding=privateSnapshot?.binding,round=executionBook?.currentRound;
+      // Ratings-only cards deliberately omit execution identity. Compare the native read directly
+      // with the verified observation from this render, even when no forecast has arrived.
+      const current=observation&&currentMarketReady(capturedAt)&&currentObservationBound(observation,capturedAt)
+        &&fresh(Date.parse(observation.observedAt))
+        &&PublicRecords.snapshot(observation,PublicRecords.sanitizeSpot(state.spot),false,'unknown',capturedAt).liveUsable
+        ?{roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,contractFingerprint:PublicRecords.contractFingerprint(observation)}:null;
       const roundKeys=['roundKey','contractFingerprint'],publicKeys=[...roundKeys,'sourceUrl'];
       const ticket=privateSnapshot?.ticket,ticketState=object(ticket)&&ticket.verified===true?'verified':object(ticket)&&ticket.verified===false?'unverified':'unknown';
       manualUiReport=PublicRecords.sanitizeManualUiDiagnostic({version:2,view:manualUiView,sequence:++manualUiSequence,capturedAt,
@@ -534,6 +540,7 @@ if (globalThis.chrome?.storage) {
             bookSchema:object(executionBook)&&executionBook.schema==='app-owned-entry/v1'&&executionBook.scope==='app-owned-entry'&&executionBook.authority==='projection-only',
             bookRoundComplete:complete(round,roundKeys),
             nativeMatchesPublic:complete(binding,publicKeys)&&complete(current,publicKeys)&&publicKeys.every(key=>binding[key]===current[key])
+              &&binding.tabId===state.eventTabId&&typeof binding.documentId==='string'&&binding.documentId.trim().length>0
               &&Number.isSafeInteger(state.collectorCommandId)&&state.collectorCommandId>0&&binding.collectorCommandId===state.collectorCommandId,
             bookMatchesNative:complete(round,roundKeys)&&complete(binding,roundKeys)&&roundKeys.every(key=>round[key]===binding[key])}},
         ticket:{state:ticketState,reason:ticketState==='verified'?'none':ticketState==='unverified'?PublicRecords.manualUiTicketReason(ticket.reason):'unknown'},
@@ -597,10 +604,24 @@ if (globalThis.chrome?.storage) {
     promotion_scope_incident:'The saved hold could not be matched to an earlier incident',
     promotion_scope_capture:'The companion could not verify the current capture',
     promotion_scope_market:'The market identity in the proof does not match',
-    promotion_scope_history:'The submitted proof did not match the market recorded on the earlier hold',
+    promotion_scope_history:'The app could not match the earlier order to the market recorded when buying was paused',
     promotion_scope_persistence:'The companion could not verify or save the incident record',
     promotion_confirmation_failed:'The companion could not confirm that order checks passed',
   };
+  function manualRatingsHold(reason){
+    const refusal=PublicRecords.sanitizePromotionRefusal(reason);
+    if(refusal)return promotionHoldLabels[refusal];
+    switch(reason){
+      case 'prior_order_proof_refused':return 'The companion could not confirm that the earlier order belongs to a different market';
+      case 'proof_expired':return 'The earlier-order check expired before it could be confirmed';
+      case 'checking_order_proof':return 'The app is checking which market the earlier order belongs to';
+      case 'private_identity_unverified':return 'The app could not match the order form to the current market';
+      case 'current_market_unverified':return 'Waiting for a verified current market';
+      case 'private_data_stale':return 'Waiting for a fresh read of the current order form';
+      case 'provider_busy':return 'Waiting for Jev to finish its current request';
+      default:return null;
+    }
+  }
   function autoEntryStatus(observation,fingerprint,side,at,waitingFirst){
     if(!workflowOwnsRun()||workflowStatus.mode!=='auto'||workflowStatus.stopPending||workflowStopUnconfirmed||stopRequested||pendingJevAction)return null;
     const automatic=workflowStatus.automatic,evaluation=automatic?.entryEvaluation;
@@ -676,19 +697,19 @@ if (globalThis.chrome?.storage) {
         ...(p?.reasons||[])].filter((code,i,all)=>typeof code==='string'&&/^[a-z_]{1,80}$/.test(code)&&code!==block&&all.indexOf(code)===i);
       setText(prefix+'FillState',p?.action==='HOLD'?`Hold is not a form action.${block?' '+actionBlockText(block)+'.':''}`
         :`${block?'Fill blocked · '+actionBlockText(block):'Fill eligible'} · ${actionRatingText(p)}.`);
-      if(model?.purpose==='ratings_only'&&p?.strength!=null)
-        setText(prefix+'FillState',`${entryValueText(p)} Quote ${p.quoteObservedAt}. Forecast expires ${p.expiresAt}. Buying is locked until the earlier order is verified.`);
-      const manualHold=workflowOwnsRun()&&workflowStatus.mode==='manual'&&workflowStatus.entryRecoveryPending===true
-        &&!workflowStatus.stopPending&&!workflowStopUnconfirmed&&!stopRequested&&!pendingJevAction
-        ?promotionHoldLabels[PublicRecords.sanitizePromotionRefusal(workflowStatus.entryDiagnosticReason)]:null;
-      if(manualHold)setText(prefix+'FillState','Buying locked · '+manualHold+'.');
+      const manualHold=block==='own_submission_unresolved'&&workflowStatus.mode==='manual'&&workflowStatus.entryRecoveryPending===true
+        ?manualRatingsHold(workflowStatus.entryDiagnosticReason??workflowStatus.entryHoldReason):null;
+      const advisoryValue=model?.purpose==='ratings_only'&&p?.strength!=null
+        ?`${entryValueText(p)} Quote ${p.quoteObservedAt}. Forecast expires ${p.expiresAt}.`:null;
+      if(manualHold)setText(prefix+'FillState',`Buying locked · ${manualHold}.${advisoryValue?' '+advisoryValue:''}`);
+      else if(advisoryValue)setText(prefix+'FillState',advisoryValue+' Buying is locked until the earlier order is verified.');
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
       if(action==='BUY'&&currentMarketReady()&&quotes[side]?.askStatus==='unavailable'){
         const status=byId(prefix+'FillState');
         if(status)status.textContent+=' '+side+' executable ask unavailable.';
       }
-      setText(prefix+'ActionReason',block?`${actionBlockText(block)}. ${actionRatingText(p)}. Ratings are not fill probabilities.${extraChecks.length?' Also reported: '+extraChecks.map(actionBlockText).join(', ')+'.':''}`
+      setText(prefix+'ActionReason',block?`${manualHold||actionBlockText(block)}. ${actionRatingText(p)}. Ratings are not fill probabilities.${extraChecks.length?' Also reported: '+extraChecks.map(actionBlockText).join(', ')+'.':''}`
         :p?.action==='CLOSE'?'Close uses verified available contracts and the current bid. Auto also requires current positive hold-versus-exit value; native fees must pass review.'
           :p?`Eligible at your ${p.threshold}/10 entry EV threshold. ${p.quoteKind} quotes; actual fees must pass review.`:'No fresh proposal.');
       setText(prefix+'SignalMath',['BUY','BUY_MORE'].includes(p?.action)?`${p.ratingLabel}. ${entryValueText(p)}${p.currentQuoteObservedAt||p.quoteObservedAt?' Quote '+ageLabel(p.currentQuoteObservedAt||p.quoteObservedAt)+'.':''} Jev advisory strength ${p.recommendationStrength??'unavailable'}/10 is informational only; it does not gate entries. Model action confidence ${Number.isFinite(p.actionConfidence)?(p.actionConfidence*100).toFixed(1)+'%':'unavailable'} is separate and uncalibrated. Native fees must pass review.`:p?.strength==null?'Current recommendation strength and price edge unavailable.'
@@ -717,7 +738,7 @@ if (globalThis.chrome?.storage) {
     }
     renderDecisionMath();
     renderManualOrder(model);
-    captureManualUi(renderAt,buy,model);
+    captureManualUi(renderAt,buy,observation);
   }
 
   function renderManualOrder(model){

@@ -452,6 +452,51 @@ test('B2 context verification distinguishes cached binding and age failures with
   }
 });
 
+test('Manual ratings-only diagnostics compare fresh public and native identity without authorizing a buy',async()=>{
+  const fixture=candidateFixture('YES'),o=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const deadline=new Date(Date.parse(o.window.start)+3*900000).toISOString();
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',cycleLimit:3,remainingCycles:3,deadline,
+    ratingsBinding:{ratingsIncidentId:'prior',observerGeneration:'fixture'},stopPending:false,recoveryPending:false,
+    entryRecoveryPending:true,entryDiagnosticReason:'promotion_scope_history',entryHoldReason:'checking_order_proof'};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:3,deadline},
+    safety:{state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'prior',observerGeneration:'fixture',
+      ratingsOnlyMarket:{roundKey:o.roundKey,start:o.window.start,end:o.window.end,boundary:false}}};
+  const old=new Date(fixture.now-5000).toISOString();
+  const historyReason=/could not match the earlier order to the market recorded when buying was paused/;
+  for(const [name,mutate,expected,blocker='own_submission_unresolved',message=historyReason] of [
+    ['matched public observation',()=>{},true],
+    ['refusal without details',opts=>{opts.workflowStatus.entryDiagnosticReason='prior_order_proof_refused';},true,
+      'own_submission_unresolved',/could not confirm that the earlier order belongs to a different market/],
+    ['user Stop overrides retained refusal',opts=>{Object.assign(opts.workflowStatus,{state:'stopped',reason:'user_stopped'});},true,
+      'user_stopped',/user stopped/],
+    ['expired forecast with current observation',opts=>{opts.providerStatus.lastForecast.expiresAt=old;},true],
+    ['without a forecast',opts=>{opts.providerStatus.lastForecast=null;},true],
+    ['other native round',opts=>{opts.privateSnapshot.binding.roundKey='different';},false],
+    ['other native source',opts=>{opts.privateSnapshot.binding.sourceUrl='https://robinhood.com/events/other';},false],
+    ['other native fingerprint',opts=>{opts.privateSnapshot.binding.contractFingerprint='different';},false],
+    ['other tab',opts=>{opts.privateSnapshot.binding.tabId=2;},false],
+    ['missing document',opts=>{opts.privateSnapshot.binding.documentId='';},false],
+    ['old collector',opts=>{opts.privateSnapshot.binding.collectorCommandId=2;},false],
+    ['unbound public observation',opts=>{opts.state.observationBinding={};},false],
+    ['expired public source',opts=>{opts.state.observation.sourceHealth.lastSourceUpdateAt=old;},false],
+    ['stale captured observation',opts=>{opts.state.observation.observedAt=old;},false],
+  ]){
+    const snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+    const options=structuredClone({...fixture,panel:true,proposals:true,diagnostics:true,workflowStatus,providerStatus,privateSnapshot:snapshot,executionBook:book});
+    mutate(options);const view=await harness(options);view.render();await view.flush();view.render();await view.flush();
+    const d=view.diagnosticRequests.at(-1).manualUiDiagnostic;
+    assert.equal(d.context.verification.nativeMatchesPublic,expected,name);
+    for(const side of ['YES','NO']){
+      const prefix=side.toLowerCase();
+      assert.equal(view.elements.get(prefix+'SelectBUY').disabled,true,name);
+      assert.equal(d.buy[side].blocker,blocker,name);
+      for(const field of ['FillState','ActionReason'])assert.match(view.elements.get(prefix+field).textContent,message,name+' '+field);
+    }
+    if(name==='matched public observation')assert.match(view.elements.get('yesFillState').textContent,/per contract/);
+    assertPassivePanel(view);
+  }
+});
+
 test('B2 context ticket facts are finite and fresh matching READ recovery remains passive',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
