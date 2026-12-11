@@ -340,6 +340,73 @@ test('compiled native protocol rejects origin extra fields and stale or overlong
   }
   assert.deepEqual(f.starts(),[]);await f.cleanup();
 });
+test('compiled candidate discovery skips owner queries for unrelated node commands and verifies plausible or inaccessible rows',()=>{
+  const shell=path.join(process.env.WINDIR,'System32/WindowsPowerShell/v1.0/powershell.exe');
+  const script=String.raw`
+$ErrorActionPreference='Stop'
+$type=[Reflection.Assembly]::LoadFile($env:PMAI_SYNTHETIC_HOST).GetType('CompanionHost',$true)
+$method=$type.GetMethod('MatchesCandidate',[Reflection.BindingFlags]'NonPublic,Static')
+$configType=$type.GetNestedType('Configuration',[Reflection.BindingFlags]::NonPublic)
+$config=[Activator]::CreateInstance($configType,$true)
+$fields=[Reflection.BindingFlags]'NonPublic,Instance'
+$node='C:\Synthetic Node\node.exe'
+$repo='C:\Synthetic Market'
+$owner='synthetic-owner'
+$configType.GetField('Root',$fields).SetValue($config,$repo)
+$configType.GetField('Node',$fields).SetValue($config,$node)
+$configType.GetField('OwnerSid',$fields).SetValue($config,$owner)
+$valid='"C:\Synthetic Node\node.exe" "C:\Synthetic Market\companion\server.cjs" --repo-root "C:\Synthetic Market"'
+$script:reads=0
+$getOwner=[Func[string]]{
+  $script:reads++
+  if($script:rowOwner -eq 'throws'){throw 'synthetic lookup failure'}
+  return $script:rowOwner
+}
+function Check-Row($exe,$cmd,$sid,$expected,$ownerReads){
+  $before=$script:reads
+  $script:rowOwner=$sid
+  try{
+    $found=$method.Invoke($null,[object[]]@($exe,$cmd,$config,$getOwner))
+    $outcome=if($found){'candidate'}else{'unrelated'}
+  }catch{
+    $errorValue=$_.Exception
+    while($errorValue.InnerException){$errorValue=$errorValue.InnerException}
+    $code=$errorValue.GetType().GetField('Code',$fields)
+    $outcome=if($code){$code.GetValue($errorValue)}elseif($errorValue.Message -eq 'synthetic lookup failure'){'lookup_failed'}else{'unexpected_exception'}
+  }
+  if($outcome -ne $expected -or ($script:reads-$before) -ne $ownerReads){throw ('synthetic candidate mismatch: '+$expected+' / '+$outcome+' / '+($script:reads-$before))}
+}
+for($i=0;$i -lt 128;$i++){
+  Check-Row $node ('"C:\Synthetic Node\node.exe" "C:\Synthetic Tools\job'+$i+'.js"') 'throws' 'unrelated' 0
+}
+Check-Row 'C:\Other Runtime\node.exe' $valid 'throws' 'unrelated' 0
+Check-Row $node ($valid+' --extra') 'throws' 'unrelated' 0
+Check-Row $node ($valid.Replace('--repo-root','--REPO-ROOT')) 'throws' 'unrelated' 0
+Check-Row $node ($valid.Replace('Market\companion','Other\companion')) 'throws' 'unrelated' 0
+Check-Row $node ($valid.Replace('repo-root "C:\Synthetic Market"','repo-root "C:\Other Market"')) 'throws' 'unrelated' 0
+Check-Row $node.ToUpperInvariant() ($valid.Replace('Synthetic','SYNTHETIC')) $owner 'candidate' 1
+Check-Row $node $valid 'another-owner' 'unrelated' 1
+Check-Row $node $valid 'throws' 'lookup_failed' 1
+Check-Row $node $valid ' ' 'PORT_OWNER_UNVERIFIED' 1
+Check-Row $node $null $owner 'PORT_OWNER_UNVERIFIED' 1
+Check-Row $null $valid $owner 'PORT_OWNER_UNVERIFIED' 1
+Check-Row $node ' ' $owner 'PORT_OWNER_UNVERIFIED' 1
+Check-Row $node $null 'another-owner' 'unrelated' 1
+Write-Output ('candidate-fixtures-passed owner-reads='+$script:reads)
+`;
+  const result=spawnSync(shell,['-NoProfile','-NonInteractive','-Command',script],{env:{...process.env,PMAI_SYNTHETIC_HOST:BINARY},encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.equal(result.status,0,result.stderr);
+  assert.equal(result.stdout.trim(),'candidate-fixtures-passed owner-reads=8');
+});
+test('compiled discovery refuses two matching synthetic companions without starting another',async()=>{
+  const f=await fixture({holdListen:true}),children=[f.start(),f.start()];
+  const completed=children.map(child=>new Promise((resolve,reject)=>{child.once('exit',resolve);child.once('error',reject);}));
+  const c=client(f.host);
+  try{
+    const reply=await c.request();assert.equal(reply.state,'blocked');assert.equal(reply.code,'MULTIPLE_COMPANIONS');
+    assert.deepEqual(f.starts(),[]);assert.equal(fs.existsSync(path.join(f.host,'launch-state.json')),false);
+  }finally{await c.close();await f.cleanup();await Promise.all(completed);}
+});
 test('compiled production adapter coalesces concurrent clients and accepts fragmented frames with stopped startup',async()=>{
   const f=await fixture(),one=client(f.host),two=client(f.host);
   try{const replies=await Promise.all([one.request({},true),two.request()]);assert.deepEqual(replies.map(r=>r.state).sort(),['ready_started','starting']);assertStarting(replies.find(r=>r.state==='starting'));assert.equal(f.starts().length,1);const current=await f.ready();assert.equal(replies.find(r=>r.state==='ready_started').instanceId,current.instanceId);assert.deepEqual(Object.values(current.provider),[false,false,false,false]);assert.equal((await one.request()).state,'ready_preserved');}
