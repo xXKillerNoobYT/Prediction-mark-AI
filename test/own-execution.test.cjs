@@ -687,6 +687,7 @@ test('ambiguous known receipts cannot displace the uniquely scoped unresolved ma
     assert.equal(book.state,'ready');assert.equal(book.currentRound.initialBuyBlockedReason,null);
     assert.deepEqual(book.priorOrderMarkets,unresolved?[{roundKey:retry.context.binding.roundKey,...retry.context.marketWindow}]:undefined);
     assert.equal(book.priorMarketSubmissionHeld,unresolved?true:undefined);
+    assert.equal(book.priorIdentityConflict,true);
     assert.equal(book.budget.reservedCents,unresolved?42:0);assert.equal(book.budget.debitedCents,unresolved?2:44);
     assert.deepEqual(f.data(),old);
   }
@@ -701,7 +702,7 @@ for(const mode of ['manual','auto'])test('ROLLOVER omits conflicting '+mode+' pr
   f.setData(before);f.advance(900000);const next=datedTicket(f,'next'),writes=f.writes.length,store=OwnExecution.create(f.options);
   const book=await store.readBook(next.context.binding,next.context.entryMarket);
   assert.equal(book.state,'ready');assert.equal(book.reason,null);assert.equal(book.priorOrderMarkets,undefined);
-  assert.equal(book.currentRound.initialBuyBlockedReason,null);assert.equal(book.priorOwnedRounds.length,2);
+  assert.equal(book.priorIdentityConflict,true);assert.equal(book.currentRound.initialBuyBlockedReason,null);assert.equal(book.priorOwnedRounds.length,2);
   assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
 });
 test('Predict history waits through three windows and journals only verified late updates once',async()=>{

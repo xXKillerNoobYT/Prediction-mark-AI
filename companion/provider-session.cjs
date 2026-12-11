@@ -8,6 +8,7 @@ const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume,sanitizePromoti
 const {createKeyCostStudy}=require('./key-cost-study.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
+const {priorStartProofShape}=require('./safety-supervisor.cjs');
 const RATINGS_REFRESH_MS=5000;
 
 function planningCosts(settings, estimate) {
@@ -338,8 +339,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     }
     if(hasPriorOrderStart){
       const entry=body.priorOrderStart;
-      if(!entry||typeof entry!=='object'||Array.isArray(entry)
-        ||Object.keys(entry).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
+      if(!priorStartProofShape(entry,now())
         ||entry.incidentId!==proof.ratingsIncidentId||entry.observerGeneration!==proof.observerGeneration
         ||entry.roundKey!==successor.roundKey||entry.instrumentId!==successor.exchangeContractId
         ||!Array.isArray(entry.priorOrderMarkets)||!entry.priorOrderMarkets.some(row=>row?.roundKey===proof.roundKey
@@ -386,8 +386,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(!packet?.current?.liveUsable||!ratingsPublishReady(packet)||o?.roundKey!==market.roundKey
       ||o.window?.start!==market.start||o.window.end!==market.end||o.exchangeContractId!==market.exchangeContractId
       ||o.acquisition?.generation!==intent.generation||o.acquisition.status!=='paired'||o.acquisition.capturedAt!==market.capturedAt)return refused('promotion_market_unverified');
-    if(!entry||typeof entry!=='object'||Array.isArray(entry)
-      ||Object.keys(entry).sort().join(',')!=='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
+    if(!priorStartProofShape(entry,now())
       ||entry.incidentId!==intent.incidentId||entry.observerGeneration!==intent.generation||entry.roundKey!==market.roundKey
       ||entry.instrumentId!==market.exchangeContractId||entry.contractFingerprint!==contractFingerprint(o))return refused('promotion_proof_mismatch');
     const token=generation;

@@ -1216,14 +1216,19 @@ test('a late old-generation Retry-After cannot inhibit a newer explicitly starte
 });
 
 
-function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true,promotion={}}={}){
+function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true,promotion={},delayedCycles=1,restoreSupervisor=false}={}){
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
   let now=Date.parse('2026-11-14T23:44:59Z'),market=continuityMarket(now,0,withExchangeIdentity),held=true,calls=0,scopes=0;
   const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same',hardDisconnectSequence:0};
-  const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:require('../companion/incident-store.cjs').emptyState,save(){}}});
+  let persisted=require('../companion/incident-store.cjs').emptyState();
+  const store={supported:true,load:()=>structuredClone(persisted),save:value=>{persisted=structuredClone(value);}};
+  const createSupervisor=()=>createSafetySupervisor({now:()=>now,store});
+  let supervisor=createSupervisor();
   const safety=()=>supervisor.observe({connection:{...connection},collectorStopped:false,executionUncertain:held,executionIssueRound:held?original.roundKey:undefined,
     snapshot:mutateSnapshot(PublicRecords.snapshot(market.observation,market.spot,false,'recording',now))});
-  safety();now+=2000;market=continuityMarket(now,1,withExchangeIdentity);const heldSafety=safety();
+  safety();
+  if(restoreSupervisor)supervisor=createSupervisor();
+  now+=2000+(delayedCycles-1)*900000;market=continuityMarket(now,delayedCycles,withExchangeIdentity);const heldSafety=safety();
   const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>{
       if(promotion.contextUnavailable)throw Error('synthetic context unavailable');
       return history.packet(market.observation,market.spot,now,s);
@@ -1232,7 +1237,7 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
       scopes++;
       if(promotion.scopeRefusal){reportRefusal?.(promotion.scopeRefusal);return false;}
       if(promotion.confirmationFailed)return true;
-      if(!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;held=false;return true;
+      if(!supervisor.scopePriorOrderStart(proof,market.observation,true,reportRefusal))return false;held=false;return true;
     },
     getEligibility:()=>({state:'none',hold:false}),appendForecast:r=>records.push(r),fetchImpl:async()=>{
       calls++;if(promotion.fetchWait)await promotion.fetchWait;return new Response(JSON.stringify(response()));
@@ -1244,7 +1249,7 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
     return {action:'promote_ratings_entry',mode,commandId:3,anchorStart:status.analysisSession.anchorStart,deadline:status.analysisSession.deadline,limit,
       incidentId:heldSafety.incidentId,observerGeneration:'same',observerInstanceId:'worker',priorOrderStart:{incidentId:heldSafety.incidentId,
         observerGeneration:'same',roundKey:o.roundKey,contractFingerprint:PublicRecords.contractFingerprint(o),eventId:e.eventId,instrumentId:e.instrumentId,symbol:e.symbol,priorOrderMarkets:[original]}};};
-  return {provider,body,records,connection,original,scopes:()=>scopes,calls:()=>calls,
+  return {provider,body,records,connection,original,incidents:()=>supervisor.incidents(),scopes:()=>scopes,calls:()=>calls,
     advance(ms,quarter=1){now+=ms;market=continuityMarket(now,quarter,withExchangeIdentity);},
     at(time,quarter,missing=false){now=time;market=continuityMarket(now,quarter,withExchangeIdentity);if(missing)market.observation=null;},
     hold(){held=true;provider.reconcileContext();return provider.status();}};
@@ -1264,6 +1269,51 @@ test('ENTRY promotion preserves the original countdown and cadence and restores 
     const held=f.hold();assert.equal(held.running,false);assert.ok(held.manualRatingsPause,'promoted '+mode+' retains existing next-quarter continuation');
     assert.equal(held.manualRatingsPause.anchorStart,before.analysisSession.anchorStart);assert.equal(held.manualRatingsPause.deadline,before.analysisSession.deadline);
     f.provider.stop();
+  }
+});
+
+test('Manual and Auto preserve Countdown 3 while history for an explicitly older execution is delayed',async()=>{
+  for(const mode of ['manual','auto'])for(const delay of [2,3]){
+    const f=ratingsEntryFixture(3,{delayedCycles:delay,restoreSupervisor:true});
+    try{
+      const before=f.provider.status(),oldIncident=f.incidents()[0];
+      assert.equal(oldIncident.executionRoundKey,f.original.roundKey);
+      assert.equal(Date.parse(before.analysisSession.anchorStart)-Date.parse(f.original.start),delay*900000);
+      assert.equal((await f.provider.tick()).status,'forecast_recorded');
+      const body=f.body(mode),proof=body.priorOrderStart;
+      proof.priorOrderMarkets=[];
+      if(delay===3){
+        const unrelated=continuityMarket(Date.parse(f.original.start)+2*900000+1000,2,true).observation;
+        proof.priorOrderMarkets.push({roundKey:unrelated.roundKey,...unrelated.window});
+      }
+      const held=f.provider.control(body);
+      assert.equal(held.purpose,'ratings_only');
+      assert.equal(held.safety.incidentId,oldIncident.id);
+      const capturedAt=Date.parse(before.safety.ratingsOnlyMarket.capturedAt);
+      const audit={schema:'current-entry-audit/v1',roundKey:proof.roundKey,contractFingerprint:proof.contractFingerprint,
+        coverageStartedAt:Date.parse(f.original.start),validatedAt:capturedAt};
+      const promote=(commandId,currentEntryAudit)=>f.provider.control({...body,commandId,priorOrderStart:{...proof,currentEntryAudit}});
+      for(const [n,invalid] of [{...audit,roundKey:f.original.roundKey},{...audit,validatedAt:capturedAt-5000}].entries()){
+        const rejected=promote(4+n,invalid);
+        assert.equal(rejected.purpose,'ratings_only');
+        assert.equal(rejected.safety.incidentId,oldIncident.id);
+        assert.deepEqual(rejected.analysisSession,before.analysisSession);
+      }
+      const ordinary=promote(6,audit);
+      assert.equal(ordinary.promotionRefusal,undefined);
+      assert.equal(ordinary.purpose,null);
+      assert.equal(ordinary.running,true);
+      assert.equal(ordinary.safety.ready,true);
+      assert.deepEqual(ordinary.analysisSession,before.analysisSession);
+      const retained=f.incidents().find(i=>i.id===oldIncident.id);
+      assert.equal(retained.executionRoundKey,oldIncident.executionRoundKey);
+      assert.deepEqual(retained.window,oldIncident.window);
+      assert.ok(retained.resolvedAt);
+      assert.equal((await f.provider.tick()).status,'not_due');
+      f.advance(30000,delay);
+      assert.equal((await f.provider.tick()).status,'forecast_recorded');
+      assert.equal(f.provider.status().lastForecast.roundKey,proof.roundKey);
+    }finally{f.provider.stop();}
   }
 });
 

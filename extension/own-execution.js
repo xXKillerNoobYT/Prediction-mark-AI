@@ -65,13 +65,14 @@
         historicalIds=new Set(summary.historicalAttemptIds);
       const historicalAwaitingVerification=all.filter(a=>historicalIds.has(a.attemptId)
         &&(uncertain.has(a.state)||pending.has(a.state)||a.state!=='NO_CLICK'&&a.confirmedFeeCents===null)).length;
-      const priorMarkets=new Map();let priorConflict=false;
+      const priorMarkets=new Map();let priorConflict=false,auditConflict=false;
       for(const attempt of all){
         const submissionHeld=priorIds.has(attempt.attemptId);
         if(!submissionHeld&&!receiptedIds.has(attempt.attemptId))continue;
         const context=contextById.get(attempt.attemptId);
         const row={roundKey:attempt.roundKey,start:context.marketWindow.start,end:context.marketWindow.end};
         const key=Date.parse(row.start),previous=priorMarkets.get(key);
+        if(previous&&(!previous.row||['roundKey','start','end'].some(field=>previous.row[field]!==row[field])))auditConflict=true;
         if(!previous||submissionHeld&&!previous.submissionHeld)priorMarkets.set(key,{row,submissionHeld});
         else if(previous.row&&['roundKey','start','end'].some(field=>previous.row[field]!==row[field])){
           if(submissionHeld)priorConflict=true;
@@ -93,7 +94,7 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
-        ...(priorOrderMarkets?{priorOrderMarkets}:{}),
+        ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
