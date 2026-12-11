@@ -480,6 +480,7 @@ if (globalThis.chrome?.storage) {
     const model=Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
       running:currentMarketReady()&&currentObservationBound(o)&&providerStatus?.safety?.state!=='paused',jevRunning:providerStatus?.running&&providerStatus?.configured&&providerReachable&&Date.now()-providerCheckedAt<3000
         &&!stopRequested&&!pendingJevAction&&providerStatus?.safety?.state!=='paused'&&providerStatus?.analysisSession?.phase!=='completed',entry:entryChange&&!entryChange.confirmed?null:entryStatus,privateContext:privateSnapshot,executionBook,
+      preparedReview:manualStatus.kind==='REVIEW_READY'?manualStatus.review:null,
       tabId:privateSnapshot?.binding?.tabId,collectorCommandId:state.collectorCommandId,threshold:actionThreshold(),
       orderSizing:state.orderSizing,
       sessionDeadline:typeof providerStatus?.analysisSession?.deadline==='number'?new Date(providerStatus.analysisSession.deadline).toISOString():providerStatus?.analysisSession?.deadline||null,
@@ -1812,7 +1813,7 @@ if (globalThis.chrome?.storage) {
       if(sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:'waiting_for_fresh_data'};return;}
       const proposal=actionProposals()?.sides[side]?.find(value=>value.action===action);
       const entryDecision=action==='BUY'?Proposals.entryDecision(proposal,actionThreshold()):null;
-      if(entryDecision?!entryDecision.eligible:!proposal?.eligible){manualStatus={kind:'PAUSED',reason:entryDecision?.blocker||proposal?.reasons?.[0]||'proposal_unavailable'};return;}
+      if(proposal?.reviewOnlyId|| (entryDecision?!entryDecision.eligible:!proposal?.eligible)){manualStatus={kind:'PAUSED',reason:entryDecision?.blocker||proposal?.reasons?.[0]||'proposal_unavailable'};return;}
       manualStatus={kind:'PREPARING'};render();
       const result=await privateRequest('PREPARE',{...proposal,entryAuthority:authority});if(!privateOperationCurrent(mutation))return;acceptPrivate(result);
       if(manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;

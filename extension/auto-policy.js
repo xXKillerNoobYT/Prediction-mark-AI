@@ -22,6 +22,62 @@
     else if(numerator<0n)score=Math.min(4,score);
     return {score,netCents:decimal(numerator,denominator)};
   }
+  const fresh=(value,now)=>Number.isFinite(Date.parse(value))&&Date.parse(value)<=now&&now-Date.parse(value)<5000;
+  function inactiveBookRow(o,side,now){
+    if(!['YES','NO'].includes(side)||!(Date.parse(o?.window?.start)<=now&&now<Date.parse(o?.window?.end)))return null;
+    const rows=o.pairs?.filter(row=>row.side===side);
+    if(rows?.length!==1)return null;
+    const row=rows[0],e=row.quoteEvidence;
+    const times=[row.observedAt,e?.receivedAt,e?.validatedAt,e?.identityVerifiedAt,e?.metadataReceivedAt];
+    if(row.provenance!=='companion-public-book'||e?.kind!=='companion-public-book'||e.quoteState!=='inactive'
+      ||e.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'||e.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'
+      ||!e.instrumentId||e.instrumentId!==o.exchangeContractId||!e.eventId||!e.symbol||e.roundKey!==o.roundKey||e.sourceUrl!==o.sourceUrl
+      ||row.observedAt!==e.sourceUpdatedAt||!times.every(at=>fresh(at,now)&&Date.parse(at)>=Date.parse(o.window.start))
+      ||![row.bid,row.ask].every(n=>Number.isFinite(n)&&n>=0&&n<=100)||row.ask<=0||row.bid>row.ask)return null;
+    return row;
+  }
+  function complementaryPrices(a,b){
+    const x=E.probabilityRatio(a),y=E.probabilityRatio(b);
+    return x.numerator*y.denominator+y.numerator*x.denominator===100n*x.denominator*y.denominator;
+  }
+  function initialBuyQuoteProof(o,side,now=Date.now()){
+    const target=inactiveBookRow(o,side,now);
+    if(!target)return null;
+    const witnesses=o.pairs.filter(row=>row.quoteEvidence?.nativeTicketQuote);
+    if(witnesses.length!==1)return null;
+    const source=inactiveBookRow(o,witnesses[0].side,now),w=source?.quoteEvidence.nativeTicketQuote;
+    if(!w||w.side!==source.side||w.bid!==source.bid||w.ask!==source.ask||w.roundKey!==o.roundKey||w.instrumentId!==o.exchangeContractId
+      ||!fresh(w.observedAt,now)||Date.parse(w.observedAt)<Date.parse(o.window.start))return null;
+    const rows=source===target?[target]:[source,target];
+    const dates=[Date.parse(o.window.end),Date.parse(w.observedAt)+5000];
+    for(const row of rows){
+      const e=row.quoteEvidence;
+      if(rows.length===2){
+        if(!['eventId','symbol','sourceUpdatedAt','bidVenueTimestamp','askVenueTimestamp'].every(key=>e[key]===source.quoteEvidence[key])
+          ||![e.bidVenueTimestamp,e.askVenueTimestamp].every(at=>fresh(at,now)&&Date.parse(at)>=Date.parse(o.window.start)))return null;
+        dates.push(Date.parse(e.bidVenueTimestamp)+5000,Date.parse(e.askVenueTimestamp)+5000);
+      }
+      for(const at of [e.sourceUpdatedAt,e.receivedAt,e.validatedAt,e.identityVerifiedAt,e.metadataReceivedAt])dates.push(Date.parse(at)+5000);
+    }
+    if(rows.length===2&&(!complementaryPrices(source.bid,target.ask)||!complementaryPrices(source.ask,target.bid)))return null;
+    return {side,bid:target.bid,ask:target.ask,instrumentId:o.exchangeContractId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,validFrom:now,
+      contractFingerprint:P.contractFingerprint(o),validUntil:Math.min(...dates),
+      rows:rows.map(row=>({side:row.side,bid:row.bid,ask:row.ask,sourceUpdatedAt:row.observedAt,
+        eventId:row.quoteEvidence.eventId,symbol:row.quoteEvidence.symbol}))};
+  }
+  function matchesEntryQuoteProof(o,proof,now=Date.now()){
+    if(!proof||!Number.isFinite(proof.validFrom)||!Number.isFinite(proof.validUntil)||now<proof.validFrom||now>=proof.validUntil
+      ||proof.validUntil>proof.validFrom+5000||proof.roundKey!==o?.roundKey||proof.sourceUrl!==o.sourceUrl
+      ||proof.contractFingerprint!==P.contractFingerprint(o)||proof.instrumentId!==o.exchangeContractId
+      ||!Array.isArray(proof.rows)||![1,2].includes(proof.rows.length))return false;
+    const rows=proof.rows.map(original=>inactiveBookRow(o,original.side,now));
+    if(!rows.every((row,i)=>row&&row.bid===proof.rows[i].bid&&row.ask===proof.rows[i].ask&&row.quoteEvidence.symbol===proof.rows[i].symbol
+      &&row.quoteEvidence.eventId===proof.rows[i].eventId&&Date.parse(row.observedAt)>=Date.parse(proof.rows[i].sourceUpdatedAt)))return false;
+    const w=rows.find(row=>row.side===proof.side);
+    if(!w||w.ask!==proof.ask||w.bid!==proof.bid)return false;
+    return rows.length===1||rows.every(row=>['sourceUpdatedAt','bidVenueTimestamp','askVenueTimestamp'].every(key=>row.quoteEvidence[key]===rows[0].quoteEvidence[key])
+      &&[row.quoteEvidence.bidVenueTimestamp,row.quoteEvidence.askVenueTimestamp].every(at=>fresh(at,now)&&Date.parse(at)>=Date.parse(o.window.start)));
+  }
   function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents},now=Date.now()) {
     threshold=Number.isInteger(threshold)&&threshold>=1&&threshold<=10?threshold:7;
     const estimate=E.buildEstimate(forecast),s=P.snapshot(observation,spot,!running,'unknown',now);
@@ -48,6 +104,7 @@
       const buyEdge=askReady&&p!==null?p*100-entryLimit-2:null;
       const closeEdge=bidReady&&p!==null?Math.min(99,Math.floor(q.bid))-2-p*100:null;
       const holdEdge=bidReady&&p!==null?p*100-(Math.min(99,Math.floor(q.bid))-2):null;
+      const initialBuyProof=quoteStateVerified?null:initialBuyQuoteProof(observation,side,now);
       const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,
         inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,contractFingerprint,expiresAt:forecast?.expiresAt||null,
         quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
@@ -64,7 +121,8 @@
         const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
-        if(entry&&!quoteStateVerified)reasons.push('quote_state_unverified');
+        const witnessedBuy=action==='BUY'&&initialBuyProof;
+        if(entry&&!quoteStateVerified&&!witnessedBuy)reasons.push('quote_state_unverified');
         if(entry&&entryNet!==null&&entryNet<=0)reasons.push('entry_edge_not_positive');
         if(entry&&forecast?.researchOnly)reasons.push('forecast_unavailable_or_changed');
         if(entry&&!['YES','NO','WAIT'].includes(forecast?.modelAction))reasons.push('model_action_unverified');
@@ -97,7 +155,8 @@
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
         const ratingLabel=entry?'Entry EV heuristic; 5 is estimated break-even after assumed trading fees; not Jev confidence or win probability; not empirically calibrated'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
-        const proposal={...common,valuationLimitCents:entry?entryLimit:null,ratingLabel,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
+        const proposal={...common,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
+          valuationLimitCents:entry?entryLimit:null,ratingLabel,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
           estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,entryTradingNetCents,exitFeeReserveCents,
           netAfterTradingCostsCents:entryTradingNetCents,netAfterAllCostsCents:entryPlanningNetCents,jevExpenseCents:roundCost,
@@ -159,7 +218,7 @@
   function allInValue(input){const trading=marginalValue(input),running=input?.runningCostCents;
     return trading!==null&&Number.isFinite(running)&&running>=0?trading-running:null;
   }
-  const api={buildScenarios,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
+  const api={buildScenarios,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
   if(typeof module!=='undefined')module.exports=api;
   root.AutoPolicy=api;
 })(globalThis);

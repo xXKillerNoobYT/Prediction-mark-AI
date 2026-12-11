@@ -6,7 +6,7 @@ const Proposals=require('../extension/proposals.js'),OwnOrders=require('../exten
 const OwnOrderReceipt=require('../extension/own-order-receipt.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null,onProposalBuild=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
   let executionBook=null;
@@ -67,7 +67,10 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
-    Proposals:{appContext:Proposals.appContext,build:input=>({current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,validUntil:p.validUntil??Date.parse(p.expiresAt),eligible:input.entry?.hold===false}],NO:[]}})},
+    Proposals:{appContext:Proposals.appContext,build(input){
+      onProposalBuild?.(input);
+      return {current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,validUntil:p.validUntil??Date.parse(p.expiresAt),eligible:input.entry?.hold===false}],NO:[]}};
+    }},
     fetch:async(url,options)=>{
       if(workflowFetch){const intercepted=await workflowFetch(url,options);if(intercepted!==undefined)return intercepted;}
       if(url.endsWith('/public-settlement')){const body=JSON.parse(options.body);proofRequests.push(body);return new Response(JSON.stringify(await proofReply(body)));}
@@ -112,6 +115,18 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
 const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
 const cancelAck=()=>({status:{kind:'OFF',reason:'request_timeout',generation:3},order:{kind:'PAUSED',reason:'request_timeout'}});
 const runOptions=r=>({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:{...r.limits,roundLimit:3},requireStopped:true});
+
+test('only the currently prepared native review reaches a fresh proposal evaluation',async()=>{
+  const reviews=[];
+  const r=rig({onProposalBuild:input=>reviews.push(input.preparedReview)});
+  const review={id:'synthetic-review',verified:true,action:'BUY'};
+  for(const kind of ['IDLE','REVIEW_READY','UNKNOWN']){
+    r.order({kind,review});
+    await r.automaticContext();
+  }
+  assert.deepEqual(reviews,[null,review,null]);
+  assert.equal(r.events.some(event=>['PREPARE','COMMIT'].includes(event.event)),false);
+});
 
 test('workflow diagnostics classify actual native adapter acknowledgements without public private payloads',async()=>{
   const cases=[
