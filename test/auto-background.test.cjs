@@ -6,7 +6,7 @@ const Proposals=require('../extension/proposals.js'),OwnOrders=require('../exten
 const OwnOrderReceipt=require('../extension/own-order-receipt.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null,onProposalBuild=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null,buildProposals=null,onProposalBuild=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
   let executionBook=null;
@@ -69,6 +69,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
     Proposals:{appContext:Proposals.appContext,build(input){
       onProposalBuild?.(input);
+      if(buildProposals)return buildProposals(input,now);
       return {current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,validUntil:p.validUntil??Date.parse(p.expiresAt),eligible:input.entry?.hold===false}],NO:[]}};
     }},
     fetch:async(url,options)=>{
