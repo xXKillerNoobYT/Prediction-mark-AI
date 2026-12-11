@@ -409,8 +409,8 @@ if (globalThis.chrome?.storage) {
   function actionBlockText(reason){return reason==='declared_pool_required'?'Set the app working budget in Settings'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
-  function manualActionBlock(proposal,freshPosition=true){
-    if(privateMutation)return 'order_action_in_progress';
+  function manualActionBlock(proposal,freshPosition=true,owner=null){
+    if(privateMutation&&privateMutation!==owner)return 'order_action_in_progress';
     if(pendingJevAction)return 'jev_control_pending';
     if(state.enabled!==true)return 'observations_stopped';
     if(!workflowFresh())return 'run_status_unverified';
@@ -759,7 +759,8 @@ if (globalThis.chrome?.storage) {
     const sizingReview=review?.sizing?`\n${review.sizing.policy.mode==='auto'?'Auto quantity · budget '+money(review.sizing.budgetCents):'Manual quantity'} · ${review.action==='CLOSE'?'Net proceeds':'Total cost'} ${money(reviewTotal)}`:'';
     setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}${sizingReview}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
     setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
-    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||!!privateMutation||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady();submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
+    const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||!!privateMutation||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady()
+      ||review?.action==='BUY'&&!!reviewedBuyBlock(model?.sides?.[review.side]?.find(p=>p.action==='BUY'),review);submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
     const orders=privateSnapshot?.orders?.items||[],orderList=byId('openOrderList');
     if(orderList?.replaceChildren){
       orderList.replaceChildren();
@@ -1594,7 +1595,7 @@ if (globalThis.chrome?.storage) {
       delete executionAttempt.receiptDisplay;
   }
   function beginExecutionAttempt(review){
-    executionAttempt={roundKey:review.binding?.roundKey};
+    executionAttempt={roundKey:review.binding?.roundKey,reviewId:review.id,uncertain:true};
     const binding=receiptDisplayBinding(review.binding);
     if(binding&&binding===receiptDisplayBinding(privateSnapshot?.binding))executionAttempt.receiptDisplay={binding};
     manualStatus={...manualStatus,kind:'SUBMITTING'};render();
@@ -1626,6 +1627,8 @@ if (globalThis.chrome?.storage) {
       const uncertain=['UNKNOWN','SUBMITTING'].includes(manualStatus.kind);
       const reconciled=['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(manualStatus.kind)
         &&(executionBook?.currentRound?.ownOrders?.state==='known'||privateSnapshot?.orders?.state==='known')&&privateSnapshot?.binding?.roundKey===executionAttempt.roundKey;
+      const sameReview=typeof executionAttempt.reviewId==='string'&&value?.order?.review?.id===executionAttempt.reviewId;
+      if(sameReview&&(reconciled||fromCommit&&value.order.noClickConfirmed===true))executionAttempt.uncertain=false;
       if(uncertain||reconciled)void reportExecutionSafety(uncertain,executionAttempt.roundKey);
     }
   }
@@ -1746,12 +1749,73 @@ if (globalThis.chrome?.storage) {
       const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id,...(action==='BUY'?{expiresAt:current.validUntil}:{})});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,true);
     }finally{if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
   }
+  // A separate Review may survive a new quote, forecast, ticket document or workflow owner.
+  function reviewedBuyBlock(proposal,review,owner=null){
+    const blocker=manualActionBlock(proposal,true,owner);
+    if(blocker)return blocker;
+    if(stopRequested||workflowStopUnconfirmed||workflowStatus.stopPending||workflowStatus.recoveryPending||!manualWorkflowReady())return 'workflow_stopped';
+    const held=executionAttempt?.roundKey===review.binding?.roundKey&&
+      (executionAttempt.reviewId===review.id||executionAttempt.uncertain===true);
+    if(held)return 'own_submission_unresolved';
+    const preparedAt=Date.parse(review.preparedAt),at=Date.now(),binding=receiptDisplayBinding(review.binding);
+    if(!binding||binding!==receiptDisplayBinding(privateSnapshot?.binding)||review.verified!==true||!review.fingerprint
+      ||!Number.isFinite(preparedAt)||at<preparedAt||at>=preparedAt+5000
+      ||typeof proposal?.id!=='string'||!proposal.id||proposal.id!==review.proposalId
+      ||proposal.roundKey!==review.binding.roundKey||proposal.contractFingerprint!==review.binding.contractFingerprint
+      ||proposal.side!==review.side||proposal.quantity!==review.quantity||proposal.limits?.recommendedCents!==review.limitCents)return 'review_or_proposal_changed';
+    if(!Number.isSafeInteger(review.feesCents)||review.feesCents<0||!Number.isFinite(proposal.exitFeeReserveCents))return 'reviewed_edge_unverified';
+    const net=globalThis.AutoPolicy?.marginalValue({action:'BUY',quantity:review.quantity,priceCents:review.limitCents,probability:proposal.probability,
+      feesCents:review.feesCents+proposal.exitFeeReserveCents*review.quantity});
+    if(!Number.isFinite(net))return 'reviewed_edge_unverified';
+    if(net<=0)return 'reviewed_edge_not_positive';
+    if(proposal.eligibilityScope==='app-owned-entry'&&(!Number.isSafeInteger(proposal.availableDeclaredCents)
+      ||review.quantity*review.limitCents+review.feesCents>proposal.availableDeclaredCents))return 'declared_cap_exceeded';
+    return null;
+  }
+  function sameBuyReview(a,b){
+    return !!b&&['id','proposalId','action','side','quantity','limitCents','feesCents','preparedAt','fingerprint','timeInForce','expiration']
+      .every(k=>a[k]===b[k])&&receiptDisplayBinding(a.binding)===receiptDisplayBinding(b.binding);
+  }
   async function submitManualOrder(){
     if(privateMutation||manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
     if(['BUY','BUY_MORE'].includes(manualStatus.review.action)&&entryChange&&!entryChange.confirmed)return;
     const mutation=beginPrivateMutation();if(!mutation)return;
-    const review=manualStatus.review;beginExecutionAttempt(review);
-    try {const response=await privateRequest('COMMIT',undefined,{reviewId:review.id});if(privateOperationCurrent(mutation))acceptPrivate(response,true);}
+    const review=manualStatus.review;
+    try {
+      let expiresAt;
+      if(review.action==='BUY'){
+        const currentBuy=()=>actionProposals()?.sides?.[review.side]?.find(p=>p.action==='BUY');
+        const reject=reason=>{manualStatus={kind:'PAUSED',reason};};
+        const original=currentBuy(),initial=reviewedBuyBlock(original,review,mutation);
+        if(initial){reject(initial);return;}
+        const epoch=workflowGeneration;
+        const runStamp=()=>JSON.stringify([workflowStatus.cycleLimit,workflowStatus.deadline??null,
+          workflowStatus.diagnostic?.operation==='start'?workflowStatus.diagnostic.sequence:null,
+          executionBook?.activeRun?.runId??null,entryAuthority?.instance??null,entryAuthority?.epoch??null]);
+        const origin=runStamp();
+        const read=await privateRequest('READ');
+        if(!privateOperationCurrent(mutation)||workflowGeneration!==epoch)return;
+        if(!read?.snapshot||read.status?.kind==='UNKNOWN'||read.order?.kind!=='REVIEW_READY'){
+          acceptPrivate(read);
+          if(manualStatus.kind==='REVIEW_READY')reject('private_read_unverified');
+          return;
+        }
+        if(!sameBuyReview(review,read.order.review)){reject('review_or_proposal_changed');return;}
+        acceptPrivate(read);
+        let status;
+        try{status=await workflowRequest('WORKFLOW_STATUS');}
+        catch{if(privateOperationCurrent(mutation))reject('run_status_unverified');return;}
+        if(!privateOperationCurrent(mutation)||workflowGeneration!==epoch)return;
+        try{acceptWorkflow(status);}catch{reject('run_status_unverified');return;}
+        const current=currentBuy(),reason=reviewedBuyBlock(current,read.order.review,mutation);
+        if(reason||origin!==runStamp()||original.id!==current?.id){reject(reason||'review_or_proposal_changed');return;}
+        expiresAt=Math.min(original.validUntil,current.validUntil,Date.parse(review.preparedAt)+5000);
+        if(!Number.isFinite(expiresAt)||Date.now()>=expiresAt){reject('fresh_entry_evidence_required');return;}
+      }
+      beginExecutionAttempt(review);
+      const response=await privateRequest('COMMIT',undefined,{reviewId:review.id,...(expiresAt!==undefined?{expiresAt}:{})});
+      if(privateOperationCurrent(mutation))acceptPrivate(response,true);
+    }
     finally {if(privateMutation===mutation)privateMutation=null;render();}
   }
   async function prepareCancellation(orderId){

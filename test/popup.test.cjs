@@ -287,7 +287,7 @@ async function harness(options = {}) {
   const proposals = require('../extension/proposals.js');
   const context = {
     crypto:options.diagnostics?require('node:crypto').webcrypto:undefined,
-    Market, PublicRecords, ExportData, Estimates, OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?{
+    Market, PublicRecords, ExportData, Estimates, AutoPolicy:require('../extension/auto-policy.js'), OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?{
       ...proposals, entryDecision:(proposal, threshold, at=ClockDate.now()) => proposals.entryDecision(proposal, threshold, at),
     }:undefined,
     ResearchReview:{...require('../extension/research-review.js'),budgetComparison(...args){budgetCalculations++;return require('../extension/research-review.js').budgetComparison(...args);}},chrome, fetch, Blob, AbortSignal, Date:ClockDate,
@@ -1597,11 +1597,13 @@ test('M3 UPDATE is exclusive and a superseding PAUSE rejects its late reply',asy
 
 test('M3 separate Submit needs REVIEW_READY and ignores an older READ while committing',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),commit=deferred();
-  const review={id:'separate-synthetic-review',action:'BUY',side:'YES',quantity:1,limitCents:50,feesCents:2,timeInForce:'Good till date',binding:snapshot.binding};
+  const review=separateBuyReview(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review},commitGate:commit};
   const f=await harness(options);await f.click('submitManualOrder');assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
   await f.click('checkTicket');const read=deferred();options.readGate=read;options.readReply={snapshot,status:{kind:'OFF'},order:{kind:'IDLE'}};
-  f.render();await f.flush();const submitting=f.click('submitManualOrder');await f.flush();
+  f.render();await f.flush();
+  options.readGate=null;options.readReply=null;
+  const submitting=f.click('submitManualOrder');await f.flush();
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTING/);read.resolve();await f.flush();
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTING/);assert.equal(f.elements.get('submitManualOrder').disabled,true);
   await f.click('submitManualOrder');assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
@@ -1633,7 +1635,7 @@ test('M3 late first PAUSE cannot release or overwrite a second pending PAUSE',as
 test('M3 late separate Submit completion cannot release the superseding PAUSE lock',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),commit=deferred();
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitGate:commit,
-    privateOrder:{kind:'REVIEW_READY',review:{id:'separate-submit',action:'BUY',side:'YES',quantity:1,limitCents:50,feesCents:2,binding:snapshot.binding}}};
+    privateOrder:{kind:'REVIEW_READY',review:separateBuyReview(fixture,snapshot)}};
   const f=await harness(options);await f.click('checkTicket');const submitting=f.click('submitManualOrder');await f.flush();
   const pause=deferred();options.pauseGate=pause;options.privateReplies={PAUSE:{snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED'}}};
   const pausing=f.click('pauseLiveSync');commit.resolve();await submitting;
@@ -4120,4 +4122,76 @@ test('working budget settings save reads back the cap and keeps verified values 
   assert.match(status.textContent,/Last verified: App working pool \$1\.00/);
   assert.deepEqual(f.panelMessages.filter(m=>m.type==='OWN_POOL_UPDATE').map(m=>m.declaredCapCents),[100,200]);
   assert.equal(f.panelMessages.some(m=>m.type==='OWN_POOL_ENROLL'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+});
+
+function separateBuyReview(fixture, snapshot, side='YES') {
+  const o=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const proposal=require('../extension/proposals.js').build({forecast:fixture.providerStatus.lastForecast,
+    observation:o, spot:PublicRecords.sanitizeSpot(fixture.state.spot), running:true, jevRunning:true, privateContext:snapshot, tabId:1,
+    collectorCommandId:1, threshold:7, orderSizing:fixture.state.orderSizing, entry:{state:'none',hold:false,roundKey:o.roundKey},
+    runningCostEstimate:fixture.providerStatus.runningCostEstimate, settlementFeeCents:fixture.providerStatus.settings?.decisionCosts?.settlementFeeCents},fixture.now).sides[side].find(p=>p.action==='BUY');
+  assert.ok(proposal.limits,JSON.stringify({reasons:proposal.reasons,limits:proposal.limits,quote:proposal.askCents}));
+  return {id:'separate-synthetic-review',verified:true,proposalId:proposal.id,fingerprint:'original-native-fingerprint',
+    action:'BUY',side,quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',
+    expiration:'Synthetic cutoff',preparedAt:new Date(fixture.now).toISOString(),binding:{...snapshot.binding,side}};
+}
+for (const fault of ['valid YES','valid NO','no proposal ID','different proposal','stale snapshot','wrong binding','changed limit',
+  'changed fee','cost consumed by fees','changed quantity','changed side','changed threshold','different run','stopped','unknown submit','review expires','read unavailable']) {
+  test('DEC10 secondary Manual Buy reacquires the current review: '+fault, async()=>{
+    const side=fault==='valid NO'?'NO':'YES',fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    snapshot.binding.side=side;
+    const review=separateBuyReview(fixture,snapshot,side), options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review}};
+    // Make the native review's lifetime the tightest bound on this synthetic opportunity.
+    review.preparedAt=new Date(fixture.now-4500).toISOString();
+    if(fault==='no proposal ID')delete review.proposalId;
+    if(fault==='different proposal')review.proposalId='another forecast';
+    if(fault==='cost consumed by fees')review.feesCents=50;
+    const f=await harness(options);await f.click('checkTicket');
+    const next=structuredClone(review), fresh=structuredClone(snapshot);
+    if(fault==='stale snapshot')fresh.observedAt=new Date(fixture.now-5000).toISOString();
+    if(fault==='wrong binding')fresh.binding.documentId='replacement-document';
+    if(fault==='changed limit')next.limitCents++;
+    if(fault==='changed fee')next.feesCents++;
+    if(fault==='changed quantity')next.quantity++;
+    if(fault==='changed side')next.side=side==='YES'?'NO':'YES';
+    if(fault==='changed threshold'){
+      // The same contract and executable ask remain fresh. The user's raised EV floor controls Manual admission.
+      const softer={...fixture.providerStatus.lastForecast,probabilityYes:.52};
+      f.updateProvider({lastForecast:softer});f.render();await f.flush();
+      f.updateWorkflow({limits:{minRating:10}});
+    }
+    if(fault==='different run')f.updateWorkflow({cycleLimit:5,remainingCycles:5,deadline:new Date(fixture.now+300000).toISOString()});
+    if(fault==='stopped')f.updateWorkflow({state:'stopped',reason:'user_stopped'});
+    if(fault==='review expires')f.setNow(fixture.now+500);
+    options.readReply={snapshot:fault==='read unavailable'?null:fresh,status:{kind:'OFF'},order:{kind:fault==='unknown submit'?'UNKNOWN':'REVIEW_READY',review:next}};
+    const before=f.panelMessages.length;
+    await f.click('submitManualOrder'); const sent=f.panelMessages.slice(before);
+    const commits=sent.filter(m=>m.event==='COMMIT');
+    assert.equal(commits.length,fault.startsWith('valid')?1:0,fault);
+    assert.equal(sent.some(m=>m.event==='PREPARE'),false);
+    if(commits.length){
+      assert.equal(sent.some(m=>m.event==='READ'),true);
+      assert.equal(sent.some(m=>m.type==='WORKFLOW_STATUS'),true);
+      assert.equal(commits[0].reviewId,review.id);
+      assert.equal(commits[0].expiresAt,fixture.now+500);
+      // A late READ may still show the old review. It cannot replay a submitted review.
+      await f.click('checkTicket');await f.click('submitManualOrder');
+      assert.equal(f.panelMessages.slice(before).filter(m=>m.event==='COMMIT').length,1);
+    }
+  });
+}
+
+test('DEC10 secondary Manual Buy keeps an uncertain dispatch blocked through fresh-looking later reads',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot);
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review},
+    commitOutcome:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
+  const f=await harness(options);await f.click('checkTicket');await f.click('submitManualOrder');
+  const sent=()=>f.panelMessages.filter(m=>m.event==='COMMIT');
+  assert.equal(sent().length,1);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN/);
+  for(const id of [review.id,'later-review-in-same-contract']){
+    options.readReply={snapshot,status:{kind:'OFF'},order:{kind:'REVIEW_READY',review:{...review,id}}};
+    await f.click('checkTicket');assert.equal(f.elements.get('submitManualOrder').disabled,true);
+    await f.click('submitManualOrder');assert.equal(sent().length,1);
+  }
 });

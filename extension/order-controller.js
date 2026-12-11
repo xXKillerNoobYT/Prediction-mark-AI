@@ -135,7 +135,7 @@
           ||p.action==='CANCEL'&&review.orderId!==p.orderId;
         if(mismatch){abandonReview(typeof mismatch==='string'?mismatch:review?.reason||'review_not_verified');return status();}
         reviewCapacity=p.eligibilityScope==='app-owned-entry'?null:capacity(after);
-        const frozen=JSON.parse(JSON.stringify({...review,sizing:intent.sizing||null,eligibilityScope:intent.eligibilityScope||'verified-private-context',id:`${now()}-${++serial}`,fingerprint:reviewFingerprint(review),preparedAt:new Date(now()).toISOString()}));
+        const frozen=JSON.parse(JSON.stringify({...review,...(intent.action==='BUY'&&typeof intent.id==='string'&&intent.id?{proposalId:intent.id}:{}),sizing:intent.sizing||null,eligibilityScope:intent.eligibilityScope||'verified-private-context',id:`${now()}-${++serial}`,fingerprint:reviewFingerprint(review),preparedAt:new Date(now()).toISOString()}));
         state={kind:'REVIEW_READY',reason:null,review:frozen};
       }catch{if(token===generation)abandonReview('preparation_failed');}
       return status();

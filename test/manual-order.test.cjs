@@ -8,7 +8,7 @@ function rig(action='BUY'){
   const account={binding,contractFingerprint:'contract',liveUsable:true,observedAt:new Date(T).toISOString(),quotes:{YES:{status:'fresh',bid:40,ask:42}},
     position:action==='CLOSE'?{state:'held',side:'YES',quantity:3,availableCloseQuantity:2}:{state:'none'},
     orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:action==='CLOSE'?1:0,filledCloseQuantity:0,items:[]}};
-  const proposal={...binding,action,mode:action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:action==='CLOSE'?2:1,eligible:true,
+  const proposal={...binding,id:'synthetic-current-proposal',action,mode:action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:action==='CLOSE'?2:1,eligible:true,
     expiresAt:new Date(T+30000).toISOString(),limits:{minimumCents:30,recommendedCents:40,maximumCents:50}};
   const review={verified:true,binding,action,side:'YES',quantity:proposal.quantity,limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'November 15, 2026 3:00 AM EST'};
   const adapter={readAccount:()=>account,readReview:()=>review,
@@ -22,7 +22,7 @@ function rig(action='BUY'){
 }
 test('manual preparation never submits, explicit submit clicks once, and a lost receipt cannot replay',async()=>{
   const r=rig(),ready=await r.controller.prepare(r.proposal,1);
-  assert.equal(ready.kind,'REVIEW_READY');assert.equal(r.clicks(),0);
+  assert.equal(ready.kind,'REVIEW_READY');assert.equal(ready.review.proposalId,r.proposal.id);assert.equal(r.clicks(),0);
   const results=await Promise.all([r.controller.submit(ready.review.id,1),r.controller.submit(ready.review.id,1)]);
   assert.equal(r.clicks(),1);assert.equal(results[0].kind,'UNKNOWN');
   await r.controller.prepare(r.proposal,1);await r.controller.submit(ready.review.id,1);
