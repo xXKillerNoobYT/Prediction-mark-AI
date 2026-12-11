@@ -1427,6 +1427,39 @@ test('ENTRY unlimited promotion preserves the exact null deadline without invent
   }
 });
 
+test('a recently read spot with a delayed price update keeps the ratings countdown idle across cutoff',async()=>{
+  const end=Date.parse('2026-11-15T00:00:00Z');
+  for(const fault of ['none','old price','old read','wrong source','hard disconnect','user stop']){
+    let at=end-1100,delay=false;
+    const f=ratingsEntryFixture(3,{mutateSnapshot:s=>{
+      if(!delay||!s.spotContext)return s;
+      const time=n=>new Date(at-n).toISOString();
+      return {...s,liveUsable:false,spotContext:{...s.spotContext,
+        sourceStatus:fault==='wrong source'?'stale':'fresh',
+        observedAt:time(5100),lastReadAt:time(fault==='old read'?30000:5100),
+        lastSourceUpdateAt:time(fault==='old price'?30000:6250)}};
+    }});
+    try{
+      f.at(at,1);const before=f.provider.status();assert.equal(before.running,true);
+      at=end+23000;f.at(at,1);
+      if(fault==='hard disconnect')f.connection.hardDisconnectSequence++;
+      if(fault==='user stop')f.provider.control({action:'stop',commandId:3});
+      delay=true;
+      const waiting=f.provider.status();assert.equal(waiting.running,fault==='none',fault);
+      assert.equal(waiting.lastForecast,null);assert.equal(waiting.safety.ratingsOnlyReady,false);
+      if(fault==='none'){assert.equal(waiting.state,'waiting_for_current_data');assert.equal(waiting.safety.ratingsOnlyMarket?.boundary,true);}
+      await f.provider.tick();assert.equal(f.calls(),0);assert.equal(f.scopes(),0);
+      at=end+54802;delay=false;f.at(at,2);const after=f.provider.status();
+      assert.equal(after.running,fault==='none',fault);assert.equal(after.analysisSession.deadline,before.analysisSession.deadline);
+      if(fault==='none'){
+        assert.equal(after.analysisSession.elapsedWindows,2);assert.equal(after.purpose,'ratings_only');
+        assert.equal(after.recommendation,null);assert.equal((await f.provider.tick()).status,'forecast_recorded');
+        assert.equal(f.calls(),1);assert.equal(f.scopes(),0);
+      }
+    }finally{f.provider.stop();}
+  }
+});
+
 test('first retained expired label waits without spending and recovers the exact fresh successor',async()=>{
   const end=Date.parse('2026-11-15T00:00:00Z');
   for(const fault of ['none','changed instrument','unknown original','hard disconnect','expired wait','Stop']){

@@ -237,6 +237,15 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       && now()>=Date.parse(s.window?.start) && now()<Date.parse(s.window?.end) && btcSettlementSemantics(s)!==null;
     const freshSpot=ratingsHeld && s.spotContext?.sourceStatus==='fresh'
       && ['observedAt','lastSourceUpdateAt','lastReadAt'].every(key=>fresh(s.spotContext[key],now()));
+    // A live spot read can retain the same exchange update briefly at the quarter boundary.
+    // Keep an already verified ratings session idle; this never makes prices executable.
+    const updateAge=age(s?.spotContext?.lastSourceUpdateAt,now());
+    const recentSpotRead=boundCapture&&s.liveUsable===false&&s.spotContext?.sourceStatus==='fresh'
+      &&['observedAt','lastReadAt'].every(key=>{const elapsed=age(s.spotContext[key],now());return elapsed!==null&&elapsed>=0&&elapsed<30000;})
+      &&updateAge!==null&&updateAge>=0&&updateAge<30000&&lastInput.identityConflict!==true
+      &&(publicFault?.incidentId!==i.id||s.acquisition.cycleId>publicFault.cycle
+        &&s.acquisition.generation===publicFault.generation&&Date.parse(s.acquisition.capturedAt)>publicFault.at)
+      &&Number.isSafeInteger(lastInput.connection.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0;
     const cutoff=Date.parse(s?.window?.end),at=now();
     const expiredIdentityGap=freshSpot&&s.acquisition==null&&s.liveUsable===false&&!!s.observedAt
       &&a.reasons.includes('round_expired')&&at>=cutoff&&at<cutoff+120000
@@ -244,7 +253,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       &&lastInput.identityConflict!==true&&hasCaptureAfterFault(i);
     const ratingsOnlyBoundary=(boundCapture||expiredIdentityGap) && !ratingsOnlyReady && a.window!==null && btcSettlementSemantics(s)!==null
       && a.reasons.every(reason=>reason==='execution_uncertain'||reason==='round_expired'||ACQUISITION_REASONS.has(reason))
-      && freshSpot;
+      && (freshSpot||recentSpotRead);
     // snapshot(null, spot) has no event identity. Only a previously admitted session can wait for its successor.
     const ratingsOnlyWindowGap=freshSpot && s.status==='unavailable' && s.liveUsable===false && s.observedAt==null
       && s.acquisition==null && s.eventUrl==null && s.window==null && s.roundKey==null && s.terms==null && s.threshold==null && s.exchangeContractId==null
