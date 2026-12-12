@@ -2701,6 +2701,31 @@ test('unknown submission outcomes remain visible and are never replayed by refre
   assert.equal(f.elements.get('submitManualOrder').disabled,true);
 });
 
+test('Manual shows the quantity error only on the attempted side and never retries an uncertain buy',async()=>{
+  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+    commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',receiptDiagnostic:'review_quantity_error'}});
+  await f.click('noSelectBUY');
+  assert.match(f.elements.get('noFillState').textContent,/quantity error.*unconfirmed/);
+  assert.doesNotMatch(f.elements.get('yesFillState').textContent,/quantity error/);
+  assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN.*quantity error/);
+  assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+  await f.setStorage({collectorReadyCommandId:null,observationBinding:null,collectorStatus:'finding_current_market'});
+  assert.doesNotMatch(f.elements.get('noFillState').textContent,/quantity error/);
+});
+
+test('Manual preparation failure stays on the affected card across passive reads only for the same ticket',async()=>{
+  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+    privateReplies:{PREPARE:{snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason:'ticket_quantity_unverified'}}}});
+  await f.click('noSelectBUY');await f.click('checkTicket');f.render();
+  assert.match(f.elements.get('noFillState').textContent,/Last Buy NO stopped during form preparation.*ticket quantity unverified/);
+  assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Last Buy/);
+  assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,0);
+  await f.setStorage({collectorCommandId:fixture.state.collectorCommandId+1});
+  assert.doesNotMatch(f.elements.get('noFillState').textContent,/Last Buy/);
+});
+
 test('receipt diagnostic stays visible for the current Manual unknown across passive reads',async()=>{
   const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
   const unknown={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};

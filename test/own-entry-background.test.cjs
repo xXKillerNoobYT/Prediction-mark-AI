@@ -414,8 +414,8 @@ test('storage failure blocks before native submit and an unknown reply preserves
   await lost.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(lost.clicks(),1);
 });
 test('receipt diagnostic is returned only to the originating Manual commit with a durable unknown',async()=>{
-  for(const mode of ['manual','automatic','unrecognized','expired']){
-    const receiptDiagnostic=mode==='unrecognized'?'synthetic private text':'review_gone';
+  for(const mode of ['manual','quantity','automatic','unrecognized','expired']){
+    const receiptDiagnostic=mode==='unrecognized'?'synthetic private text':mode==='quantity'?'review_quantity_error':'review_gone';
     const f=fixture({receiptDiagnostic,diagnosticDelay:mode==='expired'?2000:0});await f.ready();const reviewId=await f.prepare();
     const reply=mode==='automatic'?await vm.runInContext(`automaticRequest('COMMIT',undefined,{reviewId:${JSON.stringify(reviewId)}})`,f.context)
       :await f.call({type:'privateTicket',event:'COMMIT',reviewId});
@@ -423,7 +423,7 @@ test('receipt diagnostic is returned only to the originating Manual commit with 
     assert.equal(reply.order.kind,'UNKNOWN');assert.equal(reply.order.reason,'own_submission_unresolved');
     assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
     assert.equal(f.state.appOwnedEntryJournal.contexts[0].receipt,null);
-    assert.equal(reply.order.receiptDiagnostic,mode==='manual'?receiptDiagnostic:undefined);
+    assert.equal(reply.order.receiptDiagnostic,mode==='manual'||mode==='quantity'?receiptDiagnostic:undefined);
     assert.equal(reply.order.nativeOutcome,undefined);
     const read=await f.call({type:'privateTicket',event:'READ'});
     assert.equal(read.order.receiptDiagnostic,undefined);

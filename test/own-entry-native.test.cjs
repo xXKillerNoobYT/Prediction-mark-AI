@@ -35,6 +35,21 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       if(condition==='SIDE_OUTSIDE_FORM')document.body.append(wanted);
       if(condition==='SIDE_OUTSIDE_HEADER')form.append(wanted);
       if(condition==='ROLE_REVIEW'){const roleReview=document.createElement('div');roleReview.id='review';roleReview.setAttribute('role','button');roleReview.textContent='Review order';form.querySelector('#review').replaceWith(roleReview);}
+      let committed=0;
+      const quantityInput=form.querySelector('#quantity');
+      quantityInput.addEventListener('input',()=>{
+        if(condition==='DEFERRED_QUANTITY')setTimeout(()=>{if(quantityInput.isConnected)committed=Number(quantityInput.value);},0);
+        if(condition==='QUANTITY_RESET')setTimeout(()=>{quantityInput.value='0';},0);
+        if(condition==='QUANTITY_SWAP')setTimeout(()=>quantityInput.replaceWith(quantityInput.cloneNode(true)),0);
+        if(condition==='QUANTITY_STOP')setTimeout(()=>controller.pause('user_pause'),0);
+        if(condition==='QUANTITY_EDIT')setTimeout(()=>{quantityInput.value='2';},0);
+        if(condition==='QUANTITY_EVENT_CHANGE')setTimeout(()=>env.collectorCommandId++,0);
+        if(condition==='QUANTITY_STALE')setTimeout(()=>{tick=base+31000;},0);
+        if(condition==='QUANTITY_INVALID')setTimeout(()=>quantityInput.setAttribute('aria-invalid','true'),0);
+      });
+      // The price change captures the quantity actually committed in the previous task.
+      let submittedQuantity=0;
+      form.querySelector('#limit').addEventListener('input',()=>{submittedQuantity=committed;});
       const entryHTML=form.innerHTML;
       function bindEntry(){
         for(const node of document.querySelectorAll('[data-side]'))node.addEventListener('click',()=>{
@@ -97,6 +112,10 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
         if(condition==='ROLE_FINAL'){const roleFinal=document.createElement('div');roleFinal.id='final';roleFinal.setAttribute('role','button');roleFinal.textContent='Buy';body.querySelector('#final').replaceWith(roleFinal);}
         body.querySelector('#final').addEventListener('click',()=>{
           clicks++;tick=base+1;
+          if(condition==='DEFERRED_QUANTITY'&&submittedQuantity!==1||condition==='QUANTITY_ERROR'){
+            body.insertAdjacentHTML('beforeend','<div role="alert"><strong>Error</strong><span>Enter a quantity greater than 0.</span></div>');
+            return;
+          }
           const result=`<h2>${label(selected)} · $100.00 or above</h2><h3>Order submitted</h3>`+fields([
             ['Contract','BTC 15 min · 6:30–6:45 PM EST'],['Order ID','m8-owned-result'],['Side',label(selected)],['Action','Buy'],['Status','Pending'],
             ['Contracts','1'],['Filled contracts','0'],['Remaining contracts','1'],['Limit price','29¢'],['Total fees','2¢'],['Updated at',new Date(tick).toISOString()]]);
@@ -555,6 +574,33 @@ function assertM8Ready(result,side){
   assert.equal(result.submitted.nativeOutcome.receipt.side,side);assert.equal(result.submitted.nativeOutcome.receipt.quantity,1);
   assert.equal(result.rawOrders,'unknown');assert.equal(result.rawPosition,'unknown');assert.equal(result.book.reason,'own_submission_unresolved');
 }
+
+test('Manual BUY commits the quantity before price and Review on each side',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO'])assertM8Ready(await m8Scenario(browser,{side,condition:'DEFERRED_QUANTITY'}),side);
+  }finally{await browser.close();}
+});
+
+test('Manual BUY stops before Review on a reset, replacement, edit, invalid input, Stop or stale binding',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const condition of ['QUANTITY_RESET','QUANTITY_SWAP','QUANTITY_EDIT','QUANTITY_STOP','QUANTITY_EVENT_CHANGE','QUANTITY_STALE','QUANTITY_INVALID']){
+      const r=await m8Scenario(browser,{condition});
+      assert.deepEqual([r.reviewClicks,r.clicks],[0,0],condition);
+      assert.notEqual(r.prepared.kind,'REVIEW_READY',condition);
+    }
+  }finally{await browser.close();}
+});
+
+test('Manual BUY reports a scoped quantity error without claiming a receipt or repeating the final click',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO']){
+      const r=await m8Scenario(browser,{side,condition:'QUANTITY_ERROR'});
+      assert.equal(r.submitted.receiptDiagnostic,'review_quantity_error');
+      assert.equal(r.submitted.kind,'UNKNOWN');assert.equal(r.submitted.nativeOutcome.receipt,undefined);
+      assert.equal(r.clicks,1);assert.equal(r.reviewClicks,1);
+    }
+  }finally{await browser.close();}
+});
 
 test('M8 unchanged native BUTTON and plain nested Review positive controls remain valid',async()=>{
   const browser=await chromium.launch({headless:true});try{

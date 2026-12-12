@@ -44,6 +44,7 @@ test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves fini
   ].map(delta=>({...good,...delta}))])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
   const absent={...good,buy:{YES:null,NO:null}};assert.deepEqual(P.sanitizeManualUiDiagnostic(absent),absent);
   assert.equal(P.manualUiBlocker('own_run_unavailable'),'own_run_unavailable');assert.equal(P.manualUiBlocker('PRIVATE_STRING'),'unrecognized_blocker');
+  for(const reason of ['entry_edge_not_positive','no_eligible_opportunity','entry_quantity_invalid','opposite_entry_fill_unresolved'])assert.equal(P.manualUiBlocker(reason),reason);
   for(const reason of ['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid','own_quarter_identity_changed','current_entry_already_attempted'])assert.equal(P.manualUiBlocker(reason),reason);
 });
 

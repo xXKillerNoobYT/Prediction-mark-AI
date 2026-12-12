@@ -297,10 +297,14 @@
         currentQuoteObservedAt:currentPair?currentPair.observedAt||o.observedAt:null,inputFingerprint:P.marketFingerprint(o,env.spot)};
     }
     function write(values,before,canContinue) {
+      return writeFields(values,before,canContinue,null);
+    }
+    function writeFields(values,before,canContinue,only) {
       const f=fields;if(!f||!before.ticket.verified||!canContinue())return false;
       const decorated=/[¢$]/.test(String(f.price.value));
       const price=f.unit==='dollars'?(decorated?'$':'')+(values.limitCents/100).toFixed(2):String(values.limitCents)+(decorated?'¢':'');
       for(const [input,value] of [[f.quantity,String(values.quantity)],[f.price,price]]){
+        if(only&&input!==only)continue;
         if(!canContinue()||!input.isConnected)return false;
         const number=Number(value.replace(/[¢$]/g,''));
         if(input.min!==''&&Number.isFinite(Number(input.min))&&number<Number(input.min)
@@ -314,6 +318,34 @@
         }finally{writing=false;}
       }
       return canContinue();
+    }
+    function quantityError(scope){
+      return !!scope&&all(scope,'[role="alert"],p,span,div').some(node=>
+        /^Enter a quantity greater than 0\.?$/i.test(text(node)));
+    }
+    // A controlled form may display a keystroke before committing it to its model.
+    // Keep the live-sync writer synchronous. Only explicit BUY preparation waits.
+    async function prepareBuyFields(proposal,tabId,before,proof,check){
+      const original=fields,binding=JSON.stringify(before.binding);
+      const values={quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents};
+      const initialPrice=original.price.value;
+      if(before.binding.side!==proposal.side||before.binding.mode!=='BUY')return 'ticket_write_unverified';
+      for(const input of [original.quantity,original.price]){
+        if(!writeFields(values,before,check,input))return 'ticket_write_unverified';
+        // User edits and Stop must remain observable during both waits.
+        await new Promise(resolve=>setTimeout(resolve,40));
+        if(!check())return 'ticket_write_unverified';
+        const current=read(tabId);
+        if(!current.ticket?.verified||current.ticket.stage!=='ENTRY'||fields?.scope!==original.scope
+          ||fields.quantity!==original.quantity||fields.price!==original.price
+          ||JSON.stringify(current.binding)!==binding)return 'ticket_write_unverified';
+        if(proof&&!entryQuoteMatches(proposal,current,proof))return 'native_entry_quote_unverified';
+        if(current.ticket.quantity!==values.quantity||original.quantity.matches(':disabled,[aria-invalid="true"],:invalid')
+          ||quantityError(original.scope))return 'ticket_quantity_unverified';
+        if(input===original.quantity?original.price.value!==initialPrice:
+          current.ticket.limitCents!==values.limitCents||original.price.matches(':disabled,[aria-invalid="true"],:invalid'))return 'ticket_write_unverified';
+      }
+      return null;
     }
     function scopes(){
       const found=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]');
@@ -577,7 +609,11 @@
         }
         if(!entryQuoteMatches(proposal,snapshot,proof,quote))return denied;
       }
-      if(!snapshot.ticket?.verified||snapshot.ticket.stage!=='ENTRY'||!write({quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents},snapshot,check))return {verified:false,reason:'ticket_write_unverified'};
+      if(!snapshot.ticket?.verified||snapshot.ticket.stage!=='ENTRY')return {verified:false,reason:'ticket_write_unverified'};
+      if(proposal.action==='BUY'){
+        const problem=await prepareBuyFields(proposal,tabId,snapshot,proof,check);
+        if(problem)return {verified:false,reason:problem};
+      }else if(!write({quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents},snapshot,check))return {verified:false,reason:'ticket_write_unverified'};
       const after=read(tabId);
       if(proof&&(!entryQuoteMatches(proposal,after,proof)||JSON.stringify(after.binding)!==JSON.stringify(snapshot.binding)))return {verified:false,reason:'native_entry_quote_unverified'};
       if(after.ticket.quantity!==proposal.quantity||after.ticket.limitCents!==proposal.limits.recommendedCents)return {verified:false,reason:'ticket_write_unverified'};
@@ -645,6 +681,7 @@
       const form=scope.closest('form'),parent=scope.parentElement;
       const slot=form&&form!==scope&&parent&&form.contains(parent)
         ?{form,parent,left:scope.previousElementSibling,right:scope.nextElementSibling,count:parent.childElementCount}:null;
+      if(quantityError(scope))return noClick('ticket_quantity_unverified');
       if(!button||!click(button,()=>check()&&readyForFinalClick(review,tabId,button)))return noClick('submission_not_started');
       let receiptDiagnostic,reference=null,conflict=false;
       const receipt=await waitFor(()=>{
@@ -660,7 +697,11 @@
         if(!visible(result)){receiptDiagnostic='review_gone';return null;}
         const stillReview=all(result,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)))
           ||summary&&all(result,'span').some(node=>!node.children.length&&text(node)==='Order Summary');
-        if(stillReview){receiptDiagnostic='review_still_visible';return null;}
+        if(stillReview){
+          if(result===scope&&quantityError(scope))receiptDiagnostic='review_quantity_error';
+          else receiptDiagnostic??='review_still_visible';
+          return null;
+        }
         const facts=ownedFacts(result,review,startedAt),receipt=facts.receipt;
         const observed=receipt?{orderId:receipt.brokerOrderId,sourceUpdatedAt:receipt.sourceUpdatedAt}:facts.reference;
         if(observed){

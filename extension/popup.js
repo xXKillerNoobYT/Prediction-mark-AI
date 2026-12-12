@@ -124,7 +124,9 @@ if (globalThis.chrome?.storage) {
   let entryRatingDisplay=null;
   const entryRatingDisplayMs=60000;
   let executionAttempt=null,executionSafetyReported=null;
+  let lastBuyCheck=null;
   const receiptDiagnosticText=new Map([
+    ['review_quantity_error','Robinhood reported a quantity error. Submission is unconfirmed. Check broker history before trying again.'],
     ['review_still_visible','Original review stayed visible after the click.'],
     ['review_gone','Original review disappeared before a receipt could be verified.'],
     ['receipt_id_unverified','Original review showed no verified new order ID.'],
@@ -430,6 +432,8 @@ if (globalThis.chrome?.storage) {
   }
   function sourceRecoveryWaiting(){return providerStatus?.safety?.acquisitionGrace===true||providerStatus?.analysisResumePending===true||providerStatus?.forecastRefreshPending===true;}
   function actionBlockText(reason){return reason==='declared_pool_required'?'Set the app working budget in Settings'
+    :reason==='model_action_unverified'&&!providerStatus?.lastForecast
+      ?providerStatus?.lastError?.code==='provider_timeout'?'Jev timed out. Waiting for a fresh forecast':'Waiting for a current Jev forecast'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
   function manualActionBlock(proposal,freshPosition=true,owner=null){
@@ -675,6 +679,9 @@ if (globalThis.chrome?.storage) {
     return `${prefix} · ${waitingFirst?'Waiting for first forecast':autoEntryReasons.has(reason)?reason.replaceAll('_',' '):'Waiting for worker evaluation'}.`;
   }
   function renderActions(renderAt){
+    if(lastBuyCheck&&(lastBuyCheck.binding!==receiptDisplayBinding(privateSnapshot?.binding)
+      ||renderAt<lastBuyCheck.at||renderAt-lastBuyCheck.at>=30000||stopRequested||workflowStatus.mode!=='manual'))lastBuyCheck=null;
+    refreshReceiptDisplay();
     const buy={YES:null,NO:null};
     const model=actionProposals();
     let observation=null;
@@ -732,6 +739,12 @@ if (globalThis.chrome?.storage) {
       if(action==='BUY'&&currentMarketReady()&&quotes[side]?.askStatus==='unavailable'){
         const status=byId(prefix+'FillState');
         if(status)status.textContent+=' '+side+' executable ask unavailable.';
+      }
+      if(action==='BUY'){
+        const message=executionAttempt?.side===side&&executionAttempt.receiptDisplay?.text
+          ||lastBuyCheck?.side===side&&lastBuyCheck.message;
+        const status=byId(prefix+'FillState');
+        if(status&&message)status.textContent+=' '+message;
       }
       setText(prefix+'ActionReason',block?`${manualHold||actionBlockText(block)}. ${actionRatingText(p)}. Ratings are not fill probabilities.${extraChecks.length?' Also reported: '+extraChecks.map(actionBlockText).join(', ')+'.':''}`
         :p?.action==='CLOSE'?'Close uses verified available contracts and the current bid. Auto also requires current positive hold-versus-exit value; native fees must pass review.'
@@ -1544,6 +1557,7 @@ if (globalThis.chrome?.storage) {
     finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
   }
   async function stopWorkflow(origin){
+    lastBuyCheck=null;
     autoConfirmation=null;
     const previousUnconfirmed=workflowStopUnconfirmed,providerToken=providerGeneration;
     const generation=++workflowGeneration;workflowBusy=true;workflowStopUnconfirmed=true;privateUiGeneration++;selectedIntent=null;
@@ -1646,7 +1660,7 @@ if (globalThis.chrome?.storage) {
       delete executionAttempt.receiptDisplay;
   }
   function beginExecutionAttempt(review){
-    executionAttempt={roundKey:review.binding?.roundKey,reviewId:review.id,uncertain:true};
+    executionAttempt={roundKey:review.binding?.roundKey,reviewId:review.id,side:review.side,uncertain:true};
     const binding=receiptDisplayBinding(review.binding);
     if(binding&&binding===receiptDisplayBinding(privateSnapshot?.binding))executionAttempt.receiptDisplay={binding};
     manualStatus={...manualStatus,kind:'SUBMITTING'};render();
@@ -1801,6 +1815,9 @@ if (globalThis.chrome?.storage) {
     if(privateMutation||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
     if(privateRead&&manualActionBlock(actionProposals()?.sides[side]?.find(value=>value.action===action))!==null)return;
     const mutation=beginPrivateMutation();if(!mutation)return;
+    let binding=null;
+    if(action==='BUY')lastBuyCheck=null;
+    let stage='ticket check';
     const authority=entryAuthority;selectedIntent={side,action,entryAuthority:authority};render();
     try{
       await privateRequest('PAUSE');if(!privateOperationCurrent(mutation))return;
@@ -1808,6 +1825,7 @@ if (globalThis.chrome?.storage) {
       if(pendingNativeOrderNotice(value)){privateSnapshot=null;acceptPrivate(value);return;}
       const unverified=!value?.snapshot||value.status?.kind==='UNKNOWN'||['UNKNOWN','SUBMITTING'].includes(value.order?.kind);
       privateSnapshot=unverified?null:value.snapshot;acceptPrivate(unverified?{...value,snapshot:null}:value);
+      if(action==='BUY')binding=receiptDisplayBinding(privateSnapshot?.binding);
       if(unverified){if(!['UNKNOWN','SUBMITTING'].includes(manualStatus.kind))manualStatus={kind:'UNKNOWN',reason:'private_read_unverified'};return;}
       if(action==='HOLD'){manualStatus={kind:'IDLE',reason:'holding_confirmed_position'};return;}
       if(sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:'waiting_for_fresh_data'};return;}
@@ -1815,16 +1833,29 @@ if (globalThis.chrome?.storage) {
       const entryDecision=action==='BUY'?Proposals.entryDecision(proposal,actionThreshold()):null;
       if(proposal?.reviewOnlyId|| (entryDecision?!entryDecision.eligible:!proposal?.eligible)){manualStatus={kind:'PAUSED',reason:entryDecision?.blocker||proposal?.reasons?.[0]||'proposal_unavailable'};return;}
       manualStatus={kind:'PREPARING'};render();
+      stage='form preparation';
       const result=await privateRequest('PREPARE',{...proposal,entryAuthority:authority});if(!privateOperationCurrent(mutation))return;acceptPrivate(result);
       if(manualStatus.kind!=='REVIEW_READY'||!manualStatus.review?.id)return;
+      stage='Review verification';
       await refreshWorkflow();if(!privateOperationCurrent(mutation))return;
       if(!manualWorkflowReady()||sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:sourceRecoveryWaiting()?'waiting_for_fresh_data':'workflow_stopped'};await privateRequest('PAUSE');return;}
       const current=actionProposals()?.sides[side]?.find(value=>value.action===action),review=manualStatus.review;
       if(!(action==='BUY'?Proposals.entryDecision(current,actionThreshold()).eligible:current?.eligible)||current.id!==proposal.id||review.action!==action||review.side!==side||review.quantity!==proposal.quantity
         ||review.limitCents!==proposal.limits.recommendedCents||review.binding?.roundKey!==proposal.roundKey){manualStatus={kind:'PAUSED',reason:'review_or_proposal_changed'};await privateRequest('PAUSE');return;}
+      stage=null;
       beginExecutionAttempt(review);
       const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id,...(action==='BUY'?{expiresAt:current.validUntil}:{})});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,true);
-    }finally{if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});}
+    }finally{
+      if(stage&&binding&&privateOperationCurrent(mutation)&&!stopRequested&&binding===receiptDisplayBinding(privateSnapshot?.binding)){
+        const reason=manualStatus.reason;
+        const safeReason=['ticket_quantity_unverified','ticket_write_unverified','side_control_unavailable','selected_action_unverified',
+          'native_entry_quote_unverified','review_control_unavailable','review_fields_unverified','review_or_proposal_changed',
+          'private_read_unverified','workflow_stopped'].includes(reason)?reason:PublicRecords.manualUiBlocker(reason);
+        const detail=safeReason&&safeReason!=='unrecognized_blocker'?' ('+actionBlockText(safeReason)+')':'';
+        lastBuyCheck={side,binding,at:Date.now(),message:'Last Buy '+side+' stopped during '+stage+detail+'. No final click from this attempt.'};
+      }
+      if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});
+    }
   }
   // A separate Review may survive a new quote, forecast, ticket document or workflow owner.
   function reviewedBuyBlock(proposal,review,owner=null){
