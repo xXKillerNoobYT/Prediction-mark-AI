@@ -107,6 +107,11 @@ function entryMarketProof(state){
   }catch{return null;}
 }
 const samePublicContract=(a,b)=>!!a&&!!b&&['sourceUrl','eventId','instrumentId','symbol'].every(key=>a[key]===b[key]);
+async function verifyRecoveredMarket(resume){
+  const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+  return !!proof&&proof.observation.acquisition.generation===resume.observerGeneration
+    &&proof.binding.roundKey===resume.market.roundKey&&samePublicContract(resume.market,proof.identity);
+}
 function currentEntryAudit(proof,book){
   const round=book?.currentRound,budget=book?.budget,orders=round?.ownOrders,at=Date.now();
   if(!proof||book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
@@ -183,6 +188,8 @@ async function authorizePriorMarketStart(attempt,book,current){
   if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
   const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
+  const recovered=manualPublicFeedResume?.market;
+  if(recovered&&(recovered.roundKey!==proof.binding.roundKey||!samePublicContract(recovered,proof.identity)))return null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId
       ||!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true)return null;
@@ -856,7 +863,7 @@ async function ensureWorkflowObservations(valid,bindDocuments=false){
 }
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
-  pauseActions:pauseWorkflowActions,prepareManualContinuation,prepareRatingsEntry,
+  pauseActions:pauseWorkflowActions,prepareManualContinuation,prepareRatingsEntry,verifyRecoveredMarket,
   automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery(),
     ownedRolloverHold:()=>autoSession?.ownedRolloverHold?.(),resumeOwnedRollover:(hold,successor)=>autoSession?.resumeOwnedRollover?.(hold,successor)}});
 chrome.storage.onChanged?.addListener((changes,area)=>{

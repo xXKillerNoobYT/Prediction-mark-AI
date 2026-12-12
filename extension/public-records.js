@@ -536,19 +536,29 @@ function sanitizePauseRoute(value){
 }
 
 const publicFeedReasons=new Set(['event_missing','event_stale','btc_missing','btc_stale','quotes_missing','quotes_stale',
-  'capture_unpaired','source_unverified','round_expired','transport_disconnected']);
+  'capture_unpaired','source_unverified','round_expired','transport_disconnected','round_unverified']);
+const recoveredMarketKeys=['eventId','instrumentId','roundKey','sourceUrl','symbol'];
 function publicFeedResumeProof(safety){
   if(safety?.state!=='paused'||safety.ready!==false||safety.resumeAvailable!==true||safety.ratingsOnlyReady!==false
     ||safety.persistence!=='durable'||typeof safety.incidentId!=='string'||!safety.incidentId
     ||typeof safety.observerGeneration!=='string'||!safety.observerGeneration
     ||!Array.isArray(safety.reasons)||!safety.reasons.length||safety.reasons.length>publicFeedReasons.size
     ||new Set(safety.reasons).size!==safety.reasons.length||![...safety.reasons].every(reason=>publicFeedReasons.has(reason)))return null;
-  return {incidentId:safety.incidentId,observerGeneration:safety.observerGeneration,reasons:[...safety.reasons].sort()};
+  const proof={incidentId:safety.incidentId,observerGeneration:safety.observerGeneration,reasons:[...safety.reasons].sort()};
+  if(safety.reasons.includes('round_unverified')){
+    const market=safety.recoveredPublicMarket;
+    if(!market||Object.keys(market).sort().join(',')!==recoveredMarketKeys.join(',')
+      ||!recoveredMarketKeys.every(key=>typeof market[key]==='string'&&market[key].trim()))return null;
+    proof.market={...market};
+  }
+  return proof;
 }
 function matchesPublicFeedResume(safety,proof){
   const current=publicFeedResumeProof(safety);
   return !!current&&!!proof&&typeof proof==='object'&&!Array.isArray(proof)
-    &&Object.keys(proof).sort().join(',')==='incidentId,observerGeneration,reasons'
+    &&Object.keys(proof).sort().join(',')===Object.keys(current).sort().join(',')
+    &&(!current.market||!!proof.market&&Object.keys(proof.market).sort().join(',')===recoveredMarketKeys.join(',')
+      &&recoveredMarketKeys.every(key=>proof.market[key]===current.market[key]))
     &&proof.incidentId===current.incidentId&&proof.observerGeneration===current.observerGeneration
     &&Array.isArray(proof.reasons)&&proof.reasons.length===current.reasons.length
     &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);

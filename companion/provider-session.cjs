@@ -100,7 +100,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
     &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0&&!ratingsOnly()
-    &&continuationAllowed(body)&&(!Object.hasOwn(body,'manualPublicFeedResume')||matchesManualFeedStart(body,getSafety()))
+    &&continuationAllowed(body)&&validFeedStart(body,getSafety())
     &&(body.purpose===undefined||body.purpose==='ratings_only'&&!busy&&!running&&matchesRatingsStart(getSafety(),body));}
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
@@ -176,10 +176,17 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       && (!stateStore?.supported || persistence.available)
       && matchesRatingsHold(safety,body.ratingsIncidentId,body.observerGeneration);
   }
-  function matchesManualFeedStart(body,safety){
+  function hasFeedProof(body){return Object.hasOwn(body,'manualPublicFeedResume')||Object.hasOwn(body,'currentMarketResume');}
+  function validFeedStart(body,safety){
+    // A cold Start can read the cost baseline before a pair exists. Only a
+    // recoverable missing-window incident could be acknowledged by this Start.
+    if(!hasFeedProof(body))return body.purpose==='ratings_only'||body.newSession!==true
+      ||safety?.resumeAvailable!==true||!safety.reasons?.includes('round_unverified');
+    const manual=Object.hasOwn(body,'manualPublicFeedResume');
+    if(manual&&(Object.hasOwn(body,'autoContinuation')||Object.hasOwn(body,'currentMarketResume')))return false;
+    const proof=manual?body.manualPublicFeedResume:body.currentMarketResume;
     return body.action==='start'&&body.newSession===true&&body.purpose===undefined&&!!key&&manualFeedIdle()
-      &&body.acknowledgedIncidentId===body.manualPublicFeedResume?.incidentId
-      &&matchesPublicFeedResume(safety,body.manualPublicFeedResume);
+      &&(manual||!!proof?.market)&&body.acknowledgedIncidentId===proof?.incidentId&&matchesPublicFeedResume(safety,proof);
   }
   function manualFeedIdle(){return !analysisIntent&&!busy&&!running&&!forecastRefreshPending;}
   function conflictingInstrument(left,right){
@@ -566,8 +573,9 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(body.newSession!==undefined&&(body.action!=='start'||typeof body.newSession!=='boolean'))throw Error('invalid session control');
     if(body.purpose!==undefined&&(body.action!=='start'||body.purpose!=='ratings_only'))throw Error('invalid analysis purpose');
     if(Object.hasOwn(body,'priorOrderStart')&&!['continue_manual_ratings','promote_ratings_entry'].includes(body.action))throw Error('invalid prior order continuation');
-    const scoped=Object.hasOwn(body,'manualPublicFeedResume');
-    if(scoped&&(body.action!=='start'||body.newSession!==true||body.purpose!==undefined))throw Error('invalid public feed start');
+    const scoped=hasFeedProof(body);
+    if(scoped&&(body.action!=='start'||body.newSession!==true||body.purpose!==undefined
+      ||Object.hasOwn(body,'manualPublicFeedResume')&&Object.hasOwn(body,'autoContinuation')))throw Error('invalid public feed start');
     if (!command(body)){
       if(scoped)throw Error('superseded public feed start');
       return body.action==='promote_ratings_entry'?refused('promotion_superseded'):status();
@@ -582,10 +590,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       const safety=enforceSafety();
       const research=body.purpose==='ratings_only';
       if(research && (busy||running))return status();
-      if(scoped&&!matchesManualFeedStart(body,safety))throw Error('public feed start unavailable');
+      if(!validFeedStart(body,safety))throw Error('public feed start unavailable');
       if(research
         ? !matchesRatingsStart(safety,body)
-        : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId,body.manualPublicFeedResume))){
+        : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId,body.manualPublicFeedResume??body.currentMarketResume))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
       if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
