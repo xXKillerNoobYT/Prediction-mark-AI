@@ -306,6 +306,31 @@ function session(f, fetchImpl, records=[]) {
 }
 function enable(s) {s.configure({key:'fake-test-key-only',commandId:1});s.control({action:'start',commandId:2});}
 
+test('new sessions recheck the recovered public market even without prior orders',()=>{
+  const f=fixture(),market={roundKey:'current',sourceUrl:'event',instrumentId:'instrument',eventId:'series',symbol:'symbol'};
+  const safety={state:'paused',ready:false,resumeAvailable:true,ratingsOnlyReady:false,persistence:'durable',
+    observerGeneration:'worker',incidentId:'gap',reasons:['round_unverified'],recoveredPublicMarket:market};
+  const proof=PublicRecords.publicFeedResumeProof(safety),resumes=[];
+  const provider=createProviderSession({getContext:f.getContext,now:f.now,
+    getSafety:()=>resumes.length?{...safety,ready:true,state:'healthy',reasons:[],incidentId:null}:safety,
+    resumeSafety:(id,evidence)=>{resumes.push([id,evidence]);return true;},
+    appendForecast:()=>assert.fail('unexpected forecast'),fetchImpl:()=>assert.fail('unexpected request')});
+  provider.configure({key:'synthetic-key-only',commandId:1});
+  provider.updateSettings({...provider.status().settings,roundLimit:5});
+  const control={action:'start',newSession:true,acknowledgedIncidentId:'gap',autoContinuation:true};
+  const good={...control,currentMarketResume:proof};
+  assert.equal(provider.canCaptureCostStart({...control,commandId:2}),false);
+  assert.throws(()=>provider.control({...control,commandId:2}),/public feed start/);
+  assert.equal(provider.canCaptureCostStart({...good,commandId:3}),true);
+  safety.recoveredPublicMarket={...market,instrumentId:'changed'};
+  assert.throws(()=>provider.control({...good,commandId:3}),/public feed start/);
+  assert.equal(resumes.length,0);
+  safety.recoveredPublicMarket=market;
+  assert.equal(provider.control({...good,commandId:4}).running,true);
+  assert.deepEqual(resumes,[['gap',proof]]);
+  provider.stop();
+});
+
 test('a prior-market Manual provider Start keeps its source-only acknowledgement bound across the usage read and final safety check',async()=>{
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
   for(const change of ['unchanged','archive','execution','extra public reason','different incident','different observer','newer Stop','at final resume']){
@@ -332,6 +357,12 @@ test('a prior-market Manual provider Start keeps its source-only acknowledgement
       }
       assert.equal(provider.canCaptureCostStart({...control,purpose:'ratings_only'}),false);
       assert.equal(provider.canCaptureCostStart({...control,acknowledgedIncidentId:'other'}),false);
+      provider.updateSettings({...provider.status().settings,roundLimit:5});
+      const mixed={...control,autoContinuation:true};
+      assert.equal(provider.canCaptureCostStart(mixed),false);
+      assert.throws(()=>provider.control(mixed),/invalid public feed start/);
+      assert.equal(provider.canCaptureCostStart({...control,currentMarketResume:proof}),false);
+      assert.equal(supervisor.status().incidentId,prior.incidentId);
     }
     assert.equal(provider.canCaptureCostStart(control),true,change);
     const waiting=provider.captureCostBoundary('start','2');await reading.promise;

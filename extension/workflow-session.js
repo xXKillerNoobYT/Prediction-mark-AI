@@ -33,7 +33,7 @@
   const diagnosticCode=(value,fallback='unavailable')=>diagnosticCodes.has(value)?value:fallback;
   const defaults={maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
   function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,prepareManualContinuation=()=>false,prepareRatingsEntry,
-    pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
+    verifyRecoveredMarket=()=>false,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false,startBlocker=null,rolloverMarkers=null;
@@ -494,9 +494,22 @@
               const canStart=ratingsOnly?ratingsBinding!==null:(safety?.ready===true||safety?.resumeAvailable===true)&&!safety.reasons?.includes('execution_uncertain');
               if(provider.configured===true&&canStart){
                 if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
+                // A ready ledger can skip prior-order admission. Still bind a missing-window
+                // recovery to Edge after the journal write, native Pause and provider setup.
+                let currentMarketResume=null;
+                if(!ratingsOnly&&safety?.reasons?.includes('round_unverified')){
+                  stageAt('source_wait');
+                  if(!manualPublicFeedResume)currentMarketResume=publicRecords.publicFeedResumeProof(safety);
+                  const resume=manualPublicFeedResume??currentMarketResume;
+                  const matches=!keepSession&&options.requireStopped===true&&providerOff(provider)&&!!resume?.market
+                    &&await verifyRecoveredMarket(resume);
+                  if(!valid())return status();
+                  if(!matches)return startStop('startup_data_unavailable','source_unavailable');
+                }
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
                   ...(allowContinuation?mode==='auto'?{autoContinuation:true}:{manualContinuation:true}:{}),
+                  ...(currentMarketResume===null?{}:{currentMarketResume}),
                   ...(manualPublicFeedResume===null?{}:{manualPublicFeedResume})});
                 if(!valid())return status();
               }else reason='startup_waiting_for_sources';

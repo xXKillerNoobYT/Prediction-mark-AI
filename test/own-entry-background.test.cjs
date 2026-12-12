@@ -129,7 +129,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
           if(control.action==='stop')Object.assign(provider,{purpose:undefined,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
           if(control.action==='start'&&control.purpose===undefined){
-            if(resumeSafety)provider.safety=resumeSafety(control.acknowledgedIncidentId,control.manualPublicFeedResume);
+            if(resumeSafety)provider.safety=resumeSafety(control.acknowledgedIncidentId,control.manualPublicFeedResume??control.currentMarketResume);
             provider.running=!resumeSafety||provider.safety.ready===true;if(feed)await capture();
           }
         }
@@ -868,16 +868,33 @@ for(const archiveFault of [false,true])test('a later-market Manual Start recheck
 test('Manual Start can recover a missing round only on the same fresh exchange market',async()=>{
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
   const marketAt=T+900000,saved=await pastUnknown(T);
+  const empty=fixture();
+  assert.equal((await empty.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500})).state,'ready');
   for(const fault of ['none','no round','wrong exchange','changed during save','stale during save','archive','execution','auto',
+    'Edge missing','Edge stale','Edge replaced','Edge generation','Edge changed on Pause',
+    'ready manual','ready auto','ready manual mismatch','ready auto mismatch',
     'conflicting sides','missing quote proof','stale quote proof','unknown source']){
     const supervisor=createSafetySupervisor({now:()=>marketAt,store:{supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}}});
     const connection={connected:true,generation:'fixture',instanceId:'original-worker'};
     const observe=(snapshot,extra={})=>supervisor.observe({snapshot,connection,executionUncertain:false,...extra});
-    const f=fixture({...saved,feed:true,realWorkflow:true,marketAt,workflowDelay:async()=>{},
+    const initial=fault.startsWith('ready ')?{initialState:journalState(empty)}:saved;
+    const f=fixture({...initial,feed:true,realWorkflow:true,marketAt,workflowDelay:async()=>{},
+      beforeNativePause:()=>{if(fault==='Edge changed on Pause')f.state.observation=null;},
       beforeWrite:count=>{
         if(count!==1)return;
         if(fault==='changed during save')f.provider.safety=observe(other);
         if(fault==='stale during save')f.provider.safety=observe(stale);
+        if(fault==='Edge missing')f.state.observation=null;
+        if(fault==='Edge stale'){
+          f.state.observation.observedAt=f.state.observation.sourceHealth.lastReadAt=iso(marketAt-6000);
+        }
+        if(fault==='Edge generation')f.state.observation.acquisition.generation='replacement';
+        if(fault==='Edge replaced'){
+          const changed=structuredClone(f.state.observation);
+          changed.exchangeContractId=other.exchangeContractId;
+          for(const pair of changed.pairs)pair.quoteEvidence.instrumentId=other.exchangeContractId;
+          f.state.observation=changed;
+        }
       },
       resumeSafety:(id,proof)=>{assert.equal(supervisor.resume(id,proof),true);return supervisor.status();}});
     stoppedPriorRun(f);
@@ -900,7 +917,7 @@ test('Manual Start can recover a missing round only on the same fresh exchange m
     if(fault==='missing quote proof')current.quoteStatus.NO.quoteEvidence=null;
     if(fault==='stale quote proof')current.quoteStatus.YES.quoteEvidence.identityVerifiedAt=iso(marketAt-5000);
     if(fault==='unknown source')current.quoteStatus.NO.quoteEvidence.kind='unknown';
-    f.provider.safety=observe(fault==='no round'?missing:fault==='wrong exchange'?other:current);
+    f.provider.safety=observe(fault==='no round'?missing:fault==='wrong exchange'||fault.endsWith(' mismatch')?other:current);
     const prior=f.provider.safety;
     if(fault==='none'){
       assert.equal(prior.resumeAvailable,true);
@@ -920,21 +937,21 @@ test('Manual Start can recover a missing round only on the same fresh exchange m
       f.provider.safety=observe(current);
     }
     await f.capture();
-    const started=await f.call({type:'WORKFLOW_START',mode:fault==='auto'?'auto':'manual',cycleLimit:5,limits,requireStopped:true});
+    const started=await f.call({type:'WORKFLOW_START',mode:fault.includes('auto')?'auto':'manual',cycleLimit:5,limits,requireStopped:true});
     const starts=f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body)).filter(c=>c.action==='start');
-    if(fault==='none'){
+    if(fault==='none'||fault==='ready manual'||fault==='ready auto'){
       assert.equal(started.state,'running',started.reason);
       assert.equal(started.deadline,iso(Date.parse(current.window.start)+5*900000));
       assert.equal(starts.length,1);assert.equal(starts[0].purpose,undefined);
-      assert.deepEqual(starts[0].manualPublicFeedResume,P.publicFeedResumeProof(prior));
+      assert.deepEqual(fault==='none'?starts[0].manualPublicFeedResume:starts[0].currentMarketResume,P.publicFeedResumeProof(prior));
       assert.equal(supervisor.status().ready,true);
     }else{
       assert.notEqual(started.state,'running',fault);
       assert.equal(starts.length,0,fault);assert.equal(supervisor.status().incidentId,prior.incidentId,fault);
     }
-    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,saved.initialState.appOwnedEntryJournal.ledger.attempts,fault);
-    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,saved.initialState.appOwnedEntryJournal.contexts,fault);
-    assert.equal(f.clicks(),0,fault);assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed',fault);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,initial.initialState.appOwnedEntryJournal.ledger.attempts,fault);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,initial.initialState.appOwnedEntryJournal.contexts,fault);
+    assert.equal(f.clicks(),0,fault);assert.equal(vm.runInContext('autoSession.status().state',f.context),fault==='ready auto'?'armed':'disarmed',fault);
   }
 });
 test('a recovered public incident cannot admit Auto, an unverified market, a mixed hold, or a refused provider Start',async()=>{
