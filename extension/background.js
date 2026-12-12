@@ -183,6 +183,8 @@ async function authorizePriorMarketStart(attempt,book,current){
   if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
     ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
   const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
+  const recovered=manualPublicFeedResume?.market;
+  if(recovered&&(recovered.roundKey!==proof.binding.roundKey||!samePublicContract(recovered,proof.identity)))return null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId
       ||!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true)return null;

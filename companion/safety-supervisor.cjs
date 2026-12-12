@@ -57,6 +57,24 @@ function freshPair(s,now){
     &&['eventReadAt','spotReadAt','capturedAt'].every(key=>fresh(pair[key],now))
     &&pair.eventReadAt===s.sourceHealth.lastReadAt&&pair.spotReadAt===s.spotContext.lastReadAt;
 }
+function recoveredPublicMarket(input,at){
+  const {snapshot:s,connection}=input;
+  if(!connection?.connected||!connection.instanceId||!connection.generation||input.identityConflict||input.executionUncertain
+    ||s?.logStatus!=='recording'||s.liveUsable!==true||s.acquisition?.generation!==connection.generation
+    ||!freshPair(s,at)||!fresh(s.observedAt,at)||!fresh(s.spotContext.observedAt,at)
+    ||!(Date.parse(s.window?.start)<=at&&at<Date.parse(s.window?.end))||btcSettlementSemantics(s)===null)return null;
+  const quotes=['YES','NO'].map(side=>s.quoteStatus?.[side]?.quoteEvidence);
+  const first=quotes[0];
+  if(!s.exchangeContractId||!first?.eventId||!first.symbol)return null;
+  for(const q of quotes){
+    if(!q||q.roundKey!==s.roundKey||q.sourceUrl!==s.eventUrl||q.instrumentId!==s.exchangeContractId
+      ||q.eventId!==first.eventId||q.symbol!==first.symbol||![q.receivedAt,q.sourceUpdatedAt,q.validatedAt].every(time=>fresh(time,at)))return null;
+    if(q.kind==='companion-public-book'){
+      if(!fresh(q.identityVerifiedAt,at)||!fresh(q.metadataReceivedAt,at))return null;
+    }else if(q.kind!=='public-marketdata'||!fresh(q.domCorroboratedAt??q.validatedAt,at))return null;
+  }
+  return {roundKey:s.roundKey,sourceUrl:s.eventUrl,eventId:first.eventId,instrumentId:s.exchangeContractId,symbol:first.symbol};
+}
 function rolloverPosition(origin,s,connection,now){
   if(!origin?.instanceId||origin.pairedProofKnown!==true||origin.hardDisconnectProofKnown!==true
     ||!Number.isSafeInteger(connection?.hardDisconnectSequence)||connection.hardDisconnectSequence<0
@@ -275,7 +293,11 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       && s.acquisition==null && s.eventUrl==null && s.window==null && s.roundKey==null && s.terms==null && s.threshold==null && s.exchangeContractId==null
       && a.reasons.includes('quotes_missing') && a.reasons.every(reason=>
         ['execution_uncertain','event_missing','round_unverified','quotes_missing','capture_unpaired'].includes(reason));
+    // Retain the missing-window warning. A later Manual Start must identify the same verified market here and in Edge.
+    const recovered=i?.reasonCodes.includes('round_unverified')&&a.ready&&!a.recoveryBlocked&&resumeProof
+      &&!storeFailed&&store?.supported===true&&hasCaptureAfterFault(i)&&recoveredPublicMarket(lastInput,now());
     return {state:a.stopped?'stopped':i||storeFailed?'paused':a.ready?'healthy':'syncing',ready:a.ready&&!i&&!storeFailed,ratingsOnlyReady,
+      ...(recovered?{recoveredPublicMarket:recovered}:{}),
       ...(ratingsOnlyReady&&i.window&&i.executionRoundKey!==null&&Date.parse(i.window.start)%900000===0
         &&Date.parse(i.window.end)===Date.parse(i.window.start)+900000&&Date.parse(i.window.end)<=Date.parse(s.window.start)
         ?{priorExecutionWindowStart:i.window.start}:{}),
