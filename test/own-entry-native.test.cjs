@@ -565,8 +565,11 @@ test('M8 unchanged native BUTTON and plain nested Review positive controls remai
 test('M8 ENTRY role-DIV side switches reach verified Review and one owned submit in both directions',async()=>{
   const browser=await chromium.launch({headless:true});try{
     for(const side of ['YES','NO']){
-      assertM8Ready(await m8Scenario(browser,{side,role:false,info:false}),side);
-      const r=await m8Scenario(browser,{side,info:false});assertM8Ready(r,side);assert.equal(r.sideClicks,2);
+      for(const role of [false,true]){
+        const r=await m8Scenario(browser,{side,role,info:false});
+        assertM8Ready(r,side);
+        assert.equal(r.sideClicks,1,`Combined Buy ${side} must only be selected once`);
+      }
       const selected=await m8Scenario(browser,{side,switchSide:false,info:false});assertM8Ready(selected,side);assert.equal(selected.sideClicks,0);
     }
   }finally{await browser.close();}

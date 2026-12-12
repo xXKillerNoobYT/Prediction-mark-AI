@@ -13,7 +13,8 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
         for(const name of ['market','public-records','estimate','order-sizing','auto-policy','proposals','ticket','order-controller'])await page.addScriptTag({content:script(name)});
         return await page.evaluate(async({mode,side})=>{
           const base=Date.parse('2026-11-14T23:34:00Z'),iso=t=>new Date(t).toISOString();
-          let t=base,selected='YES',reviewClicks=0,finalClicks=0;
+          const switching=mode.startsWith('switch-');
+          let t=base,selected=switching&&side==='YES'?'NO':'YES',sideClicks=0,reviewClicks=0,finalClicks=0;
           const form=document.querySelector('form'),title=document.querySelector('h1').textContent,fmt=s=>s==='YES'?'Yes':'No';
           const sourceUrl='https://robinhood.com/events/fixture',instrumentId='22222222-2222-4222-8222-222222222222';
           const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
@@ -56,6 +57,12 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
             '<label><span id="price-name"><span id="caption">Limit Price</span><span id="quote"></span></span><input id="limit" aria-labelledby="price-name" placeholder="1¢"></label><label>Time in force <select><option selected>Good till date</option></select></label>'+
             '<button type="button" id="review">Review order</button>';
           const limit=form.querySelector('#limit');
+          if(switching){
+            const caption=document.createElement('label');
+            caption.id='price-name';
+            caption.append(form.querySelector('#caption'),form.querySelector('#quote'));
+            limit.closest('label').replaceWith(caption,limit);
+          }
           if(mode==='split')limit.setAttribute('aria-labelledby','caption quote');
           if(mode==='conflicting-label'){
             limit.closest('label').insertAdjacentHTML('beforeend','<span>Bid 46.1¢ · Ask 47.2¢</span>');
@@ -70,19 +77,35 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
           }
           if(mode==='buy-more')form.insertAdjacentHTML('beforeend','<button type="button">Buy more</button>');
           if(mode==='close')form.insertAdjacentHTML('beforeend','<button type="button">Close</button>');
-          if(['disabled-until-fill','disabled-always','ambiguous-review','aria-disabled-review'].includes(mode)){
+          if(switching||['disabled-until-fill','disabled-always','ambiguous-review','aria-disabled-review'].includes(mode)){
             form.querySelectorAll('[data-side]').forEach(node=>{
               const control=document.createElement('div');control.setAttribute('role','button');control.tabIndex=0;
               control.setAttribute('aria-disabled','false');control.dataset.side=node.dataset.side;control.textContent=node.textContent;node.replaceWith(control);
             });
             const reviewButton=form.querySelector('#review');reviewButton.disabled=true;
-            if(mode==='disabled-until-fill')form.addEventListener('input',()=>{
+            if(switching||mode==='disabled-until-fill')form.addEventListener('input',()=>{
               reviewButton.disabled=!(limit.value&&form.querySelector('input[placeholder="0"]').value);
             });
             if(mode==='ambiguous-review'){const duplicate=reviewButton.cloneNode(true);duplicate.disabled=false;reviewButton.after(duplicate);}
             if(mode==='aria-disabled-review'){reviewButton.disabled=false;reviewButton.setAttribute('aria-disabled','true');}
           }
-          form.querySelectorAll('[data-side]').forEach(b=>b.onclick=()=>{selected=b.dataset.side;showSelected();});
+          function onSideChange(b){
+            sideClicks++;selected=b.dataset.side;showSelected();
+            if(!switching||mode==='switch-ready')return;
+            const quote=form.querySelector('#quote');
+            quote.textContent=mode==='switch-conflict'?auditQuote(row().ask+.1):'';
+            if(mode==='switch-missing')return;
+            setTimeout(()=>{
+              if(mode==='switch-stop')c.pause('user_pause');
+              if(mode==='switch-expire')t+=5000;
+              if(mode==='switch-replace')limit.replaceWith(limit.cloneNode(true));
+              if(mode==='switch-page')env.collectorCommandId++;
+              if(mode==='switch-edit')limit.value='39';
+              if(mode==='switch-moved')quote.textContent=auditQuote(row().ask+.1);
+              else showSelected();
+            },100);
+          }
+          form.querySelectorAll('[data-side]').forEach(b=>b.onclick=()=>onSideChange(b));
           showSelected();
           form.querySelector('#review').onclick=()=>{
             reviewClicks++;const limit=Math.ceil(row().ask);
@@ -95,7 +118,7 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
                 ['Filled contracts',0],['Remaining contracts',1],['Total fees','2¢'],['Updated at',iso(t)]].map(([k,v])=>field(k,v)).join('')+'</dl>';};
           };
           const p=build(),prepared=await c.prepare(p,1),review=prepared.review;
-          if(!review)return {p:p.eligible,reason:prepared.reason,reviewClicks,finalClicks};
+          if(!review)return {p:p.eligible,reason:prepared.reason,sideClicks,reviewClicks,finalClicks,quantity:form.querySelector('input')?.value,limit:limit.value};
           delete observation.pairs[0].quoteEvidence.nativeTicketQuote;
           if(mode==='expires')t+=5000;
           if(mode==='rebind')env.collectorCommandId++;
@@ -110,9 +133,19 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
           const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:2,attemptId:'attempt',submitRequestId:'request',binding:{...binding,generation:8},
             expiresAt:base+5000,issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:review.limitCents,feesCents:2};
           const sent=await c.submit(review.id,1,permit,8);await c.submit(review.id,1,permit,8);
-          return {...safe,reviewClicks,finalClicks,ack:sent.nativeOutcome?.receipt?.status??null,reason:sent.reason};
+          return {...safe,sideClicks,reviewClicks,finalClicks,ack:sent.nativeOutcome?.receipt?.status??null,reason:sent.reason};
         },{mode,side});
       }finally{await page.close();}
+    }
+    for(const side of ['YES','NO']){
+      for(const mode of ['switch-ready','switch-delayed']){
+        const v=await exercise(mode,side);
+        assert.deepEqual([v.p,v.sideClicks,v.reviewClicks,v.finalClicks,v.ack],[true,1,1,1,'PENDING'],mode+' '+side+' '+JSON.stringify(v));
+      }
+      for(const mode of ['switch-missing','switch-conflict','switch-moved','switch-stop','switch-expire','switch-replace','switch-page','switch-edit']){
+        const v=await exercise(mode,side);
+        assert.deepEqual([v.p,v.sideClicks,v.reviewClicks,v.finalClicks,v.quantity,v.limit],[true,1,0,0,'',mode==='switch-edit'?'39':''],mode+' '+side+' '+JSON.stringify(v));
+      }
     }
     for(const mode of ['ready','split','disabled-until-fill'])for(const side of ['YES','NO']){
       const v=await exercise(mode,side);

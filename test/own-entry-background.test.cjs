@@ -59,8 +59,8 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
         listener(response,{id:'fixture',tab:{id:3},frameId:0,documentId:'history-doc',url:historyUrl},()=>{});
         return {acknowledged:true};
       }
-      if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',documentId:'doc-'+tab,sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
-      if(message.type==='capturePair')return {status:'captured',kind:tab===1?'event':'spot',documentId:'doc-'+tab,
+      if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',documentId:tab===1?binding.documentId:'doc-'+tab,sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
+      if(message.type==='capturePair')return {status:'captured',kind:tab===1?'event':'spot',documentId:tab===1?binding.documentId:'doc-'+tab,
         generation:message.generation,cycleId:message.cycleId,readAt:iso(now),sourceUrl:tab===1?sourceUrl:'https://robinhood.com/crypto/BTC',
         ...(tab===1?{observation}:{spot})};
       events.push(structuredClone(message));
@@ -149,10 +149,10 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     const authority=await call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
     const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
     assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
-  function moveTo(next){
+  function moveTo(next,documentId=binding.documentId){
     const rollover=observation.roundKey!==next.state.observation.roundKey;
     observation=structuredClone(next.state.observation);spot=structuredClone(next.state.spot);now=Date.parse(observation.observedAt);
-    sourceUrl=observation.sourceUrl;binding={...binding,roundKey:observation.roundKey,sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
+    sourceUrl=observation.sourceUrl;binding={...binding,documentId,roundKey:observation.roundKey,sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
     Object.assign(state,{observation,spot,observationBinding:structuredClone(next.state.observationBinding)});
     Object.assign(forecast,structuredClone(next.provider.lastForecast));provider.lastForecast=forecast;
     provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);if(rollover)provider.analysisSession.elapsedWindows++;
@@ -195,6 +195,32 @@ test('Manual can prepare NO in the next cycle after a confirmed YES fill without
   assert.equal(typeof await f.prepare({side:'NO'}),'string');
   assert.equal(f.clicks(),1);
   assert.deepEqual(f.state.appOwnedEntryJournal,previous);
+});
+
+for(const side of ['YES','NO'])test('Manual binds '+side+' to the replacement event document after a fill',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  const rate=s=>Object.assign(f.provider.lastForecast,{modelAction:s,probabilityYes:s==='YES'?.9:.1});
+  const first=side==='YES'?'NO':'YES';
+  rate(first);await f.capture();await f.ready();
+  const {deadline}=await f.call({type:'WORKFLOW_STATUS'});
+  async function buy(s){
+    const reviewId=await f.prepare({side:s});
+    const commit={type:'privateTicket',event:'COMMIT',reviewId};
+    assert.equal((await f.call(commit)).order.kind,'FILLED');
+    await f.call(commit);
+  }
+  await buy(first);
+  assert.equal(f.clicks(),1);
+  const prior=f.state.observation;
+  f.moveTo(fixture({feed:true,marketAt:Date.parse(prior.window.end)+1000}),'next-doc');
+  rate(side);await f.capture();
+  const current=await f.call({type:'WORKFLOW_STATUS'});
+  assert.deepEqual([current.state,current.deadline,current.remainingCycles],['running',deadline,4]);
+  await buy(side);
+  assert.equal(f.clicks(),2);
+  const commits=f.events.filter(e=>e.event==='COMMIT');
+  assert.deepEqual(commits.map(e=>[e.ownPermit.side,e.ownPermit.binding.documentId,e.ownPermit.binding.roundKey]),
+    [[first,'doc-1',prior.roundKey],[side,'next-doc',f.state.observation.roundKey]]);
 });
 
 test('a prior Manual ratings hold survives a missing owned-order module on restart',async()=>{
