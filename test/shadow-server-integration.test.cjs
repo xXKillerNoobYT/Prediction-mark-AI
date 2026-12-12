@@ -255,15 +255,18 @@ test('trusted research freeze is next-quarter, append-only, idempotent and never
   assert.doesNotMatch(bytes,/PRIVATE|key-cost-study|Authorization|savedKey|privateFacts|actualTradeCosts/);
 });
 
-test('Stop during deferred cost-baseline capture makes the old Start stale and duplicate commands share one read',async t=>{
-  let release,reads=0;const f=await researchFixture(t,{usageFetchImpl:async()=>{reads++;if(reads===1)await new Promise(resolve=>{release=resolve;});
+test('Stop during deferred cost-baseline capture makes the old Start stale and duplicate commands share one read',{timeout:15000},async t=>{
+  const reading=Promise.withResolvers(),baseline=Promise.withResolvers();
+  t.after(()=>baseline.resolve());
+  let reads=0;const f=await researchFixture(t,{usageFetchImpl:async()=>{reads++;if(reads===1){reading.resolve();await baseline.promise;}
     return new Response(JSON.stringify({data:{usage:1}}));}});
   await f.post('/provider/key',{key:'synthetic-http-cost-key',commandId:1});
-  const starting=f.post('/provider/control',{action:'start',newSession:true,commandId:2});while(!release)await new Promise(setImmediate);
+  const starting=f.post('/provider/control',{action:'start',newSession:true,commandId:2});
+  assert.equal(await Promise.race([reading.promise.then(()=>true),starting.then(()=>false)]),true,'Start returned before cost capture');
   const duplicate=f.post('/provider/control',{action:'start',newSession:true,commandId:2});
   await new Promise(setImmediate);assert.equal(reads,1);
   const stopped=await f.post('/provider/control',{action:'stop',commandId:3}).then(r=>r.json());assert.equal(stopped.running,false);
-  release();assert.equal((await starting.then(r=>r.json())).running,false);assert.equal((await duplicate.then(r=>r.json())).running,false);
+  baseline.resolve();assert.equal((await starting.then(r=>r.json())).running,false);assert.equal((await duplicate.then(r=>r.json())).running,false);
   assert.equal((await f.get('/provider/status').then(r=>r.json())).running,false);assert.equal(f.modelCalls(),0);
   assert.doesNotMatch(JSON.stringify(await f.get('/research').then(r=>r.json())),/synthetic-http-cost-key|key-cost-study|usageDollars/);
 });

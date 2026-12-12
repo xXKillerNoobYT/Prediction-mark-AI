@@ -178,7 +178,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function hasFeedProof(body){return Object.hasOwn(body,'manualPublicFeedResume')||Object.hasOwn(body,'currentMarketResume');}
   function validFeedStart(body,safety){
-    if(!hasFeedProof(body))return body.purpose==='ratings_only'||body.newSession!==true||!safety?.reasons?.includes('round_unverified');
+    // A cold Start can read the cost baseline before a pair exists. Only a
+    // recoverable missing-window incident could be acknowledged by this Start.
+    if(!hasFeedProof(body))return body.purpose==='ratings_only'||body.newSession!==true
+      ||safety?.resumeAvailable!==true||!safety.reasons?.includes('round_unverified');
     const manual=Object.hasOwn(body,'manualPublicFeedResume');
     if(manual&&(Object.hasOwn(body,'autoContinuation')||Object.hasOwn(body,'currentMarketResume')))return false;
     const proof=manual?body.manualPublicFeedResume:body.currentMarketResume;
