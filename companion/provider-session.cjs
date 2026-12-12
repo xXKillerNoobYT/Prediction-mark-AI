@@ -5,6 +5,7 @@ const {requestForecast, forecastState, recommendation, fingerprint,ForecastFailu
 const {validateImage,freshResearchContext,IMAGE_TTL_MS} = require('./screenshot.cjs');
 const {buildEstimate} = require('../extension/estimate.js');
 const {inputExpiryMs,contractFingerprint,matchesPublicFeedResume,sanitizePromotionRefusal} = require('../extension/public-records.js');
+const {captureIdentity}=require('../extension/public-settlement-proof.js');
 const {createKeyCostStudy}=require('./key-cost-study.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
@@ -75,6 +76,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     } catch { savedKey = {supported:true,saved:false,reason:'restore_failed'}; }
   }
   let lastForecast = null;
+  let graceForecast = null;
   // Display history is never a fallback for the current action forecast.
   let lastSuccessfulForecast = null;
   let contextFailure=null;
@@ -139,7 +141,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   let imageReason = 'Screenshot fallback is off';
   let captureGrant = null;
 
-  function cancel() { generation++; controller?.abort(); image = null; captureGrant = null; }
+  function cancel() { generation++; graceForecast=null; controller?.abort(); image = null; captureGrant = null; }
   function clearFailure(){lastError=null;episodeFailures=0;}
   function failureState(){
     if(providerNotBefore&&now()>=providerNotBefore.until)providerNotBefore=null;
@@ -293,7 +295,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     else if(prior.exchangeContractId==null&&observed.exchangeContractId!=null)prior.exchangeContractId=observed.exchangeContractId;
     return 'rollover';
   }
-  function rememberManualMarket(packet,safety){
+  function reconcileManualMarket(packet,safety){
+    if(graceForecast&&safety?.ready&&!matchesGraceMarket(packet))graceForecast=null;
     if(!analysisIntent?.continuationMode||!running||safety?.ready!==true||!packet?.current?.liveUsable)return;
     const o=packet.current.observation,prior=analysisIntent.market;
     if(!ownsAnalysisTransport(safety)||safety.observerGeneration!==analysisIntent.generation||!o?.roundKey
@@ -409,10 +412,36 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     lastForecast=null;lastRequestedCapture=null;forecastRefreshPending=true;manualRatingsPause=null;state='running';waitUntil=null;
     return status();
   }
+  // Only the accepted live Manual result can cross a supervisor-owned acquisition gap.
+  // The display history cannot supply a result, and neither deadline is renewable.
+  function sameManualObserver(safety){
+    return requireLive&&running&&!busy&&!lastError&&!forecastRefreshPending&&!ratingsOnly()
+      &&analysisIntent?.continuationMode==='manual'&&analysisSession.phase==='active'
+      &&safety?.incidentId===null&&ownsAnalysisTransport(safety)&&safety.observerGeneration===analysisIntent.generation;
+  }
+  function matchesGraceMarket(packet){
+    const {forecast}=graceForecast.record,prior=forecast.inputObservation,o=packet?.current?.observation;
+    const capture=o?.acquisition;
+    if(!packet?.current?.liveUsable||capture?.status!=='paired'||capture.generation!==analysisIntent.generation
+      ||!(capture.cycleId>prior.acquisition.cycleId&&Date.parse(capture.capturedAt)>=graceForecast.since)
+      ||o.exchangeContractId!==prior.exchangeContractId||packet.evidenceAvailability?.archiveStatus==='unavailable')return false;
+    const binding={roundKey:forecast.roundKey,sourceUrl:prior.sourceUrl,contractFingerprint:forecast.contractFingerprint};
+    const original=captureIdentity(prior,binding,Date.parse(forecast.inputAsOf));
+    const current=captureIdentity(o,binding,now());
+    return !!original&&!!current&&original.eventId===current.eventId&&original.instrumentId===current.instrumentId
+      &&original.symbol===current.symbol;
+  }
   function enforceSafety() {
     reconcileSession(null);
     let safety;try{safety=getSafety();}catch{safety={state:'paused',ready:false,resumeAvailable:false,reasons:['safety_unavailable']};}
     checkManualPause(safety);
+    const gap=safety?.state==='syncing'&&safety.ready===false&&safety.acquisitionGrace===true&&safety.boundaryGrace===false;
+    const at=now();
+    if(graceForecast){
+      const sameGap=gap&&Date.parse(safety.recoveryDeadline)===graceForecast.deadline;
+      const recovered=safety?.ready===true&&safety.state==='healthy'&&!safety.acquisitionGrace&&!safety.boundaryGrace;
+      if(!sameManualObserver(safety)||(!sameGap&&!recovered)||at<graceForecast.since||at>=graceForecast.until)graceForecast=null;
+    }
     if(ratingsOnly()){
       const current=ratingsDataState(safety);
       if(current==='ready'){
@@ -440,8 +469,15 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     }
     if(!safety||safety.ready){lastSafetyBlock=null;failureState();return safety;}
     retainManualPause(safety);
+    let pending=graceForecast;
+    if(gap&&lastForecast&&sameManualObserver(safety)&&lastForecast.generation===generation&&lastForecast.commandId===lastCommand
+      &&!lastForecast.forecast.researchOnly&&lastForecast.forecast.inputObservation.acquisition?.generation===analysisIntent.generation){
+      const deadline=Date.parse(safety.recoveryDeadline),until=Math.min(deadline,Date.parse(lastForecast.forecast.expiresAt));
+      if(at<until&&deadline<=at+5000)pending={record:lastForecast,since:at,deadline,until};
+    }
     const block=JSON.stringify([safety.state,safety.incidentId,safety.reasons]);
     if(block!==lastSafetyBlock&&(running||lastForecast||controller)){cancel();lastSafetyBlock=block;}
+    graceForecast=pending;
     lastForecast=null;
     if(running){
       if(safety.state==='syncing'&&(safety.boundaryGrace||safety.acquisitionGrace))state='waiting_for_current_data';
@@ -541,7 +577,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function command(body) {
     if (!Number.isSafeInteger(body.commandId) || body.commandId < 1) throw Error('invalid command');
     if (body.commandId <= lastCommand) return false;
-    lastCommand = body.commandId; return true;
+    graceForecast=null;lastCommand = body.commandId; return true;
   }
   function validKey(value) {
     return typeof value === 'string' && value.length >= 8 && value.length <= 512 && !/\s/.test(value);
@@ -649,7 +685,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     try { current = readContext(settings);contextFailure=null; } catch(error) { contextFailure=contextReason(error); }
     if(ratingsOnly() && safety?.ratingsOnlyReady===true && current?.current?.usable)bindRatingsObservation(current.current.observation);
     const sessionStatus = reconcileSession(current);
-    rememberManualMarket(current,safety);
+    reconcileManualMarket(current,safety);
     const screenshot = screenshotStatus(current);
     const active = state==='running'||state==='requesting';
     // The next capture can be pending while the previous recorded pair is still fresh enough for display.
@@ -701,11 +737,11 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     let packet;
     try{packet=readContext(settings);contextFailure=null;}
     catch(error){
-      contextFailure=contextReason(error);lastForecast=null;forecastRefreshPending=true;state='waiting_for_current_data';
+      contextFailure=contextReason(error);lastForecast=null;graceForecast=null;forecastRefreshPending=true;state='waiting_for_current_data';
       return {status:'context_unavailable',reason:contextFailure};
     }
     reconcileSession(packet);
-    rememberManualMarket(packet,safety);
+    reconcileManualMarket(packet,safety);
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
     if(waitUntil!==null){state='waiting_for_next_cycle';return {status:state};}
@@ -723,9 +759,14 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         state='waiting_for_current_data';
         return {status:'not_due',reason:'round_changed',retryAt:new Date(nextDue).toISOString()};
       }
-      if(state==='waiting_for_current_data' && packet.current?.usable)state='running';
+      if(graceForecast&&sameManualObserver(safety)&&ratingsPublishReady(packet)&&now()<graceForecast.until){
+        lastForecast={...graceForecast.record,generation};
+        graceForecast=null;
+      }
+      if(!graceForecast&&state==='waiting_for_current_data' && packet.current?.usable)state='running';
       return {status:'not_due'};
     }
+    graceForecast=null;
     const observation = packet.current.observation;
     const attachedImage = currentImage(packet);
     const researchOnly = !packet.current.usable && !!attachedImage && eligibleImageContext(packet);
@@ -737,7 +778,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       packet.screenshot = {...imageStatus,metadata:{...attachedImage.metadata},
         scope:'About / settlement terms only; not chart, current price, or executable quotes',researchOnly};
     }
-    const token = generation;
+    const token = generation,commandId=lastCommand;
     const signature = fingerprint(packet);
     const contractSignature=contractFingerprint(observation);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
@@ -789,7 +830,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         || contractFingerprint(latest.current.observation)!==contractSignature){
         discarded++;return {status:'discarded'};
       }
-      clearFailure();lastForecast = {...record, result}; state = 'running';forecastRefreshPending=false;
+      clearFailure();lastForecast = {...record, result,generation:token,commandId}; state = 'running';forecastRefreshPending=false;
       lastSuccessfulForecast = structuredClone(forecast);
       try{onAcceptedForecast(simulationState());}catch{}
       if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }

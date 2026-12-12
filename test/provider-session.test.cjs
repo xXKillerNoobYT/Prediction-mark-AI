@@ -848,6 +848,98 @@ test('an oversized mandatory context fails closed without a provider request',as
   assert.equal(s.status().state,'waiting_for_current_data');assert.equal(s.status().lastForecast,null);assert.equal(calls,0);s.stop();
 });
 
+async function liveManualGap({mode='manual',age=0,after=5000}={}){
+  const history=createHistory(),connection={connected:true,generation:'same',instanceId:'worker'};
+  let now=BASE,market=continuityMarket(now-age,0,true),cycle=1,calls=0,appends=0,accepted=0;
+  const supervisor=require('../companion/safety-supervisor.cjs').createSafetySupervisor({now:()=>now});
+  const gates={request:true,publish:true};
+  const provider=createProviderSession({requireLive:true,now:()=>now,
+    getContext:settings=>history.packet(market.observation,market.spot,now,settings),
+    getSafety:()=>supervisor.observe({connection,executionUncertain:gates.incident===true,
+      snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),
+    requestReady:p=>gates.request&&p.current.liveUsable&&p.current.observation.acquisition.cycleId===cycle,
+    ratingsPublishReady:p=>gates.publish&&p.current.liveUsable,
+    appendForecast:()=>{appends++;},onAcceptedForecast:()=>{accepted++;},
+    fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
+  provider.configure({key:'synthetic-offline-key',commandId:1});
+  provider.updateSettings({...provider.status().settings,roundLimit:5,intervalSeconds:30});
+  provider.control({action:'start',newSession:true,commandId:2,[mode+'Continuation']:true});
+  assert.equal((await provider.tick()).status,'forecast_recorded');
+  const original=structuredClone(provider.status().lastForecast);
+  function gap(offset){
+    now=BASE+offset;
+    market.observation.observedAt=market.spot.observedAt=new Date(now).toISOString();
+    provider.reconcileContext();
+    const blocked=provider.status();
+    assert.equal(blocked.safety.acquisitionGrace,true);
+    assert.deepEqual(blocked.safety.reasons.sort(),['capture_unpaired','quotes_stale','source_unverified']);
+    assert.equal(blocked.lastForecast,null);assert.equal(blocked.estimate,null);assert.equal(blocked.recommendation,null);
+    assert.equal(blocked.estimateValidity.forecastCurrent,false);assert.equal(provider.simulationState().forecast,null);
+    assert.deepEqual(blocked.lastSuccessfulForecast,original);
+  }
+  function pair(offset,change){
+    now=BASE+offset;market=continuityMarket(now,0,true);
+    market.observation.acquisition.cycleId=++cycle;
+    change?.(market.observation);
+  }
+  gap(after);
+  return {provider,original,gap,pair,connection,gates,counts:()=>[calls,appends,accepted]};
+}
+
+test('live Manual acquisition grace restores only the same unexpired forecast on a fresh verified pair',async()=>{
+  const {provider,original,gap,pair,gates,counts}=await liveManualGap();
+  try{
+    assert.equal((await provider.tick()).status,'waiting_for_current_data');
+    pair(6000);assert.equal(provider.status().lastForecast,null);
+    gates.request=false;assert.equal((await provider.tick()).status,'waiting_for_current_data');
+    assert.equal(provider.status().lastForecast,null);
+    gates.request=true;gates.publish=false;assert.equal((await provider.tick()).status,'not_due');
+    assert.equal(provider.status().state,'waiting_for_current_data');assert.equal(provider.status().lastForecast,null);
+    gates.publish=true;pair(7000);assert.equal((await provider.tick()).status,'not_due');
+    assert.deepEqual(provider.status().lastForecast,original);assert.equal(provider.status().estimateValidity.forecastCurrent,true);
+    gap(12000);pair(13000);assert.equal((await provider.tick()).status,'not_due');
+    assert.deepEqual(provider.simulationState().forecast,original);
+    pair(29999);assert.equal((await provider.tick()).status,'not_due');
+    assert.deepEqual(provider.status().lastForecast,original);assert.deepEqual(counts(),[1,1,1]);
+    pair(30000);assert.equal(provider.status().estimateValidity.forecastCurrent,false);
+    assert.equal((await provider.tick()).status,'forecast_recorded');assert.deepEqual(counts(),[2,2,2]);
+  }finally{provider.stop();}
+});
+
+test('live Manual acquisition grace discards interrupted, unverified, expired and non-Manual results',async t=>{
+  const cases=[
+    ['Stop',{},f=>f.provider.stop()],
+    ['new command',{},f=>f.provider.control({action:'start',commandId:3})],
+    ['incident',{},f=>{f.gates.incident=true;f.provider.reconcileContext();f.gates.incident=false;}],
+    ['generation',{},f=>{f.connection.generation='new';f.provider.reconcileContext();f.connection.generation='same';}],
+    ['observer',{},f=>{f.connection.instanceId='new';f.provider.reconcileContext();f.connection.instanceId='worker';}],
+    ['changed contract',{},null,o=>{
+      o.exchangeContractId='33333333-3333-4333-8333-333333333333';
+      for(const p of o.pairs)p.quoteEvidence.instrumentId=o.exchangeContractId;
+    }],
+    ['changed exchange event',{},null,o=>{for(const p of o.pairs)p.quoteEvidence.eventId='33333333-3333-4333-8333-333333333333';}],
+    ['changed symbol seen only at status',{},f=>{
+      f.pair(5500,o=>{for(const p of o.pairs)p.quoteEvidence.symbol='KXBTC15M-OTHER';});
+      assert.equal(f.provider.status().lastForecast,null);
+    }],
+    ['missing exchange evidence',{},null,o=>{for(const p of o.pairs)delete p.quoteEvidence;}],
+    ['replayed acquisition',{},null,o=>{o.acquisition.cycleId=1;}],
+    ['expired original input',{age:2000,after:27000}],
+    ['grace deadline',{recovery:10000}],
+    ['Auto',{mode:'auto'}]
+  ];
+  for(const [name,options,interrupt,change] of cases)await t.test(name,async()=>{
+    const f=await liveManualGap(options),recovery=options.recovery??(options.after??5000)+1000;
+    try{
+      interrupt?.(f);f.pair(recovery,change);await f.provider.tick();
+      assert.equal(f.provider.status().lastForecast,null);
+      f.pair(recovery+500);await f.provider.tick();
+      assert.equal(f.provider.status().lastForecast,null);assert.equal(f.provider.status().recommendation,null);
+      assert.deepEqual(f.counts(),[1,1,1]);
+    }finally{f.provider.stop();}
+  });
+});
+
 test('acquisition recovery clears the forecast, makes no paid calls, resumes fresh and respects Stop',async()=>{
   const f=fixture();let calls=0,safety={state:'healthy',ready:true,resumeAvailable:true};
   const s=createProviderSession({getContext:f.getContext,now:f.now,getSafety:()=>safety,appendForecast:()=>{},

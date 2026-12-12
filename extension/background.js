@@ -1553,7 +1553,7 @@ chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect'
 if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
 connectObserver();
 
-const receiptDiagnostics=new Set(['review_still_visible','review_gone','receipt_id_unverified','receipt_fields_unverified']);
+const receiptDiagnostics=new Set(['review_still_visible','review_quantity_error','review_gone','receipt_id_unverified','receipt_fields_unverified']);
 const pauseDeadline=Symbol('pause deadline');
 let lastTicketMutation=0;
 const readUnavailable=()=>({status:{kind:'UNKNOWN',reason:'private_read_unavailable'}});
