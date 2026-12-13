@@ -888,6 +888,14 @@ test('Auto carries the original charged run across a verified successor without 
     const f=fixture({feed:true,realWorkflow:true,transportLost:true,pauseOrder,continueManual:async(control,provider)=>{
       assert.equal(control.autoContinuation,true,scenario);
       assert.equal(control.priorOrderStart.priorOrderMarkets[0].roundKey,oldMarket.roundKey,scenario);
+      if(scenario==='panel incident'){
+        const before=f.events.filter(message=>message.event==='PAUSE').length;
+        const reply=await f.call({type:'privateTicket',event:'PAUSE',origin:'execution_incident',
+          expiresAt:Date.parse(oldMarket.end)+3000,pausedRoundKey:oldMarket.roundKey,pausedDeadline:started.deadline},
+          {id:'fixture',url:'chrome-extension://fixture/popup.html'});
+        assert.equal(f.events.filter(message=>message.event==='PAUSE').length,before);
+        assert.equal(reply.status.reason,'pending_next_cycle');
+      }
       if(scenario==='late disarm'){await f.call({type:'AUTO_DISARM'});disarmed=true;}
       const safety={state:'healthy',ready:true,incidentId:null,observerGeneration:'fixture',observerInstanceId:'owned-worker'};
       const resumed={...provider,running:true,purpose:null,safety,autoEntryContinuation:control.successor};

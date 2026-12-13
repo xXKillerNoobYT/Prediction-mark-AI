@@ -52,6 +52,7 @@ let workingBudgetSavePending=false,automaticArmPending=0;
 let entryEvidenceRun=null;
 let manualContinuationRun=null;
 let autoContinuationRun=null;
+let confirmedAutoPause=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
 const ratingsFenceKey='manualRatingsOrderHold';
 let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
@@ -72,7 +73,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     }
     return value??null;
   },async write(value){await chrome.storage.local.set({[ownStoreKey]:value,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',ledgerId:value.ledger.ledgerId,profileScope:value.ledger.accountScope}});}}});
-function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
+function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   const heldRun=manualContinuationRun||autoContinuationRun||autoSession?.ownedRolloverHold?.()?.runId;
@@ -708,6 +709,9 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   if(!current()||(await chrome.storage.local.get(ratingsFenceKey))[ratingsFenceKey]!==true||!current())return false;
   let contained=false;
   if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;},autoHold).catch(()=>false)!==true||!current())return false;
+  // While admission is pending the worker already has a native pause on this successor.
+  // A second panel reporting the original incident must not invalidate that proof.
+  if(autoHold&&contained)confirmedAutoPause={hold:autoHold,current};
   const after=await successorProof();
   if(!after||await readHeldRun(after)!==heldRun||!current())return false;
   if(!contained)return manual;
@@ -1980,12 +1984,16 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     }
     if(message.event!=='READ'){
       revokeSettlementAuthority();
-      // A panel observing the same incident must still pause the ticket. Only the worker can hold a rollover.
+      // Only the worker can hold a rollover. Coalesce a panel notification only while
+      // the exact worker pause is still confirmed and no order can be in flight.
       const hold=message.event==='PAUSE'&&message.origin==='execution_incident'&&autoSession?.ownedRolloverHold?.();
       const run=hold&&workflow?.status(),at=Date.now();
       const sameIncident=hold&&run?.mode==='auto'&&run.stopPending===false&&(run.state==='running'||run.recoveryPending)
         &&hold.roundKey===message.pausedRoundKey&&run.deadline===message.pausedDeadline
         &&Number.isSafeInteger(message.expiresAt)&&at<message.expiresAt&&message.expiresAt<=at+2000;
+      if(sameIncident&&confirmedAutoPause?.hold===hold&&confirmedAutoPause.current()){
+        reply({status:{kind:'PAUSED',reason:'pending_next_cycle'}});return false;
+      }
       if(!sameIncident)autoSession?.disarm('manual_action');
     }
     Promise.resolve().then(()=>requestPrivate(message,true)).then(reply);return true;
