@@ -644,9 +644,10 @@ test('Manual rollover reads the same open ledger before enabling entry with an e
   }
 });
 
-for(const scenario of ['late fill','three binding misses','expired DISPATCHED','expired RESERVED','unexpired DISPATCHED'])
+for(const scenario of ['late fill','three binding misses','late fill with three binding misses',
+  'expired DISPATCHED','expired RESERVED','unexpired DISPATCHED','paused market DISPATCHED'])
 test('Manual NO rollover preserves the same run after '+scenario,async()=>{
-  const late=scenario==='late fill',pauseOrder={kind:'PAUSED',reason:'user_pause'};
+  const late=scenario.startsWith('late fill'),pauseOrder={kind:'PAUSED',reason:'user_pause'};
   const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
   const f=fixture({feed:true,realWorkflow:true,lostReply:!late,nativeStatus:'ACKNOWLEDGED',pauseOrder,
     continueManual(control,provider){
@@ -681,6 +682,10 @@ test('Manual NO rollover preserves the same run after '+scenario,async()=>{
     assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'FILLED');
   }
   const {ledger,contexts}=f.state.appOwnedEntryJournal,run=ledger.runs[0];
+  if(scenario==='paused market DISPATCHED'){
+    ledger.attempts[0].state='DISPATCHED';
+    assert.equal(OwnOrders.validate(ledger),true);
+  }
   if(scenario.includes('expired')){
     const older=(await pastUnknown(T-900000,'YES')).initialState.appOwnedEntryJournal;
     const row=older.ledger.attempts[0],context=older.contexts[0];
@@ -699,7 +704,7 @@ test('Manual NO rollover preserves the same run after '+scenario,async()=>{
     safety.ratingsOnlyMarket=ratingsMarket(f);
   };
   const commands=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body));
-  if(scenario==='three binding misses'){
+  if(scenario.endsWith('three binding misses')){
     const pauses=f.events.filter(e=>e.event==='PAUSE').length;
     for(const offset of [6000,7500,9000]){
       move(offset);f.state.observationBinding.collectorCommandId++;
@@ -709,7 +714,7 @@ test('Manual NO rollover preserves the same run after '+scenario,async()=>{
   }
   move(22000);
   const resumed=await status();
-  if(scenario==='unexpired DISPATCHED'){
+  if(scenario==='unexpired DISPATCHED'||scenario==='paused market DISPATCHED'){
     assert.equal(resumed.state,'paused');assert.equal(resumed.reason,'pending_next_cycle');
     assert.deepEqual(commands().map(c=>c.action),['start']);
   }else{

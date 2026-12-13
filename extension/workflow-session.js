@@ -327,6 +327,10 @@
       let prepared;
       try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold,provider.safety.priorExecutionWindowStart);}
       catch{return null;}
+      if(prepared==='awaiting_market'){
+        if(mode==='manual')scope.attempts--;
+        return null;
+      }
       if(!prepared||autoHold&&prepared===true||!valid())return null;
       const entry=prepared!==true?prepared:null;
       let resumed;
