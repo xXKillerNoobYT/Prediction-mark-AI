@@ -46,7 +46,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
        const status=typeof nativeStatus==='function'?nativeStatus(clicks):nativeStatus;
        const brokerOrderId=offset?'own-broker-next':'own-broker-'+clicks;
        return {clicked:true,receipt:{brokerOrderId,status,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
-         filledQuantity:status==='FILLED'?r.quantity:0,remainingQuantity:status==='PENDING'?r.quantity:0,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
+          filledQuantity:status==='FILLED'?r.quantity:0,remainingQuantity:['ACKNOWLEDGED','PENDING'].includes(status)?r.quantity:0,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
   const controller=Controller.create({adapter,readExecutionBook:()=>book,now:()=>now});
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
@@ -642,6 +642,88 @@ test('Manual rollover reads the same open ledger before enabling entry with an e
     assert.deepEqual(f.state.appOwnedEntryJournal.contexts,savedJournal.contexts,scenario);
     assert.equal(f.clicks(),0,scenario);
   }
+});
+
+for(const scenario of ['late fill','three binding misses','expired DISPATCHED','expired RESERVED','unexpired DISPATCHED'])
+test('Manual NO rollover preserves the same run after '+scenario,async()=>{
+  const late=scenario==='late fill',pauseOrder={kind:'PAUSED',reason:'user_pause'};
+  const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
+  const f=fixture({feed:true,realWorkflow:true,lostReply:!late,nativeStatus:'ACKNOWLEDGED',pauseOrder,
+    continueManual(control,provider){
+      if(!control.priorOrderStart)return Object.assign(provider,{running:true,purpose:'ratings_only'});
+      delete provider.manualRatingsPause;
+      Object.assign(provider,{running:true,purpose:null,safety:{...worker,state:'healthy',ready:true,incidentId:null}});
+      return {...provider,manualEntryContinuation:control.successor};
+    }});
+  Object.assign(f.provider.safety,worker);
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(start.state,'running');
+  Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  const reviewId=await f.prepare({side:'NO'});
+  const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(reply.order.kind,'UNKNOWN');
+  const old=f.state.observation,end=Date.parse(old.window.end),status=()=>f.call({type:'WORKFLOW_STATUS'});
+  const safety={...worker,state:'paused',ready:false,incidentId:'held',priorExecutionWindowStart:old.window.start,
+    reasons:['execution_uncertain'],ratingsOnlyReady:true,ratingsOnlyMarket:ratingsMarket(f)};
+  Object.assign(f.provider,{running:false,safety,manualRatingsPause:{...worker,ratingsIncidentId:'held',roundKey:old.roundKey,
+    windowStart:old.window.start,windowEnd:old.window.end,anchorStart:old.window.start,deadline:start.deadline,limit:5}});
+  assert.equal((await status()).reason,'pending_next_cycle');
+  if(late){
+    const a=f.state.appOwnedEntryJournal.ledger.attempts[0];
+    assert.equal(reply.executionBook.receiptEvidence,'known_reference');
+    f.advance(50);
+    f.readReceipt({brokerOrderId:a.brokerOrderId,status:'FILLED',side:'NO',quantity:a.quantity,limitCents:a.limitCents,
+      filledQuantity:a.quantity,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+50});
+    assert.equal((await f.call({type:'privateTicket',event:'READ'})).order.kind,'FILLED');
+    f.readReceipt(null);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'FILLED');
+  }
+  const {ledger,contexts}=f.state.appOwnedEntryJournal,run=ledger.runs[0];
+  if(scenario.includes('expired')){
+    const older=(await pastUnknown(T-900000,'YES')).initialState.appOwnedEntryJournal;
+    const row=older.ledger.attempts[0],context=older.contexts[0];
+    ledger.createdAt=run.openedAt=older.ledger.createdAt;
+    row.runId=run.runId;row.accountScope=context.attempt.accountScope=ledger.accountScope;
+    row.state=scenario.endsWith('RESERVED')?'RESERVED':'DISPATCHED';
+    if(scenario==='unexpired DISPATCHED')context.attempt.expiresAt=end+26000;
+    ledger.attempts.unshift(row);contexts.unshift(context);
+    assert.equal(OwnOrders.validate(ledger),true);
+  }
+  const original=structuredClone(f.state.appOwnedEntryJournal);
+  assert.equal(f.controller.status().kind,'UNKNOWN');
+  Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:f.controller.status().review});
+  const move=offset=>{
+    f.moveTo(fixture({feed:true,marketAt:end+offset}));
+    safety.ratingsOnlyMarket=ratingsMarket(f);
+  };
+  const commands=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body));
+  if(scenario==='three binding misses'){
+    const pauses=f.events.filter(e=>e.event==='PAUSE').length;
+    for(const offset of [6000,7500,9000]){
+      move(offset);f.state.observationBinding.collectorCommandId++;
+      assert.equal((await status()).reason,'pending_next_cycle');
+    }
+    assert.equal(f.events.filter(e=>e.event==='PAUSE').length,pauses);
+  }
+  move(22000);
+  const resumed=await status();
+  if(scenario==='unexpired DISPATCHED'){
+    assert.equal(resumed.state,'paused');assert.equal(resumed.reason,'pending_next_cycle');
+    assert.deepEqual(commands().map(c=>c.action),['start']);
+  }else{
+    assert.equal(resumed.state,'running');assert.equal(resumed.purpose,undefined);
+    assert.equal(resumed.deadline,start.deadline);assert.equal(resumed.remainingCycles,4);
+    assert.deepEqual(commands().map(c=>c.action),['start','continue_manual_ratings']);
+    assert.deepEqual(commands()[1].priorOrderStart.priorOrderMarkets,[{roundKey:old.roundKey,...old.window}]);
+    const read=await f.call({type:'privateTicket',event:'READ'});
+    assert.equal(read.executionBook.activeRun.runId,run.runId);
+    assert.equal(typeof await f.prepare({side:'YES'}),'string');
+    assert.equal(f.controller.status().review.side,'YES');
+  }
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);
+  assert.equal(f.clicks(),1);assert.equal(f.events.filter(e=>e.event==='COMMIT').length,1);
 });
 
 test('Auto keeps its countdown when feed recovery interrupts an unsent COMMIT',async()=>{
