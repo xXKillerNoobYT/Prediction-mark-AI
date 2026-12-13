@@ -328,7 +328,9 @@
       try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold,provider.safety.priorExecutionWindowStart);}
       catch{return null;}
       if(prepared==='awaiting_market'){
-        if(mode==='manual')scope.attempts--;
+        // Neither mode spent a native attempt while the successor page was still binding.
+        // Keep lastAttemptAt and the original rollover deadline.
+        scope.attempts--;
         return null;
       }
       if(!prepared||autoHold&&prepared===true||!valid())return null;

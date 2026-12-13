@@ -52,6 +52,7 @@ let workingBudgetSavePending=false,automaticArmPending=0;
 let entryEvidenceRun=null;
 let manualContinuationRun=null;
 let autoContinuationRun=null;
+let confirmedAutoPause=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
 const ratingsFenceKey='manualRatingsOrderHold';
 let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
@@ -72,7 +73,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     }
     return value??null;
   },async write(value){await chrome.storage.local.set({[ownStoreKey]:value,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',ledgerId:value.ledger.ledgerId,profileScope:value.ledger.accountScope}});}}});
-function revokeOwnExecution(){ownEpoch++;ownExecution?.revoke();}
+function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   const heldRun=manualContinuationRun||autoContinuationRun||autoSession?.ownedRolloverHold?.()?.runId;
@@ -688,11 +689,11 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   await ratingsFenceBoot;
   const before=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(before);
   if(!quiet())return false;
-  if(manual&&!market)return 'awaiting_market';
+  if(!market)return 'awaiting_market';
   if(!matches(market))return false;
   const bindingVersion=collectorBindingVersion,nav=tabNavigationVersions.get(before.eventTabId);
   const current=()=>quiet()&&collectorBindingVersion===bindingVersion&&tabNavigationVersions.get(before.eventTabId)===nav;
-  const readHeldRun=proof=>manual?ownExecution.heldManualRunForMarket(pause,proof):ownExecution.heldAutoRunForMarket(autoHold);
+  const readHeldRun=proof=>manual?ownExecution.heldManualRunForMarket(pause,proof):ownExecution.heldAutoRunForMarket(autoHold,proof);
   const heldRun=await readHeldRun(market);
   if(!heldRun||autoHold&&heldRun!==autoHold.runId||!current())return false;
   const successorProof=async()=>{
@@ -708,13 +709,16 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   if(!current()||(await chrome.storage.local.get(ratingsFenceKey))[ratingsFenceKey]!==true||!current())return false;
   let contained=false;
   if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;},autoHold).catch(()=>false)!==true||!current())return false;
+  // While admission is pending the worker already has a native pause on this successor.
+  // A second panel reporting the original incident must not invalidate that proof.
+  if(autoHold&&contained)confirmedAutoPause={hold:autoHold,current};
   const after=await successorProof();
   if(!after||await readHeldRun(after)!==heldRun||!current())return false;
   if(!contained)return manual;
 
   const epoch=ownEpoch;
   const scopedForRun=book=>book.state==='ready'&&book.priorIdentityConflict!==true&&book.activeRun?.runId===heldRun&&book.activeRun.mode===mode
-    &&(book.priorMarketSubmissionHeld===true||manual&&book.historicalAccounting===true)&&book.currentRound?.initialBuyBlockedReason===null
+    &&(book.priorMarketSubmissionHeld===true||book.historicalAccounting===true)&&book.currentRound?.initialBuyBlockedReason===null
     &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
   const book=await ownExecution.readBook(after.binding,{...after,mode});
   if(!current()||epoch!==ownEpoch)return false;
@@ -1570,10 +1574,14 @@ async function ownedAutoRolloverProof(record,reply){
     const proof=entryMarketProof(state);
     return current()&&proof&&state.eventTabId===record.tabId&&state.collectorCommandId===record.collectorCommandId
       &&proof.binding.roundKey===hold.roundKey&&proof.binding.contractFingerprint===record.ownReview.binding.contractFingerprint
-      &&proof.observation.window.start===hold.windowStart&&proof.observation.window.end===hold.windowEnd;
+      &&proof.observation.window.start===hold.windowStart&&proof.observation.window.end===hold.windowEnd?proof:null;
   };
-  if(!current()||!matching(await chrome.storage.local.get(entryMarketKeys)))return null;
-  if(await ownExecution.heldAutoRunForMarket(hold)!==hold.runId||!matching(await chrome.storage.local.get(entryMarketKeys)))return null;
+  if(!current())return null;
+  const market=matching(await chrome.storage.local.get(entryMarketKeys));
+  if(!market||await ownExecution.heldAutoRunForMarket(hold,market)!==hold.runId)return null;
+  const after=matching(await chrome.storage.local.get(entryMarketKeys));
+  if(!after||after.observation.acquisition.generation!==market.observation.acquisition.generation
+    ||!samePublicContract(market.identity,after.identity))return null;
   return hold;
 }
 function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,registerCommitAbort){
@@ -1974,7 +1982,20 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       const age=Date.now()-automaticReadAt;
       reply(age>=0&&age<5000&&automaticRead?.privateReply?automaticRead.privateReply:{status:{kind:'PAUSED',reason:'automatic_read_pending'}});return false;
     }
-    if(message.event!=='READ'){revokeSettlementAuthority();autoSession?.disarm('manual_action');}
+    if(message.event!=='READ'){
+      revokeSettlementAuthority();
+      // Only the worker can hold a rollover. Coalesce a panel notification only while
+      // the exact worker pause is still confirmed and no order can be in flight.
+      const hold=message.event==='PAUSE'&&message.origin==='execution_incident'&&autoSession?.ownedRolloverHold?.();
+      const run=hold&&workflow?.status(),at=Date.now();
+      const sameIncident=hold&&run?.mode==='auto'&&run.stopPending===false&&(run.state==='running'||run.recoveryPending)
+        &&hold.roundKey===message.pausedRoundKey&&run.deadline===message.pausedDeadline
+        &&Number.isSafeInteger(message.expiresAt)&&at<message.expiresAt&&message.expiresAt<=at+2000;
+      if(sameIncident&&confirmedAutoPause?.hold===hold&&confirmedAutoPause.current()){
+        reply({status:{kind:'PAUSED',reason:'pending_next_cycle'}});return false;
+      }
+      if(!sameIncident)autoSession?.disarm('manual_action');
+    }
     Promise.resolve().then(()=>requestPrivate(message,true)).then(reply);return true;
   }
   if (sender.id === chrome.runtime.id && ['sidepanel.html','popup.html','settings.html']

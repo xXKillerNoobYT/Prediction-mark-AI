@@ -3102,6 +3102,33 @@ test('only actual uncertain submission reports an execution incident; unreadable
 });
 
 
+for(const panel of [true,false])test((panel?'side panel':'popup')+' identifies only a matching execution incident PAUSE',async()=>{
+  const fixture=candidateFixture('YES'),roundKey=PublicRecords.sanitizeObservation(fixture.state.observation).roundKey;
+  const deadline=new Date(fixture.now+1800000).toISOString();
+  const f=await harness({...fixture,panel,proposals:true,workflowStatus:{state:'running',mode:'auto',deadline,cycleLimit:5,remainingCycles:3}});
+  const pauses=()=>f.panelMessages.filter(message=>message.type==='privateTicket'&&message.event==='PAUSE');
+  const incident=async id=>{
+    f.updateProvider({running:false,safety:{state:'paused',incidentId:id,reasons:['execution_uncertain']},
+      manualRatingsPause:{ratingsIncidentId:'incident',roundKey,deadline}});
+    if(panel)f.render();else await f.setStorage({logStatus:'recording'});
+    await f.flush();
+  };
+  await incident('incident');
+  assert.equal(pauses().length,1);
+  assert.equal(pauses()[0].origin,'execution_incident');
+  assert.equal(pauses()[0].pausedRoundKey,roundKey);
+  assert.equal(pauses()[0].pausedDeadline,deadline);
+  f.render();await f.flush();
+  assert.equal(pauses().length,1);
+  await f.click('pauseLiveSync');
+  assert.equal(pauses().length,2);
+  assert.equal(pauses()[1].origin,undefined);
+  await incident('other');
+  assert.equal(pauses().length,3);
+  assert.equal(pauses()[2].origin,undefined);
+  assert.equal(f.panelMessages.some(message=>message.event==='COMMIT'),false);
+});
+
 test('a newly latched safety incident revokes a pending card preparation without submitting',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),prepareGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,prepareGate});

@@ -147,7 +147,11 @@ if (globalThis.chrome?.storage) {
     if(value?.safety?.state==='paused'&&value.safety.incidentId&&value.safety.incidentId!==providerStatus?.safety?.incidentId){
       privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'safety_incident'};
       if(!['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(manualStatus.kind))manualStatus={kind:'PAUSED',reason:'safety_incident'};
-      if(globalThis.Proposals)void privateRequest('PAUSE');
+      const pause=value.manualRatingsPause;
+      const executionIncident=pause?.ratingsIncidentId===value.safety.incidentId
+        &&Array.isArray(value.safety.reasons)&&value.safety.reasons.includes('execution_uncertain');
+      if(globalThis.Proposals)void privateRequest('PAUSE',undefined,executionIncident
+        ?{origin:'execution_incident',pausedRoundKey:pause.roundKey,pausedDeadline:pause.deadline}:{});
     }
     if(value?.analysisSession?.phase==='completed'&&providerStatus?.analysisSession?.phase!=='completed'&&globalThis.Proposals){
       privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'analysis_session_complete'};void privateRequest('PAUSE');
