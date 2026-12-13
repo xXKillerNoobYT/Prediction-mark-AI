@@ -402,4 +402,4 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   }
   return {observe,status,acknowledge,resume,recoverData,canClearExecutionIssue,scopePriorOrderStart,queued,updateDelivery,incidents:()=>clone(state.incidents)};
 }
-module.exports={assess,createSafetySupervisor,priorStartProofShape};
+module.exports={assess,createSafetySupervisor,priorStartProofShape,ownsTransport};
