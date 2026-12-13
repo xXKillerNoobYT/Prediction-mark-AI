@@ -266,26 +266,34 @@
         return updated;
       });
     }
-    function heldRunForMarket({roundKey,windowStart,windowEnd,attemptId,reviewFingerprint,ledgerId},mode,successor){
+    function heldRunForMarket({roundKey,windowStart,windowEnd,attemptId,reviewFingerprint,ledgerId,runId},mode,market){
       return enqueue(async()=>{
-        const value=await load(),{ledger,contexts}=value;
+        const value=await load(),{ledger,contexts}=value,at=now(),auto=mode==='auto';
         const run=ledger.runs.find(value=>value.closedAt===null);
-        if(run?.mode!==mode||mode==='auto'&&(!text(attemptId)||!text(reviewFingerprint)||ledgerId!==ledger.ledgerId))return null;
-        const history=mode==='manual'&&successor?.observation?.window?.start===windowEnd
-          ?core.entrySummary(ledger,successor.binding,scope(value,successor,mode),now()):null;
-        const olderExpired=order=>history?.historicalAttemptIds?.includes(order.attemptId)
+        if(run?.mode!==mode||auto&&(!market||!text(attemptId)||!text(reviewFingerprint)||ledgerId!==ledger.ledgerId||runId!==run.runId))return null;
+        const successor=market?.observation?.window?.start===windowEnd;
+        const history=auto||successor?core.entrySummary(ledger,market.binding,scope(value,market,mode),at):null;
+        const olderExpired=order=>(!auto||order.roundKey!==roundKey)&&history?.historicalAttemptIds?.includes(order.attemptId)
           &&contexts.some(context=>context.attempt.attemptId===order.attemptId&&Date.parse(context.marketWindow.end)<=Date.parse(windowStart));
         if(ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state)&&!olderExpired(order)))return null;
-        const held=ledger.attempts.some(order=>order.runId===run.runId&&order.roundKey===roundKey
-          &&(order.state==='UNKNOWN'||history?.priorReceiptAttemptIds?.includes(order.attemptId))
-          &&(mode==='manual'||order.attemptId===attemptId&&order.reviewFingerprint===reviewFingerprint)
+        const held=ledger.attempts.find(order=>order.runId===run.runId&&order.roundKey===roundKey
+          &&(order.state==='UNKNOWN'||successor&&history.priorReceiptAttemptIds?.includes(order.attemptId))
+          &&(!auto||order.attemptId===attemptId&&order.reviewFingerprint===reviewFingerprint)
           &&contexts.some(context=>context.attempt.attemptId===order.attemptId
             &&context.marketWindow.start===windowStart&&context.marketWindow.end===windowEnd));
-        return held?run.runId:null;
+        if(!held)return null;
+        if(auto){
+          // Creation needs the held contract. At rollover the exact attempt must qualify as prior evidence.
+          if(successor){
+            if(held.state==='UNKNOWN'&&!history.priorAttemptIds?.includes(attemptId))return null;
+          }else if(market.observation?.window?.start!==windowStart||market.observation.window.end!==windowEnd
+            ||history.blockedReason==='own_quarter_identity_changed'||!core.currentEntryMarket(held,market,at))return null;
+        }
+        return run.runId;
       }).catch(()=>null);
     }
     const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
-    const heldAutoRunForMarket=marker=>heldRunForMarket(marker,'auto');
+    const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
     return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,revoke};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;

@@ -373,6 +373,85 @@ async function oldUnknown(f,acknowledged=false){
   assert.equal(f.data().ledger.attempts[0].state,'UNKNOWN');return {old,permit};
 }
 
+function autoMarker({context,review},permit){
+  return {attemptId:permit.attemptId,ledgerId:permit.ledgerId,runId:context.runId,reviewFingerprint:review.fingerprint,
+    roundKey:context.binding.roundKey,windowStart:context.marketWindow.start,windowEnd:context.marketWindow.end};
+}
+
+for(const state of ['RESERVED','DISPATCHED'])test('Auto hold keeps an expired earlier '+state+' charged at creation and rollover',async()=>{
+  const f=fixture();await f.init({mode:'auto',cap:84});
+  const older=datedTicket(f,'older');
+  if(state==='RESERVED'){
+    f.controls.beforeWrite=(_,n)=>{if(n===3)f.store.revoke();};
+    await assert.rejects(f.store.reserveForCommit(older.review,older.context),/execution_revoked/);
+    delete f.controls.beforeWrite;
+  }else await f.store.reserveForCommit(older.review,older.context);
+  assert.equal(f.data().ledger.attempts[0].state,state);
+  f.advance(900000);
+  const held=datedTicket(f,'held'),market=held.context.entryMarket;
+  market.mode='auto';
+  const permit=await f.store.reserveForCommit(held.review,held.context);
+  assert.ok(f.store.claimPermit(permit));
+  await f.store.recordNativeOutcome(permit.attemptId,{kind:'missing'});
+  const marker=autoMarker(held,permit),before=f.data(),writes=f.writes.length;
+  assert.equal(await f.store.heldAutoRunForMarket(marker,market),'run1');
+  assert.equal((await f.store.readBook(market.binding,market)).reason,'own_submission_unresolved');
+  f.advance(900000);
+  const next=datedTicket(f,'next'),successor=next.context.entryMarket;
+  successor.mode='auto';
+  assert.equal(await f.store.heldAutoRunForMarket(marker,successor),'run1');
+  const book=await f.store.readBook(successor.binding,successor);
+  assert.equal(book.budget.reservedCents,84);assert.equal(book.budget.availableDeclaredCents,0);
+  await assert.rejects(f.store.reserveForCommit(next.review,next.context),/declared_cap_exceeded/);
+  assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
+
+  const unexpired=clone(before);unexpired.contexts[0].attempt.expiresAt=f.now()+1;f.setData(unexpired);
+  assert.equal(await f.store.heldAutoRunForMarket(marker,successor),null);
+  const concurrent=clone(before),row=concurrent.ledger.attempts[0],context=concurrent.contexts[0];
+  row.createdAt=row.updatedAt=context.attempt.createdAt=before.ledger.attempts[1].createdAt;
+  context.marketWindow=held.context.marketWindow;context.attempt.expiresAt=held.context.expiresAt;
+  f.setData(concurrent);
+  assert.equal(await f.store.heldAutoRunForMarket(marker,successor),null,'the held quarter is never an older exception');
+});
+
+test('Auto hold accepts a later correlated fill only at the immediate verified successor',async()=>{
+  const f=fixture();await f.init({mode:'auto'});
+  const {old,permit}=await oldUnknown(f,true),marker=autoMarker(old,permit),market=old.context.entryMarket;
+  assert.equal(await f.store.heldAutoRunForMarket(marker,market),'run1');
+  f.advance(1);
+  const late=f.packet(permit,'FILLED',1,0,2,{kind:'own_order_read'});
+  await f.store.recordNativeOutcome(permit.attemptId,late);
+  assert.equal(f.data().ledger.attempts[0].state,'FILLED');
+  assert.equal(await f.store.heldAutoRunForMarket(marker,market),null,'a known outcome cannot create a hold');
+  f.advance(900000);
+  const successor=datedTicket(f,'next').context.entryMarket,before=f.data();
+  assert.equal(await f.store.heldAutoRunForMarket(marker,successor),'run1');
+  const book=await f.store.readBook(successor.binding,{...successor,mode:'auto'});
+  assert.equal(book.budget.debitedCents,42);assert.equal(book.budget.availableDeclaredCents,158);
+  assert.equal(book.priorMarketSubmissionHeld,undefined);
+  assert.deepEqual(f.data(),before);assert.equal(f.store.claimPermit(permit),null);
+  f.advance(900000);
+  assert.equal(await f.store.heldAutoRunForMarket(marker,datedTicket(f,'skipped').context.entryMarket),null);
+});
+
+test('Auto hold rejects missing, stale, unrelated and stopped evidence for the exact unresolved attempt',async()=>{
+  const f=fixture();await f.init({mode:'auto'});
+  const {old,permit}=await oldUnknown(f),marker=autoMarker(old,permit),market=old.context.entryMarket;
+  assert.equal(await f.store.heldAutoRunForMarket(marker),null);
+  for(const key of Object.keys(marker))assert.equal(await f.store.heldAutoRunForMarket({...marker,[key]:'other'},market),null,key);
+  const mismatch=clone(market);mismatch.binding.contractFingerprint+='changed';
+  assert.equal(await f.store.heldAutoRunForMarket(marker,mismatch),null);
+  f.advance(5000);
+  assert.equal(await f.store.heldAutoRunForMarket(marker,market),null);
+  f.advance(900000);
+  const successor=datedTicket(f,'next').context.entryMarket;
+  assert.equal(await f.store.heldAutoRunForMarket(marker,successor),'run1');
+  for(const key of Object.keys(marker))assert.equal(await f.store.heldAutoRunForMarket({...marker,[key]:'other'},successor),null,key);
+  await f.store.stopRun({runId:'run1'});
+  assert.equal(await f.store.heldAutoRunForMarket(marker,successor),null);
+  assert.equal(Core.summarize(f.data().ledger).reservedCents,42);
+});
+
 test('PR52 dated About fingerprint survives upgrade exactly and only admits the verified later market',async()=>{
   const f=fixture({at:Date.parse('2026-11-29T00:59:00Z')});await f.init({cap:84});
   const old=datedTicket(f,'old','NO'),observation=old.context.entryMarket.observation;
