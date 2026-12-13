@@ -296,11 +296,13 @@
       if(!manualContinuation||ratingsOnly||mode==='auto'&&!autoHold||stopIntent||deadline===null||provider?.running!==false
         ||provider.purpose==='ratings_only'||!pause||typeof pause!=='object'||Array.isArray(pause)||Object.keys(pause).length!==pauseFields.length
         ||!pauseFields.every(key=>Object.hasOwn(pause,key))||typeof pause.ratingsIncidentId!=='string'||!pause.ratingsIncidentId
-        ||typeof pause.roundKey!=='string'||!pause.roundKey||pause.observerGeneration!==manualContinuation.observerGeneration
+        ||typeof pause.roundKey!=='string'||!pause.roundKey||typeof pause.observerGeneration!=='string'||!pause.observerGeneration
         ||pause.observerInstanceId!==manualContinuation.observerInstanceId||pause.anchorStart!==anchor||pause.deadline!==new Date(deadline).toISOString()
         ||pause.limit!==cycleLimit||!continuationSessionMatches(provider,pause)
-        ||autoHold&&(pause.roundKey!==autoHold.roundKey||pause.windowStart!==autoHold.windowStart||pause.windowEnd!==autoHold.windowEnd)
-        ||manualContinuation.pause&&pauseFields.some(key=>manualContinuation.pause[key]!==pause[key]))return null;
+        ||autoHold&&(pause.roundKey!==autoHold.roundKey||pause.windowStart!==autoHold.windowStart||pause.windowEnd!==autoHold.windowEnd))return null;
+      const reconnected=pause.observerGeneration!==manualContinuation.observerGeneration;
+      if(reconnected&&(!autoHold||provider.autoPauseOriginGeneration!==manualContinuation.observerGeneration))return null;
+      if(manualContinuation.pause&&pauseFields.some(key=>!(reconnected&&key==='observerGeneration')&&manualContinuation.pause[key]!==pause[key]))return null;
       const start=Date.parse(pause.windowStart),end=Date.parse(pause.windowEnd),at=now();
       return Number.isFinite(start)&&start%quarterMs===0&&end===start+quarterMs&&pause.windowStart===new Date(start).toISOString()
         &&pause.windowEnd===new Date(end).toISOString()&&start>=Date.parse(anchor)&&end<deadline&&at>=start&&at<end+manualRolloverMs?pause:null;
@@ -312,9 +314,12 @@
         &&market.roundKey!==pause.roundKey&&start===Date.parse(pause.windowEnd)&&Date.parse(market.end)===start+quarterMs
         &&at>=start&&at<start+manualRolloverMs&&captured>=start&&at>=captured&&at-captured<5000?market:null;
     }
+    function awaitSuccessor(){
+      state='paused';reason='pending_next_cycle';recoveryPending=true;
+    }
     async function continueManualRatings(provider,pause,token,autoHold){
       const scope=manualContinuation;scope.pause??={...pause};
-      state='paused';reason='pending_next_cycle';recoveryPending=true;
+      awaitSuccessor();
       const attemptedAt=now(),market=continuationMarket(provider,pause,attemptedAt);
       if(!market||!providerOff(provider)||scope.attempts>=nativePausePolicy.attempts
         ||scope.lastAttemptAt!==null&&attemptedAt-scope.lastAttemptAt<nativePausePolicy.intervalMs)return null;
@@ -350,7 +355,7 @@
         if(!admitted||!valid()||autoHold&&automatic.resumeOwnedRollover?.(autoHold,successor)!==true){
           await stop('paused','source_or_safety_paused');return null;
         }
-        manualContinuation={observerGeneration:scope.observerGeneration,observerInstanceId:scope.observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
+        manualContinuation={observerGeneration:pause.observerGeneration,observerInstanceId:scope.observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
         return resumed;
       }
       const acceptedMarket=continuationMarket(resumed,pause,now());
@@ -571,7 +576,7 @@
         const autoHold=mode==='auto'&&manualContinuation?automatic.ownedRolloverHold?.():null;
         const pause=originalManualPause(provider,autoHold);
         if(pause){provider=await continueManualRatings(provider,pause,token,autoHold);if(!provider)return status();}
-        else if(autoHold){state='paused';reason='pending_next_cycle';recoveryPending=true;return status();}
+        else if(autoHold){awaitSuccessor();return status();}
         if(!accept(provider))return status();
         if(ratingsOnly){
           ratingsReadLostAt=null;
@@ -591,6 +596,11 @@
           :provider.state==='waiting_for_next_cycle'||mode==='auto'&&auto.reason==='pending_next_cycle'?'pending_next_cycle':null;
         return status();
       }catch{if(token===generation){
+        if(statusReadAt!==null&&mode==='auto'&&manualContinuation){
+          if(now()<statusReadAt)return stop('paused','clock_changed');
+          expire();if(token!==generation)return status();
+          if(automatic.ownedRolloverHold?.()){awaitSuccessor();return status();}
+        }
         if(statusReadAt!==null&&ratingsOnly&&ratingsBinding&&transportProof?.startsWith('instance:')){
           ratingsReadLostAt??=statusReadAt;
           if(now()-ratingsReadLostAt>=5000)return stop('paused','workflow_status_unavailable',null,null,'provider_status_timeout');

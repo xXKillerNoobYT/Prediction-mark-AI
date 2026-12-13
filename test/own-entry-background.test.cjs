@@ -91,9 +91,9 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     releaseReview(){},async observePrivate(){},waitingForNextCycle(){return false;},cycleStatus(){return null;},publicStatus:status};}};
   let socket,cycleId=0,onCycle;
   class PublicSocket {constructor(){socket=this;this.readyState=1;}send(raw){const result=JSON.parse(raw);if(result.type==='cycle')onCycle?.(result);}}
-  async function capture(){
+  async function capture(generation='fixture'){
     const reply=new Promise(resolve=>{onCycle=resolve;});
-    socket.onmessage({data:JSON.stringify({type:'collect',generation:'fixture',cycleId:++cycleId,at:iso(now),jevRunning:provider.running,safety:provider.safety})});
+    socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId:++cycleId,at:iso(now),jevRunning:provider.running,safety:provider.safety})});
     assert.equal((await reply).status,'received');await new Promise(setImmediate);
   }
   const context=vm.createContext({chrome,Market:M,Date:Clock,crypto:require('node:crypto').webcrypto,console,AbortController,AbortSignal,setTimeout,clearTimeout,
@@ -881,11 +881,18 @@ test('Auto incident PAUSE cannot create or restore authority and unrelated contr
   }
 });
 
-test('Auto carries the original charged run across a verified successor without a second arm',async()=>{
-  for(const scenario of ['verified successor','panel incident','foreign native review','late disarm']){
-    let disarmed=false;
+for(const scenario of ['verified successor','panel incident','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm'])
+  test('Auto carries the original charged run across a verified successor without a second arm: '+scenario,async()=>{
+    let disarmed=false,interrupt=false;
+    const reconnect=scenario==='reconnect'||scenario==='unproved reconnect';
+    const outage=scenario==='status unavailable'||scenario==='slow status'||reconnect;
+    const generation=reconnect?'new-connection':'fixture';
     const pauseOrder={kind:'PAUSED',reason:'user_pause'};
-    const f=fixture({feed:true,realWorkflow:true,transportLost:true,pauseOrder,continueManual:async(control,provider)=>{
+    const f=fixture({feed:true,realWorkflow:true,transportLost:true,pauseOrder,beforeProviderStatus(){
+      if(!interrupt)return;
+      if(scenario==='slow status')f.advance(3500);
+      else throw Error('synthetic provider outage');
+    },continueManual:async(control,provider)=>{
       assert.equal(control.autoContinuation,true,scenario);
       assert.equal(control.priorOrderStart.priorOrderMarkets[0].roundKey,oldMarket.roundKey,scenario);
       if(scenario==='panel incident'){
@@ -897,7 +904,8 @@ test('Auto carries the original charged run across a verified successor without 
         assert.equal(reply.status.reason,'pending_next_cycle');
       }
       if(scenario==='late disarm'){await f.call({type:'AUTO_DISARM'});disarmed=true;}
-      const safety={state:'healthy',ready:true,incidentId:null,observerGeneration:'fixture',observerInstanceId:'owned-worker'};
+      assert.equal(control.priorOrderStart.observerGeneration,generation);
+      const safety={state:'healthy',ready:true,incidentId:null,observerGeneration:generation,observerInstanceId:'owned-worker'};
       const resumed={...provider,running:true,purpose:null,safety,autoEntryContinuation:control.successor};
       if(!disarmed)Object.assign(provider,resumed);
       return resumed;
@@ -913,7 +921,7 @@ test('Auto carries the original charged run across a verified successor without 
     assert.equal(previous.state,'paused');assert.equal(f.clicks(),1);
     const original=structuredClone(f.state.appOwnedEntryJournal),priorReview=f.controller.status().review;
     Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:scenario==='foreign native review'?{...priorReview,fingerprint:'foreign'}:priorReview});
-    if(scenario==='panel incident'){
+    if(scenario==='panel incident'||outage){
       await new Promise(setImmediate);
       const hold=vm.runInContext('autoSession.ownedRolloverHold()',f.context);
       assert.ok(hold);
@@ -932,19 +940,43 @@ test('Auto carries the original charged run across a verified successor without 
       await f.call(notification,{id:'fixture',url:'chrome-extension://fixture/popup.html'});
       assert.equal(vm.runInContext('autoSession.ownedRolloverHold()',f.context),hold);
       assert.equal(f.events.filter(message=>message.event==='COMMIT').length,1);
+      f.provider.manualRatingsPause={ratingsIncidentId:'old-issue',observerGeneration:'fixture',observerInstanceId:'owned-worker',
+        roundKey:oldMarket.roundKey,windowStart:oldMarket.start,windowEnd:oldMarket.end,anchorStart:oldMarket.start,deadline:started.deadline,limit:5};
+      Object.assign(f.provider.safety,{state:'paused',ready:false,incidentId:'old-issue',reasons:['execution_uncertain']});
+      assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'pending_next_cycle');
     }
-    f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.end)+1000}));
+    if(outage){
+      interrupt=true;
+      for(let i=0;i<3;i++){
+        const gap=await f.call({type:'WORKFLOW_STATUS'});
+        assert.equal(gap.state,'paused');
+        assert.equal(gap.stopPending,false);
+        assert.equal(gap.recoveryPending,true);
+        assert.equal(gap.deadline,started.deadline);
+        assert.equal(f.clicks(),1);
+      }
+      interrupt=false;
+      assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'pending_next_cycle');
+    }
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.end)+(outage?54000:1000)}));
     const observation=f.state.observation;
     Object.assign(f.provider,{running:false,manualRatingsPause:{ratingsIncidentId:'old-issue',observerGeneration:'fixture',observerInstanceId:'owned-worker',
       roundKey:oldMarket.roundKey,windowStart:oldMarket.start,windowEnd:oldMarket.end,anchorStart:oldMarket.start,deadline:started.deadline,limit:5},
     safety:{state:'paused',ready:false,incidentId:'old-issue',observerGeneration:'fixture',observerInstanceId:'owned-worker',ratingsOnlyReady:true,
       reasons:['execution_uncertain'],ratingsOnlyMarket:{roundKey:observation.roundKey,start:observation.window.start,end:observation.window.end,
         exchangeContractId:observation.exchangeContractId,capturedAt:observation.acquisition.capturedAt,boundary:false}}});
-    await f.capture();
+    if(reconnect){
+      vm.runInContext('observerSocket.onclose();connectObserver()',f.context);
+      f.provider.safety.observerGeneration=generation;
+      f.provider.manualRatingsPause.observerGeneration=generation;
+      f.provider.autoPauseOriginGeneration=scenario==='reconnect'?'fixture':'other';
+    }
+    await f.capture(generation);
     const result=await f.call({type:'WORKFLOW_STATUS'});
     const controls=f.publicRequests.filter(request=>request.url.endsWith('/provider/control')).map(request=>JSON.parse(request.body));
     assert.equal(controls.filter(command=>command.action==='start').length,1);
-    assert.equal(controls.filter(command=>command.action==='continue_manual_ratings').length,scenario==='foreign native review'?0:1,scenario);
+    const refused=scenario==='foreign native review'||scenario==='unproved reconnect';
+    assert.equal(controls.filter(command=>command.action==='continue_manual_ratings').length,refused?0:1,scenario);
     assert.equal(result.deadline,started.deadline,scenario);
     assert.equal(result.remainingCycles,4,scenario);
     assert.equal(result.automatic.progress.spentCents,previous.progress.spentCents,scenario);
@@ -952,7 +984,7 @@ test('Auto carries the original charged run across a verified successor without 
     assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original.ledger.attempts,scenario);
     assert.deepEqual(f.state.appOwnedEntryJournal.contexts,original.contexts,scenario);
     assert.equal(f.clicks(),1,scenario);
-    if(scenario==='verified successor'||scenario==='panel incident'){
+    if(!refused&&scenario!=='late disarm'){
       assert.equal(result.state,'running');assert.equal(result.automatic.state,'armed');assert.equal(result.mode,'auto');
       const read=(await vm.runInContext('automaticContext()',f.context)).privateReply;
       assert.equal(read.executionBook.state,'ready');assert.equal(read.executionBook.activeRun.runId,original.ledger.runs[0].runId);
@@ -960,8 +992,7 @@ test('Auto carries the original charged run across a verified successor without 
     }else{
       assert.notEqual(result.state,'running',scenario);assert.notEqual(result.automatic.state,'armed',scenario);
     }
-  }
-});
+  });
 
 for(const archiveFault of [false,true])test('a later-market Manual Start rechecks a recovered public incident after journal persistence (archive fault: '+archiveFault+')',async()=>{
   const marketAt=T+900000,saved=await pastUnknown(T);

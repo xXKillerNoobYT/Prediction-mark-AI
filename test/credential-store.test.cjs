@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -34,6 +35,14 @@ test('unsupported storage fails closed and session-only remains available',()=>{
   const db=createCredentialStore({platform:'linux'}), s=session(db);
   assert.equal(db.supported,false); assert.throws(()=>s.configure({key:'synthetic-key-one',remember:true,commandId:1}));
   s.configure({key:'synthetic-key-one',commandId:2}); assert.equal(s.status().configured,true);
+});
+test('Windows PowerShell loads the DPAPI type before the synthetic store test', {skip:process.platform!=='win32'},()=>{
+  // Measure the hosted runner's first PowerShell launch separately. Each actual
+  // store operation still starts its own process with the production timeout.
+  const type=execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',
+    "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; [Console]::Out.Write([Security.Cryptography.ProtectedData].FullName)"],
+    {encoding:'utf8',windowsHide:true,timeout:30000,stdio:['ignore','pipe','pipe']});
+  assert.equal(type,'System.Security.Cryptography.ProtectedData');
 });
 test('Windows DPAPI protects and replaces only an isolated synthetic credential', {skip:process.platform!=='win32'},()=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-key-test-'));
