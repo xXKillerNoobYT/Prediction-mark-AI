@@ -471,10 +471,11 @@ function manualContinuationFixture(options={}){
   let now=end-9000,market=continuityMarket(now,0,true),calls=0,held=false;
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
   const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:require('../companion/incident-store.cjs').emptyState,save(){}}});
-  const connection={connected:true,instanceId:'worker',generation:'same'},override={},origin=market.observation.roundKey;
+  const connection={connected:true,instanceId:'worker',generation:'same',disconnectSequence:0,hardDisconnectSequence:0},override={},origin=market.observation.roundKey;
   const safety=()=>({...supervisor.observe({connection,collectorStopped:false,executionUncertain:held,executionIssueRound:held?origin:undefined,
     snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),...override});
-  const provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>history.packet(market.observation,market.spot,now,s),
+  const provider=createProviderSession({now:()=>now,getSafety:safety,getObserverConnection:()=>connection,
+    getContext:s=>history.packet(market.observation,market.spot,now,s),
     scopePriorOrderStart:proof=>{
       options.onScope?.(proof);
       if(!options.scopePriorOrders||!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;
@@ -484,6 +485,7 @@ function manualContinuationFixture(options={}){
     appendForecast:options.appendForecast||(()=>{}),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
   function at(time,quarter,source){
     now=time;market=continuityMarket(now,quarter,true);
+    if(source==='reconnected')market.observation.acquisition.generation=connection.generation;
     if(source==='missing')market.observation=null;
     if(source==='unpaired')market.observation={...market.observation,acquisition:null};
   }
@@ -579,6 +581,51 @@ test('Manual continuation scopes an earlier order only for the exact successor a
     }finally{provider.stop();}
   }
 });
+
+for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no disconnect proof','stopped','stale proof','backward clock'])
+  test('Auto retains only the same observer across an interrupted execution hold: '+fault,async()=>{
+    const {provider,start,end,at,hold,successor,priorOrderStart,calls,connection,override}=manualContinuationFixture({scopePriorOrders:true});
+    try{
+      const started=start(true,5,'auto');
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      const original=hold().manualRatingsPause;
+      assert.ok(original);
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+      at(end-6500,0,'unpaired');
+      const disconnected=provider.status();
+      assert.deepEqual(disconnected.manualRatingsPause,original);
+      assert.equal(disconnected.autoPauseOriginGeneration,undefined);
+      assert.equal((await provider.tick()).status,'not_started');
+      if(fault==='stopped')provider.control({action:'stop',commandId:3});
+      if(fault==='wrong worker')connection.instanceId='other';
+      if(fault==='wrong incident')override.incidentId='other';
+      if(fault==='hard disconnect')connection.hardDisconnectSequence++;
+      if(fault==='no disconnect proof')connection.disconnectSequence=0;
+      Object.assign(connection,{connected:true,generation:'reconnected'});
+      at(fault==='backward clock'?end-7500:end+1000,1,'missing');
+      assert.equal(provider.status().autoPauseOriginGeneration,undefined);
+      at(end+54000,1,'reconnected');
+      const bound=provider.status(),pause=bound.manualRatingsPause;
+      assert.equal(bound.running,false);assert.equal(calls(),1);
+      if(!['none','stale proof'].includes(fault)){
+        assert.equal(pause,undefined);
+        return;
+      }
+      assert.deepEqual(pause,{...original,observerGeneration:'reconnected'});
+      assert.equal(bound.autoPauseOriginGeneration,'same');
+      const proof=fault==='stale proof'?original:pause;
+      const resumed=provider.control({action:'continue_manual_ratings',commandId:4,...proof,autoContinuation:true,
+        successor:successor(),priorOrderStart:priorOrderStart(proof)});
+      assert.equal(resumed.running,fault==='none');
+      if(fault==='none'){
+        assert.equal(resumed.autoPauseOriginGeneration,undefined);
+        assert.deepEqual(resumed.autoEntryContinuation,successor());
+        assert.equal(resumed.analysisSession.deadline,started.analysisSession.deadline);
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(calls(),2);
+      }
+    }finally{provider.stop();}
+  });
 
 test('Auto provider continuation requires scoped order proof and retains its original countdown',async()=>{
   for(const fault of ['none','Manual mode request','missing proof','foreign proof','prior Stop']){
