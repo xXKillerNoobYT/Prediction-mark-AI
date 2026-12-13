@@ -686,13 +686,15 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
     &&proof.observation.acquisition.generation===pause.observerGeneration;
   if(!ownExecution||!quiet())return false;
   await ratingsFenceBoot;
-  const readHeldRun=()=>manual?ownExecution.heldManualRunForMarket(pause):ownExecution.heldAutoRunForMarket(autoHold);
-  const heldRun=await readHeldRun();
-  if(!heldRun||autoHold&&heldRun!==autoHold.runId||!quiet())return false;
   const before=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(before);
-  if(!quiet()||!matches(market))return false;
+  if(!quiet())return false;
+  if(manual&&!market)return 'awaiting_market';
+  if(!matches(market))return false;
   const bindingVersion=collectorBindingVersion,nav=tabNavigationVersions.get(before.eventTabId);
   const current=()=>quiet()&&collectorBindingVersion===bindingVersion&&tabNavigationVersions.get(before.eventTabId)===nav;
+  const readHeldRun=proof=>manual?ownExecution.heldManualRunForMarket(pause,proof):ownExecution.heldAutoRunForMarket(autoHold);
+  const heldRun=await readHeldRun(market);
+  if(!heldRun||autoHold&&heldRun!==autoHold.runId||!current())return false;
   const successorProof=async()=>{
     const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
     return current()&&matches(proof)&&proof.binding.contractFingerprint===market.binding.contractFingerprint
@@ -706,14 +708,13 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   if(!current()||(await chrome.storage.local.get(ratingsFenceKey))[ratingsFenceKey]!==true||!current())return false;
   let contained=false;
   if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;},autoHold).catch(()=>false)!==true||!current())return false;
-  if(await readHeldRun()!==heldRun||!current())return false;
   const after=await successorProof();
-  if(!after)return false;
+  if(!after||await readHeldRun(after)!==heldRun||!current())return false;
   if(!contained)return manual;
 
   const epoch=ownEpoch;
   const scopedForRun=book=>book.state==='ready'&&book.priorIdentityConflict!==true&&book.activeRun?.runId===heldRun&&book.activeRun.mode===mode
-    &&book.priorMarketSubmissionHeld===true&&book.currentRound?.initialBuyBlockedReason===null
+    &&(book.priorMarketSubmissionHeld===true||manual&&book.historicalAccounting===true)&&book.currentRound?.initialBuyBlockedReason===null
     &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
   const book=await ownExecution.readBook(after.binding,{...after,mode});
   if(!current()||epoch!==ownEpoch)return false;

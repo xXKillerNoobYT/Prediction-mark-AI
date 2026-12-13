@@ -266,20 +266,25 @@
         return updated;
       });
     }
-    function heldRunForMarket({roundKey,windowStart,windowEnd,attemptId,reviewFingerprint,ledgerId},mode){
+    function heldRunForMarket({roundKey,windowStart,windowEnd,attemptId,reviewFingerprint,ledgerId},mode,successor){
       return enqueue(async()=>{
-        const {ledger,contexts}=await load();
+        const value=await load(),{ledger,contexts}=value;
         const run=ledger.runs.find(value=>value.closedAt===null);
-        if(run?.mode!==mode||ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state))
-          ||mode==='auto'&&(!text(attemptId)||!text(reviewFingerprint)||ledgerId!==ledger.ledgerId))return null;
-        const held=ledger.attempts.some(order=>order.runId===run.runId&&order.roundKey===roundKey&&order.state==='UNKNOWN'
+        if(run?.mode!==mode||mode==='auto'&&(!text(attemptId)||!text(reviewFingerprint)||ledgerId!==ledger.ledgerId))return null;
+        const history=mode==='manual'&&successor?.observation?.window?.start===windowEnd
+          ?core.entrySummary(ledger,successor.binding,scope(value,successor,mode),now()):null;
+        const olderExpired=order=>history?.historicalAttemptIds?.includes(order.attemptId)
+          &&contexts.some(context=>context.attempt.attemptId===order.attemptId&&Date.parse(context.marketWindow.end)<=Date.parse(windowStart));
+        if(ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state)&&!olderExpired(order)))return null;
+        const held=ledger.attempts.some(order=>order.runId===run.runId&&order.roundKey===roundKey
+          &&(order.state==='UNKNOWN'||history?.priorReceiptAttemptIds?.includes(order.attemptId))
           &&(mode==='manual'||order.attemptId===attemptId&&order.reviewFingerprint===reviewFingerprint)
           &&contexts.some(context=>context.attempt.attemptId===order.attemptId
             &&context.marketWindow.start===windowStart&&context.marketWindow.end===windowEnd));
         return held?run.runId:null;
       }).catch(()=>null);
     }
-    const heldManualRunForMarket=market=>heldRunForMarket(market,'manual');
+    const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
     const heldAutoRunForMarket=marker=>heldRunForMarket(marker,'auto');
     return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,revoke};
   }
