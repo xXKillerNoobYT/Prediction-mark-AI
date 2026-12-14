@@ -2515,6 +2515,9 @@ test('Settings keeps only a verified receipt result as a dated observation after
   for(const [caseName,change,expected] of [
     ['known',{},/matching Robinhood order reference was saved/],
     ['missing',{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    ['matched',{receiptEvidence:'first_receipt_missing',unreferencedCount:1,
+      historyFills:[{side:'YES',quantity:1,priceCents:18,feeCents:2,completionSeen:true,observedAt:now,
+        marketWindow:{start:'2026-12-03T03:30:00Z',end:'2026-12-03T03:45:00Z'}}]},/match fills in Predict history/],
     ['mixed',{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference/],
     ['future at read',{validatedAt:now+100},null],
     ['invalid book',{reason:'own_ledger_unavailable'},null],

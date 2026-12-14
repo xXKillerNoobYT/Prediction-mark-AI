@@ -83,6 +83,20 @@ test('worker can open one matching untouched hidden disclosure and receive only 
   assert.deepEqual((await f.request()).matches,[{index:0,priceCents:39,feeCents:2}]);
   assert.equal(candidate.clicks,1);
 });
+test('an unsafe or unresponsive disclosure never starves the next distinct fill',async()=>{
+  for(const unsafe of [true,false]){
+    const a=disclosure({unsafe}),b=disclosure({header:title.replace('No ·','Yes ·')});
+    a.click=()=>{a.clicks++;};
+    const f=bridge([a,b]),confirmations=[hint,{...hint,side:'YES'}];
+    if(!unsafe){
+      assert.deepEqual((await f.request({confirmations})).matches,[]);
+      assert.equal(b.clicks,0);
+    }
+    assert.deepEqual((await f.request({confirmations})).matches,[{index:1,priceCents:39,feeCents:2}]);
+    await f.request({confirmations});
+    assert.equal(a.clicks,unsafe?0:1);assert.equal(b.clicks,1);
+  }
+});
 test('only a worker request for an untouched hidden history page may trigger a disclosure',async()=>{
   for(const setup of [
     f=>{f.document.visibilityState='visible';},f=>{f.document.hasFocus=()=>true;},

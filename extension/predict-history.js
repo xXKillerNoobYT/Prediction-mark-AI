@@ -120,7 +120,7 @@
   }
   // A collapsed duplicate can hide a second matching fill. Require a unique
   // pairing in both directions before opening a disclosure or returning terms.
-  function compare(document,url,hints){
+  function compare(document,url,hints,canOpen){
     const result={matches:[],button:null};
     if(!isHistoryUrl(url)||!Array.isArray(hints)||!hints.length||hints.length>256)return result;
     const candidates=new Map();
@@ -143,7 +143,7 @@
         const lines=row.innerText.split(/\n/).map(x=>x.trim()).filter(Boolean);
         const match=fillTerms(row,lines,header,hints[index],index);
         if(match)result.matches.push(match);
-      }else if(expanded==='false'&&!result.button&&compact(row.innerText)===compact(button.innerText)){
+      }else if(expanded==='false'&&!result.button&&compact(row.innerText)===compact(button.innerText)&&canOpen?.(button)){
         result.button=button;
       }
     }
@@ -174,7 +174,7 @@
       &&navigator.userActivation?.hasBeenActive===false&&!touched;
     async function collect(message,sender){
       const {confirmations,orderIds,requestId}=message;
-      let {button,matches}=compare(document,location.href,confirmations);
+      let {button,matches}=compare(document,location.href,confirmations,b=>!opened.has(b)&&disclosureOnly(b));
       if(button&&message.expandMatching===true&&!opening&&!opened.has(button)
         &&Array.isArray(orderIds)&&orderIds.length<=256&&orderIds.every(orderId)
         &&!sender.tab&&!sender.documentId&&sender.frameId===undefined
