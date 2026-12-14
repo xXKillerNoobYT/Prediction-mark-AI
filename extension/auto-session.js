@@ -374,7 +374,7 @@
         if(countdownComplete())return finishCountdown();
         entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
-        if(recoveryPending&&c.ready===true&&c.roundKey===session.roundKey
+        if(recoveryPending&&c.roundKey===session.roundKey&&(c.ready===true||c.privateReply?.snapshot?.binding)
           &&binding(c.privateReply?.snapshot?.binding)!==session.binding)return stop('paused','current_market_unverified');
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
         const resumed=session.resumedSuccessor;
@@ -407,12 +407,10 @@
         if(pending)return reconcilePending(c,token);
         if(settlementWaitAllowed(c,settlementWaiting)){
           const failure=armedProblem({...c,ready:true});if(failure)return stop('paused',failure);
-          if(recoveryPending){state='armed';recoveryPending=false;}
           settlementWaiting=true;reason=c.settlementWait?'settlement_pending':'settlement_forecast_wait';return status();
         }
         const failure=armedProblem(c);if(failure){
           if(!SKIPPABLE.has(failure))return stop('paused',failure);
-          if(recoveryPending){state='armed';recoveryPending=false;}
           settlementWaiting=false;reason=failure;return status();
         }
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}

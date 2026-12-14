@@ -824,6 +824,28 @@ test('Auto rechecks observer and ticket after lagging collector flags clear',asy
   }
 });
 
+test('lagging collector flags keep the original ticket through stale quotes and missing forecasts',async()=>{
+  for(const unavailable of ['quotes','forecast'])for(const replaced of ['during','after','never']){
+    const r=await interruptedSuccessor();
+    r.state.safetyState='syncing';await r.tick();assert.equal(r.status().recoveryPending,true);
+    r.state.safetyState='healthy';r.proposal.strength=10;
+    if(replaced==='during')r.account.binding.documentId='replacement';
+    if(unavailable==='quotes')r.stale();else r.provider.lastForecast=null;
+    await r.tick();
+    const wait=await r.invoke({type:'WORKFLOW_STATUS'});
+    if(replaced==='after')r.account.binding.documentId='replacement';
+    r.fresh();r.provider.lastForecast={};
+    if(replaced==='never')r.proposal.strength=8;
+    await r.tick();
+    const final=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.deepEqual(r.events.filter(e=>['PREPARE','COMMIT'].includes(e.event)).map(e=>e.event),['PREPARE','COMMIT']);
+    assert.equal(wait.state,'paused');assert.equal(wait.recoveryPending,replaced!=='during');
+    assert.equal(final.state,replaced==='never'?'running':'paused');
+    assert.equal(final.recoveryPending,false);
+    if(replaced!=='never')assert.equal(final.reason,'current_market_unverified');
+  }
+});
+
 test('a confirmed owned prior fill allows current Auto evaluation while settlement proof still runs',async()=>{
   for(const scenario of ['owned fill','retained owned fill','foreign order','changed native identity','unknown fees','covered quantity mismatch','exhausted pool']){
     const r=rig({workflowWrites:true,settlement:true});
