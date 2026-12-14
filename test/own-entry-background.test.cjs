@@ -2182,6 +2182,32 @@ test('a bound old incident cannot produce an audit across exhausted budget, curr
   }
 });
 
+test('Auto preserves the original admitted run when a late first forecast arrives next quarter',async()=>{
+  const f=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>f.advance(250)});
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker',incidentId:null,reasons:[]});
+  Object.assign(f.provider,{estimateValidity:{forecastCurrent:false},contextStatus:{status:'ready'},state:'requesting',purpose:null});
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const result=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(result.reason,'startup_waiting_for_forecast');assert.equal(result.recoveryPending,true);
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed');
+  assert.equal(f.clicks(),0);
+  const runId=vm.runInContext('entryEvidenceRun?.runId',f.context);
+  assert.ok(runId);assert.equal(f.state.appOwnedEntryJournal.ledger.runs.at(-1).runId,runId);
+  f.moveTo(fixture({feed:true,offset:900000}),'doc-2');
+  f.provider.estimateValidity.forecastCurrent=true;f.provider.state='running';
+  await f.capture();
+  const next=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(next.state,'running',next.reason);
+  assert.equal(next.remainingCycles,4);assert.equal(next.deadline,result.deadline);
+  assert.equal(vm.runInContext('entryEvidenceRun?.runId',f.context),runId);
+  assert.equal(vm.runInContext('autoSession.status().state',f.context),'armed');
+  await f.capture();await f.capture();
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts.map(a=>a.roundKey),[f.state.observation.roundKey]);
+});
+
 for(const scenario of ['late fill','older dispatch','unexpired dispatch','foreign review','three binding misses'])
 test('Auto preserves exact attempt and original deadline across '+scenario,async()=>{
   const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};

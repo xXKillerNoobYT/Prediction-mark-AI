@@ -39,7 +39,7 @@
     let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
     let acquisitionWaiting=false,startBlocker=null,rolloverMarkers=null;
     let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false,entryRecovery=null;
-    let recoveryPending=false,ratingsReadLostAt=null;
+    let recoveryPending=false,ratingsReadLostAt=null,firstForecast=null;
     let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null,finalAutoHold=null;
     let planningCosts=null;
     let diagnosticSequence=0,activeDiagnostic=null,publishedDiagnostic=null;
@@ -229,6 +229,7 @@
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
       const finalHold=next==='completed'&&why==='countdown_complete'?finalAutoHold:null;
+      firstForecast=null;
       if(next!=='paused'||!['execution_uncertain','jev_paused','source_or_safety_paused','manual_action'].includes(why))finalAutoHold=null;
       manualContinuation=null;
       entryRecovery=null;
@@ -484,6 +485,50 @@
         if(prepared&&!admitted)await Promise.resolve().then(()=>prepared.discard()).catch(()=>{});
       }
     }
+    function firstForecastPending(){return firstForecast!==null;}
+    function waitingProvider(provider,intent){
+      return continuationCountdownMatches(provider,intent)&&provider.configured===true&&provider.running===true
+        &&provider.purpose===null&&provider.analysisResumePending===false&&provider.safety.incidentId===null
+        &&!provider.safety.reasons?.includes('execution_uncertain')
+        &&['running','requesting','waiting_for_current_data'].includes(provider.state)
+        &&provider.analysisSession.elapsedWindows===1+Math.floor((now()-Date.parse(intent.anchorStart))/quarterMs)
+        &&now()<deadline;
+    }
+    function healthyInputs(provider){
+      return provider.safety.ready===true&&provider.safety.state==='healthy'&&provider.contextStatus?.status==='ready'
+        &&!provider.safety.boundaryGrace&&!provider.safety.acquisitionGrace;
+    }
+    function currentForecast(provider){
+      return healthyInputs(provider)&&provider.forecastRefreshPending===false&&provider.estimateValidity?.forecastCurrent===true
+        &&Date.parse(provider.lastForecast?.expiresAt)>now();
+    }
+    async function advanceFirstForecast(provider,token,readAt){
+      const intent=firstForecast,auto=automatic.status(),safety=provider.safety;
+      const changed=continuationChange(provider,intent);
+      if(changed)return stop('paused','session_changed',null,null,changed);
+      if(auto.state!=='disarmed'||auto.reason!=='mode_changed'||!waitingProvider(provider,intent))
+        return stop('paused','source_or_safety_paused');
+      if(safety.state==='syncing'&&safety.ready===false&&(safety.boundaryGrace===true||safety.acquisitionGrace===true))
+        return status();
+      if(!healthyInputs(provider))return stop('paused','source_or_safety_paused');
+      if(!currentForecast(provider))return status();
+      const armed=await automatic.arm(limits);
+      expire();
+      if(token!==generation){
+        if(state!=='running'&&state!=='starting'&&automatic.status().state==='armed')automatic.disarm('start_superseded');
+        return status();
+      }
+      if(armed.state!=='armed'){
+        startBlocker=startBlockers.has(armed.reason)?armed.reason:'unknown_startup_blocker';
+        return stop('paused','automatic_not_ready');
+      }
+      if(now()-readAt>=3000||!waitingProvider(provider,intent)||!currentForecast(provider))
+        return stop('paused','source_or_safety_paused');
+      manualContinuation={observerGeneration:intent.observerGeneration,observerInstanceId:intent.observerInstanceId,
+        pause:null,attempts:0,lastAttemptAt:null};
+      firstForecast=null;state='running';reason=null;recoveryPending=false;
+      return status();
+    }
     function start(options,requestedPurpose=null,recoveredStart=null,manualPublicFeedResume=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
@@ -529,7 +574,7 @@
           stageAt('provider_configure');
           if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
           await configureProvider({...before.settings,roundLimit:cycleLimit});if(!valid())return status();
-          let provider=before,startSent=false;const waitingAt=now(),until=waitingAt+10000;
+          let provider=before,startSent=false,forecastBinding=null;const waitingAt=now(),until=waitingAt+10000;
           for(let attempt=0;attempt<40&&valid();attempt++){
             expire();if(!valid())return status();
             if(!startSent){
@@ -557,6 +602,9 @@
                   if(!valid())return status();
                   if(!matches)return startStop('startup_data_unavailable','source_unavailable');
                 }
+                if(armOnStart&&allowContinuation&&!recoveredStart&&typeof safety.observerGeneration==='string'&&safety.observerGeneration
+                  &&typeof safety.observerInstanceId==='string'&&safety.observerInstanceId)
+                  forecastBinding={observerInstanceId:safety.observerInstanceId,observerGeneration:safety.observerGeneration};
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
                   ...(allowContinuation?mode==='auto'?{autoContinuation:true}:{manualContinuation:true}:{}),
@@ -567,6 +615,8 @@
             }
             if(startSent){
               if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
+              if(forecastBinding&&(provider.safety?.observerInstanceId!==forecastBinding.observerInstanceId
+                ||provider.safety?.observerGeneration!==forecastBinding.observerGeneration))return startStop('session_changed','session_changed');
               if(provider.running!==true){accept(provider,record);return status();}
               const accepted=accept(provider,record);if(!valid())return status();
               if(accepted&&(ratingsOnly||provider.safety?.ready===true)){
@@ -592,9 +642,23 @@
               }else reason='startup_waiting_for_sources';
             }
             if(!valid()||now()>=until)break;
-            await delay(250);if(!valid())return status();stageAt('provider_read');provider=await readProvider();
+            await delay(250);if(!valid())return status();stageAt('provider_read');
+            const readAt=now();provider=await readProvider();
+            if(armOnStart&&valid()&&(now()<readAt||now()-readAt>=3000))return startStop('workflow_status_unavailable','timeout');
+            if(armOnStart&&now()>=until)break;
           }
           if(valid()){stage=reason==='startup_waiting_for_forecast'?'forecast_wait':'source_wait';
+            // Keep the original finite Start inert until a fresh private arm check.
+            if(stage==='forecast_wait'&&forecastBinding&&anchor&&deadline!==null){
+              expire();if(!valid())return status();
+              const intent={...forecastBinding,anchorStart:anchor,deadline:new Date(deadline).toISOString(),limit:cycleLimit};
+              const auto=automatic.status();
+              if(auto.state==='disarmed'&&auto.reason==='mode_changed'&&waitingProvider(provider,intent)&&healthyInputs(provider)
+                &&typeof provider.estimateValidity?.forecastCurrent==='boolean'){
+                firstForecast=intent;state='paused';recoveryPending=true;reason='startup_waiting_for_forecast';
+                publishedDiagnostic=null;activeDiagnostic=null;return status();
+              }
+            }
             return startStop(reason==='startup_waiting_for_forecast'?'startup_forecast_unavailable':'startup_data_unavailable',reason==='startup_waiting_for_forecast'?'forecast_unavailable':'source_unavailable');}
         }catch(error){if(token===generation){
           if(stage==='native_pause')recordPauseRoute(record,error);
@@ -618,6 +682,7 @@
         if(pause){provider=await continueManualRatings(provider,pause,token,autoHold);if(!provider)return status();}
         else if(autoHold){awaitSuccessor();return status();}
         if(!accept(provider))return status();
+        if(firstForecast)return await advanceFirstForecast(provider,token,before);
         if(ratingsOnly){
           ratingsReadLostAt=null;
           recoveryPending=acquisitionWaiting;state=recoveryPending?'paused':'running';reason=recoveryPending?'source_recovery_wait':null;
@@ -627,7 +692,7 @@
         const auto=automatic.status();
         if(provider.safety?.incidentId&&provider.safety.dataRecoveryEligible!==true)return stop('paused','source_or_safety_paused');
         if(mode==='auto'&&auto.state==='completed'&&auto.reason==='spending_limit_reached')return stop('completed','spending_limit_reached');
-        if(mode==='auto'&&!['armed','submitting'].includes(auto.state)&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
+        if(mode==='auto'&&!['armed','submitting'].includes(auto.state)&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused',null,null,auto.reason);
         if(acquisitionWaiting){state='paused';recoveryPending=true;reason='source_recovery_wait';automatic.pauseRecovery?.();return status();}
         if(mode==='auto'&&auto.recoveryPending){state='paused';recoveryPending=true;reason='source_recovery_wait';return status();}
         if(provider.safety?.ready!==true&&!provider.safety?.boundaryGrace&&!acquisitionWaiting)return stop('paused','source_or_safety_paused');
@@ -646,12 +711,13 @@
           if(now()-ratingsReadLostAt>=5000)return stop('paused','workflow_status_unavailable',null,null,'provider_status_timeout');
           state='paused';recoveryPending=true;reason='workflow_status_unavailable';return status();
         }
+        if(firstForecast)return stop('paused','workflow_status_unavailable');
         if(entryRecovery){
           state='paused';recoveryPending=true;reason='workflow_status_unavailable';return status();
         }
         if(ratingsOnly)return stop('paused','workflow_status_unavailable');
         automatic.pauseRecovery?.();const auto=automatic.status();
-        if(mode==='auto'&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused');
+        if(mode==='auto'&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused',null,null,auto.reason);
         state='paused';recoveryPending=true;readRecovery=true;reason='workflow_status_unavailable';
       }return status();}})();
       refreshTask=task;task.finally(()=>{if(refreshTask===task)refreshTask=null;});return task;
@@ -744,6 +810,7 @@
     }
     function autoRecoverySource(provider){
       if(mode!=='auto'||state!=='paused'||!recoveryPending||stopIntent||ratingsOnly||entryRecovery)return null;
+      if(firstForecast)return waitingProvider(provider,firstForecast)&&currentForecast(provider)?'current':'unverified';
       return transportProof?.startsWith('instance:')===true&&transport(provider.safety)===transportProof
         &&provider.analysisSession?.phase==='active'&&provider.analysisSession.anchorStart===anchor
         &&provider.analysisSession.limit===cycleLimit&&(deadline===null?provider.analysisSession.deadline===null
@@ -761,7 +828,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource};
+    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

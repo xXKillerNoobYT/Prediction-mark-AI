@@ -554,6 +554,107 @@ test('a missing first forecast times out without restarting or repeatedly arming
   assert.equal(f.events.includes('arm'),false);
 });
 
+function slowFirstForecast(){
+  const f=fixture(),p=f.provider;
+  Object.assign(p,{running:false,purpose:null,contextStatus:{status:'ready'},estimateValidity:{forecastCurrent:false}});
+  Object.assign(p.safety,{state:'healthy',incidentId:null,observerGeneration:'original'});
+  const start=()=>f.flow.start({mode:'auto',cycleLimit:2,limits:{...defaults,roundLimit:2},requireStopped:true});
+  const fresh=()=>{p.estimateValidity.forecastCurrent=true;p.lastForecast={expiresAt:iso(BASE+1740000)};};
+  return {...f,start,fresh};
+}
+
+test('first forecast recovery keeps the original Auto deadline through rollover and arms once on fresh proof',async()=>{
+  const f=slowFirstForecast(),p=f.provider;
+  const wait=await f.start();
+  assert.equal(wait.reason,'startup_waiting_for_forecast');assert.equal(wait.state,'paused');
+  assert.equal(wait.recoveryPending,true);assert.equal(wait.automatic.state,'disarmed');
+  assert.equal(f.flow.firstForecastPending(),true);assert.equal(f.flow.check({action:'BUY'}),'workflow_not_running');
+  assert.equal(f.flow.publicStatus().reason,'startup_waiting_for_forecast');
+  f.advance(840000);p.analysisSession.elapsedWindows=2;
+  Object.assign(p.safety,{ready:false,state:'syncing',boundaryGrace:true});
+  assert.equal((await f.flow.refresh()).remainingCycles,1);
+  Object.assign(p.safety,{ready:true,state:'healthy',boundaryGrace:false});
+  assert.equal((await f.flow.refresh()).recoveryPending,true);
+  f.fresh();p.lastForecast.expiresAt=iso(BASE);
+  assert.equal((await f.flow.refresh()).recoveryPending,true);assert.equal(f.events.includes('arm'),false);
+  f.fresh();assert.equal(f.flow.autoRecoverySource(p),'current');
+  assert.equal(f.flow.autoRecoverySource({...p,purpose:'ratings_only'}),'unverified');
+  const [run]=await Promise.all([f.flow.refresh(),f.flow.refresh()]);
+  assert.equal(run.state,'running');assert.equal(run.recoveryPending,false);assert.equal(run.automatic.state,'armed');
+  assert.equal(run.deadline,'2026-11-16T01:30:00.000Z');assert.equal(run.remainingCycles,1);
+  assert.equal(f.events.filter(x=>x==='arm').length,1);assert.deepEqual(f.controls.map(c=>c.action),['start']);
+});
+
+test('first forecast recovery rejects changed identity, intent, stale reads and unsafe private checks',async()=>{
+  for(const fault of ['worker','generation','deadline','phase','purpose','incident','stopped','disabled','private','pending','clock','stale read','stop']){
+    const f=slowFirstForecast(),p=f.provider;await f.start();f.fresh();
+    if(fault==='worker')p.safety.observerInstanceId='replacement';
+    if(fault==='generation')p.safety.observerGeneration='other';
+    if(fault==='deadline')p.analysisSession.deadline=iso(BASE+1800000);
+    if(fault==='phase')p.analysisSession.phase='waiting';
+    if(fault==='purpose')p.purpose='ratings_only';
+    if(fault==='incident')p.safety.incidentId='incident';
+    if(fault==='stopped')p.running=false;
+    if(fault==='disabled')f.auto({state:'disarmed',reason:'manual_intervention'});
+    if(fault==='clock')f.advance(-1000);
+    if(fault==='stale read')f.readHook(()=>f.advance(3000));
+    if(fault==='stop')await f.flow.stop();
+    const refused=['private','pending'].includes(fault);
+    if(refused)f.armHook(()=>({state:'paused',reason:fault==='private'?'private_state_unverified':'order_pending'}));
+    await f.flow.refresh();await new Promise(setImmediate);await f.flow.refresh();
+    const end=f.flow.status();assert.equal(end.recoveryPending,false,fault);assert.equal(end.automatic.state,'disarmed',fault);
+    assert.equal(end.state,fault==='stop'?'stopped':'paused',fault);
+    assert.equal(f.events.filter(x=>x==='arm').length,refused?1:0,fault);
+    assert.equal(f.controls.filter(x=>x.action==='start').length,1,fault);
+  }
+});
+
+test('first forecast recovery cannot arm after Stop, zero or expiry while the private check is pending',async()=>{
+  for(const fault of ['stop','zero','expiry']){
+    const f=slowFirstForecast();await f.start();f.fresh();let release;
+    f.armHook(()=>new Promise(resolve=>{release=()=>resolve({state:'armed'});}));
+    const task=f.flow.refresh();await new Promise(setImmediate);assert.equal(typeof release,'function');
+    if(fault==='stop')await f.flow.stop();
+    else f.advance(fault==='zero'?1740000:3000);
+    release();await task;await new Promise(setImmediate);
+    const end=f.flow.status();assert.equal(end.automatic.state,'disarmed',fault);
+    assert.equal(end.state,fault==='stop'?'stopped':fault==='zero'?'completed':'paused',fault);
+    if(fault==='zero')assert.equal(end.remainingCycles,0);
+  }
+});
+
+test('first forecast recovery requires a bounded original session, live input proof and a stable observer',async()=>{
+  for(const fault of ['worker','generation','context','incident','purpose','conflict','unbounded','expired','revoked']){
+    const f=slowFirstForecast(),p=f.provider;
+    if(fault==='worker')delete p.safety.observerInstanceId;
+    if(fault==='generation')delete p.safety.observerGeneration;
+    if(fault==='context')delete p.contextStatus;
+    if(fault==='incident')p.safety.incidentId='new';
+    if(fault==='purpose')p.purpose='other';
+    if(fault==='conflict')p.safety.reasons=['execution_uncertain'];
+    if(fault==='revoked')f.startHook(()=>f.auto({state:'disarmed',reason:'manual_intervention'}));
+    const result=fault==='unbounded'?await f.flow.start({mode:'auto',cycleLimit:0,limits:{...defaults,roundLimit:0},requireStopped:true}):await f.start();
+    if(fault==='expired'){assert.equal(result.recoveryPending,true);f.advance(1740000);}
+    f.fresh();await f.flow.refresh();await new Promise(setImmediate);
+    const end=f.flow.status();
+    assert.equal(end.state,fault==='expired'?'completed':'paused',fault);assert.equal(end.recoveryPending,false,fault);
+    assert.equal(end.automatic.state,'disarmed',fault);assert.equal(f.events.includes('arm'),false,fault);
+    assert.equal(f.controls.filter(x=>x.action==='stop').length,1,fault);
+  }
+});
+
+test('first forecast recovery rechecks a late read before arming and drops a superseded wait',async()=>{
+  const f=slowFirstForecast();let reads=0;
+  f.readHook(()=>{if(f.provider.running&&++reads===39){f.advance(500);f.fresh();}});
+  const wait=await f.start();assert.equal(wait.recoveryPending,true);assert.equal(f.events.includes('arm'),false);
+  let release;f.readHook(()=>new Promise(resolve=>{release=resolve;}));
+  const prior=f.flow.refresh();await new Promise(setImmediate);await f.flow.stop();
+  f.readHook(null);const next=await f.flow.start({mode:'manual',cycleLimit:2,limits:{...defaults,roundLimit:2},requireStopped:true});
+  assert.equal(next.state,'running');release();await prior;
+  const end=f.flow.status();assert.equal(end.mode,'manual');assert.equal(end.state,'running');
+  assert.equal(end.automatic.state,'disarmed');assert.equal(f.events.includes('arm'),false);
+});
+
 test('Stop during the first-forecast wait prevents a late arm',async()=>{
   const f=fixture();f.provider.running=false;f.provider.estimateValidity.forecastCurrent=false;let release;
   f.delayHook(()=>new Promise(resolve=>{release=resolve;}));const starting=f.start('auto',2);

@@ -279,8 +279,13 @@ function startPanelWorkflow(message){
     const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
       return workflow.stop('paused','source_or_safety_paused');
-    if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
-      &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
+    // The explicitly requested countdown may own a run while waiting for its
+    // first fresh forecast. ratingsHold still fences commands until running.
+    const waiting=result.mode==='auto'&&result.state==='paused'&&result.recoveryPending===true
+      &&result.reason==='startup_waiting_for_forecast'&&workflow.firstForecastPending?.()===true
+      &&entryEvidenceRun?.runId===attempt.provisionalRunId;
+    if(!admission&&valid()&&attempt.provisionalRunId&&!result.stopPending&&result.purpose!=='ratings_only'
+      &&(waiting||result.state==='running'&&!result.recoveryPending&&workflow.status().state==='running')){
       manualContinuationRun=null;
       autoContinuationRun=null;
       if(ratingsFence)ordinaryRunAdmitted=true;
@@ -623,7 +628,7 @@ const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date
   }});
 function automaticStatus(){
   const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
-  return {...status,canArm:!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
+  return {...status,canArm:!workflow?.firstForecastPending?.()&&!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
     &&status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
 let workflowCommandId=0;
@@ -2010,10 +2015,12 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(!autoSession)return automaticStatus();
       if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
       if(message.type==='AUTO_ARM'){
+        if(workflow?.firstForecastPending?.())return automaticStatus();
         if(workingBudgetSavePending)return {...automaticStatus(),state:'paused',reason:'working_budget_save_pending',canArm:false};
         automaticArmPending++;
         try{
           await ratingsFenceBoot;
+          if(workflow?.firstForecastPending?.())return automaticStatus();
           if(manualPriorOrderScope()||ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
           revokeSettlementAuthority();await autoSession.arm(message.limits);
         }finally{automaticArmPending--;}

@@ -115,7 +115,7 @@
       if(now()>=session.deadline||limits.roundLimit>0&&c.elapsedRounds>limits.roundLimit)return 'session_expired';
       session.resumedSuccessor=null;
       session.lastRoundEnd=Date.parse(c.roundEnd);
-      session.roundKey=c.roundKey;session.roundEnd=c.roundEnd;session.binding=binding(privateView(c).binding);
+      session.roundKey=c.roundKey;session.roundEnd=c.roundEnd;session.instrumentId=c.instrumentId;session.binding=binding(privateView(c).binding);
       return null;
     }
     function settlementWaitAllowed(c,allowCleared=false){
@@ -178,6 +178,17 @@
       if(!recoveryPending){const token=++generation;Promise.resolve().then(()=>requestPrivate('PAUSE',undefined,{reason:'source_recovery_wait'},token,session?.roundKey)).catch(()=>{});}
       state='paused';recoveryPending=true;entryEvaluation=null;reason='source_recovery_wait';return status();
     }
+    function passiveReadLost(c){
+      const reply=c.privateReply,at=now();
+      return recoveryPending&&policy==='buy_hold'&&!pending&&!settlementWaiting&&progress.submittedOrders===0
+        &&c.ready===false&&c.reason==='private_state_unverified'
+        &&reply?.status?.kind==='UNKNOWN'&&reply.status.reason==='private_read_unavailable'
+        &&Object.keys(reply).length===1&&Object.keys(reply.status).length===2
+        &&c.sessionId===session.id&&c.sessionDeadline===session.providerDeadline&&c.roundLimit===session.providerRoundLimit
+        &&c.sizingFingerprint===session.sizing&&c.elapsedRounds===progress.elapsedRounds
+        &&typeof c.instrumentId==='string'&&!!c.instrumentId&&c.instrumentId===session.instrumentId
+        &&c.roundKey===session.roundKey&&c.roundEnd===session.roundEnd&&at>=lastClock&&at<session.lastRoundEnd&&at<session.deadline;
+    }
     function recovering(c){
       if(!session||!(c.acquisitionGrace===true||c.dataRecoveryPending===true||c.forecastRefreshPending===true||c.collectorLag===true)
         ||c.sessionId!==session.id||c.sizingFingerprint!==session.sizing||now()<lastClock||now()>=session.deadline
@@ -201,7 +212,7 @@
       limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
       session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
-        roundKey:c.roundKey,roundEnd:c.roundEnd,binding:binding(privateView(c).binding),
+        roundKey:c.roundKey,roundEnd:c.roundEnd,instrumentId:c.instrumentId,binding:binding(privateView(c).binding),
         deadline:Math.min(localDeadline,c.sessionDeadline===null?Infinity:Date.parse(c.sessionDeadline))};
       progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:c.elapsedRounds};
       state='armed';settlementWaiting=wait;reason=wait?'settlement_pending':null;return status();
@@ -374,8 +385,10 @@
         if(countdownComplete())return finishCountdown();
         entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
+        if(passiveReadLost(c)){lastClock=now();reason='source_recovery_wait';return status();}
         if(recoveryPending&&c.roundKey===session.roundKey&&(c.ready===true||c.privateReply?.snapshot?.binding)
-          &&binding(c.privateReply?.snapshot?.binding)!==session.binding)return stop('paused','current_market_unverified');
+          &&(binding(c.privateReply?.snapshot?.binding)!==session.binding||session.instrumentId&&c.instrumentId!==session.instrumentId))
+          return stop('paused','current_market_unverified');
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
         const resumed=session.resumedSuccessor;
         const ticketDeadline=resumed&&resumed.roundKey===c.roundKey&&resumed.instrumentId===c.instrumentId
