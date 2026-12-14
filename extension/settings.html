@@ -13,7 +13,7 @@
     <div class="actions"><button id="workflowStart" class="primary" disabled>Start Manual</button><button id="workflowStop">Stop</button></div>
     <p id="workflowControlResult" class="detail-copy" role="status">One entry and at most one early close per cycle. A partial first cycle counts. At zero, Jev and order actions stop; observations may continue.</p>
   </section>
-  <div class="engines"><div class="engine"><strong>Observations</strong><small id="observationStatus">Not started</small></div><div class="engine"><strong>Jev</strong><small id="jevStatus">Checking connection</small></div></div>
+  <div class="engines"><div class="engine"><strong>Observations</strong><small id="observationStatus">Stopped</small><small id="observationDataStatus"></small></div><div class="engine"><strong>Jev</strong><small id="jevStatus">Checking connection</small></div></div>
   <p id="safetyStatus" class="notice" role="status" hidden></p>
   <div class="body">
     <div><h2 class="setting-title">Settings</h2><p class="detail-copy">The companion collects both owned tabs and runs Jev in the background. Keep Edge and the companion running; this page only changes settings.</p></div>
@@ -65,7 +65,7 @@
     <section id="limits" class="section"><div class="section-head"><h2>Limits &amp; exits</h2><span class="pill">MANUAL SUBMIT</span></div><p class="detail-copy">Manual close uses available confirmed contracts, less pending close reservations. Run limits apply in Manual and Auto modes. Closing an order does not guarantee a fill or profit.</p></section>
     <section class="section"><div class="section-head"><h2>Connection readback</h2><button id="refreshSettings">Refresh status</button></div><p id="provider" class="detail-copy">Provider not connected</p><p id="providerChecked" class="detail-copy">Session has not been verified</p><p id="lastSuccess" class="detail-copy">No successful forecast yet</p><p id="companionState" class="detail-copy">Checking companion</p><p class="mini">Status reflects this page's last check. Use Refresh status for a fresh readback.</p></section>
   </div>
-  <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Stop observations</button></footer>
+  <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Stop Observer</button></footer>
 </main>
 <script src="market.js"></script><script src="public-records.js"></script><script src="export-data.js"></script><script src="estimate.js"></script><script src="order-sizing.js"></script><script src="popup.js"></script>
 </body></html>

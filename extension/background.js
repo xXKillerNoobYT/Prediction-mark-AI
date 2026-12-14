@@ -1,15 +1,56 @@
 'use strict';
 if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','own-orders.js','own-order-receipt.js','own-execution.js','predict-history.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js','companion-startup.js');
+// storage.session survives worker suspension, but ends with the extension lifetime.
+// local storage holds tab hints and evidence, never permission to restart on reload.
+let coldStopCommand=null,observerStartTask=null,observerStartEpoch=0;
+async function initializeObserver(){
+  const session=chrome.storage.session;
+  if(session&&(await session.get('observerInitialized')).observerInitialized===true)return true;
+  const prior=await chrome.storage.local.get(['collectorCommandId']);
+  const id=Math.max(Date.now(),Number.isSafeInteger(prior.collectorCommandId)?prior.collectorCommandId:0)+1;
+  await chrome.storage.local.set({enabled:false,collectorStatus:'stopped',collectorCommandId:id,
+    collectorReadyCommandId:null,collectorActivationPending:null,observationBinding:null,jevRunning:false});
+  if(session)await session.set({observerInitialized:true});
+  coldStopCommand=id;
+  return true;
+}
+async function bootObserver(){
+  try{return await initializeObserver();}
+  catch{
+    // An unreadable lifetime must never restore a previous run or its ticket.
+    try{await chrome.storage.local.set({enabled:false,collectorStatus:'stopped',collectorReadyCommandId:null,
+      collectorActivationPending:null,observationBinding:null,jevRunning:false});}catch{}
+    return false;
+  }
+}
+let observerBoot=chrome.storage.session?bootObserver():null;
+async function confirmColdStop(){
+  if(!observerBoot||!await observerBoot||coldStopCommand===null)return;
+  const commandId=coldStopCommand;
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+  if(state.enabled!==false||state.collectorCommandId!==commandId)return;
+  // The companion rejects older commands even if this arrives after Start.
+  if((await workflowPost('/collector',{active:false,commandId}))?.status==='stopped')coldStopCommand=null;
+}
+function cancelObserverStart(){
+  observerStartEpoch++;
+  if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
+}
 let collectorNeedsActivation=false;
 const companionStartup=globalThis.CompanionStartup?.create({chrome,onChange:()=>publishCompanionStartup(),onReady:value=>{
   if(value.state==='ready_started')collectorNeedsActivation=true;
+  void confirmColdStop().catch(()=>{});
   connectObserver();
 },onUnavailable:()=>{void ensureCompanion({refresh:true});}});
 function publishCompanionStartup(){if(companionStartup)void chrome.storage.local.set({companionStartup:companionStartup.status()}).catch(()=>{});}
 async function ensureCompanion(options={}){if(!companionStartup)return null;const task=companionStartup.ensure(options);publishCompanionStartup();const value=await task;publishCompanionStartup();return value;}
 const companionReady=()=>!companionStartup||['ready_started','ready_preserved'].includes(companionStartup.status().state);
-chrome.runtime.onStartup?.addListener(()=>{void ensureCompanion();});
+chrome.runtime.onStartup?.addListener(()=>{
+  if(!chrome.storage.session)observerBoot=bootObserver();
+  void ensureCompanion();
+});
 chrome.runtime.onInstalled?.addListener(()=>{
+  if(!chrome.storage.session)observerBoot=bootObserver();
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
   }).catch(()=>{});
@@ -252,21 +293,14 @@ function startPanelWorkflow(message){
   const valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
   pendingWorkflowStart=attempt;
   const start=async()=>{
-    if(!companionReady()){
-      let dependency;
-      try{dependency=await messageDeadline(ensureCompanion(),globalThis.CompanionStartup.BUDGET_MS+1000);}
-      catch{dependency={state:'blocked',code:'STARTUP_TIMEOUT'};}
-      if(!valid())return workflow.status();
-      if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
-    }
-    let receivers;
-    try{receivers=await messageDeadline(ensureWorkflowObservations(valid,!!confirmOriginal),10000);}
-    catch(error){return valid()?{status:'observations_not_ready',reason:error.workflowCode||'observations_unavailable'}:workflow.status();}
+    const observer=await startObserver(valid);
     if(!valid())return workflow.status();
+    if(observer.status!=='started')return observer;
+    const receivers=observer.receivers;
     if(initial.stopPending){
       const current=()=>valid()&&receivers?.current()===true;
       let confirmed=false;
-      if(confirmOriginal&&current()){
+      if(confirmOriginal&&receivers.verify&&current()){
         try{confirmed=await messageDeadline(confirmOriginal(current,receivers.verify),10000);}catch{}
       }
       if(!valid())return workflow.status();
@@ -275,13 +309,13 @@ function startPanelWorkflow(message){
         return status.stopPending?{...status,observations:'active'}:{status:'prior_stop',observations:'active'};
       }
     }
-    const admissionCurrent=()=>valid()&&(!confirmOriginal||receivers.current());
+    const admissionCurrent=()=>valid()&&receivers.current();
     let admission;
     attempt.admissionStartedAt=Date.now();attempt.admissionExpiresAt=attempt.admissionStartedAt+5000;
     try{admission=await messageDeadline(prepareOwnedWorkflow(attempt,admissionCurrent),5000);}
     catch{admission={status:'app_entry_blocked',reason:'own_ledger_unavailable'};}
     if(!valid())return workflow.status();
-    if(!admissionCurrent())return {status:'observations_not_ready',reason:'collector_changed'};
+    if(!admissionCurrent())return {...workflow.status(),status:'observations_not_ready',reason:'collector_changed'};
     const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
     const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
@@ -852,7 +886,46 @@ async function prepareRatingsEntry(intent,valid,incidentStart){
     }
   };
 }
-async function ensureWorkflowObservations(valid,bindDocuments=false){
+// Standalone observation, Manual and confirmed Auto share one setup operation.
+// Only the workflow caller can proceed to Jev, and only after a fresh pair.
+function startObserver(requested=()=>true){
+  if(observerStartTask)return observerStartTask;
+  const epoch=observerStartEpoch;
+  let open=true;
+  const valid=()=>open&&epoch===observerStartEpoch&&requested();
+  const failed=reason=>({status:'observations_not_ready',reason});
+  async function start(){
+    if(observerBoot&&!await observerBoot)return failed('observer_initialization_failed');
+    if(!valid())return failed('collector_changed');
+    if(!companionReady()){
+      let dependency;
+      try{dependency=await messageDeadline(ensureCompanion(),globalThis.CompanionStartup.BUDGET_MS+1000);}
+      catch{dependency={state:'blocked',code:'STARTUP_TIMEOUT'};}
+      if(!valid())return failed('collector_changed');
+      if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
+    }
+    try{
+      const receivers=await messageDeadline(ensureWorkflowObservations(valid),23000);
+      return valid()&&receivers?{status:'started',receivers}:failed('collector_changed');
+    }catch(error){return failed(error.workflowCode||'observations_unavailable');}
+  }
+  const task=start().finally(()=>{open=false;if(observerStartTask===task)observerStartTask=null;});
+  observerStartTask=task;
+  return task;
+}
+function missingReceiver(error){
+  return /receiving end does not exist/i.test(error?.message||'');
+}
+function observedPair(state,url){
+  const o=state.observation,b=state.observationBinding;
+  if(!o||!state.spot||state.collectorReadyCommandId!==state.collectorCommandId
+    ||b?.collectorCommandId!==state.collectorCommandId||b.eventTabId!==state.eventTabId
+    ||b.roundKey!==o.roundKey||b.sourceUrl!==o.sourceUrl||url.split('?')[0]!==o.sourceUrl
+    ||!Market.publicEventUrl(url))return false;
+  try{return PublicRecords.snapshot(o,state.spot,false,'unknown',Date.now()).liveUsable===true;}
+  catch{return false;}
+}
+async function ensureWorkflowObservations(valid){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
   if(!valid())return;
   function matches(tab,kind,url){
@@ -890,36 +963,60 @@ async function ensureWorkflowObservations(valid,bindDocuments=false){
     collectorNeedsActivation=false;
   }
   connectObserver();
+  // History can be delayed or absent. Never hold up a fresh public pair on it.
+  void checkPredictHistory(true).catch(()=>{});
   // A reused tab can navigate or still be loading its document-idle receiver.
-  for(let n=0;n<35&&valid();n++){
+  const openedAt=Date.now(),refreshed=new Set();
+  let pairedWait=false;
+  for(let n=0;n<100&&valid()&&Date.now()-openedAt<20000;n++){
+    const missingReceivers=new Map();
     const probeRoles=()=>Promise.all(roles.map(async({id,kind,url})=>{
-      const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(()=>null);
+      const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(error=>{
+        if(missingReceiver(error))missingReceivers.set(id,version);
+        return null;
+      });
       const tab=await collectorTab(id);
       return reply?.status==='ready'&&reply.role===kind&&reply.collectorCommandId===commandId
-        &&matches(tab,kind,url)&&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url,documentId:reply.documentId}:null;
+        &&(matches(tab,kind,url)||kind==='event'&&Market.publicEventUrl(tab?.url))
+        &&reply.sourceUrl===tab.url.split('?')[0]?{version,href:tab.url,documentId:reply.documentId}:null;
     }));
     const ready=await probeRoles();
     if(!valid())return;
-    const bindingVersion=collectorBindingVersion,latest=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
+    const bindingVersion=collectorBindingVersion,latest=await chrome.storage.local.get([...entryMarketKeys,'spotTabId']);if(!valid())return;
     if(latest.enabled!==true||!bound(latest))throw changed();
     if(ready.every(Boolean)){
       const tabs=await Promise.all(roles.map(role=>collectorTab(role.id)));if(!valid())return;
       const current=()=>bindingVersion===collectorBindingVersion&&ready.every((value,index)=>
         value.version===tabNavigationVersions.get(roles[index].id)&&!replacedTabs.has(roles[index].id));
-      if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)&&(!bindDocuments||Market.publicEventUrl(ready[0].href))){
-        if(!bindDocuments)return;
-        if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return;
-        return {current,verify:async()=>{
-          const checked=await probeRoles();
-          const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
-          return current()&&state.enabled===true&&bound(state)&&checked.every((value,index)=>
-            value?.documentId===ready[index].documentId&&value.href===ready[index].href);
-        }};
+      if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)){
+        pairedWait=true;
+        if(observedPair(latest,ready[0].href)){
+          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current};
+          return {current,verify:async()=>{
+            const checked=await probeRoles();
+            const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+            return current()&&state.enabled===true&&bound(state)&&checked.every((value,index)=>
+              value?.documentId===ready[index].documentId&&value.href===ready[index].href);
+          }};
+        }
+      }
+    }else if(Date.now()-openedAt>=5000&&chrome.tabs.reload){
+      // Reloading an unpacked extension leaves pre-existing documents without
+      // receivers. Only refresh a still-bound, complete public tab once.
+      for(const [index,role] of roles.entries()){
+        if(ready[index]||refreshed.has(role.id)||!missingReceivers.has(role.id))continue;
+        const tab=await collectorTab(role.id);
+        if(!valid()||bindingVersion!==collectorBindingVersion)throw changed();
+        if(tab?.status!=='complete'||tab.pendingUrl||!matches(tab,role.kind,role.url)
+          ||tabNavigationVersions.get(role.id)!==missingReceivers.get(role.id)||replacedTabs.has(role.id))continue;
+        refreshed.add(role.id);
+        await chrome.tabs.reload(role.id).catch(()=>{});
       }
     }
-    await new Promise(resolve=>setTimeout(resolve,200));
+    await new Promise(resolve=>setTimeout(resolve,pairedWait?500:200));
   }
-  if(valid())throw Object.assign(Error('observer_document_unavailable'),{workflowCode:'observer_document_unavailable'});
+  const reason=pairedWait?'observer_pair_unavailable':'observer_document_unavailable';
+  if(valid())throw Object.assign(Error(reason),{workflowCode:reason});
 }
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
@@ -1063,6 +1160,7 @@ function messageDeadline(promise,ms,timeoutError) {
     .finally(()=>clearTimeout(timer));
 }
 async function collectFromVisiblePanel() {
+  if(observerBoot&&!await observerBoot)return {status:'inactive'};
   if(observerSocket?.readyState===1)return {status:'background_owned'};
   const state = await chrome.storage.local.get(['enabled','eventTabId','spotTabId','intervalSeconds','observation','collectorStatus']);
   await chrome.storage.local.set({panelLastTickAt:Date.now()});
@@ -1161,6 +1259,7 @@ async function saveObservation(message, sender) {
 }
 
 async function handleMessage(message, sender) {
+  if(observerBoot&&!await observerBoot)return message.type==='checkTab'?false:{status:'inactive'};
   if(message.type==='publicBtc'){
     const sourceUrl='https://robinhood.com/crypto/BTC',id=sender.tab.id;
     if(sender.frameId!==0||!Number.isInteger(id)||sender.tab.url.split('?')[0]!==sourceUrl||message.sourceUrl!==sourceUrl
@@ -1367,6 +1466,7 @@ function releaseCapture(owner){
   if(observingOwner===owner&&!owner.publicationPending){observingOwner=null;observing=false;}
 }
 async function collectPaired(request,epoch){
+  if(observerBoot&&!await observerBoot)return {status:'inactive'};
   if(publicationOwner)return {status:'busy'};
   if(pairedCollecting)return {status:'coalesced'};
   const expiresAt=Math.min(Date.now()+4500,Date.parse(request.at)+4500);
@@ -1881,6 +1981,21 @@ async function readPredictHistory(){
   return checkPredictHistory(false);
 }
 let historyTask=null;
+const predictHistoryUrl='https://robinhood.com/account/history?type=eventContracts';
+// Remember an already offered tab for this observation command. Closing it
+// must not cause a new tab every 30 seconds or on the next worker wake.
+let offeredHistory=null,historyRefresh=null;
+async function offerHistory(commandId,current){
+  const session=chrome.storage.session;
+  const offered=session?(await session.get('offeredHistory')).offeredHistory:offeredHistory;
+  if(offered===commandId||offeredHistory===commandId||!current())return false;
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+  if(!current()||state.enabled!==true||state.collectorCommandId!==commandId)return false;
+  await chrome.tabs.create({url:predictHistoryUrl,active:false});
+  offeredHistory=commandId;
+  if(session)await session.set({offeredHistory:commandId});
+  return true;
+}
 function checkPredictHistory(automatic){
   if(historyTask)return historyTask;
   historyTask=collectPredictHistory(automatic).finally(()=>{historyTask=null;});
@@ -1888,7 +2003,12 @@ function checkPredictHistory(automatic){
 }
 async function collectPredictHistory(automatic){
   if(!ownExecution)return {status:'ledger_unavailable'};
-  const quiet=()=>![...privateRequests].some(record=>record.event==='COMMIT')&&autoSession?.status().state!=='submitting';
+  const epoch=automatic?observerStartEpoch:null,version=automatic?collectorBindingVersion:null;
+  if(automatic&&observerBoot&&!await observerBoot)return {status:'inactive'};
+  const owner=automatic?await chrome.storage.local.get(['enabled','collectorCommandId']):null;
+  if(automatic&&(owner.enabled!==true||!Number.isSafeInteger(owner.collectorCommandId)||owner.collectorCommandId<1))return {status:'inactive'};
+  const quiet=()=>(!automatic||epoch===observerStartEpoch&&version===collectorBindingVersion)
+    &&![...privateRequests].some(record=>record.event==='COMMIT')&&autoSession?.status().state!=='submitting';
   if(!quiet())return {status:'submission_pending'};
   const book=await ownExecution.readBook(null,null,{includeHistory:true});
   if(!book.ledgerId)return {status:'ledger_unavailable'};
@@ -1900,8 +2020,10 @@ async function collectPredictHistory(automatic){
   const confirmations=candidates.map(item=>item.hint);
   if(!orderIds.length&&!confirmations.length)return {status:'no_known_receipts'};
   const tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
-    .filter(tab=>Number.isInteger(tab.id)&&PredictHistory.isHistoryUrl(tab.url)&&!tab.discarded&&!tab.frozen);
-  if(tabs.length!==1)return {status:'history_tab_required'};
+    .filter(tab=>Number.isInteger(tab.id)&&(PredictHistory.isHistoryUrl(tab.url)||PredictHistory.isHistoryUrl(tab.pendingUrl)));
+  if(automatic&&!tabs.length&&await offerHistory(owner.collectorCommandId,quiet))return {status:'history_opening'};
+  if(tabs.length!==1||tabs[0].discarded||tabs[0].frozen||tabs[0].pendingUrl||tabs[0].status==='loading'
+    ||!PredictHistory.isHistoryUrl(tabs[0].url))return {status:'history_tab_required'};
   const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0;
   const sameTab=()=>navigation===(tabNavigationVersions.get(tab.id)||0);
   let document=null,updated=0,corroborated=0;
@@ -1918,7 +2040,20 @@ async function collectPredictHistory(automatic){
         {frameId:0}).catch(reject);
     });
     try{receipt=await messageDeadline(pending,2000);}
-    finally{predictHistoryRequests.delete(requestId);}
+    catch(error){
+      // A pre-reload history document has no listener. Repair a hidden exact
+      // history page once, leaving visible pages and other account routes alone.
+      if(automatic&&missingReceiver(error)&&tab.active===false&&tab.url===predictHistoryUrl
+        &&historyRefresh!==owner.collectorCommandId&&chrome.tabs.reload){
+        const latest=await collectorTab(tab.id);
+        if(quiet()&&sameTab()&&!latest?.pendingUrl&&latest?.status==='complete'
+          &&latest.url===tab.url&&latest.active===false&&!latest.discarded&&!latest.frozen){
+          historyRefresh=owner.collectorCommandId;
+          await chrome.tabs.reload(tab.id);
+        }
+      }
+      return {status:'history_unverified',updated};
+    }finally{predictHistoryRequests.delete(requestId);}
     const {result,documentId,receivedAt}=receipt,after=await chrome.tabs.get(tab.id);
     const isCurrent=()=>quiet()&&sameTab()&&after.url===tab.url&&!after.discarded&&!after.frozen;
     if(!isCurrent()||document!==null&&document!==documentId||result?.requestId!==requestId||!Number.isSafeInteger(result.observedAt)
@@ -1949,6 +2084,15 @@ async function collectPredictHistory(automatic){
   return {status:'history_checked',updated,...(confirmations.length?{corroborated}:{})};
 }
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
+  if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
+    &&Object.keys(message).length===1){
+    if(message.type==='OBSERVER_CANCEL_START'){cancelObserverStart();reply({status:'received'});return false;}
+    if(message.type==='OBSERVER_START'){
+      startObserver().then(value=>reply(value.status==='started'?{status:'started'}:value),
+        ()=>reply({status:'observations_not_ready',reason:'observations_unavailable'}));
+      return true;
+    }
+  }
   if(message.type==='PREDICT_HISTORY_RESULT'){
     const pending=predictHistoryRequests.get(message.requestId);
     if(pending&&sender.id===chrome.runtime.id&&sender.tab?.id===pending.tabId&&sender.frameId===0
@@ -2111,7 +2255,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || !sender.tab?.url?.startsWith('https://robinhood.com/')) {
     return false;
   }
-  handleMessage(message, sender).then(reply, () => reply({status:'unavailable'}));
+  handleMessage(message, sender).then(reply, () => reply(message.type==='checkTab'?false:{status:'unavailable'}));
   return true;
 });
 if (chrome.sidePanel?.setPanelBehavior) {

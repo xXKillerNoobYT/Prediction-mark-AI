@@ -433,7 +433,7 @@ async function tick(request=null) {
     if(!Number.isSafeInteger(state.collectorCommandId)||state.collectorCommandId<0)return {status:'inactive'};
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await read(chrome.runtime.sendMessage({type:'checkTab'}));
-    if (!allowed) return;
+    if (allowed!==true) return;
     const inspectedRoute=collectorRoute();
     const settling=marketPageSettling(state.collectorRecovery);
     const checkedAt=Date.now();
@@ -444,7 +444,7 @@ async function tick(request=null) {
       ...(kind==='event'?{observation:value}:{spot:value})};};
     if(collectorRoute()!==inspectedRoute)return capture(location.pathname==='/crypto/BTC'?'spot':'event',null);
     if (location.pathname === '/crypto/BTC'){
-      if(!await read(chrome.runtime.sendMessage({type:'checkTab'})))return {status:'inactive'};
+      if(await read(chrome.runtime.sendMessage({type:'checkTab'}))!==true)return {status:'inactive'};
       const latest=await read(chrome.storage.local.get(['enabled','collectorCommandId']));
       if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||collectorRoute()!==inspectedRoute
         ||text(document.querySelector('h1'))!=='Bitcoin')return {status:'inactive'};
@@ -473,7 +473,7 @@ async function tick(request=null) {
     if(decision.resetDiscovery){hubTabClicked=false;attemptedDiscoveryKey=null;}
     await chrome.storage.local.set({collectorRecovery:decision.state, collectorStatus:decision.status});
     current();
-    if (!await read(chrome.runtime.sendMessage({type:'checkTab'}))) return;
+    if (await read(chrome.runtime.sendMessage({type:'checkTab'}))!==true) return;
     const latest = await read(chrome.storage.local.get(['enabled','collectorCommandId']));
     if (latest.enabled !== true || latest.collectorCommandId !== state.collectorCommandId) return;
     if(collectorRoute()!==inspectedRoute)return capture('event',null);

@@ -69,6 +69,7 @@ if (globalThis.chrome?.storage) {
   let lastProviderRoundKey = null;
   let captureStatus = '';
   let observationAction = null;
+  let observationError = '';
   let observationActionId = 0;
   let jevControlError = '';
   let pendingJevAction = null;
@@ -610,7 +611,7 @@ if (globalThis.chrome?.storage) {
         if(book.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
           ||!checkedAt)return unavailable;
         if(book.receiptEvidence==='first_receipt_missing'&&book.observedCompletions?.length)
-          return checked+'Robinhood showed an order completion without an order reference. Costs stay reserved. Keep Predict history open for automatic checks or expand the matching order there.';
+          return checked+'Robinhood showed an order completion without an order reference. Costs stay reserved. The observer opens Predict history when needed. Expand a matching order there if the automatic check misses it.';
         switch(book.receiptEvidence){
           case 'known_reference': return checked+'A matching Robinhood order reference was saved for each unresolved attempt. Verify the order status against that reference in its original market.';
           case 'first_receipt_missing': return checked+'The unresolved app attempts had no matched receipt saved. The app needs evidence linking its submission attempt to a specific Robinhood order.';
@@ -622,7 +623,7 @@ if (globalThis.chrome?.storage) {
     const executionHeld=workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only'
       ||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain';
     if(book?.historicalAwaitingVerification>0&&book.observedCompletions?.length)
-      return 'A previous market showed a completion without an order reference. Costs stay reserved pending verification. Keep Predict history open for automatic checks or expand the matching order there.';
+      return 'A previous market showed a completion without an order reference. Costs stay reserved pending verification. The observer opens Predict history when needed. Expand a matching order there if the automatic check misses it.';
     if(isOwnSubmissionUnknown(manualStatus)||executionHeld)return unavailable;
     return Number.isSafeInteger(book?.historicalAwaitingVerification)&&book.historicalAwaitingVerification>0
       ?'Prior app orders are awaiting Robinhood history verification. Their costs remain reserved.':'';
@@ -894,7 +895,7 @@ if (globalThis.chrome?.storage) {
     } catch {}
     const spot = PublicRecords.sanitizeSpot(state.spot);
     let renderAt;
-    const status = PublicRecords.snapshot(observation, spot, state.enabled === false,
+    const status = PublicRecords.snapshot(observation, spot, state.enabled !== true,
       state.logStatus || 'unknown', renderAt=Date.now());
     const eventSource=sourceDisplay(status.sourceHealth),btcSource=sourceDisplay(status.spotContext);
     const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
@@ -927,7 +928,7 @@ if (globalThis.chrome?.storage) {
     if (estimate) {
       if (!providerReachable) states.push('provider unavailable');
       else if (!providerStatus?.running) states.push('Jev paused');
-      if (state.enabled!==true) states.push('observations paused');
+      if (state.enabled!==true) states.push('observations stopped');
       if (estimate.roundKey!==observation?.roundKey) states.push('previous round');
       else if (!localMatch) states.push('contract terms changed');
       if (Date.now()>=Date.parse(estimate.expiresAt)) states.push('expired');
@@ -974,8 +975,8 @@ if (globalThis.chrome?.storage) {
     setText('safetyStatus',workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?`${ratingsMode} ratings are running. Buying is locked while an earlier app order is unverified.`:recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${manualRepair?'Current inputs are ready. Resume rechecks order eligibility for Manual.':safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
       :safety?.state==='syncing'?'Waiting for verified current market inputs.':'');
     if(byId('safetyStatus'))byId('safetyStatus').hidden=!recovering&&!latched&&safety?.state!=='syncing';
-    setText('toggleObservations',observationAction==='start'?'Starting observations…':observationAction==='stop'?'Pausing observations…':state.enabled===true?'Pause observations':'Start observations');
-    if(byId('toggleObservations'))byId('toggleObservations').disabled=!!observationAction;
+    setText('toggleObservations',state.enabled===true?'Stop Observer':'Start Observer');
+    if(byId('toggleObservations'))byId('toggleObservations').disabled=!stateLoaded||!!observationAction;
     for(const viewSide of ['YES','NO']){
       const prices=estimate?.targets?.[viewSide],prefix=viewSide.toLowerCase();
       setText(prefix+'Minimum',valid?cents(prices?.lowOfferCents):'—');setText(prefix+'Recommended',valid?cents(prices?.preferredCents):'—');setText(prefix+'Maximum',valid?cents(prices?.maximumCents):'—');
@@ -998,12 +999,15 @@ if (globalThis.chrome?.storage) {
     setText('estimateQuote', displayEstimate ? `${displaySide} ${displayTarget?.quoteKind || 'unknown'} original quote ${displayTarget?.observedAt || 'time unknown'}: bid ${cents(displayTarget?.quoteBidCents)}, ask ${cents(displayTarget?.quoteAskCents)}; ${displayTarget?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(displayTarget?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
     setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (!currentProvider&&companionStartupMessage()) || providerFailure?.detail || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
-    setText('observerControlStatus',state.enabled===false
+    setText('observerControlStatus',state.enabled!==true
       ? !pendingJevAction && !stopUnconfirmed && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
         : 'Observations stopped locally. Jev stop is unconfirmed.'
       : 'Observations can collect history while Jev is stopped.');
-    setText('observationStatus', state.enabled === false ? 'Stopped' : state.enabled
-      ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s` : 'Not started');
+    setText('observationStatus',state.enabled===true?'Started':'Stopped');
+    if(state.enabled===true&&quoteDisplayBound&&status.liveUsable)observationError='';
+    setText('observationDataStatus',observationError||(state.enabled===true
+      ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s`
+      : ''));
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
       : `${ratings?'Running · ratings only':recovering&&!contextWaiting?'Paused — recovering':latched?'Auto-paused':providerFailure?providerFailure.title:contextWaiting?'Waiting for usable input':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', displayForecast ? `Last forecast ${displayForecast.inputAsOf} · ${ageLabel(displayForecast.inputAsOf)}${!valid?' · historical only':''}` : 'No successful forecast yet');
@@ -1038,7 +1042,7 @@ if (globalThis.chrome?.storage) {
     const policyReasons=[...new Set([...(rec?.reasonCodes || []),...(providerStatus?.estimateValidity?.reasonCodes || [])]
       .map(code=>reasonLabels[code]).filter(Boolean))];
     const waitReason=!providerReachable?'Jev connection unavailable':!providerStatus?.configured?'Jev not connected'
-      :state.enabled!==true?'observations paused':!issued?displayForecast?'waiting for next fresh forecast; previous result is historical only':'waiting for first forecast'
+      :state.enabled!==true?'observations stopped':!issued?displayForecast?'waiting for next fresh forecast; previous result is historical only':'waiting for first forecast'
       :!localMatch?'market inputs changed; waiting for next forecast'
       :Date.now()>=Date.parse(issued.expiresAt)?'forecast expired; waiting for next forecast'
       :!status.usable?'current observations incomplete or stale'
@@ -1124,8 +1128,8 @@ if (globalThis.chrome?.storage) {
       : 'BTC spot context unavailable');
     setText('legendStatus','Legend price/ranges unavailable: safe public DOM provenance unverified. Today is not rolling 24h.');
     setText('missing', `Missing public fields: ${status.missing.length ? status.missing.join(', ') : 'none'}`);
-    setText('collector', state.enabled === false ? 'Collector stopped'
-      : `Collector ${state.enabled ? findingMarket ? `Finding current market · ${state.collectorStatus || 'waiting'}` : state.collectorStatus || 'waiting' : 'not activated'}`);
+    setText('collector', state.enabled !== true ? 'Collector stopped'
+      : `Collector ${findingMarket ? 'Finding current market · ' : ''}${state.collectorStatus || 'waiting'}`);
     setText('log', `Last write report: ${state.logStatus || companion?.logStatus || 'unknown'}`);
     setText('companionState', companionStartupMessage() || `Companion ${companionReachability}`
       + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''));
@@ -1268,7 +1272,7 @@ if (globalThis.chrome?.storage) {
     try {
       if (action==='start') {
         const current=await chrome.storage.local.get('enabled');
-        if (current.enabled!==true) await startObservations();
+        if (current.enabled!==true && !await startObservations()) return;
         if (generation!==providerGeneration) return;
         const ready=await chrome.storage.local.get('enabled');
         if (generation!==providerGeneration) return;
@@ -1374,7 +1378,7 @@ if (globalThis.chrome?.storage) {
   }
   async function workflowRequest(type,extra={}){
     // The worker owns the complete Start attempt, including the bounded cold launch.
-    if(type==='WORKFLOW_START')return chrome.runtime.sendMessage({type,...extra});
+    if(type==='WORKFLOW_START'||type==='OBSERVER_START')return chrome.runtime.sendMessage({type,...extra});
     let timer;
     try{return await Promise.race([chrome.runtime.sendMessage({type,...extra}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('workflow_response_unconfirmed')),15000);})]);}
     finally{clearTimeout(timer);}
@@ -1520,11 +1524,18 @@ if (globalThis.chrome?.storage) {
     }
     autoConfirmation=null;return startWorkflow(mode,persisted);
   }
+  function observerFailure(reason){
+    if(reason==='observer_pair_unavailable')return 'The observer started. Waiting for matching fresh BTC event and price data. [observer_pair_unavailable]';
+    if(reason==='observer_initialization_failed')return 'The observer stayed stopped. Setup failed. [observer_initialization_failed]';
+    const code=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed','observer_document_unavailable'].includes(reason)?reason:'observations_unavailable';
+    return `Public observer setup unconfirmed [${code}].`;
+  }
   async function startWorkflow(mode,preferences,persistQuickStart=false){
     if(workflowBusy||workflowRecovering()||!stateLoaded)return;
     const generation=++workflowGeneration,providerToken=providerGeneration;
     workflowBusy=true;privateUiGeneration++;renderWorkflow();
-    setText('workflowControlResult','Starting observations and Jev. Orders wait for verified current inputs.');
+    observationError='';
+    setText('workflowControlResult','Checking the observer and current pages before starting Jev.');
     try{
       const limits={...workflowLimits(preferences,mode),roundLimit:preferences.cycleLimit};
       const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
@@ -1533,8 +1544,7 @@ if (globalThis.chrome?.storage) {
         autoConfirmation=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
       }
       if(value?.status==='observations_not_ready'){
-        const reason=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed','observer_document_unavailable'].includes(value.reason)?value.reason:'observations_unavailable';
-        setText('workflowControlResult',`Public observer setup unconfirmed [${reason}]. ${mode==='auto'?'Auto':'Manual'} did not start.`);return;
+        setText('workflowControlResult',`${observerFailure(value.reason)} ${mode==='auto'?'Auto':'Manual'} did not start.`);return;
       }
       if(value?.status==='prior_stop'){
         setText('workflowControlResult','Public observation is enabled. The prior Stop completed during setup. Press Start again to begin a new run.');return;
@@ -1753,7 +1763,7 @@ if (globalThis.chrome?.storage) {
         ?result.updated>0?`Verified updates for ${result.updated} app order${result.updated===1?'':'s'}.`
           :result.corroborated>0?'No new order reference.':'No new matching broker evidence. Unverified commitments stay reserved.'
         :status==='submission_pending'?'Wait for the active submission to finish before checking history.'
-        :status==='history_tab_required'?'Open one Robinhood Predict order history tab and try again.'
+        :status==='history_tab_required'?'The observer opens Predict history when needed. If you closed it, reopen it to retry. Keep only one history tab.'
         :status==='no_known_receipts'?'No app receipts are ready for a history check. Unverified commitments stay reserved.'
         :'Predict history could not be verified. Commitments are unchanged.';
       const comparison=status==='history_checked'&&Number.isSafeInteger(result.corroborated)
@@ -1965,12 +1975,12 @@ if (globalThis.chrome?.storage) {
     finally {if(privateMutation===mutation)privateMutation=null;render();}
   }
 
-  async function notifyCollector(active, id) {
+  async function notifyCollectorStop(id) {
     try {
       const response = await fetch('http://127.0.0.1:8765/collector', {
         method:'POST',
         headers:{'Content-Type':'application/json', 'X-Market-Observer':'1'},
-        body:JSON.stringify({active, commandId:id}), signal:AbortSignal.timeout(3000),
+        body:JSON.stringify({active:false, commandId:id}), signal:AbortSignal.timeout(3000),
       });
       if (!response.ok) throw Error('unavailable');
     } catch {
@@ -2014,6 +2024,7 @@ if (globalThis.chrome?.storage) {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if(changes.enabled||changes.collectorCommandId)observationError='';
     if(changes.appOwnedHistoryFills)void refreshOwnPool();
     const preferences=changes.workflowPreferences;
     if(autoConfirmation&&preferences){
@@ -2232,14 +2243,16 @@ if (globalThis.chrome?.storage) {
     setText('intervalStatus', `Saved ${value}s.`);
   });
   async function stopObservations() {
-    const actionId=++observationActionId;observationAction='stop';
+    // A lost worker must not prevent the local Stop or companion notification.
+    try{void chrome.runtime.sendMessage({type:'OBSERVER_CANCEL_START'}).catch(()=>{});}catch{}
+    const actionId=++observationActionId;observationAction='stop';observationError='';
     activationGeneration++;
     observationStopGeneration++;
     const id = commandId();
     const stopping=providerControl('stop');
     try {
       await chrome.storage.local.set({enabled:false, collectorCommandId:id});
-      await notifyCollector(false, id);
+      await notifyCollectorStop(id);
       await stopping;
     } finally {if(actionId===observationActionId)observationAction=null;render();}
   }
@@ -2264,46 +2277,32 @@ if (globalThis.chrome?.storage) {
   async function activateObservations() {
     if (activating) return;
     const generation = ++activationGeneration;
-    const id = commandId();
     activating = true;
-    const actionId=++observationActionId;observationAction='start';
-    if (byId('activate')) byId('activate').disabled = true;
+    const actionId=++observationActionId;observationAction='start';observationError='';
     render();
     try {
-      const current = await chrome.storage.local.get(['eventTabId', 'spotTabId']);
-      if (generation !== activationGeneration) return;
-      await chrome.storage.local.set({collectorCommandId:id,collectorReadyCommandId:null,observationBinding:null});
-      if (generation !== activationGeneration) return;
-      async function ensureTab(id, url) {
-        if (id) {
-          try {
-            const tab = await chrome.tabs.get(id);
-            const isSpot = url.endsWith('/crypto/BTC') && tab.url?.startsWith(url);
-            const isEvent = !url.endsWith('/crypto/BTC')
-              && (tab.url === 'https://robinhood.com/prediction-markets'
-                || (tab.url?.startsWith('https://robinhood.com/events/')
-                  && /^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(tab.url)));
-            if (isSpot || isEvent) return id;
-          } catch {}
-        }
-        return (await chrome.tabs.create({url, active:false})).id;
+      const result=await workflowRequest('OBSERVER_START');
+      if(generation!==activationGeneration)return false;
+      if(result?.status==='companion_not_ready'){
+        if(result.dependency)state.companionStartup=result.dependency;
+        observationError=companionStartupMessage()||'Companion startup unconfirmed.';
+        return false;
       }
-      const eventTabId = await ensureTab(current.eventTabId, 'https://robinhood.com/prediction-markets');
-      await chrome.storage.local.set({eventTabId});
-      if (generation !== activationGeneration) return;
-      const spotTabId = await ensureTab(current.spotTabId, 'https://robinhood.com/crypto/BTC');
-      await chrome.storage.local.set({spotTabId});
-      if (generation !== activationGeneration) return;
-      await chrome.storage.local.remove(['rolloverPending']);
-      if (generation !== activationGeneration) return;
-      await notifyCollector(true, id);
-      if (generation !== activationGeneration) return;
-      await chrome.storage.local.set({enabled:true,collectorStatus:'waiting'});
-      if (generation !== activationGeneration) await chrome.storage.local.set({enabled:false});
+      if(result?.status!=='started'){
+        observationError=result?.reason==='observer_pair_unavailable'
+          ?'Waiting for matching BTC event and price data.':observerFailure(result?.reason);
+        return false;
+      }
+      const current=await chrome.storage.local.get('enabled');
+      if(generation!==activationGeneration)return false;
+      if(current.enabled!==true){observationError=observerFailure('collector_not_confirmed');return false;}
+      return true;
+    } catch {
+      if(generation===activationGeneration)observationError=observerFailure('observations_unavailable');
+      return false;
     } finally {
       activating = false;
       if(actionId===observationActionId)observationAction=null;
-      if (byId('activate')) byId('activate').disabled = false;
       render();
     }
   }

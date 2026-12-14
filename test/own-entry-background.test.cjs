@@ -1407,6 +1407,16 @@ test('public observation is activated before ledger rejection for both modes and
   for(const mode of ['manual','auto'])for(const cycleLimit of [5,0]){
     const initialState={enabled:false,appOwnedEntryEnrollment:{schema:'app-owned-enrollment/v1',ledgerId:'missing',profileScope:'missing'}};
     const f=fixture({realWorkflow:true,initialState});
+    const send=f.context.chrome.tabs.sendMessage;
+    f.context.chrome.tabs.sendMessage=async(tab,message,...args)=>{
+      if(message.type==='observerStartupStatus'&&tab===2){
+        assert.equal(f.state.enabled,true);
+        f.state.collectorReadyCommandId=f.state.collectorCommandId;
+        f.state.observationBinding={eventTabId:1,collectorCommandId:f.state.collectorCommandId,
+          sourceUrl:f.state.observation.sourceUrl,roundKey:f.state.observation.roundKey};
+      }
+      return send(tab,message,...args);
+    };
     const result=await f.call({type:'WORKFLOW_START',mode,cycleLimit,limits:{...limits,roundLimit:cycleLimit},requireStopped:true});
     assert.equal(f.state.enabled,true);assert.ok(f.state.collectorCommandId>1);
     assert.equal(result.status,'app_entry_blocked');assert.equal(result.reason,'own_ledger_unavailable');
@@ -2502,4 +2512,57 @@ test('Auto final UNKNOWN preserves both earlier recoveries through Countdown 3',
   assert.equal(controls.filter(command=>command.action==='continue_manual_ratings').length,2);
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts.map(attempt=>attempt.state),['UNKNOWN','UNKNOWN','UNKNOWN']);
   assert.equal(f.state.appOwnedEntryEnrollment.observations.length,3);
+});
+
+test('Start Observer opens only needed Predict history in the background, without collecting while stopped',async()=>{
+  const f=fixture({completionObserved:true});await f.ready();
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
+  const saved=journalState(f),historyRead=()=>({rows:[],matches:[],corroborated:0});
+  const g=fixture({initialState:saved,historyRead}),tabs=g.context.chrome.tabs,created=[];
+  const url='https://robinhood.com/account/history?type=eventContracts';
+  const ready=async()=>{for(let i=0;i<12;i++)await new Promise(setImmediate);};
+  tabs.query=async()=>[{id:4,url:'https://robinhood.com/account/history?type=stocks'}];
+  tabs.create=async opts=>{created.push({...opts});return {id:3,...opts};};
+  g.state.enabled=false;
+  historyRead.tick();await ready();assert.equal(created.length,0);
+  g.state.enabled=true;
+  const journal=structuredClone(g.state.appOwnedEntryJournal);
+  const status=await g.call({type:'OBSERVER_START'});await ready();
+  assert.equal(status.status,'started');
+  assert.deepEqual(created,[{url,active:false}]);
+  historyRead.tick();historyRead.tick();await ready();assert.equal(created.length,1);
+  g.state.collectorCommandId++;
+  tabs.query=async()=>[{id:3,pendingUrl:url,status:'loading'}];
+  historyRead.tick();await ready();assert.equal(created.length,1);
+  tabs.query=async()=>[{id:3,url,active:false},{id:4,url,active:true}];
+  historyRead.tick();await ready();assert.equal(created.length,1);
+  assert.equal(g.clicks(),0);assert.deepEqual(g.state.appOwnedEntryJournal,journal);
+  assert.equal(g.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);
+});
+test('no history tab on an empty ledger and no late history opening after Stop',async()=>{
+  const f=fixture({completionObserved:true});await f.ready();
+  const created=[];f.context.chrome.tabs.create=async opts=>created.push(opts);
+  await vm.runInContext('checkPredictHistory(true)',f.context);
+  assert.equal(created.length,0);
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
+  const g=fixture({initialState:journalState(f),historyRead:()=>[]});
+  const tabs=g.context.chrome.tabs;
+  tabs.create=async opts=>created.push(opts);
+  tabs.query=async()=>{g.state.enabled=false;await g.call({type:'OBSERVER_CANCEL_START'});return [];};
+  await vm.runInContext('checkPredictHistory(true)',g.context);
+  assert.equal(created.length,0);assert.equal(g.clicks(),0);
+});
+test('only one missing receiver on an untouched background history route can be refreshed',async()=>{
+  const f=fixture({completionObserved:true});await f.ready();
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
+  const g=fixture({initialState:journalState(f),historyRead:()=>[]});
+  const tabs=g.context.chrome.tabs,refresh=[];
+  const tab={id:3,url:'https://robinhood.com/account/history?type=eventContracts',status:'complete',active:true};
+  tabs.query=async()=>[tab];tabs.get=async()=>tab;
+  tabs.sendMessage=async()=>{throw Error('Receiving end does not exist.');};
+  tabs.reload=async id=>refresh.push(id);
+  await vm.runInContext('checkPredictHistory(true)',g.context);assert.deepEqual(refresh,[]);
+  tab.active=false;
+  for(let n=0;n<2;n++)await vm.runInContext('checkPredictHistory(true)',g.context);
+  assert.deepEqual(refresh,[3]);assert.equal(g.clicks(),0);
 });
