@@ -534,8 +534,7 @@ async function automaticContext(statusOnly=false){
     const privateContext=privateReply?.snapshot,held=privateContext?.position;
     const appContext=globalThis.Proposals?.appContext?.(privateReply,at);
     const nativeBinding=privateContext?.binding;
-    const freshnessWait=latest.collectorReadyCommandId!==latest.collectorCommandId
-      &&Number.isSafeInteger(latest.collectorCommandId)&&Number.isSafeInteger(latest.eventTabId)
+    const matchingTicket=Number.isSafeInteger(latest.collectorCommandId)&&Number.isSafeInteger(latest.eventTabId)
       &&typeof o?.roundKey==='string'&&o.roundKey.trim()&&typeof o?.sourceUrl==='string'&&o.sourceUrl.trim()
       &&o.terms&&Date.parse(o.window?.start)<=at&&at<Date.parse(o.window?.end)
       &&Date.parse(o.window.end)-Date.parse(o.window.start)===900000
@@ -543,18 +542,24 @@ async function automaticContext(statusOnly=false){
       &&nativeBinding?.roundKey===o.roundKey&&nativeBinding?.sourceUrl===o.sourceUrl
       &&typeof nativeBinding?.contractFingerprint==='string'&&nativeBinding.contractFingerprint.trim()
       &&nativeBinding.contractFingerprint===PublicRecords.contractFingerprint(o);
+    const freshnessWait=latest.collectorReadyCommandId!==latest.collectorCommandId&&matchingTicket;
     const entrySourcesReady=['YES','NO'].some(side=>quotes[side]?.askStatus==='fresh');
     const heldBid=quotes[held?.side],closeSourceReady=held?.state==='held'&&privateContext?.orders?.state==='known'
       &&heldBid?.bidStatus==='fresh'&&Number.isFinite(heldBid.bid)&&Math.floor(heldBid.bid)>=1;
+    const recoverySource=workflow?.autoRecoverySource?.(provider);
     let reason=null;
     if(at<started||at-started>=3000)reason='context_read_stale';
-    else if(latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId
+    else if(recoverySource==='unverified'||latest.enabled!==true||latest.collectorCommandId!==state.collectorCommandId||latest.eventTabId!==state.eventTabId
       ||latest.observation?.roundKey!==state.observation?.roundKey)reason='observation_session_changed';
     else if(binding?.collectorCommandId!==latest.collectorCommandId||binding?.eventTabId!==latest.eventTabId
       ||binding?.roundKey!==o?.roundKey||binding?.sourceUrl!==o?.sourceUrl||latest.collectorReadyCommandId!==latest.collectorCommandId&&!freshnessWait)reason='current_market_unverified';
     else if(provider.running!==true||provider.safety?.ready!==true||latest.jevRunning!==true||latest.safetyState!=='healthy')reason='jev_or_safety_paused';
     else if(session?.phase!=='active'||!session.anchorStart)reason='analysis_session_inactive';
     else if(freshnessWait||!snapshot.liveUsable||!entrySourcesReady&&!closeSourceReady)reason='fresh_observed_quotes_required';
+    const collectorLag=reason==='jev_or_safety_paused'&&provider.running===true&&provider.safety?.ready===true
+      &&provider.safety.state==='healthy'&&!provider.safety.incidentId&&typeof latest.jevRunning==='boolean'
+      &&['healthy','syncing','paused'].includes(latest.safetyState)&&matchingTicket&&!freshnessWait
+      &&recoverySource==='current';
     const cost=provider.runningCostEstimate,runningCostEstimate=cost?{status:cost.status,value:cost.value,roundStart:cost.roundStart,asOf:cost.asOf}:null;
     const settlementFeeCents=provider.settings?.decisionCosts?.settlementFeeCents??null;
     const proposals=Proposals.build({forecast:provider.lastForecast,observation:o,spot:latest.spot,running:latest.enabled,
@@ -575,7 +580,7 @@ async function automaticContext(statusOnly=false){
     const priorTicket=nativeBinding&&nativeBinding.roundKey!==o?.roundKey;
     const successorProof=priorTicket&&provider.running===true&&provider.safety?.ready===true&&latest.safetyState==='healthy'
       &&entryMarketProof(latest);
-    const value={ready:!reason,reason,verifiedSuccessorTicketWait:!!successorProof&&successorProof.binding.roundKey===o.roundKey,
+    const value={ready:!reason,reason,collectorLag,verifiedSuccessorTicketWait:!!successorProof&&successorProof.binding.roundKey===o.roundKey,
       boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
       acquisitionGrace:provider.running===true&&provider.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId,
@@ -583,7 +588,7 @@ async function automaticContext(statusOnly=false){
       forecastRefreshPending:provider.forecastRefreshPending===true&&provider.safety?.ready===true,
       sessionId:session?.anchorStart,roundKey:o?.roundKey,roundEnd:o?.window?.end,instrumentId:o?.exchangeContractId??null,
       sessionDeadline:session?.deadline,elapsedRounds:session?.elapsedWindows||0,roundLimit:session?.limit,runningCostEstimate,settlementFeeCents,
-      sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle?[]:Object.values(proposals.sides).flat().map(p=>entryAction(p)
+      sizingFingerprint:OrderSizing.fingerprint(latest.orderSizing),proposals:waitingForNextCycle||collectorLag?[]:Object.values(proposals.sides).flat().map(p=>entryAction(p)
         ?{...p,entryAuthority:entryState.authority,...(entryState.blocked?{eligible:false,syncEligible:false,reasons:[...(p.reasons||[]),'research_entry_changed']}:{} )}:p),privateReply,waitingForNextCycle,
       workflowCycle:workflow?.cycleStatus(o?.roundKey),settlementContextReady,settlementWait};
     if(settlementPending)queueSettlementProof(value,latest);

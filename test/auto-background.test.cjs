@@ -811,6 +811,19 @@ test('Auto recovery with lagging collector flags still fails closed on changed a
   }
 });
 
+test('Auto rechecks observer and ticket after lagging collector flags clear',async()=>{
+  for(const fault of ['observer','document']){
+    const r=await interruptedSuccessor();
+    r.state.safetyState='syncing';await r.tick();assert.equal(r.status().recoveryPending,true);
+    r.state.safetyState='healthy';r.proposal.strength=10;
+    if(fault==='observer')r.provider.safety.observerInstanceId='replacement';
+    else r.account.binding.documentId='replacement';
+    await r.tick();
+    assert.equal(r.status().state,'paused',fault);assert.equal(r.status().recoveryPending,false,fault);
+    assert.equal(r.events.filter(e=>e.event==='PREPARE').length,1,fault);
+  }
+});
+
 test('a confirmed owned prior fill allows current Auto evaluation while settlement proof still runs',async()=>{
   for(const scenario of ['owned fill','retained owned fill','foreign order','changed native identity','unknown fees','covered quantity mismatch','exhausted pool']){
     const r=rig({workflowWrites:true,settlement:true});

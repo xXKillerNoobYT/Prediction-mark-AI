@@ -30,6 +30,8 @@ function workflowHealth(value){
   const count=key=>Number.isInteger(value[key])&&value[key]>=0&&value[key]<=20?value[key]:null;
   const flag=key=>typeof value[key]==='boolean'?value[key]:null;
   const reasons=['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
+    'jev_or_safety_paused','current_market_unverified','observation_session_changed',
+    'observer_tab_changed','observer_disconnected','settings_or_session_changed',
     'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
     'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain','blocked'];
