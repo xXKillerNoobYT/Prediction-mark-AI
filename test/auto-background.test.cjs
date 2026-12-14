@@ -40,7 +40,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'},
     ...(executionBook?{executionBook:structuredClone(executionBook)}:{})});
   const chrome={storage:{...(observerSession?{session:observerSession}:{}),local:{async get(keys){if(storageReadHook)await storageReadHook(keys);return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
-    tabs:{onUpdated:{addListener(fn){updateTab=fn;}},async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
+    tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
       if(nativeReplyHook){const value=await nativeReplyHook(m);if(value!==undefined)return value;}
       if(respond?.(m,{account,setOrder:value=>order=value,now:()=>now}))return reply();
@@ -57,6 +57,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       }
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
+  chrome.tabs.onUpdated={addListener(fn){updateTab=fn;}};
   // Mock public collection after activation separately from the provider.
   const save=chrome.storage.local.set;
   chrome.storage.local.set=async v=>{
