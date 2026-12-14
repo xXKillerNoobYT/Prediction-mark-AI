@@ -317,7 +317,8 @@ function startPanelWorkflow(message){
     if(!valid())return workflow.status();
     if(!admissionCurrent())return {...workflow.status(),status:'observations_not_ready',reason:'collector_changed'};
     const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
-    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume);
+    const observerProof={current:admissionCurrent,verify:()=>messageDeadline(receivers.verifyPair(),1800).catch(()=>false)};
+    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume,observerProof);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
       return workflow.stop('paused','source_or_safety_paused');
     // The explicitly requested countdown may own a run while waiting for its
@@ -991,13 +992,19 @@ async function ensureWorkflowObservations(valid){
       if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)){
         pairedWait=true;
         if(observedPair(latest,ready[0].href)){
-          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current};
-          return {current,verify:async()=>{
+          // Keep Stop confirmation bound to the original documents. Recheck the
+          // live pair separately after journal writes and provider configuration.
+          const verify=async(requirePair=false)=>{
+            if(!current())return false;
             const checked=await probeRoles();
-            const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);
+            const state=await chrome.storage.local.get([...entryMarketKeys,'spotTabId']);
             return current()&&state.enabled===true&&bound(state)&&checked.every((value,index)=>
-              value?.documentId===ready[index].documentId&&value.href===ready[index].href);
-          }};
+              value&&value.documentId===ready[index].documentId&&value.href===ready[index].href)
+              &&(!requirePair||state.observation?.roundKey===latest.observation.roundKey&&observedPair(state,ready[0].href));
+          };
+          const verifyPair=()=>verify(true);
+          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current,verifyPair};
+          return {current,verifyPair,verify:()=>verify()};
         }
       }
     }else if(Date.now()-openedAt>=5000&&chrome.tabs.reload){

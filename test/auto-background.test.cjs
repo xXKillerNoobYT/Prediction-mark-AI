@@ -8,7 +8,7 @@ const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
 function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,pairOnStart=true,observerSession=null,collectorGate=null,timers=null,workflowFetch=null,buildProposals=null,onProposalBuild=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
-  let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
+  let tabReadHook=null,nativeReplyHook=null,storageReadHook=null,updateTab;
   let executionBook=null;
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
@@ -40,7 +40,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'},
     ...(executionBook?{executionBook:structuredClone(executionBook)}:{})});
   const chrome={storage:{...(observerSession?{session:observerSession}:{}),local:{async get(keys){if(storageReadHook)await storageReadHook(keys);return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
-    tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
+    tabs:{onUpdated:{addListener(fn){updateTab=fn;}},async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
       if(nativeReplyHook){const value=await nativeReplyHook(m);if(value!==undefined)return value;}
       if(respond?.(m,{account,setOrder:value=>order=value,now:()=>now}))return reply();
@@ -119,7 +119,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       Object.assign(p,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(now),expiresAt:iso(now+15000)});},
     retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,fresh:()=>liveUsable=true,
     tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context),tabRead:fn=>tabReadHook=fn,nativeReply:fn=>nativeReplyHook=fn,
-    invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context),privateRequest:message=>context.requestPrivate(message),storageRead:fn=>storageReadHook=fn};
+    updateTab:(id,change)=>updateTab(id,change),invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context),privateRequest:message=>context.requestPrivate(message),storageRead:fn=>storageReadHook=fn};
 }
 
 const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
@@ -1631,3 +1631,35 @@ test('old receiver is refreshed once after five seconds and never during a valid
   const result=await r.invoke({type:'OBSERVER_START'});
   assert.equal(result.status,'started');assert.deepEqual(reloaded,[2]);assert.equal(r.events.length,0);
 });
+
+for(const mode of ['manual','auto'])for(const change of ['navigation','stale','document','collector','market']){
+  test(mode+' rechecks the observed pair after configuration before starting Jev: '+change,async()=>{
+    let configured=false;
+    const r=autoThree({workflowFetch:async url=>{
+      if(!url.endsWith('/provider/settings'))return;
+      configured=true;
+      if(change==='navigation'){
+        const hub='https://robinhood.com/prediction-markets';
+        r.tabRead(id=>id===1?{url:hub}:{});
+        r.updateTab(1,{url:hub,status:'loading'});
+      }else if(change==='stale')r.stale();
+      else if(change==='collector')r.state.collectorReadyCommandId=null;
+      else if(change==='market')r.state.observationBinding.roundKey=r.state.observation.roundKey='next';
+      else{
+        const send=r.tabs.sendMessage;
+        r.tabs.sendMessage=async(id,m,...args)=>{
+          const reply=await send(id,m,...args);
+          return id===2&&m.type==='observerStartupStatus'?{...reply,documentId:'new-spot'}:reply;
+        };
+      }
+    }});
+    const result=await r.invoke({...runOptions(r),mode});
+    assert.equal(configured,true);
+    assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+    assert.equal(result.state,'paused');assert.equal(result.diagnostic.stage,'source_wait');
+    assert.equal(result.diagnostic.code,'observer_tab_changed');
+    assert.equal(r.status().state,'disarmed');
+    assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+    if(change==='navigation')assert.equal(r.state.observationBinding,null);
+  });
+}
