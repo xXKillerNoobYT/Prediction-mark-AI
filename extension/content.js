@@ -12,6 +12,20 @@ const collectorRoute=()=>location.pathname+(location.search||'');
 const discoveryKey=href=>[observerDocumentId,collectorRoute(),new URL(href,location.origin).href].join('|');
 let navigationStartedAt=Date.now(),navigationPending=false,lastCollectorRoute=collectorRoute();
 function beginCollectorNavigation(){navigationStartedAt=Date.now();navigationPending=true;}
+let firstMarketRead=true;
+function marketPageSettling(recovery){
+  if(location.pathname==='/crypto/BTC')return false;
+  const route=collectorRoute();
+  if(route!==lastCollectorRoute){
+    lastCollectorRoute=route;hubTabClicked=false;attemptedDiscoveryKey=null;beginCollectorNavigation();
+  }else if(firstMarketRead&&recovery){
+    // A replacement document has a new content script. Measure from its load,
+    // even when the previous page already finished its own five-second wait.
+    navigationPending=true;
+  }
+  firstMarketRead=false;
+  return navigationPending&&Date.now()-navigationStartedAt<CollectorPolicy.pageWaitMs;
+}
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
 let liveEnvironment={},liveTabId=null,liveSequence=0,liveExecutionBook=null;
 let pendingOrderCommand=null;
@@ -351,9 +365,10 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
 
 async function identifyObserverRole(request){
   const route=location.href;
-  const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorRecovery']);
   if(state.enabled!==true)return {status:'inactive'};
   if(location.origin!=='https://robinhood.com'||location.href!==route)return {status:'unavailable'};
+  if(marketPageSettling(state.collectorRecovery))return {status:'unavailable'};
   const info=await inspect(null,false);
   const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
   if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId)return {status:'inactive'};
@@ -420,10 +435,10 @@ async function tick(request=null) {
     const allowed = await read(chrome.runtime.sendMessage({type:'checkTab'}));
     if (!allowed) return;
     const inspectedRoute=collectorRoute();
-    if(inspectedRoute!==lastCollectorRoute){
-      lastCollectorRoute=inspectedRoute;hubTabClicked=false;attemptedDiscoveryKey=null;beginCollectorNavigation();
-    }
-    const info = await read(inspect(state.collectorRecovery,false,request));
+    const settling=marketPageSettling(state.collectorRecovery);
+    const checkedAt=Date.now();
+    const info=settling?{diagnostics:{sourceUrl:location.origin+location.pathname,publicFeedStatus:'not_checked',
+      phase:location.pathname==='/prediction-markets'?'hub':'title_guard'}}:await read(inspect(state.collectorRecovery,false,request));
     const capture=(kind,value)=>{current();return {status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
       documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
       ...(kind==='event'?{observation:value}:{spot:value})};};
@@ -439,7 +454,7 @@ async function tick(request=null) {
     if(!info){current();await chrome.storage.local.set({collectorReadyCommandId:null});current();return;}
     if(!info.observation){current();await chrome.storage.local.set({collectorReadyCommandId:null});current();}
     const decision = CollectorPolicy.nextStep(state.collectorRecovery, {
-      now:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
+      now:settling?checkedAt:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
       currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
       discoveryObserved:!!(info.discoveryControl||info.discoveryUrl),
