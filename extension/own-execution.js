@@ -87,10 +87,74 @@
       }catch{held='own_ledger_unavailable';fail(held);}
     }
     const scope=(value,market,mode=market?.mode)=>market?{market,mode,contexts:value.contexts}:undefined;
+    // A filled row without an order reference can corroborate ticket terms, but
+    // cannot mint a receipt. Keep it outside both the journal and spending math.
+    function historyIndex(value){
+      const byId=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
+      const terms=new Map(),counts=new Map();
+      for(const a of value.ledger.attempts){
+        if(a.state==='NO_CLICK')continue;
+        const context=byId.get(a.attemptId),window=context.marketWindow;
+        const key=JSON.stringify([Date.parse(window.start),a.side,a.quantity,a.limitCents]);
+        counts.set(key,(counts.get(key)||0)+1);
+        if(a.state==='UNKNOWN'&&a.brokerOrderId===null)terms.set(a.attemptId,{a,context,key});
+      }
+      for(const [id,t] of terms)if(counts.get(t.key)!==1)terms.delete(id);
+      return terms;
+    }
+    function validFill(row,term,at){
+      const {a,context}=term||{},price=context?.completion?.priceCents;
+      return !!a&&exact(row,'attemptId priceCents feeCents observedAt')&&integer(row.observedAt)
+        &&row.observedAt>=a.createdAt&&row.observedAt<=at&&integer(row.feeCents)&&row.feeCents<=2000000000
+        &&integer(row.priceCents)&&row.priceCents>0&&row.priceCents<=a.limitCents
+        &&(price===undefined||price===a.limitCents||price===row.priceCents);
+    }
+    function savedFills(value,terms,at){
+      const saved=storage.history?.();
+      if(saved===undefined)return new Map();
+      if(!exact(saved,'ledgerId profileScope rows')||saved.ledgerId!==value.ledger.ledgerId
+        ||saved.profileScope!==value.ledger.accountScope||!Array.isArray(saved.rows)||saved.rows.length>value.contexts.length)return null;
+      const rows=new Map();
+      for(const row of saved.rows){
+        if(!row||rows.has(row.attemptId)||!validFill(row,terms.get(row.attemptId),at))return null;
+        rows.set(row.attemptId,row);
+      }
+      return rows;
+    }
+    function recordHistoryFills({ledgerId,revision,observedAt,matches,isCurrent}){
+      return enqueue(async()=>{
+        const value=await load(),at=now();
+        if(ledgerId!==value.ledger.ledgerId||revision!==value.ledger.revision||!integer(observedAt)
+          ||observedAt>at||at-observedAt>=5000||!Array.isArray(matches)||matches.length>256||!isCurrent())return null;
+        const terms=historyIndex(value),rows=savedFills(value,terms,at),seen=new Set();
+        if(!rows)return null;
+        const before=rows.size;
+        for(const match of matches){
+          if(!exact(match,'attemptId priceCents feeCents')||seen.has(match.attemptId))return null;
+          const row={...match,observedAt},prior=rows.get(row.attemptId);
+          if(!validFill(row,terms.get(row.attemptId),at)
+            ||prior&&(prior.priceCents!==row.priceCents||prior.feeCents!==row.feeCents))return null;
+          seen.add(row.attemptId);
+          if(!prior)rows.set(row.attemptId,row);
+        }
+        if(rows.size===before)return 0;
+        const next={ledgerId,profileScope:value.ledger.accountScope,rows:[...rows.values()]};
+        if(!isCurrent()||!storage.writeHistory)return null;
+        const readback=await storage.writeHistory(copy(next));
+        return stable(readback)===stable(next)?rows.size-before:null;
+      });
+    }
     function book(value,binding,market,includeHistory=false){
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
       const unresolved=all.filter(a=>uncertain.has(a.state));
+      const terms=includeHistory||storage.history?.()?.rows?.length?historyIndex(value):new Map();
+      const saved=savedFills(value,terms,now());
+      const historyFills=Array.from(saved?.values()||[],({attemptId,priceCents,feeCents,observedAt})=>{
+        const {a,context}=terms.get(attemptId);
+        return {side:a.side,quantity:a.quantity,priceCents,feeCents,observedAt,completionSeen:!!context.completion,
+          marketWindow:copy(context.marketWindow)};
+      });
       const withReference=unresolved.filter(a=>a.brokerOrderId!==null).length;
       const observedCompletions=unresolved.filter(a=>contextById.get(a.attemptId).completion).map(a=>{
         const {completion,marketWindow}=contextById.get(a.attemptId);
@@ -135,11 +199,10 @@
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
         ...(observedCompletions.length?{observedCompletions}:{}),
-        // A lost first response can predate completion capture. Compare the
-        // original ticket terms only on an explicit read-only history request.
-        ...(includeHistory?{historyComparisons:unresolved.filter(a=>a.state==='UNKNOWN'&&a.brokerOrderId===null).map(a=>{
-          const context=contextById.get(a.attemptId);
-          return {roundKey:a.roundKey,marketWindow:copy(context.marketWindow),side:a.side,quantity:a.quantity,
+        ...(historyFills.length?{historyFills,unreferencedCount:unresolved.length-withReference}:{}),
+        ...(includeHistory?{historyComparisons:Array.from(terms.values(),({a,context})=>{
+          return {attemptId:a.attemptId,matched:saved?.has(a.attemptId)===true,
+            roundKey:a.roundKey,marketWindow:copy(context.marketWindow),side:a.side,quantity:a.quantity,
             limitCents:a.limitCents,priceCents:context.completion?.priceCents??null};
         })}:{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
@@ -350,7 +413,7 @@
     }
     const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
-    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,revoke};
+    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
   }
   const api={create,restoreObservations,separateObservations};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

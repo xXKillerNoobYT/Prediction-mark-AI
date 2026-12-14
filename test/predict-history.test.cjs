@@ -1,5 +1,7 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const History=require('../extension/predict-history.js');
+const vm=require('node:vm'),fs=require('node:fs');
+const script=new vm.Script(fs.readFileSync(require.resolve('../extension/predict-history.js'),'utf8'));
 test('expanded order terms require one visible complete history match and never produce a broker receipt',()=>{
   const marketWindow={start:'2026-12-09T01:00:00Z',end:'2026-12-09T01:15:00Z'};
   const record={marketWindow,roundKey:'synthetic|100.00',side:'NO',quantity:1,limitCents:40,priceCents:39};
@@ -19,6 +21,13 @@ test('expanded order terms require one visible complete history match and never 
   };
   const check=(rows,keys=hints,url=URL)=>History.corroborate({querySelectorAll:()=>rows},url,keys);
   assert.equal(check([row()]),1);
+  assert.equal(check([row(base.replaceAll('$100.00','$100'))]),1,'whole-dollar display');
+  const tenths=History.confirmationHints([{...record,roundKey:'synthetic|100.10'}]);
+  assert.equal(check([row(base.replaceAll('$100.00','$100.1'))],tenths),1,'trailing zero omitted');
+  assert.equal(check([row(base.replace('$100.00','$100.10'))],tenths),0,'mismatched Event target');
+  assert.equal(check([row(base.replaceAll('$100.00','$100.101'))],tenths),0,'fractional cent');
+  assert.equal(check([row(base.replaceAll('$100.00','$1,00.10'))],tenths),0,'malformed grouping');
+  assert.deepEqual(History.confirmationHints([null,{...record,roundKey:'synthetic|1,00.10'}]),[]);
   assert.equal(check([row(),row()]),0);
   assert.equal(check([row()],hints.concat(hints)),0);
   assert.equal(check([row(base,'false')]),0);
@@ -29,6 +38,133 @@ test('expanded order terms require one visible complete history match and never 
   assert.deepEqual(History.readRows({querySelectorAll:()=>[]},URL,[],time),[]);
 });
 const URL='https://robinhood.com/account/history?type=eventContracts', time=Date.parse('2026-12-09T01:01:00Z');
+const [hint]=History.confirmationHints([{marketWindow:{start:'2026-12-09T01:00Z',end:'2026-12-09T01:15Z'},
+  roundKey:'synthetic|12,345.10',side:'NO',quantity:1,limitCents:40,priceCents:null}]);
+const title='$12,345.1 or above Limit Buy\nNo · 29s\n-$0.41\n1 contract @39.00¢';
+const details=['Event','Will the price of bitcoin be above $12,345.10 at the end of time period Dec 8 - 8:00PM EST to 8:15PM EST?',
+  'Order status','Filled','Submitted','Dec 8, 2026','Limit price','$0.40','Avg filled price','$0.39',
+  'Filled quantity','1 of 1','Commission and fees','$0.02','Total cost','$0.41','View Event'].join('\n');
+function disclosure({header=title,body=details,expanded='false',href='/events/synthetic-btc',unsafe=false,attrs={}}={}){
+  const visible=()=>[1],link={textContent:'View Event',getAttribute:()=>href,getClientRects:visible};
+  const button={tagName:'BUTTON',innerText:header,getClientRects:visible,clicks:0,isConnected:true,
+    getAttribute:key=>key==='aria-expanded'?expanded:attrs[key]??null,closest:()=>null,
+    click(){this.clicks++;expanded=expanded==='true'?'false':'true';}};
+  button.parentElement={get innerText(){return expanded==='true'?header+'\n'+body:header;},
+    querySelectorAll:key=>key==='button'?[button]:key==='a[href]'&&expanded==='true'?[link]:[],
+    querySelector:()=>unsafe?{}:null};
+  return button;
+}
+function bridge(buttons){
+  const listeners={},location={href:URL},userActivation={hasBeenActive:false};
+  const document={visibilityState:'hidden',hasFocus:()=>false,addEventListener:(type,fn)=>listeners[type]=fn,
+    querySelectorAll:key=>key==='main button[aria-expanded]'?buttons:[]};
+  let onMessage,emit;
+  const runtime={id:'extension',getURL:path=>'chrome-extension://extension/'+path,
+    onMessage:{addListener:fn=>onMessage=fn},sendMessage:async result=>emit(JSON.parse(JSON.stringify(result)))};
+  script.runInNewContext({document,location,chrome:{runtime},URL:global.URL,setTimeout,clearTimeout,navigator:{userActivation}});
+  const request=(change={},sender={id:runtime.id,url:runtime.getURL('background.js')})=>new Promise(resolve=>{
+    emit=resolve;
+    let acknowledged=false;
+    onMessage({type:'predictHistoryRead',requestId:'synthetic',orderIds:[],confirmations:[hint],expandMatching:true,...change},
+      sender,message=>{acknowledged=message.acknowledged;});
+    assert.equal(acknowledged,true);
+  });
+  return {request,document,location,userActivation,listeners};
+}
+test('worker can open one matching untouched hidden disclosure and receive only indexed fill terms',async()=>{
+  const other=disclosure({header:title.replace('No ·','Yes ·')}),candidate=disclosure();
+  const f=bridge([other,candidate]);
+  const result=await f.request({confirmations:[{...hint,target:'100.00'},hint]});
+  assert.equal(candidate.clicks,1);
+  assert.equal(other.clicks,0);
+  assert.deepEqual(result,{type:'PREDICT_HISTORY_RESULT',requestId:'synthetic',observedAt:result.observedAt,
+    rows:[],corroborated:1,matches:[{index:1,priceCents:39,feeCents:2}]});
+  f.document.visibilityState='visible';
+  assert.deepEqual((await f.request()).matches,[{index:0,priceCents:39,feeCents:2}]);
+  assert.equal(candidate.clicks,1);
+});
+test('only a worker request for an untouched hidden history page may trigger a disclosure',async()=>{
+  for(const setup of [
+    f=>{f.document.visibilityState='visible';},f=>{f.document.hasFocus=()=>true;},
+    f=>{f.userActivation.hasBeenActive=true;},f=>{f.listeners.pointerdown({isTrusted:true});},
+    f=>{f.listeners.wheel({isTrusted:true});},f=>{f.location.href=URL+'&page=2';},
+    f=>{f.location.href='https://robinhood.com/events/other';}
+  ]){
+    const button=disclosure(),f=bridge([button]);
+    setup(f);
+    assert.deepEqual((await f.request()).matches,[]);
+    assert.equal(button.clicks,0);
+  }
+  const button=disclosure(),f=bridge([button]);
+  for(const sender of [{id:'extension',url:'chrome-extension://extension/popup.html'},
+    {id:'extension',tab:{id:8}},{id:'extension',documentId:'page'},{id:'extension',frameId:0}]){
+    assert.deepEqual((await f.request({},sender)).matches,[]);
+  }
+  for(const expandMatching of [undefined,'true',1,false])assert.deepEqual((await f.request({expandMatching})).matches,[]);
+  assert.equal(button.clicks,0);
+  assert.equal((await f.request({},{id:'extension'})).corroborated,1);
+});
+test('disclosure requires one unambiguous collapsed limit buy and no other actionable controls',async()=>{
+  const altered=(before,after)=>disclosure({header:title.replace(before,after)});
+  const blocked=[disclosure({expanded:null}),disclosure({unsafe:true}),disclosure({attrs:{type:'submit'}}),
+    disclosure({attrs:{role:'link'}}),disclosure({attrs:{'aria-label':'Review order'}}),disclosure({attrs:{title:'Submit'}}),
+    Object.assign(disclosure(),{checkVisibility:()=>false}),
+    Object.assign(disclosure(),{form:{}}),Object.assign(disclosure(),{disabled:true}),
+    Object.assign(disclosure(),{closest:()=>({})}),Object.assign(disclosure(),{getClientRects:()=>[]}),
+    altered('Limit Buy','Market Buy'),altered('Limit Buy','Limit Sell'),altered('Buy','Buy Review'),
+    altered('345.1','345.11'),altered('No ·','Yes ·'),altered('1 contract','2 contracts'),
+    altered('@39.00¢','@41¢'),altered('@39.00¢','@39.01¢'),altered('-$0.41','-$0.37')];
+  for(const buttons of [...blocked.map(b=>[b]),[disclosure(),disclosure()],[disclosure({expanded:'true'}),disclosure()]]){
+    assert.deepEqual((await bridge(buttons).request()).matches,[]);
+    assert.ok(buttons.every(b=>b.clicks===0));
+  }
+  const a=disclosure(),b=disclosure({header:title.replace('No ·','Yes ·')});
+  const f=bridge([a,b]);
+  for(const confirmations of [[hint,hint],[{...hint,price:37}],[{...hint,limit:100}],[hint,{...hint,limit:41}],Array(257).fill(hint)]){
+    assert.equal((await f.request({confirmations})).corroborated,0);
+  }
+  assert.equal(a.clicks,0);
+  const confirmations=[hint,{...hint,side:'YES'}];
+  assert.deepEqual((await f.request({confirmations})).matches,[{index:0,priceCents:39,feeCents:2}]);
+  assert.equal(b.clicks,0);
+  assert.deepEqual((await f.request({confirmations})).matches,[{index:0,priceCents:39,feeCents:2},{index:1,priceCents:39,feeCents:2}]);
+  assert.equal(a.clicks,1);assert.equal(b.clicks,1);
+});
+test('only one complete, consistent fill with a visible View Event link can corroborate terms',async()=>{
+  const read=options=>bridge([disclosure({...options,expanded:'true'})]).request();
+  assert.deepEqual((await read({href:'https://robinhood.com/events/alias?from=history'})).matches,
+    [{index:0,priceCents:39,feeCents:2}]);
+  for(const [before,after] of [['above','below'],['345.10','345.11'],['8:00PM','8:15PM'],['EST','EDT'],
+    ['2026','2025'],['1 of 1','1 of 2'],['Filled\nSubmitted','Partially filled\nSubmitted'],['$0.40','$0.39'],
+    ['$0.39','$0.38'],['$0.02',''],['$0.02','-$0.02'],['$0.02','unknown'],['$0.41','$0.42'],
+    ['Commission and fees','Other'],['Submitted','Order status\nFilled\nSubmitted']]){
+    const result=await read({body:details.replace(before,after)});
+    assert.deepEqual(result.matches,[],after);
+    assert.deepEqual(result.rows,[]);
+  }
+  for(const href of ['https://example.test/events/other','https://example.test@robinhood.com/events/other','/events/','/account/history','javascript:alert(1)']){
+    assert.equal((await read({href})).corroborated,0);
+  }
+  const header=title.replace('1 contract','2 contracts').replace('$0.41','$0.82');
+  const body=details.replace('1 of 1','2 of 2').replace('$0.02','$0.04').replace('$0.41','$0.82');
+  const result=await bridge([disclosure({header,body})]).request({confirmations:[{...hint,quantity:2,price:40}]});
+  assert.deepEqual(result.matches,[{index:0,priceCents:39,feeCents:4}]);
+});
+test('an unresponsive disclosure is never toggled on retry or credited from its header',async()=>{
+  const button=disclosure(),f=bridge([button]);
+  button.click=()=>{button.clicks++;};
+  assert.deepEqual((await f.request()).matches,[]);
+  assert.deepEqual((await f.request()).matches,[]);
+  assert.equal(button.clicks,1);
+  const delayed=disclosure(),open=delayed.click.bind(delayed);
+  delayed.click=()=>setTimeout(open,10);
+  assert.deepEqual((await bridge([delayed]).request()).matches,[{index:0,priceCents:39,feeCents:2}]);
+  const changed=disclosure(),active=bridge([changed]),activate=changed.click.bind(changed);
+  changed.click=()=>{activate();active.document.visibilityState='visible';};
+  assert.deepEqual((await active.request()).matches,[]);
+  assert.equal(changed.clicks,1);
+});
+
 const fields={'Order ID':'order-known','Status':'Filled','Side':'Yes','Action':'Buy','Quantity':'1','Filled contracts':'1',
   'Remaining contracts':'0','Limit price':'40¢','Total fees':'$0.02','Updated at':'2026-12-09T01:00:00Z'};
 function dom(list){

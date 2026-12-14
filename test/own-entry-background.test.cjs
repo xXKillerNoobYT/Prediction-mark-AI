@@ -53,9 +53,10 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
-    tabs:{...(historyRead?{async query(){return [{id:3,url:historyUrl}];}}:{}),async get(id){return {id,url:id===3?historyUrl:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
+    ...(historyRead?{alarms:{onAlarm:{addListener(fn){historyRead.tick=()=>fn({name:'observer-reconnect'});}}}}:{}),
+    tabs:{...(historyRead?{async query(){return [{id:3,url:historyUrl,active:historyRead.active}];}}:{}),async get(id){return {id,active:historyRead?.active,url:id===3?historyUrl:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
       if(tab===3&&message.type==='predictHistoryRead'){
-        const rows=historyRead(message.orderIds,message.confirmations);
+        const rows=historyRead(message.orderIds,message.confirmations,message.expandMatching);
         const response={type:'PREDICT_HISTORY_RESULT',requestId:message.requestId,observedAt:now,...(Array.isArray(rows)?{rows}:rows)};
         listener(response,{id:'fixture',tab:{id:3},frameId:1,documentId:'wrong-frame',url:historyUrl},()=>{});
         listener(response,{id:'fixture',tab:{id:3},frameId:0,documentId:'history-doc',url:historyUrl},()=>{});
@@ -1860,6 +1861,34 @@ for(const completionObserved of [true,false])test('an expanded history match wit
     assert.deepEqual(journalState(reopened),saved);
   }
   assert.equal(seen,3);assert.equal(reopened.clicks(),0);
+});
+
+for(const active of [true,false])test('observer alarm compares a delayed fill once without dispatch or editing the journal, active tab '+active,async()=>{
+  const f=fixture({completionObserved:true});await f.ready();
+  const reviewId=await f.prepare();await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  const saved=journalState(f),calls=[];
+  const historyRead=(ids,hints,expand)=>{
+    calls.push({ids,hints,expand});
+    const matches=calls.length<3?[]:[{index:0,priceCents:hints[0].limit-1,feeCents:2}];
+    return {rows:[],corroborated:matches.length,matches};
+  };
+  historyRead.active=active;
+  const reopened=fixture({initialState:saved,historyRead});
+  for(let i=1;i<=4;i++){
+    reopened.advance(900000);historyRead.tick();historyRead.tick();
+    for(let j=0;j<8;j++)await new Promise(setImmediate);
+    const status=await reopened.call({type:'OWN_POOL_STATUS'});
+    assert.equal(status.historyFills?.length||0,i<3?0:1);
+    assert.deepEqual(journalState(reopened),saved);
+  }
+  assert.equal(calls.length,3);
+  for(const call of calls){
+    assert.equal(call.expand===true,!active);
+    assert.equal(call.hints[0].attemptId,undefined);
+  }
+  const again=fixture({initialState:structuredClone(reopened.state),offset:4*900000});
+  assert.equal((await again.call({type:'OWN_POOL_STATUS'})).historyFills[0].completionSeen,true);
+  assert.equal(reopened.clicks()+again.clicks(),0);
 });
 
 test('Predict history panel reads the open authorized tab and reconciles the exact app order without dispatch',async()=>{
