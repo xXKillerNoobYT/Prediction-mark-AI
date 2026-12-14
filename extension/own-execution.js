@@ -10,6 +10,35 @@
   function freeze(value){if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;}
   const fail=reason=>{throw Error(reason);};
   const receiptBinding=value=>({documentId:value.documentId,collectorCommandId:value.collectorCommandId,generation:value.generation});
+  function observedCompletion(item,context,completion){
+    return item?.state==='UNKNOWN'&&item.brokerOrderId===null&&context.receipt===null&&item.remainingQuantity===item.quantity
+      &&exact(completion,'observedAt priceCents')&&integer(completion.observedAt)&&completion.observedAt>=item.createdAt
+      &&completion.observedAt<=item.updatedAt&&completion.observedAt<context.attempt.expiresAt&&completion.observedAt<Date.parse(context.marketWindow?.end)
+      &&Number.isFinite(completion.priceCents)&&completion.priceCents>0&&completion.priceCents<=item.limitCents;
+  }
+  // Keep optional observations in the enrollment marker. Older readers validate the journal's exact v1 keys.
+  function separateObservations(value){
+    const observations=[],contexts=value.contexts.map(({completion,...context})=>{
+      if(completion)observations.push({attemptId:context.attempt.attemptId,...completion});
+      return context;
+    });
+    return {journal:{...value,contexts},observations};
+  }
+  function restoreObservations(value,marker){
+    const rows=marker?.observations;
+    if(!Array.isArray(rows)||!rows.length||!Array.isArray(value?.contexts)||!Array.isArray(value.ledger?.attempts)
+      ||rows.length>value.contexts.length||marker.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value.ledger.ledgerId
+      ||marker.profileScope!==value.ledger.accountScope)return value;
+    const observations=new Map(),attempts=new Map(value.ledger.attempts.map(a=>[a?.attemptId,a]));
+    for(const row of rows){
+      if(!exact(row,'attemptId observedAt priceCents')||observations.has(row.attemptId))return value;
+      observations.set(row.attemptId,{observedAt:row.observedAt,priceCents:row.priceCents});
+    }
+    return {...value,contexts:value.contexts.map(context=>{
+      const id=context?.attempt?.attemptId,completion=observations.get(id);
+      return completion&&observedCompletion(attempts.get(id),context,completion)?{...context,completion}:context;
+    })};
+  }
   function create({storage,core,receipts,now=Date.now,noKnownLegacyOwnUnresolved}){
     if(!storage||typeof storage.read!=='function'||typeof storage.write!=='function'||!core||!receipts||typeof noKnownLegacyOwnUnresolved!=='function')fail('execution_dependencies_required');
     let queue=Promise.resolve(),epoch=0,outcomeGeneration=0,held=null,loaded=false;const permits=new WeakMap(),decoders=new Map();
@@ -20,7 +49,7 @@
       const ledger=core.restore(value.ledger);if(value.contexts.length!==ledger.attempts.length)fail('own_ledger_unavailable');
       const seen=new Set(),requests=new Set(),byId=new Map(ledger.attempts.map(a=>[a.attemptId,a]));
       for(const context of value.contexts){
-        if(!exact(context,'attempt receipt marketWindow'))fail('own_ledger_unavailable');
+        if(!exact(context,'attempt receipt marketWindow')&&!exact(context,'attempt receipt marketWindow completion'))fail('own_ledger_unavailable');
         const a=context.attempt,item=byId.get(a?.attemptId);
         const start=Date.parse(context.marketWindow?.start),end=Date.parse(context.marketWindow?.end);
         if(!exact(a,'attemptId accountScope contractFingerprint reviewFingerprint quantity createdAt expiresAt binding adapterId submitRequestId')
@@ -37,6 +66,7 @@
           ||item.state!=='UNKNOWN'&&r.status!==item.state||r.ownership!=='native-submit-correlated'
           ||r.feeCents!==(item.confirmedFeeCents??null)||r.feeUnit!==(r.feeCents===null?null:'cents')))fail('own_ledger_unavailable');
         if(item.brokerOrderId!==null&&r===null)fail('own_ledger_unavailable');
+        if(Object.hasOwn(context,'completion')&&!observedCompletion(item,context,context.completion))fail('own_ledger_unavailable');
       }
       return {schema:SCHEMA,ledger,contexts:copy(value.contexts)};
     }
@@ -57,11 +87,16 @@
       }catch{held='own_ledger_unavailable';fail(held);}
     }
     const scope=(value,market,mode=market?.mode)=>market?{market,mode,contexts:value.contexts}:undefined;
-    function book(value,binding,market){
+    function book(value,binding,market,includeHistory=false){
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
       const unresolved=all.filter(a=>uncertain.has(a.state));
       const withReference=unresolved.filter(a=>a.brokerOrderId!==null).length;
+      const observedCompletions=unresolved.filter(a=>contextById.get(a.attemptId).completion).map(a=>{
+        const {completion,marketWindow}=contextById.get(a.attemptId);
+        return {attemptId:a.attemptId,roundKey:a.roundKey,contractFingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,
+          side:a.side,quantity:a.quantity,limitCents:a.limitCents,...completion,marketWindow:copy(marketWindow)};
+      });
       const priorIds=new Set(summary.priorAttemptIds),receiptedIds=new Set(summary.priorReceiptAttemptIds),
         historicalIds=new Set(summary.historicalAttemptIds);
       const historicalAwaitingVerification=all.filter(a=>historicalIds.has(a.attemptId)
@@ -99,6 +134,14 @@
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
+        ...(observedCompletions.length?{observedCompletions}:{}),
+        // A lost first response can predate completion capture. Compare the
+        // original ticket terms only on an explicit read-only history request.
+        ...(includeHistory?{historyComparisons:unresolved.filter(a=>a.state==='UNKNOWN'&&a.brokerOrderId===null).map(a=>{
+          const context=contextById.get(a.attemptId);
+          return {roundKey:a.roundKey,marketWindow:copy(context.marketWindow),side:a.side,quantity:a.quantity,
+            limitCents:a.limitCents,priceCents:context.completion?.priceCents??null};
+        })}:{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
           debitedCents:summary.debitedCents,availableDeclaredCents:summary.availableDeclaredCents},
         currentRound:binding?{roundKey:binding.roundKey,contractFingerprint:binding.contractFingerprint,ownPosition,ownOrders,
@@ -164,9 +207,9 @@
       const ledger=core.stopRun(previous.ledger,{runId,expectedRevision:previous.ledger.revision,at:now()});
       await persist(previous,{...previous,ledger});
     });}
-    function readBook(binding,entryMarket){
+    function readBook(binding,entryMarket,{includeHistory=false}={}){
       const market=entryMarket?freeze(copy(entryMarket)):null,target=binding?copy(binding):null;
-      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
+      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,includeHistory):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
     }
     function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent;review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,notBefore:now()});return enqueue(async()=>{
       if(!current(token,context))fail('execution_revoked');checkReview(review,context);const previous=await load();if(!current(token,context))fail('execution_revoked');
@@ -205,10 +248,23 @@
       return enqueue(async()=>{
       const previous=await load(),s=previous.ledger,index=s.attempts.findIndex(a=>a.attemptId===attemptId),context=previous.contexts.find(v=>v.attempt.attemptId===attemptId);
       if(index<0||!context)fail('attempt_unknown');let ledger,nextReceipt=context.receipt;
-      if(outcome?.kind==='unobserved')return book(previous,{roundKey:s.attempts[index].roundKey,contractFingerprint:s.attempts[index].contractFingerprint});
+      const item=s.attempts[index];
+      if(outcome?.kind==='unobserved'||context.completion||outcome?.kind==='completion'&&item.state!=='DISPATCHED')
+        return book(previous,{roundKey:item.roundKey,contractFingerprint:item.contractFingerprint});
+      let completion;
       try{
         const grant=permits.get(outcome.permit),live=grant?.used&&grant.token===epoch&&outcome.permit.attemptId===attemptId;
-        if(outcome.kind==='no-click'){
+        if(outcome.kind==='completion'){
+          const c=outcome.completion,a=context.attempt,at=now();
+          ledger=core.markUnknown(s,{expectedRevision:s.revision,attemptId,at});
+          if(live&&current(grant.token,grant.context)&&exact(c,'attemptId submitRequestId reviewId generation observedAt priceCents')
+            &&c.attemptId===attemptId&&c.submitRequestId===a.submitRequestId&&c.reviewId===item.reviewId&&c.generation===a.binding.generation
+            &&exact(outcome.currentBinding,'documentId collectorCommandId generation')&&Object.keys(a.binding).every(key=>a.binding[key]===outcome.currentBinding[key])
+            &&integer(outcome.requestStartedAt)&&item.updatedAt<=outcome.requestStartedAt&&outcome.requestStartedAt<=c.observedAt
+            &&integer(outcome.receivedAt)&&c.observedAt<=outcome.receivedAt&&outcome.receivedAt<=at&&at-c.observedAt<5000
+            &&observedCompletion(ledger.attempts[index],context,{observedAt:c.observedAt,priceCents:c.priceCents}))
+            completion={observedAt:c.observedAt,priceCents:c.priceCents};
+        }else if(outcome.kind==='no-click'){
           if(!live)fail('no_click_unverified');ledger=core.applyNoClick(s,{...outcome.proof,expectedRevision:s.revision,attemptId,at:now()});
         }else{
           let result;
@@ -228,7 +284,7 @@
           if(acknowledged)ledger=core.markUnknown(ledger,{expectedRevision:ledger.revision,attemptId,at:now()});nextReceipt=row;decoders.set(attemptId,result);
         }
       }catch{ledger=core.markUnknown(s,{expectedRevision:s.revision,attemptId,at:now()});}
-      const contexts=previous.contexts.map(value=>value===context?{...value,receipt:nextReceipt}:value);
+      const contexts=previous.contexts.map(value=>value===context?{...value,receipt:nextReceipt,...(completion?{completion}:{})}:value);
       const saved=await persist(previous,{schema:SCHEMA,ledger,contexts});return book(saved,{roundKey:s.attempts[index].roundKey,contractFingerprint:s.attempts[index].contractFingerprint});
     });}
     function reconcilePredictHistory({rows,binding,requestId,requestStartedAt,observedAt,receivedAt,isCurrent}){
@@ -296,5 +352,5 @@
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
     return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,revoke};
   }
-  const api={create};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
+  const api={create,restoreObservations,separateObservations};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

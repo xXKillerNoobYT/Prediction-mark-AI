@@ -71,8 +71,12 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     if(marker!==undefined){
       if(marker?.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value?.ledger?.ledgerId||marker.profileScope!==value?.ledger?.accountScope)throw Error('own_ledger_unavailable');
     }
-    return value??null;
-  },async write(value){await chrome.storage.local.set({[ownStoreKey]:value,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',ledgerId:value.ledger.ledgerId,profileScope:value.ledger.accountScope}});}}});
+    return value==null?null:OwnExecution.restoreObservations(value,marker);
+  },async write(value){
+    const {journal,observations}=OwnExecution.separateObservations(value);
+    await chrome.storage.local.set({[ownStoreKey]:journal,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',
+      ledgerId:journal.ledger.ledgerId,profileScope:journal.ledger.accountScope,...(observations.length?{observations}:{})}});
+  }}});
 function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
@@ -406,6 +410,11 @@ async function ownPrivateResponse(value,record){
       proof:{kind:'affirmed-no-click',clicked:false,dispatched:true,accountScope:record.ownPool,
         contractFingerprint:review.binding.contractFingerprint,reviewFingerprint:review.fingerprint,observedAt:preClickRefusal.observedAt,receivedAt}};
     const r=native?.receipt;
+    if(native?.clicked===true&&!r&&native.completion&&record.event==='COMMIT'&&record.dispatched===true&&!record.terminal
+      &&result.order.review?.id===permit.reviewId&&result.order.review.fingerprint===review.fingerprint
+      &&['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].every(key=>binding?.[key]===permit.binding[key])){
+      outcome={kind:'completion',permit,currentBinding,completion:native.completion,requestStartedAt:record.ownStartedAt,receivedAt};
+    }
     if(native?.clicked===true&&r&&r.side===review.side&&r.quantity===review.quantity&&r.limitCents===review.limitCents)outcome={kind:'receipt',permit,currentBinding,
       receipt:{attemptId:permit.attemptId,brokerOrderId:r.brokerOrderId,accountScope:record.ownPool,contractFingerprint:review.binding.contractFingerprint,
         reviewFingerprint:review.fingerprint,receiptSequence:1,status:r.status,filledQuantity:r.filledQuantity,remainingQuantity:r.remainingQuantity,
@@ -1825,25 +1834,27 @@ async function readPredictHistory(){
   if(!ownExecution)return {status:'ledger_unavailable'};
   const quiet=()=>![...privateRequests].some(record=>record.event==='COMMIT')&&autoSession?.status().state!=='submitting';
   if(!quiet())return {status:'submission_pending'};
-  const book=await ownExecution.readBook(null);
+  const book=await ownExecution.readBook(null,null,{includeHistory:true});
   if(!book.ledgerId)return {status:'ledger_unavailable'};
   const orderIds=book.readTargets.filter(target=>target.state!=='SETTLED'||target.lastReceipt.feeCents===null).map(target=>target.brokerOrderId);
-  if(!orderIds.length)return {status:'no_known_receipts'};
+  const confirmations=PredictHistory.confirmationHints(book.historyComparisons);
+  if(!orderIds.length&&!confirmations.length)return {status:'no_known_receipts'};
   const tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&PredictHistory.isHistoryUrl(tab.url)&&!tab.discarded&&!tab.frozen);
   if(tabs.length!==1)return {status:'history_tab_required'};
   const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0;
   const sameTab=()=>navigation===(tabNavigationVersions.get(tab.id)||0);
-  let document=null,updated=0;
+  let document=null,updated=0,corroborated=0;
   // The bridge accepts at most 256 exact, already-owned IDs per read. Each batch
   // has a separate deadline, navigation check and ledger write. Absence carries no outcome.
-  for(let offset=0;offset<orderIds.length;offset+=256){
+  for(let offset=0;offset<Math.max(orderIds.length,1);offset+=256){
     if(!quiet()||!sameTab())return {status:'history_unverified',updated};
     const batch=orderIds.slice(offset,offset+256),requestId=crypto.randomUUID(),requestStartedAt=Date.now();
     let receipt;
     const pending=new Promise((resolve,reject)=>{
       predictHistoryRequests.set(requestId,{tabId:tab.id,url:tab.url,resolve});
-      chrome.tabs.sendMessage(tab.id,{type:'predictHistoryRead',requestId,orderIds:batch},{frameId:0}).catch(reject);
+      chrome.tabs.sendMessage(tab.id,{type:'predictHistoryRead',requestId,orderIds:batch,
+        ...(offset===0&&confirmations.length?{confirmations}:{})},{frameId:0}).catch(reject);
     });
     try{receipt=await messageDeadline(pending,2000);}
     finally{predictHistoryRequests.delete(requestId);}
@@ -1853,12 +1864,17 @@ async function readPredictHistory(){
       ||!Array.isArray(result.rows)||result.rows.length>batch.length||!result.rows.every(row=>batch.includes(row?.brokerOrderId)))
       return {status:'history_unverified',updated};
     document=documentId;
+    if(result.observedAt<requestStartedAt||receivedAt<result.observedAt||Date.now()-result.observedAt>=5000)
+      return {status:'history_unverified',updated};
+    if(offset===0&&Number.isSafeInteger(result.corroborated)&&result.corroborated>0&&result.corroborated<=confirmations.length)
+      corroborated=result.corroborated;
+    if(!batch.length)break;
     const count=await ownExecution.reconcilePredictHistory({rows:result.rows,binding:{documentId,collectorCommandId:0,generation:navigation},
       requestId,requestStartedAt,observedAt:result.observedAt,receivedAt,isCurrent});
     if(count===null)return {status:'history_unverified',updated};
     updated+=count;
   }
-  return {status:'history_checked',updated};
+  return {status:'history_checked',updated,...(confirmations.length?{corroborated}:{})};
 }
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(message.type==='PREDICT_HISTORY_RESULT'){

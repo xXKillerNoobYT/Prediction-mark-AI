@@ -75,6 +75,7 @@ async function harness(options = {}) {
         panelMessages.push(message);
         if(message.type==='OWN_POOL_STATUS')return options.readBudget?options.readBudget():options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_UPDATE')return options.updateBudget?.(message);
+        if(message.type==='OWN_HISTORY_READ')return options.historyResult;
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
           const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'
@@ -2447,6 +2448,18 @@ test('in-flight forecast does not bypass expired, changed-market or durable own-
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,fault);
   }
 });
+test('Executions separates read-only history comparisons from ledger updates',async()=>{
+  for(const [corroborated,expected] of [[1,/1 expanded order matches the ticket terms.*does not prove ownership.*reserved/],
+    [0,/No unique match.*Expand the order/]]){
+    const f=await harness({panel:true,historyResult:{status:'history_checked',updated:0,corroborated}});
+    await f.click('checkPredictHistory');await f.flush();
+    assert.match(f.elements.get('predictHistoryStatus').textContent,expected);
+    assert.equal(f.elements.get('checkPredictHistory').disabled,false);
+    assert.equal(f.panelMessages.filter(m=>m.type==='OWN_HISTORY_READ').length,1);
+    assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'||m.type==='OWN_POOL_UPDATE'),false);
+  }
+});
+
 test('Settings and Executions describe held app receipt evidence without disclosing order details or changing controls',async()=>{
   const now=Date.parse('2026-12-03T04:00:00Z');
   const base={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,state:'blocked',reason:'own_submission_unresolved',
@@ -2455,6 +2468,7 @@ test('Settings and Executions describe held app receipt evidence without disclos
     [{receiptEvidence:'known_reference'},/matching Robinhood order reference was saved for each unresolved attempt/],
     [{receiptEvidence:'known_reference',validatedAt:now-4999},/matching Robinhood order reference was saved for each unresolved attempt/],
     [{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    [{receiptEvidence:'first_receipt_missing',observedCompletions:[{}]},/completion without an order reference.*reserved/],
     [{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference. Others had no matched receipt saved/],
     [{receiptEvidence:'private-order-reference'},/cannot verify which Robinhood order references/],
     [{receiptEvidence:'known_reference',validatedAt:now-5000},/Last checked .*current status unverified.*matching Robinhood order reference was saved/],

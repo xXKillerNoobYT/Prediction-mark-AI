@@ -831,6 +831,82 @@ test('Predict history waits through three windows and journals only verified lat
   }
 });
 
+test('a direct completion without an ID survives restart without changing receipt or spending authority',async()=>{
+  const f=fixture();await f.init();
+  const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);
+  f.store.claimPermit(permit);f.advance(1);
+  const completion={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,generation:1,observedAt:f.now(),priceCents:39.5};
+  const packet={kind:'completion',permit,currentBinding:{documentId:'doc1',collectorCommandId:1,generation:1},completion,requestStartedAt:T,receivedAt:f.now()};
+  const result=await f.store.recordNativeOutcome(permit.attemptId,packet);
+  assert.equal(result.reason,'own_submission_unresolved');assert.equal(result.receiptEvidence,'first_receipt_missing');
+  assert.equal(result.budget.reservedCents,42);assert.equal(result.budget.debitedCents,0);assert.deepEqual(result.readTargets,[]);
+  assert.equal(result.currentRound.ownOrders.submissionPendingQuantity,1);assert.equal(result.currentRound.ownOrders.filledEntryQuantity,0);
+  assert.deepEqual(result.observedCompletions,[{attemptId:'attempt1',roundKey:'round1',contractFingerprint:'terms-round1',sourceUrl:'https://robinhood.com/events/synthetic',
+    side:'YES',quantity:1,limitCents:40,priceCents:39.5,observedAt:T+1,marketWindow:context.marketWindow}]);
+  const saved=f.data(),writes=f.writes.length;
+  assert.equal(saved.contexts[0].receipt,null);assert.equal(saved.ledger.attempts[0].brokerOrderId,null);assert.equal(saved.ledger.attempts[0].state,'UNKNOWN');
+  await f.store.recordNativeOutcome(permit.attemptId,packet);
+  await f.store.recordNativeOutcome(permit.attemptId,{kind:'no-click',permit,proof:{kind:'affirmed-no-click',clicked:false,dispatched:true,
+    accountScope:'profile1',contractFingerprint:'terms-round1',reviewFingerprint:review.fingerprint,observedAt:f.now(),receivedAt:f.now()}});
+  assert.deepEqual(f.data(),saved);assert.equal(f.writes.length,writes);
+  const {journal,observations}=OwnExecution.separateObservations(saved);
+  assert.deepEqual(observations,[{attemptId:'attempt1',priceCents:39.5,observedAt:T+1}]);
+  assert.deepEqual(Object.keys(journal.contexts[0]).sort(),['attempt','marketWindow','receipt']);
+  const marker={schema:'app-owned-enrollment/v1',ledgerId:'ledger1',profileScope:'profile1',observations};
+  assert.deepEqual(OwnExecution.restoreObservations(journal,marker),saved);
+  for(const invalid of [{ledgerId:'other'},{profileScope:'other'},{observations:[...observations,...observations]},
+    {observations:[{...observations[0],priceCents:41}]},{observations:[{...observations[0],observedAt:T-1}]}]){
+    const restored=fixture({data:OwnExecution.restoreObservations(journal,{...marker,...invalid}),at:T+2});
+    const book=await restored.store.readBook(review.binding);
+    assert.equal(book.reason,'own_submission_unresolved');assert.equal(book.budget.reservedCents,42);assert.equal(book.observedCompletions,undefined);
+  }
+  const restored=fixture({data:OwnExecution.restoreObservations(journal,marker),at:T+2});
+  assert.deepEqual((await restored.store.readBook()).observedCompletions,result.observedCompletions);
+  const retry=restored.offer('2');await assert.rejects(restored.store.reserveForCommit(retry.review,retry.context),/own_submission_unresolved/);
+});
+
+test('a completion diagnostic needs the live original permit, binding and dispatch interval',async()=>{
+  for(const mode of ['wrong-request','wrong-attempt','wrong-review','wrong-generation','wrong-document','future','price','expired','revoked','unused']){
+    const f=fixture();await f.init();const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);
+    if(mode!=='unused')f.store.claimPermit(permit);f.advance(mode==='expired'?2000:1);
+    const completion={attemptId:'attempt1',submitRequestId:'submit1',reviewId:'review1',generation:1,observedAt:f.now(),priceCents:40};
+    const currentBinding={documentId:'doc1',collectorCommandId:1,generation:1};
+    if(mode==='wrong-request')completion.submitRequestId='other';
+    if(mode==='wrong-attempt')completion.attemptId='other';
+    if(mode==='wrong-review')completion.reviewId='other';
+    if(mode==='wrong-generation')completion.generation++;
+    if(mode==='wrong-document')currentBinding.documentId='other';
+    if(mode==='future')completion.observedAt++;
+    if(mode==='price')completion.priceCents++;
+    if(mode==='revoked')f.store.revoke();
+    const book=await f.store.recordNativeOutcome(permit.attemptId,{kind:'completion',permit,currentBinding,completion,requestStartedAt:T,receivedAt:f.now()});
+    assert.equal(book.observedCompletions,undefined,mode);assert.equal(book.reason,'own_submission_unresolved',mode);assert.equal(book.budget.reservedCents,42,mode);
+  }
+});
+
+test('delayed fees for a confirmed fill change the reserved cost exactly once with a newer source update',async()=>{
+  const f=fixture();await f.init();const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);
+  f.store.claimPermit(permit);f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED',1,0,1,{fee:null}));
+  const saved=f.data(),receipt=saved.contexts[0].receipt,restored=OwnExecution.create(f.options);
+  assert.equal((await restored.readBook()).budget.reservedCents,2);
+  f.advance(1800000);
+  const read=rows=>restored.reconcilePredictHistory({rows,binding:{documentId:'history',collectorCommandId:0,generation:1},requestId:'check',
+    requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true});
+  const row={brokerOrderId:receipt.brokerOrderId,sourceUrl:context.binding.sourceUrl,side:'YES',quantity:1,limitCents:40,status:'FILLED',
+    filledQuantity:1,remainingQuantity:0,feeCents:3,feeUnit:'cents',sourceUpdatedAt:f.now()-1};
+  assert.equal(await read([{...row,sourceUpdatedAt:receipt.sourceUpdatedAt}]),0);
+  assert.equal(await read([row,row]),0);assert.deepEqual(f.data(),saved);
+  assert.equal(await read([row]),1);
+  const settledFee=f.data(),book=await restored.readBook(review.binding);
+  assert.equal(book.currentRound.ownOrders.filledEntryQuantity,1);assert.equal(book.budget.debitedCents,43);
+  assert.equal(book.budget.reservedCents,0);assert.equal(settledFee.ledger.attempts.length,1);
+  f.advance(1);
+  assert.equal(await read([row]),0);
+  assert.equal(await read([{...row,sourceUpdatedAt:f.now(),feeCents:1}]),0);
+  assert.deepEqual(f.data(),settledFee);
+});
+
 test('Predict history cannot invent a first receipt for an unattributed attempt',async()=>{
   const f=fixture();await f.init();const {review,context}=f.offer();
   const permit=await f.store.reserveForCommit(review,context);

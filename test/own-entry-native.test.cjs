@@ -110,8 +110,47 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
         if(button)button.addEventListener('click',()=>infoClicks++);
         body.querySelector('#edit').addEventListener('click',()=>{editClicks++;selected=initial;form.innerHTML=entryHTML;bindEntry();});
         if(condition==='ROLE_FINAL'){const roleFinal=document.createElement('div');roleFinal.id='final';roleFinal.setAttribute('role','button');roleFinal.textContent='Buy';body.querySelector('#final').replaceWith(roleFinal);}
+        if(condition==='DONE_OLD')form.querySelector('footer').innerHTML='<aside hidden>$100.00 or above order is complete</aside>';
+        if(condition==='DONE_EXISTING_ID')form.querySelector('footer').innerHTML='<dl hidden><dt>Order ID</dt><dd>m8-owned-result</dd></dl>';
         body.querySelector('#final').addEventListener('click',()=>{
           clicks++;tick=base+1;
+          if(condition.startsWith('DONE_')){
+            const result=document.createElement('div'),done=document.createElement('button');
+            done.type='button';done.textContent='Done';done.onclick=()=>clicks++;
+            result.innerHTML='<h2>$100.00 or above order is complete</h2><p>Your order to buy 1 contract of '+label(selected)+' · $100.00 or above at 28¢ is complete.</p>'
+              +fields([['Filled quantity',condition==='DONE_PARTIAL'?'0 of 1':'1 of 1']])+'<div>Payout if correct</div><div>$1.00</div>';
+            if(condition==='DONE_BAD_HEADING')result.querySelector('h2').textContent='$101.00 or above order is complete';
+            if(condition==='DONE_ASYNC')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('28¢','28.5¢');
+            if(condition==='DONE_SIDE')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('Yes','No');
+            if(condition==='DONE_PRICE')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('28¢','30¢');
+            if(condition==='DONE_TARGET')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('100.00','101.00');
+            if(condition==='DONE_CONFLICT')result.append(result.querySelector('p').cloneNode(true));
+            if(condition==='DONE_CANCELED')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Status</dt><dd>Canceled</dd>');
+            if(condition==='DONE_DENIED')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Submission status</dt><dd>Rejected</dd>');
+            if(condition==='DONE_ERROR')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Error</dt><dd>Order rejected</dd>');
+            if(condition==='DONE_REMAINING')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Remaining contracts</dt><dd>1</dd>');
+            if(condition.endsWith('_ID'))result.querySelector('dl').insertAdjacentHTML('beforeend',
+              '<dt>Order ID</dt><dd>m8-owned-result</dd><dt>Updated at</dt><dd>'+new Date(condition==='DONE_STALE_ID'?base-1:tick).toISOString()+'</dd><dt>Commission and fees</dt><dd>$0.02</dd>');
+            if(condition==='DONE_DUPLICATE_ID')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Order ID</dt><dd>second</dd>');
+            if(condition==='DONE_EXTRA_ID')result.querySelectorAll('dd')[1].insertAdjacentHTML('afterend','<dd>second</dd>');
+            if(condition==='DONE_OTHER_ID')result.insertAdjacentHTML('beforeend','<div>Order ID</div><div>second</div>');
+            if(condition==='DONE_STATUS_ID')result.insertAdjacentHTML('beforeend','<div>Order status</div><div>Canceled</div>');
+            if(condition==='DONE_REJECTED_ID')result.insertAdjacentHTML('beforeend','<div>Order rejected</div>');
+            if(condition==='DONE_ALERT_ID')result.insertAdjacentHTML('beforeend','<span role="alert">Check your order</span>');
+            if(condition==='DONE_QUANTITY_ID')result.insertAdjacentHTML('beforeend','<p>Enter a quantity greater than 0.</p>');
+            result.append(done);
+            if(condition==='DONE_INTERFERENCE')body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+            if(condition==='DONE_ASYNC'){setTimeout(()=>body.replaceWith(result),0);return;}
+            if(condition==='DONE_IN_PLACE')body.replaceChildren(...result.children);
+            else if(condition==='DONE_SIBLING')body.after(result);
+            else if(condition==='DONE_REPLACED_FORM')form.replaceWith(result);
+            else if(condition==='DONE_REPLAY'){body.replaceWith(result);result.replaceWith(result.cloneNode(true));}
+            else body.replaceWith(result);
+            if(condition==='DONE_REVOKED')controller.pause('user_pause');
+            if(condition==='DONE_HEADER')form.querySelector('header').replaceWith(form.querySelector('header').cloneNode(true));
+            setTimeout(()=>{tick=base+200;},0);
+            return;
+          }
           if(condition==='DEFERRED_QUANTITY'&&submittedQuantity!==1||condition==='QUANTITY_ERROR'){
             body.insertAdjacentHTML('beforeend','<div role="alert"><strong>Error</strong><span>Enter a quantity greater than 0.</span></div>');
             return;
@@ -158,6 +197,12 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:2,attemptId:'m8-attempt',submitRequestId:'m8-submit',binding:{...before.binding,generation:8},
         expiresAt:base+100,issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
       const submitted=await controller.submit(review.id,1,permit,8);await controller.submit(review.id,1,permit,8);
+      if(condition==='DONE_ID'){
+        const lastReceipt=submitted.nativeOutcome.receipt,target={...before.binding,...lastReceipt,lastReceipt};
+        const repeated=adapter.readOwned(target);
+        form.querySelector('dd').textContent='0 of 1';
+        return {prepared,submitted,clicks,repeated,changed:adapter.readOwned(target)};
+      }
       return {prepared,submitted,sideClicks,reviewClicks,clicks,infoClicks,editClicks,book,rawOrders:before.orders.state,rawPosition:before.position.state};
     },{side,switchSide,role,info,condition});
   }finally{await page.close();}
@@ -671,6 +716,34 @@ test('M8 recognized annotation does not bypass final node, economics, binding or
     for(const condition of ['FINAL_CLONE','FEE_CHANGED','INFO_CHANGED','BINDING_CHANGED','STOP_BEFORE']){
       const r=await m8Scenario(browser,{condition});assert.equal(r.prepared.kind,'REVIEW_READY',condition);assert.equal(r.clicks,0,condition);
       assert.equal(r.submitted.kind,'PAUSED',condition);assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,1);
+    }
+  }finally{await browser.close();}
+});
+
+test('a direct completion after the original Buy distinguishes a visible completion from an identified receipt',async()=>{
+  const browser=await chromium.launch({headless:true});try{
+    for(const side of ['YES','NO'])for(const condition of ['DONE_IN_PLACE','DONE_REMOUNT','DONE_ASYNC','DONE_ID']){
+      const r=await m8Scenario(browser,{side,condition}),outcome=r.submitted.nativeOutcome;
+      assert.equal(r.clicks,1);assert.equal(r.submitted.kind,'UNKNOWN');assert.equal(outcome.clicked,true);
+      if(condition==='DONE_ID'){
+        assert.equal(outcome.receipt.status,'FILLED');assert.equal(outcome.receipt.brokerOrderId,'m8-owned-result');
+        assert.equal(outcome.receipt.limitCents,29);assert.equal(outcome.receipt.feeCents,2);assert.equal(outcome.receipt.side,side);
+        assert.deepEqual(r.repeated,{kind:'unobserved'});assert.deepEqual(r.changed,{kind:'conflict'});
+        assert.equal(outcome.completion,undefined);
+      }else{
+        assert.equal(outcome.receipt,undefined);
+        assert.deepEqual(outcome.completion,{attemptId:'m8-attempt',submitRequestId:'m8-submit',reviewId:r.prepared.review.id,
+          generation:8,observedAt:Date.parse('2026-11-14T23:34:00.001Z'),priceCents:condition==='DONE_ASYNC'?28.5:28});
+      }
+    }
+    for(const mode of ['PARTIAL','SIDE','PRICE','TARGET','BAD_HEADING','CONFLICT','SIBLING','REPLACED_FORM','REPLAY','HEADER','OLD',
+      'CANCELED','DENIED','ERROR','REMAINING','STALE_ID','EXISTING_ID','DUPLICATE_ID','REVOKED','INTERFERENCE',
+      'EXTRA_ID','OTHER_ID','STATUS_ID','REJECTED_ID','ALERT_ID','QUANTITY_ID']){
+      const r=await m8Scenario(browser,{side:'YES',condition:'DONE_'+mode});
+      assert.equal(r.prepared.kind,'REVIEW_READY',mode);
+      const outcome=r.submitted.nativeOutcome;
+      assert.equal(r.clicks,1,mode);assert.equal(outcome.clicked,true,mode);
+      assert.equal(outcome.receipt,undefined,mode);assert.equal(outcome.completion,undefined,mode);
     }
   }finally{await browser.close();}
 });
