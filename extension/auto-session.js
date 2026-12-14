@@ -156,7 +156,8 @@
     }
     function ownedRolloverHold(){
       const at=now();
-      return ownedHold&&state==='paused'&&at>=lastClock&&at<session.deadline&&at<Date.parse(ownedHold.windowEnd)+120000?ownedHold:null;
+      // The held attempt is inert. It can only be consumed for the immediately following quarter.
+      return ownedHold&&state==='paused'&&at>=lastClock&&at<session.deadline&&at<Date.parse(ownedHold.windowEnd)+900000?ownedHold:null;
     }
     function resumeOwnedRollover(hold,successor){
       const start=Date.parse(successor?.start),end=Date.parse(successor?.end),at=now();

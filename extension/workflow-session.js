@@ -291,6 +291,7 @@
       const safety=provider?.safety;
       return continuationCountdownMatches(provider,pause)&&safety.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId;
     }
+    const continuationWindowMs=()=>mode==='auto'?quarterMs:manualRolloverMs;
     function originalManualPause(provider,autoHold){
       const pause=provider?.manualRatingsPause;
       if(!manualContinuation||ratingsOnly||mode==='auto'&&!autoHold||stopIntent||deadline===null||provider?.running!==false
@@ -305,14 +306,14 @@
       if(manualContinuation.pause&&pauseFields.some(key=>!(reconnected&&key==='observerGeneration')&&manualContinuation.pause[key]!==pause[key]))return null;
       const start=Date.parse(pause.windowStart),end=Date.parse(pause.windowEnd),at=now();
       return Number.isFinite(start)&&start%quarterMs===0&&end===start+quarterMs&&pause.windowStart===new Date(start).toISOString()
-        &&pause.windowEnd===new Date(end).toISOString()&&start>=Date.parse(anchor)&&end<deadline&&at>=start&&at<end+manualRolloverMs?pause:null;
+        &&pause.windowEnd===new Date(end).toISOString()&&start>=Date.parse(anchor)&&end<deadline&&at>=start&&at<end+continuationWindowMs()?pause:null;
     }
     function continuationMarket(provider,pause,at){
       const safety=provider?.safety,market=safety?.ratingsOnlyMarket,start=Date.parse(market?.start),captured=Date.parse(market?.capturedAt);
       return safety?.ratingsOnlyReady===true&&market?.boundary===false&&typeof market.roundKey==='string'&&!!market.roundKey
         &&typeof market.exchangeContractId==='string'&&!!market.exchangeContractId
         &&market.roundKey!==pause.roundKey&&start===Date.parse(pause.windowEnd)&&Date.parse(market.end)===start+quarterMs
-        &&at>=start&&at<start+manualRolloverMs&&captured>=start&&at>=captured&&at-captured<5000?market:null;
+        &&at>=start&&at<start+continuationWindowMs()&&captured>=start&&at>=captured&&at-captured<5000?market:null;
     }
     function awaitSuccessor(){
       state='paused';reason='pending_next_cycle';recoveryPending=true;

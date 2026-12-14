@@ -627,6 +627,39 @@ for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no
     }finally{provider.stop();}
   });
 
+for(const fault of ['none','stopped','hard disconnect','skipped window','different incident']){
+  test('Auto keeps the delayed post-buy successor idle until verified: '+fault,async()=>{
+    const {provider,start,end,at,hold,connection,override,successor,priorOrderStart,calls}=manualContinuationFixture({scopePriorOrders:true});
+    try{
+      const started=start(true,5,'auto');
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      const proof=hold().manualRatingsPause;
+      assert.ok(proof);
+      for(const delay of [1000,120000,268000]){
+        at(end+delay,1,'missing');
+        assert.deepEqual(provider.status().manualRatingsPause,proof);
+        assert.equal((await provider.tick()).status,'not_started');
+        assert.equal(calls(),1);
+      }
+      if(fault==='stopped')provider.control({action:'stop',commandId:3});
+      if(fault==='hard disconnect')connection.hardDisconnectSequence++;
+      if(fault==='different incident')override.incidentId='other';
+      if(fault==='skipped window')at(end+900000,2);
+      else at(end+275000,1);
+      const result=provider.control({action:'continue_manual_ratings',commandId:4,...proof,autoContinuation:true,
+        successor:successor(),priorOrderStart:priorOrderStart(proof)});
+      assert.equal(result.running,fault==='none');
+      assert.equal(result.analysisSession.deadline,started.analysisSession.deadline);
+      if(fault==='none'){
+        assert.deepEqual(result.autoEntryContinuation,successor());
+        assert.equal(result.lastForecast,null);
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(calls(),2);
+      }else assert.equal(calls(),1);
+    }finally{provider.stop();}
+  });
+}
+
 test('Auto provider continuation requires scoped order proof and retains its original countdown',async()=>{
   for(const fault of ['none','Manual mode request','missing proof','foreign proof','prior Stop']){
     const scopeCalls=[];

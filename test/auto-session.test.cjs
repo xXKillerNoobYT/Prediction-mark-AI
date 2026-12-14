@@ -371,8 +371,8 @@ function ownedRolloverFixture(){
   const unknown={order:{kind:'UNKNOWN',reason:'own_submission_unresolved'},ownedRolloverHold:marker,
     executionBook:{state:'blocked',scope:'app-owned-entry',reason:'own_submission_unresolved',currentRound:{roundKey:marker.roundKey}}};
   f.commit(()=>unknown);
-  const next=(strength=9)=>{
-    f.advance(Date.parse(successor.start)+2000-f.now());
+  const next=(strength=9,delay=2000)=>{
+    f.advance(Date.parse(successor.start)+delay-f.now());
     const at=new Date(f.now()).toISOString();
     Object.assign(f.context,{roundKey:successor.roundKey,roundEnd:successor.end,elapsedRounds:2,
       runningCostEstimate:{status:'assumed',value:2,roundStart:successor.start,asOf:at}});
@@ -412,6 +412,25 @@ test('Auto owned rollover preserves the charged run, then applies the same EV tr
   await f.engine.tick();
   assert.deepEqual(f.commits().map(({p})=>[p.roundKey,p.side]),[['round-1','YES'],['round-2','NO']]);
   assert.deepEqual(f.engine.status().progress,{spentCents:180,reservedCents:0,contracts:4,submittedOrders:2,elapsedRounds:2});
+});
+
+test('Auto at a late verified successor reevaluates EV and never repeats the previous purchase',async()=>{
+  const f=ownedRolloverFixture();
+  await f.engine.arm(f.limits);await f.engine.tick();
+  const hold=f.engine.ownedRolloverHold();
+  f.next(8,275000);
+  await f.engine.tick();
+  assert.equal(f.engine.ownedRolloverHold(),hold);
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),true);
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),false);
+  f.commit(null);
+  await f.engine.tick();
+  assert.equal(f.commits().length,1);
+  f.proposal.strength=9;
+  await Promise.all([f.engine.tick(),f.engine.tick()]);
+  await f.engine.tick();
+  assert.deepEqual(f.commits().map(({p})=>[p.roundKey,p.side]),[['round-1','YES'],['round-2','NO']]);
+  assert.equal(f.engine.status().progress.spentCents,180);
 });
 
 test('Auto owned rollover rejects foreign, same, skipped, premature, and expired successor evidence',async()=>{

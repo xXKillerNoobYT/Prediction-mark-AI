@@ -11,6 +11,9 @@ const {fitContextBudget}=require('./context-budget.cjs');
 const contextReason=error=>error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable';
 const {priorStartProofShape,ownsTransport}=require('./safety-supervisor.cjs');
 const RATINGS_REFRESH_MS=5000;
+// An owned Auto pause may wait for its immediate successor to load. The original
+// proof and countdown still expire independently of any later market capture.
+const continuationWindowMs=intent=>intent.continuationMode==='auto'?900000:120000;
 
 function planningCosts(settings, estimate) {
   const decisionCosts={...settings.decisionCosts};
@@ -272,7 +275,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function inheritedMarketState(safety,intent){
     const time=now(),prior=intent.market,end=Date.parse(prior.end),ready=safety.ratingsOnlyReady===true;
-    if(time<intent.checkedAt||time<Date.parse(prior.start)||time>=end+120000||!inheritedHoldAllowed(safety))return null;
+    if(time<intent.checkedAt||time<Date.parse(prior.start)||time>=end+continuationWindowMs(intent)||!inheritedHoldAllowed(safety))return null;
     intent.checkedAt=time;
     let market=safety.ratingsOnlyMarket;
     if(market?.boundary===true&&market.capturedAt===null)market=null;
@@ -346,7 +349,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   function checkManualPause(safety){
     if(!manualRatingsPause)return;
     const {proof,intent}=manualRatingsPause,time=now();
-    if(time>=Date.parse(proof.windowEnd)+120000||time>=Date.parse(proof.deadline)
+    if(time>=Date.parse(proof.windowEnd)+continuationWindowMs(intent)||time>=Date.parse(proof.deadline)
       ||analysisSession.phase!=='active'||analysisSession.anchorStart!==proof.anchorStart||settings.roundLimit!==proof.limit
       ||!pausedMarketValid(safety,manualRatingsPause)){manualRatingsPause=null;return;}
   }
