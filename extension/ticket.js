@@ -703,7 +703,9 @@
         ...(fields.length?fields.flatMap((node,i)=>[text(node),text(definitions[i])]):[text(label),text(filled)]),
         ...(payout?[text(payout),text(amount)]:[]),'Done'];
       if(text(result).replace(/\s/g,'')!==expected.join('').replace(/\s/g,''))return null;
-      if(!ids.length)return {priceCents};
+      // An ID-less result has no trusted status or fee fields. Never echo
+      // additional definition pairs as evidence that the order completed.
+      if(!ids.length)return !fields.length||fields.length===1&&fields[0]===label?{priceCents}:null;
       const details=ids[0].closest('dl'),brokerOrderId=value(result,['Order ID','Order number']),updated=value(result,['Updated at']);
       const sourceUpdatedAt=Date.parse(updated),feeNames=['Commission and fees','Fees paid','Total fees'];
       const fees=fields.filter(node=>feeNames.includes(text(node))),feeCents=cents(value(result,feeNames));

@@ -126,6 +126,9 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             if(condition==='DONE_TARGET')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('100.00','101.00');
             if(condition==='DONE_CONFLICT')result.append(result.querySelector('p').cloneNode(true));
             if(condition==='DONE_CANCELED')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Status</dt><dd>Canceled</dd>');
+            if(condition==='DONE_DENIED')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Submission status</dt><dd>Rejected</dd>');
+            if(condition==='DONE_ERROR')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Error</dt><dd>Order rejected</dd>');
+            if(condition==='DONE_REMAINING')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Remaining contracts</dt><dd>1</dd>');
             if(condition.endsWith('_ID'))result.querySelector('dl').insertAdjacentHTML('beforeend',
               '<dt>Order ID</dt><dd>m8-owned-result</dd><dt>Updated at</dt><dd>'+new Date(condition==='DONE_STALE_ID'?base-1:tick).toISOString()+'</dd><dt>Commission and fees</dt><dd>$0.02</dd>');
             if(condition==='DONE_DUPLICATE_ID')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Order ID</dt><dd>second</dd>');
@@ -734,7 +737,7 @@ test('a direct completion after the original Buy distinguishes a visible complet
       }
     }
     for(const mode of ['PARTIAL','SIDE','PRICE','TARGET','BAD_HEADING','CONFLICT','SIBLING','REPLACED_FORM','REPLAY','HEADER','OLD',
-      'CANCELED','STALE_ID','EXISTING_ID','DUPLICATE_ID','REVOKED','INTERFERENCE',
+      'CANCELED','DENIED','ERROR','REMAINING','STALE_ID','EXISTING_ID','DUPLICATE_ID','REVOKED','INTERFERENCE',
       'EXTRA_ID','OTHER_ID','STATUS_ID','REJECTED_ID','ALERT_ID','QUANTITY_ID']){
       const r=await m8Scenario(browser,{side:'YES',condition:'DONE_'+mode});
       assert.equal(r.prepared.kind,'REVIEW_READY',mode);
