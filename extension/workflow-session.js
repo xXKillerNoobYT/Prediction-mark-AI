@@ -40,7 +40,7 @@
     let acquisitionWaiting=false,startBlocker=null,rolloverMarkers=null;
     let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false,entryRecovery=null;
     let recoveryPending=false,ratingsReadLostAt=null;
-    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null;
+    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null,finalAutoHold=null;
     let planningCosts=null;
     let diagnosticSequence=0,activeDiagnostic=null,publishedDiagnostic=null;
     const duration=(from,to)=>{const elapsed=to-from;return Number.isFinite(from)&&Number.isFinite(to)&&elapsed>=0&&elapsed<=60000?Math.floor(elapsed):null;};
@@ -70,14 +70,20 @@
       const cost=Number.isFinite(end)?root.AutoPolicy.roundRunningCost(planningCosts?.runningCostEstimate,new Date(end-900000).toISOString(),now()):null;
       return exit!==null&&cost!==null&&limits.maxSpendCents-spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
     }
-    function expire(){const at=now(),tracking=active(state)||recoveryPending||stopIntent!==null;
+    function retainFinalAutoHold(hold){
+      if(mode==='auto'&&state==='running'&&!stopIntent&&deadline!==null&&hold.windowEnd===new Date(deadline).toISOString()
+        &&now()<deadline&&automatic.status().state==='submitting')finalAutoHold=hold;
+    }
+    function expire(){const at=now(),tracking=active(state)||recoveryPending||stopIntent!==null||finalAutoHold!==null;
       if(tracking&&lastClock!==null&&at<lastClock){if(stopIntent){stopIntent.nativePause.clockInvalid=true;
           if(ownsDiagnostic(stopIntent.diagnostic))stopIntent.diagnostic.value.clock='reversed';}else void stop('paused','clock_changed');}
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
       if(!tracking&&mode==='auto'&&state==='paused'&&deadline!==null)
         remainingCycles=Math.min(remainingCycles,Math.max(0,Math.ceil((deadline-at)/quarterMs)));
-      if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
+      // Only a correlated final Auto attempt gets a fresh confirmation window at zero.
+      if(tracking&&deadline!==null&&at>=deadline&&(!stopIntent||finalAutoHold&&!stopIntent.nativePause.clockInvalid))
+        void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
       ...(ratingsOnly?{purpose:'ratings_only',ratingsBinding:ratingsBinding&&{...ratingsBinding}}:{}),
       ...(entryRecovery?{entryRecoveryPending:true,entryHoldReason:entryRecovery.reason,
@@ -99,11 +105,18 @@
         recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline,
         ...(rolloverMarkers?{rollover:{...rolloverMarkers}}:{}),...(entry?{entry}:{}),...(s.diagnostic?{diagnostic:s.diagnostic}:{})};
     }
+    function providerStopped(intent,provider){
+      const session=provider?.analysisSession;
+      return providerOff(provider)&&(!intent.finalHold||session?.phase==='completed'&&session.anchorStart===anchor
+        &&session.deadline===intent.finalHold.windowEnd&&session.limit===cycleLimit&&session.elapsedWindows===cycleLimit
+        &&transportProof!==null&&transport(provider.safety)===transportProof);
+    }
     function confirmStop(intent,provider,confirmedAt){
       if(stopIntent!==intent||intent.nativePause.clockInvalid)return false;
       const checkedAt=confirmedAt??now();
       if(ownsDiagnostic(intent.diagnostic)){intent.diagnostic.checkedAt=checkedAt;intent.diagnostic.value.clock=checkedAt<intent.createdAt?'reversed':Number.isFinite(checkedAt)?'valid':'unknown';}
-      if(checkedAt<intent.createdAt||!intent.actionsPaused||!providerOff(provider))return false;
+      if(checkedAt<intent.createdAt||!intent.actionsPaused||!providerStopped(intent,provider))return false;
+      if(intent.finalHold&&intent.pauseCurrent?.(provider)!==true){intent.actionsPaused=false;return false;}
       stopIntent=null;state=intent.next;reason=intent.why;return true;
     }
     function observeStopClock(intent,at){
@@ -114,9 +127,18 @@
       return true;
     }
     function pauseClockCurrent(intent,at){
-      return observeStopClock(intent,at)&&(intent.nativePause.firstEligibleAt===null||at-intent.nativePause.firstEligibleAt<nativePausePolicy.windowMs);
+      return observeStopClock(intent,at)&&(intent.finalHold?at<deadline+manualRolloverMs
+        :intent.nativePause.firstEligibleAt===null||at-intent.nativePause.firstEligibleAt<nativePausePolicy.windowMs);
     }
-    const pauseForStop=(intent,current)=>intent.historicalStop?pauseActions('manual_historical_stop',current):pauseActions();
+    async function pauseForStop(intent,current){
+      if(intent.finalHold){
+        const proof=await pauseActions('auto_final_stop',current,null,intent.finalHold);
+        if(proof==='awaiting_market')return proof;
+        intent.pauseCurrent=proof?.current;
+        return typeof intent.pauseCurrent==='function';
+      }
+      return intent.historicalStop?pauseActions('manual_historical_stop',current):pauseActions();
+    }
     function reconcileNativePause(intent,at){
       const budget=intent.nativePause;
       if(stopIntent!==intent||!pauseClockCurrent(intent,at))return;
@@ -131,6 +153,7 @@
         const requestedAt=now();let paused;
         try{paused=await pauseForStop(intent,current);}catch(error){pauseDiagnostic(intent.diagnostic,null,error,requestedAt);throw error;}
         const acknowledgedAt=now(),pauseCurrent=current();
+        if(intent.finalHold&&paused==='awaiting_market'){budget.attempts--;return;}
         if(pauseCurrent)pauseDiagnostic(intent.diagnostic,paused,
           acknowledgedAt-requestedAt>=nativePausePolicy.replyMs?{workflowCode:'timeout'}:null,requestedAt,acknowledgedAt);
         if(!pauseCurrent||paused!==true||acknowledgedAt<requestedAt||acknowledgedAt-requestedAt>=nativePausePolicy.replyMs)return;
@@ -138,7 +161,7 @@
         try{provider=await readProvider();}catch(error){if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=diagnosticCode(error?.workflowCode);throw error;}
         const receivedAt=now(),providerCurrent=current();
         if(providerCurrent&&ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=receivedAt-readAt>=nativePausePolicy.statusMs?'timeout':providerOff(provider)?'off':'not_off';
-        if(!providerCurrent||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs||!providerOff(provider))return;
+        if(!providerCurrent||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs||!providerStopped(intent,provider))return;
         intent.actionsPaused=true;confirmStop(intent,provider);
       }).catch(()=>{}).finally(()=>{if(nativePauseTask===task)nativePauseTask=null;});
     }
@@ -146,13 +169,21 @@
       if(stopTask)return stopTask;
       const task=(async()=>{
         intent.attempts++;
-        const [provider,actions]=await Promise.allSettled([Promise.resolve().then(()=>controlProvider({action:'stop'})),
-          Promise.resolve().then(()=>pauseForStop(intent,()=>stopIntent===intent&&!intent.nativePause.clockInvalid))]);
+        const requestedAt=intent.finalHold?now():null;
+        const requests=[Promise.resolve().then(()=>controlProvider({action:'stop'}))];
+        // Final containment uses the bounded probe with a completed provider read on both sides.
+        if(!intent.finalHold)requests.push(Promise.resolve().then(()=>pauseForStop(intent,()=>stopIntent===intent&&!intent.nativePause.clockInvalid)));
+        const [provider,actions]=await Promise.allSettled(requests);
         if(ownsDiagnostic(intent.diagnostic)){
           intent.diagnostic.value.providerStop=provider.status==='fulfilled'?(providerOff(provider.value)?'off':'not_off'):diagnosticCode(provider.reason?.workflowCode);
-          pauseDiagnostic(intent.diagnostic,actions.value,actions.status==='rejected'?actions.reason||{workflowCode:'unavailable'}:null);
+          if(actions)pauseDiagnostic(intent.diagnostic,actions.value,actions.status==='rejected'?actions.reason||{workflowCode:'unavailable'}:null);
         }
-        if(stopIntent===intent){if(actions.status==='fulfilled'&&actions.value===true)intent.actionsPaused=true;
+        if(stopIntent===intent&&intent.finalHold&&provider.status==='fulfilled'&&providerStopped(intent,provider.value)
+          &&now()-requestedAt<nativePausePolicy.statusMs){
+          reconcileNativePause(intent,now());
+          if(nativePauseTask?.intent===intent)await nativePauseTask.promise;
+        }
+        if(stopIntent===intent){if(actions?.status==='fulfilled'&&actions.value===true)intent.actionsPaused=true;
           if(provider.status==='fulfilled')confirmStop(intent,provider.value);
           if(stopIntent===intent)failDiagnostic(intent.diagnostic,'stop_confirmation','stop_unconfirmed',intent.createdAt,intent.diagnostic.checkedAt??null);}
         return status();
@@ -177,13 +208,13 @@
           const readAt=now();
           if(!observeStopClock(intent,readAt))return false;
           const before=await readProvider(),requestedAt=now();
-          if(!current()||!observeStopClock(intent,requestedAt)||requestedAt-readAt>=nativePausePolicy.statusMs||!providerOff(before))return false;
+          if(!current()||!observeStopClock(intent,requestedAt)||requestedAt-readAt>=nativePausePolicy.statusMs||!providerStopped(intent,before))return false;
           const paused=await pauseForStop(intent,current);
           if(paused!==true||!current())return false;
           const acknowledgedAt=now();
           if(!observeStopClock(intent,acknowledgedAt)||acknowledgedAt-requestedAt>=nativePausePolicy.replyMs)return false;
           const provider=await readProvider();
-          if(!current()||!providerOff(provider)||!await verifyReceivers())return false;
+          if(!current()||!providerStopped(intent,provider)||!await verifyReceivers())return false;
           const confirmedAt=now();
           if(!current()||!observeStopClock(intent,confirmedAt)||confirmedAt-acknowledgedAt>=nativePausePolicy.statusMs)return false;
           if(stopIntent===null)return true;
@@ -197,11 +228,13 @@
       ratingsReadLostAt=null;
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
+      const finalHold=next==='completed'&&why==='countdown_complete'?finalAutoHold:null;
+      if(next!=='paused'||!['execution_uncertain','jev_paused','source_or_safety_paused','manual_action'].includes(why))finalAutoHold=null;
       manualContinuation=null;
       entryRecovery=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
-      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),historicalStop:why==='user_stopped',
+      const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),historicalStop:why==='user_stopped',finalHold,
         nativePause:{firstEligibleAt:null,lastAttemptAt:null,lastObservedAt:null,attempts:0,clockInvalid:false}};
       const record=carried||newDiagnostic('stop');record.generation=generation;record.intent=intent;intent.diagnostic=record;
       activeDiagnostic=record;publishedDiagnostic=record;record.value.providerStop='pending';record.value.nativePause='pending';
@@ -235,7 +268,9 @@
         if(intent.startCheck?.()||!pauseClockCurrent(intent,receivedAt)||receivedAt<readAt||receivedAt-readAt>=nativePausePolicy.statusMs)return status();
         if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=providerOff(provider)?'off':'not_off';
         if(confirmStop(intent,provider))return status();
-        if(stopIntent===intent&&intent.attempts>=2&&providerOff(provider))reconcileNativePause(intent,receivedAt);
+        if(stopIntent===intent&&(intent.attempts>=2||intent.finalHold)&&providerStopped(intent,provider)){
+          reconcileNativePause(intent,receivedAt);return status();
+        }
       }catch(error){if(ownsDiagnostic(intent.diagnostic))intent.diagnostic.value.providerStop=diagnosticCode(error?.workflowCode);}
       if(stopIntent===intent&&!intent.startCheck?.()&&intent.attempts<2)return attemptStop(intent);
       return status();
@@ -457,6 +492,7 @@
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
+      finalAutoHold=null;
       ratingsOnly=requestedPurpose==='ratings_only';
       const armOnStart=options.mode==='auto'&&!ratingsOnly;
       ratingsBinding=null;ratingsReadLostAt=null;
@@ -725,7 +761,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,pendingStopForStart,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource};
+    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);
