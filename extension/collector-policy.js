@@ -1,6 +1,7 @@
 (function (root) {
   'use strict';
 
+  const pageWaitMs=5000;
   const commandId=value=>Number.isSafeInteger(value)&&value>=0?value:null;
   function retryDiscovery(next,input,normalMs){
     const now=input.now,stored=next.discoveryRecovery||{};
@@ -79,10 +80,10 @@
       || (next.cutoff && now <= next.cutoff + 60000)
       || (!verified && now - next.startedAt < 60000);
     const delayMs = burst ? 1000 : normalMs;
-    if(boundary!==null&&now<boundary+5000)return {action:'WAIT',status:'boundary_wait',delayMs:Math.min(1000,boundary+5000-now),state:next};
+    if(boundary!==null&&now<boundary+pageWaitMs)return {action:'WAIT',status:'boundary_wait',delayMs:Math.min(1000,boundary+pageWaitMs-now),state:next};
     const navigationAge=now-input.navigationStartedAt;
-    if(navigationAge>=0&&navigationAge<5000&&(!verified||input.navigationPending)){
-      return {action:'WAIT',status:'verifying',delayMs:Math.min(1000,5000-navigationAge),state:next};
+    if(navigationAge>=0&&navigationAge<pageWaitMs&&(!verified||input.navigationPending)){
+      return {action:'WAIT',status:'verifying',delayMs:Math.min(1000,pageWaitMs-navigationAge),state:next};
     }
     if (expired && input.currentControlObserved && !next.controlAttempted) {
       next.controlAttempted = true;
@@ -93,7 +94,10 @@
     const expectedCurrent=!verified&&Number.isFinite(next.windowEnd)&&now<next.windowEnd;
     const cutoff=expired?end:Number.isFinite(next.cutoff)?next.cutoff
       :Number.isFinite(next.windowEnd)&&now>=next.windowEnd?next.windowEnd:null;
-    const late=!current&&!expectedCurrent&&(cutoff!==null?now-cutoff>=30000
+    // Give an actual "View current event" transition time to finish. If the control
+    // is absent, start public discovery as soon as the boundary wait ends.
+    const fallbackMs=next.controlAttempted?30000:pageWaitMs;
+    const late=!current&&!expectedCurrent&&(cutoff!==null?now-cutoff>=fallbackMs
       :!verified&&now-Math.max(next.startedAt,next.lastProgressAt)>=120000);
     if(late&&!next.hubAttempted&&!input.atHub){
       next.hubAttempted=true;next.lastProgressAt=now;
@@ -114,7 +118,7 @@
     return {action:'WAIT', status:late?'catching_up':burst ? 'burst' : 'waiting', delayMs, state:next};
   }
 
-  const api = {nextStep};
+  const api = {nextStep,pageWaitMs};
   if (typeof module !== 'undefined') module.exports = api;
   root.CollectorPolicy = api;
 })(globalThis);

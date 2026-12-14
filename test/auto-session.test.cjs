@@ -371,8 +371,8 @@ function ownedRolloverFixture(){
   const unknown={order:{kind:'UNKNOWN',reason:'own_submission_unresolved'},ownedRolloverHold:marker,
     executionBook:{state:'blocked',scope:'app-owned-entry',reason:'own_submission_unresolved',currentRound:{roundKey:marker.roundKey}}};
   f.commit(()=>unknown);
-  const next=(strength=9)=>{
-    f.advance(Date.parse(successor.start)+2000-f.now());
+  const next=(strength=9,delay=2000)=>{
+    f.advance(Date.parse(successor.start)+delay-f.now());
     const at=new Date(f.now()).toISOString();
     Object.assign(f.context,{roundKey:successor.roundKey,roundEnd:successor.end,elapsedRounds:2,
       runningCostEstimate:{status:'assumed',value:2,roundStart:successor.start,asOf:at}});
@@ -412,6 +412,59 @@ test('Auto owned rollover preserves the charged run, then applies the same EV tr
   await f.engine.tick();
   assert.deepEqual(f.commits().map(({p})=>[p.roundKey,p.side]),[['round-1','YES'],['round-2','NO']]);
   assert.deepEqual(f.engine.status().progress,{spentCents:180,reservedCents:0,contracts:4,submittedOrders:2,elapsedRounds:2});
+});
+
+test('Auto at a late verified successor reevaluates EV and never repeats the previous purchase',async()=>{
+  const f=ownedRolloverFixture();
+  await f.engine.arm(f.limits);await f.engine.tick();
+  const hold=f.engine.ownedRolloverHold();
+  f.next(8,275000);
+  await f.engine.tick();
+  assert.equal(f.engine.ownedRolloverHold(),hold);
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),true);
+  assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),false);
+  f.commit(null);
+  await f.engine.tick();
+  assert.equal(f.commits().length,1);
+  f.proposal.strength=9;
+  await Promise.all([f.engine.tick(),f.engine.tick()]);
+  await f.engine.tick();
+  assert.deepEqual(f.commits().map(({p})=>[p.roundKey,p.side]),[['round-1','YES'],['round-2','NO']]);
+  assert.equal(f.engine.status().progress.spentCents,180);
+});
+
+test('Auto waits for the original ticket to catch up to a late owned successor without dispatching',async()=>{
+  for(const fault of ['none','wrong instrument','changed document','wrong round','manual edit','in flight','Stop','deadline']){
+    const f=ownedRolloverFixture();
+    await f.engine.arm(f.limits);await f.engine.tick();
+    const hold=f.engine.ownedRolloverHold();
+    f.next(9,268000);
+    assert.equal(f.engine.resumeOwnedRollover(hold,f.successor),true);
+    f.commit(null);
+    Object.assign(f.context,{instrumentId:f.successor.exchangeContractId,verifiedSuccessorTicketWait:true,ready:false,reason:'private_state_unverified'});
+    const reply=f.context.privateReply;
+    reply.snapshot.binding.roundKey=f.marker.roundKey;
+    if(fault==='wrong instrument')f.context.instrumentId='other';
+    if(fault==='changed document')reply.snapshot.binding.documentId='foreign';
+    if(fault==='wrong round')f.context.roundKey='other';
+    if(fault==='manual edit')reply.status.reason='manual_edit';
+    if(fault==='in flight')reply.order.kind='SUBMITTING';
+    const waiting=await f.engine.tick();
+    assert.equal(f.commits().length,1,fault);assert.equal(f.prepares().length,1,fault);
+    if(!['none','Stop','deadline'].includes(fault)){
+      assert.notEqual(waiting.reason,'successor_ticket_pending',fault);
+      assert.notEqual(waiting.state,'armed',fault);
+      continue;
+    }
+    assert.equal(waiting.reason,'successor_ticket_pending');
+    if(fault==='Stop')f.engine.disarm();
+    f.next(9,fault==='deadline'?900000:275000);
+    Object.assign(f.context,{ready:true,reason:null,verifiedSuccessorTicketWait:false});
+    await Promise.all([f.engine.tick(),f.engine.tick()]);
+    await f.engine.tick();
+    const attempts=f.commits().map(({p})=>[p.roundKey,p.side]);
+    assert.deepEqual(attempts,fault==='none'?[['round-1','YES'],['round-2','NO']]:[['round-1','YES']],fault);
+  }
 });
 
 test('Auto owned rollover rejects foreign, same, skipped, premature, and expired successor evidence',async()=>{

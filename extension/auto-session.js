@@ -113,6 +113,7 @@
       if(c.elapsedRounds<progress.elapsedRounds)return 'session_changed';
       progress.elapsedRounds=c.elapsedRounds;
       if(now()>=session.deadline||limits.roundLimit>0&&c.elapsedRounds>limits.roundLimit)return 'session_expired';
+      session.resumedSuccessor=null;
       session.lastRoundEnd=Date.parse(c.roundEnd);
       session.roundKey=c.roundKey;session.roundEnd=c.roundEnd;session.binding=binding(privateView(c).binding);
       return null;
@@ -156,13 +157,17 @@
     }
     function ownedRolloverHold(){
       const at=now();
-      return ownedHold&&state==='paused'&&at>=lastClock&&at<session.deadline&&at<Date.parse(ownedHold.windowEnd)+120000?ownedHold:null;
+      // The held attempt is inert. It can only be consumed for the immediately following quarter.
+      return ownedHold&&state==='paused'&&at>=lastClock&&at<session.deadline&&at<Date.parse(ownedHold.windowEnd)+900000?ownedHold:null;
     }
     function resumeOwnedRollover(hold,successor){
       const start=Date.parse(successor?.start),end=Date.parse(successor?.end),at=now();
       if(!hold||ownedRolloverHold()!==hold||busy||pending||hold.windowEnd!==successor?.start
         ||end-start!==900000||at<start||at>=end||typeof successor.roundKey!=='string'||!successor.roundKey
         ||successor.roundKey===hold.roundKey||typeof successor.exchangeContractId!=='string'||!successor.exchangeContractId)return false;
+      // Public verification can finish before the original ticket is replaced.
+      // Remember only this successor until the first successful private check.
+      session.resumedSuccessor={roundKey:successor.roundKey,instrumentId:successor.exchangeContractId,end};
       ownedHold=null;state='armed';reason=null;return true;
     }
     function pauseRecovery(){
@@ -368,13 +373,17 @@
         entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
+        const resumed=session.resumedSuccessor;
+        const ticketDeadline=resumed&&resumed.roundKey===c.roundKey&&resumed.instrumentId===c.instrumentId
+          &&resumed.end===Date.parse(c.roundEnd)?resumed.end:cutoff+120000;
         // Only the previously verified ticket may lag one adjacent public market. No proposal is executable here.
         if(!pending&&c.verifiedSuccessorTicketWait===true&&c.sessionId===session.id&&c.sessionDeadline===session.providerDeadline
           &&c.roundLimit===session.providerRoundLimit&&c.sizingFingerprint===session.sizing&&c.roundKey!==session.roundKey
-          &&Date.parse(c.roundEnd)===cutoff+900000&&now()>=cutoff&&now()<Math.min(cutoff+120000,session.deadline)
+          &&Date.parse(c.roundEnd)===cutoff+900000&&now()>=cutoff&&now()<Math.min(ticketDeadline,session.deadline)
           &&now()>=lastClock&&binding(c.privateReply?.snapshot?.binding)===session.binding
           &&[null,'private_state_unverified','forecast_unavailable_or_changed','previous_round_unresolved'].includes(c.reason)
-          &&kinds.has(c.privateReply?.order?.kind)&&c.privateReply?.status?.kind==='OFF'&&c.privateReply.order.reason!=='manual_edit'){
+          &&kinds.has(c.privateReply?.order?.kind)&&c.privateReply?.status?.kind==='OFF'
+          &&c.privateReply.order.reason!=='manual_edit'&&c.privateReply.status.reason!=='manual_edit'){
           lastClock=now();reason='successor_ticket_pending';return status();
         }
         if(recovering(c)){lastClock=now();return pauseRecovery();}

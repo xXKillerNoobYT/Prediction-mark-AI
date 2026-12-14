@@ -67,14 +67,14 @@ test('ineffective current-event navigation falls back once with time left before
   assert.equal(result.action,'OBSERVE');
 });
 
-test('missing current-event control and missing title recover from the known cutoff without repeated hub navigation',()=>{
+test('missing current-event control or title falls back after boundary hydration without repeated hub navigation',()=>{
   const healthy=nextStep(null,{...input,now:start+840000});
   for(const missingWindow of [window,null]){
-    let result=nextStep(healthy.state,{...input,window:missingWindow,usableQuote:false,now:start+929999});
+    let result=nextStep(healthy.state,{...input,window:missingWindow,usableQuote:false,now:start+904999});
     assert.equal(result.action,'WAIT');
-    result=nextStep(result.state,{...input,window:missingWindow,usableQuote:false,now:start+930000});
+    result=nextStep(result.state,{...input,window:missingWindow,usableQuote:false,now:start+905000});
     assert.equal(result.action,'FIND_CURRENT');
-    for(const offset of [31000,45000,60000]){
+    for(const offset of [6000,30000,31000,45000,60000]){
       result=nextStep(result.state,{...input,window:missingWindow,usableQuote:false,now:start+900000+offset});
       assert.equal(result.action,'WAIT');assert.equal(result.state.hubAttempted,true);
     }
@@ -235,7 +235,7 @@ test('navigation and new-document hydration receive five seconds without renewin
 
 test('missing title after a known cutoff permits early catch-up even when another progress field advanced',()=>{
   const healthy=nextStep(null,{...input,now:start+840000});
-  const state={...healthy.state,lastProgressAt:start+929999};
-  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+929999}).action,'WAIT');
-  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+930000}).action,'FIND_CURRENT');
+  const state={...healthy.state,lastProgressAt:start+904999};
+  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+904999}).action,'WAIT');
+  assert.equal(nextStep(state,{...input,window:null,usableQuote:false,now:start+905000}).action,'FIND_CURRENT');
 });

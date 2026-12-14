@@ -149,10 +149,11 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     const authority=await call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
     const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
     assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
-  function moveTo(next,documentId=binding.documentId){
+  function moveTo(next,documentId=binding.documentId,keepPreviousTicket=false){
     const rollover=observation.roundKey!==next.state.observation.roundKey;
     observation=structuredClone(next.state.observation);spot=structuredClone(next.state.spot);now=Date.parse(observation.observedAt);
-    sourceUrl=observation.sourceUrl;binding={...binding,documentId,roundKey:observation.roundKey,sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
+    sourceUrl=observation.sourceUrl;
+    if(!keepPreviousTicket)binding={...binding,documentId,roundKey:observation.roundKey,sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
     Object.assign(state,{observation,spot,observationBinding:structuredClone(next.state.observationBinding)});
     Object.assign(forecast,structuredClone(next.provider.lastForecast));provider.lastForecast=forecast;
     provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);if(rollover)provider.analysisSession.elapsedWindows++;
@@ -881,7 +882,7 @@ test('Auto incident PAUSE cannot create or restore authority and unrelated contr
   }
 });
 
-for(const scenario of ['verified successor','panel incident','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm'])
+for(const scenario of ['verified successor','panel incident','late market','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm','late ticket'])
   test('Auto carries the original charged run across a verified successor without a second arm: '+scenario,async()=>{
     let disarmed=false,interrupt=false;
     const reconnect=scenario==='reconnect'||scenario==='unproved reconnect';
@@ -921,7 +922,8 @@ for(const scenario of ['verified successor','panel incident','status unavailable
     assert.equal(previous.state,'paused');assert.equal(f.clicks(),1);
     const original=structuredClone(f.state.appOwnedEntryJournal),priorReview=f.controller.status().review;
     Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:scenario==='foreign native review'?{...priorReview,fingerprint:'foreign'}:priorReview});
-    if(scenario==='panel incident'||outage){
+    const ticketLag=scenario==='late ticket';
+    if(scenario==='panel incident'||scenario==='late market'||ticketLag||outage){
       await new Promise(setImmediate);
       const hold=vm.runInContext('autoSession.ownedRolloverHold()',f.context);
       assert.ok(hold);
@@ -958,7 +960,20 @@ for(const scenario of ['verified successor','panel incident','status unavailable
       interrupt=false;
       assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'pending_next_cycle');
     }
-    f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.end)+(outage?54000:1000)}));
+    const delayed=scenario==='late market';
+    if(delayed){
+      let now=T;
+      for(const offset of [120000,268000]){
+        const at=Date.parse(oldMarket.end)+offset;
+        f.advance(at-now);now=at;
+        const waiting=await f.call({type:'WORKFLOW_STATUS'});
+        assert.equal(waiting.reason,'pending_next_cycle');
+        assert.equal(waiting.remainingCycles,4);
+        assert.equal(waiting.deadline,started.deadline);
+        assert.equal(f.clicks(),1);
+      }
+    }
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.end)+(ticketLag?268000:delayed?275000:outage?54000:1000)}),undefined,ticketLag);
     const observation=f.state.observation;
     Object.assign(f.provider,{running:false,manualRatingsPause:{ratingsIncidentId:'old-issue',observerGeneration:'fixture',observerInstanceId:'owned-worker',
       roundKey:oldMarket.roundKey,windowStart:oldMarket.start,windowEnd:oldMarket.end,anchorStart:oldMarket.start,deadline:started.deadline,limit:5},
@@ -986,6 +1001,22 @@ for(const scenario of ['verified successor','panel incident','status unavailable
     assert.equal(f.clicks(),1,scenario);
     if(!refused&&scenario!=='late disarm'){
       assert.equal(result.state,'running');assert.equal(result.automatic.state,'armed');assert.equal(result.mode,'auto');
+      if(ticketLag){
+        Object.assign(f.state,{jevRunning:true,safetyState:'healthy'});
+        const waiting=await vm.runInContext('autoSession.tick()',f.context);
+        assert.equal(waiting.reason,'successor_ticket_pending');
+        assert.equal(f.clicks(),1);
+        f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.end)+275000}));
+        Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+        await f.capture(generation);
+        await Promise.all([1,2,3].map(()=>vm.runInContext('autoSession.tick()',f.context)));
+        await vm.runInContext('autoSession.tick()',f.context);
+        const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+        assert.deepEqual(attempts.map(t=>[t.roundKey,t.side]),[[oldMarket.roundKey,'YES'],[observation.roundKey,'NO']]);
+        assert.equal(f.clicks(),2);assert.equal(f.events.filter(m=>m.event==='COMMIT').length,2);
+        assert.equal(attempts[0].reservedCents,original.ledger.attempts[0].reservedCents);
+        return;
+      }
       const read=(await vm.runInContext('automaticContext()',f.context)).privateReply;
       assert.equal(read.executionBook.state,'ready');assert.equal(read.executionBook.activeRun.runId,original.ledger.runs[0].runId);
       assert.equal(read.executionBook.budget.reservedCents,original.ledger.attempts[0].reservedCents);

@@ -271,7 +271,8 @@ test('a cached prior-round public book cannot supply the next quarter or retain 
   const f=await fixture({feed:{read:(o,now)=>{original??=o;return feedResult(original,now);}}});
   const prior=(await f.capturePair()).observation;assert.equal(prior.pairs.length,2);
   f.route('/events/next-quarter');f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
-  f.setNow(Date.parse('2026-11-14T23:45:06Z'));const next=(await f.capturePair(2)).observation;
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));assert.equal((await f.capturePair(2)).status,'incomplete');
+  f.setNow(Date.parse('2026-11-14T23:45:11Z'));const next=(await f.capturePair(3)).observation;
   assert.equal(next.pairs.length,1);assert.equal(next.pairs[0].provenance,'visible-dom');
   const merged=PublicRecords.mergeObservations(prior,next);assert.equal(merged.pairs.length,1);assert.equal(merged.exchangeContractId,null);
 });
@@ -338,7 +339,8 @@ test('expired identity is recovery-only and existing catch-up verifies a fresh d
   owned=true;await f.capturePair();assert.equal(f.clicks(),1);
   assert.equal(f.messages.some(value=>value.type==='observation'),false);
   f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
-  f.setNow(Date.parse('2026-11-14T23:45:06Z'));const current=await f.capturePair(2);
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));assert.equal((await f.capturePair(2)).status,'incomplete');
+  f.setNow(Date.parse('2026-11-14T23:45:10Z'));const current=await f.capturePair(3);
   assert.equal(current.status,'captured');assert.equal(current.observation.window.start,'2026-11-14T23:45:00.000Z');
   assert.equal((await f.identifyRole()).recoveryOnly,undefined);
 });
@@ -425,6 +427,9 @@ test('an expired BTC check clicks the observed current-event control once and ve
   assert.equal(f.clicks(),1);
   f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
   f.setNow(Date.parse('2026-11-14T23:45:07Z'));await f.collectNow();
+  assert.equal(f.state.collectorStatus,'verifying');
+  assert.equal(f.messages.some(message=>message.type==='observation'),false);
+  f.setNow(Date.parse('2026-11-14T23:45:10Z'));await f.collectNow();
   assert.equal(f.state.collectorRecovery.cutoff,null);
   assert.equal(f.state.collectorStatus,'observing');
   assert.equal(f.messages.filter(message=>message.type==='observation').at(-1).observation.window.start,'2026-11-14T23:45:00.000Z');
@@ -464,6 +469,8 @@ test('a newer collector command resumes an expired page with a fresh bounded pub
   f.setNow(Date.parse('2026-11-14T23:45:02Z'));await f.collectNow();
   assert.equal(f.clicks(),0);assert.equal(f.state.collectorRecovery.reloads,0);
   f.setNow(Date.parse('2026-11-14T23:45:05Z'));await f.collectNow();
+  assert.equal(f.clicks(),0);
+  f.setNow(Date.parse('2026-11-14T23:45:06Z'));await f.collectNow();
   assert.equal(f.clicks(),1);assert.equal(f.state.collectorRecovery.collectorCommandId,7);
 });
 
@@ -480,7 +487,7 @@ test('midnight rollover accepts exact About dates with either verified boundary 
 test('rollover replaces the old round with a verified one-decimal threshold without carrying the opposite quote',async()=>{
   const f=await fixture({now:Date.parse('2026-11-14T23:45:05Z'),currentControl:true});assert.equal(f.clicks(),1);
   f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('63,713.28','100.2').replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
-  f.setNow(Date.parse('2026-11-14T23:45:06Z'));await f.collectNow();
+  f.setNow(Date.parse('2026-11-14T23:45:10Z'));await f.collectNow();
   const o=f.messages.filter(m=>m.type==='observation').at(-1).observation;
   assert.equal(o.terms.threshold,'100.20');assert.equal(o.pairs[0].threshold,'100.20');assert.equal(o.pairs.length,1);
   assert.equal(o.window.start,'2026-11-14T23:45:00.000Z');
@@ -618,6 +625,22 @@ test('an old cutoff does not divert a new document during its five-second hydrat
   f.setNow(now+6000);await f.capturePair(3);assert.equal(f.navigations.length,1);
 });
 
+test('a replacement event document waits five seconds before even reading a usable book',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),cutoff=Date.parse('2026-11-14T23:30:00Z');
+  let checks=0;
+  const f=await fixture({now,feed:{read(o,time){checks++;return feedResult(o,time);}},
+    state:{collectorRecovery:{startedAt:cutoff,lastProgressAt:cutoff,windowEnd:cutoff,cutoff,reloads:1,hubAttempted:true}}});
+  assert.equal(checks,0);
+  f.setNow(now+4999);
+  assert.equal((await f.identifyRole()).status,'unavailable');
+  assert.equal((await f.capturePair()).status,'incomplete');
+  assert.equal(checks,0);
+  f.setNow(now+5000);
+  assert.equal((await f.capturePair(2)).status,'captured');
+  assert.equal(checks,1);
+  assert.equal(f.state.collectorRecovery.reloads,0);
+});
+
 test('a late current-event click waits for navigation and accepts a verified destination without a hub detour',async()=>{
   const now=Date.parse('2026-11-14T23:48:00Z');
   const f=await fixture({now,currentControl:true});assert.equal(f.clicks(),1);
@@ -626,7 +649,9 @@ test('a late current-event click waits for navigation and accepts a verified des
   f.route('/events/fixture-next');f.round('Loading event',about);f.setNow(now+2000);await f.capturePair(2);
   assert.equal(f.state.collectorStatus,'verifying');assert.equal(f.navigations.length,0);
   f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
-  f.setNow(now+3000);const ready=await f.capturePair(3);
+  f.setNow(now+6999);assert.equal((await f.capturePair(3)).status,'incomplete');
+  assert.equal(f.state.collectorStatus,'verifying');
+  f.setNow(now+7000);const ready=await f.capturePair(4);
   assert.equal(ready.status,'captured');assert.equal(f.state.collectorStatus,'observing');
   assert.equal(f.state.collectorRecovery.cutoff,null);assert.equal(f.navigations.length,0);
 });
@@ -643,10 +668,11 @@ test('hub discovery follows one observed BTC category then the event after query
   assert.equal(f.state.collectorStatus,'verifying');assert.equal(f.navigations.length,1);
   f.setNow(now+10999);await f.capturePair(3);assert.equal(f.navigations.length,1);
   f.setNow(now+11000);await f.capturePair(4);assert.equal(f.navigations[1],links[1].href);
-  f.route(links[1].href);f.setNow(now+12000);const event=await f.capturePair(5);
+  f.route(links[1].href);f.setNow(now+12000);assert.equal((await f.capturePair(5)).status,'incomplete');
+  f.setNow(now+17000);const event=await f.capturePair(6);
   assert.equal(event.status,'captured');assert.equal(event.sourceUrl,'https://robinhood.com/events/fixture');
   assert.equal(event.observation.sourceUrl,event.sourceUrl);
-  assert.equal(event.generation,'fixture');assert.equal(event.cycleId,5);
+  assert.equal(event.generation,'fixture');assert.equal(event.cycleId,6);
 });
 
 test('hub category attempts survive redirects and reloads without resetting the reload budget',async()=>{
@@ -752,11 +778,12 @@ test('exhausted recovery retries an observed event and accepts a verified destin
   assert.equal(f.state.collectorStatus,'catching_up');assert.equal(f.navigations.length,0);
   f.setNow(now+61000);await f.capturePair(2);
   assert.deepEqual(f.navigations,[event]);assert.equal(f.state.collectorRecovery.reloads,3);
-  f.route('/events/fixture-current');f.setNow(now+62000);const ready=await f.capturePair(3);
+  f.route('/events/fixture-current');f.setNow(now+62000);assert.equal((await f.capturePair(3)).status,'incomplete');
+  f.setNow(now+67000);const ready=await f.capturePair(4);
   assert.equal(ready.status,'captured');assert.equal(ready.observation.pairs[0].ask,33);
   assert.equal(f.state.collectorStatus,'observing');assert.equal(f.state.collectorRecovery.reloads,0);
   assert.equal(ready.observation.sourceHealth.lastSourceUpdateAt,null);
-  f.setNow(now+63000);const held=await f.capturePair(4);
+  f.setNow(now+68000);const held=await f.capturePair(5);
   assert.equal(held.observation.pairs[0].ask,33);assert.equal(held.observation.sourceHealth.lastSourceUpdateAt,null);
   assert.equal(f.navigations.length,1);
 });
