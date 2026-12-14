@@ -129,6 +129,12 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             if(condition.endsWith('_ID'))result.querySelector('dl').insertAdjacentHTML('beforeend',
               '<dt>Order ID</dt><dd>m8-owned-result</dd><dt>Updated at</dt><dd>'+new Date(condition==='DONE_STALE_ID'?base-1:tick).toISOString()+'</dd><dt>Commission and fees</dt><dd>$0.02</dd>');
             if(condition==='DONE_DUPLICATE_ID')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Order ID</dt><dd>second</dd>');
+            if(condition==='DONE_EXTRA_ID')result.querySelectorAll('dd')[1].insertAdjacentHTML('afterend','<dd>second</dd>');
+            if(condition==='DONE_OTHER_ID')result.insertAdjacentHTML('beforeend','<div>Order ID</div><div>second</div>');
+            if(condition==='DONE_STATUS_ID')result.insertAdjacentHTML('beforeend','<div>Order status</div><div>Canceled</div>');
+            if(condition==='DONE_REJECTED_ID')result.insertAdjacentHTML('beforeend','<div>Order rejected</div>');
+            if(condition==='DONE_ALERT_ID')result.insertAdjacentHTML('beforeend','<span role="alert">Check your order</span>');
+            if(condition==='DONE_QUANTITY_ID')result.insertAdjacentHTML('beforeend','<p>Enter a quantity greater than 0.</p>');
             result.append(done);
             if(condition==='DONE_INTERFERENCE')body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
             if(condition==='DONE_ASYNC'){setTimeout(()=>body.replaceWith(result),0);return;}
@@ -728,7 +734,8 @@ test('a direct completion after the original Buy distinguishes a visible complet
       }
     }
     for(const mode of ['PARTIAL','SIDE','PRICE','TARGET','BAD_HEADING','CONFLICT','SIBLING','REPLACED_FORM','REPLAY','HEADER','OLD',
-      'CANCELED','STALE_ID','EXISTING_ID','DUPLICATE_ID','REVOKED','INTERFERENCE']){
+      'CANCELED','STALE_ID','EXISTING_ID','DUPLICATE_ID','REVOKED','INTERFERENCE',
+      'EXTRA_ID','OTHER_ID','STATUS_ID','REJECTED_ID','ALERT_ID','QUANTITY_ID']){
       const r=await m8Scenario(browser,{side:'YES',condition:'DONE_'+mode});
       assert.equal(r.prepared.kind,'REVIEW_READY',mode);
       const outcome=r.submitted.nativeOutcome;

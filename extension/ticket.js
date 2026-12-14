@@ -678,7 +678,7 @@
       };
       const done=all(result,'button, [role="button"]');
       const title=completionHeading.exec(text(one(completionHeading)));
-      if(done.length!==1||text(done[0])!=='Done'||!title
+      if(done.length!==1||text(done[0])!=='Done'||!title||quantityError(result)||all(result,'[role="alert"]').length
         ||all(result,'input, select, textarea, form, article, [role="row"], [contenteditable], a[href]').length
         ||text(result).match(/Your order to buy\b/g)?.length!==1)return null;
       const sentence=/^Your order to buy (\d+) contracts? of (Yes|No) · \$([\d,.]+) (or above|or below) at (\$\d+(?:\.\d+)?|\d+(?:\.\d+)?¢) is complete[.!]?$/;
@@ -690,13 +690,25 @@
       const label=one(/^Filled quantity$/),filled=label?.nextElementSibling||label?.parentElement.nextElementSibling;
       if(!visible(filled)||!result.contains(filled)||text(filled)!==quantity+' of '+quantity)return null;
       const fields=[...result.querySelectorAll('dt')],ids=fields.filter(node=>['Order ID','Order number'].includes(text(node)));
-      if(fields.some(node=>['Status','Order status','Side','Action','Remaining quantity'].includes(text(node))))return null;
+      const definitions=[...result.querySelectorAll('dd')];
+      if(definitions.length!==fields.length||fields.some((node,i)=>node.nextElementSibling!==definitions[i]
+        ||!visible(node)||!visible(definitions[i])||['Status','Order status','Side','Action','Remaining quantity'].includes(text(node))))return null;
+      // Match the whole compact result, including text outside definition lists.
+      // An extra status, second ID or unrelated message invalidates the evidence.
+      const headers=result.tagName==='FORM'?all(result,'header'):[];
+      if(headers.length>1||headers.length&&ticketIdentity(headers[0],o)?.[1].toUpperCase()!==review.side)return null;
+      const payout=one(/^Payout if correct$/),amount=payout?.nextElementSibling||payout?.parentElement.nextElementSibling;
+      if(payout&&(!visible(amount)||!result.contains(amount)||cents(text(amount))!==quantity*100))return null;
+      const expected=[...headers.map(text),title[0],match[0],
+        ...(fields.length?fields.flatMap((node,i)=>[text(node),text(definitions[i])]):[text(label),text(filled)]),
+        ...(payout?[text(payout),text(amount)]:[]),'Done'];
+      if(text(result).replace(/\s/g,'')!==expected.join('').replace(/\s/g,''))return null;
       if(!ids.length)return {priceCents};
       const details=ids[0].closest('dl'),brokerOrderId=value(result,['Order ID','Order number']),updated=value(result,['Updated at']);
       const sourceUpdatedAt=Date.parse(updated),feeNames=['Commission and fees','Fees paid','Total fees'];
       const fees=fields.filter(node=>feeNames.includes(text(node))),feeCents=cents(value(result,feeNames));
       if(ids.length!==1||!details||label.closest('dl')!==details
-        ||fields.some(node=>node.closest('dl')!==details||!visible(node)||!visible(node.nextElementSibling)||node.nextElementSibling.tagName!=='DD'
+        ||fields.some(node=>node.closest('dl')!==details
           ||!['Order ID','Order number','Updated at','Filled quantity',...feeNames].includes(text(node)))
         ||!/^[A-Za-z0-9_:-]{1,120}$/.test(brokerOrderId||'')
         ||all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))&&text(node.nextElementSibling)===brokerOrderId).length!==1

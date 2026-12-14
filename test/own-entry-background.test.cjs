@@ -435,6 +435,14 @@ test('receipt diagnostic is returned only to the originating Manual commit with 
     for(const value of [f.state.appOwnedEntryJournal,f.publicRequests])assert.equal(JSON.stringify(value).includes(receiptDiagnostic),false);
   }
 });
+test('a malformed falsy legacy journal without a marker cannot be replaced by enrollment',async()=>{
+  for(const value of [false,0,'']){
+    const f=fixture({initialState:{appOwnedEntryJournal:value}});
+    assert.equal((await f.call({type:'OWN_POOL_STATUS'})).reason,'own_ledger_unavailable');
+    const reply=await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    assert.equal(reply.state,'blocked');assert.equal(f.state.appOwnedEntryJournal,value);assert.equal(f.writes.length,0);
+  }
+});
 test('enrollment requires explicit user declarations and cannot overwrite an existing or missing enrolled journal',async()=>{
   const f=fixture();const missing=await f.call({type:'OWN_POOL_STATUS'});assert.equal(missing.reason,'declared_pool_required');assert.equal(f.state.appOwnedEntryJournal,undefined);
   const denied=await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:false,declaredCapCents:500});assert.equal(denied.state,'blocked');assert.equal(f.state.appOwnedEntryJournal,undefined);

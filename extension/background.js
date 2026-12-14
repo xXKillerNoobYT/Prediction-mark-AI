@@ -71,7 +71,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     if(marker!==undefined){
       if(marker?.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value?.ledger?.ledgerId||marker.profileScope!==value?.ledger?.accountScope)throw Error('own_ledger_unavailable');
     }
-    return value?OwnExecution.restoreObservations(value,marker):null;
+    return value==null?null:OwnExecution.restoreObservations(value,marker);
   },async write(value){
     const {journal,observations}=OwnExecution.separateObservations(value);
     await chrome.storage.local.set({[ownStoreKey]:journal,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',
