@@ -588,16 +588,29 @@ if (globalThis.chrome?.storage) {
   }
   function heldReceiptNotice(book){
     const unavailable='The app cannot verify which Robinhood order references are saved.';
+    if(['own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book?.reason))return unavailable;
+    const checkedAt=Number.isSafeInteger(book?.validatedAt)&&book.validatedAt>0&&book.validatedAt<=Date.now()
+      &&book.validatedAt<=8640000000000000&&receiptBookReadAt!==null&&book.validatedAt<=receiptBookReadAt;
+    const checked=checkedAt&&Date.now()-book.validatedAt>=5000
+      ?`Last checked ${new Date(book.validatedAt).toISOString()} (current status unverified). `:'';
+    const matches=book?.historyFills;
+    if(Array.isArray(matches)&&matches.length&&matches.length<=book.unreferencedCount
+      &&book.schema==='app-owned-entry/v1'&&book.scope==='app-owned-entry'&&book.authority==='projection-only'
+      &&checkedAt
+      &&['first_receipt_missing','mixed'].includes(book.receiptEvidence)){
+      const last=matches.reduce((a,b)=>Date.parse(b.marketWindow.start)>Date.parse(a.marketWindow.start)?b:a);
+      const time=new Date(last.marketWindow.start).toLocaleString('en-US',{timeZone:'America/New_York',
+        month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'});
+      return checked+matches.length+' of '+book.unreferencedCount+' attempts without a reference match fills in Predict history. '
+        +'Latest market '+time+' · '+last.quantity+' '+last.side+' at '+last.priceCents+'¢ · fees '+last.feeCents+'¢. '
+        +(last.completionSeen?'Completion observed':'History only')+'. App ownership unconfirmed. Costs stay reserved.';
+    }
     if(book?.state==='blocked'){
-      if(['own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))return unavailable;
       if(book.reason==='own_submission_unresolved'||(book.receiptEvidence&&['own_contract_conflict','own_opposite_positions'].includes(book.reason))){
         if(book.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
-          ||!Number.isSafeInteger(book.validatedAt)||book.validatedAt<=0||receiptBookReadAt===null||book.validatedAt>receiptBookReadAt)return unavailable;
-        const age=Date.now()-book.validatedAt;
-        if(age<0)return unavailable;
-        const checked=age<5000?'':`Last checked ${new Date(book.validatedAt).toISOString()} (current status unverified). `;
+          ||!checkedAt)return unavailable;
         if(book.receiptEvidence==='first_receipt_missing'&&book.observedCompletions?.length)
-          return checked+'Robinhood showed an order completion without an order reference. Costs stay reserved. Expand the matching order in Predict history to compare it.';
+          return checked+'Robinhood showed an order completion without an order reference. Costs stay reserved. Keep Predict history open for automatic checks or expand the matching order there.';
         switch(book.receiptEvidence){
           case 'known_reference': return checked+'A matching Robinhood order reference was saved for each unresolved attempt. Verify the order status against that reference in its original market.';
           case 'first_receipt_missing': return checked+'The unresolved app attempts had no matched receipt saved. The app needs evidence linking its submission attempt to a specific Robinhood order.';
@@ -609,7 +622,7 @@ if (globalThis.chrome?.storage) {
     const executionHeld=workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only'
       ||workflowStatus.startBlocker==='execution_uncertain'||workflowStatus.reason==='execution_uncertain';
     if(book?.historicalAwaitingVerification>0&&book.observedCompletions?.length)
-      return 'A previous market showed a completion without an order reference. Costs stay reserved pending verification. Expand the matching order in Predict history to compare it.';
+      return 'A previous market showed a completion without an order reference. Costs stay reserved pending verification. Keep Predict history open for automatic checks or expand the matching order there.';
     if(isOwnSubmissionUnknown(manualStatus)||executionHeld)return unavailable;
     return Number.isSafeInteger(book?.historicalAwaitingVerification)&&book.historicalAwaitingVerification>0
       ?'Prior app orders are awaiting Robinhood history verification. Their costs remain reserved.':'';
@@ -1737,7 +1750,8 @@ if (globalThis.chrome?.storage) {
       const result=await chrome.runtime.sendMessage({type:'OWN_HISTORY_READ'});
       const status=result?.status;
       const message=status==='history_checked'
-        ?result.updated>0?`Verified updates for ${result.updated} app order${result.updated===1?'':'s'}.`:'No new matching broker evidence. Unverified commitments stay reserved.'
+        ?result.updated>0?`Verified updates for ${result.updated} app order${result.updated===1?'':'s'}.`
+          :result.corroborated>0?'No new order reference.':'No new matching broker evidence. Unverified commitments stay reserved.'
         :status==='submission_pending'?'Wait for the active submission to finish before checking history.'
         :status==='history_tab_required'?'Open one Robinhood Predict order history tab and try again.'
         :status==='no_known_receipts'?'No app receipts are ready for a history check. Unverified commitments stay reserved.'
@@ -1747,7 +1761,7 @@ if (globalThis.chrome?.storage) {
           :' No unique match for the unverified ticket. Expand the order in Predict history and check again.'
         :'';
       setText('predictHistoryStatus',message+comparison);
-      if(status==='history_checked'&&result.updated>0)await refreshOwnPool();
+      if(status==='history_checked'&&(result.updated>0||result.corroborated>0))await refreshOwnPool();
     }catch{setText('predictHistoryStatus','Predict history could not be verified. Retry the history check.');}
     finally{button.disabled=false;}
   }
@@ -2000,6 +2014,7 @@ if (globalThis.chrome?.storage) {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
+    if(changes.appOwnedHistoryFills)void refreshOwnPool();
     const preferences=changes.workflowPreferences;
     if(autoConfirmation&&preferences){
       const fingerprint=raw=>startFingerprint(workflowPreferences(raw??null));

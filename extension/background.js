@@ -54,6 +54,8 @@ let manualContinuationRun=null;
 let autoContinuationRun=null;
 let confirmedAutoPause=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
+const historyFillKey='appOwnedHistoryFills';
+let historyFillSnapshot;
 const ratingsFenceKey='manualRatingsOrderHold';
 let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
 const ratingsFenceBoot=chrome.storage.local.get(ratingsFenceKey).then(value=>{
@@ -66,8 +68,13 @@ const ratingsLocked=()=>({status:{kind:'PAUSED',reason:'own_submission_unresolve
 const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
   noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
     &&['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(value.order?.kind)),
-  storage:{async read(){
-    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
+  storage:{history:()=>historyFillSnapshot,async writeHistory(value){
+    await chrome.storage.local.set({[historyFillKey]:value});
+    historyFillSnapshot=(await chrome.storage.local.get(historyFillKey))[historyFillKey];
+    return historyFillSnapshot;
+  },async read(){
+    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey,historyFillKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
+    historyFillSnapshot=saved[historyFillKey];
     if(marker!==undefined){
       if(marker?.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value?.ledger?.ledgerId||marker.profileScope!==value?.ledger?.accountScope)throw Error('own_ledger_unavailable');
     }
@@ -1602,7 +1609,11 @@ function connectObserver(){
   };
   socket.onerror=()=>socket.close();
 }
-chrome.alarms?.onAlarm?.addListener(alarm=>{if(alarm.name==='observer-reconnect'){connectObserver();void workflow?.refresh();}});
+chrome.alarms?.onAlarm?.addListener(alarm=>{
+  if(alarm.name!=='observer-reconnect')return;
+  connectObserver();void workflow?.refresh();
+  void checkPredictHistory(true).catch(()=>{});
+});
 if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
 connectObserver();
 
@@ -1867,13 +1878,26 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
 
 const predictHistoryRequests=new Map();
 async function readPredictHistory(){
+  return checkPredictHistory(false);
+}
+let historyTask=null;
+function checkPredictHistory(automatic){
+  if(historyTask)return historyTask;
+  historyTask=collectPredictHistory(automatic).finally(()=>{historyTask=null;});
+  return historyTask;
+}
+async function collectPredictHistory(automatic){
   if(!ownExecution)return {status:'ledger_unavailable'};
   const quiet=()=>![...privateRequests].some(record=>record.event==='COMMIT')&&autoSession?.status().state!=='submitting';
   if(!quiet())return {status:'submission_pending'};
   const book=await ownExecution.readBook(null,null,{includeHistory:true});
   if(!book.ledgerId)return {status:'ledger_unavailable'};
   const orderIds=book.readTargets.filter(target=>target.state!=='SETTLED'||target.lastReceipt.feeCents===null).map(target=>target.brokerOrderId);
-  const confirmations=PredictHistory.confirmationHints(book.historyComparisons);
+  // Hints omit local identifiers. Maintain the association after rejecting
+  // unsupported terms, and never interpret an aggregate count as a receipt.
+  const targets=(book.historyComparisons||[]).filter(row=>!automatic||!row.matched).slice(-256);
+  const candidates=targets.flatMap(row=>PredictHistory.confirmationHints([row]).map(hint=>({attemptId:row.attemptId,hint})));
+  const confirmations=candidates.map(item=>item.hint);
   if(!orderIds.length&&!confirmations.length)return {status:'no_known_receipts'};
   const tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&PredictHistory.isHistoryUrl(tab.url)&&!tab.discarded&&!tab.frozen);
@@ -1890,7 +1914,8 @@ async function readPredictHistory(){
     const pending=new Promise((resolve,reject)=>{
       predictHistoryRequests.set(requestId,{tabId:tab.id,url:tab.url,resolve});
       chrome.tabs.sendMessage(tab.id,{type:'predictHistoryRead',requestId,orderIds:batch,
-        ...(offset===0&&confirmations.length?{confirmations}:{})},{frameId:0}).catch(reject);
+        ...(offset===0&&confirmations.length?{confirmations,...(automatic&&tab.active===false?{expandMatching:true}:{})}:{})},
+        {frameId:0}).catch(reject);
     });
     try{receipt=await messageDeadline(pending,2000);}
     finally{predictHistoryRequests.delete(requestId);}
@@ -1904,6 +1929,17 @@ async function readPredictHistory(){
       return {status:'history_unverified',updated};
     if(offset===0&&Number.isSafeInteger(result.corroborated)&&result.corroborated>0&&result.corroborated<=confirmations.length)
       corroborated=result.corroborated;
+    if(offset===0&&result.matches!==undefined){
+      if(!Array.isArray(result.matches)||result.matches.length!==corroborated
+        ||!result.matches.every(m=>Number.isSafeInteger(m?.index)&&m.index>=0&&m.index<candidates.length))
+        return {status:'history_unverified',updated};
+      if(corroborated){
+        const matches=result.matches.map(({index,priceCents,feeCents})=>({attemptId:candidates[index].attemptId,priceCents,feeCents}));
+        const count=await ownExecution.recordHistoryFills({ledgerId:book.ledgerId,revision:book.revision,
+          observedAt:result.observedAt,matches,isCurrent});
+        if(count===null||!isCurrent())return {status:'history_unverified',updated};
+      }
+    }
     if(!batch.length)break;
     const count=await ownExecution.reconcilePredictHistory({rows:result.rows,binding:{documentId,collectorCommandId:0,generation:navigation},
       requestId,requestStartedAt,observedAt:result.observedAt,receivedAt,isCurrent});

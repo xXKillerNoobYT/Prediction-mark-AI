@@ -831,6 +831,56 @@ test('Predict history waits through three windows and journals only verified lat
   }
 });
 
+for(const completionSeen of [true,false])test('delayed fill evidence survives reopening without inventing ownership, completion '+completionSeen,async()=>{
+  const f=fixture();await f.init();
+  const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);
+  f.store.claimPermit(permit);f.advance(1);
+  const completion={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,generation:1,observedAt:f.now(),priceCents:40};
+  await f.store.recordNativeOutcome(permit.attemptId,completionSeen?{kind:'completion',permit,
+    currentBinding:{documentId:'doc1',collectorCommandId:1,generation:1},completion,requestStartedAt:T,receivedAt:f.now()}:{kind:'unknown'});
+  const initial=f.data(),before=await f.store.readBook();
+  let evidence,writes=0;
+  f.options.storage.history=()=>clone(evidence);
+  f.options.storage.writeHistory=async value=>{writes++;return evidence=clone(value);};
+  f.advance(3*900000);
+  const match={attemptId:permit.attemptId,priceCents:39,feeCents:2};
+  const record=(matches,extra={})=>f.store.recordHistoryFills({ledgerId:before.ledgerId,revision:before.revision,
+    observedAt:f.now(),isCurrent:()=>true,matches,...extra});
+  for(const bad of [{priceCents:41},{feeCents:-1},{attemptId:'other'},{priceCents:0}])
+    assert.equal(await record([{...match,...bad}]),null);
+  for(const bad of [{ledgerId:'other'},{revision:999},{isCurrent:()=>false},{observedAt:f.now()-5000}])
+    assert.equal(await record([match],bad),null);
+  assert.equal(await record([match,match]),null);assert.equal(writes,0);
+  assert.equal(await record([match]),1);assert.equal(await record([match]),0);
+  assert.equal(await record([{...match,feeCents:3}]),null);assert.equal(writes,1);
+  const check=async()=>OwnExecution.create(f.options).readBook();
+  const reopened=await check();
+  assert.equal(reopened.historyFills.length,1);
+  assert.deepEqual(reopened.historyFills[0],{side:'YES',quantity:1,priceCents:39,feeCents:2,completionSeen,
+    marketWindow:context.marketWindow,observedAt:f.now()});
+  assert.deepEqual(reopened.budget,before.budget);assert.equal(reopened.reason,before.reason);
+  assert.deepEqual(f.data(),initial);assert.deepEqual(reopened.readTargets,[]);
+  evidence.profileScope='other';assert.equal((await check()).historyFills,undefined);
+  evidence.profileScope=before.profileScope;evidence.rows[0].priceCents=41;
+  assert.equal((await check()).historyFills,undefined);
+  assert.deepEqual((await check()).budget,before.budget);
+});
+
+test('a failed auxiliary history write leaves the journal and duplicate protection usable',async()=>{
+  const f=fixture();await f.init();
+  const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);
+  f.store.claimPermit(permit);f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,{kind:'unknown'});
+  const prior=await f.store.readBook(),saved=f.data();
+  const job={ledgerId:prior.ledgerId,revision:prior.revision,observedAt:f.now(),isCurrent:()=>true,
+    matches:[{attemptId:permit.attemptId,priceCents:38,feeCents:1}]};
+  f.options.storage.writeHistory=async()=>{throw Error('disk full');};
+  await assert.rejects(f.store.recordHistoryFills(job),/disk full/);
+  f.options.storage.writeHistory=async()=>null;
+  assert.equal(await f.store.recordHistoryFills(job),null);
+  assert.deepEqual(await f.store.readBook(),prior);assert.deepEqual(f.data(),saved);
+});
+
 test('a direct completion without an ID survives restart without changing receipt or spending authority',async()=>{
   const f=fixture();await f.init();
   const {review,context}=f.offer(),permit=await f.store.reserveForCommit(review,context);

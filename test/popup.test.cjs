@@ -2460,6 +2460,21 @@ test('Executions separates read-only history comparisons from ledger updates',as
   }
 });
 
+test('Executions distinguishes history fills from app ownership and preserves held costs',async()=>{
+  const now=Date.parse('2026-12-03T04:00:00Z');
+  for(const completionSeen of [true,false]){
+    const executionBook={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,
+      state:'blocked',reason:'own_submission_unresolved',receiptEvidence:'first_receipt_missing',unreferencedCount:2,
+      historyFills:[{side:'NO',quantity:1,priceCents:19,feeCents:2,completionSeen,observedAt:now,
+        marketWindow:{start:'2026-12-03T03:30:00Z',end:'2026-12-03T03:45:00Z'}}]};
+    const f=await harness({now,panel:true,executionBook});
+    const message=f.elements.get('heldReceiptStatus').textContent;
+    assert.match(message,/1 of 2.*Predict history.*NO.*19¢.*2¢.*ownership unconfirmed.*reserved/i);
+    assert.match(message,completionSeen?/completion observed/i:/history only/i);
+    assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'||m.event==='PREPARE'),false);
+  }
+});
+
 test('Settings and Executions describe held app receipt evidence without disclosing order details or changing controls',async()=>{
   const now=Date.parse('2026-12-03T04:00:00Z');
   const base={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,state:'blocked',reason:'own_submission_unresolved',
@@ -2500,6 +2515,9 @@ test('Settings keeps only a verified receipt result as a dated observation after
   for(const [caseName,change,expected] of [
     ['known',{},/matching Robinhood order reference was saved/],
     ['missing',{receiptEvidence:'first_receipt_missing'},/no matched receipt saved/],
+    ['matched',{receiptEvidence:'first_receipt_missing',unreferencedCount:1,
+      historyFills:[{side:'YES',quantity:1,priceCents:18,feeCents:2,completionSeen:true,observedAt:now,
+        marketWindow:{start:'2026-12-03T03:30:00Z',end:'2026-12-03T03:45:00Z'}}]},/match fills in Predict history/],
     ['mixed',{receiptEvidence:'mixed'},/Some unresolved attempts had a matching Robinhood order reference/],
     ['future at read',{validatedAt:now+100},null],
     ['invalid book',{reason:'own_ledger_unavailable'},null],

@@ -8,17 +8,17 @@
   function isHistoryUrl(value){
     try{
       const url=new URL(value);
-      return url.origin===origin&&url.pathname===historyPath&&url.searchParams.getAll('type').join(',')==='eventContracts';
+      return url.origin===origin&&!url.username&&!url.password&&url.pathname===historyPath&&url.searchParams.getAll('type').join(',')==='eventContracts';
     }catch{return false;}
   }
   function eventUrl(value){
     try{
       const url=new URL(value,origin);
-      return url.origin===origin&&/^\/events\/[A-Za-z0-9-]+$/.test(url.pathname)?origin+url.pathname:null;
+      return url.origin===origin&&!url.username&&!url.password&&/^\/events\/[A-Za-z0-9-]+$/.test(url.pathname)?origin+url.pathname:null;
     }catch{return null;}
   }
   const readText=node=>node?.textContent?.trim();
-  const visible=node=>node?.getClientRects().length>0;
+  const visible=node=>node?.getClientRects().length>0&&node.checkVisibility?.({checkOpacity:true,checkVisibilityCSS:true})!==false;
   const orderScope='article, li, [role="row"]';
   const orderId=value=>typeof value==='string'&&/^[A-Za-z0-9_:-]{1,120}$/.test(value);
   function whole(value){
@@ -69,8 +69,10 @@
     }
     return Array.from(found.values()).filter(Boolean);
   }
-  // An expanded history row can confirm visible terms without identifying an
-  // app order. Only a count crosses back to the worker. No ledger write uses it.
+  function targetCents(value){
+    if(typeof value!=='string'||!/^(?:[1-9]\d{0,6}|[1-9]\d{0,2}(?:,\d{3}){1,2})(?:\.\d{1,2})?$/.test(value))return null;
+    return cents('$'+value.replaceAll(',',''));
+  }
   function confirmationHints(observations){
     if(!Array.isArray(observations)||!observations.length)return [];
     const local=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',
@@ -78,50 +80,123 @@
     const parts=stamp=>Object.fromEntries(local.formatToParts(stamp).map(p=>[p.type,p.value]));
     const clock=p=>p.hour+':'+p.minute+p.dayPeriod+' '+p.timeZoneName;
     return observations.slice(-256).flatMap(o=>{
+      if(typeof o?.roundKey!=='string')return [];
       const start=Date.parse(o.marketWindow?.start),end=Date.parse(o.marketWindow?.end);
-      const target=o.roundKey?.split('|').at(-1)?.replaceAll(',','');
-      if(!/^\d+\.\d\d$/.test(target)||end-start!==900000||start%900000||!['YES','NO'].includes(o.side))return [];
+      const amount=o.roundKey.split('|').at(-1);
+      if(!targetCents(amount)||!/\.\d\d$/.test(amount)||end-start!==900000||start%900000||!['YES','NO'].includes(o.side))return [];
+      const target=amount.replaceAll(',','');
       const from=parts(start),to=parts(end),date=from.month+' '+from.day;
       return [{target,date:date+', '+from.year,window:date+' - '+clock(from)+' to '+clock(to),
         side:o.side,quantity:o.quantity,limit:o.limitCents,price:o.priceCents}];
     });
   }
-  function corroborate(document,url,hints){
-    if(!isHistoryUrl(url)||!Array.isArray(hints)||!hints.length||hints.length>256)return 0;
-    const buttons=Array.from(document.querySelectorAll('main button[aria-expanded]')).filter(visible);
-    const matches=new Map();
-    for(const b of buttons){
-      if(b.getAttribute('aria-expanded')!=='true')continue;
-      const row=b.parentElement;
-      if(!row||row.querySelectorAll('button').length!==1)continue;
-      const links=Array.from(row.querySelectorAll('a[href]')).filter(a=>visible(a)&&readText(a)==='View Event'&&eventUrl(a.getAttribute('href')));
-      if(links.length!==1)continue;
-      if(typeof row.innerText!=='string')continue;
-      const lines=row.innerText.split(/\n/).map(x=>x.trim().replaceAll(',',''));
-      const field=k=>{const i=lines.indexOf(k);return i>=0&&i===lines.lastIndexOf(k)?lines[i+1]:null;};
-      if(field('Order status')!=='Filled')continue;
-      const fee=cents(field('Commission and fees')),cost=cents(field('Total cost'));
-      const avg=cents(field('Avg filled price')),limit=cents(field('Limit price'));
-      if([fee,cost,avg,limit].includes(null)||!avg||avg>limit)continue;
-      const candidates=hints.filter(h=>lines[0]==='$'+h.target+' or above Limit Buy'
-        &&lines[1]?.split(' · ')[0].toUpperCase()===h.side
-        &&field('Event')==='Will the price of bitcoin be above $'+h.target+' at the end of time period '+h.window+'?'
-        &&field('Submitted')===h.date.replace(',','')&&field('Filled quantity')===h.quantity+' of '+h.quantity
-        &&limit===h.limit&&(h.price===null||h.price===limit||h.price===avg)&&cost===avg*h.quantity+fee);
-      if(candidates.length===1)matches.set(candidates[0],(matches.get(candidates[0])||0)+1);
+  const compact=value=>value?.trim().replace(/\s+/g,' ');
+  function headerTerms(text){
+    const header=/^\$([\d,.]+) or above Limit Buy (Yes|No|YES|NO) · (?:\d+[smhdw]|Today|Yesterday|[A-Z][a-z]{2} \d{1,2}(?:, \d{4})?) -(\$[\d.]+) ([1-9]\d{0,6}) (contracts?) @(\d{1,2}(?:\.0{1,2})?¢)$/.exec(text);
+    if(!header)return null;
+    const target=targetCents(header[1]),cost=cents(header[3]),quantity=Number(header[4]),price=cents(header[6]);
+    if(!target||!price||!cost||cost<price*quantity||header[5]!==('contract'+(quantity===1?'':'s')))return null;
+    return {target,side:header[2].toUpperCase(),cost,quantity,price};
+  }
+  function matchesHeader(h,header){
+    return header.target===targetCents(h?.target)&&h.side===header.side&&h.quantity===header.quantity
+      &&Number.isInteger(h.limit)&&h.limit>=header.price&&h.limit<100
+      &&(h.price===null||h.price===h.limit||h.price===header.price)
+      &&typeof h.date==='string'&&/^[A-Z][a-z]{2} \d{1,2}, \d{4}$/.test(h.date)
+      &&typeof h.window==='string'&&h.window.startsWith(h.date.split(',')[0]+' - ')
+      &&/^.+ - \d{1,2}:\d\d[AP]M E[DS]T to \d{1,2}:\d\d[AP]M E[DS]T$/.test(h.window);
+  }
+  function fillTerms(row,lines,header,h,index){
+    const links=Array.from(row.querySelectorAll('a[href]')).filter(visible);
+    if(links.length!==1||readText(links[0])!=='View Event'||!eventUrl(links[0].getAttribute('href')))return null;
+    const field=k=>{const i=lines.indexOf(k);return i>=0&&i===lines.lastIndexOf(k)?lines[i+1]:null;};
+    const event=/^Will the price of bitcoin be above \$([\d.,]+) at the end of time period (.+)\?$/.exec(field('Event'));
+    if(header.target!==targetCents(event?.[1])||event[2]!==h.window||field('Submitted')!==h.date
+      ||field('Order status')!=='Filled'||field('Filled quantity')!==h.quantity+' of '+h.quantity)return null;
+    const feeCents=cents(field('Commission and fees')),priceCents=cents(field('Avg filled price'));
+    if(feeCents===null||priceCents!==header.price||cents(field('Limit price'))!==h.limit
+      ||cents(field('Total cost'))!==header.cost||priceCents*h.quantity+feeCents!==header.cost)return null;
+    return {index,priceCents,feeCents};
+  }
+  // A collapsed duplicate can hide a second matching fill. Require a unique
+  // pairing in both directions before opening a disclosure or returning terms.
+  function compare(document,url,hints,canOpen){
+    const result={matches:[],button:null};
+    if(!isHistoryUrl(url)||!Array.isArray(hints)||!hints.length||hints.length>256)return result;
+    const candidates=new Map();
+    for(const button of document.querySelectorAll('main button[aria-expanded]')){
+      if(!visible(button))continue;
+      const row=button.parentElement;
+      const header=headerTerms(compact(button.innerText??row?.innerText?.split('\n',4).join(' ')));
+      if(!header)continue;
+      const indices=hints.flatMap((hint,index)=>matchesHeader(hint,header)?[index]:[]);
+      for(const index of indices){
+        candidates.set(index,indices.length!==1||candidates.has(index)?null:{button,row,header});
+      }
     }
-    return [...matches.values()].filter(n=>n===1).length;
+    for(const [index,candidate] of candidates){
+      if(!candidate)continue;
+      const {button,row,header}=candidate;
+      if(typeof row?.innerText!=='string'||row.querySelectorAll('button').length!==1)continue;
+      const expanded=button.getAttribute('aria-expanded');
+      if(expanded==='true'){
+        const lines=row.innerText.split(/\n/).map(x=>x.trim()).filter(Boolean);
+        const match=fillTerms(row,lines,header,hints[index],index);
+        if(match)result.matches.push(match);
+      }else if(expanded==='false'&&!result.button&&compact(row.innerText)===compact(button.innerText)&&canOpen?.(button)){
+        result.button=button;
+      }
+    }
+    return result;
+  }
+  function corroborate(document,url,hints){
+    return compare(document,url,hints).matches.length;
+  }
+  function disclosureOnly(button){
+    const name=compact(button.innerText);
+    return button.tagName==='BUTTON'&&button.isConnected&&!button.disabled&&!button.form
+      &&button.getAttribute('aria-expanded')==='false'&&[null,'button'].includes(button.getAttribute('type'))
+      &&[null,'button'].includes(button.getAttribute('role'))
+      &&['aria-label','title'].every(attr=>!button.getAttribute(attr)||compact(button.getAttribute(attr))===name)
+      &&!button.closest('a, form, [href], [form], [formaction], [onclick], [command], [popovertarget], [role="link"], [aria-disabled="true"], [aria-hidden="true"], [aria-haspopup], [aria-labelledby], [inert]')
+      &&!button.parentElement.querySelector('a, input, select, textarea, summary, [role="button"]:not(button), [role="link"], [contenteditable]');
   }
   const api={isHistoryUrl,readRows,confirmationHints,corroborate};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.PredictHistory=api;
   if(typeof document!=='undefined'&&typeof chrome!=='undefined'&&isHistoryUrl(location.href)){
-    chrome.runtime.onMessage.addListener((message,sender,reply)=>{
-      if(sender.id!==chrome.runtime.id||message?.type!=='predictHistoryRead'||typeof message.requestId!=='string')return;
+    const page=location.href,opened=new WeakSet();
+    let touched=false,opening=false;
+    for(const type of ['pointerdown','keydown','click','input','wheel','touchstart','pagehide']){
+      document.addEventListener(type,event=>{if(event.isTrusted)touched=true;},{capture:true,passive:true});
+    }
+    const untouched=()=>location.href===page&&document.visibilityState==='hidden'&&document.hasFocus()===false
+      &&navigator.userActivation?.hasBeenActive===false&&!touched;
+    async function collect(message,sender){
+      const {confirmations,orderIds,requestId}=message;
+      let {button,matches}=compare(document,location.href,confirmations,b=>!opened.has(b)&&disclosureOnly(b));
+      if(button&&message.expandMatching===true&&!opening&&!opened.has(button)
+        &&Array.isArray(orderIds)&&orderIds.length<=256&&orderIds.every(orderId)
+        &&!sender.tab&&!sender.documentId&&sender.frameId===undefined
+        &&(sender.url===undefined||sender.url===chrome.runtime.getURL('background.js'))
+        &&disclosureOnly(button)&&untouched()){
+        opened.add(button);
+        opening=true;
+        try{
+          button.click();
+          await Promise.resolve();
+          if(!button.parentElement?.innerText.includes('Total cost'))await new Promise(resolve=>setTimeout(resolve,250));
+          matches=untouched()?compare(document,page,confirmations).matches:[];
+        }finally{opening=false;}
+      }
       const observedAt=Date.now();
-      void chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId:message.requestId,observedAt,
-        ...(message.confirmations?{corroborated:corroborate(document,location.href,message.confirmations)}:{}),
-        rows:readRows(document,location.href,message.orderIds,observedAt)}).catch(()=>{});
+      await chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId,observedAt,
+        ...(confirmations?{corroborated:matches.length,matches}:{}),
+        rows:readRows(document,location.href,orderIds,observedAt)});
+    }
+    chrome.runtime.onMessage.addListener((message,sender,reply)=>{
+      if(sender.id!==chrome.runtime.id||message?.type!=='predictHistoryRead'||typeof message.requestId!=='string'||!message.requestId)return;
+      void collect(message,sender).catch(()=>{});
       reply({acknowledged:true});
     });
   }
