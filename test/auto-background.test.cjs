@@ -742,6 +742,110 @@ test('holding through official settlement waits without stopping and enters the 
   assert.equal(r.writes.filter(write=>write.body.action==='start').length,1);assert.equal(r.writes.some(write=>write.body.action==='stop'),false);
 });
 
+async function interruptedSuccessor(){
+  const r=autoThree({settlement:true});
+  r.limits.minRating=10;r.proposal.strength=10;
+  assert.equal((await r.invoke(runOptions(r))).state,'running');
+  await r.tick();assert.equal(r.account.position.state,'held');
+  r.nextCycle();r.proposal.strength=8;r.provider.lastForecast=null;
+  const o=r.state.observation;o.terms={...o.terms,window:{...o.window}};o.roundKey=Market.roundKey(o.window,o.terms.threshold,o.sourceUrl);
+  Object.assign(r.account.binding,{roundKey:o.roundKey,contractFingerprint:Public.contractFingerprint(o)});
+  r.state.observationBinding.roundKey=o.roundKey;Object.assign(r.proposal,r.account.binding);
+  r.proofReply(body=>r.terminalReply(body));
+  await r.tick();await new Promise(setImmediate);await r.tick();
+  assert.equal(r.status().reason,'settlement_forecast_wait');
+  r.provider.lastForecast={};await r.tick();
+  assert.equal(r.status().reason,'no_eligible_opportunity');assert.equal(r.status().progress.elapsedRounds,2);
+  Object.assign(r.provider,{running:false,state:'waiting_for_data_recovery',analysisResumePending:true});
+  Object.assign(r.provider.safety,{state:'paused',ready:false,incidentId:'data',dataRecoveryEligible:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).reason,'source_recovery_wait');
+  await new Promise(setImmediate);
+  r.readHook(()=>{throw Error('status unavailable');});
+  assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).reason,'workflow_status_unavailable');
+  r.readHook(null);
+  Object.assign(r.provider,{running:true,state:'running',analysisResumePending:false});
+  Object.assign(r.provider.safety,{state:'healthy',ready:true,incidentId:null,dataRecoveryEligible:false});
+  assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).recoveryPending,true);
+  return r;
+}
+
+test('Auto recovery waits through lagging collector flags after a purchase and uses only the fresh successor evaluation',async()=>{
+  for(const lag of [{jevRunning:false},{safetyState:'paused'},{safetyState:'syncing'}]){
+    const r=await interruptedSuccessor();
+    Object.assign(r.state,lag);r.proposal.strength=10;
+    await r.tick();
+    const wait=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(wait.reason,'source_recovery_wait');assert.equal(wait.recoveryPending,true);
+    assert.equal(wait.automatic.state,'paused');assert.equal(wait.automatic.entryEvaluation,undefined);
+    assert.equal(wait.remainingCycles,2);assert.equal(wait.deadline,'2026-11-16T01:45:00.000Z');
+    Object.assign(r.state,{jevRunning:true,safetyState:'healthy'});r.proposal.strength=8;
+    await r.tick();
+    const resumed=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(resumed.state,'running');assert.equal(resumed.recoveryPending,false);
+    assert.equal(resumed.automatic.reason,'no_eligible_opportunity');assert.equal(resumed.automatic.progress.spentCents,46);
+    assert.equal(resumed.deadline,wait.deadline);
+    assert.deepEqual(r.events.filter(e=>['PREPARE','COMMIT'].includes(e.event)).map(e=>e.event),['PREPARE','COMMIT']);
+    assert.deepEqual(r.writes.filter(w=>w.url.endsWith('/provider/control')).map(w=>w.body.action),['start']);
+  }
+});
+
+test('Auto recovery with lagging collector flags still fails closed on changed authority or uncertainty',async()=>{
+  for(const fault of ['observer','countdown','market','document','provider stopped','incident','uncertain','Stop']){
+    const r=await interruptedSuccessor();
+    r.state.jevRunning=false;
+    if(fault==='observer')r.provider.safety.observerInstanceId='replacement';
+    if(fault==='countdown')r.provider.analysisSession.deadline=iso(T+3540000);
+    if(fault==='market')r.state.observationBinding.roundKey='other';
+    if(fault==='document')r.account.binding.documentId='replacement';
+    if(fault==='provider stopped')r.provider.running=false;
+    if(fault==='incident')Object.assign(r.provider.safety,{state:'paused',ready:false,incidentId:'hard'});
+    if(fault==='uncertain')r.order({kind:'UNKNOWN'});
+    if(fault==='Stop')await r.invoke({type:'WORKFLOW_STOP'});
+    await r.tick();
+    assert.equal(r.status().recoveryPending,false,fault);
+    await r.invoke({type:'WORKFLOW_STATUS'});await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(r.status().state,'disarmed',fault);
+    r.state.jevRunning=true;r.proposal.strength=10;await r.tick();
+    assert.equal(r.events.filter(e=>e.event==='COMMIT').length,1,fault);
+    assert.equal(r.writes.filter(w=>w.body.action==='start').length,1,fault);
+  }
+});
+
+test('Auto rechecks observer and ticket after lagging collector flags clear',async()=>{
+  for(const fault of ['observer','document']){
+    const r=await interruptedSuccessor();
+    r.state.safetyState='syncing';await r.tick();assert.equal(r.status().recoveryPending,true);
+    r.state.safetyState='healthy';r.proposal.strength=10;
+    if(fault==='observer')r.provider.safety.observerInstanceId='replacement';
+    else r.account.binding.documentId='replacement';
+    await r.tick();
+    assert.equal(r.status().state,'paused',fault);assert.equal(r.status().recoveryPending,false,fault);
+    assert.equal(r.events.filter(e=>e.event==='PREPARE').length,1,fault);
+  }
+});
+
+test('lagging collector flags keep the original ticket through stale quotes and missing forecasts',async()=>{
+  for(const unavailable of ['quotes','forecast'])for(const replaced of ['during','after','never']){
+    const r=await interruptedSuccessor();
+    r.state.safetyState='syncing';await r.tick();assert.equal(r.status().recoveryPending,true);
+    r.state.safetyState='healthy';r.proposal.strength=10;
+    if(replaced==='during')r.account.binding.documentId='replacement';
+    if(unavailable==='quotes')r.stale();else r.provider.lastForecast=null;
+    await r.tick();
+    const wait=await r.invoke({type:'WORKFLOW_STATUS'});
+    if(replaced==='after')r.account.binding.documentId='replacement';
+    r.fresh();r.provider.lastForecast={};
+    if(replaced==='never')r.proposal.strength=8;
+    await r.tick();
+    const final=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.deepEqual(r.events.filter(e=>['PREPARE','COMMIT'].includes(e.event)).map(e=>e.event),['PREPARE','COMMIT']);
+    assert.equal(wait.state,'paused');assert.equal(wait.recoveryPending,replaced!=='during');
+    assert.equal(final.state,replaced==='never'?'running':'paused');
+    assert.equal(final.recoveryPending,false);
+    if(replaced!=='never')assert.equal(final.reason,'current_market_unverified');
+  }
+});
+
 test('a confirmed owned prior fill allows current Auto evaluation while settlement proof still runs',async()=>{
   for(const scenario of ['owned fill','retained owned fill','foreign order','changed native identity','unknown fees','covered quantity mismatch','exhausted pool']){
     const r=rig({workflowWrites:true,settlement:true});

@@ -179,9 +179,11 @@
       state='paused';recoveryPending=true;entryEvaluation=null;reason='source_recovery_wait';return status();
     }
     function recovering(c){
-      if(!session||!(c.acquisitionGrace===true||c.dataRecoveryPending===true||c.forecastRefreshPending===true)
+      if(!session||!(c.acquisitionGrace===true||c.dataRecoveryPending===true||c.forecastRefreshPending===true||c.collectorLag===true)
         ||c.sessionId!==session.id||c.sizingFingerprint!==session.sizing||now()<lastClock||now()>=session.deadline
         ||c.sessionDeadline!==session.providerDeadline||c.roundLimit!==session.providerRoundLimit)return false;
+      if(c.collectorLag===true&&(!recoveryPending||pending||c.elapsedRounds!==progress.elapsedRounds
+        ||c.roundKey!==session.roundKey||c.roundEnd!==session.roundEnd||binding(c.privateReply?.snapshot?.binding)!==session.binding))return false;
       if(c.acquisitionGrace===true&&(c.roundKey!==session.roundKey||c.roundEnd!==session.roundEnd
         ||binding(c.privateReply?.snapshot?.binding)!==session.binding||!(Date.parse(c.recoveryDeadline)>now()&&Date.parse(c.recoveryDeadline)-now()<=5000)))return false;
       return !privateProblem(c,{pendingReceipt:!!pending,review:c.privateReply?.order?.kind==='REVIEW_READY'});
@@ -372,6 +374,8 @@
         if(countdownComplete())return finishCountdown();
         entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
+        if(recoveryPending&&c.roundKey===session.roundKey&&(c.ready===true||c.privateReply?.snapshot?.binding)
+          &&binding(c.privateReply?.snapshot?.binding)!==session.binding)return stop('paused','current_market_unverified');
         const cutoff=session.lastRoundEnd,recoveryDeadline=Date.parse(c.recoveryDeadline);
         const resumed=session.resumedSuccessor;
         const ticketDeadline=resumed&&resumed.roundKey===c.roundKey&&resumed.instrumentId===c.instrumentId
@@ -403,12 +407,10 @@
         if(pending)return reconcilePending(c,token);
         if(settlementWaitAllowed(c,settlementWaiting)){
           const failure=armedProblem({...c,ready:true});if(failure)return stop('paused',failure);
-          if(recoveryPending){state='armed';recoveryPending=false;}
           settlementWaiting=true;reason=c.settlementWait?'settlement_pending':'settlement_forecast_wait';return status();
         }
         const failure=armedProblem(c);if(failure){
           if(!SKIPPABLE.has(failure))return stop('paused',failure);
-          if(recoveryPending){state='armed';recoveryPending=false;}
           settlementWaiting=false;reason=failure;return status();
         }
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}

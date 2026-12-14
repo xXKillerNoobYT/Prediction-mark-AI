@@ -6,7 +6,8 @@
   const publicReasons=new Set(['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
     'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
     'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
-    'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain']);
+    'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain',
+    'jev_or_safety_paused','current_market_unverified','observation_session_changed','observer_tab_changed','observer_disconnected','settings_or_session_changed']);
   const startBlockers=new Set(['limits_required','context_unavailable','automatic_context_unavailable','context_read_stale','live_inputs_unavailable',
     'declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded',
     'private_data_stale','private_identity_unverified','private_state_unknown','private_state_unverified','execution_uncertain','order_pending','order_not_idle','manual_edit',
@@ -74,6 +75,8 @@
           if(ownsDiagnostic(stopIntent.diagnostic))stopIntent.diagnostic.value.clock='reversed';}else void stop('paused','clock_changed');}
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
+      if(!tracking&&mode==='auto'&&state==='paused'&&deadline!==null)
+        remainingCycles=Math.min(remainingCycles,Math.max(0,Math.ceil((deadline-at)/quarterMs)));
       if(tracking&&deadline!==null&&at>=deadline&&!stopIntent)void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
       ...(ratingsOnly?{purpose:'ratings_only',ratingsBinding:ratingsBinding&&{...ratingsBinding}}:{}),
@@ -703,6 +706,13 @@
       try{await controlProvider({action:'wait_next_cycle',roundEnd:waitProof.roundEnd});}
       catch{if(token===generation){waitProof=null;await stop('paused','cycle_wait_unconfirmed');}}
     }
+    function autoRecoverySource(provider){
+      if(mode!=='auto'||state!=='paused'||!recoveryPending||stopIntent||ratingsOnly||entryRecovery)return null;
+      return transportProof?.startsWith('instance:')===true&&transport(provider.safety)===transportProof
+        &&provider.analysisSession?.phase==='active'&&provider.analysisSession.anchorStart===anchor
+        &&provider.analysisSession.limit===cycleLimit&&(deadline===null?provider.analysisSession.deadline===null
+          :Date.parse(provider.analysisSession.deadline)===deadline&&now()<deadline)?'current':'unverified';
+    }
     function waitingForNextCycle(provider,observation,snapshot){
       const session=provider?.analysisSession,at=Date.parse(snapshot?.observedAt),slot=cycles.get(observation?.roundKey);
       return state==='running'&&mode==='auto'&&waitProof!==null&&provider.running===true&&provider.state==='waiting_for_next_cycle'
@@ -715,7 +725,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,pendingStopForStart,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle};
+    return {start,stop,stopForCollectorDependency,pendingStopForStart,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);
