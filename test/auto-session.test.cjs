@@ -240,6 +240,59 @@ test('same-session acquisition recovery preserves arming but cannot prepare or c
   f.proposal.id='fresh-after-recovery';f.context.proposals=[f.proposal];await f.engine.tick();assert.equal(f.commits().length,1);
 });
 
+test('Auto recovery waits on an expired passive READ and needs a fresh ticket on the original binding',async()=>{
+  for(const fault of ['none','changed ticket','changed instrument','stop','deadline']){
+    const f=engineFixture();f.context.instrumentId='market-1';
+    await f.engine.arm({...LIMITS,minRating:10});
+    f.engine.pauseRecovery();
+    const original=f.context.privateReply,deadline=f.context.sessionDeadline;
+    f.advance(3000);
+    Object.assign(f.context,{ready:false,reason:'private_state_unverified',
+      privateReply:{status:{kind:'UNKNOWN',reason:'private_read_unavailable'}}});
+    const waiting=await f.engine.tick();
+    assert.deepEqual([waiting.state,waiting.reason,waiting.recoveryPending],['paused','source_recovery_wait',true]);
+    assert.equal(f.prepares().length,0);
+    if(fault==='stop')f.engine.disarm();
+    if(fault==='deadline')f.advance(Date.parse(deadline)-BASE-3000);
+    if(fault==='changed ticket')original.snapshot.binding.documentId='another-document';
+    if(fault==='changed instrument')f.context.instrumentId='market-2';
+    Object.assign(f.context,{ready:true,reason:null,privateReply:original});
+    const after=await f.engine.tick();
+    assert.equal(after.state,{none:'armed','changed ticket':'paused','changed instrument':'paused',stop:'disarmed',deadline:'completed'}[fault],fault);
+    if(fault.startsWith('changed'))assert.equal(after.reason,'current_market_unverified');
+    if(fault==='none')assert.equal(after.entryEvaluation.sides.YES.blocker,'strength_below_entry_threshold');
+    assert.equal(after.recoveryPending,false);assert.equal(after.limits.roundLimit,10);
+    assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
+  }
+});
+
+test('Auto recovery refuses a passive READ wait on conflicting identity, safety or execution evidence',async()=>{
+  for(const fault of ['not recovering','other status','safety','session','instrument','sizing','round','clock','UNKNOWN','SUBMITTING','ledger','snapshot']){
+    const f=engineFixture();f.context.instrumentId='market-1';
+    await f.engine.arm(LIMITS);
+    if(fault!=='not recovering')f.engine.pauseRecovery();
+    const original=f.context.privateReply;
+    Object.assign(f.context,{ready:false,reason:'private_state_unverified',
+      privateReply:{status:{kind:'UNKNOWN',reason:'private_read_unavailable'}}});
+    if(fault==='other status')f.context.privateReply.status.reason='unverified';
+    if(fault==='safety')f.context.reason='jev_or_safety_paused';
+    if(fault==='session')f.context.sessionId='another-session';
+    if(fault==='instrument')f.context.instrumentId='market-2';
+    if(fault==='sizing')f.context.sizingFingerprint='changed';
+    if(fault==='round')f.context.roundKey='changed';
+    if(fault==='clock')f.advance(-1);
+    if(fault==='UNKNOWN'||fault==='SUBMITTING')f.context.privateReply.order={kind:fault};
+    if(fault==='ledger')f.context.privateReply.executionBook={reason:'own_submission_unresolved'};
+    if(fault==='snapshot')f.context.privateReply.snapshot=original.snapshot;
+    const blocked=await f.engine.tick();
+    assert.equal(blocked.recoveryPending,false,fault);
+    if(['UNKNOWN','SUBMITTING','ledger'].includes(fault))assert.equal(blocked.reason,'execution_uncertain',fault);
+    Object.assign(f.context,{ready:true,reason:null,privateReply:original});
+    assert.equal((await f.engine.tick()).state,'paused',fault);
+    assert.equal(f.prepares().length,0);assert.equal(f.commits().length,0);
+  }
+});
+
 test('confirmed old holdings wait for terminal proof and a new forecast without resetting Auto intent or expenses',async()=>{
   const f=managedFixture();f.proposal.quantity=1;await f.engine.arm(LIMITS);await f.engine.tick();const before=f.engine.status();
   f.advance(840000);const at=new Date(BASE+840000).toISOString();

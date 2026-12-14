@@ -249,7 +249,10 @@ const promotionRefusals=new Set(['promotion_superseded','promotion_inactive','pr
   'promotion_scope_market','promotion_scope_history','promotion_scope_persistence']);
 const transitionReasons=new Set(['observer_replaced','observer_generation_changed','provider_purpose_changed','incident_changed',
   'ratings_binding_unverified','ratings_inputs_unavailable','countdown_anchor_changed','countdown_deadline_changed','countdown_limit_changed',
-  'countdown_phase_changed','successor_contract_unverified','provider_transition_unverified','provider_status_timeout']);
+  'countdown_phase_changed','successor_contract_unverified','provider_transition_unverified','provider_status_timeout',
+  'private_state_unverified','private_read_unavailable','private_data_stale','private_identity_unverified','private_state_unknown',
+  'context_read_stale','automatic_context_unavailable','order_not_idle','order_pending','manual_edit','previous_round_unresolved',
+  'own_submission_unresolved','session_unverified','forecast_unavailable_or_changed','native_pause_pending']);
 const sanitizeTransitionReason=value=>transitionReasons.has(value)?value:null;
 const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',

@@ -279,8 +279,13 @@ function startPanelWorkflow(message){
     const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
       return workflow.stop('paused','source_or_safety_paused');
-    if(!admission&&valid()&&attempt.provisionalRunId&&result.state==='running'&&!result.stopPending&&!result.recoveryPending
-      &&result.purpose!=='ratings_only'&&workflow.status().state==='running'){
+    // The explicitly requested countdown may own a run while waiting for its
+    // first fresh forecast. ratingsHold still fences commands until running.
+    const waiting=result.mode==='auto'&&result.state==='paused'&&result.recoveryPending===true
+      &&result.reason==='startup_waiting_for_forecast'&&workflow.firstForecastPending?.()===true
+      &&entryEvidenceRun?.runId===attempt.provisionalRunId;
+    if(!admission&&valid()&&attempt.provisionalRunId&&!result.stopPending&&result.purpose!=='ratings_only'
+      &&(waiting||result.state==='running'&&!result.recoveryPending&&workflow.status().state==='running')){
       manualContinuationRun=null;
       autoContinuationRun=null;
       if(ratingsFence)ordinaryRunAdmitted=true;
@@ -623,7 +628,7 @@ const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date
   }});
 function automaticStatus(){
   const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
-  return {...status,canArm:!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
+  return {...status,canArm:!workflow?.firstForecastPending?.()&&!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
     &&status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
 let workflowCommandId=0;
@@ -644,7 +649,19 @@ async function workflowProvider(){
   }catch(error){throw workflowError(error);}
 }
 const automaticQuiet=hold=>hold?autoSession?.ownedRolloverHold?.()===hold:automaticStatus().state==='disarmed';
-async function historicalManualPause(order,route,valid,autoHold){
+function matchesFinalAutoPause(book,order,hold){
+  if(book.state!=='ready'||book.ledgerId!==hold.ledgerId||book.priorIdentityConflict
+    ||book.activeRun&&book.activeRun.runId!==hold.runId
+    ||!book.priorOwnedRounds?.some(row=>row.attemptId===hold.attemptId&&row.roundKey===hold.roundKey
+      &&row.state==='UNKNOWN'&&row.reviewFingerprint===hold.reviewFingerprint))return false;
+  if(order?.reason!=='user_pause')return false;
+  if(order.kind==='PAUSED')return !order.review&&order.paused!==false;
+  return order.paused===true&&order.review?.id===hold.reviewId&&order.review.fingerprint===hold.reviewFingerprint
+    &&order.review.binding?.tabId===hold.tabId&&order.review.binding.collectorCommandId===hold.collectorCommandId
+    &&order.review.binding.documentId===hold.documentId
+    &&matchesOlderAppReview(book,order);
+}
+async function historicalPauseProof(order,route,valid,autoHold,finalHold){
   const quiet=()=>valid()&&automaticQuiet(autoHold)&&![...privateRequests].some(record=>financialCommand(record.event));
   if(!ownExecution||!route||!quiet())return false;
   let checkedAt=route.sentAt;
@@ -658,33 +675,50 @@ async function historicalManualPause(order,route,valid,autoHold){
   const state=await chrome.storage.local.get(entryMarketKeys),proof=entryMarketProof(state);
   if(!proof||!current()||route.tabId!==state.eventTabId||route.collectorCommandId!==state.collectorCommandId)return false;
   const book=await ownExecution.readBook(proof.binding,proof);
-  if(!current()||!matchesOlderAppReview(book,order))return false;
+  if(!current())return false;
+  if(finalHold?proof.observation.window.start!==finalHold.windowEnd||route.tabId!==finalHold.tabId
+    ||route.collectorCommandId!==finalHold.collectorCommandId||!matchesFinalAutoPause(book,order,finalHold)
+    :!matchesOlderAppReview(book,order))return false;
   const after=await chrome.storage.local.get(entryMarketKeys),latest=entryMarketProof(after);
   if(after.eventTabId!==state.eventTabId||after.collectorCommandId!==state.collectorCommandId)return false;
   return current()&&!!latest&&proof.binding.contractFingerprint===latest.binding.contractFingerprint
     &&proof.observation.acquisition.generation===latest.observation.acquisition.generation&&samePublicContract(proof.identity,latest.identity);
 }
-async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,autoHold){
+async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,hold){
   let pauseRoute,dispatch;
-  const recordDispatch=purpose==='manual_historical_stop'||observeContainment?route=>{dispatch=route;}:undefined;
+  const finalHold=purpose==='auto_final_stop'?hold:null,autoHold=finalHold?null:hold;
+  if(finalHold){
+    const state=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(state);
+    if(!valid()||market?.observation.window.start!==finalHold.windowEnd
+      ||state.eventTabId!==finalHold.tabId||state.collectorCommandId!==finalHold.collectorCommandId
+      ||!automaticQuiet(null)||[...privateRequests].some(record=>financialCommand(record.event)))return 'awaiting_market';
+  }
+  const recordDispatch=purpose==='manual_historical_stop'||observeContainment||finalHold?route=>{dispatch=route;}:undefined;
   const value=await automaticRequest('PAUSE',undefined,{},route=>{pauseRoute=route;},recordDispatch),status=value?.status,order=value?.order;
   const research=purpose==='ratings_only',unknown=order?.kind==='UNKNOWN'&&order.paused===true&&order.reason==='user_pause';
   const nativePaused=['OFF','PAUSED'].includes(status?.kind)&&status.reason==='user_pause'
     &&Number.isSafeInteger(status.generation)&&status.generation>=0;
   const remaining=dispatch?dispatch.expiresAt-Date.now():0;
-  const historicalPause=nativePaused&&unknown&&(!observeContainment&&entryEvidenceRun
+  const historicalPause=nativePaused&&(finalHold||unknown)&&(!finalHold&&!observeContainment&&entryEvidenceRun
     &&matchesOlderAppReview(await ownBook((await chrome.storage.local.get('observation')).observation),order)
-    ||remaining>0&&await messageDeadline(historicalManualPause(order,dispatch,valid,autoHold),remaining).catch(()=>false)
+    ||remaining>0&&(!finalHold||!pauseRoute)&&await messageDeadline(historicalPauseProof(order,dispatch,valid,autoHold,finalHold),remaining).catch(()=>false)
       &&Date.now()>=dispatch.sentAt&&Date.now()<dispatch.expiresAt);
   // This acknowledges pausing native preparations, never cancellation of broker orders.
   if(research&&(!ratingsHold()||!order||[...privateRequests].some(record=>financialCommand(record.event)))
-    ||!nativePaused
+    ||!nativePaused||finalHold&&!historicalPause
     ||order&&!(research&&unknown)&&!historicalPause&&!(order.reason==='user_pause'&&(order.kind==='PAUSED'
       ||['PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true))){
     const reasons=['owned_event_tab_unavailable','owned_event_tab_changed','observer_tab_changed','request_timeout','ticket_timeout_stop_unconfirmed'];
     const code=reasons.includes(status?.reason)?status.reason:!['OFF','PAUSED'].includes(status?.kind)||status.reason!=='user_pause'
       ||!Number.isSafeInteger(status.generation)||status.generation<0?'invalid_pause_ack':'order_pause_unconfirmed';
     throw Object.assign(Error('workflow_pause_unconfirmed'),{workflowCode:code,pauseRoute});
+  }
+  if(finalHold){
+    const generation=connectionGeneration;
+    return {current:provider=>valid()&&automaticQuiet(null)&&![...privateRequests].some(record=>financialCommand(record.event))
+      &&generation===connectionGeneration&&generation===provider.safety?.observerGeneration
+      &&dispatch.commandId===lastTicketMutation&&dispatch.bindingVersion===collectorBindingVersion
+      &&dispatch.navigationVersion===tabNavigationVersions.get(dispatch.tabId)};
   }
   observeContainment?.(!!dispatch&&Date.now()>=dispatch.sentAt&&Date.now()<dispatch.expiresAt
     &&(!!historicalPause||order.kind==='PAUSED'&&order.reason==='user_pause'));
@@ -1596,6 +1630,8 @@ async function ownedAutoRolloverProof(record,reply){
   const after=matching(await chrome.storage.local.get(entryMarketKeys));
   if(!after||after.observation.acquisition.generation!==market.observation.acquisition.generation
     ||!samePublicContract(market.identity,after.identity))return null;
+  workflow.retainFinalAutoHold?.({...hold,reviewId:record.ownReview.id,documentId:record.ownReview.binding.documentId,
+    tabId:record.tabId,collectorCommandId:record.collectorCommandId});
   return hold;
 }
 function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,registerCommitAbort){
@@ -1774,7 +1810,7 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       if(pausing&&receiptTimeout===0)throw pauseDeadline;
       checkManualRouting();
       record.dispatched=true;
-      if(pausing)onPauseDispatch?.({tabId:state.eventTabId,collectorCommandId:state.collectorCommandId,
+      if(pausing)onPauseDispatch?.({tabId:state.eventTabId,collectorCommandId:state.collectorCommandId,commandId:message.commandId,
         bindingVersion:collectorBindingVersion,navigationVersion:tabNavigationVersions.get(state.eventTabId),
         sentAt:Date.now(),expiresAt:record.expiresAt});
       if(manual)record.replyUntil=Date.now()+receiptTimeout;
@@ -1979,10 +2015,12 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(!autoSession)return automaticStatus();
       if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
       if(message.type==='AUTO_ARM'){
+        if(workflow?.firstForecastPending?.())return automaticStatus();
         if(workingBudgetSavePending)return {...automaticStatus(),state:'paused',reason:'working_budget_save_pending',canArm:false};
         automaticArmPending++;
         try{
           await ratingsFenceBoot;
+          if(workflow?.firstForecastPending?.())return automaticStatus();
           if(manualPriorOrderScope()||ratingsHold())return {...automaticStatus(),state:'paused',reason:'own_submission_unresolved',canArm:false};
           revokeSettlementAuthority();await autoSession.arm(message.limits);
         }finally{automaticArmPending--;}

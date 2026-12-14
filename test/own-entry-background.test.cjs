@@ -2182,6 +2182,32 @@ test('a bound old incident cannot produce an audit across exhausted budget, curr
   }
 });
 
+test('Auto preserves the original admitted run when a late first forecast arrives next quarter',async()=>{
+  const f=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>f.advance(250)});
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker',incidentId:null,reasons:[]});
+  Object.assign(f.provider,{estimateValidity:{forecastCurrent:false},contextStatus:{status:'ready'},state:'requesting',purpose:null});
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const result=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(result.reason,'startup_waiting_for_forecast');assert.equal(result.recoveryPending,true);
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  assert.equal(vm.runInContext('autoSession.status().state',f.context),'disarmed');
+  assert.equal(f.clicks(),0);
+  const runId=vm.runInContext('entryEvidenceRun?.runId',f.context);
+  assert.ok(runId);assert.equal(f.state.appOwnedEntryJournal.ledger.runs.at(-1).runId,runId);
+  f.moveTo(fixture({feed:true,offset:900000}),'doc-2');
+  f.provider.estimateValidity.forecastCurrent=true;f.provider.state='running';
+  await f.capture();
+  const next=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(next.state,'running',next.reason);
+  assert.equal(next.remainingCycles,4);assert.equal(next.deadline,result.deadline);
+  assert.equal(vm.runInContext('entryEvidenceRun?.runId',f.context),runId);
+  assert.equal(vm.runInContext('autoSession.status().state',f.context),'armed');
+  await f.capture();await f.capture();
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts.map(a=>a.roundKey),[f.state.observation.roundKey]);
+});
+
 for(const scenario of ['late fill','older dispatch','unexpired dispatch','foreign review','three binding misses'])
 test('Auto preserves exact attempt and original deadline across '+scenario,async()=>{
   const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
@@ -2269,4 +2295,182 @@ test('Auto preserves exact attempt and original deadline across '+scenario,async
     assert.equal(read.executionBook.activeRun.runId,original.ledger.runs[0].runId);
     assert.equal(read.executionBook.budget.reservedCents,OwnOrders.summarize(original.ledger).reservedCents);
   }
+});
+
+async function finalUnknown(options={}){
+  const f=fixture({feed:true,realWorkflow:true,completionObserved:true,...options});
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const started=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:1,limits:{...limits,roundLimit:1},requireStopped:true});
+  assert.equal(started.automatic.state,'armed');
+  const paused=await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(paused.reason,'execution_uncertain');
+  assert.equal(paused.lastSubmissionStage,'execution_uncertain');
+  assert.equal(f.clicks(),1);
+  const journal=structuredClone(f.state.appOwnedEntryJournal);
+  assert.equal(journal.ledger.attempts[0].state,'UNKNOWN');
+  assert.equal(f.state.appOwnedEntryEnrollment.observations.length,1);
+  Object.assign(f.provider,{running:false,state:'safety_paused'});
+  Object.assign(f.provider.safety,{state:'paused',ready:false,incidentId:'final',reasons:['execution_uncertain']});
+  const status=()=>f.call({type:'WORKFLOW_STATUS'});
+  for(const delay of [0,1000,1000,1000,1000,60000]){
+    f.advance(delay);
+    const before=await status();
+    assert.equal(before.remainingCycles,1);
+    assert.notEqual(before.state,'completed');
+    await new Promise(setImmediate);
+  }
+  const end=Date.parse(started.deadline);
+  f.advance(end-T-64000);
+  Object.assign(f.provider.analysisSession,{phase:'completed'});
+  const pauses=()=>f.events.filter(message=>message.event==='PAUSE').length;
+  const move=async(offset=1000)=>{
+    f.moveTo(fixture({feed:true,marketAt:end+offset}));
+    f.provider.analysisSession.elapsedWindows=1;
+    await f.capture();
+    await status();await new Promise(setImmediate);
+    return status();
+  };
+  return {f,started,paused,journal,pauses,move,status};
+}
+
+test('Auto final UNKNOWN stops at the original deadline with fresh containment and no successor entry',async()=>{
+  const {f,started,paused,journal,pauses,move}=await finalUnknown();
+  const count=pauses();
+  const final=await move();
+  assert.deepEqual([final.state,final.reason,final.stopPending,final.diagnostic.nativePause],
+    ['completed','countdown_complete',false,'acknowledged']);
+  assert.equal(pauses(),count+1);
+  await f.capture();
+  assert.equal(pauses(),count+1);
+  assert.equal(final.remainingCycles,0);
+  assert.equal(final.deadline,started.deadline);
+  assert.equal(final.automatic.state,'disarmed');
+  assert.equal(final.automatic.lastSubmissionStage,'execution_uncertain');
+  assert.equal(final.automatic.progress.spentCents,paused.progress.spentCents);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,journal.ledger.attempts);
+  assert.deepEqual(f.state.appOwnedEntryJournal.contexts,journal.contexts);
+  assert.equal(f.clicks(),1);
+});
+
+test('Auto final UNKNOWN waits for a delayed successor even after the ledger run closes',async()=>{
+  const {f,status,move,journal,pauses}=await finalUnknown({pauseOrder:{kind:'PAUSED',reason:'user_pause'}});
+  await vm.runInContext('ownExecution.stopRun({runId:entryEvidenceRun.runId})',f.context);
+  assert.ok(f.state.appOwnedEntryJournal.ledger.runs[0].closedAt);
+  const count=pauses();
+  for(const delay of [0,1000,1000,1000,35000,56000]){
+    f.advance(delay);
+    const waiting=await status();
+    assert.equal(waiting.stopPending,true);
+    assert.equal(waiting.remainingCycles,0);
+    await new Promise(setImmediate);
+  }
+  assert.equal(pauses(),count);
+  const final=await move(96000);
+  assert.equal(final.state,'completed');
+  assert.equal(final.stopPending,false);
+  assert.equal(pauses(),count+1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,journal.ledger.attempts);
+  assert.equal(f.clicks(),1);
+});
+
+test('Auto final UNKNOWN keeps a superseding explicit Stop and cannot spend its deadline retry',async()=>{
+  const {f,move,pauses}=await finalUnknown();
+  const stopped=await f.call({type:'WORKFLOW_STOP'});
+  assert.equal(stopped.stopPending,true);
+  const count=pauses();
+  const final=await move();
+  assert.equal(final.state,'stopped');
+  assert.equal(final.reason,'user_stopped');
+  assert.equal(pauses(),count+1);
+  assert.equal(f.clicks(),1);
+});
+
+for(const fault of ['review','document','unpaused','submitting','missing','stale','in flight','countdown','collector','late change','timeout']){
+  test('Auto final UNKNOWN rejects '+fault+' containment proof',async()=>{
+    const pauseOrder={kind:'PAUSED',reason:'user_pause'};
+    let checking=false,paused=false;
+    const {f,move,pauses,journal}=await finalUnknown({pauseOrder,beforeNativePause(){
+      if(!checking)return;
+      paused=true;
+      if(fault==='stale')f.advance(2000);
+      if(fault==='in flight')f.provider.requestInFlight=true;
+    },beforeProviderStatus(){
+      if(paused&&fault==='late change')f.changes({collectorCommandId:{newValue:2}});
+    }});
+    const review=f.controller.status().review;
+    Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review});
+    if(fault==='review')pauseOrder.review={...review,id:'foreign'};
+    if(fault==='document')pauseOrder.review={...review,binding:{...review.binding,documentId:'foreign'}};
+    if(fault==='unpaused')pauseOrder.paused=false;
+    if(fault==='submitting')pauseOrder.kind='SUBMITTING';
+    if(fault==='missing')delete pauseOrder.review;
+    if(fault==='countdown')f.provider.analysisSession.limit=2;
+    if(fault==='collector')f.state.collectorCommandId++;
+    const count=pauses();
+    checking=true;
+    const final=await move(fault==='timeout'?120000:1000);
+    assert.deepEqual([final.state,final.reason,final.stopPending],['paused','stop_unconfirmed',true]);
+    assert.equal(final.automatic.state,'disarmed');
+    const attempts=fault==='stale'?3:['countdown','collector','timeout'].includes(fault)?0:1;
+    assert.equal(pauses(),count+attempts);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,journal.ledger.attempts);
+    assert.equal(f.clicks(),1);
+  });
+}
+
+test('Auto final UNKNOWN preserves both earlier recoveries through Countdown 3',async()=>{
+  const observer={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
+  const f=fixture({feed:true,realWorkflow:true,completionObserved:true,continueManual:async(control,provider)=>{
+    assert.equal(control.autoContinuation,true);
+    return Object.assign(provider,{running:true,purpose:null,autoEntryContinuation:control.successor,
+      safety:{...observer,state:'healthy',ready:true,incidentId:null}});
+  }});
+  Object.assign(f.provider.safety,observer);
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const started=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
+  const status=()=>f.call({type:'WORKFLOW_STATUS'});
+  const anchorStart=f.state.observation.window.start;
+  for(let cycle=1;cycle<=3;cycle++){
+    const old=f.state.observation;
+    const previous=await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(previous.reason,'execution_uncertain');
+    assert.equal(f.clicks(),cycle);
+    const incidentId='incident-'+cycle;
+    const safety={...observer,state:'paused',ready:false,incidentId,reasons:['execution_uncertain'],ratingsOnlyReady:true};
+    const pause={...observer,ratingsIncidentId:incidentId,roundKey:old.roundKey,windowStart:old.window.start,
+      windowEnd:old.window.end,anchorStart,deadline:started.deadline,limit:3};
+    Object.assign(f.provider,{running:false,safety,manualRatingsPause:pause});
+    await f.call({type:'privateTicket',event:'PAUSE',origin:'execution_incident',pausedRoundKey:old.roundKey,
+      pausedDeadline:started.deadline,expiresAt:Date.parse(old.observedAt)+2000});
+    const waiting=await status();
+    if(cycle<3)assert.equal(waiting.reason,'pending_next_cycle');
+    else {
+      assert.equal(waiting.automatic.state,'disarmed');
+      assert.equal(waiting.stopPending,true);
+      f.provider.analysisSession.phase='completed';
+      delete f.provider.manualRatingsPause;
+    }
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(old.window.end)+35000}));
+    f.provider.analysisSession.elapsedWindows=Math.min(3,cycle+1);
+    safety.ratingsOnlyMarket=ratingsMarket(f);
+    await f.capture();
+    const next=await status();
+    assert.equal(next.deadline,started.deadline);
+    assert.equal(next.remainingCycles,3-cycle);
+    assert.equal(next.automatic.state,cycle<3?'armed':'disarmed');
+    assert.equal(next.state,cycle<3?'running':'completed');
+    assert.equal(next.stopPending,false);
+    assert.equal(f.clicks(),cycle);
+    if(cycle<3)Object.assign(f.state,{jevRunning:true,safetyState:'healthy'});
+  }
+  const controls=f.publicRequests.filter(request=>request.url.endsWith('/provider/control')).map(request=>JSON.parse(request.body));
+  assert.equal(controls.filter(command=>command.action==='start').length,1);
+  assert.equal(controls.filter(command=>command.action==='continue_manual_ratings').length,2);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts.map(attempt=>attempt.state),['UNKNOWN','UNKNOWN','UNKNOWN']);
+  assert.equal(f.state.appOwnedEntryEnrollment.observations.length,3);
 });
