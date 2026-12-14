@@ -529,7 +529,7 @@
       firstForecast=null;state='running';reason=null;recoveryPending=false;
       return status();
     }
-    function start(options,requestedPurpose=null,recoveredStart=null,manualPublicFeedResume=null){
+    function start(options,requestedPurpose=null,recoveredStart=null,manualPublicFeedResume=null,observerProof=null){
       if(startTask&&state==='starting')return startTask;
       if(recoveryPending||stopIntent)return Promise.resolve(status());
       // The panel's Start button only starts a stopped run; switching an active run needs Stop first (#28).
@@ -601,6 +601,14 @@
                     &&await verifyRecoveredMarket(resume);
                   if(!valid())return status();
                   if(!matches)return startStop('startup_data_unavailable','source_unavailable');
+                }
+                // A stale provider read cannot authorize a start after either
+                // document, market, or collector changed during setup.
+                if(observerProof){
+                  stageAt('source_wait');
+                  const ready=observerProof.current()&&await observerProof.verify();
+                  if(!valid())return status();
+                  if(!ready||!observerProof.current())return startStop('startup_data_unavailable','observer_tab_changed');
                 }
                 if(armOnStart&&allowContinuation&&!recoveredStart&&typeof safety.observerGeneration==='string'&&safety.observerGeneration
                   &&typeof safety.observerInstanceId==='string'&&safety.observerInstanceId)

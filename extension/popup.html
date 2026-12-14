@@ -14,7 +14,7 @@
     <p id="workflowControlResult" class="detail-copy" role="status">One entry and at most one early close per cycle. A partial first cycle counts. At zero, Jev and order actions stop; observations may continue.</p>
   </section>
   <section class="header-prices"><p id="headerTarget">Round target unavailable</p><div id="headerPriceComparison" data-relation="unknown"><strong id="headerSpotPrice">BTC price unavailable</strong><span id="headerRelation">Comparison unavailable</span></div><p id="headerPriceAge" class="mini">Fresh observation required.</p><p class="mini">Relation to this target, not price trend. Crypto context differs from the contract settlement average.</p></section>
-  <div class="engines"><div class="engine"><span><strong>Observations</strong><small id="observationStatus">Not started</small></span><button id="toggleObservations">Start observations</button></div><div class="engine"><span><strong>Jev</strong><small id="jevStatus">Checking connection</small></span><button id="toggleJev">Start Jev recommendations</button></div></div>
+  <div class="engines"><div class="engine"><span><strong>Observations</strong><small id="observationStatus">Stopped</small><small id="observationDataStatus"></small></span><button id="toggleObservations" disabled>Start Observer</button></div><div class="engine"><span><strong>Jev</strong><small id="jevStatus">Checking connection</small></span><button id="toggleJev">Start Jev recommendations</button></div></div>
   <p id="safetyStatus" class="notice" role="status" hidden></p>
   <nav class="tabs" role="tablist" aria-label="Assistant sections"><button id="overviewTab" role="tab" aria-controls="overview" aria-selected="true" tabindex="0">Predictions</button><button id="observationsTab" role="tab" aria-controls="observationsPane" aria-selected="false" tabindex="-1">Observations</button><button id="executionsTab" role="tab" aria-controls="executionsPane" aria-selected="false" tabindex="-1">Executions</button><button id="openSettings" role="tab" aria-controls="settingsPane" aria-selected="false" tabindex="-1">Settings</button><button id="activityTab" role="tab" aria-controls="activity" aria-selected="false" tabindex="-1">Activity</button></nav>
   <div id="summary" class="body">
@@ -98,7 +98,7 @@
   <div id="executionsPane" class="body" role="tabpanel" aria-labelledby="executionsTab" hidden><section class="section"><h2>Orders and fills</h2><p class="mini">Pending orders are not confirmed holdings. Private status stays in memory.</p><p id="heldReceiptStatus" class="mini" role="status" hidden></p><p id="previousRoundOrders" class="mini"></p><button id="checkPredictHistory" type="button">Check Predict history</button><p id="predictHistoryStatus" class="mini" role="status"></p><div id="openOrderList"></div></section></div>
   <div id="settingsPane" class="body" role="tabpanel" aria-labelledby="openSettings" hidden><button id="openOptionsShortcut">Open Settings pop-out</button>
 
-    <div><h2 class="setting-title">Settings</h2><p class="detail-copy">Observations run in the background. Pause Jev stops recommendations; Stop observations stops both.</p></div>
+    <div><h2 class="setting-title">Settings</h2><p class="detail-copy">The observer opens the market and price pages, plus Predict history when needed. Stop Observer also stops Jev.</p></div>
     <nav class="subnav" aria-label="Settings sections"><a href="#data">Data &amp; Jev</a><a href="#execution">Execution</a><a href="#limits">Limits &amp; exits</a></nav>
     <section id="data" class="section"><div class="section-head"><h2>Data &amp; Jev</h2><span class="pill">CONNECTION</span></div>
       <p class="label">Model</p><p class="value">~typesafe/jev-latest</p><p id="sessionState" class="detail-copy">Checking session state.</p>
@@ -148,11 +148,11 @@
 
   </div>
   <div id="activity" class="body" role="tabpanel" aria-labelledby="activityTab" hidden>
-    <section class="section"><h2>Status &amp; diagnostics</h2><p id="collector" class="detail-copy">Collector waiting</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
+    <section class="section"><h2>Status &amp; diagnostics</h2><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
     <section class="section"><h2>Session usage</h2><div class="usage"><div><p id="usageCalls" class="number">—</p><p class="label">Jev calls</p></div><div><p id="usageCost" class="number">Unknown</p><p class="label">Reported cost</p></div><div><p id="contextSize" class="number">Unknown</p><p class="label">Context size</p></div></div></section>
     <section class="section"><h2>Local public records</h2><p class="detail-copy">Recorded log preferred. Recent-snapshot fallback is labeled with its coverage.</p><div class="actions"><button id="exportJsonl">Export JSONL</button><button id="exportCsv">Export CSV</button><button id="exportContext">Context JSON</button></div><p id="exportStatus" role="status" class="detail-copy">Local files only.</p></section>
   </div>
-  <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Stop observations</button></footer>
+  <footer class="footer"><span id="log">Log status unknown</span><button id="stop">Stop Observer</button></footer>
 <section class="manual-order-panel" aria-label="Manual order confirmation">
   <p id="manualOrderStatus" role="status">No order selected.</p>
   <div id="manualReviewCard" hidden><h2>Review this exact order</h2><p id="manualReviewTerms" class="review-terms"></p><p class="mini">A limit order may not fill. A changed review requires a new confirmation.</p><div class="actions"><button id="cancelManualReview">Discard review</button><button id="submitManualOrder" class="primary" disabled>Submit order</button></div></div>

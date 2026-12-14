@@ -16,7 +16,8 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
           const sides=['yes','no'];
           const buttons=sides.map(side=>byId(side+'SelectBUY'));
           set('strengthNumber','Unrated');
-          set('observationStatus','Sources fresh · 1s');
+          set('observationStatus','Started');
+          set('observationDataStatus','Sources fresh · 1s');
           set('jevStatus','Running · 15s');
           const read=()=>({
             buttons:buttons.map(button=>{
@@ -41,7 +42,7 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
           const eligible=read();
           set('recommendationTitle','Waiting for next forecast');
           set('signal','WAIT · the observed ask exceeds the maximum limit; the other observed side has better estimated scenario value');
-          set('observationStatus','Waiting for current data · 1s');
+          set('observationDataStatus','Waiting for current data · 1s');
           set('jevStatus','Waiting for usable input · 15s');
           set('noActionName','BUY · entry EV heuristic');
           set('noActionStrength','7');

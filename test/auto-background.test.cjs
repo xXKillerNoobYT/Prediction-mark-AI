@@ -6,9 +6,9 @@ const Proposals=require('../extension/proposals.js'),OwnOrders=require('../exten
 const OwnOrderReceipt=require('../extension/own-order-receipt.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,collectorGate=null,timers=null,workflowFetch=null,buildProposals=null,onProposalBuild=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,pairOnStart=true,observerSession=null,collectorGate=null,timers=null,workflowFetch=null,buildProposals=null,onProposalBuild=null}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
-  let tabReadHook=null,nativeReplyHook=null,storageReadHook=null;
+  let tabReadHook=null,nativeReplyHook=null,storageReadHook=null,updateTab;
   let executionBook=null;
   const binding={tabId:1,documentId:'synthetic',collectorCommandId:1,roundKey:'round',sourceUrl:'https://robinhood.com/events/synthetic',contractFingerprint:'terms'};
   const quotes={YES:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:40,ask:42},NO:{status:'fresh',bidStatus:'fresh',askStatus:'fresh',bid:57,ask:59}};
@@ -39,7 +39,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   }
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'},
     ...(executionBook?{executionBook:structuredClone(executionBook)}:{})});
-  const chrome={storage:{local:{async get(keys){if(storageReadHook)await storageReadHook(keys);return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
+  const chrome={storage:{...(observerSession?{session:observerSession}:{}),local:{async get(keys){if(storageReadHook)await storageReadHook(keys);return structuredClone(state);},async set(v){Object.assign(state,v);}},onChanged:{addListener(fn){changes=fn;}}},
     tabs:{async get(id){return {url:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,...(await tabReadHook?.(id)||{})};},
       async query(){return [{id:1,url:binding.sourceUrl},{id:2,url:'https://robinhood.com/crypto/BTC'}];},async sendMessage(id,m){events.push(m);
       if(nativeReplyHook){const value=await nativeReplyHook(m);if(value!==undefined)return value;}
@@ -57,6 +57,16 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       }
       return reply();}},runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class Clock extends Date{constructor(...a){super(...(a.length?a:[now]));}static now(){return now;}}
+  chrome.tabs.onUpdated={addListener(fn){updateTab=fn;}};
+  // Mock public collection after activation separately from the provider.
+  const save=chrome.storage.local.set;
+  chrome.storage.local.set=async v=>{
+    await save(v);
+    if(v.enabled===true&&pairOnStart){
+      state.collectorReadyCommandId=state.collectorCommandId;
+      state.observationBinding={...binding,eventTabId:state.eventTabId,collectorCommandId:state.collectorCommandId};
+    }
+  };
   const sendTabMessage=chrome.tabs.sendMessage;
   chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
     ?{status:'ready',role:id===2?'spot':'event',documentId:'doc-'+id,sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
@@ -110,7 +120,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       Object.assign(p,{id:'next-entry',roundKey:'next-round',action:'BUY',probability:.8,inputAsOf:iso(now),expiresAt:iso(now+15000)});},
     retained:()=>vm.runInContext('[...privateRounds.values()]',context),changes:()=>changes,reads:()=>({providerReads,entryReads}),advance:ms=>now+=ms,stale:()=>liveUsable=false,fresh:()=>liveUsable=true,
     tick:()=>vm.runInContext('autoSession.tick()',context),status:()=>vm.runInContext('autoSession.status()',context),tabRead:fn=>tabReadHook=fn,nativeReply:fn=>nativeReplyHook=fn,
-    invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context),privateRequest:message=>context.requestPrivate(message),storageRead:fn=>storageReadHook=fn};
+    updateTab:(id,change)=>updateTab(id,change),invalidateRole:()=>vm.runInContext('invalidatePrivateRole()',context),privateRequest:message=>context.requestPrivate(message),storageRead:fn=>storageReadHook=fn};
 }
 
 const pauseAck=()=>({status:{kind:'OFF',reason:'user_pause',generation:2},order:{kind:'PAUSED',reason:'user_pause'}});
@@ -1302,8 +1312,9 @@ for(const mode of ['manual','auto'])for(const cycleLimit of [4,0]){
       }
       assert.ok(ready.has(id),'the native receiver must be installed before Pause');return send(id,msg);
     };
-    r.readHook(()=>{
+    r.storageRead(keys=>{
       // The public collector navigates to a verified event and publishes its fresh binding.
+      if(!Array.isArray(keys)||!keys.includes('spot')||!r.state.enabled)return;
       if(r.state.eventTabId!==101)return;
       live.get(101).url=r.state.observation.sourceUrl;
       Object.assign(r.account.binding,{tabId:101,collectorCommandId:r.state.collectorCommandId});
@@ -1555,3 +1566,101 @@ for(const side of ['YES','NO'])test('automatic context accepts a fresh entry ask
  assert.equal((await r.automaticContext()).ready,true);assert.equal(r.events.filter(x=>x.event!=='READ').length,0);
  r.quotes[side].ask=null;r.quotes[side].askStatus='unavailable';assert.equal((await r.automaticContext()).ready,false);
 });
+
+test('observer resets once per browser lifetime and keeps a started worker on wake',async()=>{
+  const saved={},session={async get(key){return {[key]:saved[key]};},async set(values){Object.assign(saved,values);}};
+  for(const cold of [true,false,true]){
+    if(cold)delete saved.observerInitialized;
+    const r=rig({workflowWrites:true,observerSession:session});
+    const check=()=>r.invoke({type:'checkTab'},{id:'owned',url:r.state.observation.sourceUrl,tab:{id:1,url:r.state.observation.sourceUrl}});
+    // The content script can ask while storage still says enabled from the last lifetime.
+    assert.equal(await check(),!cold);
+    assert.equal(r.state.enabled,!cold);assert.equal(saved.observerInitialized,true);
+    if(cold){
+      assert.equal(r.state.jevRunning,false);assert.equal(r.state.observationBinding,null);
+      assert.equal(r.state.collectorReadyCommandId,null);assert.ok(r.state.collectorCommandId>1);
+    }else assert.equal(r.state.collectorCommandId,1);
+    const [a,b]=await Promise.all([r.invoke({type:'OBSERVER_START'}),r.invoke({type:'OBSERVER_START'})]);
+    assert.equal(a.status,'started');assert.equal(b.status,'started');
+    assert.equal(await check(),true);assert.equal(r.writes.length,cold?1:0);
+    assert.ok(r.writes.every(w=>w.url.endsWith('/collector')&&w.body.active===true));
+    assert.deepEqual(r.events,[]);assert.equal(r.status().state,'disarmed');
+  }
+});
+test('observer lifetime read failure and foreign or malformed Start stay stopped',async()=>{
+  const r=rig({observerSession:{async get(){throw Error('read failed');}}});
+  const cmd={type:'OBSERVER_START'};
+  assert.equal(await r.invoke(cmd,{id:'other',url:'chrome-extension://owned/sidepanel.html'}),null);
+  assert.equal(await r.invoke({...cmd,mode:'auto'}),null);
+  assert.equal((await r.invoke(cmd)).reason,'observer_initialization_failed');
+  assert.equal(r.state.enabled,false);assert.equal(r.writes.length,0);
+});
+for(const mode of ['manual','auto'])test(mode+' Start shares observer setup and waits for the matching live event pair before admission',async()=>{
+  const r=autoThree({coldStart:true,pairOnStart:false}),cmd={type:'OBSERVER_START'};
+  const first=r.invoke(cmd),start=r.invoke({...runOptions(r),mode});
+  await relayUntil(()=>r.state.enabled);
+  assert.deepEqual(r.writes.map(w=>w.body.active),[true]);
+  assert.equal(r.events.length,0);
+  r.state.collectorReadyCommandId=r.state.collectorCommandId;
+  r.state.observationBinding={...r.account.binding,eventTabId:1,collectorCommandId:r.state.collectorCommandId-1};
+  r.stale();await new Promise(resolve=>setTimeout(resolve,550));
+  assert.equal(r.events.length,0);assert.equal(r.writes.length,1);
+  r.fresh();r.account.binding.collectorCommandId=r.state.observationBinding.collectorCommandId=r.state.collectorCommandId;
+  assert.equal((await first).status,'started');const admitted=await start;assert.equal(admitted.state,'running',admitted.reason);
+  assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+  assert.ok(!r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)));
+});
+test('observer Stop cancels setup before an unfinished activation can enable collection',async()=>{
+  const gate=relayGate(),r=rig({coldStart:true,collectorGate:gate.promise,workflowWrites:true});
+  const first=r.invoke({type:'OBSERVER_START'});
+  await relayUntil(()=>r.writes.length===1);
+  assert.equal((await r.invoke({type:'OBSERVER_CANCEL_START'})).status,'received');
+  gate.resolve();assert.equal((await first).reason,'collector_changed');
+  assert.equal(r.state.enabled,false);assert.equal(r.events.length,0);
+});
+test('old receiver is refreshed once after five seconds and never during a valid page reply',async()=>{
+  const r=rig({workflowWrites:true,timers:{setTimeout:(fn,ms)=>setTimeout(fn,ms===200?1:ms),clearTimeout}});
+  const send=r.tabs.sendMessage,reloaded=[];let attempts=0;
+  r.tabRead(()=>({status:'complete'}));
+  r.tabs.reload=async id=>{reloaded.push(id);};
+  r.tabs.sendMessage=async(id,m,...args)=>{
+    if(id===2&&m.type==='observerStartupStatus'&&++attempts<=4){
+      r.advance(2000);throw Error('Could not establish connection. Receiving end does not exist.');
+    }
+    return send(id,m,...args);
+  };
+  const result=await r.invoke({type:'OBSERVER_START'});
+  assert.equal(result.status,'started');assert.deepEqual(reloaded,[2]);assert.equal(r.events.length,0);
+});
+
+for(const mode of ['manual','auto'])for(const change of ['navigation','stale','document','collector','market']){
+  test(mode+' rechecks the observed pair after configuration before starting Jev: '+change,async()=>{
+    let configured=false;
+    const r=autoThree({workflowFetch:async url=>{
+      if(!url.endsWith('/provider/settings'))return;
+      configured=true;
+      if(change==='navigation'){
+        const hub='https://robinhood.com/prediction-markets';
+        r.tabRead(id=>id===1?{url:hub}:{});
+        r.updateTab(1,{url:hub,status:'loading'});
+      }else if(change==='stale')r.stale();
+      else if(change==='collector')r.state.collectorReadyCommandId=null;
+      else if(change==='market')r.state.observationBinding.roundKey=r.state.observation.roundKey='next';
+      else{
+        const send=r.tabs.sendMessage;
+        r.tabs.sendMessage=async(id,m,...args)=>{
+          const reply=await send(id,m,...args);
+          return id===2&&m.type==='observerStartupStatus'?{...reply,documentId:'new-spot'}:reply;
+        };
+      }
+    }});
+    const result=await r.invoke({...runOptions(r),mode});
+    assert.equal(configured,true);
+    assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+    assert.equal(result.state,'paused');assert.equal(result.diagnostic.stage,'source_wait');
+    assert.equal(result.diagnostic.code,'observer_tab_changed');
+    assert.equal(r.status().state,'disarmed');
+    assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+    if(change==='navigation')assert.equal(r.state.observationBinding,null);
+  });
+}

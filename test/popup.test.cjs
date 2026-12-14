@@ -73,6 +73,18 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
+        if(message.type==='OBSERVER_START'){
+          if(options.observerReply)return options.observerReply;
+          const previous=state.collectorCommandId;
+          if(options.createGate)await options.createGate.promise;
+          if(state.collectorCommandId!==previous)return {status:'observations_not_ready',reason:'collector_changed'};
+          const id=Math.max(now,previous||0)+1;
+          await chrome.storage.local.set({collectorCommandId:id,collectorReadyCommandId:null,observationBinding:null});
+          if(options.startGate)await options.startGate.promise;
+          if(state.collectorCommandId!==id)return {status:'observations_not_ready',reason:'collector_changed'};
+          await chrome.storage.local.set({enabled:true,collectorStatus:'waiting'});
+          return options.afterCollectorStart||{status:'started'};
+        }
         if(message.type==='OWN_POOL_STATUS')return options.readBudget?options.readBudget():options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_UPDATE')return options.updateBudget?.(message);
         if(message.type==='OWN_HISTORY_READ')return options.historyResult;
@@ -226,7 +238,6 @@ async function harness(options = {}) {
       commands.push(command);
       if(options.failedCollector)throw Error('fixture collector offline');
       if(!command.active&&options.collectorStopGate)await options.collectorStopGate.promise;
-      if (command.active && options.startGate) await options.startGate.promise;
       return new Response(JSON.stringify({status:'received'}));
     }
     if (url.endsWith('/provider/status')) {
@@ -989,17 +1000,85 @@ test('unverified failure content is not rendered and a retry request shows Retry
   assert.match(f.elements.get('jevStatus').textContent,/Retrying.*provider_rate_limited/);assertPassivePanel(f);
 });
 
-test('actual popup activation handler coalesces overlapping clicks and reuses owned tabs', async () => {
-  const f = await harness();
-  await Promise.all([f.click('toggleObservations'), f.click('toggleObservations')]);
-  assert.equal(f.created.length, 2);
-  assert.deepEqual(f.created.map(value => value.url), [
-    'https://robinhood.com/prediction-markets', 'https://robinhood.com/crypto/BTC',
-  ]);
-  await f.click('toggleObservations');await f.click('toggleObservations');
-  assert.equal(f.created.length, 2);
-  assert.equal(f.state.enabled, true);
+test('the sidebar, popup and Settings show only Started or Stopped independently of feed readiness',async()=>{
+  for(const options of [{panel:true},{},{settings:true}]){
+    const f=await harness(options),status=f.elements.get('observationStatus');
+    assert.match(f.html,/id="observationStatus">Stopped</);
+    assert.equal(status.textContent,'Stopped');
+    assert.equal(f.panelMessages.some(m=>m.type==='OBSERVER_START'),false);
+    await f.setStorage({enabled:true});
+    assert.equal(status.textContent,'Started');
+    assert.equal(f.elements.get('observationDataStatus').textContent,'Finding current market');
+    await f.setStorage({enabled:false});
+    assert.equal(status.textContent,'Stopped');
+    assert.equal(f.elements.get('observationDataStatus').textContent,'');
+  }
+});
+
+test('standalone observer activation asks the worker once without a Jev or run start',async()=>{
+  const f=await harness();
+  const starts=()=>f.panelMessages.filter(m=>m.type==='OBSERVER_START');
+  await Promise.all([f.click('toggleObservations'),f.click('toggleObservations')]);
+  assert.deepEqual(structuredClone(starts()),[{type:'OBSERVER_START'}]);
+  assert.equal(f.elements.get('observationStatus').textContent,'Started');
+  assert.equal(f.elements.get('toggleObservations').textContent,'Stop Observer');
+  await f.click('toggleObservations');
+  assert.equal(f.elements.get('observationStatus').textContent,'Stopped');
+  await f.click('toggleObservations');
+  assert.equal(starts().length,2);
+  assert.equal(f.created.length,0);
+  assert.equal(f.commands.some(c=>c.active),false);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+  assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
+  assert.equal(f.state.enabled,true);
   assert.equal(f.state.observationBinding,null);
+});
+
+test('observer activation checks worker reply and enabled readback without leaking arbitrary errors',async()=>{
+  for(const [observerReply,warning] of [
+    [{status:'started'},/collector_not_confirmed/],
+    [{status:'observations_not_ready',reason:'observer_initialization_failed'},/observer_initialization_failed/],
+    [{status:'observations_not_ready',reason:'opaque value'},/observations_unavailable/],
+    [{status:'companion_not_ready',dependency:{state:'blocked',code:'STARTUP_TIMEOUT'}},/STARTUP_TIMEOUT/]
+  ]){
+    const f=await harness({panel:true,state:{enabled:false},observerReply});
+    await f.click('toggleObservations');
+    assert.equal(f.elements.get('observationStatus').textContent,'Stopped');
+    assert.equal(f.elements.get('toggleObservations').textContent,'Start Observer');
+    assert.match(f.elements.get('observationDataStatus').textContent,warning);
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);
+    assert.equal(f.created.length,0);
+  }
+});
+
+test('waiting for a fresh matching pair is diagnostic and clears without another observer start',async()=>{
+  const {now,state:{observation:o,spot}}=estimateFixture();
+  const f=await harness({panel:true,state:{enabled:false},now,
+    afterCollectorStart:{status:'observations_not_ready',reason:'observer_pair_unavailable'}});
+  await f.click('toggleObservations');
+  assert.equal(f.elements.get('observationStatus').textContent,'Started');
+  assert.match(f.elements.get('observationDataStatus').textContent,/Waiting for matching BTC/);
+  await f.setStorage({observation:o,spot,collectorReadyCommandId:f.state.collectorCommandId,
+    observationBinding:{collectorCommandId:f.state.collectorCommandId,eventTabId:f.state.eventTabId,sourceUrl:o.sourceUrl,roundKey:o.roundKey}});
+  assert.equal(f.elements.get('observationStatus').textContent,'Started');
+  assert.match(f.elements.get('observationDataStatus').textContent,/Sources fresh/);
+  assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);
+});
+
+test('Manual and confirmed Auto leave all page setup to the workflow and label a missing pair',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=await harness({panel:true,state:{enabled:false,workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}},
+      workflowStartPreflight:{status:'observations_not_ready',reason:'observer_pair_unavailable'}});
+    if(mode==='auto'){
+      await f.click('workflowStart');
+      assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='OBSERVER_START'),false);
+    }
+    await f.click('workflowStart');
+    assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>m.mode),[mode]);
+    assert.equal(f.panelMessages.some(m=>m.type==='OBSERVER_START'),false);
+    assert.equal(f.created.length,0);
+    assert.match(f.elements.get('workflowControlResult').textContent,/matching fresh BTC.*observer_pair_unavailable.*did not start/);
+  }
 });
 
 test('Stop wins while actual activation handler waits for tab creation', async () => {
@@ -1007,12 +1086,12 @@ test('Stop wins while actual activation handler waits for tab creation', async (
   const f = await harness({createGate});
   const activation = f.click('toggleObservations');
   await f.flush();
-  assert.equal(f.created.length, 1);
+  assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);
   await f.click('stop');
   createGate.resolve();
   await activation;
   assert.equal(f.state.enabled, false);
-  assert.equal(f.created.length, 1);
+  assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);
   assert.equal(f.commands.some(command => command.active), false);
 });
 
@@ -1021,10 +1100,13 @@ test('Stop wins while actual activation handler waits for companion response', a
   const f = await harness({startGate});
   const activation = f.click('toggleObservations');
   await f.flush();
-  assert.equal(f.commands[0].active, true);
+  const pending=f.state.collectorCommandId;
+  assert.ok(pending>1);
   await f.click('stop');
-  assert.equal(f.commands[1].active, false);
-  assert.ok(f.commands[1].commandId > f.commands[0].commandId);
+  assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_CANCEL_START').length,1);
+  assert.equal(f.commands.length,1);
+  assert.equal(f.commands[0].active,false);
+  assert.ok(f.commands[0].commandId>pending);
   startGate.resolve();
   await activation;
   assert.equal(f.state.enabled, false);
@@ -1217,7 +1299,7 @@ test('a newly verified round refreshes panel status without scheduling Jev or st
   await f.setStorage({observation:next,spot:spotObservation(next.observedAt),observationBinding:{collectorCommandId:f.state.collectorCommandId,
     eventTabId:f.state.eventTabId,sourceUrl:verified.sourceUrl,roundKey:verified.roundKey}});f.render();await f.flush();assert.equal(f.modelTicks(),0);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
-  assert.match(f.elements.get('observationStatus').textContent,/^Sources fresh · /);
+  assert.match(f.elements.get('observationDataStatus').textContent,/^Sources fresh · /);
   await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),0);
   assert.equal(f.state.enabled,true);assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
 });
@@ -1279,7 +1361,7 @@ test('legacy companion receives Stop for both and no provider ticks run while ob
 test('prominent overview toggles implement the four explicit observation/Jev transitions',async()=>{
   const f=await harness({panel:true,state:{enabled:false},providerStatus:{configured:true,running:false}});
   assert.equal(f.elements.get('toggleJev').textContent,'Start Jev recommendations');
-  assert.equal(f.elements.get('toggleObservations').textContent,'Start observations');
+  assert.equal(f.elements.get('toggleObservations').textContent,'Start Observer');
   assert.equal(f.elements.get('recommendationTitle').textContent,'Stopped — waiting for Jev');
   await f.click('toggleObservations');assert.equal(f.state.enabled,true);
   assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
@@ -1294,7 +1376,7 @@ test('prominent overview toggles implement the four explicit observation/Jev tra
 test('Stop Jev cancels a queued Start while leaving observation activation available for history',async()=>{
   const createGate=deferred();const f=await harness({panel:true,createGate,state:{enabled:false},providerStatus:{configured:true}});
   const starting=f.click('toggleJev');await f.flush();
-  assert.equal(f.created.length,1);assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
+  assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);assert.equal(f.elements.get('toggleJev').textContent,'Pause Jev recommendations');
   await f.click('toggleJev');createGate.resolve();await starting;
   assert.equal(f.state.enabled,true);assert.equal(f.providerRequests.some(value=>value.body.action==='start'),false);
 });
@@ -1443,11 +1525,11 @@ test('pending overview observation actions ignore repeated toggles and preserve 
   const f=await harness({panel:true,createGate,state:{enabled:false,collectorRecovery:recovery}});
   const starting=f.click('toggleObservations');await f.flush();
   assert.equal(f.elements.get('toggleObservations').disabled,true);
-  assert.equal(f.elements.get('toggleObservations').textContent,'Starting observations…');
+  assert.equal(f.elements.get('toggleObservations').textContent,'Start Observer');
   await f.click('toggleObservations');assert.equal(f.commands.some(command=>!command.active),false);
   createGate.resolve();await starting;
   assert.equal(f.state.enabled,true);assert.deepEqual(f.state.collectorRecovery,recovery);
-  assert.equal(f.elements.get('toggleObservations').textContent,'Pause observations');
+  assert.equal(f.elements.get('toggleObservations').textContent,'Stop Observer');
   assert.equal(f.elements.get('toggleObservations').disabled,false);
   assert.equal(f.html.includes('id="activate"'),false);assert.equal(f.html.includes('id="pauseObserver"'),false);
 });
@@ -1456,14 +1538,14 @@ test('resume finds the current market before accepting a cached recommendation o
   const fixture=estimateFixture();fixture.state.enabled=false;
   const f=await harness({panel:true,...fixture});
   await f.click('toggleJev');f.render();await f.flush();
-  assert.equal(f.elements.get('observationStatus').textContent,'Finding current market');
+  assert.equal(f.elements.get('observationDataStatus').textContent,'Finding current market');
   assert.equal(f.elements.get('recommendationTitle').textContent,'Finding current market');
   assert.equal(f.modelTicks(),0);
   const observed=PublicRecords.sanitizeObservation(f.state.observation);
   await f.setStorage({collectorReadyCommandId:f.state.collectorCommandId,observationBinding:{collectorCommandId:f.state.collectorCommandId,
     eventTabId:f.state.eventTabId,sourceUrl:observed.sourceUrl,roundKey:observed.roundKey}});f.render();await f.flush();
   assert.equal(f.modelTicks(),0);
-  assert.notEqual(f.elements.get('observationStatus').textContent,'Finding current market');
+  assert.notEqual(f.elements.get('observationDataStatus').textContent,'Finding current market');
   await f.click('toggleObservations');assert.equal(f.state.enabled,false);
 });
 
@@ -2875,7 +2957,7 @@ test('freshness labels distinguish a new capture from a stale original source up
     fixture.state.observation.sourceHealth={...freshSource(fixture.state.observation.observedAt),sourceStatus:reported,lastSourceUpdateAt:updated};
     fixture.state.spot={...fixture.state.spot,sourceStatus:reported,lastSourceUpdateAt:updated};
     const f=await harness({...fixture,panel:true});
-    assert.equal(f.elements.get('observationStatus').textContent,'Waiting for current data · 1s');
+    assert.equal(f.elements.get('observationDataStatus').textContent,'Waiting for current data · 1s');
     assert.equal(f.elements.get('observed').textContent,'Event captured 2026-11-14T23:34:00.000Z · 0s old. Source stale · last update 21s old (2026-11-14T23:33:39.000Z).');
     assert.match(f.elements.get('spot').textContent,/captured 0s old\. Source stale · last update 21s old/);
     assert.match(f.elements.get('sourceHealth').textContent,/Event source: stale · BTC source: stale/);
@@ -2893,7 +2975,7 @@ test('freshness labels preserve unknown sources and keep current BTC visible whi
   assert.match(f.elements.get('spot').textContent,/Source unknown · last update unverified/);
   assert.doesNotMatch(f.elements.get('sourceHealth').textContent,/Fresh paired data/);
   await f.setStorage({observation:null,collectorReadyCommandId:null,spot:spotObservation('2026-11-14T23:34:00Z','$63,810.00')});
-  assert.equal(f.elements.get('observationStatus').textContent,'Finding current market');
+  assert.equal(f.elements.get('observationDataStatus').textContent,'Finding current market');
   assert.equal(f.elements.get('headerSpotPrice').textContent,'$63,810.00');assert.equal(f.elements.get('spotPrice').textContent,'$63,810.00');
   assert.equal(f.elements.get('yesAsk').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
   assert.match(f.elements.get('spot').textContent,/BTC context \$63,810\.00 · captured 0s old\. Source fresh/);
@@ -2914,7 +2996,7 @@ test('manual pause label identifies manual actions without implying observations
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),privateOrder:{kind:'PAUSED',reason:'observation_or_session_changed'}});
   await f.click('checkTicket');
   assert.equal(f.elements.get('manualOrderStatus').textContent,'Order preparation: PAUSED · observation or session changed');
-  assert.equal(f.elements.get('observationStatus').textContent,'Sources fresh · 1s');assert.equal(f.state.enabled,true);
+  assert.equal(f.elements.get('observationDataStatus').textContent,'Sources fresh · 1s');assert.equal(f.state.enabled,true);
 });
 
 test('current actual quote cells stay visible when event or BTC source eligibility is stale',async()=>{
@@ -2934,7 +3016,7 @@ test('current actual quote cells stay visible when event or BTC source eligibili
     assert.match(f.elements.get('yesQuoteStatus').textContent,/Quote capture fresh · 0s old/);
     assert.match(f.elements.get('yesQuoteStatus').textContent,staleSource==='event'?/Event source stale · last update 21s old/:/Event source fresh · last update 0s old/);
     assert.match(f.elements.get('sourceHealth').textContent,staleSource==='event'?/Event source: stale/:/BTC source: stale/);
-    assert.match(f.elements.get('observationStatus').textContent,/^Waiting for current data/);
+    assert.match(f.elements.get('observationDataStatus').textContent,/^Waiting for current data/);
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     f.render();await f.flush();assert.equal(JSON.stringify(f.state.observation),original);
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);assert.equal(f.modelTicks(),0);
