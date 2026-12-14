@@ -4,6 +4,16 @@ const {WebSocket}=require('ws');
 const {attachObserver}=require('../companion/observer-transport.cjs');
 const next=socket=>new Promise((resolve,reject)=>{socket.once('message',data=>resolve(JSON.parse(data)));socket.once('error',reject);});
 
+test('workflow receipts preserve bounded Auto failure codes and redact unexpected reasons',()=>{
+  const {workflowHealth}=require('../companion/observer-transport.cjs');
+  for(const reason of ['jev_or_safety_paused','current_market_unverified','observation_session_changed',
+    'observer_tab_changed','observer_disconnected','settings_or_session_changed']){
+    const clean=workflowHealth({mode:'auto',state:'paused',reason});
+    assert.equal(clean.reason,reason);
+  }
+  assert.equal(workflowHealth({mode:'auto',state:'paused',reason:'jev_or_safety_paused PRIVATE_CANARY'}).reason,'blocked');
+});
+
 test('workflow diagnostics public receipt retains only typed enums and original elapsed values',()=>{
   const {workflowHealth}=require('../companion/observer-transport.cjs');
   const diagnostic={operation:'start',sequence:7,stage:'native_pause',code:'owned_event_tab_unavailable',elapsedMs:31,

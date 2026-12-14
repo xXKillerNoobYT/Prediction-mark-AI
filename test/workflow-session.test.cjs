@@ -801,6 +801,24 @@ test('Auto read recovery preserves its original arm and waits for Auto private/o
   assert.equal(f.controls.filter(v=>v.action==='start').length,1);
 });
 
+test('terminal Auto pauses retain a bounded public reason as the original countdown reaches zero without restarting',async()=>{
+  for(const reason of ['jev_or_safety_paused','current_market_unverified','observation_session_changed','observer_tab_changed',
+    'observer_disconnected','settings_or_session_changed','PRIVATE_CANARY']){
+    const f=fixture();const started=await f.start('auto',3);
+    f.advance(840000);f.auto({state:'paused',reason,recoveryPending:false});
+    const paused=await f.flow.refresh();
+    assert.equal(paused.state,'paused');assert.equal(paused.remainingCycles,2);assert.equal(paused.automatic.state,'disarmed');
+    const controls=f.controls.length;
+    f.advance(900000);assert.equal(f.flow.status().remainingCycles,1);
+    f.advance(900000);await f.flow.refresh();
+    const final=f.flow.publicStatus();
+    assert.equal(final.remainingCycles,0);assert.equal(final.deadline,started.deadline);
+    assert.equal(final.reason,reason==='PRIVATE_CANARY'?'blocked':reason);
+    assert.equal(final.state,'paused');assert.equal(final.recoveryPending,false);assert.equal(final.stopPending,false);
+    assert.equal(f.controls.length,controls);assert.equal(f.events.filter(v=>v==='arm').length,1);
+  }
+});
+
 test('a submitting or uncertain Auto run never gains recovery authority from a failed read',async()=>{
   for(const auto of [{state:'submitting'},{state:'paused',reason:'execution_uncertain',recoveryPending:false}]){
     const f=fixture();await f.start('auto');f.auto(auto);f.readHook(()=>{throw Error('read failed');});
