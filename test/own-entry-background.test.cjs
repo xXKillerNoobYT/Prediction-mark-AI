@@ -7,7 +7,7 @@ const OwnExecution=require('../extension/own-execution.js'),PredictHistory=requi
 const historyUrl='https://robinhood.com/account/history?type=eventContracts';
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -42,6 +42,8 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
       clicks++;if(afterMockNativeClick)await afterMockNativeClick();
       if(lostReply)throw Error('synthetic response lost');
+      if(completionObserved)return {clicked:true,completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,
+        reviewId:r.id,generation:permit.binding.generation,observedAt:now,priceCents:r.limitCents},observedAt:now,receivedAt:now};
       if(receiptDiagnostic!==undefined){now+=diagnosticDelay;return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};}
        const status=typeof nativeStatus==='function'?nativeStatus(clicks):nativeStatus;
        const brokerOrderId=offset?'own-broker-next':'own-broker-'+clicks;
@@ -53,8 +55,8 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
     tabs:{...(historyRead?{async query(){return [{id:3,url:historyUrl}];}}:{}),async get(id){return {id,url:id===3?historyUrl:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
       if(tab===3&&message.type==='predictHistoryRead'){
-        const rows=historyRead(message.orderIds);
-        const response={type:'PREDICT_HISTORY_RESULT',requestId:message.requestId,observedAt:now,rows};
+        const rows=historyRead(message.orderIds,message.confirmations);
+        const response={type:'PREDICT_HISTORY_RESULT',requestId:message.requestId,observedAt:now,...(Array.isArray(rows)?{rows}:rows)};
         listener(response,{id:'fixture',tab:{id:3},frameId:1,documentId:'wrong-frame',url:historyUrl},()=>{});
         listener(response,{id:'fixture',tab:{id:3},frameId:0,documentId:'history-doc',url:historyUrl},()=>{});
         return {acknowledged:true};
@@ -824,7 +826,7 @@ test('Auto keeps its countdown when feed recovery interrupts an unsent COMMIT',a
 test('only the correlated Auto COMMIT from the original market can retain next-cycle authority',async()=>{
   for(const [late,transportLost,forgedNativeHold] of [[false,false,false],[false,true,false],[true,true,false],[false,false,true]]){
     const quarterEnd=Math.floor(T/900000)*900000+900000;
-    const executionModule=forgedNativeHold?{create:options=>({...OwnExecution.create(options),heldAutoRunForMarket:async()=>null})}:OwnExecution;
+    const executionModule=forgedNativeHold?{...OwnExecution,create:options=>({...OwnExecution.create(options),heldAutoRunForMarket:async()=>null})}:OwnExecution;
     const f=fixture({feed:true,realWorkflow:true,transportLost,forgedNativeHold,executionModule,
       receiptDiagnostic:'review_still_visible',diagnosticDelay:late?quarterEnd-T:0});
     Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
@@ -882,14 +884,15 @@ test('Auto incident PAUSE cannot create or restore authority and unrelated contr
   }
 });
 
-for(const scenario of ['verified successor','panel incident','late market','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm','late ticket'])
+for(const scenario of ['verified successor','panel incident','late market','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm','late ticket','completion without ID'])
   test('Auto carries the original charged run across a verified successor without a second arm: '+scenario,async()=>{
     let disarmed=false,interrupt=false;
     const reconnect=scenario==='reconnect'||scenario==='unproved reconnect';
     const outage=scenario==='status unavailable'||scenario==='slow status'||reconnect;
     const generation=reconnect?'new-connection':'fixture';
     const pauseOrder={kind:'PAUSED',reason:'user_pause'};
-    const f=fixture({feed:true,realWorkflow:true,transportLost:true,pauseOrder,beforeProviderStatus(){
+    const completionObserved=scenario==='completion without ID';
+    const f=fixture({feed:true,realWorkflow:true,transportLost:!completionObserved,completionObserved,pauseOrder,beforeProviderStatus(){
       if(!interrupt)return;
       if(scenario==='slow status')f.advance(3500);
       else throw Error('synthetic provider outage');
@@ -922,7 +925,8 @@ for(const scenario of ['verified successor','panel incident','late market','stat
     assert.equal(previous.state,'paused');assert.equal(f.clicks(),1);
     const original=structuredClone(f.state.appOwnedEntryJournal),priorReview=f.controller.status().review;
     Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:scenario==='foreign native review'?{...priorReview,fingerprint:'foreign'}:priorReview});
-    const ticketLag=scenario==='late ticket';
+    const ticketLag=scenario==='late ticket'||completionObserved;
+    if(completionObserved)assert.equal(f.state.appOwnedEntryEnrollment.observations.length,1);
     if(scenario==='panel incident'||scenario==='late market'||ticketLag||outage){
       await new Promise(setImmediate);
       const hold=vm.runInContext('autoSession.ownedRolloverHold()',f.context);
@@ -1015,6 +1019,10 @@ for(const scenario of ['verified successor','panel incident','late market','stat
         assert.deepEqual(attempts.map(t=>[t.roundKey,t.side]),[[oldMarket.roundKey,'YES'],[observation.roundKey,'NO']]);
         assert.equal(f.clicks(),2);assert.equal(f.events.filter(m=>m.event==='COMMIT').length,2);
         assert.equal(attempts[0].reservedCents,original.ledger.attempts[0].reservedCents);
+        if(completionObserved){
+          assert.equal(f.state.appOwnedEntryEnrollment.observations.length,2);
+          assert.ok(attempts.every(a=>a.state==='UNKNOWN'&&a.brokerOrderId===null));
+        }
         return;
       }
       const read=(await vm.runInContext('automaticContext()',f.context)).privateReply;
@@ -1817,6 +1825,33 @@ test('ENTRY worker promotion holds on same market, absent proof, native uncertai
     assert.equal(promotions(),['Stop','post-proof-round','journal-failure','write-time-Stop'].includes(fault)?1:0,fault);
     assert.equal(f.events.some(e=>e.event==='COMMIT'),false,fault);
   }
+});
+
+for(const completionObserved of [true,false])test('an expanded history match without a broker ID never releases costs after reload, completion observed '+completionObserved,async()=>{
+  const f=fixture({completionObserved,lostReply:!completionObserved});await f.ready();
+  const reviewId=await f.prepare();
+  const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(f.clicks(),1);assert.equal(result.order.kind,'UNKNOWN');
+  const saved=journalState(f),order=saved.appOwnedEntryJournal.ledger.attempts[0];
+  assert.equal(order.state,'UNKNOWN');assert.equal(order.brokerOrderId,null);
+  if(completionObserved)assert.equal(saved.appOwnedEntryEnrollment.observations[0].attemptId,order.attemptId);
+  else assert.equal(saved.appOwnedEntryEnrollment.observations,undefined);
+  assert.equal(saved.appOwnedEntryJournal.contexts[0].completion,undefined);
+  let seen=0;
+  const reopened=fixture({initialState:saved,historyRead:(ids,hints)=>{
+    seen++;assert.equal(ids.length,0);assert.equal(hints.length,1);
+    assert.equal(hints[0].side,order.side);assert.equal(hints[0].limit,order.limitCents);
+    assert.equal(hints[0].attemptId,undefined);
+    assert.equal(hints[0].price,completionObserved?order.limitCents:null);
+    return {rows:[],corroborated:1};
+  }});
+  for(let i=0;i<3;i++){
+    reopened.advance(900000);
+    const read=await reopened.call({type:'OWN_HISTORY_READ'});
+    assert.equal(read.status,'history_checked');assert.equal(read.corroborated,1);assert.equal(read.updated,0);
+    assert.deepEqual(journalState(reopened),saved);
+  }
+  assert.equal(seen,3);assert.equal(reopened.clicks(),0);
 });
 
 test('Predict history panel reads the open authorized tab and reconciles the exact app order without dispatch',async()=>{
