@@ -300,6 +300,22 @@ test('own execution R1 verified ACK preserves unresolved ownership for same-work
   }
 });
 
+test('an identical private read of a confirmed fill does not rewrite its journal or consume another receipt sequence',async()=>{
+  const f=fixture();await f.init({mode:'auto'});
+  const o=f.offer(),permit=await f.store.reserveForCommit(o.review,o.context);
+  f.store.claimPermit(permit);f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit));
+  const original=f.data(),writes=f.writes.length,sourceAt=f.now();
+  f.advance(100);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED',1,0,2,{kind:'own_order_read',sourceAt}));
+  assert.equal(f.writes.length,writes);
+  assert.deepEqual(f.data(),original);
+  assert.equal(f.store.receiptStage(o.review.id,o.review.fingerprint,o.context.binding.roundKey),'filled_receipt');
+  assert.equal(f.store.receiptStage('other',o.review.fingerprint,o.context.binding.roundKey),null);
+  assert.equal(f.store.receiptStage(o.review.id,'other',o.context.binding.roundKey),null);
+  assert.equal(f.store.receiptStage(o.review.id,o.review.fingerprint,'other'),null);
+});
+
 test('own execution R1 invalid or unverified ACK never creates owned identity',async()=>{
   for(const invalid of ['identity','request','binding','unknown','late']){
     const f=fixture();await f.init();const o=f.offer(),permit=await f.store.reserveForCommit(o.review,o.context);f.store.claimPermit(permit);f.advance(invalid==='late'?2000:1);
@@ -785,16 +801,18 @@ for(const mode of ['manual','auto'])test('ROLLOVER omits conflicting '+mode+' pr
   assert.equal(book.budget.reservedCents+book.budget.debitedCents,84);assert.deepEqual(f.data(),before);assert.equal(f.writes.length,writes);
 });
 test('Predict history waits through three windows and journals only verified late updates once',async()=>{
-  for(const path of [
+  for(const mode of ['manual','auto'])for(const path of [
     [['FILLED',1,0,2],['SETTLED',1,0,2]],
     [['CANCELED',0,0,0]],
     [['REJECTED',0,0,0]]
   ]){
-    const f=fixture();await f.init({cap:100});
+    const f=fixture();await f.init({cap:100,mode});
     const {review,context}=f.offer();
     const permit=await f.store.reserveForCommit(review,context);
     assert.equal(f.store.claimPermit(permit),permit);
     f.advance(1);await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'ACKNOWLEDGED',0,1,1,{fee:null}));
+    const stage=()=>f.store.receiptStage(review.id,review.fingerprint,context.binding.roundKey);
+    assert.equal(stage(),mode==='auto'?'reference_pending':null);
     const initial=f.data(),sourceAt=f.now();
     const read=(rows,opts={})=>f.store.reconcilePredictHistory({
       rows,binding:{documentId:'history-doc',collectorCommandId:0,generation:1},requestId:'history-request',
@@ -806,6 +824,7 @@ test('Predict history waits through three windows and journals only verified lat
       assert.equal(f.writes.length,before);
       assert.equal((await f.store.readBook()).budget.availableDeclaredCents,58);
       assert.deepEqual(f.data(),initial);
+      assert.equal(stage(),mode==='auto'?'reference_pending':null);
     }
     for(const [status,filledQuantity,remainingQuantity,feeCents] of path){
       const row={brokerOrderId:'order'+permit.attemptId,sourceUrl:context.binding.sourceUrl,side:review.side,
@@ -819,6 +838,7 @@ test('Predict history waits through three windows and journals only verified lat
       assert.equal(await read([row],{isCurrent:()=>false}),null);
       assert.equal(await read([row]),1);
       assert.equal(f.data().ledger.attempts[0].state,status);
+      assert.equal(stage(),mode==='manual'?null:status==='FILLED'?'filled_receipt':'terminal_receipt');
       assert.equal(f.data().ledger.revision,before.ledger.revision+1);
       assert.equal(f.writes.length,writes+1);
       assert.deepEqual(f.data().contexts[0].attempt,initial.contexts[0].attempt);
@@ -829,6 +849,25 @@ test('Predict history waits through three windows and journals only verified lat
     const status=path.at(-1)[0],budget=(await f.store.readBook()).budget;
     assert.equal(budget.availableDeclaredCents,status==='SETTLED'?58:100);
   }
+});
+
+test('receipt readback loses authority on storage failure and never reuses a different attempt',async()=>{
+  const f=fixture();await f.init({mode:'auto'});
+  const first=f.offer(),permit=await f.store.reserveForCommit(first.review,first.context);
+  f.store.claimPermit(permit);f.advance(1);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit));
+  const stage=o=>f.store.receiptStage(o.review.id,o.review.fingerprint,o.context.binding.roundKey);
+  assert.equal(stage(first),'filled_receipt');
+  f.advance(900000);
+  const second=f.offer('2','next','NO'),next=await f.store.reserveForCommit(second.review,second.context);
+  assert.equal(f.store.claimPermit(next),next);
+  assert.equal(stage(first),null);assert.equal(stage(second),null);
+  f.advance(1);
+  await f.store.recordNativeOutcome(next.attemptId,f.packet(next,'PENDING',0,1));
+  assert.equal(stage(second),'pending_receipt');
+  f.controls.read=()=>null;
+  assert.equal((await f.store.readBook()).reason,'own_ledger_unavailable');
+  assert.equal(stage(second),null);
 });
 
 for(const completionSeen of [true,false])test('delayed fill evidence survives reopening without inventing ownership, completion '+completionSeen,async()=>{

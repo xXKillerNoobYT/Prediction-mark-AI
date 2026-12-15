@@ -45,7 +45,9 @@ test('workflow diagnostics public receipt retains only typed enums and original 
 
 test('entry diagnostics keep distinct rollover markers and strip order material from observer receipts',()=>{
   const {workflowHealth}=require('../companion/observer-transport.cjs');
-  const entry={phase:'held',reason:'prior_order_proof_refused',threshold:9,YES:'eligible',NO:'below_threshold',lastSubmission:'pending_receipt'};
+  const entry={phase:'held',reason:'prior_order_proof_refused',threshold:9,YES:'eligible',NO:'below_threshold',lastSubmission:'pending_receipt',lastReceipt:'filled_receipt'};
+  assert.deepEqual(workflowHealth({entry:{lastSubmission:'execution_uncertain',lastReceipt:'PRIVATE_CANARY'}}).entry,{lastSubmission:'execution_uncertain'});
+  assert.equal(workflowHealth({entry:{lastReceipt:'filled_receipt'}}).entry,undefined);
   const rollover={windowGap:false,marketBoundary:true,providerWait:false};
   const raw={state:'paused',mode:'auto',entry:{...entry,orderId:'PRIVATE_CANARY'},rollover:{...rollover,market:'PRIVATE_CANARY'}};
   const health=workflowHealth(raw);

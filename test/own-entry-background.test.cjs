@@ -2300,6 +2300,11 @@ test('Auto preserves exact attempt and original deadline across '+scenario,async
       filledQuantity:a.quantity,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+50});
     assert.equal((await f.call({type:'privateTicket',event:'READ'})).order.kind,'FILLED');
     f.readReceipt(null);
+    const diagnostics=vm.runInContext('workflow.publicStatus().entry',f.context);
+    assert.equal(diagnostics.lastSubmission,'execution_uncertain');
+    assert.equal(diagnostics.lastReceipt,'filled_receipt');
+    assert.equal((await status()).automatic.lastReceipt,'filled_receipt');
+    assert.equal(f.clicks(),1);
   }
   const original=structuredClone(f.state.appOwnedEntryJournal);
   const review=f.controller.status().review;
@@ -2347,6 +2352,7 @@ async function finalUnknown(options={}){
   const paused=await vm.runInContext('autoSession.tick()',f.context);
   assert.equal(paused.reason,'execution_uncertain');
   assert.equal(paused.lastSubmissionStage,'execution_uncertain');
+  assert.equal(paused.lastReceipt,'completion_unlinked');
   assert.equal(f.clicks(),1);
   const journal=structuredClone(f.state.appOwnedEntryJournal);
   assert.equal(journal.ledger.attempts[0].state,'UNKNOWN');

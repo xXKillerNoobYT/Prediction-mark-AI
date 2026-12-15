@@ -652,6 +652,7 @@ async function automaticContext(statusOnly=false){
   }catch{return automaticUnavailable('automatic_context_unavailable');}
 }
 const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date.now,executionPolicy:'buy_hold',
+  receiptStage:(id,fingerprint,key)=>ownExecution?.receiptStage?.(id,fingerprint,key),
   request:(event,proposal,extra,registerCommitAbort)=>automaticRequest(event,proposal,extra,undefined,undefined,registerCommitAbort),
   onComplete:async()=>{
     if(autoSession?.status().reason==='spending_limit_reached'&&workflow?.status().state!=='stopped'){

@@ -2542,6 +2542,18 @@ test('Executions separates read-only history comparisons from ledger updates',as
   }
 });
 
+test('Auto shows a verified late receipt separately from the pause and ignores unknown evidence',async()=>{
+  for(const stage of ['filled_receipt','PRIVATE_CANARY','completion_unlinked']){
+    const f=await harness({panel:true,automaticStatus:{state:'paused',reason:'execution_uncertain',lastReceipt:stage}});
+    const message=f.elements.get('automaticStatus').textContent;
+    assert.match(message,/PAUSED.*execution uncertain/);
+    if(stage==='filled_receipt')assert.match(message,/latest Auto receipt.*fill verified/i);
+    if(stage==='completion_unlinked')assert.match(message,/ownership unconfirmed/i);
+    assert.doesNotMatch(message,/PRIVATE_CANARY/);
+    assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'||m.event==='PREPARE'),false);
+  }
+});
+
 test('Executions distinguishes history fills from app ownership and preserves held costs',async()=>{
   const now=Date.parse('2026-12-03T04:00:00Z');
   for(const completionSeen of [true,false]){

@@ -19,7 +19,7 @@
   const LIVE=['PENDING','PARTIALLY_FILLED'],TERMINAL=['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'];
   const filledOf=(order,quantity)=>['FILLED','SETTLED'].includes(order?.kind)?quantity
     :Number.isSafeInteger(order?.result?.filledQuantity)&&order.result.filledQuantity>=0&&order.result.filledQuantity<=quantity?order.result.filledQuantity:null;
-  function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now,executionPolicy='buy_hold'}){
+  function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now,executionPolicy='buy_hold',receiptStage=()=>null}){
     const policy=['buy_hold','managed'].includes(executionPolicy)?executionPolicy:null;
     const privateView=c=>policy==='buy_hold'&&c?.privateReply?.executionBook
       ?P.appContext(c.privateReply,now())||{scope:'app-owned-entry',position:{state:'unknown'},orders:{state:'unknown'}}:c?.privateReply?.snapshot;
@@ -27,6 +27,7 @@
     const holding=s=>policy==='buy_hold'&&s?.position?.state==='held';
     let state='disarmed',reason='not_armed',limits=null,generation=0,busy=null,lastContext=null,session=null,lastClock=null,pending=null;
     let expiredGeneration=null;
+    let lastReview=null;
     let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null,entryEvaluation=null,lastSubmissionStage=null;
     // Retry pacing is per action class so entry misses never delay an exit.
     const retryAt={entry:0,close:0};
@@ -127,10 +128,12 @@
     }
     function status(context){
       if(context)lastContext=context;
+      const lastReceipt=lastReview&&lastSubmissionStage&&receiptStage(lastReview.id,lastReview.fingerprint,lastReview.roundKey);
       const armContext=settlementWaitAllowed(lastContext)?{...lastContext,ready:true}:lastContext;
       return {state,reason,recoveryPending,settlementWaiting,canArm:!ownedHold&&!recoveryPending&&!busy&&!['armed','submitting'].includes(state)&&!problem(armContext),
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null,
         ...(lastSubmissionStage?{lastSubmissionStage}:{}),
+        ...(lastReceipt?{lastReceipt}:{}),
         ...(entryEvaluation&&now()>=entryEvaluation.evaluatedAt&&now()<entryEvaluation.expiresAt?{entryEvaluation:clone(entryEvaluation)}:{})};
     }
     function stop(next,why){
@@ -493,6 +496,7 @@
         if(isClose){currentCycle.closeAttempted=true;currentCycle.exitReserveCents-=exitCredit;}
         else{currentCycle.entryAttempted=true;currentCycle.entryContracts+=frozen.quantity;currentCycle.exitReserveCents+=exitReserve*frozen.quantity;currentCycle.runningCostCharged=true;}
         state='submitting';reason=null;submitted=true;lastSubmissionStage='commit_requested';
+        lastReview={id:r.id,fingerprint:r.fingerprint,roundKey:c.roundKey};
         let canceledForRecovery=false;
         const result=await request('COMMIT',frozen,{reviewId:r.id},cancelBeforeReservation=>{
           cancelUnsentCommit=()=>{

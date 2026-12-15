@@ -100,7 +100,7 @@
       };
       const entry=publicRecords.sanitizeEntryDiagnostics({phase:entryRecovery?.phase,
         reason:entryRecovery?.diagnosticReason??entryRecovery?.reason,threshold:evaluation?.minRating,
-        YES:check('YES'),NO:check('NO'),lastSubmission:auto?.lastSubmissionStage});
+        YES:check('YES'),NO:check('NO'),lastSubmission:auto?.lastSubmissionStage,lastReceipt:auto?.lastReceipt});
       return {state:s.state,mode:s.mode,reason:s.reason===null?null:publicReasons.has(s.reason)?s.reason:'blocked',
         recoveryPending:s.recoveryPending,stopPending:s.stopPending,cycleLimit:s.cycleLimit,remainingCycles:s.remainingCycles,deadline:s.deadline,
         ...(rolloverMarkers?{rollover:{...rolloverMarkers}}:{}),...(entry?{entry}:{}),...(s.diagnostic?{diagnostic:s.diagnostic}:{})};
