@@ -2026,6 +2026,71 @@ test('real provider results reach the panel and resume after a blocked context w
   }finally{session.stop();}
 });
 
+test('every Jev settings view warns about refresh gaps on load, edit and save without changing the interval',async()=>{
+  for(const view of [{panel:true},{panel:false},{settings:true}]){
+    const f=await harness({...view,providerStatus:{settings:{intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2}}});
+    const hint=()=>f.elements.get('providerIntervalHint')?.textContent;
+    assert.match(hint()||'',/30 seconds.*expire.*24 seconds/i);
+    assert.equal(Number(f.elements.get('providerInterval').value),30);
+    f.edit('providerInterval','24');assert.doesNotMatch(hint(),/expire/i);
+    f.edit('providerInterval','60');assert.match(hint(),/expire/i);
+    assertPassivePanel(f);
+    await f.click('saveProviderSettings');
+    assert.equal(f.providerRequests.length,1);
+    assert.equal(f.providerRequests[0].body.intervalSeconds,60);
+    assert.match(hint(),/30 seconds.*expire.*24 seconds/i);
+  }
+});
+
+for(const intervalSeconds of [24,30])test('Manual refresh on a '+intervalSeconds+'s interval distinguishes a valid forecast from an expired score',async()=>{
+  const {createHistory}=require('../companion/market-context.cjs');
+  const {createProviderSession}=require('../companion/provider-session.cjs');
+  const fixture=candidateFixture('YES'),history=createHistory(),gate=deferred(),requests=[];
+  let now=fixture.now,current=bindCandidateBook(fixture),spot=fixture.state.spot;
+  const session=createProviderSession({now:()=>now,requireLive:true,
+    getEligibility:()=>({state:'none',hold:false}),getContext:settings=>history.packet(current,spot,now,settings),
+    appendForecast:record=>history.ingest(record),fetchImpl:async()=>{
+      requests.push(now);
+      if(requests.length===2)await gate.promise;
+      return new Response(JSON.stringify({model:'typesafe/jev-1.14',usage:{cost:.001,input_tokens:100},answers:{
+        action:{type:'choice',choice:'WAIT',confidence:.9,probabilities:{WAIT:.9,YES:.05,NO:.05}},
+        settlement_yes:{type:'noul',noul:requests.length===1?.55:.3},
+        strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))}}}));
+    }});
+  session.updateSettings({intervalSeconds,screenshotEnabled:false,missingScanThreshold:2});
+  try{
+    session.configure({key:'offline-refresh-fixture',commandId:1});session.control({action:'start',commandId:2});
+    assert.equal((await session.tick()).status,'forecast_recorded');
+    const f=await harness({...fixture,panel:true,proposals:true,providerStatus:session.status(),privateSnapshot:privateFixture(fixture)});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('yesActionStrength').textContent,'8');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    now+=intervalSeconds*1000;
+    const at=new Date(now).toISOString();
+    current=PublicRecords.sanitizeObservation(withVerifiedBook(pairedObservation({...current,observedAt:at})));
+    current.acquisition.cycleId=2;spot=spotObservation(at);
+    const pending=session.tick();
+    assert.equal(session.status().requestInFlight,true);
+    f.setNow(now);f.updatePrivate(privateFixture({now,state:{observation:current}}));
+    await f.setStorage({observation:current,spot});f.updateProvider(session.status());f.render();await f.flush();
+    assert.equal(f.elements.get('yesSelectBUY').disabled,intervalSeconds===30);
+    if(intervalSeconds===30){
+      for(const side of ['yes','no']){
+        assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+        assert.equal(f.elements.get(side+'Recommended').textContent,'—');
+        assert.match(f.elements.get(side+'FillState').textContent,/forecast expired.*Jev.*refresh/i);
+        assert.match(f.elements.get(side+'ActionName').textContent,/historical.*expired/i);
+        assert.equal(f.elements.get(side+'StrengthArc').attributes['stroke-dasharray'],'0 157');
+      }
+    }else assert.match(f.elements.get('yesFillState').textContent,/Fill eligible/);
+    now+=500;gate.resolve();assert.equal((await pending).status,'forecast_recorded');
+    f.setNow(now);f.updateProvider(session.status());f.render();await f.flush();
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.elements.get('noSelectBUY').disabled,false);
+    assert.doesNotMatch(f.elements.get('noFillState').textContent,/expired/i);
+    assert.deepEqual(requests,[fixture.now,fixture.now+intervalSeconds*1000]);assertPassivePanel(f);
+  }finally{gate.resolve();session.stop();}
+});
+
 test('real provider gaps keep only labeled prior scores and never restore action authority',async()=>{
   const {createHistory}=require('../companion/market-context.cjs');
   const {createProviderSession}=require('../companion/provider-session.cjs');
@@ -2518,6 +2583,24 @@ test('app entry uses separate own book and keeps a still-valid forecast actionab
     await f.click(prefix+'SelectBUY');assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
     assert.equal(raw.position.state,'unknown');assert.equal(raw.orders.state,'unknown');
   }
+});
+test('Manual expiry distinguishes waiting for the next request from a mismatched forecast',async()=>{
+  const fixture=candidateFixture('YES');
+  fixture.providerStatus.lastForecast.expiresAt=new Date(fixture.now).toISOString();
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  await f.click('checkTicket');
+  for(const side of ['yes','no']){
+    assert.match(f.elements.get(side+'FillState').textContent,/forecast expired.*waiting for the next Jev forecast/i);
+    assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+  }
+  f.updateProvider({requestInFlight:true,lastForecast:{...fixture.providerStatus.lastForecast,contractFingerprint:'different-contract'}});
+  f.render();await f.flush();
+  for(const side of ['yes','no']){
+    assert.match(f.elements.get(side+'FillState').textContent,/forecast does not match this contract/i);
+    assert.doesNotMatch(f.elements.get(side+'ActionReason').textContent,/expired/i);
+    assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+  }
+  assertPassivePanel(f);
 });
 test('in-flight forecast does not bypass expired, changed-market or durable own-UNKNOWN entry holds',async()=>{
   for(const fault of ['expired','market','unknown']){
