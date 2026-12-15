@@ -1640,7 +1640,7 @@ if (globalThis.chrome?.storage) {
       ||!Number.isInteger(value.limits.minRating)||value.limits.minRating<1||value.limits.minRating>10
       ||!Number.isInteger(value.limits.roundLimit)||value.limits.roundLimit<0||!Number.isFinite(value.limits.runningCostCentsPerOrder)||value.limits.runningCostCentsPerOrder<0))throw Error('armed_limits_unverified');
     automaticStatus={state:value.state,reason:typeof value.reason==='string'?value.reason:null,recoveryPending:value.recoveryPending===true,canArm:value.canArm===true,
-      limits:value.limits||null,progress:value.progress||null};
+      limits:value.limits||null,progress:value.progress||null,lastReceipt:value.lastReceipt};
     automaticCheckedAt=Date.now();
   }
   function renderAutomation(){
@@ -1649,7 +1649,12 @@ if (globalThis.chrome?.storage) {
     const recovering=known&&automaticStatus.state==='paused'&&automaticStatus.recoveryPending===true;
     const status=recovering?'PAUSED — RECOVERING':known?automaticStatus.state.toUpperCase():'UNVERIFIED';
     const reason=automaticStatus.reason?automaticStatus.reason.replaceAll('_',' '):'';
-    setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}`);
+    const receipts=new Map([['filled_receipt','fill verified'],['partial_receipt','partial fill verified'],
+      ['pending_receipt','order pending'],['terminal_receipt','final status recorded in Executions'],
+      ['reference_pending','reference verified, awaiting status'],['completion_unlinked','completion observed, ownership unconfirmed'],
+      ['awaiting_receipt','awaiting verification'],['not_clicked','no submission']]);
+    const receipt=known&&receipts.get(automaticStatus.lastReceipt);
+    setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}${receipt?' Latest Auto receipt · '+receipt+'.':''}`);
     const p=automaticStatus.progress,limits=automaticStatus.limits;
     const money=value=>Number.isFinite(value)?'$'+(value/100).toFixed(2):'unknown';
     setText('automaticProgress',p?`Run spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Entry contracts ${p.contracts??'unknown'}. Market cycles ${p.elapsedRounds??'unknown'}.`:'No verified run progress.');

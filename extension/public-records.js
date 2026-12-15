@@ -274,6 +274,8 @@ function sanitizeEntryDiagnostics(value) {
     Object.assign(result,{threshold:value.threshold,YES:value.YES,NO:value.NO});
   }
   if (entrySubmissionStages.has(value.lastSubmission)) result.lastSubmission=value.lastSubmission;
+  if (result.lastSubmission&&['not_clicked','pending_receipt','partial_receipt','filled_receipt','terminal_receipt',
+    'awaiting_receipt','reference_pending','completion_unlinked'].includes(value.lastReceipt))result.lastReceipt=value.lastReceipt;
   return Object.keys(result).length?result:null;
 }
 function sanitizeRolloverMarkers(value) {
