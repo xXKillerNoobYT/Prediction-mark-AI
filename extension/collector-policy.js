@@ -85,19 +85,29 @@
     if(navigationAge>=0&&navigationAge<pageWaitMs&&(!verified||input.navigationPending)){
       return {action:'WAIT',status:'verifying',delayMs:Math.min(1000,pageWaitMs-navigationAge),state:next};
     }
-    if (expired && input.currentControlObserved && !next.controlAttempted) {
+    const attempt=next.currentAttempt;
+    if(attempt&&next.hubAttempted&&input.atHub&&!attempt.visitedHub)
+      next.currentAttempt={...attempt,visitedHub:true};
+    const sameControl=expired&&input.currentControlObserved&&next.controlAttempted&&currentCommand!==null
+      &&next.controlCommandId===currentCommand&&end===next.cutoff&&end===next.windowEnd
+      &&attempt?.roundKey&&attempt.roundKey===input.roundKey&&Number.isFinite(attempt.at)&&attempt.at>=end+pageWaitMs;
+    // Only a confirmed hub visit or replacement after a reload earns one retry.
+    const retry=sameControl&&now-attempt.at>=pageWaitMs&&next.hubAttempted&&next.reloads<3
+      &&(attempt.visitedHub===true||(attempt.reloadDocumentId&&input.documentId&&attempt.reloadDocumentId!==input.documentId));
+    if (expired && input.currentControlObserved && (!next.controlAttempted||retry)) {
       next.controlAttempted = true;
       next.controlCommandId = input.collectorCommandId;
+      if(retry)delete next.currentAttempt;
+      else if(input.roundKey)next.currentAttempt={roundKey:input.roundKey,at:now};
       next.lastProgressAt = now;
-      return {action:'CLICK_CURRENT', status:'recovering', delayMs, state:next};
+      return {action:'CLICK_CURRENT', status:'recovering', delayMs:Math.min(delayMs,pageWaitMs), state:next};
     }
     const expectedCurrent=!verified&&Number.isFinite(next.windowEnd)&&now<next.windowEnd;
     const cutoff=expired?end:Number.isFinite(next.cutoff)?next.cutoff
       :Number.isFinite(next.windowEnd)&&now>=next.windowEnd?next.windowEnd:null;
-    // Give an actual "View current event" transition time to finish. If the control
-    // is absent, start public discovery as soon as the boundary wait ends.
-    const fallbackMs=next.controlAttempted?30000:pageWaitMs;
-    const late=!current&&!expectedCurrent&&(cutoff!==null?now-cutoff>=fallbackMs
+    // A changed or unverified page still gets the longer transition grace.
+    const fallbackAt=sameControl?attempt.at+pageWaitMs:cutoff+(next.controlAttempted?30000:pageWaitMs);
+    const late=!current&&!expectedCurrent&&(cutoff!==null?now>=fallbackAt
       :!verified&&now-Math.max(next.startedAt,next.lastProgressAt)>=120000);
     if(late&&!next.hubAttempted&&!input.atHub){
       next.hubAttempted=true;next.lastProgressAt=now;
@@ -113,6 +123,8 @@
     if (now - cooldownFrom >= reloadCooldown) {
       next.reloads += 1;
       next.lastReloadAt = now;
+      if(next.currentAttempt&&input.documentId)
+        next.currentAttempt={...next.currentAttempt,reloadDocumentId:input.documentId};
       return {action:'RELOAD', status:'recovering', delayMs, state:next};
     }
     return {action:'WAIT', status:late?'catching_up':burst ? 'burst' : 'waiting', delayMs, state:next};
