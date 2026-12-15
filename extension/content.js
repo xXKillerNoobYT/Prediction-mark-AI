@@ -456,7 +456,8 @@ async function tick(request=null) {
     const decision = CollectorPolicy.nextStep(state.collectorRecovery, {
       now:settling?checkedAt:Date.now(), enabled:true, intervalSeconds:interval,collectorCommandId:state.collectorCommandId,
       window:info.window, usableQuote:info.usableQuote,
-      currentControlObserved:!!info.currentControl, progress:info.progress,atHub:location.pathname==='/prediction-markets',
+      currentControlObserved:!!info.currentControl,roundKey:info.identityObservation?.roundKey,documentId:observerDocumentId,
+      progress:info.progress,atHub:location.pathname==='/prediction-markets',
       discoveryObserved:!!(info.discoveryControl||info.discoveryUrl),
       navigationStartedAt,navigationPending,
     });

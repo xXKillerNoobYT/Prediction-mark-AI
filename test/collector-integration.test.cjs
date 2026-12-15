@@ -172,6 +172,90 @@ test('failed current-event click reaches hub once and reports its public navigat
   assert.equal(f.navigations.length,1);assert.equal(f.clicks(),1);
 });
 
+test('an unchanged expired event advances to the hub after five seconds from the click, including late startup',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z');
+  for(const offset of [5000,27500,102000]){
+    const clickedAt=cutoff+offset;
+    const f=await fixture({now:clickedAt,currentControl:true,state:{jevRunning:false}});
+    assert.equal(f.clicks(),1);
+    f.setNow(clickedAt+4999);assert.equal((await f.capturePair()).status,'incomplete');
+    assert.equal(f.state.collectorStatus,'verifying');assert.deepEqual(f.navigations,[]);
+    f.setNow(clickedAt+5000);assert.equal((await f.capturePair(2)).status,'incomplete');
+    assert.deepEqual(f.navigations,['https://robinhood.com/prediction-markets']);
+    f.setNow(clickedAt+10000);await f.capturePair(3);
+    assert.equal(f.clicks(),1);assert.equal(f.navigations.length,1);
+    assert.equal(f.state.collectorRecovery.reloads,0);
+  }
+});
+
+test('a late current-event click checks the result after five seconds even on a sixty-second polling interval',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:46:42Z'),currentControl:true,state:{intervalSeconds:60}});
+  assert.equal(f.clicks(),1);
+  await f.fireTimer();
+  const diagnostic=f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+  assert.equal(diagnostic.at,'2026-11-14T23:46:47.000Z');
+  assert.equal(diagnostic.attemptedAction,'FIND_CURRENT');
+  assert.equal(f.clicks(),1);
+});
+
+test('a hub return to the same expired event gets one bounded current-event retry while the session is stopped',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z');
+  const event='https://robinhood.com/events/fixture';
+  const f=await fixture({now:cutoff,currentControl:true,state:{jevRunning:false},
+    hubLinks:[hubLink(event,'BTC 15 min · 6:30–6:45 PM EST')]});
+  f.setNow(cutoff+5000);await f.capturePair();assert.equal(f.clicks(),1);
+  f.setNow(cutoff+30000);await f.capturePair(2);
+  assert.deepEqual(f.navigations,['https://robinhood.com/prediction-markets']);
+  f.route('/prediction-markets');f.setNow(cutoff+31000);await f.capturePair(3);
+  f.setNow(cutoff+36000);await f.capturePair(4);
+  assert.deepEqual(f.navigations,['https://robinhood.com/prediction-markets',event]);
+  f.route('/events/fixture');f.setNow(cutoff+37000);await f.capturePair(5);
+  f.setNow(cutoff+41999);await f.capturePair(6);assert.equal(f.clicks(),1);
+  f.setNow(cutoff+42000);assert.equal((await f.capturePair(7)).status,'incomplete');
+  assert.equal(f.clicks(),2);
+  f.setNow(cutoff+47000);await f.capturePair(8);
+  assert.equal(f.clicks(),2);assert.equal(f.navigations.length,2);
+  f.round('BTC 15 min · 6:45–7:00 PM EST',about.replace('before 6:45 PM','before 7:00 PM').replace('before 6:30 PM','before 6:45 PM'));
+  f.setNow(cutoff+48000);const fresh=await f.capturePair(9);
+  assert.equal(fresh.observation.window.start,'2026-11-14T23:45:00.000Z');
+  assert.equal(f.state.collectorRecovery.cutoff,null);
+});
+
+test('a replacement document after a recovery reload retries only the matching expired event and preserves backoff',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z');
+  let reloads=0;
+  const f=await fixture({now:cutoff+5000,currentControl:true,state:{jevRunning:false},
+    beforeCheckTab(state,location){location.reload=()=>reloads++;}});
+  assert.equal(f.clicks(),1);
+  f.setNow(cutoff+30000);await f.capturePair();
+  assert.deepEqual(f.navigations,['https://robinhood.com/prediction-markets']);
+  f.setNow(cutoff+102000);await f.capturePair(2);assert.equal(reloads,1);
+  f.setNow(cutoff+107000);await f.capturePair(3);
+  assert.equal(f.clicks(),1);assert.equal(reloads,1);
+  const state={jevRunning:false,collectorRecovery:f.state.collectorRecovery};
+  const paused=await fixture({now:cutoff+108000,currentControl:true,state,
+    beforeCheckTab(current){if(current.collectorStatus==='recovering')current.enabled=false;}});
+  paused.setNow(cutoff+125000);await paused.capturePair();
+  assert.equal(paused.clicks(),0);assert.equal(paused.state.enabled,false);
+  assert.equal(paused.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).plannedAction,'CLICK_CURRENT');
+  for(const mismatch of [{url:'https://robinhood.com/events/other'},{about:about.replace('63,713.28','63,714.28')},
+    {about:'Loading About'},{currentControl:false}]){
+    const other=await fixture({now:cutoff+108000,currentControl:true,state,...mismatch});
+    other.setNow(cutoff+125000);await other.capturePair();
+    assert.equal(other.clicks(),0);assert.equal(other.navigations.length,0);
+  }
+  const replacement=await fixture({now:cutoff+108000,currentControl:true,state});
+  replacement.setNow(cutoff+112999);await replacement.capturePair();assert.equal(replacement.clicks(),0);
+  replacement.setNow(cutoff+125000);await replacement.capturePair(2);assert.equal(replacement.clicks(),1);
+  const attempt=replacement.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+  assert.equal(attempt.phase,'closed_window');assert.equal(attempt.attemptedAction,'CLICK_CURRENT');
+  assert.equal(attempt.recoveryAttemptCount,1);
+  const again=await fixture({now:cutoff+126000,currentControl:true,state:replacement.state});
+  again.setNow(cutoff+131000);await again.capturePair();
+  assert.equal(again.clicks(),0);assert.equal(again.navigations.length,0);
+  assert.equal(again.state.collectorRecovery.reloads,1);assert.equal(again.state.collectorRecovery.lastReloadAt,cutoff+102000);
+});
+
 test('public feed rejection and hub discovery diagnostics expose bounded reasons without replacing DOM quotes',async()=>{
   const f=await fixture({feed:{read:()=>({status:'unavailable',reason:'metadata_not_matched'})}});
   const capture=await f.capturePair();assert.equal(capture.observation.pairs[0].provenance,'visible-dom');
