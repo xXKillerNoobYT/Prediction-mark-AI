@@ -84,6 +84,15 @@
     <section class="section"><h2>Predictions</h2><p class="detail-copy">Starting Jev starts observations. Stopping Jev leaves observations collecting history.</p><p id="jevControlStatus" role="status" class="mini"></p></section>
     <section class="section"><h2>Analysis proposal</h2><div class="row"><span class="label">Current candidate limit</span><strong id="proposalLimit" class="preferred-text">—</strong></div><p id="proposalStatus" class="detail-copy">No eligible current proposal.</p><p class="mini">Extension preview only. Only a current eligible side receives the green outline. Estimates and fills remain separate.</p></section>
     <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
+    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
+      <h2 id="tradeHistoryTitle">Win rate · last 100 settled app trades</h2>
+      <dl>
+        <div><dt>Actual results</dt><dd><strong id="actualWinRate">—</strong><span id="tradeOutcomes" class="mini">Checking verified results…</span></dd></div>
+        <div><dt>Used for EV</dt><dd><strong id="evWinRate">—</strong><span class="mini">50% maximum</span></dd></div>
+      </dl>
+      <p id="tradeSample" class="mini"></p>
+      <p class="mini">A lower side forecast can reduce the entry estimate further. Past wins do not guarantee future results.</p>
+    </section>
     <button id="openCompact">Compact view</button><p id="cadenceMode" class="mini">Background collection continues with this panel closed.</p><p class="notice">Experimental, uncalibrated estimates. BTC context is not the contract settlement feed.</p>
   </div>
   <div id="observationsPane" class="body" role="tabpanel" aria-labelledby="observationsTab" hidden>

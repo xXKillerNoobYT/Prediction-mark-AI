@@ -157,6 +157,24 @@ test('settlement uses exact saved identity and resolves only once; outcome and n
     'known settlement expense cannot be hidden by a cheaper closing-fee reserve');
   await f.ledger.resolvePending();assert.equal(calls,1);assert.equal(f.reopen().status().rounds.length,1,'resolver never creates an unobserved current quarter');
 });
+test('EV history publishes only verified market resolutions and survives archive replay',async t=>{
+  const f=fixture(t,{settlementReader:{read:async identity=>settled(identity,f.now,'NO')}});
+  const market=input().observation;
+  f.ledger.observe(input());
+  assert.deepEqual(f.ledger.settlementHistory(),[]);
+  f.setNow(Date.parse(market.window.end)+2000);
+  await f.ledger.resolvePending();
+  const expected=[{roundKey:market.roundKey,sourceUrl:market.sourceUrl,window:market.window,
+    threshold:market.terms.threshold,condition:market.terms.condition,winner:'NO',observedAt:iso(f.now)}];
+  const rows=f.ledger.settlementHistory();
+  assert.deepEqual(rows,expected);
+  rows[0].winner='YES';
+  assert.deepEqual(f.ledger.settlementHistory(),expected);
+  assert.deepEqual(f.ledger.settlementHistory(f.now-1),[]);
+  assert.deepEqual(f.reopen().settlementHistory(),expected);
+  fs.appendFileSync(f.filePath,'truncated');
+  assert.equal(f.reopen().settlementHistory(),null);
+});
 test('early close profit stays separate from a later losing settlement',async t=>{
   const f=fixture(t,{settlementReader:{read:async identity=>settled(identity,f.now,'NO')}});
   f.ledger.observe(input(T,{settlementFee:null}));f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59,settlementFee:null}),T+1000);

@@ -675,6 +675,12 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
       }
     }
   }
+  const capped=await harness({...options,panel:true,executionBook:tradeHistoryBook(fixture.now,60,40)});
+  capped.render();await capped.flush();capped.render();await capped.flush();
+  assert.equal(capped.elements.get('evWinRate').textContent,'50%');
+  assert.match(capped.elements.get('yesFillState').textContent,/\+1\.00¢ per contract/);
+  assert.match(capped.elements.get('noFillState').textContent,/-28\.00¢ per contract/);
+  assert.equal(capped.elements.get('yesSelectBUY').disabled,true);
 });
 
 test('explicit Auto confirmation retains the preset EV trigger and reports a disarmed ratings session',async()=>{
@@ -2871,6 +2877,7 @@ test('current candidate limit follows eligible YES and NO quotes while original 
     assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
     assert.equal(f.elements.get(prefix+'Recommended').textContent,initial+'¢');
     assert.equal(f.elements.get('proposalLimit').textContent,initial+'¢');
+    assert.equal(f.elements.get('proposalStatus').textContent,side+' · Current entry candidate at '+initial+'¢. All gates still apply.');
     const historical=f.elements.get(prefix+'HistoricalLimits').textContent;
     assert.match(historical,new RegExp('preferred '+original+'¢'));
     for(const [index,bid]of moves.entries()){
@@ -2881,6 +2888,7 @@ test('current candidate limit follows eligible YES and NO quotes while original 
       await f.setStorage({observation:current,spot:spotObservation(at)});f.render();await f.flush();await f.click('checkTicket');
       assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
       assert.equal(f.elements.get('proposalLimit').textContent,(bid+2)+'¢');
+      assert.equal(f.elements.get('proposalStatus').textContent,side+' · Current entry candidate at '+(bid+2)+'¢. All gates still apply.');
       assert.equal(f.elements.get(prefix+'Recommended').textContent,(bid+2)+'¢');
       assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
       assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
@@ -2899,6 +2907,22 @@ test('current candidate limit follows eligible YES and NO quotes while original 
     commitGate.resolve();await chosen;
     assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
     assert.equal(f.panelMessages.filter(message=>message.event==='COMMIT').length,1);
+  }
+});
+
+test('current candidate clears a raw BUY YES when settled history caps its entry EV',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  assert.equal(fixture.providerStatus.recommendation.action,'BUY YES');
+  for(const losses of [0,1]){
+    const book={...ownedBookFixture(fixture,snapshot),evHistory:tradeHistoryBook(fixture.now,0,losses).evHistory};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book});
+    await f.click('checkTicket');
+    const text=id=>f.elements.get(id).textContent;
+    assert.equal(text('recommendationTitle'),losses?'WAIT':'BUY YES');
+    assert.equal(text('proposalLimit'),losses?'—':'45¢');
+    assert.equal(text('proposalStatus'),losses?'WAIT · historical analysis only. No eligible current entry.'
+      :'YES · Current entry candidate at 45¢. All gates still apply.');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,!!losses);
   }
 });
 
@@ -4503,6 +4527,55 @@ test('S3 a newer Stop or disconnect wins over a late pending Stop Start reply',a
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(v=>v.type==='WORKFLOW_START').length,1);
     assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
   }
+});
+
+function tradeHistoryBook(now,wins,losses,pending=0){
+  const settled=wins+losses,actualRate=settled?wins/settled:null;
+  return {schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'ready',reason:null,
+    ledgerId:'trade-history-fixture',revision:1,validatedAt:now,
+    budget:{kind:'user-declared',declaredCapCents:500,reservedCents:0,debitedCents:0,availableDeclaredCents:500},
+    evHistory:{wins,losses,settled,pending,actualRate,evRate:settled?Math.min(.5,actualRate):null}};
+}
+
+for(const panel of [true,false])test('trade history separates actual and capped win rates in '+(panel?'Predictions sidebar':'popup'),async()=>{
+  const now=Date.parse('2026-12-16T08:01:00Z');
+  for(const [wins,losses,actual,used] of [[60,40,'60%','50%'],[42,58,'42%','42%'],[0,4,'0%','0%'],[1,2,'33.3%','33.3%'],[0,0,'—','—']]){
+    const f=await harness({panel,now,executionBook:tradeHistoryBook(now,wins,losses,3)});
+    const text=id=>f.elements.get(id).textContent;
+    assert.match(f.html,/id="overview"[^>]*>[\s\S]*id="tradeHistory"[\s\S]*id="observationsPane"/);
+    assert.equal(text('actualWinRate'),actual);
+    assert.equal(text('evWinRate'),used);
+    assert.equal(text('tradeOutcomes'),wins+' '+(wins===1?'win':'wins')+' · '+losses+' losses');
+    assert.match(text('tradeSample'),new RegExp('^'+(wins+losses)+' settled · 3 awaiting verification \\(excluded\\)'));
+    if(!wins&&!losses)assert.match(text('tradeSample'),/No historical rate yet/);
+    assert.equal(f.panelMessages.some(m=>['OWN_POOL_UPDATE','OWN_POOL_ENROLL','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
+  }
+});
+
+test('trade history hides missing, stale, future or inconsistent evidence instead of reporting zero wins',async()=>{
+  const now=Date.parse('2026-12-16T08:01:00Z'),book=tradeHistoryBook(now,60,40);
+  for(const value of [null,{...book,validatedAt:now-60000},{...book,validatedAt:now+1},{...book,schema:'unknown'},
+    {...book,evHistory:{...book.evHistory,evRate:.6}},{...book,evHistory:undefined}]){
+    const f=await harness({panel:true,now,executionBook:value});
+    f.setNow(now+500);f.render();await f.flush();
+    assert.equal(f.elements.get('actualWinRate').textContent,'—');
+    assert.equal(f.elements.get('evWinRate').textContent,'—');
+    assert.match(f.elements.get('tradeOutcomes').textContent,/unavailable|refreshing/);
+  }
+});
+
+test('trade history refreshes delayed results on visible stopped Predictions without starting a session',async()=>{
+  let now=Date.parse('2026-12-16T08:01:00Z'),reads=0;
+  const f=await harness({panel:true,now,readBudget:()=>++reads===1?tradeHistoryBook(now,0,0,1):tradeHistoryBook(now,1,0)});
+  const tick=async()=>{f.setNow(now+=1000);f.render();await f.flush();};
+  for(let i=0;i<29;i++)await tick();
+  assert.equal(reads,1);assert.equal(f.elements.get('actualWinRate').textContent,'—');
+  f.setVisibility('hidden');await tick();assert.equal(reads,1);
+  f.setVisibility('visible');await tick();assert.equal(reads,2);
+  assert.equal(f.elements.get('actualWinRate').textContent,'100%');
+  assert.equal(f.elements.get('evWinRate').textContent,'50%');
+  assert.match(f.elements.get('tradeSample').textContent,/1 settled · 0 awaiting verification/);
+  assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
 });
 
 test('working budget settings save reads back the cap and keeps verified values on failure',async()=>{

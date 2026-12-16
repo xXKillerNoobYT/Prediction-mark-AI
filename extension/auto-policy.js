@@ -7,14 +7,26 @@
   const rating=(edge,confidence)=>Number.isFinite(edge)&&Number.isInteger(confidence)
     ?Math.min(confidence,Math.max(1,Math.min(10,1+Math.floor(Math.max(0,edge-3)/2)))):null;
   const decimal=(numerator,denominator)=>Number(`${numerator}e-${denominator.toString().length-1}`);
-  function sideProbability(yes,side){
-    if(side==='YES')return yes;
-    const p=E.probabilityRatio(yes);return decimal(p.denominator-p.numerator,p.denominator);
+  function validateEvHistory(history){
+    if(!history||typeof history!=='object'||Array.isArray(history))return null;
+    const {wins,losses,settled,pending}=history;
+    if(![wins,losses,settled,pending].every(n=>Number.isSafeInteger(n)&&n>=0)
+      ||settled>100||wins+losses!==settled)return null;
+    const actualRate=settled?wins/settled:null,evRate=settled?Math.min(actualRate,.5):null;
+    return history.actualRate===actualRate&&history.evRate===evRate?history:null;
   }
-  function entryValue(probabilityYes,side,ask,reserve){
-    const p=E.probabilityRatio(probabilityYes),a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);
-    const denominator=p.denominator*a.denominator*f.denominator,probability=side==='YES'?p.numerator:p.denominator-p.numerator;
-    const numerator=100n*probability*a.denominator*f.denominator-a.numerator*p.denominator*f.denominator
+  // The reservation itself can change pending. Only settled outcomes affect the sample.
+  const historyKey=history=>history?.settled?`${history.wins}/${history.settled}`:null;
+  function matchesEntryHistory(proposal,book){
+    const history=validateEvHistory(book?.evHistory);
+    if(book?.evHistory!=null&&!history)return false;
+    return (proposal?.entryHistoryKey??null)===historyKey(history)
+      &&(!history?.settled||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=history.evRate);
+  }
+  function entryValue(p,ask,reserve){
+    const a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);
+    const denominator=p.denominator*a.denominator*f.denominator;
+    const numerator=100n*p.numerator*a.denominator*f.denominator-a.numerator*p.denominator*f.denominator
       -(2n*f.denominator+f.numerator)*p.denominator*a.denominator;
     let score=1;
     for(let band=2;band<=10;band++)if(numerator>=BigInt(3*band-18)*denominator)score=band;
@@ -78,7 +90,7 @@
     return rows.length===1||rows.every(row=>['sourceUpdatedAt','bidVenueTimestamp','askVenueTimestamp'].every(key=>row.quoteEvidence[key]===rows[0].quoteEvidence[key])
       &&[row.quoteEvidence.bidVenueTimestamp,row.quoteEvidence.askVenueTimestamp].every(at=>fresh(at,now)&&Date.parse(at)>=Date.parse(o.window.start)));
   }
-  function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents},now=Date.now()) {
+  function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents,executionBook},now=Date.now()) {
     threshold=Number.isInteger(threshold)&&threshold>=1&&threshold<=10?threshold:7;
     const estimate=E.buildEstimate(forecast),s=P.snapshot(observation,spot,!running,'unknown',now);
     const identity=o=>P.contractFingerprint?P.contractFingerprint(o):JSON.stringify([o?.roundKey,o?.terms]);
@@ -93,15 +105,21 @@
     const quoteStateVerified=!observation?.pairs?.some(pair=>pair.quoteEvidence?.quoteState==='inactive');
     const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
+    const history=validateEvHistory(executionBook?.evHistory),entryHistoryKey=historyKey(history);
+    const historyInvalid=executionBook?.evHistory!=null&&!history;
+    const ceiling=historyInvalid?null:history?.evRate??1;
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
-      const q=scenarios[side],p=estimate?sideProbability(estimate.probabilityYes,side):null;
-      const maximum=estimate&&exitFeeReserveCents!==null?E.sideMaximumCents(estimate.probabilityYes,side,2+exitFeeReserveCents):null;
+      const q=scenarios[side],raw=E.sideRatio(estimate?.probabilityYes,side);
+      const p=raw?decimal(raw.numerator,raw.denominator):null;
+      const entryRatio=E.sideRatio(estimate?.probabilityYes,side,ceiling);
+      const entryProbability=entryRatio?decimal(entryRatio.numerator,entryRatio.denominator):null;
+      const maximum=estimate&&exitFeeReserveCents!==null?E.sideMaximumCents(estimate.probabilityYes,side,2+exitFeeReserveCents,ceiling):null;
       const low=q&&maximum!==null&&Number.isFinite(q.ask)?Math.max(1,Math.min(Math.floor(Number.isFinite(q.bid)?q.bid:q.ask),maximum-2)):null;
       const actual=(liveQuotes[side]?.bidStatus==='fresh'||liveQuotes[side]?.askStatus==='fresh')&&q?.fresh===true&&!q.implied;
       const askReady=actual&&liveQuotes[side].askStatus==='fresh'&&Number.isFinite(q.ask),bidReady=actual&&liveQuotes[side].bidStatus==='fresh'&&Number.isFinite(q.bid)&&Math.floor(q.bid)>=1;
       const entryLimit=askReady?Math.max(1,Math.ceil(q.ask)):null;
-      const buyEdge=askReady&&p!==null?p*100-entryLimit-2:null;
+      const buyEdge=askReady&&entryProbability!==null?entryProbability*100-entryLimit-2:null;
       const closeEdge=bidReady&&p!==null?Math.min(99,Math.floor(q.bid))-2-p*100:null;
       const holdEdge=bidReady&&p!==null?p*100-(Math.min(99,Math.floor(q.bid))-2):null;
       const initialBuyProof=quoteStateVerified?null:initialBuyQuoteProof(observation,side,now);
@@ -115,12 +133,13 @@
       for(const action of actions) {
         const edge=action==='CLOSE'?closeEdge:action==='HOLD'?holdEdge:buyEdge;
         const entry=action==='BUY'||action==='BUY_MORE';
-        const value=current&&askReady&&exitFeeReserveCents!==null?entryValue(estimate.probabilityYes,side,entryLimit,exitFeeReserveCents):null;
+        const value=entry&&current&&entryRatio&&askReady&&exitFeeReserveCents!==null?entryValue(entryRatio,entryLimit,exitFeeReserveCents):null;
         const entryNet=value?.netCents??null;
         let strength=current&&actual?entry?value?.score??null:rating(edge,10):null;
         const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
+        if(entry&&historyInvalid)reasons.push('entry_history_unverified');
         const witnessedBuy=action==='BUY'&&initialBuyProof;
         if(entry&&!quoteStateVerified&&!witnessedBuy)reasons.push('quote_state_unverified');
         if(entry&&entryNet!==null&&entryNet<=0)reasons.push('entry_edge_not_positive');
@@ -150,12 +169,12 @@
         if(limits&&!Object.values(limits).every(value=>Number.isInteger(value)&&value>=1&&value<=99))reasons.push('limit_unavailable');
         const entryCost=held&&Number.isFinite(position.averageEntryCents)?quantity*position.averageEntryCents:null;
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
-        const entryTradingNetCents=['BUY','BUY_MORE'].includes(action)&&current&&askReady&&exitFeeReserveCents!==null
-          ?quantity*entryNet:null;
+        const entryTradingNetCents=entryNet===null?null:quantity*entryNet;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
         const ratingLabel=entry?'Entry EV heuristic; 5 is estimated break-even after assumed trading fees; not Jev confidence or win probability; not empirically calibrated'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
         const proposal={...common,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
+          ...(entry?{probability:current?entryProbability:null}:{}),...(entry&&entryHistoryKey?{entryHistoryKey}:{}),
           valuationLimitCents:entry?entryLimit:null,ratingLabel,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,
           estimatedProceedsCents:proceeds,entryCostCents:entryCost,entryPlanningNetCents,entryTradingNetCents,exitFeeReserveCents,
@@ -167,7 +186,7 @@
           resultingQuantity:action==='BUY'||action==='BUY_MORE'?(held?position.quantity:0)+quantity:held?position.quantity:null,
           settlementValueCents:held&&p!==null?p*100*position.quantity:null};
         if(action==='CLOSE'&&!current&&actual){proposal.inputAsOf=q.observedAt;proposal.expiresAt=new Date(Math.min(Date.parse(q.observedAt)+5000,Date.parse(observation.window.end))).toISOString();}
-        proposal.id=JSON.stringify([proposal.roundKey,side,action,proposal.inputAsOf,proposal.inputFingerprint,limits]);
+        proposal.id=JSON.stringify([proposal.roundKey,side,action,proposal.inputAsOf,proposal.inputFingerprint,limits,...(proposal.entryHistoryKey?[proposal.entryHistoryKey]:[])]);
         sides[side].push(Object.freeze(proposal));
       }
     }
@@ -218,7 +237,7 @@
   function allInValue(input){const trading=marginalValue(input),running=input?.runningCostCents;
     return trading!==null&&Number.isFinite(running)&&running>=0?trading-running:null;
   }
-  const api={buildScenarios,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
+  const api={buildScenarios,validateEvHistory,matchesEntryHistory,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
   if(typeof module!=='undefined')module.exports=api;
   root.AutoPolicy=api;
 })(globalThis);

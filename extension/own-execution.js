@@ -39,7 +39,23 @@
       return completion&&observedCompletion(attempts.get(id),context,completion)?{...context,completion}:context;
     })};
   }
-  function create({storage,core,receipts,now=Date.now,noKnownLegacyOwnUnresolved}){
+  // A market result can label a proved fill. It cannot prove the fill or change its accounting.
+  function settlementIndex(rows,at){
+    const index=new Map();
+    for(const row of rows){
+      if(!text(row?.roundKey))continue;
+      const prior=index.get(row.roundKey),observed=Date.parse(row.observedAt);
+      if(!exact(row,'roundKey sourceUrl window threshold condition winner observedAt')||!exact(row.window,'start end')
+        ||!['YES','NO'].includes(row.winner)||!integer(observed)||new Date(observed).toISOString()!==row.observedAt
+        ||observed>at||observed<Date.parse(row.window.end)
+        ||prior===null||prior&&(['sourceUrl','threshold','condition','winner'].some(key=>row[key]!==prior[key])
+          ||prior.window.start!==row.window.start||prior.window.end!==row.window.end)){
+        index.set(row.roundKey,null);
+      }else index.set(row.roundKey,row);
+    }
+    return index;
+  }
+  function create({storage,core,receipts,now=Date.now,noKnownLegacyOwnUnresolved,settlements=()=>[]}){
     if(!storage||typeof storage.read!=='function'||typeof storage.write!=='function'||!core||!receipts||typeof noKnownLegacyOwnUnresolved!=='function')fail('execution_dependencies_required');
     let queue=Promise.resolve(),epoch=0,outcomeGeneration=0,held=null,loaded=false;const permits=new WeakMap(),decoders=new Map();
     // Only the exact claimed permit can supply the last Auto receipt. History
@@ -108,6 +124,44 @@
       }catch{held='own_ledger_unavailable';fail(held);}
     }
     const scope=(value,market,mode=market?.mode)=>market?{market,mode,contexts:value.contexts}:undefined;
+    // Cache the immutable About parse only. Receipts and late or conflicting results are checked on every read.
+    const verifiedTerms=new Map();
+    function matchesSettlement(a,window,result){
+      if(!result||result.sourceUrl!==a.sourceUrl||result.window.start!==window.start||result.window.end!==window.end)return false;
+      let terms=verifiedTerms.get(a.roundKey);
+      if(!terms||terms.fingerprint!==a.contractFingerprint||terms.sourceUrl!==a.sourceUrl
+        ||terms.start!==window.start||terms.end!==window.end){
+        if(!core.verifiedHistoricalAttempt(a,{start:Date.parse(window.start),end:Date.parse(window.end),window}))return false;
+        const contract=JSON.parse(a.contractFingerprint);
+        terms={fingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,start:window.start,end:window.end,
+          threshold:contract.threshold,condition:contract.terms.condition};
+        verifiedTerms.set(a.roundKey,terms);
+      }
+      return result.threshold===terms.threshold&&result.condition===terms.condition;
+    }
+    function tradeHistory(attempts,contexts){
+      let results;
+      try{
+        const rows=settlements();
+        if(Array.isArray(rows))results=settlementIndex(rows,now());
+      }catch{results=null;}
+      const outcomes=[];
+      let awaiting=0;
+      for(const a of attempts){
+        if(uncertain.has(a.state)||pending.has(a.state)){awaiting++;continue;}
+        if(!a.filledQuantity)continue;
+        const context=contexts.get(a.attemptId);
+        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {status:'unavailable'};
+        const result=results?.get(a.roundKey);
+        if(!a.brokerOrderId||context.receipt?.status!==a.state||!matchesSettlement(a,context.marketWindow,result)){
+          awaiting++;continue;
+        }
+        outcomes.push({at:a.createdAt,won:a.side===result.winner});
+      }
+      const recent=outcomes.sort((a,b)=>a.at-b.at).slice(-100),settled=recent.length;
+      const wins=recent.filter(row=>row.won).length,actualRate=settled?wins/settled:null;
+      return {wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null};
+    }
     // A filled row without an order reference can corroborate ticket terms, but
     // cannot mint a receipt. Keep it outside both the journal and spending math.
     function historyIndex(value){
@@ -222,6 +276,7 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
+        evHistory:tradeHistory(all,contextById),
         ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),

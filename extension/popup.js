@@ -90,7 +90,7 @@ if (globalThis.chrome?.storage) {
   let manualStatus={kind:'IDLE'};
   let receiptBookReadAt=null;
   let lastOwnPoolBudget=null,ownPoolSaveResult='',shownOwnPoolCap=null,unverifiedBudgetCap=null;
-  let workingBudgetBook=null,budgetReadGeneration=0,budgetReadPending=false,budgetRetryAt=Infinity;
+  let workingBudgetBook=null,budgetReadGeneration=0,budgetReadPending=false,budgetRetryAt=Infinity,budgetBookReadAt=null;
   function verifiedBudget(budget){
     return budget?.kind==='user-declared'&&budget.declaredCapCents>0
       &&[budget.declaredCapCents,budget.reservedCents,budget.debitedCents,budget.availableDeclaredCents].every(cents=>Number.isSafeInteger(cents)&&cents>=0)
@@ -105,6 +105,7 @@ if (globalThis.chrome?.storage) {
     }
     if(book?.budget&&!verifiedBudget(book.budget))book={scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
     workingBudgetBook=book;
+    budgetBookReadAt=Date.now();
     if(book?.budget?.kind==='user-declared')lastOwnPoolBudget={budget:book.budget,ledgerId:book.ledgerId,revision:book.revision};
     budgetRetryAt=!book||book.reason==='own_ledger_unavailable'?Date.now()+5000:Infinity;
     if(unverifiedBudgetCap!==null&&book?.budget?.kind==='user-declared'){
@@ -451,6 +452,8 @@ if (globalThis.chrome?.storage) {
     :reason==='model_action_unverified'&&!providerStatus?.lastForecast
       ?providerStatus?.lastError?.code==='provider_timeout'?'Jev timed out. Waiting for a fresh forecast':'Waiting for a current Jev forecast'
     :reason==='current_market_unverified'?'Verifying the current market. Waiting for a fresh paired reading'
+    :reason==='entry_history_unverified'?'Waiting for verified trade results to calculate entry EV'
+    :reason==='entry_history_changed'?'Trade results changed. Waiting for a new entry estimate'
     :reason==='fresh_entry_evidence_required'?'Waiting for a fresh matching ticket and order check'
     :reason==='current_entry_already_attempted'?'An entry was observed in this market. Another buy is blocked'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
@@ -497,7 +500,7 @@ if (globalThis.chrome?.storage) {
     let o=null;try{if(state.observation)o=PublicRecords.sanitizeObservation(state.observation);}catch{}
     if(workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only'){
       return Proposals.ratings({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
-        running:ratingsRun(o)&&currentMarketReady()&&currentObservationBound(o),threshold:actionThreshold(),orderSizing:state.orderSizing,
+        running:ratingsRun(o)&&currentMarketReady()&&currentObservationBound(o),threshold:actionThreshold(),orderSizing:state.orderSizing,executionBook,
         sessionDeadline:providerStatus?.analysisSession?.deadline,settlementFeeCents:providerStatus?.settings?.decisionCosts?.settlementFeeCents},Date.now());
     }
     const model=Proposals.build({forecast:providerStatus?.lastForecast,observation:o,spot:PublicRecords.sanitizeSpot(state.spot),
@@ -651,6 +654,7 @@ if (globalThis.chrome?.storage) {
 
   }
   const autoEntryReasons=new Set(['proposal_unavailable','automatic_action_not_allowed','contract_changed','quote_state_unverified',
+    'entry_history_unverified','entry_history_changed',
     'strength_below_entry_threshold','no_eligible_opportunity','entry_already_attempted','current_entry_already_attempted','entry_limit_reached','retry_cooldown',
     'spending_limit_reached','private_identity_unverified','position_needs_verification','own_submission_unresolved',
     'execution_uncertain','own_ledger_unavailable','declared_pool_required','own_order_pending','own_run_unavailable',
@@ -886,7 +890,26 @@ if (globalThis.chrome?.storage) {
     }
   }
 
+  function renderTradeHistory(){
+    if(!byId('tradeHistory'))return;
+    const book=workingBudgetBook,at=book?.validatedAt,now=Date.now();
+    const verified=book?.schema==='app-owned-entry/v1'&&book.scope==='app-owned-entry'&&book.authority==='projection-only'
+      &&Number.isSafeInteger(at)&&at>0&&at<=budgetBookReadAt&&budgetBookReadAt<=now;
+    const stale=verified&&now-at>=60000;
+    const history=verified&&!stale?globalThis.AutoPolicy?.validateEvHistory?.(book.evHistory):null;
+    const rate=value=>Number.isFinite(value)?Number((value*100).toFixed(1))+'%':'—';
+    setText('actualWinRate',rate(history?.actualRate));
+    setText('evWinRate',rate(history?.evRate));
+    setText('tradeOutcomes',history
+      ?`${history.wins} ${history.wins===1?'win':'wins'} · ${history.losses} ${history.losses===1?'loss':'losses'}`
+      :stale?'History needs refreshing':'History unavailable');
+    setText('tradeSample',history
+      ?`${history.settled} settled · ${history.pending} awaiting verification (excluded).${history.settled?'':' No historical rate yet.'}`
+      :'Waiting for a verified trade history read.');
+  }
+
   function renderWorkingBudget(){
+    renderTradeHistory();
     const livePool=workingBudgetBook?.budget,pool=livePool||lastOwnPoolBudget?.budget;
     const receiptNotice=heldReceiptNotice(executionBook);
     setText('heldReceiptStatus',receiptNotice);
@@ -944,7 +967,7 @@ if (globalThis.chrome?.storage) {
     const rec = valid&&!ratings ? providerStatus.recommendation : null;
     const proposedSide=rec?.side || rec?.action?.split(' ')[1];
     const researchEntryOpen=(!entryChange||entryChange.confirmed)&&PublicRecords.researchEntryAllowed(entryStatus,observation?.roundKey,{running:!!valid,now:Date.now()});
-    const entryProposal=valid?Object.values(actionProposals()?.sides||{}).flat().filter(p=>p.action==='BUY'&&p.eligible)
+    const entryProposal=valid?Object.values(actionProposals()?.sides||{}).flat().filter(p=>p.action==='BUY'&&p.eligible&&Number.isFinite(p.limits?.recommendedCents))
       .sort((a,b)=>b.entryTradingNetCents/b.quantity-a.entryTradingNetCents/a.quantity)[0]:null;
     const entryCandidate=entryProposal?.side||(!globalThis.Proposals&&rec?.action?.startsWith('BUY ')&&researchEntryOpen&&liveQuotes[proposedSide]?.askStatus==='fresh'?proposedSide:null);
     const estimate = globalThis.Estimates?.buildEstimate(issued) || null;
@@ -1019,14 +1042,17 @@ if (globalThis.chrome?.storage) {
     const comparable=['YES','NO'].filter(value=>Number.isFinite(displayEstimate?.targets?.[value]?.scenarioNetEdgeCents));
     const best=comparable.length===2 ? displayEstimate.targets.YES.scenarioNetEdgeCents===displayEstimate.targets.NO.scenarioNetEdgeCents ? 'Equal' : displayEstimate.targets.YES.scenarioNetEdgeCents>displayEstimate.targets.NO.scenarioNetEdgeCents?'YES':'NO' : null;
     setText('comparisonStatus',best?`${best==='Equal'?'Equal original scenario value':`${best} has better estimated original scenario value`}. YES ${cents(displayEstimate.targets.YES.scenarioNetEdgeCents)}, NO ${cents(displayEstimate.targets.NO.scenarioNetEdgeCents)}. Observed or labeled implied asks; hypothetical opening fee. This comparison is not an eligible BUY or fill guarantee.`:'Both original scenario values unavailable.');
-    setText('proposalLimit',entryCandidate?cents(entryProposal?entryProposal.limits?.recommendedCents:estimate?.targets?.[entryCandidate]?.preferredCents):'—');
+    const candidateLimit=cents(entryProposal?entryProposal.limits.recommendedCents:estimate?.targets?.[entryCandidate]?.preferredCents);
+    setText('proposalLimit',candidateLimit);
     setText('strengthNumber','Unrated');
     const displayStates = issued ? states : ['historical only; not actionable',
       ...(displayEstimate?.roundKey!==observation?.roundKey?['previous round']:[]),
       ...(Date.now()>=Date.parse(displayEstimate?.expiresAt)?['expired']:[])];
     setText('estimateState', displayEstimate ? `Last estimate · ${displayStates.length?displayStates.join(' · '):'current inputs match'} · forecast strength ${displayEstimate.strength}/10 · ${displayEstimate.inputAsOf} · expires ${displayEstimate.expiresAt}` : 'No original estimate available');
     setText('estimateQuote', displayEstimate ? `${displaySide} ${displayTarget?.quoteKind || 'unknown'} original quote ${displayTarget?.observedAt || 'time unknown'}: bid ${cents(displayTarget?.quoteBidCents)}, ask ${cents(displayTarget?.quoteAskCents)}; ${displayTarget?.freshAtInput===false?'stale/conflicting at forecast input; offers unavailable.':`scenario net at that ask ${cents(displayTarget?.scenarioNetEdgeCents)}.`}` : 'Original quote unavailable');
-    setText('proposalStatus', estimate ? `${side} preferred target from the original estimate. ${rec?.action?.startsWith('BUY') && rec.side===side && !states.length?'Current entry candidate; all gates still apply.':'WAIT / historical analysis only; not an eligible current entry.'}` : 'No eligible current proposal.');
+    setText('proposalStatus',entryProposal?`${entryProposal.side} · Current entry candidate at ${candidateLimit}. All gates still apply.`
+      :entryCandidate?`${entryCandidate} preferred target from the original estimate. Research only.`
+      :estimate?'WAIT · historical analysis only. No eligible current entry.':'No eligible current proposal.');
     setText('jevControlStatus', jevControlError || (!currentProvider&&companionStartupMessage()) || providerFailure?.detail || (contextWaiting ? 'Jev is waiting for usable input. New predictions resume when a valid context is available.' : providerStatus?.running ? 'Jev is running; observations and current-data checks still apply.' : 'Jev is paused or disconnected.'));
     setText('observerControlStatus',state.enabled!==true
       ? !pendingJevAction && !stopUnconfirmed && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
@@ -1432,6 +1458,8 @@ if (globalThis.chrome?.storage) {
     declared_pool_required:'Set the app working budget in Settings.',own_ledger_unavailable:'App order history needs repair; re-enrollment cannot clear existing commitments.',
     own_fees_unknown:'Actual fees for an app order are unconfirmed. Reconcile that order before starting.',
     own_quarter_identity_changed:'The contract identity changed within this 15-minute market. Waiting for matching ticket evidence.',
+    entry_history_unverified:'Waiting for verified trade results to calculate entry EV.',
+    entry_history_changed:'Trade results changed. Waiting for a new entry estimate.',
     own_contract_conflict:'App order history conflicts with the current contract. Reconcile the market identity.',own_opposite_positions:'The app has opposing positions in this market. Reconcile them before starting.',
     declared_cap_exceeded:'Existing app commitments exceed the declared working budget.',run_cap_exceeded:'Existing app commitments exceed the run spend limit.',
     private_state_unverified:'Matching account position and orders are unverified.',private_state_unknown:'Matching account position and orders are unknown.',
@@ -2094,7 +2122,16 @@ if (globalThis.chrome?.storage) {
       budgetRetryAt=0;
     }
   });
-  setInterval(()=>{ render(); if(document.visibilityState==='visible'&&Date.now()>=budgetRetryAt)void refreshOwnPool(true); void refreshWorkflow(); void refreshShadow(); if(isSettings)void refreshCompanion();else void visiblePanelTick(); void publishManualUi(); }, 1000);
+  setInterval(()=>{
+    render();
+    // Settlement can arrive while stopped. Refresh the display without replacing the current ticket book.
+    const historyDue=byId('tradeHistory')&&!byId('overview').hidden&&workingBudgetStopped()
+      &&budgetBookReadAt!==null&&Date.now()-budgetBookReadAt>=30000;
+    if(document.visibilityState==='visible'&&(Date.now()>=budgetRetryAt||historyDue))void refreshOwnPool(true);
+    void refreshWorkflow();void refreshShadow();
+    if(isSettings)void refreshCompanion();else void visiblePanelTick();
+    void publishManualUi();
+  },1000);
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});
   void refreshCompanion();
   void refreshWorkflow();

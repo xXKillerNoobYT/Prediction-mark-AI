@@ -311,6 +311,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       return reply(200,{version:1,instanceId:bootstrapInstanceId,pid:process.pid,sourceHash:BOOTSTRAP_SOURCE_HASH,buildVersion:BUILD_VERSION,ready:true,
         provider:Object.fromEntries(['running','requestInFlight','analysisResumePending','forecastRefreshPending'].map(key=>[key,typeof value[key]==='boolean'?value[key]:null]))});
     }
+    if(req.method==='GET'&&req.url==='/settlement-history'&&(!req.headers.origin||req.headers.origin===origin)){
+      // Public contract resolutions only. The extension alone can join these to a private fill.
+      let rows;
+      try{if(!shadowError)rows=shadow.settlementHistory?.(now());}catch{rows=null;}
+      return Array.isArray(rows)?reply(200,{version:1,rows}):reply(503,{error:'settlement_history_unavailable'});
+    }
     if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
       &&(!req.headers.origin||req.headers.origin===origin)){
       try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,

@@ -26,7 +26,7 @@ function virtualResearchServer(changedFile=null,researchOverride=null){
   return {...context.module.exports,reads};
 }
 
-async function fixture(t,{fail=false,readSettlement=null,now=Date.now}={}){
+async function fixture(t,{fail=false,readSettlement=null,now=Date.now,settlementHistory}={}){
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'shadow-integration-'));
   const extensionId='c'.repeat(32),origin='chrome-extension://'+extensionId;
   const observed=[],calls={provider:0,settlement:0,ledgerClosed:0,readerClosed:0};
@@ -36,7 +36,7 @@ async function fixture(t,{fail=false,readSettlement=null,now=Date.now}={}){
     settlementReaderFactory:()=>({read:async identity=>{calls.settlement++;if(readSettlement)return readSettlement(identity);throw Error('unexpected settlement request');},close(){calls.readerClosed++;}}),
     shadowLedgerFactory:({filePath})=>{
       assert.equal(filePath,path.join(directory,'public.jsonl.shadow.jsonl'));
-      return {observe(input){if(fail)throw Error('private-error-canary');observed.push(input);},
+      return {settlementHistory,observe(input){if(fail)throw Error('private-error-canary');observed.push(input);},
         status:()=>summary,export:()=>({...summary,records:[]}),resolvePending:async()=>summary,close(){calls.ledgerClosed++;}};
     }});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -52,6 +52,20 @@ async function fixture(t,{fail=false,readSettlement=null,now=Date.now}={}){
   return {get,post,observed,calls};
 }
 
+test('read-only settlement history is origin restricted, distinct from research and never activates the provider',async t=>{
+  const route='/settlement-history',rows=[{winner:'YES'}];
+  const f=await fixture(t,{settlementHistory:()=>rows});
+  const response=await f.get(route);
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{version:1,rows});
+  assert.notEqual((await f.get(route,'https://example.com')).status,200);
+  assert.notEqual((await f.post(route,{})).status,200);
+  assert.equal(f.calls.provider+f.calls.settlement,0);
+  const missing=await fixture(t);
+  assert.equal((await missing.get(route)).status,503);
+  const broken=await fixture(t,{settlementHistory:()=>{throw Error('test read failure');}});
+  assert.equal((await broken.get(route)).status,503);
+});
 test('terminal proof bridge accepts only the original public identity and returns no account or trading mutations',async t=>{
   const now=Date.parse('2026-11-14T23:45:10Z'),start='2026-11-14T23:30:00.000Z',end='2026-11-14T23:45:00.000Z';
   const condition="If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.";

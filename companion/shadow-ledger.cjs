@@ -2,6 +2,7 @@
 const fs=require('node:fs'),path=require('node:path'),{createHash}=require('node:crypto');
 const {isDeepStrictEqual}=require('node:util');
 const Public=require('../extension/public-records.js');
+const Market=require('../extension/market.js');
 const Auto=require('../extension/auto-policy.js');
 const {sanitizeIdentity,identityFromObservation}=require('./public-settlement.cjs');
 const {cleanResearchRecord}=require('./research-store.cjs');
@@ -120,6 +121,13 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
   if(typeof filePath!=='string'||!filePath.endsWith('.shadow.jsonl'))throw Error('shadow file path required');
   let cohort=null,error=null,closed=false,pending=null,lastClock=null;
   const rounds=new Map(),seen=new Set(),researchPlans=new Map(),researchStudies=new Map(),researchReferences=new Map();
+  // A hundred filled orders can span many more than 128 market windows.
+  // Rebuild the public facts from validated records before simulated rounds age out.
+  const results=new Map();
+  function settlementHistory(at=now()){
+    if(error||closed||!Number.isFinite(at))return null;
+    return [...results.values()].filter(row=>Date.parse(row.observedAt)<=at).map(clone);
+  }
   function retain(){while(rounds.size>MAX_ROUNDS)rounds.delete(rounds.keys().next().value);}
   function cleanCoverageRecord(value){
     const old=rounds.get(value?.id),at=iso(value?.at);
@@ -146,6 +154,15 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
       const old=rounds.get(value.id);
       if(value.revision!==(old?.revision||0)+1||old&&(old.cohortId!==value.cohortId
         ||JSON.stringify(old.policy)!==JSON.stringify(value.policy)||old.identity&&value.identity?.fingerprint!==old.identity.fingerprint))throw Error('shadow revision conflict');
+      if(value.settlement){
+        const {window,sourceUrl,threshold,condition}=value.identity;
+        const roundKey=Market.roundKey(window,threshold,sourceUrl);
+        const {winner,observedAt}=value.settlement;
+        if(roundKey&&value.start===window.start&&value.end===window.end){
+          // Keep contradictions visible to the join. Never choose the last result by arrival time.
+          results.set(JSON.stringify([roundKey,condition,winner]),{roundKey,sourceUrl,window,threshold,condition,winner,observedAt});
+        }
+      }
       rounds.set(value.id,value);retain();
     }
     lastClock=Math.max(lastClock??-Infinity,Date.parse(value.at||value.startedAt||value.recordedAt||value.createdAt));
@@ -308,7 +325,7 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     if(type==='research_plan'&&researchReferences.has(clean.forecastReference)&&researchReferences.get(clean.forecastReference)!==clean.id)return false;
     if(old)return isDeepStrictEqual(old,clean);return persist(type,clean);
   }
-  return {observe,status,research,recordResearch,export(at=now()){return {...status(at),history:[...rounds.values()].map(r=>({...clone(r),...economics(r,at)})),research:research(at)};},resolvePending,
+  return {observe,status,research,recordResearch,settlementHistory,export(at=now()){return {...status(at),history:[...rounds.values()].map(r=>({...clone(r),...economics(r,at)})),research:research(at)};},resolvePending,
     close(){closed=true;settlementReader?.close?.();}};
 }
 module.exports={createShadowLedger,roundEconomics:economics};
