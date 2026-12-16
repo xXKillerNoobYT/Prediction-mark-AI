@@ -429,7 +429,7 @@ async function prepareOwnedWorkflow(attempt,valid){
 }
 async function ownPrivateResponse(value,record){
   const {preClickRefusal,...payload}=value||{};
-  let result=payload,book,reviewChangedBeforeClick=false;
+  let result=payload,book,verifiedRefusal=false;
   if(record.ownReadTargets){
     const b=result.snapshot?.binding,rows=Array.isArray(result.ownedReads)?result.ownedReads:[];
     const matched=b?.tabId===record.tabId&&b.collectorCommandId===record.collectorCommandId
@@ -456,7 +456,8 @@ async function ownPrivateResponse(value,record){
     const native=result.order?.nativeOutcome,review=record.ownReview,permit=record.ownPermit;
     const currentBinding={documentId:permit.binding.documentId,collectorCommandId:permit.binding.collectorCommandId,generation:permit.binding.generation};
     const receivedAt=Date.now(),binding=result.snapshot?.binding;
-    reviewChangedBeforeClick=!!preClickRefusal&&native===undefined&&result.order?.kind==='PAUSED'&&result.order.reason==='review_changed'
+    verifiedRefusal=!!preClickRefusal&&native===undefined&&result.order?.kind==='PAUSED'
+      &&(result.order.reason==='review_changed'||result.order.reason==='current_entry_already_attempted'&&OrderSizing.currentEntrySeen(result.snapshot))
       &&record.event==='COMMIT'&&record.dispatched===true&&!record.terminal
       &&preClickRefusal.attemptId===permit.attemptId&&preClickRefusal.submitRequestId===permit.submitRequestId
       &&preClickRefusal.reviewId===permit.reviewId&&preClickRefusal.generation===currentBinding.generation
@@ -467,7 +468,7 @@ async function ownPrivateResponse(value,record){
     if(native?.clicked===false&&Number.isFinite(native.observedAt)&&Number.isFinite(native.receivedAt))outcome={kind:'no-click',permit,
       proof:{kind:'affirmed-no-click',clicked:false,dispatched:record.dispatched===true,accountScope:record.ownPool,
         contractFingerprint:review.binding.contractFingerprint,reviewFingerprint:review.fingerprint,observedAt:native.observedAt,receivedAt:native.receivedAt}};
-    if(reviewChangedBeforeClick)outcome={kind:'no-click',permit,
+    if(verifiedRefusal)outcome={kind:'no-click',permit,
       proof:{kind:'affirmed-no-click',clicked:false,dispatched:true,accountScope:record.ownPool,
         contractFingerprint:review.binding.contractFingerprint,reviewFingerprint:review.fingerprint,observedAt:preClickRefusal.observedAt,receivedAt}};
     const r=native?.receipt;
@@ -497,8 +498,8 @@ async function ownPrivateResponse(value,record){
     const matched=record.ownPermit||review?items.filter(item=>item.id===orderId):items;
     if(matched.length===1&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(matched[0].status))
       result={...result,order:{kind:matched[0].status,reason:null,review:record.ownReview||result.order?.review,result:matched[0],scope:'app-owned-entry'}};
-    else if(record.ownPermit&&book.state==='ready'&&(reviewChangedBeforeClick||value?.order?.nativeOutcome?.clicked===false))
-      result={...result,order:{kind:'PAUSED',reason:reviewChangedBeforeClick?'review_changed':'submission_not_started',
+    else if(record.ownPermit&&book.state==='ready'&&(verifiedRefusal||value?.order?.nativeOutcome?.clicked===false))
+      result={...result,order:{kind:'PAUSED',reason:verifiedRefusal?result.order.reason:'submission_not_started',
         review:record.ownReview,noClickConfirmed:true,scope:'app-owned-entry'}};
     else if(book.state==='ready'&&target&&target.roundKey!==book.currentRound?.roundKey
       &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state))
@@ -1088,7 +1089,14 @@ function privateBlockers(key){
 }
 function safeToArchive(item){return knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)
   &&(item.position?.state==='none'||heldCanSettle(item)&&!!item.terminalContractProof);}
-function retainPrivateReply(value,commandId,observation){
+// Independent of the bounded private history, including its overflow slot.
+let observedEntryMarker=null;
+function sameMarketEntry(prior,stored,observation){
+  if(!observation||(!prior?.entryObservedFor&&!stored&&!observedEntryMarker))return false;
+  const identity=PublicRecords.contractFingerprint(observation);
+  return prior?.entryObservedFor===identity||stored===identity||observedEntryMarker===identity;
+}
+function retainPrivateReply(value,commandId,observation,stored){
   const snapshot=value?.snapshot,key=snapshot?.binding?.roundKey;
   if(!key)return value;
   const previous=privateRounds.get(key)||(privateOverflow?.roundKey===key?privateOverflow:null);
@@ -1107,6 +1115,18 @@ function retainPrivateReply(value,commandId,observation){
   const identity=globalThis.PublicSettlementProof?.captureIdentity(observation,snapshot.binding,Date.now());
   const signature=JSON.stringify([snapshot.binding,value.order||previous?.order,snapshot.position,snapshot.orders]);
   const item=previous||{roundKey:key,version:0,proofNextAt:0};
+  // A missing section on a later read (including a replacement document)
+  // cannot undo a positive match. Retain only the public contract fingerprint.
+  const at=Date.now(),age=at-Date.parse(snapshot.observedAt);
+  // Broker evidence is independent of enrollment and of other app-ledger holds.
+  if(observation?.roundKey===key&&observation.sourceUrl===snapshot.binding.sourceUrl
+    &&Date.parse(observation.window?.start)<=at&&at<Date.parse(observation.window?.end)&&age>=0&&age<5000
+    &&PublicRecords.contractFingerprint(observation)===snapshot.binding.contractFingerprint
+    &&(stored===snapshot.binding.contractFingerprint||observedEntryMarker===snapshot.binding.contractFingerprint
+      ||OrderSizing.currentEntrySeen(snapshot))){
+    observedEntryMarker=snapshot.binding.contractFingerprint;
+    item.entryObservedFor=observedEntryMarker;
+  }
   if(item.signature!==signature){item.version++;item.signature=signature;}
   Object.assign(item,{documentId:snapshot.binding.documentId,contractFingerprint:snapshot.binding.contractFingerprint,order:value.order||previous?.order,orders:snapshot.orders,
     position:snapshot.position,commandId,observedAt:snapshot.observedAt,orderIds:unresolvedOrder(previous?.order)?previous.orderIds:(snapshot.orders?.items||[]).map(order=>order.id).filter(Boolean)});
@@ -1121,7 +1141,8 @@ function retainPrivateReply(value,commandId,observation){
   if(privateRounds.has(key)||privateRounds.size<11){privateRounds.set(key,item);if(privateOverflow===item)privateOverflow=null;}
   else if(!privateOverflow||privateOverflow===item)privateOverflow=item;
   privateCapacityBlocked=!!privateOverflow;
-  return {...value,snapshot:{...snapshot,previousRounds:privateBlockers(key)}};
+  return {...value,snapshot:{...snapshot,previousRounds:privateBlockers(key),
+    ...(item.entryObservedFor&&item.entryObservedFor===snapshot.binding.contractFingerprint?{entryObservedFor:item.entryObservedFor}:{})}};
 }
 function queueSettlementProof(context,state){
   if(settlementFlight||!globalThis.PublicSettlementProof||!['armed','submitting'].includes(autoSession?.status().state))return;
@@ -1845,7 +1866,8 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         checkManualRouting();
         if(ratingsHold()||ratingsGeneration!==fenceGeneration)return ratingsLocked();
       }
-      const state=await chrome.storage.local.get(['eventTabId','enabled','observation','orderSizing','collectorCommandId']);
+      const state=await chrome.storage.local.get(['eventTabId','enabled','observation','orderSizing','collectorCommandId','observedEntryMarket']);
+      record.observedEntryMarket=state.observedEntryMarket;
       if(pausing&&record.terminal)return;
       if(readObsolete())return readUnavailable();
       checkManualRouting();
@@ -1867,6 +1889,8 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
           await workflow?.refresh();
           const failure=workflow?.check(message.proposal);if(failure)return {order:{kind:'PAUSED',reason:failure},status:{kind:'PAUSED',reason:failure}};
           if(message.proposal?.action==='BUY'&&ownExecution&&message.proposal.eligibilityScope!=='app-owned-entry')return {order:{kind:'PAUSED',reason:'app_entry_scope_required'}};
+          if(message.proposal?.action==='BUY'&&sameMarketEntry(prior,record.observedEntryMarket,publicState.observation))
+            return {order:{kind:'PAUSED',reason:'current_entry_already_attempted'}};
         }
       }
       pauseStage='tab_lookup';
@@ -1881,6 +1905,8 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         const publicState=await chrome.storage.local.get('observation'),prior=privateRounds.get(publicState.observation?.roundKey);
         checkManualRouting();
         if(prior?.order?.kind!=='REVIEW_READY'||prior.order.review?.id!==message.reviewId)return {order:unresolvedOrder(prior?.order)?prior.order:{kind:'PAUSED',reason:'review_not_current'}};
+        if(prior.order.review.action==='BUY'&&sameMarketEntry(prior,record.observedEntryMarket,publicState.observation))
+          return {order:{kind:'PAUSED',reason:'current_entry_already_attempted',noClickConfirmed:true}};
         if(entryAction(prior.order.review)){
           record.expiresAt=Math.min(record.expiresAt,entryExpiry(publicState.observation?.window?.end),entryExpiry(workflow?.status().deadline));
           checkManualRouting();
@@ -1976,7 +2002,16 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         return publish(record.ownPermit?await ownPrivateResponse(stopped,record):stopped);}
       const owned=ownExecution&&!pausing?await ownPrivateResponse(value,record):value;
       if(readObsolete())return publish(obsoleteRead());
-      const retained=retainPrivateReply(owned,record.commandId,record.originalObservation);
+      const retained=retainPrivateReply(owned,record.commandId,record.originalObservation,record.observedEntryMarket);
+      // A single public contract identity survives worker or sidebar restarts.
+      // It cannot prove a receipt or match a later quarter. Retry a failed write
+      // on the next read while retaining the in-memory duplicate guard.
+      const marker=observedEntryMarker;
+      if(marker&&marker!==record.observedEntryMarket&&retained?.snapshot?.binding?.contractFingerprint===marker
+        &&Date.now()<Date.parse(record.originalObservation.window?.end)){
+        try{await chrome.storage.local.set({observedEntryMarket:marker});}catch{}
+        if(readObsolete())return publish(obsoleteRead());
+      }
       if(message.event==='PREPARE'&&record.entry&&record.dispatched&&retained?.order?.kind==='REVIEW_READY'){
         const prior=privateRounds.get(retained.snapshot?.binding?.roundKey);
         if(prior?.commandId===record.commandId&&prior.order.review?.id===retained.order.review.id)prior.entryAuthority={reviewId:retained.order.review.id,stamp:record.entryAuthority};

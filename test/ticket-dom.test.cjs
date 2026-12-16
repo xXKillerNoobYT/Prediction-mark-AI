@@ -77,6 +77,43 @@ for(const mode of ['BUY','CLOSE','CLOSE_WRONG_TARGET','CLOSE_UNKNOWN_TARGET','CL
 });
 
 
+test('event History blocks a second initial buy without turning a summary into a position or receipt',{skip:!chromium},async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const page=await browser.newPage();await page.route('**/*',route=>route.abort());
+    await page.setContent(fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8'));
+    for(const file of ['market.js','public-records.js','order-sizing.js','ticket.js'])
+      await page.addScriptTag({content:fs.readFileSync(path.join(__dirname,'../extension',file),'utf8')});
+    const checks=await page.evaluate(()=>{
+      const time=Date.parse('2026-11-14T23:34:00Z'),title=document.querySelector('h1').textContent;
+      const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
+      const observation=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:new Date(time).toISOString(),pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:32,ask:33}]});
+      const location={origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'};
+      const env={enabled:true,observation,collectorCommandId:1},host=document.createElement('div');document.body.append(host);
+      const placed='<button><h3>$100.00 or above Limit Buy</h3><div>Yes · 2s</div><div>Placed</div></button>';
+      const debit=placed.replace('Yes','No').replace('Placed','-$0.18</div><div>1 contract @16¢');
+      const rows={placed,debit,wrongTarget:placed.replace('$100','$99'),wrongCondition:placed.replace('above','below'),
+        stale:debit.replace('2s','5m'),rejected:placed.replace('Placed','Rejected'),noStatus:placed.replace('Placed',''),
+        invalidCost:debit.replace('0.18','0.00'),hidden:placed.replace('<button>','<button hidden>'),
+        unrelated:'<h2>About</h2>'+placed,wrongLink:'<a href="/events/old">'+placed+'</a>',
+        unbounded:placed.replaceAll('button','div'),badContract:placed};
+      const results={};
+      for(const [label,row] of Object.entries(rows)){
+        host.innerHTML='<h2>History</h2>'+row;
+        if(label==='badContract')location.pathname='/events/previous';
+        const adapter=Ticket.create({document,location,documentId:'synthetic',readPublic:()=>env,now:()=>time});
+        const snap=adapter.readAccount(1);
+        results[label]=[OrderSizing.currentEntrySeen(snap),snap.position.state,snap.orders.items?.length??0];
+        host.replaceChildren();
+        if(OrderSizing.currentEntrySeen(adapter.readAccount(1))!==results[label][0])throw Error('transient History gap: '+label);
+      }
+      return results;
+    });
+    for(const [label,actual] of Object.entries(checks))
+      assert.deepEqual(actual,[['placed','debit'].includes(label),label==='badContract'?'unknown':'none',0],label);
+  }finally{await browser.close();}
+});
+
 for(const shape of ['div-heading','generic-row','wrong-target','multiple-rows','hidden-row','history-only','other-round'])test(`bounded private position parser ${shape}`,{skip:!chromium},async()=>{
   const browser=await chromium.launch({headless:true});
   try{
@@ -92,7 +129,10 @@ for(const shape of ['div-heading','generic-row','wrong-target','multiple-rows','
       document.querySelector('#positions').outerHTML=`<div>${heading}${shape==='history-only'?'':row}${shape==='multiple-rows'?row:''}</div><h2>History</h2>${row}`;
       const env={enabled:true,observation,collectorCommandId:1};
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'synthetic',readPublic:()=>env,now:()=>time});
-      return adapter.readAccount(1).position;
+      const position=adapter.readAccount(1).position;
+      document.querySelectorAll('.private-row').forEach(row=>row.remove());
+      if(OrderSizing.currentEntrySeen(adapter.readAccount(1))!==(position.state==='held'))throw Error('position guard lost or incorrectly inferred');
+      return position;
     },shape);
     if(['div-heading','generic-row'].includes(shape)){assert.equal(result.state,'held');assert.equal(result.side,'YES');assert.equal(result.quantity,3);assert.equal(result.availableCloseQuantity,null);}
     else assert.equal(result.state,'unknown');

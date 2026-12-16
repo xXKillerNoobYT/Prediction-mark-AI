@@ -5,7 +5,8 @@ const {create}=require('../extension/auto-session.js'),Live=require('../extensio
 const START=Date.parse('2026-11-14T23:30:00Z'),Q=900000,iso=t=>new Date(t).toISOString();
 const orders=()=>({state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0});
 function market(index){
-  const times=['6:30','6:45','7:00','7:15','7:30','7:45','8:00'],begin=times[index],end=times[index+1],title='BTC 15 min · '+begin+'–'+end+' PM EST';
+  const times=['6:30','6:45','7:00','7:15','7:30','7:45','8:00','8:15','8:30','8:45','9:00','9:15'];
+  const begin=times[index],end=times[index+1],title='BTC 15 min · '+begin+'–'+end+' PM EST';
   const target=(100+index)+'.00',url='https://robinhood.com/events/synthetic-auto-'+index;
   const terms=M.parseAbout("Will the price of Bitcoin be at or above the $"+target+" target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before "+end+" PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before "+begin+" PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
   assert.equal(Date.parse(terms.window.start),START+index*Q);return {url,terms,title,target};
@@ -68,9 +69,9 @@ function fixture(threshold,entries,rounds){
   return {engine,dispatches,pauses,prepares,ledger,done:()=>done,forecastChecks:()=>forecastChecks,
     set(now){if(Math.floor((now-START)/Q)!==cycle())order={kind:'IDLE'};t=now;}};
 }
-for(const [threshold,entries,rounds] of [[9,true,3],[10,true,3],[10,false,3],[7,true,5],[7,false,5]])
-test((rounds===3?'three':'five')+' complete Auto quarters at EV '+threshold+' '+(entries?'enter once per contract':'roll over with no entries'),async()=>{
-  const f=fixture(threshold,entries,rounds),limits={maxSpendCents:300,maxContracts:5,maxOrders:5,maxContractsPerCycle:1,maxPriceCents:70,minRating:threshold,roundLimit:rounds,runningCostCentsPerOrder:0};
+for(const [threshold,entries,rounds] of [[9,true,3],[10,true,3],[10,false,3],[7,true,5],[7,false,5],[10,true,10],[10,false,10]])
+test(rounds+' complete Auto quarters at EV '+threshold+' '+(entries?'enter once per contract':'roll over with no entries'),async()=>{
+  const f=fixture(threshold,entries,rounds),limits={maxSpendCents:rounds===10?500:300,maxContracts:Math.max(5,rounds),maxOrders:Math.max(5,rounds),maxContractsPerCycle:1,maxPriceCents:70,minRating:threshold,roundLimit:rounds,runningCostCentsPerOrder:0};
   assert.equal((await f.engine.arm(limits)).state,'armed');
   for(let i=0;i<rounds;i++){
     for(let offset=0;offset<Q;offset+=30000){
@@ -85,7 +86,8 @@ test((rounds===3?'three':'five')+' complete Auto quarters at EV '+threshold+' '+
       const repeat=await f.engine.tick();assert.equal(repeat.progress.submittedOrders,s.progress.submittedOrders);
     }
   }
-  assert.deepEqual(f.dispatches.map(d=>[d.i,d.side]),entries?[[0,'YES'],[1,'NO'],[2,'YES'],[3,'NO'],[4,'YES']].slice(0,rounds):[]);
+  const expected=['YES','NO','YES','NO','YES','NO','YES','NO','YES','NO'];
+  assert.deepEqual(f.dispatches.map(d=>[d.i,d.side]),entries?expected.slice(0,rounds).map((side,i)=>[i,side]):[]);
   assert.equal(f.prepares.length,f.dispatches.length);assert.ok(f.forecastChecks()>=9);
   const deadline=START+rounds*Q;
   f.set(deadline);const end=await f.engine.tick();await Promise.resolve();

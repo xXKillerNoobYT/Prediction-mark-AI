@@ -687,7 +687,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function stop() { manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
-    const next={intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
+    const roundLimitOnly=body&&Object.hasOwn(body,'roundLimit')&&Object.keys(body).length===1;
+    const next=roundLimitOnly?{...settings,roundLimit:body.roundLimit}:{intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
       decisionCosts:body.decisionCosts===undefined?{...settings.decisionCosts}:body.decisionCosts};
     if (!validSettings(next)) throw Error('invalid settings');
@@ -745,7 +746,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       lastError:lastError?{...lastError}:null,retryAt:lastError?.retryAt??null,
       decisionMath:current?.decisionMath || null,
       calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),costStudy:keyCosts.status(),
-      persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
+      supportsRoundLimitOnly:true,persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
       lastForecast:lastForecast?.forecast || null,
       lastSuccessfulForecast:lastSuccessfulForecast ? structuredClone(lastSuccessfulForecast) : null,

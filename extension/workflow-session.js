@@ -573,7 +573,8 @@
           const before=await readProvider();if(!valid())return status();
           stageAt('provider_configure');
           if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
-          await configureProvider({...before.settings,roundLimit:cycleLimit});if(!valid())return status();
+          const runSettings=before.supportsRoundLimitOnly===true?{roundLimit:cycleLimit}:{...before.settings,roundLimit:cycleLimit};
+          await configureProvider(runSettings);if(!valid())return status();
           let provider=before,startSent=false,forecastBinding=null;const waitingAt=now(),until=waitingAt+10000;
           for(let attempt=0;attempt<40&&valid();attempt++){
             expire();if(!valid())return status();

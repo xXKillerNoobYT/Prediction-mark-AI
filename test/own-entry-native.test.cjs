@@ -119,6 +119,13 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             done.type='button';done.textContent='Done';done.onclick=()=>clicks++;
             result.innerHTML='<h2>$100.00 or above order is complete</h2><p>Your order to buy 1 contract of '+label(selected)+' · $100.00 or above at 28¢ is complete.</p>'
               +fields([['Filled quantity',condition==='DONE_PARTIAL'?'0 of 1':'1 of 1']])+'<div>Payout if correct</div><div>$1.00</div>';
+            if(condition.startsWith('DONE_PAYOUT')){
+              result.lastElementChild.remove();result.lastElementChild.remove();
+              result.querySelector('dl').innerHTML='<dt><span>Filled quantity</span></dt><dd><span>1 of 1</span></dd>'
+                +'<dt><span>Payout if correct</span></dt><dd>'+(condition==='DONE_PAYOUT_WRONG'?'$2.00':'$1.00')+'</dd>';
+              if(condition==='DONE_PAYOUT_DUPLICATE')result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Payout if correct</dt><dd>$1.00</dd>');
+              if(condition==='DONE_PAYOUT_CONFLICT')result.querySelector('dt').insertAdjacentHTML('beforeend','<span>Canceled</span>');
+            }
             if(condition==='DONE_BAD_HEADING')result.querySelector('h2').textContent='$101.00 or above order is complete';
             if(condition==='DONE_ASYNC')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('28¢','28.5¢');
             if(condition==='DONE_SIDE')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('Yes','No');
@@ -140,6 +147,19 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             if(condition==='DONE_QUANTITY_ID')result.insertAdjacentHTML('beforeend','<p>Enter a quantity greater than 0.</p>');
             result.append(done);
             if(condition==='DONE_INTERFERENCE')body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+            if(condition.startsWith('DONE_HYDRATE')){
+              body.replaceWith(result);
+              if(condition==='DONE_HYDRATE_NO_REFERENCE')return;
+              setTimeout(()=>{
+                if(condition==='DONE_HYDRATE_CHANGED')result.querySelector('p').textContent=result.querySelector('p').textContent.replace('28¢','27¢');
+                if(condition==='DONE_HYDRATE_INTERFERENCE')result.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+                if(condition==='DONE_HYDRATE_CLONE')done.replaceWith(done.cloneNode(true));
+                result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Order ID</dt><dd>m8-owned-result</dd><dt>Updated at</dt><dd>'
+                  +new Date(condition==='DONE_HYDRATE_STALE'?base-1:tick).toISOString()+'</dd><dt>Commission and fees</dt><dd>$0.02</dd>');
+                setTimeout(()=>{tick=base+2000;},180);
+              },0);
+              return;
+            }
             if(condition==='DONE_ASYNC'){setTimeout(()=>body.replaceWith(result),0);return;}
             if(condition==='DONE_IN_PLACE')body.replaceChildren(...result.children);
             else if(condition==='DONE_SIBLING')body.after(result);
@@ -195,9 +215,9 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       if(condition==='STOP_BEFORE')controller.pause('user_pause');
       book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:1}}};
       const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:2,attemptId:'m8-attempt',submitRequestId:'m8-submit',binding:{...before.binding,generation:8},
-        expiresAt:base+100,issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
+        expiresAt:base+(condition.startsWith('DONE_HYDRATE')?1500:100),issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
       const submitted=await controller.submit(review.id,1,permit,8);await controller.submit(review.id,1,permit,8);
-      if(condition==='DONE_ID'){
+      if(['DONE_ID','DONE_PAYOUT_ID','DONE_HYDRATE'].includes(condition)){
         const lastReceipt=submitted.nativeOutcome.receipt,target={...before.binding,...lastReceipt,lastReceipt};
         const repeated=adapter.readOwned(target);
         form.querySelector('dd').textContent='0 of 1';
@@ -722,11 +742,11 @@ test('M8 recognized annotation does not bypass final node, economics, binding or
 
 test('a direct completion after the original Buy distinguishes a visible completion from an identified receipt',async()=>{
   const browser=await chromium.launch({headless:true});try{
-    for(const side of ['YES','NO'])for(const condition of ['DONE_IN_PLACE','DONE_REMOUNT','DONE_ASYNC','DONE_ID']){
+    for(const side of ['YES','NO'])for(const condition of ['DONE_IN_PLACE','DONE_REMOUNT','DONE_ASYNC','DONE_ID','DONE_PAYOUT','DONE_PAYOUT_ID','DONE_HYDRATE','DONE_HYDRATE_NO_REFERENCE']){
       const r=await m8Scenario(browser,{side,condition}),outcome=r.submitted.nativeOutcome;
       assert.equal(r.clicks,1);assert.equal(r.submitted.kind,'UNKNOWN');assert.equal(outcome.clicked,true);
-      if(condition==='DONE_ID'){
-        assert.equal(outcome.receipt.status,'FILLED');assert.equal(outcome.receipt.brokerOrderId,'m8-owned-result');
+      if(['DONE_ID','DONE_PAYOUT_ID','DONE_HYDRATE'].includes(condition)){
+        assert.equal(outcome.receipt?.status,'FILLED',condition);assert.equal(outcome.receipt.brokerOrderId,'m8-owned-result');
         assert.equal(outcome.receipt.limitCents,29);assert.equal(outcome.receipt.feeCents,2);assert.equal(outcome.receipt.side,side);
         assert.deepEqual(r.repeated,{kind:'unobserved'});assert.deepEqual(r.changed,{kind:'conflict'});
         assert.equal(outcome.completion,undefined);
@@ -738,7 +758,8 @@ test('a direct completion after the original Buy distinguishes a visible complet
     }
     for(const mode of ['PARTIAL','SIDE','PRICE','TARGET','BAD_HEADING','CONFLICT','SIBLING','REPLACED_FORM','REPLAY','HEADER','OLD',
       'CANCELED','DENIED','ERROR','REMAINING','STALE_ID','EXISTING_ID','DUPLICATE_ID','REVOKED','INTERFERENCE',
-      'EXTRA_ID','OTHER_ID','STATUS_ID','REJECTED_ID','ALERT_ID','QUANTITY_ID']){
+      'EXTRA_ID','OTHER_ID','STATUS_ID','REJECTED_ID','ALERT_ID','QUANTITY_ID','PAYOUT_WRONG','PAYOUT_DUPLICATE','PAYOUT_CONFLICT',
+      'HYDRATE_CHANGED','HYDRATE_INTERFERENCE','HYDRATE_CLONE','HYDRATE_STALE']){
       const r=await m8Scenario(browser,{side:'YES',condition:'DONE_'+mode});
       assert.equal(r.prepared.kind,'REVIEW_READY',mode);
       const outcome=r.submitted.nativeOutcome;

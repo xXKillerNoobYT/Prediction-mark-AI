@@ -66,7 +66,20 @@
     const opposite=side==='YES'?'NO':'YES';
     return filled.BUY[opposite]>filled.CLOSE[opposite]?'opposite_entry_fill_unresolved':null;
   }
-  const api={normalize,fingerprint,resolve,validateProposal,reviewError,entryExposureProblem};
+  // A matching broker entry prevents another initial buy, regardless of who
+  // placed it. It is never a receipt or a credit to the app's own ledger.
+  function currentEntrySeen(snapshot){
+    const {binding,position,orders}=snapshot||{};
+    if(!binding?.roundKey||!binding.contractFingerprint||snapshot.contractFingerprint!==binding.contractFingerprint)return false;
+    if(snapshot.entryObservedFor===binding.contractFingerprint)return true;
+    if(position?.state==='held'&&['YES','NO'].includes(position.side)&&Number.isSafeInteger(position.quantity)&&position.quantity>0
+      &&(position.roundKey===undefined||position.roundKey===binding.roundKey))return true;
+    return orders?.state==='known'&&Array.isArray(orders.items)&&orders.items.some(item=>
+      item?.action==='BUY'&&item.roundKey===binding.roundKey&&Number.isSafeInteger(item.quantity)&&item.quantity>0
+      &&Number.isSafeInteger(item.filledQuantity)&&item.filledQuantity>=0&&item.filledQuantity<=item.quantity
+      &&(item.filledQuantity>0||['SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(item.status)&&item.remainingQuantity>0));
+  }
+  const api={normalize,fingerprint,resolve,validateProposal,reviewError,entryExposureProblem,currentEntrySeen};
   if(typeof module!=='undefined')module.exports=api;
   root.OrderSizing=api;
 })(globalThis);

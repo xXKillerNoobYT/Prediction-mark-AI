@@ -64,6 +64,7 @@ if (globalThis.chrome?.storage) {
   let entryStatus = null,entryStatusRead = null;
   let entryGeneration=0,entryChange=null,entryAuthority=null;
   let providerGeneration = 0;
+  let providerReadSequence=0,acceptedProviderRead=0;
   let panelBusy = false;
   let providerBusy = false;
   let lastProviderRoundKey = null;
@@ -379,9 +380,11 @@ if (globalThis.chrome?.storage) {
   }
   function renderProviderIntervalHint(){
     const hint=byId('providerIntervalHint'),seconds=Number(byId('providerInterval')?.value);
-    const text=Number.isInteger(seconds)&&seconds>=30&&seconds<=60
+    const active=providerStatus?.settings?.intervalSeconds;
+    const reported=Number.isInteger(active)&&active!==seconds?`Last reported interval: ${active} seconds. `:'';
+    const text=reported+(Number.isInteger(seconds)&&seconds>=30&&seconds<=60
       ?'At 30 seconds or longer, forecasts expire before the next result. Try 24 seconds to leave time for a reply. Shorter intervals can increase Jev usage.'
-      :'Independent from observations.';
+      :'Independent from observations.');
     if(hint&&hint.textContent!==text)hint.textContent=text;
   }
   function hydrateSettings() {
@@ -449,6 +452,7 @@ if (globalThis.chrome?.storage) {
       ?providerStatus?.lastError?.code==='provider_timeout'?'Jev timed out. Waiting for a fresh forecast':'Waiting for a current Jev forecast'
     :reason==='current_market_unverified'?'Verifying the current market. Waiting for a fresh paired reading'
     :reason==='fresh_entry_evidence_required'?'Waiting for a fresh matching ticket and order check'
+    :reason==='current_entry_already_attempted'?'An entry was observed in this market. Another buy is blocked'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
   function manualActionBlock(proposal,freshPosition=true,owner=null){
@@ -604,6 +608,13 @@ if (globalThis.chrome?.storage) {
       &&book.validatedAt<=8640000000000000&&receiptBookReadAt!==null&&book.validatedAt<=receiptBookReadAt;
     const checked=checkedAt&&Date.now()-book.validatedAt>=5000
       ?`Last checked ${new Date(book.validatedAt).toISOString()} (current status unverified). `:'';
+    const current=book?.currentRound;
+    if(checkedAt&&book.state==='blocked'&&book.reason==='own_submission_unresolved'
+      &&book.schema==='app-owned-entry/v1'&&book.scope==='app-owned-entry'&&book.authority==='projection-only'
+      &&['mixed','first_receipt_missing'].includes(book.receiptEvidence)
+      &&current?.roundKey&&current.contractFingerprint&&Array.isArray(book.observedCompletions)
+      &&book.observedCompletions.some(row=>row?.roundKey===current.roundKey&&row.contractFingerprint===current.contractFingerprint))
+      return checked+'Robinhood showed a completion in this market without a verified order reference. Costs stay reserved while Predict history is checked. Do not repeat this order.';
     const matches=book?.historyFills;
     if(Array.isArray(matches)&&matches.length&&matches.length<=book.unreferencedCount
       &&book.schema==='app-owned-entry/v1'&&book.scope==='app-owned-entry'&&book.authority==='projection-only'
@@ -640,7 +651,7 @@ if (globalThis.chrome?.storage) {
 
   }
   const autoEntryReasons=new Set(['proposal_unavailable','automatic_action_not_allowed','contract_changed','quote_state_unverified',
-    'strength_below_entry_threshold','no_eligible_opportunity','entry_already_attempted','entry_limit_reached','retry_cooldown',
+    'strength_below_entry_threshold','no_eligible_opportunity','entry_already_attempted','current_entry_already_attempted','entry_limit_reached','retry_cooldown',
     'spending_limit_reached','private_identity_unverified','position_needs_verification','own_submission_unresolved',
     'execution_uncertain','own_ledger_unavailable','declared_pool_required','own_order_pending','own_run_unavailable',
     'declared_cap_exceeded','own_fees_unknown','position_state_unknown','order_state_unknown','order_submission_pending',
@@ -1206,6 +1217,23 @@ if (globalThis.chrome?.storage) {
     })();
     return read.task;
   }
+  async function readProviderStatus(generation){
+    const read=++providerReadSequence;
+    try{
+      const response=await fetch('http://127.0.0.1:8765/provider/status',{cache:'no-store',signal:AbortSignal.timeout(3000)});
+      if(!response.ok)throw Error('provider unavailable');
+      const value=await response.json();
+      if(generation!==providerGeneration)return null;
+      if(read>acceptedProviderRead){
+        acceptedProviderRead=read;
+        acceptProviderStatus(value);
+      }
+      return providerStatus;
+    }catch{
+      if(generation===providerGeneration&&read>acceptedProviderRead)providerReachable=false;
+      return null;
+    }
+  }
   async function refreshCompanion() {
     if (refreshing) return;
     refreshing = true;
@@ -1218,16 +1246,8 @@ if (globalThis.chrome?.storage) {
       if (!response.ok) throw Error('unavailable');
       companion = await response.json();
       companionReachability = 'reachable';
-      try {
-        const statusResponse = await fetch('http://127.0.0.1:8765/provider/status', {cache:'no-store',signal:AbortSignal.timeout(3000)});
-        if (statusResponse.ok) {
-          const value = await statusResponse.json();
-          if (generation === providerGeneration) {
-            acceptProviderStatus(value);
-          }
-        } else providerReachable = false;
-        if(generation===providerGeneration)entryTask=refreshResearchEntry();
-      } catch { providerReachable = false; }
+      await readProviderStatus(generation);
+      if(generation===providerGeneration)entryTask=refreshResearchEntry();
     } catch {
       companion = null;
       providerReachable = false;
@@ -2210,6 +2230,8 @@ if (globalThis.chrome?.storage) {
   on('settingsStopJev','click',()=>providerControl('stop'));
   on('disconnectJev','click',()=>providerControl('disconnect'));
   on('saveProviderSettings','click',async()=>{
+    const button=byId('saveProviderSettings');
+    if(button.disabled)return;
     const report=message=>setText('providerSettingsStatus',message);
     // Validate before sending anything (#29).
     const intervalSeconds=Number(byId('providerInterval')?.value),missingScanThreshold=Number(byId('missingScanThreshold')?.value);
@@ -2219,19 +2241,37 @@ if (globalThis.chrome?.storage) {
     if(!Number.isInteger(intervalSeconds)||intervalSeconds<1||intervalSeconds>60){report('Not saved: Ask Jev every must be a whole number of seconds from 1 to 60.');return;}
     if(!Number.isInteger(missingScanThreshold)||missingScanThreshold<1||missingScanThreshold>10){report('Not saved: incomplete scans must be a whole number from 1 to 10.');return;}
     if(runningCostPerRoundCents===undefined||settlementFeeCents===undefined){report('Not saved: cost assumptions must be blank or 0 to 1,000,000 cents with at most two decimals.');return;}
-    if (!byId('screenshotEnabled').checked) cancelCapture();
-    const generation=providerGeneration;report('Saving Jev settings…');
+    const screenshotEnabled=byId('screenshotEnabled').checked;
+    if(!screenshotEnabled)cancelCapture();
+    const fields=['providerInterval','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold'];
+    const fieldValue=id=>id==='screenshotEnabled'?byId(id).checked:byId(id).value;
+    const submitted=fields.map(id=>[id,fieldValue(id)]);
+    const matches=settings=>settings?.intervalSeconds===intervalSeconds&&settings.screenshotEnabled===screenshotEnabled
+      &&settings.missingScanThreshold===missingScanThreshold&&settings.decisionCosts?.runningCostPerRoundCents===runningCostPerRoundCents
+      &&settings.decisionCosts?.settlementFeeCents===settlementFeeCents;
+    const generation=providerGeneration;
+    button.disabled=true;report('Saving Jev settings…');
     try {
       // The countdown belongs to the run controls, so this request never changes it.
-      const value = await providerPost('/provider/settings',{decisionCosts:{runningCostPerRoundCents,settlementFeeCents},intervalSeconds,
-        screenshotEnabled:byId('screenshotEnabled').checked,missingScanThreshold});
-      if (generation!==providerGeneration) return;
-      acceptProviderStatus(value);
-      for (const id of ['providerInterval','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold']) dirtyInputs.delete(id);
-      report('Saved. Changed cost assumptions require a new forecast. Blank costs remain unknown.'); render();
+      const saved=await providerPost('/provider/settings',{decisionCosts:{runningCostPerRoundCents,settlementFeeCents},intervalSeconds,
+        screenshotEnabled,missingScanThreshold});
+      const current=await readProviderStatus(generation);
+      if(generation!==providerGeneration||!Number.isInteger(current?.settings?.intervalSeconds)){
+        report('Save unconfirmed. Refresh status to check the Jev interval.');return;
+      }
+      if(!matches(saved?.settings)||!matches(current.settings)){
+        report(`Save unconfirmed. The companion reports ${current.settings.intervalSeconds} seconds. Check your edits and apply again.`);return;
+      }
+      if(saved.persistence?.available!==true||saved.persistence.reason!=='saved'||current.persistence?.available!==true){
+        report(`Jev is set to ${intervalSeconds} seconds in memory. Storage unconfirmed. Apply again when storage is available.`);return;
+      }
+      for(const [id,value] of submitted)if(fieldValue(id)===value)dirtyInputs.delete(id);
+      report(`Saved. Jev is set to ${intervalSeconds} seconds. Changed cost assumptions require a new forecast. Blank costs remain unknown.`);
     } catch (error) {
       report(Number.isInteger(error?.status)?`Not saved: the companion rejected these settings (HTTP ${error.status}). Nothing changed.`
-        :'Not saved: the companion is unreachable. Check that it is running, then try again.');
+        :'Save unconfirmed. Refresh status to check the Jev interval.');
+    } finally {
+      button.disabled=false;render();
     }
   });
   for (const [id,value] of [['allowResearchEntry',{state:'none',hold:false}],['reportEntry',{state:'filled',hold:true}],['holdResearchEntry',{state:'unknown',hold:true}]]) {

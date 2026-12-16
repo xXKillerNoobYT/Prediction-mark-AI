@@ -76,7 +76,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const context=vm.createContext({chrome,Date:Clock,Market,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
-    OrderSizing:{fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
+    OrderSizing:{...require('../extension/order-sizing.js'),fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
     Proposals:{appContext:Proposals.appContext,build(input){
       onProposalBuild?.(input);
       if(buildProposals)return buildProposals(input,now);

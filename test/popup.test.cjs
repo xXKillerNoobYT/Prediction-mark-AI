@@ -280,7 +280,8 @@ async function harness(options = {}) {
         return new Response(value);
       }
       if(url.endsWith('/tick')) modelTicks++;
-      if(url.endsWith('/settings')) mockProvider={...mockProvider,settings:body};
+      if(url.endsWith('/settings')) mockProvider={...mockProvider,settings:{...mockProvider.settings,...body},
+        persistence:options.settingsPersistence??{available:true,reason:'saved'}};
       return new Response(JSON.stringify(mockProvider));
     }
     if (url.endsWith('/export')) {
@@ -405,6 +406,9 @@ test('B1 Manual UI diagnostic reports the actual initial BUY buttons without act
     assertPassivePanel(f);
     book.state='blocked';book.reason='own_submission_unresolved';f.render();await f.flush();
     assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'own_submission_unresolved');
+    book.reason='current_entry_already_attempted';f.render();await f.flush();
+    assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'current_entry_already_attempted');
+    assert.match(f.elements.get(side.toLowerCase()+'FillState').textContent,/entry was observed in this market/);
     book.reason='PRIVATE_ARBITRARY_REASON';f.render();await f.flush();
     assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'unrecognized_blocker');
     book.state='ready';book.reason=null;f.render();await f.flush();
@@ -2661,6 +2665,22 @@ test('Auto shows a verified late receipt separately from the pause and ignores u
   }
 });
 
+test('Executions prioritizes a matching unreferenced completion over unrelated historical fills',async()=>{
+  const now=Date.parse('2026-12-03T04:00:00Z');
+  for(const match of [true,false]){
+    const currentRound={roundKey:'current',contractFingerprint:'current-contract'};
+    const executionBook={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',validatedAt:now,
+      state:'blocked',reason:'own_submission_unresolved',receiptEvidence:'mixed',unreferencedCount:2,currentRound,
+      observedCompletions:[{...currentRound,contractFingerprint:match?'current-contract':'other-contract'}],
+      historyFills:[{side:'NO',quantity:1,priceCents:19,feeCents:2,observedAt:now,
+        marketWindow:{start:'2026-12-03T03:30:00Z',end:'2026-12-03T03:45:00Z'}}]};
+    const f=await harness({now,panel:true,executionBook});
+    const message=f.elements.get('heldReceiptStatus').textContent;
+    assert.match(message,match?/completion in this market.*reserved.*Do not repeat/:/1 of 2.*Predict history.*ownership unconfirmed/);
+    assertPassivePanel(f);
+  }
+});
+
 test('Executions distinguishes history fills from app ownership and preserves held costs',async()=>{
   const now=Date.parse('2026-12-03T04:00:00Z');
   for(const completionSeen of [true,false]){
@@ -3888,6 +3908,44 @@ test('unsaved limit edits block Start so the run never uses limits other than th
   await f.click('saveWorkflowLimits');await f.click('workflowStart');
   const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
   assert.equal(start.limits.maxSpendCents,1000);assert.equal(start.limits.maxContractsPerCycle,5);
+});
+test('Jev settings verify the active cadence and keep the requested value when readback disagrees',async()=>{
+  const old={settings:{intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2},persistence:{available:true,reason:'saved'}};
+  const f=await harness({panel:true,providerStatus:old,readProvider:async()=>old});
+  f.edit('providerInterval','24');
+  assert.match(f.elements.get('providerIntervalHint').textContent,/30 seconds/);
+  await f.click('saveProviderSettings');
+  assert.match(f.elements.get('providerSettingsStatus').textContent,/unconfirmed.*30 seconds/i);
+  f.render();await f.flush();
+  assert.equal(Number(f.elements.get('providerInterval').value),24);
+  assert.equal(f.providerRequests.length,1);
+});
+test('Jev settings explain failed persistence without claiming that 24 seconds was saved',async()=>{
+  const f=await harness({panel:true,settingsPersistence:{available:false,reason:'save_failed'}});
+  f.edit('providerInterval','24');
+  await f.click('saveProviderSettings');
+  assert.match(f.elements.get('providerSettingsStatus').textContent,/24 seconds.*(not saved|unconfirmed)/i);
+  f.updateProviderSettings({intervalSeconds:30});f.render();await f.flush();
+  assert.equal(Number(f.elements.get('providerInterval').value),24);
+});
+test('Jev settings retain edits made during readback and ignore a late poll from before Save',async()=>{
+  const old={settings:{intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2}};
+  const latePoll=deferred(),readback=deferred();
+  let stage='initial';
+  const f=await harness({settings:true,providerStatus:old,readProvider:async()=>{
+    if(stage==='poll'){await latePoll.promise;return old;}
+    if(stage==='save')await readback.promise;
+    return null;
+  }});
+  stage='poll';const poll=f.click('refreshSettings');await f.flush();
+  stage='save';f.edit('providerInterval','24');const saving=f.click('saveProviderSettings');await f.flush();
+  f.edit('missingScanThreshold','4');
+  readback.resolve();await saving;
+  latePoll.resolve();await poll;
+  assert.match(f.elements.get('providerSettingsStatus').textContent,/^Saved\..*24 seconds/);
+  assert.equal(Number(f.elements.get('providerInterval').value),24);
+  assert.equal(Number(f.elements.get('missingScanThreshold').value),4);
+  assert.equal(f.providerRequests.length,1);
 });
 test('Apply Jev settings validates locally, reports next to the button and never sends the countdown',async()=>{
   const f=await harness({settings:true});

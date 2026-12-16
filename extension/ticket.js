@@ -113,7 +113,8 @@
     function section(name){
       const candidates=all(document,'h2, h3, [role="heading"], div, p, span').filter(node=>node.matches('h2, h3, [role="heading"]')
         ||/^(Your positions|Your orders|Select a contract|History|About|Timeline|Trading prohibitions)$/.test(text(node)));
-      const headings=candidates.filter(node=>!candidates.some(other=>other!==node&&node.contains(other)&&text(other)===text(node)));
+      const headings=candidates.filter(node=>!(name==='History'&&node.closest('button, [role="button"]'))
+        &&!candidates.some(other=>other!==node&&node.contains(other)&&text(other)===text(node)));
       const found=headings.filter(node=>text(node)===name);
       if(found.length!==1)return null;
       const heading=found[0],semantic=heading.closest('section, [role="region"]');
@@ -220,6 +221,26 @@
       if(position.state==='held'&&position.availableCloseQuantity===null&&Number.isInteger(ticket?.available))position={...position,availableCloseQuantity:ticket.available};
       return {position,orders};
     }
+    let observedEntryMarket=null;
+    // A private order row on this event can rule out another initial buy. A
+    // summary has no correlated order ID and must never be treated as a fill.
+    function eventEntrySeen(o,time){
+      const scope=section('History');
+      if(!scope||!o.pairs?.length)return false;
+      return all(scope,'button, [role="button"]').some(row=>{
+        if(row.closest('form, a, [aria-hidden="true"]')||row.querySelector('a, button, [role="button"]')
+          ||row.checkVisibility?.({checkOpacity:true,checkVisibilityCSS:true})===false)return false;
+        const header=/^\$([\d,.]+) (or above|or below) Limit Buy (Yes|No) · (.+)$/i.exec(text(row));
+        if(!header||M.normalizeThreshold(header[1])!==o.terms.threshold
+          ||!o.pairs.every(pair=>pair.condition===header[2].toLowerCase()))return false;
+        const summary=/^(?:(\d{1,3})(s|m) )?(Placed|Pending|Filled|-\$\d+\.\d{2})(?: ([1-9]\d{0,6}) (contracts?) @\s?(\d{1,2}(?:\.\d{1,2})?)¢)?$/.exec(header[4]);
+        if(!summary)return false;
+        const [,age,unit,status,quantity,label,price]=summary;
+        if(age&&Number(age)*(unit==='s'?1000:60000)>time-Date.parse(o.window.start))return false;
+        if(quantity&&(!(Number(price)>0)||label!==(quantity==='1'?'contract':'contracts')))return false;
+        return !status.startsWith('-')||!!age&&!!quantity&&cents(status.slice(1))>=Number(price)*Number(quantity);
+      });
+    }
     function readAccount(tabId){
       const env=readPublic(),o=env.observation,time=now(),url=location.origin+location.pathname;
       const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&text(document.querySelector('h1'))===o.title
@@ -244,6 +265,10 @@
       }
       const result={...base,binding,contractFingerprint,...parsed,quotes:P.quoteStatuses(o,time,5000),window:o.window,
         liveUsable:P.snapshot(o,env.spot,false,'unknown',time).liveUsable===true};
+      // A rerender can hide a position or History before the next read. Record
+      // only that an entry was seen in this market, without inferring a fill.
+      if(S.currentEntrySeen(result)||eventEntrySeen(o,time))observedEntryMarket=contractFingerprint;
+      if(observedEntryMarket===contractFingerprint)result.entryObservedFor=contractFingerprint;
       if(parsed.position.state==='held'||parsed.orders.state==='known'&&(parsed.orders.submissionPendingQuantity+parsed.orders.pendingEntryQuantity+parsed.orders.pendingCloseQuantity)>0){
         accountHistory.set(o.roundKey,{roundKey:o.roundKey,sourceUrl:o.sourceUrl,...parsed,observedAt:result.observedAt});
       }else if(parsed.position.state==='none'&&parsed.orders.state==='known')accountHistory.delete(o.roundKey);
@@ -529,6 +554,7 @@
     }
     function readyForFinalClick(review,tabId,button){
       if(review.action!=='BUY')return true;
+      if(review.eligibilityScope==='app-owned-entry'&&S.currentEntrySeen(readAccount(tabId)))return false;
       if(!guardedReview)return !hasInactiveBook(readPublic().observation);
       const fresh=readReview(tabId,review.action);
       return fresh.verified&&review.proposalId===guardedReview.proposalId&&button===guardedReview.final
@@ -699,19 +725,25 @@
       if(headers.length>1||headers.length&&ticketIdentity(headers[0],o)?.[1].toUpperCase()!==review.side)return null;
       const payout=one(/^Payout if correct$/),amount=payout?.nextElementSibling||payout?.parentElement.nextElementSibling;
       if(payout&&(!visible(amount)||!result.contains(amount)||cents(text(amount))!==quantity*100))return null;
+      // Both rows may be definition pairs, with the visible labels inside spans.
+      // Count the payout only once and require the exact term/value association.
+      const filledTerm=label.closest('dt'),payoutTerm=payout?.closest('dt');
+      if(fields.length&&(!fields.includes(filledTerm)||text(filledTerm)!=='Filled quantity'||filledTerm.nextElementSibling!==filled)
+        ||payoutTerm&&(!fields.includes(payoutTerm)||text(payoutTerm)!=='Payout if correct'||payoutTerm.nextElementSibling!==amount)
+        ||fields.some(node=>text(node)==='Payout if correct'&&node!==payoutTerm))return null;
       const expected=[...headers.map(text),title[0],match[0],
         ...(fields.length?fields.flatMap((node,i)=>[text(node),text(definitions[i])]):[text(label),text(filled)]),
-        ...(payout?[text(payout),text(amount)]:[]),'Done'];
+        ...(payout&&!payoutTerm?[text(payout),text(amount)]:[]),'Done'];
       if(text(result).replace(/\s/g,'')!==expected.join('').replace(/\s/g,''))return null;
       // An ID-less result has no trusted status or fee fields. Never echo
       // additional definition pairs as evidence that the order completed.
-      if(!ids.length)return !fields.length||fields.length===1&&fields[0]===label?{priceCents}:null;
+      if(!ids.length)return fields.every(node=>node===filledTerm||node===payoutTerm)?{priceCents}:null;
       const details=ids[0].closest('dl'),brokerOrderId=value(result,['Order ID','Order number']),updated=value(result,['Updated at']);
       const sourceUpdatedAt=Date.parse(updated),feeNames=['Commission and fees','Fees paid','Total fees'];
       const fees=fields.filter(node=>feeNames.includes(text(node))),feeCents=cents(value(result,feeNames));
       if(ids.length!==1||!details||label.closest('dl')!==details
         ||fields.some(node=>node.closest('dl')!==details
-          ||!['Order ID','Order number','Updated at','Filled quantity',...feeNames].includes(text(node)))
+          ||!['Order ID','Order number','Updated at','Filled quantity','Payout if correct',...feeNames].includes(text(node)))
         ||!/^[A-Za-z0-9_:-]{1,120}$/.test(brokerOrderId||'')
         ||all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))&&text(node.nextElementSibling)===brokerOrderId).length!==1
         ||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(updated)
@@ -749,7 +781,7 @@
       const observer=new MutationObserver(mutations);
       observer.observe(parent,{childList:true,subtree:true});
       for(const event of events)document.addEventListener(event,interaction,true);
-      function read(result){
+      function read(result,expectedPrice){
         mutations(observer.takeRecords());
         if(conflict||clickedAt===null||clickedAt<startedAt||button.isConnected||!result.isConnected||result.closest('form')!==form||result.parentElement!==parent
           ||result.previousElementSibling!==left||result.nextElementSibling!==right||parent.childElementCount!==slot.count)return null;
@@ -761,7 +793,7 @@
         if(left?.tagName==='HEADER'&&(!left.contains(identity)||ticketIdentity(left,o)?.[1].toUpperCase()!==review.side))return null;
         if(all(result,'button, [role="button"]').some(control=>previousControls.has(control)))return null;
         const details=completionDetails(result,review,o),observedAt=now();
-        if(!details||observedAt<clickedAt||observedAt>=permit.expiresAt)return null;
+        if(!details||expectedPrice!==undefined&&details.priceCents!==expectedPrice||observedAt<clickedAt||observedAt>=permit.expiresAt)return null;
         const {priceCents,brokerOrderId,feeCents,sourceUpdatedAt}=details,quantity=review.quantity;
         // A matching completion without an order ID is only a diagnostic. Keep the full reservation.
         if(!brokerOrderId)return {completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
@@ -770,7 +802,19 @@
         return {receipt:{brokerOrderId,status:'FILLED',side:review.side,quantity,limitCents:review.limitCents,filledQuantity:quantity,
           remainingQuantity:0,feeCents,feeUnit:feeCents===null?null:'cents',observedAt,receivedAt:observedAt,sourceUpdatedAt}};
       }
-      return {read,close(){observer.disconnect();for(const event of events)document.removeEventListener(event,interaction,true);}};
+      // The compact confirmation can paint before its ID and timestamp. Only
+      // observe the very same result and Done control, never dispatch again.
+      async function follow(result,first,check){
+        const done=all(result,'button, [role="button"]')[0];
+        for(let poll=0;poll<3&&permit.expiresAt-now()>200;poll++){
+          await new Promise(resolve=>setTimeout(resolve,40));
+          if(!check()||!result.contains(done)||all(result,'button, [role="button"]')[0]!==done)return null;
+          const next=read(result,first.completion.priceCents);
+          if(!next||next.receipt)return next;
+        }
+        return first;
+      }
+      return {read,follow,close(){observer.disconnect();for(const event of events)document.removeEventListener(event,interaction,true);}};
     }
     async function submitOwned(review,tabId,permit,check=()=>false){
       const startedAt=now(),noClick=reason=>({clicked:false,reason,observedAt:now(),receivedAt:now()});
@@ -808,7 +852,12 @@
             return null;
           }
           if(watch&&!reference&&!conflict){
-            const completed=watch.read(result);if(completed)return completed;
+            const completed=watch.read(result);
+            if(completed?.completion){
+              receiptDiagnostic='receipt_fields_unverified';
+              return watch.follow(result,completed,check);
+            }
+            if(completed)return completed;
           }
           if(result!==scope&&!reference){receiptDiagnostic='review_gone';return null;}
           const facts=ownedFacts(result,review,startedAt),receipt=facts.receipt;
