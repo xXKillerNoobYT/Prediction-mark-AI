@@ -1111,8 +1111,8 @@ function retainPrivateReply(value,commandId,observation){
   // A missing section on a later read (including a replacement document)
   // cannot undo a positive match. Retain only the public contract fingerprint.
   const at=Date.now(),age=at-Date.parse(snapshot.observedAt);
-  if(value.executionBook?.scope==='app-owned-entry'&&value.executionBook.currentRound?.initialBuyBlockedReason===null
-    &&observation?.roundKey===key&&observation.sourceUrl===snapshot.binding.sourceUrl
+  // Broker evidence is independent of enrollment and of other app-ledger holds.
+  if(observation?.roundKey===key&&observation.sourceUrl===snapshot.binding.sourceUrl
     &&Date.parse(observation.window?.start)<=at&&at<Date.parse(observation.window?.end)&&age>=0&&age<5000
     &&PublicRecords.contractFingerprint(observation)===snapshot.binding.contractFingerprint
     &&OrderSizing.currentEntrySeen(snapshot))item.entryObservedFor=snapshot.binding.contractFingerprint;

@@ -104,6 +104,8 @@ test('event History blocks a second initial buy without turning a summary into a
         const adapter=Ticket.create({document,location,documentId:'synthetic',readPublic:()=>env,now:()=>time});
         const snap=adapter.readAccount(1);
         results[label]=[OrderSizing.currentEntrySeen(snap),snap.position.state,snap.orders.items?.length??0];
+        host.replaceChildren();
+        if(OrderSizing.currentEntrySeen(adapter.readAccount(1))!==results[label][0])throw Error('transient History gap: '+label);
       }
       return results;
     });

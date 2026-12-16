@@ -221,7 +221,7 @@
       if(position.state==='held'&&position.availableCloseQuantity===null&&Number.isInteger(ticket?.available))position={...position,availableCloseQuantity:ticket.available};
       return {position,orders};
     }
-    let confirmedEntryMarket=null;
+    let observedEntryMarket=null;
     // A private order row on this event can rule out another initial buy. A
     // summary has no correlated order ID and must never be treated as a fill.
     function eventEntrySeen(o,time){
@@ -265,10 +265,10 @@
       }
       const result={...base,binding,contractFingerprint,...parsed,quotes:P.quoteStatuses(o,time,5000),window:o.window,
         liveUsable:P.snapshot(o,env.spot,false,'unknown',time).liveUsable===true};
-      // A rerender can temporarily remove a position even between two native
-      // reads. Remember verified fills, never a zero-fill cancel or rejection.
-      if(parsed.position.state==='held'||parsed.orders.filledEntryQuantity>0)confirmedEntryMarket=contractFingerprint;
-      if(confirmedEntryMarket===contractFingerprint||eventEntrySeen(o,time))result.entryObservedFor=contractFingerprint;
+      // A rerender can hide a position or History before the next read. Record
+      // only that an entry was seen in this market, without inferring a fill.
+      if(S.currentEntrySeen(result)||eventEntrySeen(o,time))observedEntryMarket=contractFingerprint;
+      if(observedEntryMarket===contractFingerprint)result.entryObservedFor=contractFingerprint;
       if(parsed.position.state==='held'||parsed.orders.state==='known'&&(parsed.orders.submissionPendingQuantity+parsed.orders.pendingEntryQuantity+parsed.orders.pendingCloseQuantity)>0){
         accountHistory.set(o.roundKey,{roundKey:o.roundKey,sourceUrl:o.sourceUrl,...parsed,observedAt:result.observedAt});
       }else if(parsed.position.state==='none'&&parsed.orders.state==='known')accountHistory.delete(o.roundKey);

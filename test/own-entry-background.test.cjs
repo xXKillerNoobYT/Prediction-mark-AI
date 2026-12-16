@@ -207,6 +207,30 @@ for(const mode of ['manual','auto'])for(const signal of ['held','pending','fille
   else{await tick();await tick();assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
 });
 
+for(const mode of ['manual','auto'])test(mode+' retains an observed same-market entry across enrollment and document replacement',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();
+  f.broker.entryObservedFor=P.contractFingerprint(f.state.observation);
+  const read=()=>f.call({type:'privateTicket',event:'READ'});
+  const before=await read();
+  assert.equal(before.executionBook.reason,'declared_pool_required');
+  assert.equal(S.currentEntrySeen(before.snapshot),true);
+  delete f.broker.entryObservedFor;
+  f.moveTo(fixture({feed:true}),'replacement-doc');
+  await f.ready(mode);
+  const retained=mode==='auto'?(await vm.runInContext('automaticContext()',f.context)).privateReply:await read();
+  assert.equal(S.currentEntrySeen(retained.snapshot),true);
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  if(mode==='auto'){await tick();await tick();}
+  assert.equal(f.clicks(),0);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,0);
+  f.moveTo(fixture({feed:true,marketAt:Date.parse(f.state.observation.window.end)+1000}),'next-doc');
+  Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});await f.capture();
+  if(mode==='manual')assert.equal(typeof await f.prepare({side:'NO'}),'string');
+  else{await tick();await tick();assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
+});
+
 test('broker entry arriving after Review prevents the final native click and earns no receipt',async()=>{
   const f=fixture();await f.ready();const reviewId=await f.prepare();
   f.broker.position={state:'held',side:'NO',quantity:1};
