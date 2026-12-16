@@ -42,7 +42,10 @@
       const {action,quantity,limits}=value,reasons=[...value.reasons];
       const appEntry=action==='BUY'&&args.executionBook?.scope==='app-owned-entry';
       if(appEntry){
-        const run=app?.book.activeRun,problem=!appReady?app?.book.reason||args.executionBook.reason||'own_ledger_unavailable':app.book.currentRound.initialBuyBlockedReason;
+        const run=app?.book.activeRun;
+        const problem=appReady?app.book.currentRound.initialBuyBlockedReason
+          :args.executionBook.reason==='own_submission_unresolved'&&(!app||!privateFresh)?'fresh_entry_evidence_required'
+          :args.executionBook.reason||'own_ledger_unavailable';
         if(problem)reasons.push(problem);
         if(!run||run.closedAt!==null||run.quantitySettingsFingerprint!==S.fingerprint(args.orderSizing))reasons.push('own_run_unavailable');
         else if(quantity>run.maxContractsPerCycle||limits?.recommendedCents>run.maxPriceCents)reasons.push('entry_limit_reached');

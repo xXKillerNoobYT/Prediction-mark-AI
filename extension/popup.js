@@ -447,6 +447,8 @@ if (globalThis.chrome?.storage) {
   function actionBlockText(reason){return reason==='declared_pool_required'?'Set the app working budget in Settings'
     :reason==='model_action_unverified'&&!providerStatus?.lastForecast
       ?providerStatus?.lastError?.code==='provider_timeout'?'Jev timed out. Waiting for a fresh forecast':'Waiting for a current Jev forecast'
+    :reason==='current_market_unverified'?'Verifying the current market. Waiting for a fresh paired reading'
+    :reason==='fresh_entry_evidence_required'?'Waiting for a fresh matching ticket and order check'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
   function manualActionBlock(proposal,freshPosition=true,owner=null){
@@ -1471,7 +1473,11 @@ if (globalThis.chrome?.storage) {
     setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
-    setText('workflowRemaining',!known?'Cycles remaining unverified':workflowStatus.cycleLimit===0?'Unlimited 15-minute cycles':`${workflowStatus.remainingCycles} cycles left`);
+    const preview=workflowStatus.state==='stopped'&&!workflowStatus.stopPending;
+    const remaining=preview?preferences.cycleLimit:workflowStatus.remainingCycles;
+    const unlimited=(preview?preferences.cycleLimit:workflowStatus.cycleLimit)===0;
+    setText('workflowRemaining',!known?'Cycles remaining unverified':unlimited?'Unlimited 15-minute cycles':
+      `${remaining} ${remaining===1?'cycle':'cycles'} left`);
     setText('workflowHelp',blocker?recovering?'This run is recovering automatically; entry actions remain blocked.':workflowStatus.stopPending?'Stop confirmation is pending. Entry actions remain blocked.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.':mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
     if(entryHeld)setText('workflowHelp','Auto can resume only if entry checks pass within this confirmed run. Stop or replacing the run ends that permission.');
     else if(known&&workflowStatus.state==='running'&&workflowStatus.purpose==='ratings_only')setText('workflowHelp',autoRatings

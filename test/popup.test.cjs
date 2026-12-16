@@ -360,6 +360,30 @@ test('the sidebar Buy controls stay visible and disabled when a forecast goes aw
   assert.equal(f.panelMessages.some(message=>['PREPARE','COMMIT'].includes(message.event)),false);
 });
 
+test('NO waits for verified market data when a read loses its contract, and reports a real current hold',async()=>{
+  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
+  const blocker=async()=>{
+    f.render();await f.flush();
+    const no=f.diagnosticRequests.at(-1).manualUiDiagnostic.buy.NO;
+    assert.equal(no.disabled,f.elements.get('noSelectBUY').disabled);
+    return no.blocker;
+  };
+  f.render();await f.flush();
+  assert.equal(await blocker(),null);
+  book.state='blocked';book.reason='own_submission_unresolved';
+  const current=book.currentRound.roundKey;
+  book.currentRound.roundKey='different-market';
+  assert.equal(await blocker(),'fresh_entry_evidence_required');
+  book.currentRound.roundKey=current;
+  book.reason='current_market_unverified';
+  assert.equal(await blocker(),'current_market_unverified');
+  assert.match(f.elements.get('noFillState').textContent,/verifying the current market/i);
+  book.reason='own_submission_unresolved';book.currentRound.ownOrders.submissionPendingQuantity=1;
+  assert.equal(await blocker(),'own_submission_unresolved');
+  assertPassivePanel(f);
+});
+
 test('B1 Manual UI diagnostic reports the actual initial BUY buttons without action or private values',async()=>{
   for(const side of ['YES','NO']){
     const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
@@ -3379,7 +3403,7 @@ test('a recovering run retains frozen limits and countdown without starting or p
       automaticStatus:{state:'paused',recoveryPending:mode==='auto',reason:'source_recovery_wait',limits}});
     await f.click('checkTicket');
     assert.match(f.elements.get('workflowStatus').textContent,/Paused.*recovering data; resumes automatically/);
-    assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');assert.equal(f.elements.get('workflowCycles').value,2);
+    assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycle left');assert.equal(f.elements.get('workflowCycles').value,2);
     assert.equal(f.elements.get('manualSessionRating').value,mode==='manual'?7:5);
     assert.equal(f.elements.get('autoSessionRating').value,mode==='auto'?7:5);
     assert.equal(f.elements.get('autoSessionBudget').value,'2.00');
@@ -3396,7 +3420,7 @@ test('a recovering run retains frozen limits and countdown without starting or p
     f.updateWorkflow({state:'running',recoveryPending:false,reason:null});
     f.updateProvider({running:true,analysisResumePending:false,forecastRefreshPending:false,safety:{state:'healthy',ready:true}});f.render();await f.flush();
     assert.match(f.elements.get('workflowStatus').textContent,new RegExp(mode==='auto'?'Auto running':'Manual running'));
-    assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');assert.equal(f.elements.get('workflowCycles').value,2);
+    assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycle left');assert.equal(f.elements.get('workflowCycles').value,2);
     assert.equal(f.elements.get('yesSelectBUY').disabled,mode==='auto');
     assert.equal(f.panelMessages.some(value=>['WORKFLOW_START','AUTO_ARM'].includes(value.type)),false);
   }
@@ -3411,6 +3435,23 @@ test('a hard-paused run remains a deliberate restart and Stop remains available 
   assert.match(recovering.elements.get('workflowStatus').textContent,/stopped/);
   assert.equal(recovering.panelMessages.filter(value=>value.type==='WORKFLOW_STOP').length,1);
   assert.equal(recovering.panelMessages.some(value=>value.type==='WORKFLOW_START'),false);
+});
+
+test('stopped countdown previews the saved selection instead of the previous run',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=await harness({panel:true,state:{workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}},
+      workflowStatus:{state:'stopped',mode,reason:'not_started',cycleLimit:5,remainingCycles:5}});
+    assert.equal(f.elements.get('workflowRemaining').textContent,'3 cycles left');
+    assert.equal(Number(f.elements.get('workflowCycles').value),3);
+    await f.click('workflowUnlimited');
+    assert.equal(f.elements.get('workflowRemaining').textContent,'Unlimited 15-minute cycles');
+    f.edit('workflowCycles','7');await f.click('workflowCountdown');
+    assert.equal(f.elements.get('workflowRemaining').textContent,'7 cycles left');
+    f.updateWorkflow({state:'stopped',reason:'user_stopped',cycleLimit:2,remainingCycles:1});
+    f.render();await f.flush();
+    assert.equal(f.elements.get('workflowRemaining').textContent,'7 cycles left');
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+  }
 });
 
 test('shared countdown shows zero and completed state for Manual and Auto',async()=>{
@@ -4366,7 +4407,7 @@ test('S3 a same-mode pending Stop retains prior countdown without saving or gran
     workflowStartResult:{state:'paused',mode:'manual',reason:'stop_unconfirmed',stopPending:true,recoveryPending:false,cycleLimit:2,remainingCycles:1}});
   const preferences=JSON.stringify(f.state.workflowPreferences),before=f.changes.length;await f.click('workflowStart');
   assert.equal(f.elements.get('workflowControlResult').textContent,'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]');
-  assert.equal(f.elements.get('workflowStatus').textContent,'paused · stop unconfirmed');assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycles left');
+  assert.equal(f.elements.get('workflowStatus').textContent,'paused · stop unconfirmed');assert.equal(f.elements.get('workflowRemaining').textContent,'1 cycle left');
   assert.equal(JSON.stringify(f.state.workflowPreferences),preferences);assert.equal(f.changes.slice(before).some(v=>v.workflowPreferences),false);
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
   assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);

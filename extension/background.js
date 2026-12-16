@@ -190,21 +190,35 @@ function priorOrderStartProof(proof,book,incidentId,audit,incidentStart,pausedSt
     contractFingerprint:proof.binding.contractFingerprint,eventId:proof.identity.eventId,instrumentId:proof.identity.instrumentId,
     symbol:proof.identity.symbol,priorOrderMarkets:rows,...(audit?{currentEntryAudit:audit}:{})};
 }
-async function currentRunEntryMarket(observation){
+async function currentRunEntryMarket(observation,read=null){
   const run=entryEvidenceRun,status=workflow?.status();
   if(!run||!observation||!status||status.mode!==run.mode||status.stopPending
     ||!(['starting','running'].includes(status.state)||status.state==='paused'&&status.recoveryPending))return null;
-  const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
-  return entryEvidenceRun===run&&proof&&observation.acquisition?.generation===proof.observation.acquisition.generation
-    &&samePublicContract(proof.identity,PublicSettlementProof.captureIdentity(observation,proof.binding,Date.now()))?{...proof,mode:run.mode}:null;
+  const state=await chrome.storage.local.get(entryMarketKeys),proof=entryMarketProof(state);
+  if(entryEvidenceRun!==run||!proof||observation.acquisition?.generation!==proof.observation.acquisition.generation)return null;
+  if(read&&(read.tabId!==state.eventTabId||read.collectorCommandId!==state.collectorCommandId))return null;
+  if(read?.market){
+    if(read.market.run!==run||JSON.stringify(read.market.identity)!==JSON.stringify(proof.identity)
+      ||read.market.fingerprint!==proof.binding.contractFingerprint)return null;
+  }else{
+    if(!samePublicContract(proof.identity,PublicSettlementProof.captureIdentity(observation,proof.binding,Date.now())))return null;
+    if(read)read.market={run,identity:proof.identity,fingerprint:proof.binding.contractFingerprint};
+  }
+  return {...proof,mode:run.mode};
 }
-async function ownBook(observation){
+async function ownBook(observation,read=null){
   if(!ownExecution)return ownUnavailable();
   const run=entryEvidenceRun;
-  const proof=await currentRunEntryMarket(observation);
+  const proof=await currentRunEntryMarket(observation,read);
   const binding=observation?{roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,
     contractFingerprint:PublicRecords.contractFingerprint(observation)}:null;
-  const book=await ownExecution.readBook(binding,proof);
+  let book=await ownExecution.readBook(binding,proof,{runId:run?.runId});
+  // Metadata can expire during journal I/O. Refresh only the projection, never a native command.
+  if(read&&!read.recheckedMarket&&proof&&book.reason==='current_market_unverified'&&entryEvidenceRun===run&&Date.now()<read.expiresAt){
+    read.recheckedMarket=true;
+    const fresh=await currentRunEntryMarket(observation,read);
+    if(fresh)book=await ownExecution.readBook(binding,fresh,{runId:run.runId});
+  }
   return proof&&(entryEvidenceRun!==run||book.activeRun?.runId!==run?.runId)
     ?ownExecution.readBook(binding):book;
 }
@@ -471,7 +485,7 @@ async function ownPrivateResponse(value,record){
     try{book=await ownExecution.recordNativeOutcome(permit.attemptId,outcome);}catch{book=ownUnavailable();}
     if(result.order){const {nativeOutcome,...order}=result.order;result={...result,order};}
   }
-  if(!book||entryEvidenceRun)book=await ownBook(record.originalObservation).catch(ownUnavailable);
+  if(!book||entryEvidenceRun)book=await ownBook(record.originalObservation,record.event==='READ'?record:null).catch(ownUnavailable);
   if(['own_submission_unresolved','own_ledger_unavailable','legacy_own_submission_unresolved'].includes(book.reason))result={...result,order:{kind:'UNKNOWN',reason:book.reason,scope:'app-owned-entry'}};
   else if(matchesOlderAppReview(book,result.order))result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};
   else if(record.ownPermit||result.order?.review?.eligibilityScope==='app-owned-entry'||result.snapshot&&book.currentRound?.ownOrders?.items?.length){
@@ -1840,7 +1854,7 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       if(!Number.isInteger(state.eventTabId))return {status:{kind:'OFF',reason:'owned_event_tab_unavailable'}};
       record.tabId=state.eventTabId;record.originalObservation=state.observation;
       record.collectorCommandId=state.collectorCommandId;
-      let executionBook=pausing?null:await ownBook(state.observation).catch(ownUnavailable);
+      let executionBook=pausing?null:await ownBook(state.observation,read?record:null).catch(ownUnavailable);
       checkManualRouting();
       if(['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event)){
         await workflow?.refresh();

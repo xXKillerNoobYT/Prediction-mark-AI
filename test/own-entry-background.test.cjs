@@ -1272,6 +1272,75 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
 });
 
 
+for(const change of ['same','stale','collector','instrument','generation'])test('NO read crossing quote expiry checks only the same fresh contract · '+change,async()=>{
+  const saved=await pastUnknown(T,'YES'),marketAt=T+3*900000;
+  let reads=0,replacement;
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt,beforeJournalRead(){
+    if(reads>0&&--reads===0){
+      f.advance(60);
+      f.state.observation=replacement;
+      if(change==='collector'){
+        f.state.collectorReadyCommandId=f.state.collectorCommandId=2;
+        f.state.observationBinding={...f.state.observationBinding,collectorCommandId:2};
+      }
+    }
+  }});
+  stoppedPriorRun(f);await f.capture();
+  Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits,requireStopped:true});
+  assert.equal(start.state,'running');
+  const original=f.state.observation,journal=structuredClone(f.state.appOwnedEntryJournal);
+  const old=structuredClone(original);
+  for(const pair of old.pairs)pair.quoteEvidence.metadataReceivedAt=iso(marketAt-4990);
+  f.state.observation=P.sanitizeObservation(old);
+  replacement=structuredClone(change==='stale'?old:original);
+  if(change==='generation')replacement.acquisition.generation='other';
+  if(change==='instrument')for(const pair of replacement.pairs)pair.quoteEvidence.instrumentId='22222222-2222-4222-8222-222222222222';
+  const before=f.events.length;
+  reads=2;
+  const reply=await f.call({type:'privateTicket',event:'READ'});
+  assert.equal(reads,0);
+  const book=reply.executionBook;
+  assert.equal(book.reason,change==='same'?null:'current_market_unverified');
+  assert.equal(book.budget.reservedCents,journal.ledger.attempts[0].reservedCents);
+  assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+  const model=Proposals.build({forecast:f.provider.lastForecast,observation:f.state.observation,spot:f.state.spot,
+    running:true,jevRunning:true,privateContext:reply.snapshot,executionBook:book,collectorCommandId:f.state.collectorCommandId,
+    tabId:1,orderSizing:f.state.orderSizing,entry:{state:'none',hold:false},threshold:7,
+    runningCostEstimate:f.provider.runningCostEstimate,settlementFeeCents:0},marketAt+60);
+  const no=Proposals.entryDecision(model.sides.NO.find(p=>p.action==='BUY'),7,marketAt+60);
+  assert.equal(no.blocker===null,change==='same',JSON.stringify(no.reasons));
+  assert.equal(f.events.length,before+1);
+  assert.equal(f.clicks(),0);
+});
+
+for(const mode of ['manual','auto'])test(mode+' waits for pairing without turning historical NO into a new submission',async()=>{
+  const saved=await pastUnknown(T),marketAt=T+3*900000;
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt});
+  stoppedPriorRun(f);await f.capture();
+  Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:3,limits,requireStopped:true});
+  assert.equal(started.state,'running');
+  const read=async()=>mode==='auto'?(await vm.runInContext('automaticContext()',f.context)).privateReply
+    :f.call({type:'privateTicket',event:'READ'});
+  const initial=await read(),journal=structuredClone(f.state.appOwnedEntryJournal);
+  assert.equal(initial.executionBook.state,'ready');
+  assert.ok(initial.executionBook.budget.reservedCents>0);
+  f.state.collectorReadyCommandId=0;
+  const waiting=await read();
+  assert.equal(waiting.executionBook.state,'blocked');
+  assert.equal(waiting.executionBook.reason,'current_market_unverified');
+  assert.equal(waiting.executionBook.currentRound.initialBuyBlockedReason,'current_market_unverified');
+  assert.notEqual(waiting.order?.reason,'own_submission_unresolved');
+  assert.deepEqual(waiting.executionBook.budget,initial.executionBook.budget);
+  f.state.collectorReadyCommandId=1;
+  const recovered=await read();
+  assert.equal(recovered.executionBook.reason,null);
+  assert.deepEqual(recovered.executionBook.budget,initial.executionBook.budget);
+  assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+  assert.equal(f.clicks(),0);
+});
+
 test('PMAI-12 unattributed historical reservations allow only a funded fresh Manual review',async()=>{
   const original=await pastUnknown(T);
   for(const {side,cycles,scenario} of [
