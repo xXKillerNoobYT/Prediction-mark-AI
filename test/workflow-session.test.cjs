@@ -102,7 +102,7 @@ test('workflow diagnostics attribute an Auto arm rejection to its own stage and 
   assert.equal(value.diagnostic.stage,'automatic_arm');assert.equal(value.diagnostic.code,'unavailable');assert.equal(value.stopPending,false);
   assert.equal(f.controls.filter(v=>v.action==='start').length,1);assert.equal(f.controls.filter(v=>v.action==='stop').length,1);
 });
-function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollover,prepareRatingsEntry}={}){
+function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollover,prepareRatingsEntry,beforeConfigure}={}){
   let now=BASE,auto={state:'disarmed'},startHook=null,readHook=null,waitHook=null,delayHook=null,stopHook=null,pauseHook=null,armHook=null,continuationHook=null,promoteHook=null;const controls=[],events=[];
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,state:'running',safety:{ready:true,resumeAvailable:true,observerInstanceId:'worker-1'},estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5},
     analysisSession:{phase:'active',anchorStart:iso(BASE-60000),deadline:iso(BASE-60000+5*900000),limit:5,elapsedWindows:1}};
@@ -110,7 +110,7 @@ function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollove
     prepareManualContinuation,prepareRatingsEntry,
     pauseActions:async()=>pauseHook?pauseHook():true,
     readProvider:async()=>{if(readHook)await readHook();return structuredClone(provider);},
-    configureProvider:async settings=>{provider.settings=settings;provider.analysisSession.limit=settings.roundLimit;
+    configureProvider:async settings=>{beforeConfigure?.(provider,settings);Object.assign(provider.settings,settings);provider.analysisSession.limit=settings.roundLimit;
       provider.analysisSession.deadline=settings.roundLimit?iso(BASE-60000+settings.roundLimit*900000):null;},
     controlProvider:async body=>{controls.push(body);if(body.action==='start'&&startHook)await startHook();if(body.action==='wait_next_cycle'&&waitHook)await waitHook();
       if(body.action==='continue_manual_ratings'&&continuationHook)await continuationHook();
@@ -127,6 +127,24 @@ function fixture({prepareManualContinuation,ownedRolloverHold,resumeOwnedRollove
     armHook:fn=>armHook=fn,stopHook:fn=>stopHook=fn,pauseHook:fn=>pauseHook=fn,auto:value=>auto=value,waitHook:fn=>waitHook=fn,delayHook:fn=>delayHook=fn,
     continuationHook:fn=>continuationHook=fn,promoteHook:fn=>promoteHook=fn};
 }
+
+test('Start cannot replay an older cadence over Jev settings saved between read and configure',async()=>{
+  for(const mode of ['manual','auto']){
+    const f=fixture({beforeConfigure:provider=>{provider.settings.intervalSeconds=24;}});
+    f.provider.settings.intervalSeconds=30;
+    f.provider.supportsRoundLimitOnly=true;
+    assert.equal((await f.start(mode,3)).state,'running');
+    assert.equal(f.provider.settings.intervalSeconds,24);
+    assert.equal(f.provider.settings.roundLimit,3);
+  }
+});
+test('Start retains the full Jev settings payload for legacy companions',async()=>{
+  let sent;
+  const f=fixture({beforeConfigure:(_,settings)=>{sent=settings;}});
+  const expected={...f.provider.settings,roundLimit:3};
+  assert.equal((await f.start('manual',3)).state,'running');
+  assert.deepEqual(sent,expected);
+});
 
 async function continuationFixture(prepareManualContinuation,options={}){
   const f=fixture({prepareManualContinuation}),windowStart=iso(BASE-60000),windowEnd=iso(BASE+840000);

@@ -119,6 +119,55 @@ function ratingsFixture(limit=5,stateStore=null,sessionOptions=()=>({})){
   return {f,provider,safety,records,start,calls:()=>calls,acks:()=>acks,accept:v=>{accept=v;},
     respond:()=>gate.resolve(new Response(JSON.stringify(response())))};
 }
+test('Jev settings preserve the active countdown and survive a later Start and companion reopen',()=>{
+  let stored=null;
+  const store={supported:true,load:()=>structuredClone(stored),save:value=>{stored=structuredClone(value);}};
+  const {provider,start,f}=ratingsFixture(5,store);
+  const running=provider.control(start);
+  const edited=provider.updateSettings({...running.settings,intervalSeconds:24});
+  assert.equal(edited.running,true);
+  assert.equal(edited.analysisSession.deadline,running.analysisSession.deadline);
+  assert.equal(edited.settings.intervalSeconds,24);
+  assert.equal(edited.persistence.reason,'saved');
+  assert.throws(()=>provider.updateSettings({roundLimit:3}),/countdown/);
+  provider.stop();
+  assert.equal(provider.status().supportsRoundLimitOnly,true);
+  const updated=provider.updateSettings({roundLimit:3});
+  assert.deepEqual(updated.settings,{...edited.settings,roundLimit:3});
+  assert.throws(()=>provider.updateSettings({roundLimit:4,intervalSeconds:30}),/invalid settings/);
+  assert.throws(()=>provider.updateSettings({roundLimit:null}),/invalid settings/);
+  const reopened=createProviderSession({now:f.now,getContext:f.getContext,stateStore:store});
+  assert.deepEqual(reopened.status().settings,updated.settings);
+});
+test('Jev settings move the next request from 30 to 24 seconds without restarting or double-firing',async t=>{
+  const f=fixture(),sent=[];
+  const provider=createProviderSession({now:f.now,getContext:f.getContext,appendForecast:()=>{},
+    fetchImpl:async()=>{sent.push(f.now());return new Response(JSON.stringify(response()));}});
+  t.after(()=>provider.stop());
+  provider.updateSettings({...provider.status().settings,intervalSeconds:30,roundLimit:5});
+  enable(provider);
+  assert.equal((await provider.tick()).status,'forecast_recorded');
+  const {settings,analysisSession}=provider.status();
+  const refresh=ms=>{f.advance(ms);f.quoteTime();f.spot('$63,800.00');};
+  refresh(10000);
+  const {roundLimit,...preferences}=settings;
+  const result=provider.updateSettings({...preferences,intervalSeconds:24});
+  assert.equal(result.settings.roundLimit,roundLimit);
+  assert.equal(result.analysisSession.deadline,analysisSession.deadline);
+  refresh(13999);
+  assert.equal((await provider.tick()).status,'not_due');
+  refresh(1);
+  assert.equal((await provider.tick()).status,'forecast_recorded');
+  assert.equal((await provider.tick()).status,'not_due');
+  assert.deepEqual(sent,[BASE,BASE+24000]);
+});
+test('Jev settings report an in-memory cadence separately from failed persistence',()=>{
+  const {provider}=ratingsFixture(5,{supported:true,load:()=>null,save(){throw Error('offline fixture');}});
+  const updated=provider.updateSettings({...provider.status().settings,intervalSeconds:24});
+  assert.equal(updated.settings.intervalSeconds,24);
+  assert.equal(updated.persistence.available,false);
+  assert.equal(updated.persistence.reason,'save_failed');
+});
 test('manual ratings-only accepts one public forecast with the selected countdown and no trading recommendation',async()=>{
   const a=ratingsFixture(),status=a.provider.control(a.start);
   assert.equal(status.running,true);

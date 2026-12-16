@@ -928,6 +928,7 @@ test('a direct completion without an ID survives restart without changing receip
   const packet={kind:'completion',permit,currentBinding:{documentId:'doc1',collectorCommandId:1,generation:1},completion,requestStartedAt:T,receivedAt:f.now()};
   const result=await f.store.recordNativeOutcome(permit.attemptId,packet);
   assert.equal(result.reason,'own_submission_unresolved');assert.equal(result.receiptEvidence,'first_receipt_missing');
+  assert.equal(result.currentRound.initialBuyBlockedReason,'own_submission_unresolved');
   assert.equal(result.budget.reservedCents,42);assert.equal(result.budget.debitedCents,0);assert.deepEqual(result.readTargets,[]);
   assert.equal(result.currentRound.ownOrders.submissionPendingQuantity,1);assert.equal(result.currentRound.ownOrders.filledEntryQuantity,0);
   assert.deepEqual(result.observedCompletions,[{attemptId:'attempt1',roundKey:'round1',contractFingerprint:'terms-round1',sourceUrl:'https://robinhood.com/events/synthetic',

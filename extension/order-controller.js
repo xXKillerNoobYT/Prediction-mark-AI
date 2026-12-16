@@ -76,7 +76,12 @@
         ||p.contractFingerprint!==s.contractFingerprint)return 'contract_changed';
       if(!Number.isFinite(Date.parse(s.observedAt))||now()-Date.parse(s.observedAt)<0||now()-Date.parse(s.observedAt)>=5000)return 'account_observation_stale';
       const app=p.action==='BUY'&&p.eligibilityScope==='app-owned-entry';
-      if(app){const problem=appEntryProblem(readExecutionBook(),s,p,now(),permit);if(problem)return problem;}
+      if(app){
+        const problem=appEntryProblem(readExecutionBook(),s,p,now(),permit);if(problem)return problem;
+        // The permit callback also runs while collecting a receipt. Seeing our
+        // own fill after the click must not invalidate that observation.
+        if(!permit&&S.currentEntrySeen(s))return 'current_entry_already_attempted';
+      }
       if(!app&&s.orders?.state!=='known')return 'account_state_unknown';
       if(p.action==='CANCEL'){
         const items=s.orders.items?.filter(item=>item.id===p.orderId&&['PENDING','PARTIALLY_FILLED'].includes(item.status));
@@ -155,13 +160,14 @@
       const error=validate(intent,s,permit)||S.reviewError(intent,s.orderSizing,current)||reviewedEntryProblem(intent,current)||!permitVerified&&'own_permit_unverified';
       const sameDocument=identity(s.binding)===identity(review.binding);
       const changedReview=reviewFingerprint(current)!==review.fingerprint;
-      if(error||!sameDocument||!current?.verified||changedReview||!app&&capacity(s)!==reviewCapacity){
-        const observedAt=now(),preClickRefusal=app&&!error&&sameDocument&&current?.verified===true&&changedReview
+      const entrySeen=app&&S.currentEntrySeen(s);
+      if(error||!sameDocument||!current?.verified||changedReview||entrySeen||!app&&capacity(s)!==reviewCapacity){
+        const observedAt=now(),preClickRefusal=app&&!error&&sameDocument&&current?.verified===true&&(changedReview||entrySeen)
           &&identity(current.binding)===identity(review.binding)
           &&observedAt>=permit.issuedAt&&observedAt<permit.expiresAt
           ?{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId,generation:executionGeneration,observedAt}:null;
-        abandonReview(error||'review_changed');
-        // Return proof only to the command that verified the changed review before a click.
+        abandonReview(error||(!changedReview&&entrySeen?'current_entry_already_attempted':'review_changed'));
+        // Return proof only to the command that verified the refusal before a click.
         return preClickRefusal?{...status(),preClickRefusal}:status();
       }
       submitted.add(reviewId);suspended=null;state={kind:'SUBMITTING',reason:null,review};

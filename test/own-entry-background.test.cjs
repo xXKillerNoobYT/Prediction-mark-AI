@@ -33,14 +33,15 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,safety:{ready:true,state:'healthy'},
     settings:{decisionCosts:{settlementFeeCents:0}},lastForecast:forecast,
     runningCostEstimate:{status:'assumed',value:2,roundStart:terms.window.start,asOf:terms.window.start},analysisSession:{phase:'active',anchorStart:terms.window.start,deadline:null,limit:0,elapsedWindows:1}};
+  const broker={};
   const account=()=>({binding,contractFingerprint:binding.contractFingerprint,observedAt:iso(now),liveUsable:true,orderSizing:state.orderSizing,
-    quotes:P.quoteStatuses(observation,now,5000),position:{state:'unknown'},orders:{state:'unknown'},ticket:{verified:false},previousRounds:[]});
+    quotes:P.quoteStatuses(observation,now,5000),position:{state:'unknown'},orders:{state:'unknown'},ticket:{verified:false},previousRounds:[],...broker});
   const adapter={readAccount:account,readReview:()=>review,async prepare(p,tab,check){review={verified:true,binding,action:'BUY',side:p.side,quantity:p.quantity,
     limitCents:p.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'Synthetic cutoff'};return check()?review:{verified:false};},
     async submitOwned(r,tab,permit,check){assert.equal(check(),true);const attempts=state.appOwnedEntryJournal?.ledger.attempts;
       const attempt=attempts.at(-1);assert.equal(attempt.state,'DISPATCHED');assert.equal(attempt.reviewId,r.id);
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
-      clicks++;if(afterMockNativeClick)await afterMockNativeClick();
+      clicks++;if(afterMockNativeClick)await afterMockNativeClick(check);
       if(lostReply)throw Error('synthetic response lost');
       if(completionObserved)return {clicked:true,completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,
         reviewId:r.id,generation:permit.binding.generation,observedAt:now,priceCents:r.limitCents},observedAt:now,receivedAt:now};
@@ -161,8 +162,82 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     Object.assign(forecast,structuredClone(next.provider.lastForecast));provider.lastForecast=forecast;
     provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);if(rollover)provider.analysisSession.elapsedWindows++;
   }
-  return {state,provider,events,writes,publicRequests,call,ready,prepare,controller,capture,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
+  return {broker,state,provider,events,writes,publicRequests,call,ready,prepare,controller,capture,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 }
+
+for(const mode of ['manual','auto'])for(const signal of ['held','pending','filled'])test(mode+' blocks both initial Buys for observed '+signal+' broker entry until rollover',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();await f.ready(mode);
+  const {observation}=f.state,initial=structuredClone(f.state.appOwnedEntryJournal);
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  const read=async()=>{
+    const result=mode==='auto'?(await vm.runInContext('automaticContext()',f.context)).privateReply
+      :await f.call({type:'privateTicket',event:'READ'});
+    const model=Proposals.build({forecast:f.provider.lastForecast,observation,spot:f.state.spot,running:true,jevRunning:true,
+      privateContext:result.snapshot,executionBook:result.executionBook,collectorCommandId:1,tabId:1,orderSizing:f.state.orderSizing,
+      entry:{state:'none',hold:false},threshold:7,runningCostEstimate:f.provider.runningCostEstimate,settlementFeeCents:0},T);
+    return side=>model.sides[side].find(value=>value.action==='BUY');
+  };
+  const prior=(await read())('YES');
+  assert.equal(prior.eligible,true);
+  if(signal==='held')f.broker.position={state:'held',side:'YES',quantity:1};
+  else f.broker.orders={state:'known',items:[{action:'BUY',side:'NO',roundKey:observation.roundKey,quantity:1,
+    status:signal==='filled'?'FILLED':'PENDING',filledQuantity:Number(signal==='filled'),remainingQuantity:Number(signal==='pending')}]};
+  for(const transient of [false,true]){
+    if(transient){delete f.broker.position;delete f.broker.orders;}
+    const action=await read();
+    for(const side of ['YES','NO']){
+      const decision=Proposals.entryDecision(action(side),7,T);
+      assert.equal(decision.eligible,false);
+      assert.ok(decision.reasons.includes('current_entry_already_attempted'),JSON.stringify(decision.reasons));
+    }
+    if(mode==='auto')await tick();
+  }
+  if(mode==='manual'){
+    const auth=await f.call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
+    const result=await f.call({type:'privateTicket',event:'PREPARE',proposal:{...prior,entryAuthority:auth.authority}});
+    assert.equal(result.order.reason,'current_entry_already_attempted');
+  }
+  assert.equal(f.clicks(),0);
+  assert.deepEqual(f.state.appOwnedEntryJournal,initial);
+  f.moveTo(fixture({feed:true,marketAt:Date.parse(observation.window.end)+1000}),'new-doc');
+  Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});await f.capture();
+  if(mode==='manual')assert.equal(typeof await f.prepare({side:'NO'}),'string');
+  else{await tick();await tick();assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
+});
+
+test('broker entry arriving after Review prevents the final native click and earns no receipt',async()=>{
+  const f=fixture();await f.ready();const reviewId=await f.prepare();
+  f.broker.position={state:'held',side:'NO',quantity:1};
+  const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(f.clicks(),0);
+  assert.equal(result.order.noClickConfirmed,true);
+  assert.equal(result.executionBook.currentRound.ownPosition.state,'none');
+  assert.equal(result.executionBook.budget.availableDeclaredCents,500);
+});
+
+test('seeing the position immediately after the click does not interrupt a correlated receipt',async()=>{
+  let canObserve;
+  const f=fixture({afterMockNativeClick:check=>{
+    f.broker.position={state:'held',side:'YES',quantity:1};
+    canObserve=check();
+  }});
+  await f.ready();const reviewId=await f.prepare();
+  const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(canObserve,true);assert.equal(result.order.kind,'FILLED');assert.equal(f.clicks(),1);
+});
+
+test('older broker facts, an empty history read and a zero-fill rejection cannot consume the new contract',()=>{
+  const prior=fixture().state.observation,current=fixture({offset:900000}).state.observation;
+  const contractFingerprint=P.contractFingerprint(current);
+  const snapshot={contractFingerprint,binding:{contractFingerprint,roundKey:current.roundKey},entryObservedFor:P.contractFingerprint(prior),
+    position:{state:'held',side:'YES',quantity:1,roundKey:prior.roundKey},orders:{state:'known',items:[
+      {roundKey:prior.roundKey,action:'BUY',side:'YES',status:'FILLED',quantity:1,filledQuantity:1,remainingQuantity:0},
+      {roundKey:current.roundKey,action:'BUY',side:'NO',status:'REJECTED',quantity:1,filledQuantity:0,remainingQuantity:0}]}};
+  assert.equal(S.currentEntrySeen(snapshot),false);
+  assert.equal(S.currentEntrySeen({...snapshot,orders:{state:'unknown'}}),false);
+});
 
 test('Manual BUY persists and reads back own reservation before one native dispatch with raw broker UNKNOWN',async()=>{
   const f=fixture();await f.ready();const reviewId=await f.prepare();
