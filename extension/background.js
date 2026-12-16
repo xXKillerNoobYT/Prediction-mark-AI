@@ -1089,10 +1089,12 @@ function privateBlockers(key){
 }
 function safeToArchive(item){return knownOrdersClear(item.orders)&&knownOrderKinds.has(item.order?.kind)
   &&(item.position?.state==='none'||heldCanSettle(item)&&!!item.terminalContractProof);}
+// Independent of the bounded private history, including its overflow slot.
+let observedEntryMarker=null;
 function sameMarketEntry(prior,stored,observation){
-  if(!observation||(!prior?.entryObservedFor&&!stored))return false;
+  if(!observation||(!prior?.entryObservedFor&&!stored&&!observedEntryMarker))return false;
   const identity=PublicRecords.contractFingerprint(observation);
-  return prior?.entryObservedFor===identity||stored===identity;
+  return prior?.entryObservedFor===identity||stored===identity||observedEntryMarker===identity;
 }
 function retainPrivateReply(value,commandId,observation,stored){
   const snapshot=value?.snapshot,key=snapshot?.binding?.roundKey;
@@ -1120,8 +1122,11 @@ function retainPrivateReply(value,commandId,observation,stored){
   if(observation?.roundKey===key&&observation.sourceUrl===snapshot.binding.sourceUrl
     &&Date.parse(observation.window?.start)<=at&&at<Date.parse(observation.window?.end)&&age>=0&&age<5000
     &&PublicRecords.contractFingerprint(observation)===snapshot.binding.contractFingerprint
-    &&(stored===snapshot.binding.contractFingerprint||OrderSizing.currentEntrySeen(snapshot)))
-    item.entryObservedFor=snapshot.binding.contractFingerprint;
+    &&(stored===snapshot.binding.contractFingerprint||observedEntryMarker===snapshot.binding.contractFingerprint
+      ||OrderSizing.currentEntrySeen(snapshot))){
+    observedEntryMarker=snapshot.binding.contractFingerprint;
+    item.entryObservedFor=observedEntryMarker;
+  }
   if(item.signature!==signature){item.version++;item.signature=signature;}
   Object.assign(item,{documentId:snapshot.binding.documentId,contractFingerprint:snapshot.binding.contractFingerprint,order:value.order||previous?.order,orders:snapshot.orders,
     position:snapshot.position,commandId,observedAt:snapshot.observedAt,orderIds:unresolvedOrder(previous?.order)?previous.orderIds:(snapshot.orders?.items||[]).map(order=>order.id).filter(Boolean)});
@@ -2001,7 +2006,7 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       // A single public contract identity survives worker or sidebar restarts.
       // It cannot prove a receipt or match a later quarter. Retry a failed write
       // on the next read while retaining the in-memory duplicate guard.
-      const marker=privateRounds.get(record.originalObservation?.roundKey)?.entryObservedFor;
+      const marker=observedEntryMarker;
       if(marker&&marker!==record.observedEntryMarket&&retained?.snapshot?.binding?.contractFingerprint===marker
         &&Date.now()<Date.parse(record.originalObservation.window?.end)){
         try{await chrome.storage.local.set({observedEntryMarket:marker});}catch{}

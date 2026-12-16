@@ -255,6 +255,28 @@ for(const mode of ['manual','auto'])test(mode+' restores an observed entry after
   else{await tick();await tick();assert.equal(g.clicks(),1);assert.equal(g.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
 });
 
+for(const mode of ['manual','auto'])test(mode+' keeps the duplicate guard at private history capacity after restart',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  const read=x=>x.call({type:'privateTicket',event:'READ'});
+  await f.capture();
+  for(let i=0;i<11;i++){
+    await read(f);
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(f.state.observation.window.end)+1000}),'doc-'+i);
+    await f.capture();
+  }
+  const fingerprint=P.contractFingerprint(f.state.observation);
+  f.broker.entryObservedFor=fingerprint;
+  assert.equal(S.currentEntrySeen((await read(f)).snapshot),true);
+  delete f.broker.entryObservedFor;
+  assert.equal(S.currentEntrySeen((await read(f)).snapshot),true);
+  assert.equal(f.state.observedEntryMarket,fingerprint);
+  const g=fixture({feed:true,realWorkflow:true,marketAt:Date.parse(f.state.observation.observedAt),initialState:f.state});
+  g.provider.estimateValidity={forecastCurrent:true};await g.capture();await g.ready(mode);
+  assert.equal(S.currentEntrySeen((await read(g)).snapshot),true);
+  if(mode==='auto')for(let i=0;i<2;i++)await vm.runInContext('autoSession.tick()',g.context);
+  assert.equal(g.clicks(),0);
+});
+
 test('broker entry arriving after Review prevents the final native click and earns no receipt',async()=>{
   const f=fixture();await f.ready();const reviewId=await f.prepare();
   f.broker.position={state:'held',side:'NO',quantity:1};
