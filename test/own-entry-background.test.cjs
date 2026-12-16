@@ -231,6 +231,30 @@ for(const mode of ['manual','auto'])test(mode+' retains an observed same-market 
   else{await tick();await tick();assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
 });
 
+for(const mode of ['manual','auto'])test(mode+' restores an observed entry after Stop and worker restart for this market only',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();await f.ready(mode);
+  f.broker.entryObservedFor=P.contractFingerprint(f.state.observation);
+  const read=async x=>mode==='auto'?(await vm.runInContext('automaticContext()',x.context)).privateReply
+    :x.call({type:'privateTicket',event:'READ'});
+  assert.equal(S.currentEntrySeen((await read(f)).snapshot),true);
+  delete f.broker.entryObservedFor;
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).state,'stopped');
+  const g=fixture({feed:true,realWorkflow:true,initialState:f.state});
+  g.provider.estimateValidity={forecastCurrent:true};await g.capture();
+  assert.equal((await g.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits})).state,'running');
+  assert.equal(S.currentEntrySeen((await read(g)).snapshot),true);
+  const tick=()=>vm.runInContext('autoSession.tick()',g.context);
+  if(mode==='auto'){await tick();await tick();}
+  assert.equal(g.clicks(),0);
+  assert.equal(g.state.appOwnedEntryJournal.ledger.attempts.length,0);
+  g.moveTo(fixture({feed:true,marketAt:Date.parse(g.state.observation.window.end)+1000}),'next-doc');
+  Object.assign(g.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});await g.capture();
+  if(mode==='manual')assert.equal(typeof await g.prepare({side:'NO'}),'string');
+  else{await tick();await tick();assert.equal(g.clicks(),1);assert.equal(g.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
+});
+
 test('broker entry arriving after Review prevents the final native click and earns no receipt',async()=>{
   const f=fixture();await f.ready();const reviewId=await f.prepare();
   f.broker.position={state:'held',side:'NO',quantity:1};
