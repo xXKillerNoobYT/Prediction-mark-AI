@@ -16,13 +16,23 @@
     else denominator = 10n ** BigInt(-exponent);
     return {numerator,denominator};
   }
-  function sideMaximumCents(probabilityYes, side, tradingFeesCents=FEE_CENTS) {
+  function sideRatio(probabilityYes, side, ceiling=1) {
     if (!Number.isFinite(probabilityYes) || probabilityYes < 0 || probabilityYes > 1
-      || !['YES','NO'].includes(side)||!Number.isFinite(tradingFeesCents)||tradingFeesCents<0) return null;
-    const ratio = probabilityRatio(probabilityYes);
-    const numerator = side === 'YES' ? ratio.numerator : ratio.denominator - ratio.numerator;
+      || !['YES','NO'].includes(side)||!Number.isFinite(ceiling)||ceiling<0||ceiling>1) return null;
+    // Derive NO from the original forecast before applying the entry ceiling.
+    const {numerator:yes,denominator}=probabilityRatio(probabilityYes);
+    const numerator=side==='YES'?yes:denominator-yes;
+    if(ceiling<1){
+      const cap=probabilityRatio(ceiling);
+      if(numerator*cap.denominator>cap.numerator*denominator)return cap;
+    }
+    return {numerator,denominator};
+  }
+  function sideMaximumCents(probabilityYes, side, tradingFeesCents=FEE_CENTS, ceiling=1) {
+    const ratio=sideRatio(probabilityYes,side,ceiling);
+    if(!ratio||!Number.isFinite(tradingFeesCents)||tradingFeesCents<0)return null;
     const fee=probabilityRatio(tradingFeesCents);
-    const net=100n*numerator*fee.denominator-(fee.numerator+BigInt(MARGIN_CENTS)*fee.denominator)*ratio.denominator;
+    const net=100n*ratio.numerator*fee.denominator-(fee.numerator+BigInt(MARGIN_CENTS)*fee.denominator)*ratio.denominator;
     const value = Math.min(99, Number(net/(ratio.denominator*fee.denominator)));
     return value >= 1 ? value : null;
   }
@@ -112,7 +122,7 @@
       marginCents:MARGIN_CENTS,tickCents:1,policy:'passive-whole-cent-v1',
       conditionalMaximumCents:Object.freeze(conditionalMaximumCents),targets:Object.freeze(targets)});
   }
-  const api = {buildEstimate,sideMaximumCents,quoteScenarios,probabilityRatio};
+  const api = {buildEstimate,sideMaximumCents,quoteScenarios,probabilityRatio,sideRatio};
   if (typeof module !== 'undefined') module.exports = api;
   root.Estimates = api;
 })(globalThis);

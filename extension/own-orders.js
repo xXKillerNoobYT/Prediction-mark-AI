@@ -257,6 +257,6 @@
     if(e.declaredCapCents===s.declaredCapCents)return s;
     return changed(s,e,next=>{next.declaredCapCents=e.declaredCapCents;});
   }
-  const api={initialize,restore,validate,beginRun,stopRun,entryAdmission,reserveAttempt,markDispatched,markUnknown,applyNoClick,applyOwnedReceipt,decreaseCap,updateDeclaredCap,summarize,entrySummary,currentEntryMarket};
+  const api={initialize,restore,validate,beginRun,stopRun,entryAdmission,reserveAttempt,markDispatched,markUnknown,applyNoClick,applyOwnedReceipt,decreaseCap,updateDeclaredCap,summarize,entrySummary,currentEntryMarket,verifiedHistoricalAttempt};
   if(typeof module!=='undefined')module.exports=api;root.OwnOrders=api;
 })(globalThis);

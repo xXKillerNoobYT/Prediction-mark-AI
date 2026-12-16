@@ -9,7 +9,7 @@ const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
 function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
-  const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000;
+  const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000,settlementRows=[];
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
   const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'America/New_York'});
   const start=clock.format(quarter),end=clock.format(quarter+900000),title='BTC 15 min · '+start.replace(/ (EST|EDT)$/,'')+'–'+end;
@@ -106,6 +106,11 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     WorkflowSession:realWorkflow?{create:options=>require('../extension/workflow-session.js').create({...options,delay:workflowDelay})}:WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
+      if(url.endsWith('/settlement-history')){
+        assert.equal(options.credentials,'omit');assert.equal(options.method,'GET');
+        assert.equal(options.body,undefined);
+        return new Response(JSON.stringify({version:1,rows:settlementRows}));
+      }
       if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
       if(url.endsWith('/public-book')||url.endsWith('/public-btc'))return new Response('{}');
       if(url.endsWith('/safety/prior-order-start')){
@@ -162,7 +167,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     Object.assign(forecast,structuredClone(next.provider.lastForecast));provider.lastForecast=forecast;
     provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);if(rollover)provider.analysisSession.elapsedWindows++;
   }
-  return {broker,state,provider,events,writes,publicRequests,call,ready,prepare,controller,capture,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
+  return {broker,state,provider,events,writes,publicRequests,settlementRows,call,ready,prepare,controller,capture,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 }
 
 for(const mode of ['manual','auto'])for(const signal of ['held','pending','filled'])test(mode+' blocks both initial Buys for observed '+signal+' broker entry until rollover',async()=>{
@@ -317,6 +322,29 @@ test('Manual BUY persists and reads back own reservation before one native dispa
   await f.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(f.clicks(),1);
 });
 
+test('late public result joins only a verified private fill and updates EV without another click or ledger write',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  await f.capture();await f.ready();
+  const {roundKey,sourceUrl,window,terms:{condition,threshold}}=f.state.observation;
+  const reviewId=await f.prepare();
+  const ordered=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(ordered.order.kind,'FILLED');
+  const marketAt=Date.parse(window.end)+2*900000+1000;
+  f.moveTo(fixture({feed:true,marketAt}));
+  const status=()=>f.call({type:'OWN_POOL_STATUS'});
+  const journal=structuredClone(f.state.appOwnedEntryJournal);
+  const pending=await status();
+  assert.equal(pending.evHistory.pending,1);
+  assert.equal(pending.evHistory.actualRate,null);
+  const row={roundKey,sourceUrl,window,condition,threshold,winner:'YES',observedAt:iso(marketAt)};
+  f.settlementRows.push(row,row);
+  f.advance(31000);
+  for(const result of await Promise.all([status(),status()])){
+    assert.deepEqual({...result.evHistory},{wins:1,losses:0,settled:1,pending:0,actualRate:1,evRate:.5});
+  }
+  assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+  assert.equal(f.clicks(),1);
+});
 test('Manual can prepare NO in the next cycle after a confirmed YES fill without settlement',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
   await f.capture();

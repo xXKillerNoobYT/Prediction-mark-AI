@@ -106,7 +106,28 @@ const ratingsHold=()=>ratingsFence&&(!ordinaryRunAdmitted||workflow?.status().st
 const manualPriorOrderScope=()=>manualContinuationRun!==null||entryEvidenceRun?.mode==='manual'&&entryEvidenceRun.priorHold===true;
 const financialCommand=event=>['ARM','UPDATE','PREPARE','PREPARE_CANCEL','COMMIT'].includes(event);
 const ratingsLocked=()=>({status:{kind:'PAUSED',reason:'own_submission_unresolved'},order:{kind:'PAUSED',reason:'own_submission_unresolved'}});
+// Public results are independent of the private order journal. Do not upload trade identifiers,
+// fetch broker pages, or feed the history into Jev to compute the local win rate.
+let settlementRows=[],settlementRead=null,nextSettlementRead=0;
+function refreshSettlementHistory(){
+  if(settlementRead)return settlementRead;
+  if(!companionReady()||Date.now()<nextSettlementRead)return null;
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),1200);
+  settlementRead=(async()=>{
+    const response=await fetch('http://127.0.0.1:8765/settlement-history',{
+      method:'GET',credentials:'omit',redirect:'error',cache:'no-store',signal:controller.signal});
+    if(!response.ok)return false;
+    const result=await response.json();
+    if(result?.version!==1||!Array.isArray(result.rows))return false;
+    settlementRows=result.rows;
+    return true;
+  })().catch(()=>false).finally(()=>{
+    clearTimeout(timer);nextSettlementRead=Date.now()+30000;settlementRead=null;
+  });
+  return settlementRead;
+}
 const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,receipts:globalThis.OwnOrderReceipt,now:Date.now,
+  settlements:()=>settlementRows,
   noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
     &&['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(value.order?.kind)),
   storage:{history:()=>historyFillSnapshot,async writeHistory(value){
@@ -213,6 +234,10 @@ async function ownBook(observation,read=null){
   const binding=observation?{roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,
     contractFingerprint:PublicRecords.contractFingerprint(observation)}:null;
   let book=await ownExecution.readBook(binding,proof,{runId:run?.runId});
+  if(book.readTargets?.some(t=>t.lastReceipt?.filledQuantity>0)){
+    const refresh=refreshSettlementHistory();
+    if(refresh&&await refresh)book=await ownExecution.readBook(binding,proof,{runId:run?.runId});
+  }
   // Metadata can expire during journal I/O. Refresh only the projection, never a native command.
   if(read&&!read.recheckedMarket&&proof&&book.reason==='current_market_unverified'&&entryEvidenceRun===run&&Date.now()<read.expiresAt){
     read.recheckedMarket=true;

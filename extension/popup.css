@@ -1,3 +1,10 @@
+body .trade-history{display:grid;gap:8px;font-variant-numeric:tabular-nums}
+body .trade-history dl,body .trade-history dd{margin:0}
+body .trade-history dl>div{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:6px;padding:8px 0;border-bottom:1px solid var(--j-line)}
+body .trade-history dt{font-size:13px;font-weight:550}
+body .trade-history dd{display:grid;justify-items:end}
+body .trade-history strong{font-size:20px;line-height:1.25}
+body #evWinRate{color:var(--j-accent)}
 
 body{--j-bg:#111714;--j-card:#1a231e;--j-raised:#222f27;--j-ink:#ebf5ee;--j-dim:#a6b9ab;--j-line:#314238;--j-accent:#91e5ae;--j-soft:#223b2b;--j-warning:#e9bd70;--j-warn-bg:#352b1c;--j-error:#f0a7a3;--j-shadow:#00000040;font-family:Inter,"Segoe UI",sans-serif;color:var(--j-ink);font-size:14px;line-height:1.45;width:100%;color-scheme:dark}
 body *{box-sizing:border-box}body [hidden]{display:none!important}body h1,body h2,body h3,body p{margin:0}body button,body input,body select{font:inherit}body button{cursor:var(--cursor-interaction,pointer)}body button:disabled{cursor:not-allowed;opacity:.5}body button:focus-visible,body input:focus-visible,body select:focus-visible,body summary:focus-visible{outline:2px solid var(--j-accent);outline-offset:3px}

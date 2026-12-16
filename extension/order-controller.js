@@ -52,6 +52,7 @@
     if(orders.pendingEntryQuantity||orders.pendingCloseQuantity||orders.filledEntryQuantity)return 'own_cycle_entry_consumed';
     if(!Number.isSafeInteger(run.maxContractsPerCycle)||p.quantity>run.maxContractsPerCycle||p.limits?.recommendedCents>run.maxPriceCents)return 'entry_limit_reached';
     if(!permitted&&(!Number.isSafeInteger(book.budget?.availableDeclaredCents)||p.quantity*p.limits.recommendedCents>book.budget.availableDeclaredCents))return 'declared_cap_exceeded';
+    if(!permitted&&!A.matchesEntryHistory(p,book))return 'entry_history_changed';
     return null;
   }
   function create({adapter,now=Date.now,readExecutionBook=()=>null}){
@@ -159,7 +160,9 @@
         &&Number.isFinite(permit.issuedAt)&&permit.issuedAt<=now()&&permit.issuedAt<permit.expiresAt&&typeof adapter.submitOwned==='function';
       const error=validate(intent,s,permit)||S.reviewError(intent,s.orderSizing,current)||reviewedEntryProblem(intent,current)||!permitVerified&&'own_permit_unverified';
       const sameDocument=identity(s.binding)===identity(review.binding);
-      const changedReview=reviewFingerprint(current)!==review.fingerprint;
+      // A new settlement invalidates the reviewed entry before any click. Keep
+      // this out of post-click receipt collection, where a fill is expected.
+      const changedReview=reviewFingerprint(current)!==review.fingerprint||app&&!A.matchesEntryHistory(intent,readExecutionBook());
       const entrySeen=app&&S.currentEntrySeen(s);
       if(error||!sameDocument||!current?.verified||changedReview||entrySeen||!app&&capacity(s)!==reviewCapacity){
         const observedAt=now(),preClickRefusal=app&&!error&&sameDocument&&current?.verified===true&&(changedReview||entrySeen)
