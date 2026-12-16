@@ -59,6 +59,7 @@
       return owner;
     }
     function request(deadline){
+      if(closed)throw failure('HOST_TRANSPORT_UNAVAILABLE');
       const id=randomId();if(!uuid(id)||now()>=deadline)throw failure('STARTUP_TIMEOUT');
       const owner=port||openPort();
       return new Promise((resolve,reject)=>{
@@ -83,10 +84,20 @@
           if(!validRecord(record,at))return publish('blocked','HOST_STATE_UNAVAILABLE');
         }else if(record.state==='blocked'&&!TRANSIENT.has(record.code))return publish('blocked',record.code);
         for(;;){
+          if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
           const before=now();
           if(before<record.openedAt)return publish('blocked','HOST_STATE_UNAVAILABLE');
           if(record.attempts>=MAX_ATTEMPTS||before>=record.deadlineAt){
             record={...record,state:'blocked',code:'STARTUP_BUDGET_EXHAUSTED'};await persist();return publish('blocked',record.code);
+          }
+          // A cold restore can outlast one native request. Align its readiness check
+          // with the original incident deadline, including after a worker wake.
+          const checkAt=record.deadlineAt-REQUEST_MS;
+          if(record.state==='starting'&&record.code==='STARTUP_BUSY'&&record.attempts>0&&before<checkAt){
+            publish('starting',record.code);
+            await delay(checkAt-before);
+            if(now()<=before)return publish('blocked','HOST_STATE_UNAVAILABLE');
+            continue;
           }
           record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();publish('starting',record.code);
           const deadline=Math.min(record.deadlineAt,now()+REQUEST_MS);
@@ -97,7 +108,10 @@
             record={...record,state:reply.state,code:reply.code,readyAt:now()};await persist();publish(reply.state,reply.code);
             try{onReady(status());}catch{}return status();
           }
-          detach();record={...record,state:'blocked',code:reply.code};await persist();publish('blocked',reply.code);
+          detach();
+          if(reply.state!=='starting'){
+            record={...record,state:'blocked',code:reply.code};await persist();publish('blocked',reply.code);
+          }
           if(!TRANSIENT.has(reply.code))return status();
           if(record.attempts>=MAX_ATTEMPTS||now()>=record.deadlineAt)continue;
           await delay(Math.min(record.attempts===1?1000:3000,Math.max(0,record.deadlineAt-now())));

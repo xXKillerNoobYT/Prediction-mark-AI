@@ -3,13 +3,13 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const Startup=require('../extension/companion-startup.js');
 const T=Date.parse('2026-11-27T04:00:00Z'),ID='11111111-1111-4111-8111-111111111111',SOURCE='a'.repeat(64);
 function listeners(){const list=[];return {addListener:fn=>list.push(fn),emit:value=>{for(const fn of list)fn(value);}};}
-function fixture(respond,store={}){
+function fixture(respond,store={},onDelay=()=>{}){
   let at=T,sequence=1;const ports=[],sent=[],timers=new Map(),changes=[],ready=[],unavailable=[],writes=[];
   const session={async get(key){return {[key]:structuredClone(store[key])};},async set(value){writes.push(structuredClone(value));Object.assign(store,structuredClone(value));}};
   const chrome={storage:{session},runtime:{connectNative(name){assert.equal(name,Startup.HOST);const p={onMessage:listeners(),onDisconnect:listeners(),
     disconnect(){p.closed=true;},postMessage(value){sent.push(structuredClone(value));queueMicrotask(()=>respond?.(value,p,chrome));},closed:false};ports.push(p);return p;}}};
   const make=()=>Startup.create({chrome,now:()=>at,randomId:()=>`11111111-1111-4111-8111-${String(sequence++).padStart(12,'0')}`,
-    delay:async ms=>{at+=ms;},setTimer:(fn,ms)=>{const id=sequence++;timers.set(id,{fn,ms});return id;},clearTimer:id=>timers.delete(id),
+    delay:async ms=>{at+=ms;onDelay();},setTimer:(fn,ms)=>{const id=sequence++;timers.set(id,{fn,ms});return id;},clearTimer:id=>timers.delete(id),
     onChange:value=>changes.push(value),onReady:value=>ready.push(value),onUnavailable:value=>unavailable.push(value)});
   const client=make();
   return {client,make,chrome,ports,sent,timers,store,writes,changes,ready,unavailable,advance:ms=>{at+=ms;},setNow:value=>{at=value;},now:()=>at};
@@ -24,6 +24,62 @@ test('S1 startup coalesces concurrent ensures and sends only the fixed native op
   assert.equal((await first).state,'ready_started');assert.equal(f.ready.length,1);assert.deepEqual(Object.keys(f.sent[0]),['v','op','requestId','expiresAt']);
   assert.equal(f.sent[0].op,'ENSURE_STATUS');assert.equal(Date.parse(f.sent[0].expiresAt),T+Startup.REQUEST_MS);
   assert.equal((await f.client.ensure()).state,'ready_started');assert.equal(f.sent.length,1);assert.equal(f.ports[0].closed,false);
+});
+
+test('cold handoff accepts a verified launch after slow restore within the original incident',async t=>{
+  const f=fixture((m,p)=>{
+    if(f.sent.length===1){
+      f.advance(1350);
+      p.onMessage.emit({v:1,requestId:m.requestId,state:'starting',code:'STARTUP_BUSY'});
+      return;
+    }
+    const readyAt=T+24500;
+    const deadline=Date.parse(m.expiresAt);
+    f.setNow(Math.min(readyAt,deadline));
+    if(readyAt>=deadline)[...f.timers.values()][0].fn();
+    else p.onMessage.emit(reply(m));
+  });
+  t.after(()=>f.client.dispose());
+  const result=await f.client.ensure();
+  assert.equal(result.code,'COMPANION_READY');
+  assert.equal(result.state,'ready_started');
+  assert.equal(f.ready.length,1);
+  assert.equal(f.sent.length,2);
+  assert.equal(Date.parse(f.sent[1].expiresAt),T+30000);
+  assert.equal(f.store[Startup.KEY].deadlineAt,T+30000);
+  assert.ok(!f.changes.some(value=>value.state==='blocked'));
+});
+
+test('a worker waking during launch waits for the same bounded check and refuses late readiness',async t=>{
+  const record={v:1,incidentId:ID,attempts:1,openedAt:T,deadlineAt:T+30000,state:'starting',code:'STARTUP_BUSY',readyAt:null};
+  const f=fixture(null,{[Startup.KEY]:record});
+  t.after(()=>f.client.dispose());
+  f.advance(2100);
+  const task=f.client.ensure();await flush();
+  const deadline=Date.parse(f.sent[0].expiresAt);
+  assert.equal(deadline,T+30000);
+  assert.ok(deadline-f.now()<=20000);
+  assert.equal(f.store[Startup.KEY].incidentId,ID);
+  f.setNow(deadline);[...f.timers.values()][0].fn();
+  assert.equal((await task).code,'STARTUP_TIMEOUT');
+  f.ports[0].onMessage.emit(reply(f.sent[0]));
+  assert.equal(f.ready.length,0);
+  assert.equal(f.sent.length,1);
+});
+
+test('disposal or sleep past the cold deadline prevents another native request',async t=>{
+  for(const dispose of [true,false]){
+    const record={v:1,incidentId:ID,attempts:1,openedAt:T,deadlineAt:T+30000,state:'starting',code:'STARTUP_BUSY',readyAt:null};
+    const f=fixture(()=>assert.fail('unexpected host request'),{[Startup.KEY]:record},()=>{
+      if(dispose)f.client.dispose();
+      else f.setNow(T+30001);
+    });
+    t.after(()=>f.client.dispose());
+    const result=await f.client.ensure();
+    assert.equal(result.code,dispose?'HOST_TRANSPORT_UNAVAILABLE':'STARTUP_BUDGET_EXHAUSTED');
+    assert.equal(f.sent.length,0);
+    assert.equal(f.ready.length,0);
+  }
 });
 
 test('S1 missing host is explicit and worker wakes do not reset its failure budget',async t=>{

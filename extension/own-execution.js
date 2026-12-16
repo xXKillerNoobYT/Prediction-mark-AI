@@ -165,7 +165,7 @@
         return stable(readback)===stable(next)?rows.size-before:null;
       });
     }
-    function book(value,binding,market,includeHistory=false){
+    function book(value,binding,market,{includeHistory=false,runId=null}={}){
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
       const unresolved=all.filter(a=>uncertain.has(a.state));
@@ -208,6 +208,13 @@
       const fills={YES:0,NO:0};for(const a of current)if(a.state!=='SETTLED')fills[a.side]+=a.filledQuantity;
       if(fills.YES&&fills.NO)reason='own_opposite_positions';
       const unknown=['own_submission_unresolved','own_contract_conflict','own_opposite_positions'].includes(reason),side=fills.YES?'YES':fills.NO?'NO':null;
+      // Losing market proof cannot assign an expired reservation to this ticket.
+      // Keep the book blocked with its full liability until the next verified read.
+      if(reason==='own_submission_unresolved'&&binding&&runId&&s.runs.some(r=>r.runId===runId&&r.closedAt===null)
+        &&unresolved.every(a=>{
+          const c=contextById.get(a.attemptId);
+          return a.roundKey!==binding.roundKey&&c.attempt.expiresAt<=now()&&Date.parse(c.marketWindow.end)<=now();
+        })&&!core.currentEntryMarket(binding,market,now()))reason='current_market_unverified';
       const ownPosition=unknown?{state:'unknown'}:side?{state:'held',side,quantity:fills[side]}:{state:'none'};
       const ownOrders={state:unknown?'unknown':'known',submissionPendingQuantity:current.filter(a=>uncertain.has(a.state)).reduce((n,a)=>n+a.quantity,0),
         pendingEntryQuantity:current.filter(a=>pending.has(a.state)).reduce((n,a)=>n+a.remainingQuantity,0),filledEntryQuantity:current.reduce((n,a)=>n+a.filledQuantity,0),
@@ -291,9 +298,9 @@
       const ledger=core.stopRun(previous.ledger,{runId,expectedRevision:previous.ledger.revision,at:now()});
       await persist(previous,{...previous,ledger});
     });}
-    function readBook(binding,entryMarket,{includeHistory=false}={}){
+    function readBook(binding,entryMarket,{includeHistory=false,runId=null}={}){
       const market=entryMarket?freeze(copy(entryMarket)):null,target=binding?copy(binding):null;
-      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,includeHistory):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
+      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,{includeHistory,runId}):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
     }
     function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent;review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,notBefore:now()});return enqueue(async()=>{
       if(!current(token,context))fail('execution_revoked');checkReview(review,context);const previous=await load();if(!current(token,context))fail('execution_revoked');
