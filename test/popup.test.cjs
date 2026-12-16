@@ -2877,6 +2877,7 @@ test('current candidate limit follows eligible YES and NO quotes while original 
     assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
     assert.equal(f.elements.get(prefix+'Recommended').textContent,initial+'¢');
     assert.equal(f.elements.get('proposalLimit').textContent,initial+'¢');
+    assert.equal(f.elements.get('proposalStatus').textContent,side+' · Current entry candidate at '+initial+'¢. All gates still apply.');
     const historical=f.elements.get(prefix+'HistoricalLimits').textContent;
     assert.match(historical,new RegExp('preferred '+original+'¢'));
     for(const [index,bid]of moves.entries()){
@@ -2887,6 +2888,7 @@ test('current candidate limit follows eligible YES and NO quotes while original 
       await f.setStorage({observation:current,spot:spotObservation(at)});f.render();await f.flush();await f.click('checkTicket');
       assert.equal(f.elements.get('recommendationTitle').textContent,'BUY '+side);
       assert.equal(f.elements.get('proposalLimit').textContent,(bid+2)+'¢');
+      assert.equal(f.elements.get('proposalStatus').textContent,side+' · Current entry candidate at '+(bid+2)+'¢. All gates still apply.');
       assert.equal(f.elements.get(prefix+'Recommended').textContent,(bid+2)+'¢');
       assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
       assert.equal(f.elements.get(prefix+'HistoricalLimits').textContent,historical);
@@ -2905,6 +2907,22 @@ test('current candidate limit follows eligible YES and NO quotes while original 
     commitGate.resolve();await chosen;
     assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
     assert.equal(f.panelMessages.filter(message=>message.event==='COMMIT').length,1);
+  }
+});
+
+test('current candidate clears a raw BUY YES when settled history caps its entry EV',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  assert.equal(fixture.providerStatus.recommendation.action,'BUY YES');
+  for(const losses of [0,1]){
+    const book={...ownedBookFixture(fixture,snapshot),evHistory:tradeHistoryBook(fixture.now,0,losses).evHistory};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book});
+    await f.click('checkTicket');
+    const text=id=>f.elements.get(id).textContent;
+    assert.equal(text('recommendationTitle'),losses?'WAIT':'BUY YES');
+    assert.equal(text('proposalLimit'),losses?'—':'45¢');
+    assert.equal(text('proposalStatus'),losses?'WAIT · historical analysis only. No eligible current entry.'
+      :'YES · Current entry candidate at 45¢. All gates still apply.');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,!!losses);
   }
 });
 

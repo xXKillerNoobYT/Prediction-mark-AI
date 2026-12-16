@@ -141,13 +141,18 @@
     }
     function tradeHistory(attempts,contexts){
       let results;
-      try{results=settlementIndex(settlements(),now());}catch{results=new Map();}
+      try{
+        const rows=settlements();
+        if(Array.isArray(rows))results=settlementIndex(rows,now());
+      }catch{results=null;}
       const outcomes=[];
       let awaiting=0;
       for(const a of attempts){
         if(uncertain.has(a.state)||pending.has(a.state)){awaiting++;continue;}
         if(!a.filledQuantity)continue;
-        const context=contexts.get(a.attemptId),result=results.get(a.roundKey);
+        const context=contexts.get(a.attemptId);
+        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {status:'unavailable'};
+        const result=results?.get(a.roundKey);
         if(!a.brokerOrderId||context.receipt?.status!==a.state||!matchesSettlement(a,context.marketWindow,result)){
           awaiting++;continue;
         }

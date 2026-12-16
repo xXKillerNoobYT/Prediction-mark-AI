@@ -109,6 +109,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       if(url.endsWith('/settlement-history')){
         assert.equal(options.credentials,'omit');assert.equal(options.method,'GET');
         assert.equal(options.body,undefined);
+        if(settlementRows.offline)return new Response(null,{status:503});
         return new Response(JSON.stringify({version:1,rows:settlementRows}));
       }
       if(url.endsWith('/collector'))return new Response(JSON.stringify({status:'waiting'}));
@@ -343,6 +344,32 @@ test('late public result joins only a verified private fill and updates EV witho
     assert.deepEqual({...result.evHistory},{wins:1,losses:0,settled:1,pending:0,actualRate:1,evRate:.5});
   }
   assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+  assert.equal(f.clicks(),1);
+});
+test('a cold or failed result lookup never presents unknown past fills as an empty or current EV sample',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  await f.capture();await f.ready();
+  const {roundKey,sourceUrl,window,terms:{condition,threshold}}=f.state.observation;
+  const reviewId=await f.prepare();
+  f.settlementRows.offline=true;
+  const order=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(order.order.kind,'FILLED');
+  const marketAt=Date.parse(window.end)+900000+1000;
+  f.moveTo(fixture({feed:true,marketAt}));
+  const status=async()=> (await f.call({type:'OWN_POOL_STATUS'})).evHistory;
+  assert.equal((await status()).status,'unavailable');
+  f.settlementRows.offline=false;
+  f.settlementRows.push({roundKey,sourceUrl,window,condition,threshold,winner:'NO',observedAt:iso(marketAt)});
+  f.advance(5100);
+  const prior=await status();
+  assert.equal(prior.evRate,0);
+  assert.equal(prior.losses,1);
+  f.settlementRows.offline=true;
+  f.advance(31000);
+  assert.equal((await status()).status,'unavailable');
+  f.settlementRows.offline=false;
+  f.advance(5100);
+  assert.deepEqual(await status(),prior);
   assert.equal(f.clicks(),1);
 });
 test('Manual can prepare NO in the next cycle after a confirmed YES fill without settlement',async()=>{

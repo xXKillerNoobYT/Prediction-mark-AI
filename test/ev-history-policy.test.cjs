@@ -89,9 +89,10 @@ test('absent and pending-only samples retain forecast-only values, distinct from
   assert.equal(proposal(fixture(history(0,1))).eligible,false);
 });
 test('inconsistent counts or rates cannot authorize an entry or supply a score',()=>{
-  for(const invalid of [history(55,101),history(1.5,5),history(-1),history(1,5,-1),{...history(75),actualRate:.5},
+  for(const invalid of [{status:'unavailable'},history(55,101),history(1.5,5),history(-1),history(1,5,-1),{...history(75),actualRate:.5},
     {...history(75),evRate:.75},{...history(2),settled:12},{...history(0,0),evRate:0}]){
     assert.equal(A.validateEvHistory(invalid),null);
+    assert.equal(A.matchesEntryHistory(proposal(fixture()),{evHistory:invalid}),false);
     const p=proposal(fixture(invalid));
     assert.equal(p.eligible,false);
     assert.ok(p.reasons.includes('entry_history_unverified'));

@@ -125,12 +125,16 @@ test('conflicts, malformed proof and unavailable history never count as losses o
   assert.deepEqual((await store.readBook()).evHistory,expected(1,0));
   for(const rows of [[r,{...r,winner:'NO'}],[{...r,winner:'TBD'}],[{...r,roundKey:'other'}],[{...r,sourceUrl:r.sourceUrl+'-other'}],
     [{...r,threshold:'1.00'}],[{...r,condition:r.condition+' changed'}],[{...r,window:{...r.window,end:r.window.start}}],
-    [{...r,observedAt:r.window.start}],[{...r,simulated:true}],null]){
+    [{...r,observedAt:r.window.start}],[{...r,simulated:true}]]){
     f.results=rows;
     const book=await store.readBook();
     assert.equal(book.state,'ready');assert.deepEqual(book.evHistory,expected(0,0,1));
   }
-  assert.deepEqual((await reopen(f,()=>{throw Error('missing');}).readBook()).evHistory,expected(0,0,1));
+  for(const lookup of [()=>null,()=>{throw Error('missing');}]){
+    const book=await reopen(f,lookup).readBook();
+    assert.equal(book.state,'ready');
+    assert.deepEqual(book.evHistory,{status:'unavailable'});
+  }
   f.results=[r];
   const corrupt=structuredClone(f.stored),attempt=corrupt.ledger.attempts[0],context=corrupt.contexts[0];
   attempt.contractFingerprint=context.attempt.contractFingerprint=context.receipt.contractFingerprint=attempt.contractFingerprint.replace('CF Benchmarks','other');
