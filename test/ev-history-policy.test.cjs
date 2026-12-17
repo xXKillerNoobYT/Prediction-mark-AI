@@ -131,6 +131,18 @@ test('auto sizing and declared budget remain independent of the capped per-contr
   assert.equal(p.eligible,true);
   f.executionBook.budget.availableDeclaredCents=63;
   assert.ok(proposal(f).reasons.includes('declared_cap_exceeded'));
+  for(const threshold of [7,9]){
+    const gate=Live.entryDecision(proposal(f),threshold,T);
+    assert.equal(gate.requiredCents,64);assert.equal(gate.shortfallCents,1);
+    assert.equal(gate.baseEligible,false);assert.equal(gate.eligible,false);
+    assert.ok(gate.reasons.includes('declared_cap_exceeded'));
+  }
+  f.executionBook.budget.availableDeclaredCents=64;
+  for(const threshold of [7,9]){
+    const gate=Live.entryDecision(proposal(f),threshold,T);
+    assert.equal(gate.shortfallCents,0);assert.equal(gate.baseEligible,true);assert.equal(gate.eligible,threshold===7);
+    assert.equal(Live.entryDecision(proposal(f),threshold,T+900000).eligible,false);
+  }
   const zero=proposal(fixture(history(90),'NO',{...sizing,autoBudgetCents:29}));
   assert.equal(zero.eligible,false);
   assert.equal(zero.strength,null);
