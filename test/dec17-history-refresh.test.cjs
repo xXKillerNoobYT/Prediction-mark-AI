@@ -14,7 +14,7 @@ function fixture(){
   const chrome={storage:{local:store,session:store},alarms:{create:(key,{when})=>times.push(when)},
     tabs:{query:async()=>[tab],get:async()=>({...tab}),reload:async id=>reloads.push(id),
       sendMessage:async(id,msg)=>{
-        calls.push(msg);
+        calls.push(msg);if(state.noReceiver)throw Error('Receiving end does not exist.');
         requests.get(msg.requestId).resolve({documentId:state.document,receivedAt:state.at,
           result:{requestId:msg.requestId,observedAt:state.at,rows:[],refreshSafe:state.safe}});
       }}};
@@ -22,10 +22,24 @@ function fixture(){
     observerStartEpoch:0,collectorBindingVersion:1,observerBoot:null,crypto:{randomUUID:()=>String(calls.length)},
     Date:class extends Date{static now(){return state.at;}},chrome,privateRequests:new Set(),autoSession:null,
     tabNavigationVersions:new Map(),predictHistoryRequests:requests,PredictHistory,messageDeadline:p=>p,
+    missingReceiver:()=>true,collectorTab:()=>tab,
     ownExecution:{readBook:async()=>book,reconcilePredictHistory:async ev=>{writes.push(ev.binding.documentId);return 0;}}
   });
-  state.book=book;return state;
+  state.chrome=chrome;state.book=book;return state;
 }
+for(const active of [true,false])test('a dedicated history document replaces an unavailable refresh route once across wake, active '+active,async()=>{
+  const f=fixture();f.at=due;f.noReceiver=true;f.tab.active=active;
+  const offered=[];
+  f.chrome.tabs.create=async options=>{offered.push({...options});return {id:4};};
+  await f.wake()(true);
+  assert.deepEqual(offered,[{url:f.tab.url,active:false}]);assert.deepEqual(f.writes,[]);
+  const dedicated={...f.tab,id:4,active:false};
+  f.chrome.tabs.query=async()=>[f.tab,dedicated];
+  f.chrome.tabs.get=async id=>{assert.equal(id,4);return dedicated;};
+  f.document='owned';f.noReceiver=false;await f.wake()(true);
+  assert.deepEqual(f.writes,['owned']);assert.deepEqual(f.reloads,[]);
+  assert.equal(f.memory.predictHistoryProgress.completed,due);assert.equal(offered.length,1);
+});
 test('post-close alarm survives wake, never reconciles the pre-refresh document, and coalesces duplicate ticks',async()=>{
   const f=fixture(),check=f.wake();
   await check(true);assert.ok(f.times.includes(due));assert.deepEqual(f.reloads,[]);
@@ -36,6 +50,18 @@ test('post-close alarm survives wake, never reconciles the pre-refresh document,
   await f.wake()(true);assert.deepEqual(f.reloads,[2]);
   f.at+=90000;await again(true);assert.deepEqual(f.reloads,[2]);
   f.at+=900000;await again(true);assert.deepEqual(f.reloads,[2,2]);
+});
+test('manual reads cannot commit a document pending replacement',async()=>{
+  const f=fixture();f.at=due;await f.wake()(true);
+  const result=await f.wake()(false);
+  assert.equal(result.status,'history_refresh_pending');assert.deepEqual(f.writes,[]);
+  f.document='fresh';await f.wake()(true);assert.deepEqual(f.writes,['fresh']);
+});
+test('receiver loss gives no authority to reload an unrelated hidden page',async()=>{
+  const f=fixture();f.at=due;f.noReceiver=true;const check=f.wake();
+  await check(true);assert.deepEqual(f.reloads,[]);
+  f.noReceiver=false;await check(true);assert.deepEqual(f.reloads,[2]);
+  f.document='new';await check(true);assert.deepEqual(f.reloads,[2]);
 });
 test('an overdue history read waits for observer permission and a verified untouched hidden document',async()=>{
   const f=fixture(),check=f.wake();f.at=due+86400001;f.memory.enabled=false;

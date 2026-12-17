@@ -38,6 +38,14 @@ test('legacy blocked records have no invented verification time, retry also rech
   await f.client.ensure({retry:true});await f.client.ensure({retry:true});assert.equal(f.sent.length,2);
 });
 
+test('a simultaneous explicit retry cannot inherit a sleeping worker’s spent launch budget',async t=>{
+  const f=fixture((m,p)=>p.onMessage.emit(reply(m)),{[Startup.KEY]:{v:1,incidentId:ID,attempts:3,
+    openedAt:T,deadlineAt:T+30000,state:'starting',code:'STARTUP_BUSY',readyAt:null}});
+  t.after(()=>f.client.dispose());f.advance(30001);
+  const wake=f.client.ensure({refresh:true}),retry=f.client.ensure({retry:true});
+  assert.equal((await wake).code,'STARTUP_BUDGET_EXHAUSTED');
+  assert.equal((await retry).code,'COMPANION_READY');assert.equal(f.sent.length,1);
+});
 test('S1 startup coalesces concurrent ensures and sends only the fixed native operation',async t=>{
   let held;const f=fixture((m,p)=>{held=()=>p.onMessage.emit(reply(m));});t.after(()=>f.client.dispose());
   const first=f.client.ensure(),second=f.client.ensure();assert.equal(first,second);await flush();

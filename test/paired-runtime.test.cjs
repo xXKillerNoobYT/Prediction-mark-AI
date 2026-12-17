@@ -219,7 +219,10 @@ test('a delayed queued observation is archived after the next cycle without rene
   await h.post('/provider/control',{action:'stop',commandId:3});
   const latest=record(second,h.now());latest.observation.spotContext.price='$63,811.00';
   assert.equal((await h.post('/records',latest)).status,201);
-  h.advance(6000);const thirdPromise=client.next();client.ack(second);await thirdPromise;
+  // The transport rejects an ACK at five seconds even if its timer hasn't run.
+  // Keep the socket current while aging the queued observation by six seconds.
+  h.advance(4000);const thirdPromise=client.next();client.ack(second);await thirdPromise;
+  h.advance(2000);
   const older=record(first,BASE+100);
   assert.equal((await h.post('/records',older)).status,201);
   const after=await h.get('/snapshot');
