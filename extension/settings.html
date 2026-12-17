@@ -25,7 +25,18 @@
       <div class="actions"><button id="saveKey">Save key</button><button id="startJev" class="primary">Start Jev</button><button id="stopJev">Stop Jev</button><button id="disconnectJev">Disconnect session</button></div><p id="keyStatus" role="status" class="detail-copy">Saving does not start requests.</p>
       <p class="note">Start sends public context to OpenRouter and may incur input charges. Save alone sends no model request.</p>
       <hr>
-      <div class="fields"><div class="field"><label for="interval">Observation interval · seconds</label><input id="interval" type="number" min="1" max="60" step="1" value="1"><small>1–60 seconds. Applies immediately.</small><button id="saveInterval">Apply observations</button><span id="intervalStatus" role="status" class="mini"></span></div><div class="field"><label for="providerInterval">Ask Jev every · seconds</label><input id="providerInterval" type="number" min="1" max="60" step="1" value="15" aria-describedby="providerIntervalHint"><small id="providerIntervalHint" role="status">Independent from observations.</small></div></div>
+      <div class="fields">
+        <div class="field"><label for="interval">Observation interval · seconds</label>
+          <input id="interval" type="number" min="1" max="60" step="1" value="1">
+          <button id="saveInterval">Apply observations</button><span id="intervalStatus" role="status" class="mini"></span>
+          <small>1–60 seconds. Observations only.</small>
+        </div>
+        <div class="field"><label for="providerInterval">Ask Jev every · seconds</label>
+          <input id="providerInterval" type="number" min="1" max="60" step="1" value="15" aria-describedby="providerIntervalHint providerIntervalStatus">
+          <button id="saveProviderInterval">Apply Jev interval</button><span id="providerIntervalStatus" role="status" class="mini"></span>
+          <small id="providerIntervalHint" role="status">Jev interval unknown.</small>
+        </div>
+      </div>
       <hr>
       <div class="field"><label for="roundRunningCost">Running cost per 15-minute window (cents, assumption)</label><input id="roundRunningCost" type="number" min="0" max="1000000" step="0.01" placeholder="Unknown"><small>Charged across all ten windows, including skipped or unfilled windows. Blank means unknown; enter 0 only if that is your assumption. Separate from automation's per-order allowance.</small></div>
       <div class="field"><label for="settlementFee">Settlement fee per contract (cents, assumption)</label><input id="settlementFee" type="number" min="0" max="1000000" step="0.01" placeholder="Unknown"><small>Blank means unknown. These assumptions inform research; actual order fees still require native review.</small></div>

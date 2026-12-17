@@ -687,8 +687,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   function stop() { manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
-    const roundLimitOnly=body&&Object.hasOwn(body,'roundLimit')&&Object.keys(body).length===1;
-    const next=roundLimitOnly?{...settings,roundLimit:body.roundLimit}:{intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
+    // The countdown and cadence have independent controls. Update one field
+    // against the latest snapshot without replaying the other form's drafts.
+    const single=body&&Object.keys(body).length===1&&(Object.hasOwn(body,'roundLimit')||Object.hasOwn(body,'intervalSeconds'));
+    const next=single?{...settings,...body}:{intervalSeconds:body.intervalSeconds,screenshotEnabled:body.screenshotEnabled,
       missingScanThreshold:body.missingScanThreshold,roundLimit:body.roundLimit ?? settings.roundLimit,
       decisionCosts:body.decisionCosts===undefined?{...settings.decisionCosts}:body.decisionCosts};
     if (!validSettings(next)) throw Error('invalid settings');
