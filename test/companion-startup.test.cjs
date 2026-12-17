@@ -17,6 +17,27 @@ function fixture(respond,store={},onDelay=()=>{}){
 const reply=(m,overrides={})=>({v:1,requestId:m.requestId,state:'ready_started',code:'COMPANION_READY',instanceId:ID,sourceHash:SOURCE,...overrides});
 const flush=()=>new Promise(setImmediate);
 
+test('a cached port incident retains the verification time and a simultaneous deliberate retry checks once',async t=>{
+  const f=fixture((m,p)=>p.onMessage.emit(f.sent.length===1?
+    {v:1,requestId:m.requestId,state:'blocked',code:'PORT_OWNER_UNVERIFIED'}:reply(m)));
+  t.after(()=>f.client.dispose());
+  const first=await f.client.ensure();assert.equal(first.code,'PORT_OWNER_UNVERIFIED');
+  const wake=f.make();t.after(()=>wake.dispose());f.advance(60000);
+  const background=wake.ensure({refresh:true}),retry=wake.ensure({retry:true}),repeat=wake.ensure({retry:true});
+  const cached=await background;
+  assert.equal((await retry).code,'COMPANION_READY');assert.equal((await repeat).code,'COMPANION_READY');
+  assert.equal(f.sent.length,2);assert.equal(cached.checkedAt,first.checkedAt);assert.equal(cached.cached,true);
+  assert.equal(wake.status().checkedAt,new Date(f.now()).toISOString());assert.equal(wake.status().cached,false);
+});
+
+test('legacy blocked records have no invented verification time, retry also rechecks an open ready port',async t=>{
+  const f=fixture((m,p)=>p.onMessage.emit(reply(m)),{[Startup.KEY]:{v:1,incidentId:ID,attempts:1,
+    openedAt:T,deadlineAt:T+30000,state:'blocked',code:'PORT_OWNER_UNVERIFIED',readyAt:null}});
+  t.after(()=>f.client.dispose());
+  assert.equal((await f.client.ensure()).checkedAt,null);
+  await f.client.ensure({retry:true});await f.client.ensure({retry:true});assert.equal(f.sent.length,2);
+});
+
 test('S1 startup coalesces concurrent ensures and sends only the fixed native operation',async t=>{
   let held;const f=fixture((m,p)=>{held=()=>p.onMessage.emit(reply(m));});t.after(()=>f.client.dispose());
   const first=f.client.ensure(),second=f.client.ensure();assert.equal(first,second);await flush();
@@ -146,6 +167,18 @@ test('one header Start can be stopped before cold host readiness without replayi
   assert.equal(r.writes.some(w=>w.body?.action==='start'),false);assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
   assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'stopped');
   const portsBefore=probe.message.requestId;assert.equal(await r.invoke({type:'COMPANION_ENSURE',retry:true},{id:'foreign',url:'https://robinhood.com/events/synthetic'}),null);assert.equal(probe.message.requestId,portsBefore);
+});
+test('Start Observer alone retries an old port block without Jev or Auto activation',async()=>{
+  const saved={},messages=[];
+  const r=background({store:{async get(k){return {[k]:saved[k]};},async set(v){Object.assign(saved,v);}},
+    connectNative(){let respond;return {onMessage:{addListener(fn){respond=fn;}},onDisconnect:{addListener(){}},
+      postMessage(m){messages.push(m);queueMicrotask(()=>respond(messages.length===1?
+        {v:1,requestId:m.requestId,state:'blocked',code:'PORT_OWNER_UNVERIFIED'}:reply(m)));},disconnect(){}};}});
+  await flush();assert.equal(messages.length,1);
+  const observer=await r.invoke({type:'OBSERVER_START'});
+  assert.equal(messages.length,2);assert.equal(observer.status,'started');
+  assert.equal(r.writes.some(w=>w.body?.action==='start'),false);
+  assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
 });
 test('one Manual header Start survives cold host readiness and sends one provider Start',async()=>{
   let accept,request;const saved={};
