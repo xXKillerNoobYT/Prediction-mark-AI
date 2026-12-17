@@ -1,0 +1,57 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const PredictHistory=require('../extension/predict-history.js');
+const code=fs.readFileSync(require.resolve('../extension/background.js'),'utf8');
+const start=code.indexOf('async function readPredictHistory()'),end=code.indexOf('chrome.runtime.onMessage.addListener',start);
+const close=Date.parse('2026-12-16T15:00:00Z'),due=close+300000;
+function fixture(){
+  const memory={enabled:true,collectorCommandId:1},times=[],reloads=[],writes=[],calls=[],requests=new Map();
+  const tab={id:2,url:'https://robinhood.com/account/history?type=eventContracts',active:false,status:'complete'};
+  const state={at:due-1,document:'old',safe:true,tab,memory,times,reloads,writes,calls};
+  const store={get:async()=>structuredClone(memory),set:async item=>Object.assign(memory,structuredClone(item))};
+  const book={ledgerId:'fixture',historyMarketEnds:[new Date(close).toISOString()],readTargets:[
+    {state:'PENDING',brokerOrderId:'owned',lastReceipt:{feeCents:0}}],historyComparisons:[]};
+  const chrome={storage:{local:store,session:store},alarms:{create:(key,{when})=>times.push(when)},
+    tabs:{query:async()=>[tab],get:async()=>({...tab}),reload:async id=>reloads.push(id),
+      sendMessage:async(id,msg)=>{
+        calls.push(msg);
+        requests.get(msg.requestId).resolve({documentId:state.document,receivedAt:state.at,
+          result:{requestId:msg.requestId,observedAt:state.at,rows:[],refreshSafe:state.safe}});
+      }}};
+  state.wake=()=>vm.runInNewContext(code.slice(start,end)+'\ncheckPredictHistory',{
+    observerStartEpoch:0,collectorBindingVersion:1,observerBoot:null,crypto:{randomUUID:()=>String(calls.length)},
+    Date:class extends Date{static now(){return state.at;}},chrome,privateRequests:new Set(),autoSession:null,
+    tabNavigationVersions:new Map(),predictHistoryRequests:requests,PredictHistory,messageDeadline:p=>p,
+    ownExecution:{readBook:async()=>book,reconcilePredictHistory:async ev=>{writes.push(ev.binding.documentId);return 0;}}
+  });
+  state.book=book;return state;
+}
+test('post-close alarm survives wake, never reconciles the pre-refresh document, and coalesces duplicate ticks',async()=>{
+  const f=fixture(),check=f.wake();
+  await check(true);assert.ok(f.times.includes(due));assert.deepEqual(f.reloads,[]);
+  f.writes.length=0;f.at=due;
+  await Promise.all([check(true),check(true)]);assert.deepEqual(f.reloads,[2]);assert.deepEqual(f.writes,[]);
+  const again=f.wake();await again(true);assert.deepEqual(f.reloads,[2]);assert.deepEqual(f.writes,[]);
+  f.document='replacement';await again(true);assert.deepEqual(f.writes,['replacement']);
+  await f.wake()(true);assert.deepEqual(f.reloads,[2]);
+  f.at+=90000;await again(true);assert.deepEqual(f.reloads,[2]);
+  f.at+=900000;await again(true);assert.deepEqual(f.reloads,[2,2]);
+});
+test('an overdue history read waits for observer permission and a verified untouched hidden document',async()=>{
+  const f=fixture(),check=f.wake();f.at=due+86400001;f.memory.enabled=false;
+  await check(true);assert.equal(f.calls.length,0);f.memory.enabled=true;
+  f.tab.active=true;await check(true);assert.equal(f.reloads.length,0);
+  f.tab.active=false;f.safe=false;await check(true);assert.equal(f.reloads.length,0);
+  f.safe=true;await check(true);assert.equal(f.reloads.length,1);
+});
+test('unmatched history hints are processed through more than one batch without starvation',async()=>{
+  const f=fixture();f.book.historyComparisons=Array.from({length:299},(_,i)=>({
+    attemptId:String(i),side:'YES',limitCents:20,quantity:1,priceCents:20,roundKey:'test-'+i,
+    marketWindow:{start:new Date(close-900000).toISOString(),end:new Date(close).toISOString()}}));
+  const original=PredictHistory.confirmationHints;
+  try{
+    PredictHistory.confirmationHints=rows=>rows.map(r=>({round:r.roundKey}));
+    const check=f.wake();await check(true);await check(true);
+    assert.equal(new Set(f.calls.flatMap(c=>c.confirmations||[]).map(h=>h.round)).size,299);
+  }finally{PredictHistory.confirmationHints=original;}
+});
