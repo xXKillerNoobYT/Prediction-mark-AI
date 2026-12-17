@@ -60,6 +60,13 @@ const tabNavigationVersions=new Map(),replacedTabs=new Map();
 let collectorBindingVersion=0;
 chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
 chrome.tabs.onUpdated?.addListener((tabId,change)=>{
+  if(change.status==='complete'&&chrome.storage.session){
+    void chrome.storage.session.get('predictHistoryReload').then(({predictHistoryReload:reload})=>{
+      if(reload?.tabId!==tabId)return;
+      const read=()=>checkPredictHistory(true).catch(()=>{});
+      return historyTask?historyTask.then(read,read):read();
+    }).catch(()=>{});
+  }
   if(!change.url&&change.status!=='loading')return;
   tabNavigationVersions.set(tabId,(tabNavigationVersions.get(tabId)||0)+1);
   void chrome.storage.local.get(['eventTabId']).then(state=>{
@@ -1784,6 +1791,7 @@ function connectObserver(){
   socket.onerror=()=>socket.close();
 }
 chrome.alarms?.onAlarm?.addListener(alarm=>{
+  if(alarm.name==='predict-history-due'){void checkPredictHistory(true).catch(()=>{});return;}
   if(alarm.name!=='observer-reconnect')return;
   connectObserver();void workflow?.refresh();
   void checkPredictHistory(true).catch(()=>{});
@@ -2060,7 +2068,14 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         &&retained?.order===owned?.order&&retained.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved';
       const autoHold=retained?.order===owned?.order?await ownedAutoRolloverProof(record,retained).catch(()=>null):null;
       publish(autoHold?{...retained,ownedRolloverHold:autoHold}:showDiagnostic?{...retained,order:{...retained.order,receiptDiagnostic}}:retained);
-    }).finally(()=>{endManualRouting?.();privateRequests.delete(record);});
+    }).finally(()=>{
+      endManualRouting?.();privateRequests.delete(record);
+      if(message.event==='COMMIT'&&record.dispatched){
+        // Observe only. Never repeat COMMIT, including when its reply was lost.
+        const after=()=>void checkPredictHistory(true).catch(()=>{});
+        if(historyTask)historyTask.then(after,after);else after();
+      }
+    });
   });
 }
 
@@ -2073,6 +2088,18 @@ const predictHistoryUrl='https://robinhood.com/account/history?type=eventContrac
 // Remember an already offered tab for this observation command. Closing it
 // must not cause a new tab every 30 seconds or on the next worker wake.
 let offeredHistory=null,historyRefresh=null;
+// Derive work from durable execution windows. A missed alarm is recovered by
+// the ordinary observer heartbeat or a fresh Start, including after a restart.
+function historySchedule(ends,now){
+  const quarter=900000;
+  const deadlines=(ends||[]).map(end=>Date.parse(end)+300000).filter(Number.isSafeInteger);
+  const first=Math.min(...deadlines);
+  if(!Number.isFinite(first))return null;
+  const due=now<first?null:first+Math.floor((now-first)/quarter)*quarter;
+  const when=due===null?first:due+quarter;
+  if(chrome.alarms?.create)void Promise.resolve(chrome.alarms.create('predict-history-due',{when})).catch(()=>{});
+  return due;
+}
 async function offerHistory(commandId,current){
   const session=chrome.storage.session;
   const offered=session?(await session.get('offeredHistory')).offeredHistory:offeredHistory;
@@ -2103,10 +2130,16 @@ async function collectPredictHistory(automatic){
   const orderIds=book.readTargets.filter(target=>target.state!=='SETTLED'||target.lastReceipt.feeCents===null).map(target=>target.brokerOrderId);
   // Hints omit local identifiers. Maintain the association after rejecting
   // unsupported terms, and never interpret an aggregate count as a receipt.
-  const targets=(book.historyComparisons||[]).filter(row=>!automatic||!row.matched).slice(-256);
+  const unresolved=(book.historyComparisons||[]).filter(row=>(!automatic||!row.matched)&&PredictHistory.confirmationHints([row]).length);
+  const progress=automatic?(await chrome.storage.local.get('predictHistoryProgress')).predictHistoryProgress:null;
+  const cursor=Number.isSafeInteger(progress?.cursor)&&progress.cursor>=0?progress.cursor%unresolved.length||0:0;
+  const targets=unresolved.slice(cursor,cursor+256);
+  if(targets.length<256)targets.push(...unresolved.slice(0,Math.min(cursor,256-targets.length)));
   const candidates=targets.flatMap(row=>PredictHistory.confirmationHints([row]).map(hint=>({attemptId:row.attemptId,hint})));
   const confirmations=candidates.map(item=>item.hint);
   if(!orderIds.length&&!confirmations.length)return {status:'no_known_receipts'};
+  const due=automatic?historySchedule(book.historyMarketEnds,Date.now()):null;
+  const needsRefresh=due!==null&&progress?.completed!==due;
   const tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&(PredictHistory.isHistoryUrl(tab.url)||PredictHistory.isHistoryUrl(tab.pendingUrl)));
   if(automatic&&!tabs.length&&await offerHistory(owner.collectorCommandId,quiet))return {status:'history_opening'};
@@ -2114,6 +2147,11 @@ async function collectPredictHistory(automatic){
     ||!PredictHistory.isHistoryUrl(tabs[0].url))return {status:'history_tab_required'};
   const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0;
   const sameTab=()=>navigation===(tabNavigationVersions.get(tab.id)||0);
+  const previous=automatic&&chrome.storage.session?
+    (await chrome.storage.session.get('predictHistoryReload')).predictHistoryReload:null;
+  const canRefresh=needsRefresh&&tab.active===false&&tab.url===predictHistoryUrl&&tab.status==='complete'
+    &&!!chrome.storage.session&&!!chrome.tabs.reload;
+  let refreshed=false;
   let document=null,updated=0,corroborated=0;
   // The bridge accepts at most 256 exact, already-owned IDs per read. Each batch
   // has a separate deadline, navigation check and ledger write. Absence carries no outcome.
@@ -2124,7 +2162,8 @@ async function collectPredictHistory(automatic){
     const pending=new Promise((resolve,reject)=>{
       predictHistoryRequests.set(requestId,{tabId:tab.id,url:tab.url,resolve});
       chrome.tabs.sendMessage(tab.id,{type:'predictHistoryRead',requestId,orderIds:batch,
-        ...(offset===0&&confirmations.length?{confirmations,...(automatic&&tab.active===false?{expandMatching:true}:{})}:{})},
+        ...(canRefresh&&offset===0?{checkRefresh:true}:{}),
+        ...(offset===0&&confirmations.length?{confirmations,...(automatic&&tab.active===false&&(!canRefresh||previous?.due===due)?{expandMatching:true}:{})}:{})},
         {frameId:0}).catch(reject);
     });
     try{receipt=await messageDeadline(pending,2000);}
@@ -2150,6 +2189,33 @@ async function collectPredictHistory(automatic){
     document=documentId;
     if(result.observedAt<requestStartedAt||receivedAt<result.observedAt||Date.now()-result.observedAt>=5000)
       return {status:'history_unverified',updated};
+    if(offset===0&&needsRefresh){
+      const waiting=previous?.tabId===tab.id&&previous.due===due;
+      if(waiting&&document===previous.documentId)return {status:'history_refresh_pending'};
+      if(!canRefresh||!result.refreshSafe||after.active!==false||after.pendingUrl||after.status!=='complete')
+        return {status:'history_refresh_deferred'};
+      if(waiting&&document!==previous.documentId){
+        refreshed=true;
+      }else{
+        const latest=await chrome.tabs.get(tab.id);
+        if(!isCurrent()||latest.active!==false||latest.pendingUrl||latest.status!=='complete'
+          ||latest.url!==predictHistoryUrl||latest.frozen||latest.discarded)return {status:'history_refresh_deferred'};
+        await chrome.storage.session.set({predictHistoryReload:{due,tabId:tab.id,documentId:document}});
+        try{
+          const final=await chrome.tabs.get(tab.id);
+          if(!isCurrent()||final.active!==false||final.pendingUrl||final.status!=='complete'
+            ||final.url!==predictHistoryUrl||final.frozen||final.discarded){
+            await chrome.storage.session.set({predictHistoryReload:null});
+            return {status:'history_refresh_deferred'};
+          }
+          await chrome.tabs.reload(tab.id);
+        }catch{
+          await chrome.storage.session.set({predictHistoryReload:null});
+          return {status:'history_unverified',updated};
+        }
+        return {status:'history_refresh_pending'};
+      }
+    }
     if(offset===0&&Number.isSafeInteger(result.corroborated)&&result.corroborated>0&&result.corroborated<=confirmations.length)
       corroborated=result.corroborated;
     if(offset===0&&result.matches!==undefined){
@@ -2168,6 +2234,11 @@ async function collectPredictHistory(automatic){
       requestId,requestStartedAt,observedAt:result.observedAt,receivedAt,isCurrent});
     if(count===null)return {status:'history_unverified',updated};
     updated+=count;
+  }
+  if(automatic&&quiet()&&sameTab()&&(refreshed||unresolved.length>256)){
+    await chrome.storage.local.set({predictHistoryProgress:{completed:refreshed?due:progress?.completed||null,
+      cursor:unresolved.length>256?(cursor+targets.length)%unresolved.length:0}});
+    if(refreshed)await chrome.storage.session.set({predictHistoryReload:null});
   }
   return {status:'history_checked',updated,...(confirmations.length?{corroborated}:{})};
 }

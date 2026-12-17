@@ -93,7 +93,8 @@ function accept(state,input,proof,currentBinding,now){
   if(state.revoked)return state;
   const {attempt,last,context}=saved,row=normalized(input);
   if(!row||!['attemptId','accountScope','contractFingerprint','reviewFingerprint'].every(key=>row[key]===attempt[key])||
-    !provenanceValid(attempt,row,proof,currentBinding,now,context.binding)||context.reconcileOnly&&proof.kind!=='own_order_read')return unknown(state,'receipt_unverified');
+    !provenanceValid(attempt,row,proof,currentBinding,now,context.binding)||context.reconcileOnly&&proof.kind!=='own_order_read'
+    ||last&&proof.kind==='submit_ack'&&proof.requestId!==attempt.submitRequestId)return unknown(state,'receipt_unverified');
   if(last&&row.brokerOrderId!==last.brokerOrderId)return unknown(state,'order_identity_mismatch');
   if(last&&row.receiptSequence<=last.receiptSequence){
     return row.receiptSequence===last.receiptSequence&&sameReceipt(last,row)?state:unknown(state,'receipt_sequence_conflict');
