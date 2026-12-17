@@ -75,11 +75,20 @@ function recoveredPublicMarket(input,at){
   }
   return {roundKey:s.roundKey,sourceUrl:s.eventUrl,eventId:first.eventId,instrumentId:s.exchangeContractId,symbol:first.symbol};
 }
+function rolloverTransport(origin,connection){
+  if(!ownsTransport(origin,connection)||!Number.isSafeInteger(connection.disconnectSequence)
+    ||!Number.isSafeInteger(origin.disconnectSequence)||origin.disconnectSequence<0)return false;
+  if(connection.connected===true&&connection.generation===origin.generation)
+    return connection.disconnectSequence===origin.disconnectSequence;
+  if(connection.disconnectSequence<=origin.disconnectSequence||!RECOVERABLE_DISCONNECTS.has(connection.lastDisconnectReason))return false;
+  return connection.connected===false?connection.generation===null
+    :connection.connected===true&&typeof connection.generation==='string'&&!!connection.generation;
+}
 function rolloverPosition(origin,s,connection,now){
   if(!origin?.instanceId||origin.pairedProofKnown!==true||origin.hardDisconnectProofKnown!==true
     ||!Number.isSafeInteger(connection?.hardDisconnectSequence)||connection.hardDisconnectSequence<0
-    ||connection.connected!==true||!ownsTransport(origin,connection)||origin.start%900000!==0||origin.end!==origin.start+900000
-    ||now<origin.end||now>=origin.end+120000||origin.settlementSemantics===null)return null;
+    ||!rolloverTransport(origin,connection)||origin.start%900000!==0||origin.end!==origin.start+900000
+    ||now<origin.end||now>=origin.end+900000||origin.settlementSemantics===null)return null;
   const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end);
   if(start===origin.start&&end===origin.end&&identity(s)===origin.identity)return 'old';
   return start===origin.end&&end===start+900000&&start===Math.floor(now/900000)*900000
@@ -140,7 +149,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       recoveryOrigins.set(i.id,{generation:prior?.generation,instanceId:prior?.instanceId,disconnectSequence:prior?.disconnectSequence,hardDisconnectSequence:prior?.hardDisconnectSequence,
         start:prior?.start,end:prior?.end,identity:prior?.identity,settlementSemantics:prior?.settlementSemantics,
         hardDisconnectProofKnown:prior?.hardDisconnectProofKnown===true,pairedProofKnown:prior?.pairedProofKnown===true,
-        rollover:position==='next'?{deadline:prior.end+120000,successorIdentity:position==='next'?identity(s):null}:null,
+        rollover:position==='next'?{deadline:prior.end+900000,successorIdentity:identity(s)}:null,
         allowed:!a.recoveryBlocked&&!!prior?.identity&&(identity(s)===prior.identity||position==='next')&&ownsTransport(prior,lastInput?.connection)
           &&a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))});
       if(recoveryOrigins.size>20)recoveryOrigins.delete(recoveryOrigins.keys().next().value);persist();
@@ -216,9 +225,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     const origin=active()&&recoveryOrigins.get(active().id);
     if(origin?.rollover){
       const position=rolloverPosition(origin,s,input.connection,time),currentIdentity=identity(s);
-      if(!position||origin.rollover.successorIdentity!==null&&currentIdentity!==origin.rollover.successorIdentity
+      if(position!=='next'||currentIdentity!==origin.rollover.successorIdentity||input.identityConflict===true
         ||!a.reasons.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason)))origin.allowed=false;
-      else if(position==='next'&&origin.rollover.successorIdentity===null)origin.rollover.successorIdentity=currentIdentity;
     }
     if(a.stopped){acquisitionRecovery=null;lastHealthyWindow=null;}
     const issue=active();
@@ -249,7 +257,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   }
   function rememberHealthy(){const a=lastAssessment,s=lastInput?.snapshot||{};
     lastHealthyWindow={start:Date.parse(a.window.start),end:Date.parse(a.window.end),at:now(),generation:lastInput?.connection?.generation,
-      instanceId:lastInput?.connection?.instanceId||null,disconnectSequence:lastInput?.connection?.disconnectSequence||0,
+      instanceId:lastInput?.connection?.instanceId||null,disconnectSequence:lastInput?.connection?.disconnectSequence,
       hardDisconnectSequence:lastInput?.connection?.hardDisconnectSequence||0,identity:identity(s),settlementSemantics:btcSettlementSemantics(s),
       pairedProofKnown:freshPair(s,now()),
       hardDisconnectProofKnown:Number.isSafeInteger(lastInput?.connection?.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0};

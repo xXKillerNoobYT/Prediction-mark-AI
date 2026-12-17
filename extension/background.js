@@ -815,7 +815,8 @@ async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,h
 async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold,incidentStart){
   const manual=mode==='manual';
   if(!manual&&(mode!=='auto'||!autoHold))return false;
-  const quiet=()=>valid()&&!pendingWorkflowStart&&automaticQuiet(autoHold)
+  const originalConnection=connectionEpoch;
+  const quiet=()=>valid()&&originalConnection===connectionEpoch&&!pendingWorkflowStart&&automaticQuiet(autoHold)
     &&![...privateRequests].some(record=>financialCommand(record.event));
   const matches=proof=>!!proof&&proof.observation.roundKey===successor.roundKey
     &&proof.observation.window.start===pause.windowEnd&&proof.observation.window.start===successor.start

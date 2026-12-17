@@ -79,7 +79,7 @@
           if(ownsDiagnostic(stopIntent.diagnostic))stopIntent.diagnostic.value.clock='reversed';}else void stop('paused','clock_changed');}
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
-      if(!tracking&&mode==='auto'&&state==='paused'&&deadline!==null)
+      if(!tracking&&state==='paused'&&deadline!==null)
         remainingCycles=Math.min(remainingCycles,Math.max(0,Math.ceil((deadline-at)/quarterMs)));
       // Only a correlated final Auto attempt gets a fresh confirmation window at zero.
       if(tracking&&deadline!==null&&at>=deadline&&(!stopIntent||finalAutoHold&&!stopIntent.nativePause.clockInvalid))
@@ -316,49 +316,49 @@
       planningCosts={settlementFeeCents:provider.settings?.decisionCosts?.settlementFeeCents,runningCostEstimate:clone(provider.runningCostEstimate??null)};
       expire();return active(state)||recoveryPending;
     }
-    function continuationChange(provider,pause){
+    function continuationChange(provider,pause,awaitingPair=false){
       const session=provider?.analysisSession,safety=provider?.safety;
       if(session?.phase!=='active')return 'countdown_phase_changed';
       if(safety?.observerInstanceId!==pause.observerInstanceId)return 'observer_replaced';
-      if(safety?.observerGeneration!==pause.observerGeneration)return 'observer_generation_changed';
+      if(!awaitingPair&&safety?.observerGeneration!==pause.observerGeneration)return 'observer_generation_changed';
       if(session.anchorStart!==pause.anchorStart)return 'countdown_anchor_changed';
       if(session.limit!==pause.limit)return 'countdown_limit_changed';
       return session.deadline===pause.deadline?null:'countdown_deadline_changed';
     }
     const continuationCountdownMatches=(provider,pause)=>continuationChange(provider,pause)===null;
-    function continuationSessionMatches(provider,pause){
+    function continuationSessionMatches(provider,pause,awaitingPair=false){
       const safety=provider?.safety;
-      return continuationCountdownMatches(provider,pause)&&safety.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId;
+      return continuationChange(provider,pause,awaitingPair)===null&&safety.state==='paused'&&safety.ready===false&&safety.incidentId===pause.ratingsIncidentId;
     }
-    const continuationWindowMs=()=>mode==='auto'?quarterMs:manualRolloverMs;
     function originalManualPause(provider,autoHold){
       const pause=provider?.manualRatingsPause;
+      const awaitingPair=mode==='manual'&&provider?.manualPauseAwaitingPair===true&&provider.safety?.ratingsOnlyReady===false;
       if(!manualContinuation||ratingsOnly||mode==='auto'&&!autoHold||stopIntent||deadline===null||provider?.running!==false
         ||provider.purpose==='ratings_only'||!pause||typeof pause!=='object'||Array.isArray(pause)||Object.keys(pause).length!==pauseFields.length
         ||!pauseFields.every(key=>Object.hasOwn(pause,key))||typeof pause.ratingsIncidentId!=='string'||!pause.ratingsIncidentId
         ||typeof pause.roundKey!=='string'||!pause.roundKey||typeof pause.observerGeneration!=='string'||!pause.observerGeneration
         ||pause.observerInstanceId!==manualContinuation.observerInstanceId||pause.anchorStart!==anchor||pause.deadline!==new Date(deadline).toISOString()
-        ||pause.limit!==cycleLimit||!continuationSessionMatches(provider,pause)
+        ||pause.limit!==cycleLimit||!continuationSessionMatches(provider,pause,awaitingPair)
         ||autoHold&&(pause.roundKey!==autoHold.roundKey||pause.windowStart!==autoHold.windowStart||pause.windowEnd!==autoHold.windowEnd))return null;
       const reconnected=pause.observerGeneration!==manualContinuation.observerGeneration;
-      if(reconnected&&(!autoHold||provider.autoPauseOriginGeneration!==manualContinuation.observerGeneration))return null;
+      if(reconnected&&provider[mode+'PauseOriginGeneration']!==manualContinuation.observerGeneration)return null;
       if(manualContinuation.pause&&pauseFields.some(key=>!(reconnected&&key==='observerGeneration')&&manualContinuation.pause[key]!==pause[key]))return null;
       const start=Date.parse(pause.windowStart),end=Date.parse(pause.windowEnd),at=now();
       return Number.isFinite(start)&&start%quarterMs===0&&end===start+quarterMs&&pause.windowStart===new Date(start).toISOString()
-        &&pause.windowEnd===new Date(end).toISOString()&&start>=Date.parse(anchor)&&end<deadline&&at>=start&&at<end+continuationWindowMs()?pause:null;
+        &&pause.windowEnd===new Date(end).toISOString()&&start>=Date.parse(anchor)&&end<deadline&&at>=start&&at<end+quarterMs?pause:null;
     }
     function continuationMarket(provider,pause,at){
       const safety=provider?.safety,market=safety?.ratingsOnlyMarket,start=Date.parse(market?.start),captured=Date.parse(market?.capturedAt);
       return safety?.ratingsOnlyReady===true&&market?.boundary===false&&typeof market.roundKey==='string'&&!!market.roundKey
         &&typeof market.exchangeContractId==='string'&&!!market.exchangeContractId
         &&market.roundKey!==pause.roundKey&&start===Date.parse(pause.windowEnd)&&Date.parse(market.end)===start+quarterMs
-        &&at>=start&&at<start+continuationWindowMs()&&captured>=start&&at>=captured&&at-captured<5000?market:null;
+        &&at>=start&&at<start+quarterMs&&captured>=start&&at>=captured&&at-captured<5000?market:null;
     }
     function awaitSuccessor(){
       state='paused';reason='pending_next_cycle';recoveryPending=true;
     }
     async function continueManualRatings(provider,pause,token,autoHold){
-      const scope=manualContinuation;scope.pause??={...pause};
+      const scope=manualContinuation;scope.pause={...pause};
       awaitSuccessor();
       const attemptedAt=now(),market=continuationMarket(provider,pause,attemptedAt);
       if(!market||!providerOff(provider)||scope.attempts>=nativePausePolicy.attempts
@@ -399,7 +399,7 @@
         return resumed;
       }
       const acceptedMarket=continuationMarket(resumed,pause,now());
-      if(autoHold||resumed?.running!==true||resumed.purpose!=='ratings_only'||!continuationSessionMatches(resumed,pause)
+      if(autoHold||!valid()||resumed?.running!==true||resumed.purpose!=='ratings_only'||!continuationSessionMatches(resumed,pause)
         ||!acceptedMarket||Object.keys(successor).some(key=>acceptedMarket[key]!==successor[key])){
         const cause=continuationChange(resumed,pause)??(resumed?.safety?.incidentId!==pause.ratingsIncidentId?'incident_changed'
           :resumed?.purpose!=='ratings_only'?'provider_purpose_changed':!acceptedMarket||Object.keys(successor).some(key=>acceptedMarket[key]!==successor[key])
