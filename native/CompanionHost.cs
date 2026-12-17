@@ -176,19 +176,27 @@ internal static class CompanionHost {
         if (!inspectable) throw Failure("PORT_OWNER_UNVERIFIED");
         return true;
     }
-    private static List<CompanionProcess> Discover(Configuration config) {
-        List<CompanionProcess> result = new List<CompanionProcess>();
+    private static List<CompanionProcess> Discover(Configuration config, int excludeListener = 0) {
         string name = Path.GetFileName(config.Node).Replace("'", "''");
-        using (ManagementObjectSearcher search = new ManagementObjectSearcher("SELECT ProcessId,ExecutablePath,CommandLine,CreationDate FROM Win32_Process WHERE Name='" + name + "'")) {
+        string filter = "Name='" + name + "'";
+        if (excludeListener != 0) filter += " AND ProcessId<>" + excludeListener.ToString(CultureInfo.InvariantCulture);
+        return Candidates(config, filter, excludeListener != 0);
+    }
+    private static List<CompanionProcess> Candidates(Configuration config, string filter, bool peersOnly) {
+        List<CompanionProcess> result = new List<CompanionProcess>();
+        using (ManagementObjectSearcher search = new ManagementObjectSearcher("SELECT ProcessId,ExecutablePath,CommandLine,CreationDate FROM Win32_Process WHERE " + filter)) {
             search.Options.EnsureLocatable = true;
             using (ManagementObjectCollection rows = search.Get())
             foreach (ManagementObject row in rows) {
                 using (row) {
-                    if (MatchesCandidate(row["ExecutablePath"] as string, row["CommandLine"] as string, config, () => ReadOwner(row))) {
-                        result.Add(new CompanionProcess {
-                            Id = Convert.ToInt32(row["ProcessId"], CultureInfo.InvariantCulture),
-                            Created = ManagementDateTimeConverter.ToDateTime((string)row["CreationDate"]).ToUniversalTime()
-                        });
+                    string command = row["CommandLine"] as string;
+                    // Only a separately proven listener can tolerate opaque non-listening peers.
+                    if (peersOnly && (String.IsNullOrWhiteSpace(command) || !MatchesArguments(command, config))) continue;
+                    if (MatchesCandidate(row["ExecutablePath"] as string, command, config, () => ReadOwner(row))) {
+                        int pid = Convert.ToInt32(row["ProcessId"], CultureInfo.InvariantCulture);
+                        string created = row["CreationDate"] as string;
+                        if (pid <= 0 || created == null || !Regex.IsMatch(created, @"^\d{14}\.\d{6}[-+]\d{3}$")) throw Failure("PORT_OWNER_UNVERIFIED");
+                        result.Add(new CompanionProcess { Id = pid, Created = ManagementDateTimeConverter.ToDateTime(created).ToUniversalTime() });
                     }
                 }
             }
@@ -198,19 +206,45 @@ internal static class CompanionHost {
     private static int Listener(Configuration config) {
         IPEndPoint[] listeners = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Where(p => p.Port == config.Port).ToArray();
         if (listeners.Length == 0) return 0;
-        if (listeners.Any(p => p.Address.ToString() != "127.0.0.1")) throw Failure("PORT_OWNER_UNVERIFIED");
+        if (listeners.Length != 1 || !listeners[0].Address.Equals(IPAddress.Loopback)) throw Failure("PORT_OWNER_UNVERIFIED");
         int size = 0; GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, 3, 0); if (size < 4) throw Failure("PORT_OWNER_UNVERIFIED");
         IntPtr table = Marshal.AllocHGlobal(size);
         try {
-            if (GetExtendedTcpTable(table, ref size, false, 2, 3, 0) != 0) throw Failure("PORT_OWNER_UNVERIFIED");
-            int count = Marshal.ReadInt32(table); HashSet<int> owners = new HashSet<int>(); int rowSize = Marshal.SizeOf(typeof(TcpRow));
+            uint error = GetExtendedTcpTable(table, ref size, false, 2, 3, 0);
+            if (error == 122) throw new NetworkInformationException((int)error); // Table grew between reads.
+            if (error != 0) throw Failure("PORT_OWNER_UNVERIFIED");
+            int count = Marshal.ReadInt32(table), owner = 0, rowSize = Marshal.SizeOf(typeof(TcpRow));
             for (int i = 0; i < count; i++) {
                 TcpRow row = (TcpRow)Marshal.PtrToStructure(IntPtr.Add(table, 4 + i * rowSize), typeof(TcpRow));
                 int port = (int)(((row.LocalPort & 255) << 8) | ((row.LocalPort >> 8) & 255));
-                if (row.State == 2 && port == config.Port && new IPAddress(row.LocalAddress).ToString() == "127.0.0.1") owners.Add((int)row.ProcessId);
+                if (row.State != 2 || port != config.Port) continue;
+                if (owner != 0 || !new IPAddress(row.LocalAddress).Equals(IPAddress.Loopback) || row.ProcessId == 0 || row.ProcessId > Int32.MaxValue) throw Failure("PORT_OWNER_UNVERIFIED");
+                owner = (int)row.ProcessId;
             }
-            if (owners.Count != 1) throw Failure("PORT_OWNER_UNVERIFIED"); return owners.Single();
+            if (owner == 0) throw Failure("PORT_OWNER_UNVERIFIED"); return owner;
         } finally { Marshal.FreeHGlobal(table); }
+    }
+    private static List<CompanionProcess> Inspect(Configuration config, Stopwatch clock, double budget, DateTime expires, int expected, out int listener) {
+        for (int attempt = 0; ; attempt++) {
+            Remaining(clock, budget, expires);
+            try {
+                listener = Listener(config);
+                if (expected != 0 && listener != expected) throw Failure("PORT_OWNER_UNVERIFIED");
+                if (listener == 0) return Discover(config);
+                expected = listener;
+                List<CompanionProcess> owner = Candidates(config, "ProcessId=" + listener.ToString(CultureInfo.InvariantCulture), false);
+                if (owner.Count != 1 || owner[0].Id != listener) throw Failure("PORT_OWNER_UNVERIFIED");
+                if (Discover(config, listener).Count != 0) throw Failure("MULTIPLE_COMPANIONS");
+                if (Listener(config) != listener) throw Failure("PORT_OWNER_UNVERIFIED");
+                Remaining(clock, budget, expires);
+                return owner;
+            } catch (ManagementException) {
+            } catch (COMException) {
+            } catch (NetworkInformationException) {
+            }
+            if (attempt >= 2 || Remaining(clock, budget, expires) <= 50) throw Failure("PORT_OWNER_UNVERIFIED");
+            Thread.Sleep(50);
+        }
     }
     private static int Remaining(Stopwatch clock, double budget, DateTime expires) {
         int remaining = (int)Math.Floor(Math.Min(budget - clock.ElapsedMilliseconds, (expires - DateTime.UtcNow).TotalMilliseconds));
@@ -352,7 +386,8 @@ internal static class CompanionHost {
                 Process launchedChild = null;
                 while (clock.ElapsedMilliseconds < budget && DateTime.UtcNow < expires) {
                     if (File.Exists(Path.Combine(config.Directory, "maintenance.json"))) throw Failure("MAINTENANCE_HOLD");
-                    List<CompanionProcess> processes = Discover(config); int listener = Listener(config);
+                    int listener;
+                    List<CompanionProcess> processes = Inspect(config, clock, budget, expires, 0, out listener);
                     if (processes.Count > 1) throw Failure("MULTIPLE_COMPANIONS");
                     bool unverified = launch != null && Text(launch, "state") == "created";
                     if (unverified && processes.Count == 0 && launchedChild != null && !launchedChild.HasExited) { Thread.Sleep(100); continue; }
@@ -365,11 +400,11 @@ internal static class CompanionHost {
                     }
                     if (unverified && (processes.Count != 1 || processes[0].Id != Number(launch, "pid") || IdentityTime(processes[0].Created) != Text(launch, "createdAt"))) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
                     if (listener != 0) {
-                        if (processes.Count != 1 || processes[0].Id != listener) throw Failure("PORT_OWNER_UNVERIFIED");
                         CompanionProcess process = processes[0]; Dictionary<string, object> status;
                         try { status = Status(config, process.Id, clock, budget, expires); } catch (WebException) { Thread.Sleep(100); continue; }
-                        List<CompanionProcess> recheck = Discover(config);
-                        if (recheck.Count != 1 || recheck[0].Id != process.Id || recheck[0].Created != process.Created || Listener(config) != process.Id) throw Failure("PORT_OWNER_UNVERIFIED");
+                        List<CompanionProcess> recheck = Inspect(config, clock, budget, expires, process.Id, out listener);
+                        if (recheck[0].Created != process.Created) throw Failure("PORT_OWNER_UNVERIFIED");
+                        if (File.Exists(Path.Combine(config.Directory, "maintenance.json"))) throw Failure("MAINTENANCE_HOLD");
                         if (unverified) {
                             if (launch["instanceId"] != null && (string)launch["instanceId"] != Text(status, "instanceId")) throw Failure("LAUNCH_RECONCILIATION_REQUIRED");
                             if (launch["instanceId"] == null) { launch["instanceId"] = Text(status, "instanceId"); SaveLaunchState(config, launch); }
@@ -381,6 +416,8 @@ internal static class CompanionHost {
                     }
                     if (processes.Count == 0) {
                         if (started) { Thread.Sleep(100); continue; }
+                        if (Listener(config) != 0) continue;
+                        if (File.Exists(Path.Combine(config.Directory, "maintenance.json"))) throw Failure("MAINTENANCE_HOLD");
                         if (clock.ElapsedMilliseconds >= budget || DateTime.UtcNow >= expires) throw Failure("HOST_REQUEST_EXPIRED");
                         launch = new Dictionary<string, object> { {"v", 1}, {"state", "pending"}, {"launchId", Guid.NewGuid().ToString("D")}, {"sourceHash", config.SourceHash}, {"requestedAt", DateTime.UtcNow.ToString("O")}, {"pid", null}, {"createdAt", null}, {"instanceId", null} };
                         SaveLaunchState(config, launch); Remaining(clock, budget, expires);

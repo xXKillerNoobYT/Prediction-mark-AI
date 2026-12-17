@@ -20,7 +20,12 @@
     let current={state:'unavailable',code:'HOST_TRANSPORT_UNAVAILABLE',attempts:0,checkedAt:null},record=null,port=null,pending=null,inFlight=null,closed=false;
     const store=chrome.storage?.session;
     const status=()=>({...current});
-    const publish=(state,reason)=>{current={state,code:code(reason),attempts:record?.attempts||0,checkedAt:new Date(now()).toISOString()};try{onChange(status());}catch{}return status();};
+    const publish=(state,reason,cached=false)=>{
+      const at=record?.checkedAt;
+      const checkedAt=Number.isSafeInteger(at)&&at>=record.openedAt&&at<=now()?new Date(at).toISOString():null;
+      current={state,code:code(reason),attempts:record?.attempts||0,checkedAt,cached};
+      try{onChange(status());}catch{}return status();
+    };
     async function persist(){await store.set({[KEY]:{...record}});}
     function detach(){const old=port;port=null;if(old)try{old.disconnect();}catch{}}
     function failure(reason){const e=Error(code(reason));e.code=code(reason);return e;}
@@ -72,7 +77,7 @@
     }
     async function run({retry=false,refresh=false}={}){
       if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
-      if(READY.has(current.state)&&port&&!refresh)return status();
+      if(READY.has(current.state)&&port&&!refresh&&!retry)return status();
       if(!store?.get||!store?.set)return publish('blocked','HOST_STATE_UNAVAILABLE');
       try{
         const stored=(await store.get(KEY))[KEY],at=now();
@@ -82,7 +87,7 @@
         if(retry||!record||stable){
           record={v:1,incidentId:randomId(),attempts:0,openedAt:at,deadlineAt:at+BUDGET_MS,state:'unavailable',code:'HOST_TRANSPORT_UNAVAILABLE',readyAt:null};
           if(!validRecord(record,at))return publish('blocked','HOST_STATE_UNAVAILABLE');
-        }else if(record.state==='blocked'&&!TRANSIENT.has(record.code))return publish('blocked',record.code);
+        }else if(record.state==='blocked'&&!TRANSIENT.has(record.code))return publish('blocked',record.code,true);
         for(;;){
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
           const before=now();
@@ -103,6 +108,7 @@
           const deadline=Math.min(record.deadlineAt,now()+REQUEST_MS);
           let reply;
           try{reply=await request(deadline);}catch(error){reply={state:'blocked',code:code(error?.code)};}
+          record.checkedAt=now();
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
           if(READY.has(reply.state)){
             record={...record,state:reply.state,code:reply.code,readyAt:now()};await persist();publish(reply.state,reply.code);
@@ -119,8 +125,19 @@
       }catch{detach();return publish('blocked','HOST_STATE_UNAVAILABLE');}
     }
     function ensure(options={}){
-      if(inFlight)return inFlight;
-      const task=run(options);inFlight=task;task.finally(()=>{if(inFlight===task)inFlight=null;});return task;
+      if(inFlight){
+        // A deliberate retry can join an active native check, never a cache lookup.
+        const active=inFlight;
+        if(options.retry&&!active.retry){
+          active.followup??=active.task.then(result=>result.cached||active.reused
+            ?ensure({retry:true}):result);
+          return active.followup;
+        }
+        return active.task;
+      }
+      const active={retry:!!options.retry,reused:READY.has(current.state)&&!!port&&!options.refresh};
+      const task=run(options);active.task=task;inFlight=active;
+      task.finally(()=>{if(inFlight===active)inFlight=null;});return task;
     }
     function dispose(){closed=true;if(pending){const item=pending;pending=null;clearTimer(item.timer);item.reject(failure('HOST_DISCONNECTED'));}detach();}
     return {ensure,status,dispose};

@@ -944,9 +944,9 @@ function startObserver(requested=()=>true){
   async function start(){
     if(observerBoot&&!await observerBoot)return failed('observer_initialization_failed');
     if(!valid())return failed('collector_changed');
-    if(!companionReady()){
+    if(companionStartup){
       let dependency;
-      try{dependency=await messageDeadline(ensureCompanion(),globalThis.CompanionStartup.BUDGET_MS+1000);}
+      try{dependency=await messageDeadline(ensureCompanion({retry:true}),globalThis.CompanionStartup.BUDGET_MS+1000);}
       catch{dependency={state:'blocked',code:'STARTUP_TIMEOUT'};}
       if(!valid())return failed('collector_changed');
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
