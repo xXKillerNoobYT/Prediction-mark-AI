@@ -51,6 +51,31 @@ test('post-close alarm survives wake, never reconciles the pre-refresh document,
   f.at+=90000;await again(true);assert.deepEqual(f.reloads,[2]);
   f.at+=900000;await again(true);assert.deepEqual(f.reloads,[2,2]);
 });
+test('interrupted refresh never commits the old page and retries once in the next scheduled interval',async()=>{
+  const f=fixture();f.at=due;await f.wake()(true);
+  assert.deepEqual(f.reloads,[2]);assert.equal(f.memory.predictHistoryReload.due,due);
+  // The worker can stop after persisting the marker, before navigation happens.
+  f.at+=60000;await f.wake()(true);assert.deepEqual(f.reloads,[2]);
+  f.at=due+900000;
+  assert.equal((await f.wake()(false)).status,'history_refresh_pending');
+  f.tab.active=true;await f.wake()(true);assert.deepEqual(f.reloads,[2]);
+  f.tab.active=false;await f.wake()(true);await f.wake()(true);
+  assert.deepEqual(f.reloads,[2,2]);assert.deepEqual(f.writes,[]);
+  f.document='after-recovery';await f.wake()(true);
+  assert.deepEqual(f.writes,['after-recovery']);assert.equal(f.memory.predictHistoryProgress.completed,due+900000);
+});
+test('a corroborated fill without a broker ID still gets its scheduled read, without heartbeat duplication',async()=>{
+  const f=fixture();f.book.readTargets=[];
+  f.book.historyComparisons=[{attemptId:'local',matched:true,side:'YES',limitCents:20,quantity:1,priceCents:20,
+    roundKey:'example|60,000.00',marketWindow:{start:new Date(close-900000).toISOString(),end:new Date(close).toISOString()}}];
+  await f.wake()(true);assert.ok(f.times.includes(due));assert.equal(f.calls.length,0);
+  f.at=due;await f.wake()(true);assert.deepEqual(f.reloads,[2]);assert.equal(f.writes.length,0);
+  f.document='new';await f.wake()(true);
+  assert.equal(f.calls.at(-1).confirmations.length,1);assert.equal(f.memory.predictHistoryProgress.completed,due);
+  assert.equal(f.writes.length,0);const count=f.calls.length;
+  f.at+=30000;await f.wake()(true);assert.equal(f.calls.length,count);
+  f.at=due+900000;await f.wake()(true);assert.deepEqual(f.reloads,[2,2]);
+});
 test('manual reads cannot commit a document pending replacement',async()=>{
   const f=fixture();f.at=due;await f.wake()(true);
   const result=await f.wake()(false);

@@ -2131,17 +2131,22 @@ async function collectPredictHistory(automatic){
   const orderIds=book.readTargets.filter(target=>target.state!=='SETTLED'||target.lastReceipt.feeCents===null).map(target=>target.brokerOrderId);
   // Hints omit local identifiers. Maintain the association after rejecting
   // unsupported terms, and never interpret an aggregate count as a receipt.
-  const unresolved=(book.historyComparisons||[]).filter(row=>(!automatic||!row.matched)&&PredictHistory.confirmationHints([row]).length);
+  const session=chrome.storage?.session;
+  const comparisons=book.historyComparisons||[];
+  if(!orderIds.length&&!comparisons.length)return {status:'no_known_receipts'};
   const progress=automatic?(await chrome.storage.local.get('predictHistoryProgress')).predictHistoryProgress:null;
+  const due=automatic?historySchedule(book.historyMarketEnds,Date.now()):null;
+  const needsRefresh=due!==null&&progress?.completed!==due;
+  // Corroboration is not settlement. Recheck those terms on a scheduled
+  // document replacement, without polling matched rows on ordinary ticks.
+  const unresolved=comparisons.filter(row=>(!automatic||!row.matched||
+    session&&needsRefresh&&Date.parse(row.marketWindow?.end)+300000<=due)&&PredictHistory.confirmationHints([row]).length);
   const cursor=Number.isSafeInteger(progress?.cursor)&&progress.cursor>=0?progress.cursor%unresolved.length||0:0;
   const targets=unresolved.slice(cursor,cursor+256);
   if(targets.length<256)targets.push(...unresolved.slice(0,Math.min(cursor,256-targets.length)));
   const candidates=targets.flatMap(row=>PredictHistory.confirmationHints([row]).map(hint=>({attemptId:row.attemptId,hint})));
   const confirmations=candidates.map(item=>item.hint);
   if(!orderIds.length&&!confirmations.length)return {status:'no_known_receipts'};
-  const due=automatic?historySchedule(book.historyMarketEnds,Date.now()):null;
-  const needsRefresh=due!==null&&progress?.completed!==due;
-  const session=chrome.storage?.session;
   const previous=session?(await session.get('predictHistoryReload')).predictHistoryReload:null;
   let tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&(PredictHistory.isHistoryUrl(tab.url)||PredictHistory.isHistoryUrl(tab.pendingUrl)));
@@ -2192,7 +2197,10 @@ async function collectPredictHistory(automatic){
     document=documentId;
     if(result.observedAt<requestStartedAt||receivedAt<result.observedAt||Date.now()-result.observedAt>=5000)
       return {status:'history_unverified',updated};
-    if(previous?.tabId===tab.id&&document===previous.documentId)return {status:'history_refresh_pending'};
+    // A worker can stop between persisting the marker and requesting reload.
+    // Only a later scheduled read may re-enter the guarded navigation below.
+    if(previous?.tabId===tab.id&&document===previous.documentId
+      &&!(offset===0&&needsRefresh&&due>previous.due))return {status:'history_refresh_pending'};
     if(offset===0&&needsRefresh&&session){
       const waiting=previous?.tabId===tab.id&&previous.due===due;
       if(!canRefresh||!result.refreshSafe||after.active!==false||after.pendingUrl||after.status!=='complete')
