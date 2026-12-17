@@ -585,8 +585,74 @@ function manualContinuationFixture(options={}){
       contractFingerprint:PublicRecords.contractFingerprint(o),eventId,instrumentId,symbol,
       priorOrderMarkets:[{roundKey:pause.roundKey,start:pause.windowStart,end:pause.windowEnd}]};
   };
-  return {provider,start,end,at,connection,override,successor,priorOrderStart,calls:()=>calls,hold(){held=true;provider.reconcileContext();return provider.status();}};
+  return {provider,start,end,at,now:()=>now,connection,override,successor,priorOrderStart,calls:()=>calls,hold(){held=true;provider.reconcileContext();return provider.status();}};
 }
+
+test('Manual workflow and companion recover a held countdown only after the new generation has a fresh pair',async()=>{
+  const Workflow=require('../extension/workflow-session.js');
+  for(const outcome of ['verified','Stop','zero','worker','unknown transport']){
+    const {provider,connection,now,at,end,hold,calls}=manualContinuationFixture();
+    let commandId=1;
+    const actions=[],flow=Workflow.create({now,readProvider:()=>provider.status(),
+      configureProvider:settings=>provider.updateSettings(settings),
+      controlProvider:body=>{actions.push(body.action);return provider.control({...body,commandId:++commandId});},
+      automatic:{status:()=>({state:'disarmed'}),disarm(){}},
+      prepareManualContinuation:(pause,successor,current)=>current()&&pause.observerGeneration==='reconnected'});
+    try{
+      provider.configure({key:'synthetic-offline-key',commandId});
+      provider.updateSettings({...provider.status().settings,intervalSeconds:30});
+      const started=await flow.start({mode:'manual',cycleLimit:2,limits:{...Workflow.defaults,roundLimit:2},requireStopped:true});
+      assert.equal(started.state,'running');
+      hold();assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+      at(end-1000,0,'unpaired');assert.equal((await flow.refresh()).recoveryPending,true);
+      at(end+225000,1,'missing');
+      const waiting=await flow.refresh();
+      assert.equal(waiting.remainingCycles,1);assert.equal(waiting.stopPending,false);
+      assert.equal(waiting.reason,'pending_next_cycle');assert.equal(waiting.deadline,started.deadline);
+      assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),0);
+      if(outcome==='Stop')await flow.stop();
+      if(outcome==='zero'){
+        at(end+900000,2,'missing');
+        const expired=await flow.refresh();
+        assert.equal(expired.remainingCycles,0);assert.equal(expired.reason,'countdown_complete');
+        assert.equal(provider.status().analysisSession.phase,'completed');
+      }
+      if(outcome==='worker')connection.instanceId='other';
+      if(outcome==='unknown transport')delete connection.hardDisconnectSequence;
+      Object.assign(connection,{connected:true,generation:'reconnected'});
+      await flow.refresh();assert.equal(actions.includes('continue_manual_ratings'),false);
+      at(outcome==='zero'?end+901000:end+230000,outcome==='zero'?2:1,'reconnected');
+      const result=await flow.refresh();
+      assert.equal(result.state==='running',outcome==='verified',outcome);
+      assert.equal(result.deadline,started.deadline);
+      assert.equal(provider.status().settings.intervalSeconds,30);
+      if(outcome==='verified'){
+        assert.equal(result.purpose,'ratings_only');assert.equal(result.remainingCycles,1);
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        assert.deepEqual(actions,['start','continue_manual_ratings']);
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(calls(),1);
+      }else{
+        assert.equal(actions.includes('continue_manual_ratings'),false);
+        assert.equal(provider.status().running,false);assert.equal(calls(),0);
+      }
+    }finally{provider.stop();}
+  }
+});
+
+test('Manual extended continuation requires an original transport record',()=>{
+  const {provider,start,end,at,hold,successor,connection}=manualContinuationFixture();
+  try{
+    start();
+    delete connection.hardDisconnectSequence;
+    const pause=hold().manualRatingsPause;
+    at(end+268000,1);
+    const refused=provider.control({action:'continue_manual_ratings',commandId:3,...pause,successor:successor()});
+    assert.equal(refused.running,false);
+    assert.equal(refused.manualRatingsPause,undefined);
+  }finally{provider.stop();}
+});
 
 test('Manual execution hold continues ratings only in the adjacent quarter on the original countdown and cadence',async()=>{
   const {provider,start,end,at,hold,successor,calls}=manualContinuationFixture();
@@ -662,11 +728,11 @@ test('Manual continuation scopes an earlier order only for the exact successor a
   }
 });
 
-for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no disconnect proof','stopped','stale proof','backward clock'])
-  test('Auto retains only the same observer across an interrupted execution hold: '+fault,async()=>{
+for(const mode of ['auto','manual'])for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no disconnect proof','stopped','stale proof','backward clock','unknown disconnect','replayed generation'])
+  test(mode+' retains only the same observer across an interrupted execution hold: '+fault,async()=>{
     const {provider,start,end,at,hold,successor,priorOrderStart,calls,connection,override}=manualContinuationFixture({scopePriorOrders:true});
     try{
-      const started=start(true,5,'auto');
+      const started=start(true,5,mode);
       assert.equal((await provider.tick()).status,'forecast_recorded');
       const original=hold().manualRatingsPause;
       assert.ok(original);
@@ -675,16 +741,19 @@ for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no
       const disconnected=provider.status();
       assert.deepEqual(disconnected.manualRatingsPause,original);
       assert.equal(disconnected.autoPauseOriginGeneration,undefined);
+      if(mode==='manual')assert.equal(disconnected.manualPauseAwaitingPair,true);
       assert.equal((await provider.tick()).status,'not_started');
       if(fault==='stopped')provider.control({action:'stop',commandId:3});
       if(fault==='wrong worker')connection.instanceId='other';
       if(fault==='wrong incident')override.incidentId='other';
       if(fault==='hard disconnect')connection.hardDisconnectSequence++;
       if(fault==='no disconnect proof')connection.disconnectSequence=0;
-      Object.assign(connection,{connected:true,generation:'reconnected'});
+      if(fault==='unknown disconnect')connection.lastDisconnectReason='unknown';
+      Object.assign(connection,{connected:true,generation:fault==='replayed generation'?'same':'reconnected'});
       at(fault==='backward clock'?end-7500:end+1000,1,'missing');
       assert.equal(provider.status().autoPauseOriginGeneration,undefined);
-      at(end+54000,1,'reconnected');
+      if(mode==='manual'&&fault==='none')assert.equal(provider.status().manualPauseAwaitingPair,true);
+      at(end+268000,1,'reconnected');
       const bound=provider.status(),pause=bound.manualRatingsPause;
       assert.equal(bound.running,false);assert.equal(calls(),1);
       if(!['none','stale proof'].includes(fault)){
@@ -692,14 +761,16 @@ for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no
         return;
       }
       assert.deepEqual(pause,{...original,observerGeneration:'reconnected'});
-      assert.equal(bound.autoPauseOriginGeneration,'same');
+      const origin=mode+'PauseOriginGeneration';
+      assert.equal(bound[origin],'same');
+      assert.equal(bound.manualPauseAwaitingPair,undefined);
       const proof=fault==='stale proof'?original:pause;
-      const resumed=provider.control({action:'continue_manual_ratings',commandId:4,...proof,autoContinuation:true,
+      const resumed=provider.control({action:'continue_manual_ratings',commandId:4,...proof,...(mode==='auto'?{autoContinuation:true}:{}),
         successor:successor(),priorOrderStart:priorOrderStart(proof)});
       assert.equal(resumed.running,fault==='none');
       if(fault==='none'){
-        assert.equal(resumed.autoPauseOriginGeneration,undefined);
-        assert.deepEqual(resumed.autoEntryContinuation,successor());
+        assert.equal(resumed[origin],undefined);
+        assert.deepEqual(resumed[mode+'EntryContinuation'],successor());
         assert.equal(resumed.analysisSession.deadline,started.analysisSession.deadline);
         assert.equal((await provider.tick()).status,'forecast_recorded');
         assert.equal(calls(),2);
@@ -707,11 +778,11 @@ for(const fault of ['none','hard disconnect','wrong worker','wrong incident','no
     }finally{provider.stop();}
   });
 
-for(const fault of ['none','stopped','hard disconnect','skipped window','different incident']){
-  test('Auto keeps the delayed post-buy successor idle until verified: '+fault,async()=>{
+for(const mode of ['auto','manual'])for(const fault of ['none','stopped','hard disconnect','skipped window','different incident']){
+  test(mode+' keeps the delayed post-buy successor idle until verified: '+fault,async()=>{
     const {provider,start,end,at,hold,connection,override,successor,priorOrderStart,calls}=manualContinuationFixture({scopePriorOrders:true});
     try{
-      const started=start(true,5,'auto');
+      const started=start(true,5,mode);
       assert.equal((await provider.tick()).status,'forecast_recorded');
       const proof=hold().manualRatingsPause;
       assert.ok(proof);
@@ -726,12 +797,12 @@ for(const fault of ['none','stopped','hard disconnect','skipped window','differe
       if(fault==='different incident')override.incidentId='other';
       if(fault==='skipped window')at(end+900000,2);
       else at(end+275000,1);
-      const result=provider.control({action:'continue_manual_ratings',commandId:4,...proof,autoContinuation:true,
+      const result=provider.control({action:'continue_manual_ratings',commandId:4,...proof,...(mode==='auto'?{autoContinuation:true}:{}),
         successor:successor(),priorOrderStart:priorOrderStart(proof)});
       assert.equal(result.running,fault==='none');
       assert.equal(result.analysisSession.deadline,started.analysisSession.deadline);
       if(fault==='none'){
-        assert.deepEqual(result.autoEntryContinuation,successor());
+        assert.deepEqual(result[mode+'EntryContinuation'],successor());
         assert.equal(result.lastForecast,null);
         assert.equal((await provider.tick()).status,'forecast_recorded');
         assert.equal(calls(),2);
@@ -795,7 +866,7 @@ for(const fault of ['stop','disconnect','key','new session','changed generation'
       if(fault==='mixed safety')override.reasons=['execution_uncertain','archive_unavailable'];
       if(fault==='persistence')override.persistence='unavailable';
       if(fault==='wrong receipt')body.anchorStart=proof.windowStart+'x';
-      const time=fault==='past grace'?end+120000:fault==='backward time'?end-10000:end+1000;
+      const time=fault==='past grace'?end+900000:fault==='backward time'?end-10000:end+1000;
       at(time,fault==='different market'?2:1);
       const resumed=provider.control({...body,successor:successor()});
       assert.equal(resumed.running,false);assert.notEqual(resumed.purpose,'ratings_only');
