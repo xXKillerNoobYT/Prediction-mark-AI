@@ -2087,7 +2087,7 @@ let historyTask=null;
 const predictHistoryUrl='https://robinhood.com/account/history?type=eventContracts';
 // Remember an already offered tab for this observation command. Closing it
 // must not cause a new tab every 30 seconds or on the next worker wake.
-let offeredHistory=null,historyRefresh=null;
+let offeredHistory=null;
 // Derive work from durable execution windows. A missed alarm is recovered by
 // the ordinary observer heartbeat or a fresh Start, including after a restart.
 function historySchedule(ends,now){
@@ -2100,15 +2100,16 @@ function historySchedule(ends,now){
   if(chrome.alarms?.create)void Promise.resolve(chrome.alarms.create('predict-history-due',{when})).catch(()=>{});
   return due;
 }
-async function offerHistory(commandId,current){
+async function offerHistory(commandId,current,due){
   const session=chrome.storage.session;
   const offered=session?(await session.get('offeredHistory')).offeredHistory:offeredHistory;
-  if(offered===commandId||offeredHistory===commandId||!current())return false;
+  if(offered===commandId||offeredHistory===commandId||!current()||!chrome.tabs.create)return false;
   const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
   if(!current()||state.enabled!==true||state.collectorCommandId!==commandId)return false;
-  await chrome.tabs.create({url:predictHistoryUrl,active:false});
+  const created=await chrome.tabs.create({url:predictHistoryUrl,active:false});
   offeredHistory=commandId;
-  if(session)await session.set({offeredHistory:commandId});
+  if(session)await session.set({offeredHistory:commandId,...(Number.isInteger(created?.id)?
+    {dedicatedHistoryId:created.id,...(due!==null?{predictHistoryReload:{due,tabId:created.id,documentId:null}}:{})}:{})});
   return true;
 }
 function checkPredictHistory(automatic){
@@ -2140,15 +2141,24 @@ async function collectPredictHistory(automatic){
   if(!orderIds.length&&!confirmations.length)return {status:'no_known_receipts'};
   const due=automatic?historySchedule(book.historyMarketEnds,Date.now()):null;
   const needsRefresh=due!==null&&progress?.completed!==due;
-  const tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
+  const session=chrome.storage?.session;
+  const previous=session?(await session.get('predictHistoryReload')).predictHistoryReload:null;
+  let tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&(PredictHistory.isHistoryUrl(tab.url)||PredictHistory.isHistoryUrl(tab.pendingUrl)));
-  if(automatic&&!tabs.length&&await offerHistory(owner.collectorCommandId,quiet))return {status:'history_opening'};
+  if(tabs.length>1&&session){
+    const {dedicatedHistoryId}=await session.get('dedicatedHistoryId');
+    tabs=tabs.filter(t=>t.id===dedicatedHistoryId);
+    if(!tabs.length)return {status:'history_tab_required'};
+  }
+  if(automatic&&!tabs.length&&await offerHistory(owner.collectorCommandId,quiet,due))return {status:'history_opening'};
   if(tabs.length!==1||tabs[0].discarded||tabs[0].frozen||tabs[0].pendingUrl||tabs[0].status==='loading'
     ||!PredictHistory.isHistoryUrl(tabs[0].url))return {status:'history_tab_required'};
   const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0;
   const sameTab=()=>navigation===(tabNavigationVersions.get(tab.id)||0);
-  const previous=automatic&&chrome.storage.session?
-    (await chrome.storage.session.get('predictHistoryReload')).predictHistoryReload:null;
+  // A user-visible tab must retain its content. Prefer a separate worker-owned
+  // document for the scheduled read, and leave refresh due until verified.
+  if(needsRefresh&&tab.active&&session&&await offerHistory(owner.collectorCommandId,quiet,due))
+    return {status:'history_opening'};
   const canRefresh=needsRefresh&&tab.active===false&&tab.url===predictHistoryUrl&&tab.status==='complete'
     &&!!chrome.storage.session&&!!chrome.tabs.reload;
   let refreshed=false;
@@ -2168,17 +2178,10 @@ async function collectPredictHistory(automatic){
     });
     try{receipt=await messageDeadline(pending,2000);}
     catch(error){
-      // A pre-reload history document has no listener. Repair a hidden exact
-      // history page once, leaving visible pages and other account routes alone.
-      if(automatic&&missingReceiver(error)&&tab.active===false&&tab.url===predictHistoryUrl
-        &&historyRefresh!==owner.collectorCommandId&&chrome.tabs.reload){
-        const latest=await collectorTab(tab.id);
-        if(quiet()&&sameTab()&&!latest?.pendingUrl&&latest?.status==='complete'
-          &&latest.url===tab.url&&latest.active===false&&!latest.discarded&&!latest.frozen){
-          historyRefresh=owner.collectorCommandId;
-          await chrome.tabs.reload(tab.id);
-        }
-      }
+      // A missing receiver cannot attest that a hidden page is untouched.
+      if(automatic&&session&&missingReceiver(error)&&tab.active===false&&tab.url===predictHistoryUrl
+        &&previous?.tabId!==tab.id&&await offerHistory(owner.collectorCommandId,()=>quiet()&&sameTab(),due))
+        return {status:'history_opening'};
       return {status:'history_unverified',updated};
     }finally{predictHistoryRequests.delete(requestId);}
     const {result,documentId,receivedAt}=receipt,after=await chrome.tabs.get(tab.id);
@@ -2189,9 +2192,9 @@ async function collectPredictHistory(automatic){
     document=documentId;
     if(result.observedAt<requestStartedAt||receivedAt<result.observedAt||Date.now()-result.observedAt>=5000)
       return {status:'history_unverified',updated};
-    if(offset===0&&needsRefresh){
+    if(previous?.tabId===tab.id&&document===previous.documentId)return {status:'history_refresh_pending'};
+    if(offset===0&&needsRefresh&&session){
       const waiting=previous?.tabId===tab.id&&previous.due===due;
-      if(waiting&&document===previous.documentId)return {status:'history_refresh_pending'};
       if(!canRefresh||!result.refreshSafe||after.active!==false||after.pendingUrl||after.status!=='complete')
         return {status:'history_refresh_deferred'};
       if(waiting&&document!==previous.documentId){

@@ -81,6 +81,7 @@
       if(!store?.get||!store?.set)return publish('blocked','HOST_STATE_UNAVAILABLE');
       try{
         const stored=(await store.get(KEY))[KEY],at=now();
+        let attempted=false;
         if(stored!==undefined&&!validRecord(stored,at))return publish('blocked','HOST_STATE_UNAVAILABLE');
         record=stored||null;
         const stable=record&&READY.has(record.state)&&record.readyAt!==null&&at-record.readyAt>=BUDGET_MS;
@@ -93,7 +94,7 @@
           const before=now();
           if(before<record.openedAt)return publish('blocked','HOST_STATE_UNAVAILABLE');
           if(record.attempts>=MAX_ATTEMPTS||before>=record.deadlineAt){
-            record={...record,state:'blocked',code:'STARTUP_BUDGET_EXHAUSTED'};await persist();return publish('blocked',record.code);
+            record={...record,state:'blocked',code:'STARTUP_BUDGET_EXHAUSTED'};await persist();return publish('blocked',record.code,!attempted);
           }
           // A cold restore can outlast one native request. Align its readiness check
           // with the original incident deadline, including after a worker wake.
@@ -107,6 +108,7 @@
           record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();publish('starting',record.code);
           const deadline=Math.min(record.deadlineAt,now()+REQUEST_MS);
           let reply;
+          attempted=true;
           try{reply=await request(deadline);}catch(error){reply={state:'blocked',code:code(error?.code)};}
           record.checkedAt=now();
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
