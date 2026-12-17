@@ -67,8 +67,7 @@
       const reviewedTradingNetCents=fee!==null&&limits&&(action==='CLOSE'||Number.isFinite(value.exitFeeReserveCents))?A.marginalValue({action,quantity,priceCents:limits.recommendedCents,
         probability:value.probability,feesCents:fee+(action==='CLOSE'?0:value.exitFeeReserveCents*quantity)}):null;
       const availableDeclaredCents=appEntry&&Number.isSafeInteger(app?.book.budget?.availableDeclaredCents)?app.book.budget.availableDeclaredCents:null;
-      if(appEntry&&(availableDeclaredCents===null||Number.isInteger(limits?.recommendedCents)
-        &&quantity*limits.recommendedCents+(fee??2*quantity)>availableDeclaredCents))reasons.push('declared_cap_exceeded');
+      if(appEntry&&(availableDeclaredCents===null||entryDebit(quantity,limits?.recommendedCents,fee)>availableDeclaredCents))reasons.push('declared_cap_exceeded');
       if(action==='BUY'&&fee!==null&&(reviewedTradingNetCents===null||reviewedTradingNetCents<=0))reasons.push('reviewed_edge_not_positive');
       const validUntil=Math.min(value.initialBuyQuoteProof?.validUntil??Infinity,Date.parse(value.expiresAt),Date.parse(value.currentQuoteObservedAt)+5000,Date.parse(privateContext?.observedAt)+5000,
         appEntry?(app?.book.validatedAt??-Infinity)+5000:Infinity,Date.parse(observation?.window?.end));
@@ -80,6 +79,10 @@
     }
     return {...model,sides,position:app?appPosition:knownPosition?position:{state:'unknown'},orders:app?app.orders:knownOrders?orders:{state:'unknown'},positionScope:app?'app-owned-entry':'verified-private-context'};
   }
+  function entryDebit(quantity,limit,fee){
+    if(!Number.isSafeInteger(quantity)||quantity<1||!Number.isSafeInteger(limit))return null;
+    return quantity*limit+(fee??2*quantity);
+  }
   // Eligibility is a projection. Native review and submission still revalidate their inputs.
   function entryDecision(p,minRating,now=Date.now()){
     const thresholdReason='strength_below_entry_threshold';
@@ -90,6 +93,10 @@
       ||p.eligible!==true&&!original.length)add('proposal_unavailable');
     if(!Number.isFinite(p?.validUntil)||!Number.isFinite(p?.validFrom)||!Number.isFinite(now)||now<p.validFrom||now>=p.validUntil)add('fresh_entry_evidence_required');
     if(p?.quoteStateVerified===false)add('quote_state_unverified');
+    const requiredCents=entryDebit(p?.quantity,p?.limits?.recommendedCents,p?.feeCents);
+    const shortfallCents=requiredCents!==null&&Number.isSafeInteger(p?.availableDeclaredCents)
+      ?Math.max(0,requiredCents-p.availableDeclaredCents):null;
+    if(shortfallCents>0)add('declared_cap_exceeded');
     if(p?.reviewedTradingNetCents!=null&&!(p.reviewedTradingNetCents>0))add('reviewed_edge_not_positive');
     if(!reasons.length&&!A.publicEligible({...p,eligible:true},{minRating:1},now))add('no_eligible_opportunity');
     const baseEligible=!reasons.length;
@@ -97,7 +104,7 @@
     else if(!Number.isInteger(p?.strength)||p.strength<minRating)add(thresholdReason);
     return {side:p?.side??null,roundKey:p?.roundKey??null,contractFingerprint:p?.contractFingerprint??null,score:p?.strength??null,
       limitCents:p?.limits?.recommendedCents??null,quantity:p?.quantity??null,expiresAt:p?.expiresAt??null,
-      availableDeclaredCents:p?.availableDeclaredCents??null,baseEligible,eligible:!reasons.length,blocker:reasons[0]??null,reasons};
+      availableDeclaredCents:p?.availableDeclaredCents??null,requiredCents,shortfallCents,baseEligible,eligible:!reasons.length,blocker:reasons[0]??null,reasons};
   }
   function ratings(args,now=Date.now()){
     const model=A.buildScenarios({...args,position:{state:'unknown'}},now);

@@ -8,7 +8,7 @@ if (globalThis.chrome?.storage) {
   const companionStartupMessages={HOST_NOT_INSTALLED:'Install the reviewed companion launcher.',HOST_PERMISSION_REQUIRED:'The companion launcher permission is required.',
     HOST_ORIGIN_REJECTED:'The launcher does not match this extension.',HOST_PROTOCOL_REJECTED:'The launcher request was rejected.',HOST_CONFIG_UNVERIFIED:'The launcher configuration is unverified.',
     SOURCE_MISMATCH:'The installed app source changed. Update the launcher installation.',NODE_MISMATCH:'The configured Node runtime changed.',WINDOWS_USER_MISMATCH:'The launcher belongs to another Windows profile.',
-    PORT_OWNER_UNVERIFIED:'Another or unverified process owns the companion port.',MULTIPLE_COMPANIONS:'Multiple companion processes need reconciliation.',STARTUP_BUSY:'Companion startup is in progress.',
+    PORT_OWNER_UNVERIFIED:'Windows could not verify the companion listener. Start Observer checks it again.',MULTIPLE_COMPANIONS:'Multiple companion processes need reconciliation.',STARTUP_BUSY:'Companion startup is in progress.',
     STARTUP_TIMEOUT:'Companion startup was not confirmed.',STARTUP_BUDGET_EXHAUSTED:'Automatic startup retries are exhausted. Use Retry companion startup in Settings.',
     MAINTENANCE_HOLD:'Companion startup is held for maintenance.',HOST_DISCONNECTED:'The companion launcher disconnected.',HOST_RESPONSE_UNVERIFIED:'The launcher response is unverified.',
     HOST_STATE_UNAVAILABLE:'Companion startup state is unavailable.',HOST_TRANSPORT_UNAVAILABLE:'The companion launcher is unavailable.',COMPANION_READY:'The companion launcher is ready.',
@@ -802,6 +802,11 @@ if (globalThis.chrome?.storage) {
       else if(advisoryValue)setText(prefix+'FillState',advisoryValue+' Buying is locked until the earlier order is verified.');
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
+      if(p?.action==='BUY'&&p.reasons?.includes('declared_cap_exceeded')){
+        const gate=Proposals.entryDecision(p,actionThreshold(),renderAt),status=byId(prefix+'FillState');
+        if(status&&gate.shortfallCents>0)status.textContent+=
+          ` Working budget needs ${gate.requiredCents}¢${p.feeCents==null?' (estimated fees)':''} · ${gate.availableDeclaredCents}¢ available · short ${gate.shortfallCents}¢.`;
+      }
       if(action==='BUY'&&currentMarketReady()&&quotes[side]?.askStatus==='unavailable'){
         const status=byId(prefix+'FillState');
         if(status)status.textContent+=' '+side+' executable ask unavailable.';
@@ -1197,8 +1202,13 @@ if (globalThis.chrome?.storage) {
     setText('collector', state.enabled !== true ? 'Collector stopped'
       : `Collector ${findingMarket ? 'Finding current market · ' : ''}${state.collectorStatus || 'waiting'}`);
     setText('log', `Last write report: ${state.logStatus || companion?.logStatus || 'unknown'}`);
-    setText('companionState', companionStartupMessage() || `Companion ${companionReachability}`
-      + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''));
+    const check=companionStartupView(),connection=companion?.observerConnection;
+    const checked=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():'unknown';
+    setText('companionState', [companionStartupMessage(),`Companion ${companionReachability}`
+      + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''),
+      check&&`Launcher check ${checked(check.checkedAt)}${check.cached?' (cached)':''}`,
+      connection&&`Observer ${connection.connected?'connected':'disconnected'} · last acknowledgment ${checked(connection.lastReceipt?.at)}`]
+      .filter(Boolean).join(' · '));
     setText('refreshSettings',companionRetrying?'Checking companion…':companionRetryAvailable()?'Retry companion startup':'Refresh status');
     if(byId('refreshSettings'))byId('refreshSettings').disabled=companionRetrying;
     setText('logDestination', companion?.logDestination
