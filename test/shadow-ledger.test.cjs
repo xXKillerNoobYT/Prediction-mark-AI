@@ -157,6 +157,18 @@ test('settlement uses exact saved identity and resolves only once; outcome and n
     'known settlement expense cannot be hidden by a cheaper closing-fee reserve');
   await f.ledger.resolvePending();assert.equal(calls,1);assert.equal(f.reopen().status().rounds.length,1,'resolver never creates an unobserved current quarter');
 });
+test('a delayed settlement remains eligible for a bounded read after restart and 24 hours',async t=>{
+  let calls=0;
+  const f=fixture(t,{settlementReader:{read:async identity=>++calls>6?settled(identity,f.now):{status:'unknown'}}});
+  f.ledger.observe(input());
+  const end=Date.parse(input().observation.window.end);
+  for(let i=0;i<6;i++){f.setNow(end+2000+i*300000);await f.ledger.resolvePending();}
+  assert.equal(f.ledger.settlementHistory().length,0);
+  f.setNow(end+25*3600000);
+  const after=f.reopen();await after.resolvePending();await after.resolvePending();
+  assert.equal(calls,7);assert.equal(after.settlementHistory().length,1);
+  assert.equal(f.reopen().settlementHistory().length,1);
+});
 test('EV history publishes only verified market resolutions and survives archive replay',async t=>{
   const f=fixture(t,{settlementReader:{read:async identity=>settled(identity,f.now,'NO')}});
   const market=input().observation;

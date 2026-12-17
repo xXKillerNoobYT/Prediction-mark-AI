@@ -2827,7 +2827,7 @@ test('no history tab on an empty ledger and no late history opening after Stop',
   await vm.runInContext('checkPredictHistory(true)',g.context);
   assert.equal(created.length,0);assert.equal(g.clicks(),0);
 });
-test('only one missing receiver on an untouched background history route can be refreshed',async()=>{
+test('a missing receiver never reloads a formerly visible history route',async()=>{
   const f=fixture({completionObserved:true});await f.ready();
   await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
   const g=fixture({initialState:journalState(f),historyRead:()=>[]});
@@ -2839,5 +2839,5 @@ test('only one missing receiver on an untouched background history route can be 
   await vm.runInContext('checkPredictHistory(true)',g.context);assert.deepEqual(refresh,[]);
   tab.active=false;
   for(let n=0;n<2;n++)await vm.runInContext('checkPredictHistory(true)',g.context);
-  assert.deepEqual(refresh,[3]);assert.equal(g.clicks(),0);
+  assert.deepEqual(refresh,[]);assert.equal(g.clicks(),0);
 });

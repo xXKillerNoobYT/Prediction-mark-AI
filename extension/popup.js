@@ -8,7 +8,7 @@ if (globalThis.chrome?.storage) {
   const companionStartupMessages={HOST_NOT_INSTALLED:'Install the reviewed companion launcher.',HOST_PERMISSION_REQUIRED:'The companion launcher permission is required.',
     HOST_ORIGIN_REJECTED:'The launcher does not match this extension.',HOST_PROTOCOL_REJECTED:'The launcher request was rejected.',HOST_CONFIG_UNVERIFIED:'The launcher configuration is unverified.',
     SOURCE_MISMATCH:'The installed app source changed. Update the launcher installation.',NODE_MISMATCH:'The configured Node runtime changed.',WINDOWS_USER_MISMATCH:'The launcher belongs to another Windows profile.',
-    PORT_OWNER_UNVERIFIED:'Another or unverified process owns the companion port.',MULTIPLE_COMPANIONS:'Multiple companion processes need reconciliation.',STARTUP_BUSY:'Companion startup is in progress.',
+    PORT_OWNER_UNVERIFIED:'Windows could not verify the companion listener. Start Observer checks it again.',MULTIPLE_COMPANIONS:'Multiple companion processes need reconciliation.',STARTUP_BUSY:'Companion startup is in progress.',
     STARTUP_TIMEOUT:'Companion startup was not confirmed.',STARTUP_BUDGET_EXHAUSTED:'Automatic startup retries are exhausted. Use Retry companion startup in Settings.',
     MAINTENANCE_HOLD:'Companion startup is held for maintenance.',HOST_DISCONNECTED:'The companion launcher disconnected.',HOST_RESPONSE_UNVERIFIED:'The launcher response is unverified.',
     HOST_STATE_UNAVAILABLE:'Companion startup state is unavailable.',HOST_TRANSPORT_UNAVAILABLE:'The companion launcher is unavailable.',COMPANION_READY:'The companion launcher is ready.',
@@ -159,6 +159,7 @@ if (globalThis.chrome?.storage) {
     if(value?.analysisSession?.phase==='completed'&&providerStatus?.analysisSession?.phase!=='completed'&&globalThis.Proposals){
       privateUiGeneration++;privateStatus={kind:'PAUSED',reason:'analysis_session_complete'};void privateRequest('PAUSE');
     }
+    if(providerStatus?.settings?.intervalSeconds!==value?.settings?.intervalSeconds)clearIntervalReceipt();
     providerStatus=value;providerReachable=true;providerCheckedAt=Date.now();
     if(stopUnconfirmed&&providerOff(value)){stopUnconfirmed=false;jevControlError='';}
   }
@@ -379,13 +380,23 @@ if (globalThis.chrome?.storage) {
     if (!element || element === document.activeElement || dirtyInputs.has(id)) return;
     element[checkbox ? 'checked' : 'value'] = value;
   }
+  function clearIntervalReceipt(){
+    if(byId('saveProviderInterval')?.disabled)return;
+    setText('providerIntervalStatus','');
+    setText('providerSettingsStatus','');
+  }
   function renderProviderIntervalHint(){
     const hint=byId('providerIntervalHint'),seconds=Number(byId('providerInterval')?.value);
     const active=providerStatus?.settings?.intervalSeconds;
-    const reported=Number.isInteger(active)&&active!==seconds?`Last reported interval: ${active} seconds. `:'';
-    const text=reported+(Number.isInteger(seconds)&&seconds>=30&&seconds<=60
-      ?'At 30 seconds or longer, forecasts expire before the next result. Try 24 seconds to leave time for a reply. Shorter intervals can increase Jev usage.'
-      :'Independent from observations.');
+    const reported=Number.isInteger(active)?`Last reported interval: ${active} seconds.`:'Jev interval unknown.';
+    const valid=Number.isInteger(seconds)&&seconds>=1&&seconds<=60;
+    const pending=valid&&active!==seconds&&dirtyInputs.has('providerInterval');
+    let text=reported;
+    if(providerStatus?.persistence?.available===false)text+=' Storage unconfirmed.';
+    if(!valid)text+=' Enter a whole number from 1 to 60.';
+    if(pending)text+=` ${seconds} seconds unapplied. Choose Apply Jev interval.`;
+    if(valid&&seconds>=30)text+=' At 30 seconds or longer, forecasts expire before the next result. Try 24 seconds to leave time for a reply.';
+    if(pending||seconds>=30)text+=' Shorter intervals can increase Jev usage.';
     if(hint&&hint.textContent!==text)hint.textContent=text;
   }
   function hydrateSettings() {
@@ -791,6 +802,11 @@ if (globalThis.chrome?.storage) {
       else if(advisoryValue)setText(prefix+'FillState',advisoryValue+' Buying is locked until the earlier order is verified.');
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
+      if(p?.action==='BUY'&&p.reasons?.includes('declared_cap_exceeded')){
+        const gate=Proposals.entryDecision(p,actionThreshold(),renderAt),status=byId(prefix+'FillState');
+        if(status&&gate.shortfallCents>0)status.textContent+=
+          ` Working budget needs ${gate.requiredCents}¢${p.feeCents==null?' (estimated fees)':''} · ${gate.availableDeclaredCents}¢ available · short ${gate.shortfallCents}¢.`;
+      }
       if(action==='BUY'&&currentMarketReady()&&quotes[side]?.askStatus==='unavailable'){
         const status=byId(prefix+'FillState');
         if(status)status.textContent+=' '+side+' executable ask unavailable.';
@@ -1186,8 +1202,13 @@ if (globalThis.chrome?.storage) {
     setText('collector', state.enabled !== true ? 'Collector stopped'
       : `Collector ${findingMarket ? 'Finding current market · ' : ''}${state.collectorStatus || 'waiting'}`);
     setText('log', `Last write report: ${state.logStatus || companion?.logStatus || 'unknown'}`);
-    setText('companionState', companionStartupMessage() || `Companion ${companionReachability}`
-      + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''));
+    const check=companionStartupView(),connection=companion?.observerConnection;
+    const checked=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():'unknown';
+    setText('companionState', [companionStartupMessage(),`Companion ${companionReachability}`
+      + (companionCheckedAt ? ` at last check ${companionCheckedAt}` : ''),
+      check&&`Launcher check ${checked(check.checkedAt)}${check.cached?' (cached)':''}`,
+      connection&&`Observer ${connection.connected?'connected':'disconnected'} · last acknowledgment ${checked(connection.lastReceipt?.at)}`]
+      .filter(Boolean).join(' · '));
     setText('refreshSettings',companionRetrying?'Checking companion…':companionRetryAvailable()?'Retry companion startup':'Refresh status');
     if(byId('refreshSettings'))byId('refreshSettings').disabled=companionRetrying;
     setText('logDestination', companion?.logDestination
@@ -2145,12 +2166,16 @@ if (globalThis.chrome?.storage) {
   on('researchFreezeStudy','click',freezeResearchStudy);
 
   for (const id of ['interval','providerInterval','roundLimit','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold','liveSyncEnabled','sizingMode','manualContracts','autoBudget','autoMaxContracts',...LIMIT_INPUTS,'workflowCycles']) {
-    on(id,'input',()=>{
+    const markEdited=()=>{
       dirtyInputs.add(id);
-      if(id==='providerInterval')renderProviderIntervalHint();
+      if(id==='providerInterval'){clearIntervalReceipt();renderProviderIntervalHint();}
+      if(id==='interval')setText('intervalStatus','');
+    };
+    on(id,'input',()=>{
+      markEdited();
       if(id==='workflowCycles'){autoConfirmation=null;renderWorkflow();}
     });
-    on(id,'change',()=>dirtyInputs.add(id));
+    on(id,'change',markEdited);
   }
   on('openSettings','click',()=>showTab('settings'));
   on('openOptionsShortcut','click',()=>chrome.runtime.openOptionsPage());
@@ -2266,32 +2291,41 @@ if (globalThis.chrome?.storage) {
   on('settingsStartJev','click',()=>providerControl('start'));
   on('settingsStopJev','click',()=>providerControl('stop'));
   on('disconnectJev','click',()=>providerControl('disconnect'));
-  on('saveProviderSettings','click',async()=>{
-    const button=byId('saveProviderSettings');
-    if(button.disabled)return;
-    const report=message=>setText('providerSettingsStatus',message);
+  on('saveProviderInterval','click',()=>saveProviderSettings(true));
+  on('saveProviderSettings','click',()=>saveProviderSettings(false));
+  async function saveProviderSettings(intervalOnly){
+    const timerButton=byId('saveProviderInterval'),settingsButton=byId('saveProviderSettings');
+    if(timerButton.disabled||settingsButton.disabled)return;
+    clearIntervalReceipt();
+    const report=message=>setText(intervalOnly?'providerIntervalStatus':'providerSettingsStatus',message);
     // Validate before sending anything (#29).
-    const intervalSeconds=Number(byId('providerInterval')?.value),missingScanThreshold=Number(byId('missingScanThreshold')?.value);
-    const assumption=id=>{const text=String(byId(id)?.value??'').trim();if(text==='')return null;
-      return /^\d+(?:\.\d{1,2})?$/.test(text)&&Number.isFinite(Number(text))&&Number(text)<=1000000?Number(text):undefined;};
-    const runningCostPerRoundCents=assumption('roundRunningCost'),settlementFeeCents=assumption('settlementFee');
+    const intervalSeconds=Number(byId('providerInterval')?.value);
     if(!Number.isInteger(intervalSeconds)||intervalSeconds<1||intervalSeconds>60){report('Not saved: Ask Jev every must be a whole number of seconds from 1 to 60.');return;}
-    if(!Number.isInteger(missingScanThreshold)||missingScanThreshold<1||missingScanThreshold>10){report('Not saved: incomplete scans must be a whole number from 1 to 10.');return;}
-    if(runningCostPerRoundCents===undefined||settlementFeeCents===undefined){report('Not saved: cost assumptions must be blank or 0 to 1,000,000 cents with at most two decimals.');return;}
-    const screenshotEnabled=byId('screenshotEnabled').checked;
-    if(!screenshotEnabled)cancelCapture();
-    const fields=['providerInterval','roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold'];
+    const body={intervalSeconds},fields=['providerInterval'];
+    if(!intervalOnly){
+      const missingScanThreshold=Number(byId('missingScanThreshold')?.value);
+      const assumption=id=>{const text=String(byId(id)?.value??'').trim();if(text==='')return null;
+        return /^\d+(?:\.\d{1,2})?$/.test(text)&&Number.isFinite(Number(text))&&Number(text)<=1000000?Number(text):undefined;};
+      const runningCostPerRoundCents=assumption('roundRunningCost'),settlementFeeCents=assumption('settlementFee');
+      if(!Number.isInteger(missingScanThreshold)||missingScanThreshold<1||missingScanThreshold>10){report('Not saved: incomplete scans must be a whole number from 1 to 10.');return;}
+      if(runningCostPerRoundCents===undefined||settlementFeeCents===undefined){report('Not saved: cost assumptions must be blank or 0 to 1,000,000 cents with at most two decimals.');return;}
+      const screenshotEnabled=byId('screenshotEnabled').checked;
+      if(!screenshotEnabled)cancelCapture();
+      Object.assign(body,{decisionCosts:{runningCostPerRoundCents,settlementFeeCents},screenshotEnabled,missingScanThreshold});
+      fields.push('roundRunningCost','settlementFee','screenshotEnabled','missingScanThreshold');
+    }
     const fieldValue=id=>id==='screenshotEnabled'?byId(id).checked:byId(id).value;
     const submitted=fields.map(id=>[id,fieldValue(id)]);
-    const matches=settings=>settings?.intervalSeconds===intervalSeconds&&settings.screenshotEnabled===screenshotEnabled
-      &&settings.missingScanThreshold===missingScanThreshold&&settings.decisionCosts?.runningCostPerRoundCents===runningCostPerRoundCents
-      &&settings.decisionCosts?.settlementFeeCents===settlementFeeCents;
+    const matches=settings=>settings?.intervalSeconds===intervalSeconds&&(intervalOnly||
+      settings.screenshotEnabled===body.screenshotEnabled&&settings.missingScanThreshold===body.missingScanThreshold
+      &&settings.decisionCosts?.runningCostPerRoundCents===body.decisionCosts.runningCostPerRoundCents
+      &&settings.decisionCosts?.settlementFeeCents===body.decisionCosts.settlementFeeCents);
     const generation=providerGeneration;
-    button.disabled=true;report('Saving Jev settings…');
+    timerButton.disabled=settingsButton.disabled=true;
+    report(intervalOnly?'Saving Jev interval…':'Saving Jev settings…');
     try {
       // The countdown belongs to the run controls, so this request never changes it.
-      const saved=await providerPost('/provider/settings',{decisionCosts:{runningCostPerRoundCents,settlementFeeCents},intervalSeconds,
-        screenshotEnabled,missingScanThreshold});
+      const saved=await providerPost('/provider/settings',body);
       const current=await readProviderStatus(generation);
       if(generation!==providerGeneration||!Number.isInteger(current?.settings?.intervalSeconds)){
         report('Save unconfirmed. Refresh status to check the Jev interval.');return;
@@ -2303,14 +2337,18 @@ if (globalThis.chrome?.storage) {
         report(`Jev is set to ${intervalSeconds} seconds in memory. Storage unconfirmed. Apply again when storage is available.`);return;
       }
       for(const [id,value] of submitted)if(fieldValue(id)===value)dirtyInputs.delete(id);
-      report(`Saved. Jev is set to ${intervalSeconds} seconds. Changed cost assumptions require a new forecast. Blank costs remain unknown.`);
+      if(dirtyInputs.has('providerInterval')){
+        report(`Saved. Jev is set to ${intervalSeconds} seconds. Your newer interval is still unapplied.`);return;
+      }
+      const message=`Saved. Jev is set to ${intervalSeconds} seconds.`;
+      report(message+(intervalOnly?'':' Changed cost assumptions require a new forecast. Blank costs remain unknown.'));
     } catch (error) {
       report(Number.isInteger(error?.status)?`Not saved: the companion rejected these settings (HTTP ${error.status}). Nothing changed.`
         :'Save unconfirmed. Refresh status to check the Jev interval.');
     } finally {
-      button.disabled=false;render();
+      timerButton.disabled=settingsButton.disabled=false;render();
     }
-  });
+  }
   for (const [id,value] of [['allowResearchEntry',{state:'none',hold:false}],['reportEntry',{state:'filled',hold:true}],['holdResearchEntry',{state:'unknown',hold:true}]]) {
     on(id,'click',()=>{
       const change=entryChange={...value,roundKey:companion?.roundKey,generation:++entryGeneration,postConfirmed:false,confirmed:false};entryStatus=null;
@@ -2348,7 +2386,7 @@ if (globalThis.chrome?.storage) {
     try { await chrome.storage.local.set({intervalSeconds:value}); }
     catch (error) { setText('intervalStatus', `Not saved: ${storageError(error)}.`); return; }
     dirtyInputs.delete('interval');
-    setText('intervalStatus', `Saved ${value}s.`);
+    setText('intervalStatus', `Observations saved at ${value}s. Jev unchanged.`);
   });
   async function stopObservations() {
     // A lost worker must not prevent the local Stop or companion notification.

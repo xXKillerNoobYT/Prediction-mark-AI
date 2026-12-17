@@ -392,9 +392,10 @@
         &&/^Buy (Yes|No)$/.test(text(node))&&node.getAttribute('tabindex')==='0'&&node.getAttribute('aria-disabled')==='false'
         &&!node.closest('[disabled], [inert], [aria-disabled="true"]')?node:null;
     }
+    const waitAttempts=25;
     async function waitFor(readValue,check){
-      for(let attempt=0;attempt<25;attempt++){
-        if(!check())return null;const value=readValue();if(value)return value;
+      for(let attempt=0;attempt<waitAttempts;attempt++){
+        if(!check())return null;const value=readValue(attempt);if(value)return value;
         await new Promise(resolve=>setTimeout(resolve,40));
       }
       return null;
@@ -671,12 +672,16 @@
       const env=readPublic(),o=env.observation;
       if(!scope?.isConnected||!visible(scope)||!o||o.roundKey!==review.binding.roundKey||o.sourceUrl!==review.binding.sourceUrl
         ||!targetMatches(scope,scope,o))return {diagnostic:'receipt_fields_unverified'};
-      const orderId=value(scope,['Order ID','Order number']),nativeStatus=value(scope,['Status']);
+      const orderId=value(scope,['Order ID','Order number']),nativeStatus=value(scope,['Status','Order status']);
       if(!/^[A-Za-z0-9_:-]{1,120}$/.test(orderId||''))return {diagnostic:'receipt_id_unverified'};
       const status=({Pending:'PENDING','Partially filled':'PARTIALLY_FILLED',Filled:'FILLED',Canceled:'CANCELED',Rejected:'REJECTED',Expired:'EXPIRED',Settled:'SETTLED'})[nativeStatus];
       const side=value(scope,['Side'])?.toUpperCase(),quantity=count(value(scope,['Contracts','Quantity']));
-      const filledQuantity=count(value(scope,['Filled contracts'])),remainingQuantity=count(value(scope,['Remaining contracts']));
-      const limitCents=cents(value(scope,['Limit price','Limit Price'])),feeText=value(scope,['Total fees','Fees paid']);
+      const filled=value(scope,['Filled contracts','Filled quantity']),fraction=/^(\d{1,7}) of (\d{1,7})$/.exec(filled);
+      const remaining=['Remaining contracts','Remaining quantity'],fees=['Total fees','Fees paid','Commission and fees'];
+      const terms=all(scope,'dt').map(text);
+      const filledQuantity=fraction?Number(fraction[1]):count(filled);
+      const remainingQuantity=fraction&&!terms.some(name=>remaining.includes(name))?quantity-filledQuantity:count(value(scope,remaining));
+      const limitCents=cents(value(scope,['Limit price','Limit Price'])),feeText=value(scope,fees);
       const feeCents=feeText===null?null:cents(feeText),sourceUpdatedAt=Date.parse(value(scope,['Updated at']));
       const observedAt=now();
       const quantitiesValid=status==='PENDING'?filledQuantity===0&&remainingQuantity===quantity
@@ -690,6 +695,8 @@
       // It is not a receipt or permission to retry.
       const reference=matches&&status&&currentUpdate?{orderId,sourceUpdatedAt}:null;
       if(!reference||!Number.isSafeInteger(filledQuantity)||!Number.isSafeInteger(remainingQuantity)
+        ||fraction&&(Number(fraction[2])!==quantity||!['PARTIALLY_FILLED','FILLED','SETTLED'].includes(status))
+        ||feeText===null&&terms.some(name=>fees.includes(name))
         ||!quantitiesValid
         ||feeText!==null&&(!Number.isSafeInteger(feeCents)||feeCents<0))return {diagnostic:'receipt_fields_unverified',reference};
       return {receipt:{brokerOrderId:orderId,status,side,quantity,limitCents,filledQuantity,remainingQuantity,feeCents,feeUnit:feeCents===null?null:'cents',
@@ -746,9 +753,10 @@
           ||!['Order ID','Order number','Updated at','Filled quantity','Payout if correct',...feeNames].includes(text(node)))
         ||!/^[A-Za-z0-9_:-]{1,120}$/.test(brokerOrderId||'')
         ||all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))&&text(node.nextElementSibling)===brokerOrderId).length!==1
-        ||!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(updated)
-        ||!Number.isSafeInteger(sourceUpdatedAt)
         ||fees.length&&(!Number.isSafeInteger(feeCents)||feeCents<0))return null;
+      if(!fields.some(node=>text(node)==='Updated at'))return {priceCents,pendingId:brokerOrderId};
+      if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(updated)
+        ||!Number.isSafeInteger(sourceUpdatedAt))return null;
       return {brokerOrderId,sourceUpdatedAt,feeCents,priceCents};
     }
     function watchCompletion(slot,scope,button,review,permit,startedAt,existingIds){
@@ -757,7 +765,7 @@
       const {form,parent,left,right}=slot,identity=summaryOrigin?.identityNode;
       if([...form.querySelectorAll('*')].some(node=>completionHeading.test(normalized(node.textContent))))return null;
       const previousControls=new WeakSet(document.querySelectorAll('button, [role="button"]'));
-      let clickedAt=null,submitted=false,conflict=false,changed=false,removed=false,successor;
+      let clickedAt=null,submitted=false,conflict=false,changed=false,removed=false,successor,pendingId;
       const events=['click','input','change','submit'];
       function interaction(event){
         if(writing&&event.type==='click'&&event.target===button&&clickedAt===null)clickedAt=now();
@@ -795,18 +803,21 @@
         const details=completionDetails(result,review,o),observedAt=now();
         if(!details||expectedPrice!==undefined&&details.priceCents!==expectedPrice||observedAt<clickedAt||observedAt>=permit.expiresAt)return null;
         const {priceCents,brokerOrderId,feeCents,sourceUpdatedAt}=details,quantity=review.quantity;
-        // A matching completion without an order ID is only a diagnostic. Keep the full reservation.
+        const candidateId=details.pendingId??brokerOrderId;
+        if(pendingId&&pendingId!==candidateId||existingIds.has(candidateId)){conflict=true;return null;}
+        pendingId=candidateId;
+        // A missing ID or timestamp leaves only a diagnostic. Keep the full reservation.
         if(!brokerOrderId)return {completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
           generation:permit.binding.generation,observedAt,priceCents}};
-        if(existingIds.has(brokerOrderId)||sourceUpdatedAt<clickedAt||sourceUpdatedAt>observedAt)return null;
+        if(sourceUpdatedAt<clickedAt||sourceUpdatedAt>observedAt)return null;
         return {receipt:{brokerOrderId,status:'FILLED',side:review.side,quantity,limitCents:review.limitCents,filledQuantity:quantity,
           remainingQuantity:0,feeCents,feeUnit:feeCents===null?null:'cents',observedAt,receivedAt:observedAt,sourceUpdatedAt}};
       }
       // The compact confirmation can paint before its ID and timestamp. Only
       // observe the very same result and Done control, never dispatch again.
-      async function follow(result,first,check){
+      async function follow(result,first,check,attempt){
         const done=all(result,'button, [role="button"]')[0];
-        for(let poll=0;poll<3&&permit.expiresAt-now()>200;poll++){
+        for(let poll=attempt+1;poll<waitAttempts&&permit.expiresAt-now()>200;poll++){
           await new Promise(resolve=>setTimeout(resolve,40));
           if(!check()||!result.contains(done)||all(result,'button, [role="button"]')[0]!==done)return null;
           const next=read(result,first.completion.priceCents);
@@ -833,7 +844,7 @@
       try{
         if(!button||!click(button,()=>check()&&readyForFinalClick(review,tabId,button)))return noClick('submission_not_started');
         let receiptDiagnostic,reference=null,conflict=false;
-        const outcome=await waitFor(()=>{
+        const outcome=await waitFor(attempt=>{
           if(now()>=permit.expiresAt)return null;
           let result=scope;
           if(!scope.isConnected){
@@ -855,7 +866,7 @@
             const completed=watch.read(result);
             if(completed?.completion){
               receiptDiagnostic='receipt_fields_unverified';
-              return watch.follow(result,completed,check);
+              return watch.follow(result,completed,check,attempt);
             }
             if(completed)return completed;
           }

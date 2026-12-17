@@ -283,11 +283,12 @@
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
         ...(observedCompletions.length?{observedCompletions}:{}),
         ...(historyFills.length?{historyFills,unreferencedCount:unresolved.length-withReference}:{}),
-        ...(includeHistory?{historyComparisons:Array.from(terms.values(),({a,context})=>{
-          return {attemptId:a.attemptId,matched:saved?.has(a.attemptId)===true,
-            roundKey:a.roundKey,marketWindow:copy(context.marketWindow),side:a.side,quantity:a.quantity,
-            limitCents:a.limitCents,priceCents:context.completion?.priceCents??null};
-        })}:{}),
+        ...(includeHistory?{historyMarketEnds:Array.from(new Set(value.contexts.map(c=>new Date(c.marketWindow.end).toISOString()))).sort(),
+          historyComparisons:Array.from(terms.values(),({a,context})=>{
+            return {attemptId:a.attemptId,matched:saved?.has(a.attemptId)===true,
+              roundKey:a.roundKey,marketWindow:copy(context.marketWindow),side:a.side,quantity:a.quantity,
+              limitCents:a.limitCents,priceCents:context.completion?.priceCents??null};
+          })}:{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
           debitedCents:summary.debitedCents,availableDeclaredCents:summary.availableDeclaredCents},
         currentRound:binding?{roundKey:binding.roundKey,contractFingerprint:binding.contractFingerprint,ownPosition,ownOrders,
@@ -421,7 +422,13 @@
             const proof={kind:'validated-own-journal',ledgerId:s.ledgerId,revision:s.revision,attemptId,brokerOrderId:r.brokerOrderId,
               accountScope:r.accountScope,contractFingerprint:r.contractFingerprint,reviewFingerprint:r.reviewFingerprint,receiptSequence:r.receiptSequence,validatedAt:now()};
             result=receipts.resumeKnown(anchor,outcome.receipt,proof,outcome.proof,outcome.currentBinding,now());
-          }else if(outcome.kind==='receipt'&&live&&decoders.has(attemptId))result=receipts.accept(decoders.get(attemptId),outcome.receipt,outcome.proof,outcome.currentBinding,now());
+          }else if(outcome.kind==='receipt'&&live&&outcome.proof?.kind==='submit_ack'&&decoders.has(attemptId)){
+            const initial=decoders.get(attemptId);
+            result=receipts.accept(initial,outcome.receipt,outcome.proof,outcome.currentBinding,now());
+            // The original submit can replay after a newer journal read. A replay never supersedes it.
+            if(result===initial&&!result.revoked&&context.receipt)
+              return book(previous,{roundKey:item.roundKey,contractFingerprint:item.contractFingerprint});
+          }
           const acknowledged=result?.status==='UNKNOWN'&&result.reason==='submission_acknowledged'&&outcome.receipt?.status==='ACKNOWLEDGED'&&!!result.brokerOrderId&&!result.revoked;
           if(!result||result.status==='UNKNOWN'&&!acknowledged||result.revoked)fail('own_submission_unresolved');
           if(outcome.kind==='read'&&item.state===result.status&&context.receipt&&
@@ -433,7 +440,9 @@
             remainingQuantity:result.remainingQuantity,ownership:'native-submit-correlated',observedAt:result.observedAt,receivedAt:result.receivedAt,
             sourceUpdatedAt:result.sourceUpdatedAt,feeCents:result.feeCents,feeUnit:result.feeUnit};
           ledger=core.applyOwnedReceipt(s,{...row,status:acknowledged?'UNKNOWN':row.status,expectedRevision:s.revision,at:now()});
-          if(acknowledged)ledger=core.markUnknown(ledger,{expectedRevision:ledger.revision,attemptId,at:now()});nextReceipt=row;decoders.set(attemptId,result);
+          if(acknowledged)ledger=core.markUnknown(ledger,{expectedRevision:ledger.revision,attemptId,at:now()});
+          nextReceipt=row;
+          if(outcome.kind==='receipt')decoders.set(attemptId,result);
         }
       }catch{ledger=core.markUnknown(s,{expectedRevision:s.revision,attemptId,at:now()});}
       const contexts=previous.contexts.map(value=>value===context?{...value,receipt:nextReceipt,...(completion?{completion}:{})}:value);

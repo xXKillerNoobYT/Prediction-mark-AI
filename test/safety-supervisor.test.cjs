@@ -682,7 +682,7 @@ test('R1 adjacent incomplete BTC successor retains only bounded analysis recover
       assert.equal(s.observe(old).acquisitionGrace,true);}
     now=start+920000;const next=verifiedWorkerInput(now,1);next.snapshot.liveUsable=false;next.snapshot.liveMissing=['event source freshness unverified'];
     const waiting=s.observe(next);assert.equal(waiting.dataRecoveryEligible,true);assert.equal(waiting.ready,false);assert.equal(waiting.boundaryGrace,false);
-    assert.equal(waiting.recoveryDeadline,new Date(start+1020000).toISOString());
+    assert.equal(waiting.recoveryDeadline,new Date(start+1800000).toISOString());
     now=start+932000;s.observe(verifiedWorkerInput(now,1));
     assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),true);assert.equal(s.status().ready,true);
   }
@@ -691,8 +691,8 @@ test('R1 rollover candidate deadline never slides and expires even without anoth
   let now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
   const bad=()=>{const value=verifiedWorkerInput(now,1);value.snapshot.liveUsable=false;return value;};
   now=start+920000;const deadline=s.observe(bad()).recoveryDeadline;assert.equal(s.status().dataRecoveryEligible,true);
-  for(const at of [950000,1019999]){now=start+at;assert.equal(s.observe(bad()).dataRecoveryEligible,true);assert.equal(s.status().recoveryDeadline,deadline);}
-  now=start+1020000;assert.equal(s.status().dataRecoveryEligible,false);s.observe(verifiedWorkerInput(now,1));
+  for(const at of [950000,1020000,1799999]){now=start+at;assert.equal(s.observe(bad()).dataRecoveryEligible,true);assert.equal(s.status().recoveryDeadline,deadline);}
+  now=start+1800000;assert.equal(s.status().dataRecoveryEligible,false);s.observe(verifiedWorkerInput(now,1));
   assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),false);
 });
 test('R1 rollover candidate rejects hard faults, identity hopping and invalid completion proof',()=>{
@@ -723,14 +723,39 @@ test('R1 rollover candidate rejects hard faults, identity hopping and invalid co
     assert.deepEqual(fresh,before,'source evidence is never renewed');
   }
 });
-test('R1 new-first candidate admits valid proof only before the original cutoff budget',()=>{
-  for(const offset of [119999,120000]){
+test('R1 new-first candidate admits valid proof only before the immediate successor ends',()=>{
+  for(const offset of [119999,120000,268000,899999,900000]){
     let now=start+894000;const s=createSafetySupervisor({now:()=>now});s.observe(verifiedWorkerInput(now));
     now=start+920000;const first=verifiedWorkerInput(now,1);first.snapshot.liveUsable=false;const waiting=s.observe(first);assert.equal(waiting.dataRecoveryEligible,true);
     const deadline=waiting.recoveryDeadline;now=start+950000;const next=verifiedWorkerInput(now,1);next.snapshot.liveUsable=false;
     assert.equal(s.observe(next).dataRecoveryEligible,true);assert.equal(s.status().recoveryDeadline,deadline);
     now=start+900000+offset;s.observe(verifiedWorkerInput(now,1));
-    assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),offset<120000);
+    assert.equal(s.recoverData({startedAt:start+1000,generation:'first',instanceId:worker}),offset<900000);
+  }
+});
+test('an incomplete successor stays idle across a proven ACK timeout until a fresh same-worker pair',()=>{
+  for(const fault of ['none','unknown','worker','Stop','stale','unproven','replayed generation','no generation','hard']){
+    let now=start+894000;const s=createSafetySupervisor({now:()=>now}),intent={startedAt:start+1000,generation:'first',instanceId:worker};
+    s.observe(verifiedWorkerInput(now));
+    now=start+920000;const gap=verifiedWorkerInput(now,1);gap.snapshot.liveUsable=false;
+    assert.equal(s.observe(gap).dataRecoveryEligible,true);
+    now=start+1020000;const lost=structuredClone(gap);
+    Object.assign(lost.connection,{connected:false,generation:null,lastDisconnectReason:'capture_ack_timeout',disconnectSequence:1});
+    if(fault==='unknown')lost.connection.lastDisconnectReason='unknown';
+    if(fault==='unproven')delete lost.connection.disconnectSequence;
+    if(fault==='worker')lost.connection.instanceId='other';
+    if(fault==='Stop')lost.collectorStopped=true;
+    if(fault==='hard')lost.connection.hardDisconnectSequence++;
+    const paused=s.observe(lost);
+    assert.equal(paused.dataRecoveryEligible,['none','stale','replayed generation','no generation'].includes(fault),fault);
+    assert.equal(paused.resumeAvailable,false,fault);
+    assert.equal(s.recoverData(intent),false,fault);
+    now=start+1168000;const fresh=verifiedWorkerInput(now,1,fault==='replayed generation'?'first':'new');
+    Object.assign(fresh.connection,{disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+    if(fault==='stale')fresh.snapshot.acquisition.capturedAt=new Date(now-5000).toISOString();
+    if(fault==='no generation')delete fresh.connection.generation;
+    s.observe(fresh);
+    assert.equal(s.recoverData(intent),fault==='none',fault);
   }
 });
 test('R2 existing OLD-first incidents retain verified later-quarter recovery after cutoff plus 901 seconds',()=>{

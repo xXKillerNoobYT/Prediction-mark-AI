@@ -87,6 +87,56 @@ test('ACK timeout records a public reason and reconnect retains only the same RA
   assert.equal(f.transport.acceptsRecord(f.capture(current)),true);
 });
 
+test('a disconnected receipt remains historical when its original countdown reaches zero',()=>{
+  const f=offlineTransport(),socket=f.connect('worker'),cycle=socket.messages[0];
+  const workflow={mode:'manual',state:'paused',reason:'pending_next_cycle',remainingCycles:2,cycleLimit:2,
+    deadline:'2026-11-15T00:00:00.000Z',recoveryPending:true,stopPending:false};
+  socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received',diagnostics:{workflow}})));
+  const original=JSON.parse(JSON.stringify(f.transport.status().lastReceipt));
+  assert.equal(f.transport.status().lastReceiptStale,false);
+  assert.equal(f.transport.status().receiptCountdownExpired,false);
+  f.poll();f.advance(5000);f.poll();
+  assert.equal(f.transport.status().lastReceiptStale,true);
+  assert.equal(f.transport.status().receiptCountdownExpired,false);
+  f.advance(26*60000-5000);
+  assert.equal(f.transport.status().receiptCountdownExpired,true);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.transport.status().lastReceipt)),original);
+  f.connect('worker');
+  assert.equal(f.transport.status().lastReceiptStale,null);
+  assert.equal(f.transport.status().receiptCountdownExpired,null);
+});
+
+test('a late ACK arriving before the timeout poll cannot publish a workflow receipt',()=>{
+  const f=offlineTransport(),socket=f.connect('worker'),cycle=socket.messages[0];
+  f.advance(5000);
+  socket.emit('message',Buffer.from(JSON.stringify({...cycle,type:'cycle',status:'received'})));
+  assert.equal(f.transport.status().lastDisconnectReason,'capture_ack_timeout');
+  assert.equal(f.transport.status().connected,false);
+  assert.equal(f.transport.status().lastReceipt,null);
+});
+
+test('an ACK timeout invalidates the old generation before the asynchronous socket close',()=>{
+  const f=offlineTransport(),socket=f.connect('worker'),cycle=socket.messages[0];
+  socket.terminate=()=>{socket.readyState=2;};
+  f.advance(5000);f.poll();
+  const pendingClose=f.transport.status();
+  assert.equal(pendingClose.connected,false);
+  assert.equal(pendingClose.generation,null);
+  assert.equal(pendingClose.lastDisconnectReason,'capture_ack_timeout');
+  assert.equal(f.transport.acceptsRecord(f.capture(cycle)),false);
+  socket.emit('close');
+  assert.equal(f.transport.status().disconnectSequence,1);
+});
+
+test('a temporary worker replacement cannot hide behind the old worker reconnecting',()=>{
+  const f=offlineTransport();
+  f.connect('original').terminate();
+  f.connect('other').terminate();
+  f.connect('original');
+  assert.equal(f.transport.status().instanceId,'original');
+  assert.equal(f.transport.status().hardDisconnectSequence,2);
+});
+
 test('a hard protocol fault survives same-worker supersession and another soft disconnect before safety polling',()=>{
   const f=offlineTransport(),worker='11111111-1111-4111-8111-111111111111',first=f.connect(worker);
   first.emit('message',Buffer.from('invalid JSON'));

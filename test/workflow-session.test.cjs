@@ -329,7 +329,7 @@ test('Manual continuation requires a deliberate start, an exact marker and fresh
     ['old round key',{},f=>{f.successor.roundKey=f.pause.roundKey;},true],
     ['missing exchange identity',{},f=>{delete f.successor.exchangeContractId;},true],
     ['stale public capture',{},f=>{f.successor.capturedAt=iso(BASE+835000);},true],
-    ['expired rollover allowance',{},f=>{f.advance(120000);f.successor.capturedAt=iso(BASE+960000);},false]
+    ['expired successor',{},f=>{f.advance(900000);f.successor.capturedAt=iso(BASE+1740000);},false]
   ]){
     let admissions=0;const f=await continuationFixture(()=>{admissions++;return true;},options);
     f.makeReady();change(f);
@@ -338,6 +338,80 @@ test('Manual continuation requires a deliberate start, an exact marker and fresh
     assert.equal(f.controls[0].manualContinuation,options.requireStopped===false||options.mode==='auto'||options.cycleLimit===0?undefined:true,name);
     assert.equal(result.reason==='pending_next_cycle',shouldWait,name);
   }
+});
+
+test('Manual can verify a delayed immediate successor without extending its original countdown',async()=>{
+  for(const lag of [120000,268000,899999]){
+    const f=await continuationFixture(()=>true);
+    f.makeReady();f.advance(lag);f.successor.capturedAt=iso(BASE+840000+lag);
+    const result=await f.flow.refresh();
+    assert.equal(result.state,'running');assert.equal(result.purpose,'ratings_only');
+    assert.equal(result.remainingCycles,4);assert.equal(result.deadline,f.started.deadline);
+    assert.equal(result.automatic.state,'disarmed');
+  }
+});
+
+test('Manual requires both the original transport and a fresh successor before rebind',async()=>{
+  for(const fault of ['none','worker','incident','anchor','unknown','no origin','other origin','late Stop','late response']){
+    const f=await continuationFixture(()=>true);
+    assert.equal((await f.flow.refresh()).reason,'pending_next_cycle');
+    f.provider.manualPauseAwaitingPair=fault!=='unknown';
+    f.provider.safety.observerGeneration=null;
+    if(fault==='worker')f.provider.safety.observerInstanceId='other';
+    if(fault==='incident')f.provider.safety.incidentId='other';
+    if(fault==='anchor')f.provider.analysisSession.anchorStart=f.pause.windowEnd;
+    const awaiting=await f.flow.refresh();
+    const rejected=['worker','incident','anchor','unknown'].includes(fault);
+    assert.equal(awaiting.recoveryPending,!rejected,fault);
+    assert.equal(f.flow.check(f.review()),'workflow_not_running',fault);
+    if(fault==='late Stop')await f.flow.stop();
+    f.advance(268000);
+    f.provider.safety.observerGeneration='fresh';
+    f.makeReady();f.successor.capturedAt=iso(BASE+1108000);
+    delete f.provider.manualPauseAwaitingPair;
+    f.pause.observerGeneration='fresh';
+    if(fault!=='no origin')f.provider.manualPauseOriginGeneration=fault==='other origin'?'other':'original-pair';
+    if(fault==='late response')f.continuationHook(()=>{f.advance(5*900000);f.provider.purpose='ratings_only';});
+    const result=await f.flow.refresh();
+    assert.equal(result.state==='running',fault==='none',fault);
+    assert.equal(result.automatic.state,'disarmed',fault);
+    assert.equal(result.deadline,f.started.deadline,fault);
+    if(fault==='none'){
+      assert.equal(result.purpose,'ratings_only');
+      assert.equal(result.ratingsBinding.observerGeneration,'fresh');
+      assert.equal(result.remainingCycles,4);
+    }else if(fault==='late response'){
+      assert.equal(result.remainingCycles,0);assert.equal(result.recoveryPending,false);
+    }else assert.equal(f.controls.some(x=>x.action==='continue_manual_ratings'),false,fault);
+  }
+});
+
+test('Manual clock expires during a disconnect without treating an unconfirmed Stop as complete',async()=>{
+  const f=await continuationFixture(()=>true);
+  f.provider.manualPauseAwaitingPair=true;f.provider.safety.observerGeneration=null;
+  assert.equal((await f.flow.refresh()).recoveryPending,true);
+  f.pauseHook(()=>false);
+  f.advance(4440000);
+  const result=await f.flow.refresh();
+  assert.equal(result.remainingCycles,0);assert.equal(result.stopPending,true);
+  assert.equal(result.reason,'stop_unconfirmed');assert.equal(result.recoveryPending,false);
+  assert.equal(result.deadline,f.started.deadline);
+  assert.equal(f.controls.some(x=>x.action==='continue_manual_ratings'),false);
+});
+
+test('a fresh reply cannot replace an expired Manual continuation proof',async()=>{
+  const f=await continuationFixture(()=>true);
+  f.makeReady();
+  f.continuationHook(()=>{
+    f.advance(5000);
+    f.successor.capturedAt=iso(BASE+845000);
+    f.provider.purpose='ratings_only';
+  });
+  const result=await f.flow.refresh();
+  assert.equal(result.state,'paused');assert.equal(result.recoveryPending,false);
+  assert.equal(result.purpose,undefined);
+  assert.deepEqual(f.controls.map(x=>x.action),['start','continue_manual_ratings','stop']);
+  f.advance(3600000);assert.equal(f.flow.publicStatus().remainingCycles,0);
 });
 
 test('a refused Manual containment is bounded across rapid refreshes and cannot start Jev',async()=>{

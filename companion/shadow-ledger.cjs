@@ -300,11 +300,19 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
     if(pending)return pending;if(closed||error||!settlementReader?.read)return status();
     pending=(async()=>{
       const at=now();if(lastClock!==null&&at<lastClock){error='clock_regressed';return status(at);}advance(at,null,false);
-      const candidates=[...rounds.values()].filter(r=>r.identity&&!r.settlement&&Date.parse(r.end)<=at).sort((a,b)=>Date.parse(b.end)-Date.parse(a.end)).slice(0,10);
+      // Select due work before limiting each pass. A burst of recent unresolved
+      // contracts must not permanently hide older settlements.
+      const due=r=>Date.parse(r.nextResolutionAt||r.end);
+      const candidates=[...rounds.values()].filter(r=>r.identity&&!r.settlement&&Date.parse(r.end)<=at&&due(r)<=at)
+        .sort((a,b)=>due(a)-due(b)).slice(0,10);
       for(const old of candidates){
         if(closed||error)break;
-        const r=rounds.get(old.id);if(r.resolutionAttempts>=6||r.nextResolutionAt&&Date.parse(r.nextResolutionAt)>now())continue;
-        const at=now(),reserved={...r,resolutionAttempts:r.resolutionAttempts+1,nextResolutionAt:stamp(at+Math.min(300000,10000*2**r.resolutionAttempts)),reason:'settlement_pending'};
+        const r=rounds.get(old.id);if(!r||r.settlement||due(r)>now())continue;
+        // Six is the persisted rapid-retry ceiling. Keep the same archive
+        // schema and fall back to hourly checks while resolution remains open.
+        const attempts=Math.min(6,r.resolutionAttempts+1);
+        const delay=attempts===6?3600000:Math.min(300000,10000*2**r.resolutionAttempts);
+        const at=now(),reserved={...r,resolutionAttempts:attempts,nextResolutionAt:stamp(at+delay),reason:'settlement_pending'};
         if(!save(reserved,at))break;
         let reply;try{reply=await settlementReader.read(clone(r.identity));}catch{reply=null;}
         if(closed||error)break;

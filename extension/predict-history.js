@@ -40,17 +40,19 @@
     const links=new Set(Array.from(scope.querySelectorAll('a[href]')).filter(link=>visible(link)&&link.closest(orderScope)===scope).map(a=>eventUrl(a.getAttribute('href'))).filter(Boolean));
     if(links.size!==1||get('Order ID','Order number')!==brokerOrderId||get('Action')!=='Buy')return null;
     const [sourceUrl]=links;
-    const side=get('Side')?.toUpperCase(),status=states.get(get('Status')),quantity=whole(get('Contracts','Quantity'));
+    const side=get('Side')?.toUpperCase(),status=states.get(get('Status','Order status')),quantity=whole(get('Contracts','Quantity'));
     const limitCents=cents(get('Limit price','Limit Price')),filled=get('Filled contracts','Filled quantity');
-    const complete=/^(\d{1,7}) of (\d{1,7})$/.exec(filled);
-    if(complete&&(!['FILLED','SETTLED'].includes(status)||Number(complete[1])!==quantity||Number(complete[2])!==quantity))return null;
-    const filledQuantity=complete?quantity:whole(filled),remaining=field('Remaining contracts','Remaining quantity');
-    const remainingQuantity=complete&&remaining===undefined?0:whole(readText(remaining));
+    const fraction=/^(\d{1,7}) of (\d{1,7})$/.exec(filled);
+    const filledQuantity=fraction?Number(fraction[1]):whole(filled),remaining=field('Remaining contracts','Remaining quantity');
+    const remainingQuantity=fraction&&remaining===undefined?quantity-filledQuantity:whole(readText(remaining));
+    if(fraction&&(Number(fraction[2])!==quantity||remainingQuantity!==quantity-filledQuantity
+      ||!(status==='PARTIALLY_FILLED'&&filledQuantity>0&&filledQuantity<quantity
+        ||['FILLED','SETTLED'].includes(status)&&filledQuantity===quantity)))return null;
     const feeField=field('Fees paid','Total fees','Commission and fees'),feeCents=cents(readText(feeField)),stamp=field('Updated at');
     const datetime=stamp?.querySelector('time[datetime]')?.getAttribute('datetime')??readText(stamp);
     const sourceUpdatedAt=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(datetime??'')?Date.parse(datetime):NaN;
     if(!['YES','NO'].includes(side)||!status||!quantity||!limitCents||limitCents>=100||filledQuantity===null||remainingQuantity===null
-      ||complete&&remainingQuantity!==0||feeField!==undefined&&feeCents===null||!Number.isSafeInteger(sourceUpdatedAt)||sourceUpdatedAt>observedAt)return null;
+      ||feeField!==undefined&&feeCents===null||!Number.isSafeInteger(sourceUpdatedAt)||sourceUpdatedAt>observedAt)return null;
     return {brokerOrderId,sourceUrl,side,status,quantity,limitCents,filledQuantity,remainingQuantity,
       feeCents,feeUnit:feeCents===null?null:'cents',sourceUpdatedAt};
   }
@@ -191,6 +193,7 @@
       }
       const observedAt=Date.now();
       await chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId,observedAt,
+        ...(message.checkRefresh===true&&untouched()&&document.readyState==='complete'?{refreshSafe:true}:{}),
         ...(confirmations?{corroborated:matches.length,matches}:{}),
         rows:readRows(document,location.href,orderIds,observedAt)});
     }

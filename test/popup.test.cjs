@@ -3933,6 +3933,80 @@ test('unsaved limit edits block Start so the run never uses limits other than th
   const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
   assert.equal(start.limits.maxSpendCents,1000);assert.equal(start.limits.maxContractsPerCycle,5);
 });
+test('Apply Jev interval saves only the edited timer in all three views, independently of observations',async()=>{
+  for(const view of [{panel:true},{panel:false},{settings:true}]){
+    const f=await harness({...view,state:{intervalSeconds:1},providerStatus:{
+      settings:{intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2,roundLimit:5}}});
+    const text=id=>f.elements.get(id).textContent;
+    f.edit('providerInterval','24');f.blur();
+    f.edit('missingScanThreshold','11');f.edit('screenshotEnabled',true,true);
+    await f.click('saveInterval');f.render();await f.flush();
+    assert.match(text('intervalStatus'),/observations.*1s.*Jev unchanged/i);
+    assert.match(text('providerIntervalHint'),/30 seconds.*24 seconds.*unapplied.*Apply Jev interval/i);
+    assert.equal(f.providerRequests.length,0);
+    await f.click('saveProviderInterval');
+    assert.equal(f.providerRequests.length,1);
+    assert.ok(f.providerRequests[0].url.endsWith('/provider/settings'));
+    assert.deepEqual(f.providerRequests[0].body,{intervalSeconds:24});
+    assert.match(text('providerIntervalStatus'),/^Saved.*24 seconds/i);
+    assert.doesNotMatch(text('providerIntervalHint'),/unapplied/i);
+    assert.equal(f.elements.get('missingScanThreshold').value,'11');
+    assert.equal(f.elements.get('screenshotEnabled').checked,true);
+    assert.equal(f.state.intervalSeconds,1);
+    assert.equal(f.modelTicks(),0);
+    assert.ok(!f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)));
+    f.edit('providerInterval','25');
+    assert.doesNotMatch(text('providerIntervalStatus'),/saved/i);
+    assert.match(text('providerIntervalHint'),/24 seconds.*25 seconds.*unapplied/i);
+  }
+});
+test('Apply Jev interval rejects invalid seconds and separates unconfirmed and in-memory changes',async()=>{
+  for(const mismatch of [true,false]){
+    const old={settings:{intervalSeconds:30},persistence:{available:true,reason:'saved'}};
+    const f=await harness({settings:true,providerStatus:old,readProvider:async()=>mismatch?old:null,
+      settingsPersistence:mismatch?old.persistence:{available:false,reason:'save_failed'}});
+    const result=()=>f.elements.get('providerIntervalStatus').textContent;
+    f.edit('providerInterval','2.5');await f.click('saveProviderInterval');
+    assert.match(result(),/whole number.*1 to 60/);assert.equal(f.providerRequests.length,0);
+    f.edit('providerInterval','24');await f.click('saveProviderInterval');
+    assert.match(result(),mismatch?/unconfirmed.*30 seconds/i:/24 seconds.*memory.*storage unconfirmed/i);
+    assert.equal(Number(f.elements.get('providerInterval').value),24);
+    assert.equal(f.providerRequests.length,1);
+    if(!mismatch){
+      f.edit('providerInterval','20');
+      assert.match(f.elements.get('providerIntervalHint').textContent,/24 seconds.*storage unconfirmed.*20 seconds.*unapplied/i);
+    }
+  }
+});
+test('Apply Jev interval removes an obsolete save confirmation when a later poll reports a change',async()=>{
+  const f=await harness({settings:true});
+  f.edit('providerInterval','24');await f.click('saveProviderInterval');
+  const result=()=>f.elements.get('providerIntervalStatus').textContent;
+  assert.match(result(),/^Saved.*24 seconds/);
+  f.updateProviderSettings({intervalSeconds:30});await f.click('refreshSettings');
+  assert.equal(Number(f.elements.get('providerInterval').value),30);
+  assert.match(f.elements.get('providerIntervalHint').textContent,/30 seconds/);
+  assert.equal(result(),'');
+  assert.equal(f.providerRequests.length,1);
+});
+test('Apply Jev interval and full settings block competing saves and preserve newer timer edits',async()=>{
+  for(const button of ['saveProviderInterval','saveProviderSettings']){
+    const readback=deferred();let saving=false;
+    const f=await harness({settings:true,readProvider:async()=>{if(saving)await readback.promise;}});
+    f.edit('providerInterval','24');saving=true;
+    const pending=f.click(button);await f.flush();
+    for(const id of ['saveProviderInterval','saveProviderSettings']){
+      assert.equal(f.elements.get(id).disabled,true);await f.click(id);
+    }
+    f.edit('providerInterval','19');readback.resolve();await pending;
+    await f.click('refreshSettings');
+    assert.equal(f.providerRequests.length,1);
+    assert.equal(f.elements.get('saveProviderInterval').disabled,false);
+    assert.equal(f.elements.get('saveProviderSettings').disabled,false);
+    assert.equal(Number(f.elements.get('providerInterval').value),19);
+    assert.match(f.elements.get('providerIntervalHint').textContent,/24 seconds.*19 seconds.*unapplied/i);
+  }
+});
 test('Jev settings verify the active cadence and keep the requested value when readback disagrees',async()=>{
   const old={settings:{intervalSeconds:30,screenshotEnabled:false,missingScanThreshold:2},persistence:{available:true,reason:'saved'}};
   const f=await harness({panel:true,providerStatus:old,readProvider:async()=>old});
