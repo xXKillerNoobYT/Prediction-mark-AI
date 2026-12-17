@@ -119,6 +119,36 @@ function ratingsFixture(limit=5,stateStore=null,sessionOptions=()=>({})){
   return {f,provider,safety,records,start,calls:()=>calls,acks:()=>acks,accept:v=>{accept=v;},
     respond:()=>gate.resolve(new Response(JSON.stringify(response())))};
 }
+test('interval-only save uses current companion settings and leaves Manual recovery and the active countdown alone',()=>{
+  let stored=null,fail=false;
+  const store={supported:true,load:()=>structuredClone(stored),save:value=>{
+    if(fail)throw Error('storage unavailable');
+    stored=structuredClone(value);
+  }};
+  const {provider,start,f,calls,acks}=ratingsFixture(3,store);
+  provider.updateSettings({intervalSeconds:30,screenshotEnabled:true,missingScanThreshold:7,
+    decisionCosts:{runningCostPerRoundCents:1.5,settlementFeeCents:0}});
+  const before=provider.control(start);
+  const saved=provider.updateSettings({intervalSeconds:24});
+  assert.deepEqual(saved.settings,{...before.settings,intervalSeconds:24});
+  assert.deepEqual(saved.analysisSession,before.analysisSession);
+  assert.equal(saved.persistence.reason,'saved');
+  assert.equal(saved.running,true);
+  assert.equal(saved.purpose,before.purpose);
+  assert.equal(calls(),0);
+  assert.equal(acks(),0);
+  for(const bad of [null,0,61,2.5,'24',false])assert.throws(()=>provider.updateSettings({intervalSeconds:bad}),/invalid settings/);
+  assert.throws(()=>provider.updateSettings({intervalSeconds:12,roundLimit:9}),/invalid settings/);
+  assert.throws(()=>provider.updateSettings({intervalSeconds:12,other:1}),/invalid settings/);
+  assert.deepEqual(provider.status().settings,saved.settings);
+  provider.stop();
+  const reopened=createProviderSession({now:f.now,getContext:f.getContext,stateStore:store});
+  assert.deepEqual(reopened.status().settings,saved.settings);
+  assert.equal(reopened.status().running,false);
+  fail=true;
+  assert.equal(reopened.updateSettings({intervalSeconds:20}).persistence.reason,'save_failed');
+  assert.equal(stored.settings.intervalSeconds,24);
+});
 test('Jev settings preserve the active countdown and survive a later Start and companion reopen',()=>{
   let stored=null;
   const store={supported:true,load:()=>structuredClone(stored),save:value=>{stored=structuredClone(value);}};
@@ -139,7 +169,8 @@ test('Jev settings preserve the active countdown and survive a later Start and c
   const reopened=createProviderSession({now:f.now,getContext:f.getContext,stateStore:store});
   assert.deepEqual(reopened.status().settings,updated.settings);
 });
-test('Jev settings move the next request from 30 to 24 seconds without restarting or double-firing',async t=>{
+for(const intervalOnly of [false,true])
+test('Jev settings move the next request from 30 to 24 seconds without restarting or double-firing ('+(intervalOnly?'interval only':'full form')+')',async t=>{
   const f=fixture(),sent=[];
   const provider=createProviderSession({now:f.now,getContext:f.getContext,appendForecast:()=>{},
     fetchImpl:async()=>{sent.push(f.now());return new Response(JSON.stringify(response()));}});
@@ -151,7 +182,7 @@ test('Jev settings move the next request from 30 to 24 seconds without restartin
   const refresh=ms=>{f.advance(ms);f.quoteTime();f.spot('$63,800.00');};
   refresh(10000);
   const {roundLimit,...preferences}=settings;
-  const result=provider.updateSettings({...preferences,intervalSeconds:24});
+  const result=provider.updateSettings(intervalOnly?{intervalSeconds:24}:{...preferences,intervalSeconds:24});
   assert.equal(result.settings.roundLimit,roundLimit);
   assert.equal(result.analysisSession.deadline,analysisSession.deadline);
   refresh(13999);
