@@ -94,6 +94,37 @@ test('real tagged WebSocket reconnect resumes the same Manual run only after its
   assert.equal(f.counts().arms,0);assert.equal(f.counts().commits,0);
 });
 
+for(const mode of ['manual','auto'])test(mode+' recovers after a silent price tab without a disconnect or countdown reset',async()=>{
+  for(const quarter of [0,1]){
+    const f=fixture();await f.start(mode,3);
+    if(mode==='auto')await f.auto.tick();
+    const initial=f.provider.status().analysisSession,before=f.flow.status(),counts=f.counts();
+    // The socket stays open but an unresponsive price tab prevents publication of any new pair.
+    for(let elapsed=0;elapsed<(quarter?135000:75000);elapsed+=5000){
+      f.advance(5000);f.provider.reconcileContext();await f.flow.refresh();
+      if(mode==='auto')await f.auto.tick();
+    }
+    assert.equal(f.provider.status().analysisResumePending,true);
+    assert.equal(f.flow.status().recoveryPending,true);
+    await f.provider.tick();assert.deepEqual(f.counts(),counts);
+    f.freshQuarter(quarter);
+    const recovered=f.provider.status();
+    assert.equal(recovered.running,true);assert.equal(recovered.lastForecast,null);
+    assert.equal(recovered.analysisSession.anchorStart,initial.anchorStart);
+    assert.equal(recovered.analysisSession.deadline,initial.deadline);
+    if(mode==='auto')await f.auto.tick();
+    assert.deepEqual(f.counts(),counts);
+    assert.equal(f.flow.status().spentCents,before.spentCents);
+    await f.provider.tick();
+    if(mode==='auto'){await f.auto.tick();await f.auto.tick();}
+    await f.flow.refresh();
+    assert.ok(f.provider.status().lastForecast);
+    assert.equal(f.flow.status().state,'running');
+    assert.equal(f.flow.status().remainingCycles,3-quarter);
+    assert.deepEqual(f.counts(),{...counts,paidCalls:counts.paidCalls+1,commits:counts.commits+(mode==='auto'?quarter:0)});
+  }
+});
+
 test('same-worker transport recovery crosses a quarter without another arm or reset of countdown and spending',async()=>{
   for(const mode of ['manual','auto']){
     const f=fixture();await f.start(mode);if(mode==='auto')await f.auto.tick();

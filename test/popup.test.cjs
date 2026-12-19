@@ -2991,6 +2991,54 @@ test('Manual shows the quantity error only on the attempted side and never retri
   assert.doesNotMatch(f.elements.get('noFillState').textContent,/quantity error/);
 });
 
+for(const side of ['YES','NO']){
+  for(const [failure,reply,expected] of [
+    ['missing snapshot',{status:{kind:'PAUSED'},order:{kind:'PAUSED'}},/ticket check.*could not verify/i],
+    ['uncertain read',{status:{kind:'UNKNOWN',reason:'private_read_unavailable'},order:{kind:'UNKNOWN'}},/ticket check.*could not verify/i],
+    ['another pending order',{status:{kind:'PAUSED',reason:'native_order_pending'}},/ticket check.*order.*pending/i],
+    ['unconfirmed pause',{status:{kind:'UNKNOWN',reason:'private_read_unavailable'}},/ticket check.*pause.*unconfirmed/i]
+  ])test(`Manual Buy ${side} explains ${failure} after a fresh passive read`,async()=>{
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot};
+    const f=await harness(options);await f.click('checkTicket');
+    const prefix=side.toLowerCase(),card=()=>f.elements.get(prefix+'FillState').textContent;
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+    if(failure==='unconfirmed pause')options.privateReplies={PAUSE:{status:{kind:'UNKNOWN',reason:'ticket_timeout_stop_unconfirmed'}}};
+    options.readReply=reply;
+    await f.click(prefix+'SelectBUY');
+    assert.match(card(),new RegExp('Last Buy '+side));
+    options.readReply=null;f.render();await f.flush();
+    assert.match(card(),expected);
+    assert.match(card(),/Robinhood history/);
+    assert.doesNotMatch(card(),/retry|try again|not submitted|no final click/i);
+    assert.doesNotMatch(f.elements.get((side==='YES'?'no':'yes')+'FillState').textContent,/Last Buy/);
+    assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+    await f.setStorage({observationBinding:null,collectorReadyCommandId:null,collectorStatus:'finding_current_market'});
+    assert.doesNotMatch(card(),/Last Buy/);
+  });
+
+  for(const [reason,explanation] of [
+    ['ticket_target_pending',/Robinhood still displays \$TBD\. Waiting for a verified ticket/],
+    ['ticket_contract_identity',/could not match the Robinhood ticket to this market/i]
+  ])test(`Manual Buy ${side} explains ${reason} in the ticket check and after preparation`,async()=>{
+    const fixture=candidateFixture(side),snapshot={...privateFixture(fixture),ticket:{verified:false,reason}};
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+      privateReplies:{PREPARE:{snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason}}}};
+    const f=await harness(options);await f.click('checkTicket');
+    assert.match(f.elements.get('ticketDiagnostic').textContent,explanation);
+    const prefix=side.toLowerCase(),card=()=>f.elements.get(prefix+'FillState').textContent;
+    await f.click(prefix+'SelectBUY');
+    options.readReply={snapshot:privateFixture(fixture),status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
+    await f.click('checkTicket');
+    assert.match(card(),new RegExp('Last Buy '+side+' stopped during form preparation'));
+    assert.match(card(),explanation);
+    assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
+    assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
+    f.setNow(fixture.now+30000);f.render();
+    assert.doesNotMatch(card(),/Last Buy/);
+  });
+}
+
 test('Manual preparation failure stays on the affected card across passive reads only for the same ticket',async()=>{
   const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
