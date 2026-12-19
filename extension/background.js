@@ -1511,7 +1511,7 @@ async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,outc
   const ownsTab=(state,tab)=>pairedCollecting&&!observing&&currentCollectorSession(state,expected,request,epoch)
     &&tab?.url===expectedUrl&&roleUrl(kind,tab.url)&&!tab.pendingUrl&&tab.status!=='loading'&&!replacedTabs.has(id)
     &&request.captureOwner.navigation[kind]===(tabNavigationVersions.get(id)||0)
-    &&(!isolatedStall||request.cycleId===lastSocketCycle
+    &&(!isolatedStall||request.cycleId===lastSocketCycle&&!replacedTabs.has(expected.eventTabId)
       &&request.captureOwner.navigation.event===(tabNavigationVersions.get(expected.eventTabId)||0));
   const tab=await chrome.tabs.get(id).catch(()=>null);
   const state=await chrome.storage.local.get(keys);

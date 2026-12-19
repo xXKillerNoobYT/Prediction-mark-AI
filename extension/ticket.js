@@ -98,6 +98,8 @@
     }
     function ticketLabel(scope){
       const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+|TBD) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
+      const pending=found.find(item=>item.match[2]==='TBD');
+      if(pending)return pending.match;
       const leaves=found.filter(item=>!found.some(other=>other!==item&&item.node.contains(other.node)));
       return leaves.length===1?leaves[0].match:null;
     }
@@ -287,10 +289,11 @@
         ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
       const candidates=[];let mappingReason='contracts_or_limit_price_label';
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
+        const heading=ticketLabel(scope);
+        if(heading?.[2]==='TBD')return {...empty,ticket:{verified:false,reason:'ticket_target_pending'}};
         const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
         if(!quantity||!price)continue;
-        const heading=ticketLabel(scope);
-        mappingReason=heading?.[2]==='TBD'?'ticket_target_pending':'ticket_contract_identity';
+        mappingReason='ticket_contract_identity';
         const identity=ticketIdentity(scope,o,heading);
         if(!identity)continue;
         const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(text);
@@ -582,13 +585,17 @@
         proof={...fresh,validUntil};
       }
       summaryOrigin=null;
+      const pendingTarget={verified:false,reason:'ticket_target_pending'};
+      let snapshot=read(tabId);
+      if(proposal.action==='BUY'&&snapshot.ticket?.reason==='ticket_target_pending')return pendingTarget;
       const reviews=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node))));
       if(reviews.length){
         const edit=reviews.length===1?uniqueButton(reviews[0],/^Edit order$/):null;
         if(!click(edit,check)||!await waitFor(()=>read(tabId).ticket?.stage==='ENTRY',check))return {verified:false,reason:'edit_review_control_unavailable'};
+        snapshot=read(tabId);
+        if(proposal.action==='BUY'&&snapshot.ticket?.reason==='ticket_target_pending')return pendingTarget;
       }
-      let snapshot=read(tabId),scope=fields?.scope;
-      if(proposal.action==='BUY'&&snapshot.ticket?.reason==='ticket_target_pending')return {verified:false,reason:'ticket_target_pending'};
+      let scope=fields?.scope;
       if(proposal.action==='BUY'&&!snapshot.ticket?.verified){
         const summaries=scopes().map(form=>({form,review:summaryReview(form,readPublic().observation)})).filter(item=>item.review);
         if(summaries.length){

@@ -33,8 +33,20 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
               heading.textContent=side+' · $TBD or above';
               const pending=adapter.read(1);
               if(pending.ticket.verified||pending.ticket.reason!=='ticket_target_pending')throw Error('Unresolved native target was not identified');
-              const attempt=await adapter.prepare({roundKey:observation.roundKey,action:'BUY',mode:'BUY',side:side.toUpperCase()},1);
-              if(attempt.verified||attempt.reason!=='ticket_target_pending'||clicks!==0)throw Error('Pending target allowed ticket interaction');
+              const checkPending=async()=>{
+                const attempt=await adapter.prepare({roundKey:observation.roundKey,action:'BUY',mode:'BUY',side:side.toUpperCase()},1);
+                if(attempt.verified||attempt.reason!=='ticket_target_pending'||clicks!==0)throw Error('Pending target allowed ticket interaction');
+                if(adapter.read(1).ticket.reason!=='ticket_target_pending')throw Error('Pending target was masked by field state');
+              };
+              await checkPending();
+              const quantity=document.querySelector('#quantity');
+              quantity.disabled=true;
+              await checkPending();
+              const review=document.createElement('h3'),edit=document.createElement('button');
+              review.textContent='Review order';edit.type='button';edit.textContent='Edit order';
+              heading.after(review,edit);
+              await checkPending();
+              review.remove();edit.remove();quantity.disabled=false;
               heading.textContent=side+' · $100.00 or above';
               const ready=adapter.read(1);
               if(!ready.ticket.verified||ready.binding.side!==side.toUpperCase()||clicks!==0)throw Error('Fresh form did not recover passively');

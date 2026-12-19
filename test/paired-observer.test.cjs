@@ -599,7 +599,8 @@ test('BTC stall recovery rechecks the owned document, Stop, deadline and connect
     f=>{f.tabMap.get(2).url='https://robinhood.com/account/history?type=eventContracts';},
     f=>{f.tabMap.get(2).pendingUrl='https://robinhood.com/events/example';},
     f=>f.chrome.tabs.onUpdated.fire(2,{status:'loading'}),f=>f.chrome.tabs.onReplaced.fire(3,2),
-    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.tick(2),f=>f.setNow(now+4500),f=>f.socket.close()]){
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.chrome.tabs.onReplaced.fire(3,1),
+    f=>f.tick(2),f=>f.setNow(now+4500),f=>f.socket.close()]){
     const f=worker({reply:(id,message)=>id===1?freshEvent(f.observation,message):{status:'coalesced'}});
     f.state.spotRecovery={reloads:0,unavailableSince:now-60000};
     const save=f.chrome.storage.local.set;let guarded=false;
