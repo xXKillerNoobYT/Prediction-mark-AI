@@ -547,6 +547,96 @@ test('one timed-out BTC attempt retries within the same cycle and ignores its la
   late();await f.flush();assert.equal(f.writes.length,1);assert.equal(f.state.observation.spotContext.price,'$64,123.45');
 });
 
+test('a persistent BTC-only stall refreshes the price tab after retry and waits five seconds for a fresh pair',async()=>{
+  for(const stalled of ['timeout','late','coalesced']){
+    let offset=0,healthy=false;const deadlines=[],late=[];
+    const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>{
+      if(id===1)return freshEvent(f.observation,message,offset);
+      if(healthy)return freshSpot(message,{readAt:iso(offset)});
+      if(stalled==='coalesced')return {status:'coalesced'};
+      return new Promise(resolve=>late.push(()=>resolve(freshSpot(message,{readAt:iso(offset)}))));
+    }});
+    const advance=at=>{offset=at;f.setNow(now+at);};
+    const stall=async(cycle,at)=>{
+      advance(at);f.tick(cycle);await f.flush();
+      if(stalled==='coalesced')return;
+      for(const delay of [1500,3000]){
+        assert.deepEqual(f.reloads,[],'do not reload before the retry finishes');
+        advance(at+delay);
+        if(stalled==='late')late.shift()();else deadlines.filter(t=>t.ms===1500).at(-1).fn();
+        await f.flush();
+      }
+      assert.equal(f.socket.sent.at(-1).diagnostics.spotAttempts,2);
+    };
+    await stall(1,0);assert.deepEqual(f.reloads,[]);
+    await stall(2,6000);assert.deepEqual(f.reloads,[2],stalled);
+    const reloadAt=offset,reads=f.requests.filter(r=>r.id===2).length;
+    f.chrome.tabs.onUpdated.fire(2,{status:'loading'});healthy=true;
+    for(const release of late)release();await f.flush();
+    advance(reloadAt+4999);f.tick(3);await f.flush();
+    assert.equal(f.requests.filter(r=>r.id===2).length,reads);
+    assert.equal(f.state.observation,undefined);assert.equal(f.writes.length,0);
+    advance(reloadAt+5000);f.tick(4);await f.flush();
+    assert.deepEqual(f.reloads,[2]);assert.equal(f.state.spotRecovery.reloads,0);
+    assert.equal(f.state.observation.acquisition.cycleId,4);assert.equal(f.writes.length,1);
+  }
+});
+
+test('a successful BTC retry cancels an overdue reload without disturbing the event',async()=>{
+  let reads=0;const deadlines=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},reply:(id,message)=>{
+    if(id===1)return freshEvent(f.observation,message,reads?1500:0);
+    return ++reads===1?new Promise(()=>{}):freshSpot(message,{readAt:iso(1500)});
+  }});
+  f.state.spotRecovery={reloads:0,unavailableSince:now-60000};
+  f.tick();await f.flush();f.setNow(now+1500);deadlines.filter(t=>t.ms===1500).at(-1).fn();await f.flush();
+  assert.deepEqual(f.reloads,[]);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+  assert.equal(f.state.observation.acquisition.cycleId,1);
+});
+
+test('BTC stall recovery rechecks the owned document, Stop, deadline and connection before reload',async()=>{
+  for(const change of [f=>{f.state.enabled=false;},f=>{f.state.collectorCommandId++;},f=>{f.state.spotTabId=3;},
+    f=>{f.tabMap.get(2).url='https://robinhood.com/account/history?type=eventContracts';},
+    f=>{f.tabMap.get(2).pendingUrl='https://robinhood.com/events/example';},
+    f=>f.chrome.tabs.onUpdated.fire(2,{status:'loading'}),f=>f.chrome.tabs.onReplaced.fire(3,2),
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.tick(2),f=>f.setNow(now+4500),f=>f.socket.close()]){
+    const f=worker({reply:(id,message)=>id===1?freshEvent(f.observation,message):{status:'coalesced'}});
+    f.state.spotRecovery={reloads:0,unavailableSince:now-60000};
+    const save=f.chrome.storage.local.set;let guarded=false;
+    f.chrome.storage.local.set=async patch=>{
+      await save(patch);
+      if(patch.spotRecovery?.reloads===1){guarded=true;change(f);}
+    };
+    f.tick();await f.flush();assert.equal(guarded,true);assert.deepEqual(f.reloads,[],String(change));
+    assert.equal(f.writes.length,0);
+  }
+});
+
+test('a slow BTC retry leaves time for recovery before the hard acquisition deadline',async()=>{
+  let offset=0;const deadlines=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},publicBtc:()=>new Promise(()=>{}),
+    reply:(id,message)=>id===1?freshEvent(f.observation,message,offset):new Promise(()=>{})});
+  f.state.spotRecovery={reloads:0,unavailableSince:now-6000};
+  f.tick();await f.flush();
+  for(const ms of [2200,1500,300,250]){
+    offset+=ms;f.setNow(now+offset);
+    const timer=deadlines.findLast(timer=>timer.ms===ms);
+    assert.ok(timer,'expected a '+ms+'ms timer');timer.fn();await f.flush();
+  }
+  assert.equal(offset,4250);assert.deepEqual(f.reloads,[2]);assert.equal(f.writes.length,0);
+  assert.equal(f.socket.sent[0].diagnostics.retryRole,'spot');assert.equal(f.socket.sent[0].diagnostics.spotResult,'timeout');
+});
+
+test('isolated coalesced BTC replies keep the original exponential backoff and stop after three reloads',async()=>{
+  let offset=0,cycle=1;
+  const f=worker({reply:(id,message)=>id===1?freshEvent(f.observation,message,offset):{status:'coalesced'}});
+  for(const [at,expected] of [[0,0],[4999,0],[5000,1],[124999,1],[125000,2],[364999,2],[365000,3],[600000,3]]){
+    offset=at;f.setNow(now+offset);f.tick(cycle++);await f.flush();
+    assert.deepEqual(f.reloads,Array(expected).fill(2));
+  }
+  assert.equal(f.state.spotRecovery.reloads,3);assert.equal(f.writes.length,0);
+});
+
 test('timeout recovery refreshes both network originals before paired recapture instead of aging cycle-start inputs',async()=>{
   for(const role of ['event','spot']){
     let offset=0,release;const deadlines=[],reads={event:0,spot:0},fetches={event:0,spot:0};
@@ -621,12 +711,12 @@ test('refresh and repeat captures never extend the overall deadline, while diagn
     const f=worker({deadlineTimer:(fn,ms)=>{deadlines.push({fn,ms});return null;},publicBook:()=>network('event'),publicBtc:()=>network('spot'),
       reply:(id,message)=>{const kind=id===1?'event':'spot';reads[kind]++;
         if(id===1&&reads.event===1)return freshEvent(f.observation,message,2000);
-        if(reads[kind]>1)assert.equal(message.expiresAt,now+4500);return new Promise(()=>{});
+        if(reads[kind]>1)assert.equal(message.expiresAt,now+4250);return new Promise(()=>{});
       }});
     f.tick();await f.flush();f.setNow(now+2000);for(const release of first)release();await f.flush();
     f.setNow(now+3500);deadlines.filter(t=>t.ms===1500)[1].fn();await f.flush();
     f.setNow(now+(overrun?6001:4000));for(const t of deadlines.filter(t=>t.ms===500))t.fn();await f.flush();
-    if(!overrun){f.setNow(now+4500);for(const t of deadlines.filter(t=>t.ms===500))t.fn();await f.flush();}
+    if(!overrun){f.setNow(now+4500);for(const t of deadlines.filter(t=>t.ms===250))t.fn();await f.flush();}
     assert.equal(f.writes.length,0);assert.equal(f.socket.sent[0].status,'superseded');
     assert.equal(f.socket.sent[0].diagnostics.networkMs,2000);
     assert.equal(f.socket.sent[0].diagnostics.refreshMs,overrun?2501:500);
