@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const {chromium}=require('playwright');
-for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_TICKET','PARTIAL_ORDER','OLD_ROUND','CANCEL','CONTENT_PREPARE','CONTENT_EDIT','CONTENT_NATIVE_SUBMIT','CONTENT_NATIVE_EDIT','CONTENT_NATIVE_ROLE_EDIT','OWNERSHIP_WRONG_TARGET','OWNERSHIP_REMOVED','LABEL_QUOTES','LABEL_QUOTES_NO_UNIT','LABEL_QUOTES_AMBIGUOUS','LABEL_QUOTES_NO_IDENTITY','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_NO_MODE','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET','LABEL_QUOTES_CONFLICT_UNIT','LABEL_QUOTES_BUY_PRESENTATION','LABEL_QUOTES_BUY_WITH_CLOSE','LABEL_QUOTES_BUY_MISSING_REVIEW','LABEL_QUOTES_BUY_DUP_CONTROL']){
+for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_TICKET','PARTIAL_ORDER','OLD_ROUND','CANCEL','CONTENT_PREPARE','CONTENT_EDIT','CONTENT_NATIVE_SUBMIT','CONTENT_NATIVE_EDIT','CONTENT_NATIVE_ROLE_EDIT','OWNERSHIP_WRONG_TARGET','OWNERSHIP_REMOVED','LABEL_QUOTES','LABEL_QUOTES_TBD','LABEL_QUOTES_NO_UNIT','LABEL_QUOTES_AMBIGUOUS','LABEL_QUOTES_NO_IDENTITY','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_NO_MODE','LABEL_QUOTES_WRONG_TARGET','LABEL_QUOTES_DUP_TARGET','LABEL_QUOTES_CONFLICT_UNIT','LABEL_QUOTES_BUY_PRESENTATION','LABEL_QUOTES_BUY_WITH_CLOSE','LABEL_QUOTES_BUY_MISSING_REVIEW','LABEL_QUOTES_BUY_DUP_CONTROL']){
   test(`offline manual order DOM ${scenario}`,async()=>{
     const browser=await chromium.launch({headless:true});
     try{
@@ -24,6 +24,23 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
         const interventions=[];
         let controller=OrderController.create({adapter,now:()=>time});
         if(scenario.startsWith('LABEL_QUOTES')){
+          if(scenario==='LABEL_QUOTES_TBD'){
+            const heading=document.querySelector('form h2'),button=document.querySelector('form [role="tab"]');
+            let clicks=0;
+            document.querySelector('form').addEventListener('click',()=>clicks++);
+            for(const side of ['Yes','No']){
+              button.textContent='Buy '+side;
+              heading.textContent=side+' · $TBD or above';
+              const pending=adapter.read(1);
+              if(pending.ticket.verified||pending.ticket.reason!=='ticket_target_pending')throw Error('Unresolved native target was not identified');
+              const attempt=await adapter.prepare({roundKey:observation.roundKey,action:'BUY',mode:'BUY',side:side.toUpperCase()},1);
+              if(attempt.verified||attempt.reason!=='ticket_target_pending'||clicks!==0)throw Error('Pending target allowed ticket interaction');
+              heading.textContent=side+' · $100.00 or above';
+              const ready=adapter.read(1);
+              if(!ready.ticket.verified||ready.binding.side!==side.toUpperCase()||clicks!==0)throw Error('Fresh form did not recover passively');
+            }
+            return {clicks};
+          }
           const quantity=document.querySelector('#quantity'),limit=document.querySelector('#limit');
           quantity.closest('label').firstChild.textContent='';quantity.type='text';quantity.removeAttribute('id');
           const quantityName=document.createElement('span');quantityName.id='contracts-name';quantityName.textContent='Contracts';quantity.before(quantityName);quantity.setAttribute('aria-labelledby',quantityName.id);
@@ -140,6 +157,7 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
       },{scenario,contentSource});
       if(scenario.startsWith('OWNERSHIP_')){assert.equal(result.before,true);assert.equal(result.after,false);return;}
       if(scenario.startsWith('LABEL_QUOTES')){
+        if(scenario==='LABEL_QUOTES_TBD'){assert.equal(result.clicks,0);return;}
         assert.equal(result.account.position.state,'unknown');assert.equal(result.account.orders.state,'unknown');assert.equal(result.review.verified,false);
         if(['LABEL_QUOTES','LABEL_QUOTES_PLAIN_TARGET','LABEL_QUOTES_BUY_PRESENTATION'].includes(scenario)){assert.equal(result.account.ticket.verified,true);assert.equal(result.account.ticket.limitCents,scenario==='LABEL_QUOTES'?32:null);assert.equal(result.account.binding.mode,'BUY');}
         else {assert.equal(result.account.ticket.verified,false);assert.equal(result.account.ticket.reason,

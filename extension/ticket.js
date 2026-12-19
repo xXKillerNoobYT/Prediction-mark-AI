@@ -96,11 +96,13 @@
       const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
       return combos.length===1?normalized(combos[0].getAttribute('aria-valuetext')||text(combos[0])):null;
     }
-    function ticketIdentity(scope,o){
-      const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
+    function ticketLabel(scope){
+      const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+|TBD) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
       const leaves=found.filter(item=>!found.some(other=>other!==item&&item.node.contains(other.node)));
-      if(leaves.length!==1)return null;
-      const match=leaves[0].match;
+      return leaves.length===1?leaves[0].match:null;
+    }
+    function ticketIdentity(scope,o,match=ticketLabel(scope)){
+      if(!match||match[2]==='TBD')return null;
       return M.normalizeThreshold(match[2])===o.terms.threshold&&o.pairs?.some(pair=>pair.side===match[1].toUpperCase()&&pair.condition===match[3])?match:null;
     }
     function buyOnlyPresentation(scope){
@@ -287,8 +289,9 @@
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
         const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
         if(!quantity||!price)continue;
-        mappingReason='ticket_contract_identity';
-        const identity=ticketIdentity(scope,o);
+        const heading=ticketLabel(scope);
+        mappingReason=heading?.[2]==='TBD'?'ticket_target_pending':'ticket_contract_identity';
+        const identity=ticketIdentity(scope,o,heading);
         if(!identity)continue;
         const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(text);
         const side=identity[1].toUpperCase();
@@ -585,6 +588,7 @@
         if(!click(edit,check)||!await waitFor(()=>read(tabId).ticket?.stage==='ENTRY',check))return {verified:false,reason:'edit_review_control_unavailable'};
       }
       let snapshot=read(tabId),scope=fields?.scope;
+      if(proposal.action==='BUY'&&snapshot.ticket?.reason==='ticket_target_pending')return {verified:false,reason:'ticket_target_pending'};
       if(proposal.action==='BUY'&&!snapshot.ticket?.verified){
         const summaries=scopes().map(form=>({form,review:summaryReview(form,readPublic().observation)})).filter(item=>item.review);
         if(summaries.length){

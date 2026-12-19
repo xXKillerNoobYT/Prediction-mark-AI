@@ -299,7 +299,7 @@ const manualUiBlockers=new Set(['fresh_entry_evidence_required','quote_state_unv
   'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','price_cap_exceeded','entry_limit_reached','order_state_unknown',
   'order_submission_pending','position_state_unknown','order_pending','order_exposure_unknown','opposite_entry_exposure','research_entry_held']);
 function manualUiBlocker(value){return value===null?null:manualUiBlockers.has(value)?value:'unrecognized_blocker';}
-const manualUiTicketReasons=new Set(['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity',
+const manualUiTicketReasons=new Set(['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ticket_target_pending',
   'ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force','unknown']);
 function manualUiTicketReason(value){return manualUiTicketReasons.has(value)?value:'unknown';}
 function sanitizeManualUiDiagnostic(value){

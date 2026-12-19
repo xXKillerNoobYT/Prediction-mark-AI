@@ -459,6 +459,11 @@ if (globalThis.chrome?.storage) {
     return validEntryRating(value)?value:7;
   }
   function sourceRecoveryWaiting(){return providerStatus?.safety?.acquisitionGrace===true||providerStatus?.analysisResumePending===true||providerStatus?.forecastRefreshPending===true;}
+  function ticketIdentityMessage(reason){
+    if(reason==='ticket_target_pending')return 'Robinhood still displays $TBD. Waiting for a verified ticket';
+    if(reason==='ticket_contract_identity')return 'Could not match the Robinhood ticket to this market';
+    return null;
+  }
   function actionBlockText(reason){return reason==='declared_pool_required'?'Set the app working budget in Settings'
     :reason==='model_action_unverified'&&!providerStatus?.lastForecast
       ?providerStatus?.lastError?.code==='provider_timeout'?'Jev timed out. Waiting for a fresh forecast':'Waiting for a current Jev forecast'
@@ -468,7 +473,7 @@ if (globalThis.chrome?.storage) {
     :reason==='fresh_entry_evidence_required'?'Waiting for a fresh matching ticket and order check'
     :reason==='current_entry_already_attempted'?'An entry was observed in this market. Another buy is blocked'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
-    :reason==='own_ledger_unavailable'?'App order history needs repair':String(reason).replaceAll('_',' ');}
+    :reason==='own_ledger_unavailable'?'App order history needs repair':ticketIdentityMessage(reason)||String(reason).replaceAll('_',' ');}
   function manualActionBlock(proposal,freshPosition=true,owner=null){
     if(privateMutation&&privateMutation!==owner)return 'order_action_in_progress';
     if(pendingJevAction)return 'jev_control_pending';
@@ -737,7 +742,7 @@ if (globalThis.chrome?.storage) {
     return `${prefix} · ${waitingFirst?'Waiting for first forecast':autoEntryReasons.has(reason)?reason.replaceAll('_',' '):'Waiting for worker evaluation'}.`;
   }
   function renderActions(renderAt){
-    if(lastBuyCheck&&(lastBuyCheck.binding!==receiptDisplayBinding(privateSnapshot?.binding)
+    if(lastBuyCheck&&(!currentBuyCheck(lastBuyCheck)
       ||renderAt<lastBuyCheck.at||renderAt-lastBuyCheck.at>=30000||stopRequested||workflowStatus.mode!=='manual'))lastBuyCheck=null;
     refreshReceiptDisplay();
     const buy={YES:null,NO:null};
@@ -765,7 +770,7 @@ if (globalThis.chrome?.storage) {
     const waitingFirst=workflowOwnsRun()&&!workflowStopUnconfirmed&&!stopRequested&&!pendingJevAction&&observation&&currentObservationBound(observation)
       &&!hasForecast&&!entryRatingDisplay?.sawForecast;
     setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. In Manual, choosing an eligible card fills and submits its verified limit order.`);
-    setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${(privateSnapshot?.ticket?.reason||'not checked').replaceAll('_',' ')}.`);
+    setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${actionBlockText(privateSnapshot?.ticket?.reason||'not checked')}.`);
     const position=model?.position;
     setText('positionStatus',model?.positionScope==='app-owned-entry'?(position?.state==='held'?`This app: ${position.side} · ${position.quantity} confirmed contracts. External positions remain unknown.`
       :position?.state==='none'?'This app has no confirmed position for this market. External positions remain unknown.':'This app’s order state is unconfirmed; entries are held.')
@@ -1795,6 +1800,16 @@ if (globalThis.chrome?.storage) {
   function pendingNativeOrderNotice(value){
     return value?.snapshot==null&&value?.status?.kind==='PAUSED'&&value.status.reason==='native_order_pending';
   }
+  function currentBuyCheck(check){
+    // A failed READ clears the private snapshot. Keep only this non-execution
+    // notice against the original public market until the ticket returns.
+    if(check.context){
+      if(check.context!==privateContextKey()||check.run!==workflowGeneration||!currentMarketReady()
+        ||!Array.isArray(state.observation?.conflicts)||!currentObservationBound(state.observation))return false;
+      if(!privateSnapshot||!check.binding)return true;
+    }
+    return check.binding===receiptDisplayBinding(privateSnapshot?.binding);
+  }
   function acceptPrivate(value,fromCommit=false){
     if(!fromCommit&&pendingNativeOrderNotice(value)){
       privateStatus=value.status;
@@ -1952,10 +1967,18 @@ if (globalThis.chrome?.storage) {
     let stage='ticket check';
     const authority=entryAuthority;selectedIntent={side,action,entryAuthority:authority};render();
     try{
-      await privateRequest('PAUSE');if(!privateOperationCurrent(mutation))return;
+      const pause=await privateRequest('PAUSE');if(!privateOperationCurrent(mutation))return;
       const value=await privateRequest('READ');if(!privateOperationCurrent(mutation))return;
-      if(pendingNativeOrderNotice(value)){privateSnapshot=null;acceptPrivate(value);return;}
       const unverified=!value?.snapshot||value.status?.kind==='UNKNOWN'||['UNKNOWN','SUBMITTING'].includes(value.order?.kind);
+      if(action==='BUY'&&unverified){
+        const detail=pendingNativeOrderNotice(value)?'A native order is pending'
+          :!pause?.status||pause.status.kind==='UNKNOWN'?'The order form pause is unconfirmed'
+          :ticketIdentityMessage(value?.snapshot?.ticket?.reason)||ticketIdentityMessage(value?.status?.reason)
+            ||ticketIdentityMessage(value?.order?.reason)||'Could not verify the order form';
+        lastBuyCheck={side,context:mutation.context,run:workflowGeneration,binding:receiptDisplayBinding(privateSnapshot?.binding),at:Date.now(),
+          message:`Last Buy ${side} stopped during ticket check. ${detail}. Check Robinhood history for order status.`};
+      }
+      if(pendingNativeOrderNotice(value)){privateSnapshot=null;acceptPrivate(value);return;}
       privateSnapshot=unverified?null:value.snapshot;acceptPrivate(unverified?{...value,snapshot:null}:value);
       if(action==='BUY')binding=receiptDisplayBinding(privateSnapshot?.binding);
       if(unverified){if(!['UNKNOWN','SUBMITTING'].includes(manualStatus.kind))manualStatus={kind:'UNKNOWN',reason:'private_read_unverified'};return;}
@@ -1983,8 +2006,8 @@ if (globalThis.chrome?.storage) {
         const safeReason=['ticket_quantity_unverified','ticket_write_unverified','side_control_unavailable','selected_action_unverified',
           'native_entry_quote_unverified','review_control_unavailable','review_fields_unverified','review_or_proposal_changed',
           'private_read_unverified','workflow_stopped'].includes(reason)?reason:PublicRecords.manualUiBlocker(reason);
-        const detail=safeReason&&safeReason!=='unrecognized_blocker'?' ('+actionBlockText(safeReason)+')':'';
-        lastBuyCheck={side,binding,at:Date.now(),message:'Last Buy '+side+' stopped during '+stage+detail+'. No final click from this attempt.'};
+        const detail=ticketIdentityMessage(reason)||(safeReason&&safeReason!=='unrecognized_blocker'?actionBlockText(safeReason):null);
+        lastBuyCheck={side,binding,at:Date.now(),message:`Last Buy ${side} stopped during ${stage}. ${detail?detail+'. ':''}No final click from this attempt.`};
       }
       if(privateMutation===mutation)privateMutation=null;render();if(manualStatus.kind==='REVIEW_READY')byId('manualReviewCard')?.scrollIntoView?.({block:'nearest'});
     }

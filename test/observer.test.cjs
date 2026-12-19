@@ -23,7 +23,7 @@ test('B2 context verification boundary preserves v1 and rejects partial or priva
     ...[null,[],{}, {state:'verified',reason:'PRIVATE'},{state:'verified',reason:'unknown'},{state:'unknown',reason:'none'},
       {state:'unverified',reason:'none'},{state:'PRIVATE',reason:'unknown'},{state:'unknown',reason:'unknown',private:'PRIVATE'}].map(ticket=>({...good,ticket})),
     {...good,version:1},{...good,extra:'PRIVATE'}])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
-  const allowed=['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force','unknown'];
+  const allowed=['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ticket_target_pending','ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force','unknown'];
   for(const reason of allowed){const value={...good,ticket:{state:'unverified',reason}};assert.deepEqual(P.sanitizeManualUiDiagnostic(value),value);}
   const max={...good,sequence:Number.MAX_SAFE_INTEGER,capturedAt:Number.MAX_SAFE_INTEGER,surface:'legacy-popup',privateStatus:'unknown',
     buy:{YES:{hidden:false,disabled:true,blocker:'forecast_unavailable_or_changed'},NO:{hidden:false,disabled:true,blocker:'forecast_unavailable_or_changed'}},
