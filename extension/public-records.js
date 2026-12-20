@@ -284,7 +284,8 @@ function sanitizeRolloverMarkers(value) {
     ?Object.fromEntries(keys.map(key=>[key,value[key]])):null;
 }
 
-const manualUiBlockers=new Set(['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid',
+const manualUiBlockers=new Set(['ticket_target_pending','ticket_contract_identity','ambiguous_ticket','current_market_not_verified',
+  'fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid',
   'current_market_unverified','entry_edge_not_positive','no_eligible_opportunity','entry_quantity_invalid','opposite_entry_fill_unresolved',
   'own_quarter_identity_changed','current_entry_already_attempted','unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
   'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',

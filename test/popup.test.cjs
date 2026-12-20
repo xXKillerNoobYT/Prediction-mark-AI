@@ -538,6 +538,25 @@ test('Manual ratings-only diagnostics compare fresh public and native identity w
   }
 });
 
+for(const side of ['YES','NO'])test('the '+side+' card waits for a matching native target and recovers on a passive read',async()=>{
+  const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
+  const f=await harness(options),prefix=side.toLowerCase();
+  const button=f.elements.get(prefix+'SelectBUY');
+  for(const reason of ['ticket_target_pending','ticket_contract_identity','ambiguous_ticket']){
+    snapshot.ticket={verified:false,reason};
+    await f.click('checkTicket');f.render();await f.flush();
+    assert.equal(button.disabled,true,reason);
+    const report=f.diagnosticRequests.at(-1).manualUiDiagnostic;
+    assert.equal(report.buy[side].blocker,reason);
+    if(reason==='ticket_target_pending')assert.match(f.elements.get(prefix+'FillState').textContent,/still displays .*TBD/);
+  }
+  snapshot.ticket={verified:true,stage:'ENTRY'};
+  await f.click('checkTicket');f.render();await f.flush();
+  assert.equal(button.disabled,false,'a verified YES ticket can also select NO');
+  assertPassivePanel(f);
+});
+
 test('B2 context ticket facts are finite and fresh matching READ recovery remains passive',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
@@ -547,7 +566,7 @@ test('B2 context ticket facts are finite and fresh matching READ recovery remain
     [undefined,{state:'unknown',reason:'unknown'}],[{verified:'true',reason:'PRIVATE_CANARY'},{state:'unknown',reason:'unknown'}]]){
     snapshot.ticket=ticket;for(let i=0;i<2;i++){f.render();await f.flush();}
     const report=f.diagnosticRequests.at(-1).manualUiDiagnostic;assert.deepEqual(report.ticket,expected);assert.doesNotMatch(JSON.stringify(report),/PRIVATE_CANARY/);
-    assert.equal(f.elements.get('yesSelectBUY').disabled,false,'ticket mapping alone does not authorize or block app BUY');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,['current_market_not_verified','ticket_contract_identity','ambiguous_ticket'].includes(ticket?.reason),'a conflicting ticket must block the initial buy');
   }
   options.readReply={snapshot:{...snapshot,binding:{}},executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
   for(let i=0;i<2;i++){f.render();await f.flush();}assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy.YES.blocker,'own_ledger_unavailable');

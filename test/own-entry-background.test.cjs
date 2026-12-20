@@ -1645,6 +1645,26 @@ test('PMAI-12 unattributed historical reservations allow only a funded fresh Man
   }
 });
 
+for(const side of ['YES','NO'])test('Auto waits on a pending native target without consuming the '+side+' opportunity',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  f.provider.estimateValidity={forecastCurrent:true};
+  if(side==='NO')Object.assign(f.provider.lastForecast,{modelAction:'NO',probabilityYes:.1});
+  f.broker.ticket={verified:false,reason:'ticket_target_pending'};
+  await f.capture();await f.ready('auto');
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  for(let i=0;i<4;i++){
+    const status=await tick();
+    assert.equal(status.state,'armed');
+    assert.equal(status.entryEvaluation.sides[side].blocker,'ticket_target_pending');
+    assert.equal(f.events.filter(e=>e.event==='PREPARE').length,0);
+    assert.equal(f.clicks(),0);
+  }
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  await tick();await tick();
+  assert.equal(f.clicks(),1);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.at(-1).side,side);
+});
+
 test('past market permission requires deliberate Auto rearm and honors the selected entry rating',async()=>{
   const saved=await pastUnknown(T),f=fixture({...saved,feed:true,realWorkflow:true,marketAt:T+900000});
   const selectedLimits={...limits,minRating:10};
