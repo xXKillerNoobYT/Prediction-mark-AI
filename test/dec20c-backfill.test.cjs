@@ -1,0 +1,130 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const code=fs.readFileSync(require.resolve('../extension/background.js'),'utf8');
+const start=code.indexOf('const predictHistoryRequests='),end=code.indexOf('chrome.runtime.onMessage.addListener',start);
+const origin='https://robinhood.com/account/history?type=eventContracts';
+const marker={schema:'app-owned-enrollment/v1',ledgerId:'local',profileScope:'scope'};
+function fixture(){
+  const now=Date.parse('2026-12-20T23:00Z'),events=[],memory={enabled:true,collectorCommandId:8,appOwnedEntryEnrollment:marker};
+  const dedicated={id:4,status:'complete',active:false,url:origin};
+  const ctx={memory,events,dedicated,now,document:'doc',online:true};
+  const storage={get:async()=>structuredClone(memory),set:async val=>{
+    assert.deepEqual(Object.keys(val),['verifiedPredictActivity']);
+    if(ctx.fail)throw Error('disk');
+    Object.assign(memory,structuredClone(val));
+  }};
+  const tabs={get:async()=>({...dedicated}),sendMessage:async(id,msg,scope)=>{
+    assert.equal(id,4);assert.equal(scope.frameId,0);assert.equal(msg.type,'predictHistoryRead');
+    assert.equal(msg.readHistoricalFills,true);assert.equal(msg.expandHistorical,true);assert.deepEqual([...msg.orderIds],[]);
+    events.push(msg.historyCursor);
+    if(ctx.interrupt)ctx.interrupt(msg);
+    const result={requestId:msg.requestId,rows:[],observedAt:now,historicalFills:[{fill:msg.historyCursor}],historicalPayouts:[],
+      historyPage:{pagination:msg.historyCursor?'incomplete':'advanced',nextCursor:msg.historyCursor?null:1,unverified:0,reachedCutoff:!!msg.historyCursor}};
+    if(ctx.corrupt)ctx.corrupt(result);
+    ctx.api.pending.get(msg.requestId).resolve({result,documentId:ctx.document,receivedAt:now});
+  }};
+  const session={get:async()=>({dedicatedHistoryId:ctx.online?4:null,offeredHistory:8})};
+  const chrome={storage:{local:storage,session},tabs};
+  const sandbox={chrome,ownEnrollmentKey:'appOwnedEntryEnrollment',privateRequests:new Set(),autoSession:{status:()=>({state:ctx.busy?'submitting':'off'})},
+    observerStartEpoch:0,collectorBindingVersion:1,tabNavigationVersions:new Map(),crypto:{randomUUID:()=>String(events.length)},
+    messageDeadline:p=>p,Date:class extends Date{static now(){return now;}},
+    OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:[...(old?.fills||[]),...input.historicalFills]}),
+      predictActivitySummary:(a)=>({buys:a.fills.length,sells:0})}};
+  ctx.api=vm.runInNewContext(code.slice(start,end)+'\n({run:backfillPredictActivity,read:predictActivityStatus,pending:predictHistoryRequests,tick:maybeReadAccountHistory,engine:v=>{globalThis.OwnExecution=v;}})',sandbox);
+  return ctx;
+}
+test('a dedicated read scans older cards, saves only reporting evidence, reads it back and coalesces',async()=>{
+  const f=fixture();
+  const [a,b]=await Promise.all([f.api.run(),f.api.run()]);
+  assert.deepEqual(f.events,[0,1]);assert.equal(a.buys,2);assert.equal(b.buys,2);
+  assert.equal(a.reachedCutoff,true);assert.equal(a.status,'history_range_read');
+  assert.equal((await f.api.read()).buys,2);
+  assert.equal(f.memory.appOwnedEntryEnrollment,marker);
+  assert.equal(a.fills,undefined);
+});
+for(const key of ['busy','disabled','not dedicated','active','moved','stopped','stale','wrong request','later document','disk','malformed cursor']){
+  test('historical read rejects '+key,async()=>{
+    const f=fixture();
+    if(key==='busy')f.busy=true;
+    if(key==='disabled')f.memory.enabled=false;
+    if(key==='not dedicated')f.online=false;
+    if(key==='active')f.dedicated.active=true;
+    if(key==='disk')f.fail=true;
+    if(key==='moved')f.interrupt=()=>{f.dedicated.url+='&private=1';};
+    if(key==='stopped')f.interrupt=()=>{f.memory.enabled=false;};
+    if(key==='stale')f.corrupt=r=>{r.observedAt-=9999;};
+    if(key==='wrong request')f.corrupt=r=>{r.requestId='different';};
+    if(key==='malformed cursor')f.corrupt=r=>{r.historyPage.nextCursor=0;};
+    if(key==='later document')f.interrupt=msg=>{if(msg.historyCursor)f.document='new';};
+    const out=await f.api.run();
+    assert.notEqual(out.status,'history_range_read');
+    assert.ok(!f.memory.verifiedPredictActivity?.reachedCutoff);
+    if(['busy','disabled','not dedicated','active'].includes(key))assert.equal(f.events.length,0);
+  });
+}
+test('account reporting uses the real parser, matches payout IDs and survives reload without app order evidence',async()=>{
+  const f=fixture(),parse=require('../extension/predict-history.js').parseHistoricalEvidence;
+  const event='Will the price of bitcoin be above $12,345.10 at the end of time period Dec 8 - 8:00PM EST to 8:15PM EST?';
+  const link=kind=>'/events/btc-15-min?source=event_contract_'+kind+'&contract=12345678-1234-1234-1234-123456789abc';
+  const buy=parse({header:'$12,345.10 or above Limit Buy\nNo · Dec 8\n-$0.41\n1 contract @39.50¢',
+    body:['Event',event,'Order status','Filled','Submitted','Dec 8, 2026','Limit price','$0.40',
+      'Avg filled price','$0.395','Filled quantity','1 of 1','Filled','Dec 8, 2026 at 6:05 PM MST',
+      'Commission and fees','$0.015','Total cost','$0.41'].join('\n'),event:[link('order')]},f.now);
+  const payout=parse({header:'$12,345.10 or above Payout\nNo · Dec 8\n+$0.00',
+    body:['Event',event,'Settlement time','Dec 8, 2026 at 6:20 PM MST','Settlement price','$0.00',
+      'Quantity','1','Realized loss','$0.40'].join('\n'),event:[link('payout')]},f.now);
+  assert.ok(buy&&payout);
+  f.api.engine(require('../extension/own-execution.js'));
+  f.corrupt=r=>{
+    const newer=r.historyPage.nextCursor===1;
+    r.historicalFills=newer?[]:[buy];
+    r.historicalPayouts=newer?[payout]:[];
+    if(!newer)r.historyPage.pagination='exhausted';
+  };
+  for(let i=0;i<2;i++){
+    const out=await f.api.run();
+    assert.equal(out.status,'history_range_read');
+    assert.equal(out.netCents,-41);assert.equal(out.losses,1);assert.equal(out.actualRate,0);
+    assert.equal(out.pending,0);assert.equal(out.pairedSells,0);
+    assert.equal(out.fills,undefined);
+  }
+  const reopened=fixture();reopened.api.engine(require('../extension/own-execution.js'));
+  reopened.memory.verifiedPredictActivity=structuredClone(f.memory.verifiedPredictActivity);
+  assert.equal((await reopened.api.read()).losses,1);
+  reopened.memory.appOwnedEntryEnrollment={...marker,profileScope:'changed'};
+  assert.equal((await reopened.api.read()).status,'history_not_read');
+  assert.equal(f.memory.appOwnedEntryJournal,undefined);
+});
+test('background refresh waits for the pair and gives receipt checks priority, then throttles',async()=>{
+  const f=fixture();
+  await f.api.tick({status:'no_known_receipts'});
+  assert.equal(f.events.length,0);
+  f.memory.collectorReadyCommandId=8;
+  await f.api.tick({status:'submission_pending'});
+  assert.equal(f.events.length,0);
+  await f.api.tick({status:'no_known_receipts'});
+  await f.api.tick({status:'history_checked'});
+  assert.deepEqual(f.events,[0,1]);
+});
+test('account report renders payout rate, filled sales, zero and loss separately without modifying app EV',async()=>{
+  const src=fs.readFileSync(require.resolve('../extension/popup.js'),'utf8');
+  for(const page of ['popup','sidepanel']){
+    const html=fs.readFileSync(require.resolve('../extension/'+page+'.html'),'utf8');
+    assert.ok(html.includes('id="readPredictActivity"'));
+    const values={},calls=[],button={};
+    const result={status:'history_partial',checkedAt:Date.now(),actualRate:0,buys:3,sells:1,
+      pairedSells:1,pairedPayouts:1,wins:0,losses:1,netCents:-9,pending:1,ambiguous:1,unverified:2};
+    const read=vm.runInNewContext(src.slice(src.indexOf('let accountReading='),src.indexOf('async function checkPredictHistory()'))+
+      '\nreadAccountHistory',{byId:()=>button,setText:(id,value)=>{values[id]=value;},
+        chrome:{runtime:{sendMessage:async msg=>{calls.push(msg.type);return result;}}}});
+    await read();await read(true);
+    assert.deepEqual(calls,['PREDICT_ACTIVITY_STATUS','PREDICT_ACTIVITY_READ']);
+    assert.equal(button.disabled,false);assert.equal(values.accountRate,'0%');
+    assert.equal(values.accountNet,'−$0.09');assert.match(values.accountTrades,/3 buys · 1 filled sells/);
+    assert.match(values.accountCoverage,/1 ambiguous/);assert.match(values.accountCoverage,/2 unverified/);
+    assert.equal(values.evWinRate,undefined);assert.equal(values.actualWinRate,undefined);
+    result.status='history_unverified';await read(true);
+    assert.match(values.accountReadStatus,/could not be verified/);
+    assert.equal(values.accountNet,'−$0.09');
+  }
+});

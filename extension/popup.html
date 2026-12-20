@@ -84,6 +84,17 @@
     <section class="section"><h2>Predictions</h2><p class="detail-copy">Starting Jev starts observations. Stopping Jev leaves observations collecting history.</p><p id="jevControlStatus" role="status" class="mini"></p></section>
     <section class="section"><h2>Analysis proposal</h2><div class="row"><span class="label">Current candidate limit</span><strong id="proposalLimit" class="preferred-text">—</strong></div><p id="proposalStatus" class="detail-copy">No eligible current proposal.</p><p class="mini">Extension preview only. Only a current eligible side receives the green outline. Estimates and fills remain separate.</p></section>
     <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
+    <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
+      <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
+      <dl>
+        <div><dt>Payout win rate</dt><dd><strong id="accountRate">—</strong><span class="mini" id="accountOutcomes"></span></dd></div>
+        <div><dt>Net after fees</dt><dd><strong id="accountNet">—</strong><span class="mini" id="accountTrades"></span></dd></div>
+      </dl>
+      <p class="mini" id="accountCoverage">Checking saved history…</p>
+      <p class="mini">Includes direct Robinhood trades. Only matched payouts count toward win rate. Filled sales count toward net. This report does not change EV or spending limits.</p>
+      <button id="readPredictActivity" type="button">Refresh 14-day history</button>
+      <p class="mini" role="status" id="accountReadStatus"></p>
+    </section>
     <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
       <h2 id="tradeHistoryTitle">Win rate · last 100 settled app trades</h2>
       <dl>

@@ -593,5 +593,179 @@
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
     return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,receiptStage,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
   }
-  const api={create,restoreObservations,separateObservations};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
+  // History is account-wide. These facts never enter the execution journal or an ownership proof.
+  const activitySchema='predict-activity/v1',activityRange=14*86400000;
+  const activityId=value=>typeof value==='string'&&/^[A-Za-z0-9_:-]{1,120}$/.test(value);
+  const activityTime=value=>integer(value)&&value>0&&value<=8640000000000000;
+  const contractFields=['sourceUrl','marketWindow','side','targetCents','quantity'];
+  const fillFields=[...contractFields,'brokerOrderId','action','filledAt','filledQuantity','priceCents','limitCents',
+    'feeCents','debitCents','creditCents','status','netPayoutCents'];
+  const payoutFields=[...contractFields,'settledAt','settlementPriceCents','payoutCents'];
+  const activityShape=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)
+    &&Object.keys(value).length===keys.length&&keys.every(key=>Object.hasOwn(value,key));
+  function hundredthsOfCent(value){
+    if(!Number.isFinite(value)||value<0||value>999999999)return null;
+    const units=Math.round(value*100);
+    return units/100===value?units:null;
+  }
+  function activityRow(input,fields,at){
+    if(!activityShape(input?.marketWindow,['start','end']))return null;
+    const keys=[...fields];
+    if(Object.hasOwn(input,'contractId')){
+      if(typeof input.contractId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.contractId))return null;
+      keys.push('contractId');
+    }
+    if(fields===payoutFields&&Object.hasOwn(input,'reportedGrossCents')){
+      if(![0,100].includes(input.settlementPriceCents)||!Number.isSafeInteger(input.reportedGrossCents)
+        ||Math.abs(input.reportedGrossCents)>999999999)return null;
+      keys.push('reportedGrossCents');
+    }
+    if(!activityShape(input,keys))return null;
+    const row=Object.fromEntries(keys.map(key=>[key,input[key]]));
+    const {start,end}=row.marketWindow,from=Date.parse(start),to=Date.parse(end);
+    const {sourceUrl,side,targetCents,quantity}=row;
+    if(typeof sourceUrl!=='string'||!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]{1,200}$/.test(sourceUrl)
+      ||!activityTime(from)||from%900000||to!==from+900000||new Date(from).toISOString()!==start||new Date(to).toISOString()!==end
+      ||!['YES','NO'].includes(side)||!integer(targetCents)||!targetCents||targetCents>999999999
+      ||!integer(quantity)||!quantity||quantity>9999999)return null;
+    row.marketWindow={start,end};
+    if(fields===payoutFields){
+      const {settledAt,settlementPriceCents,payoutCents}=row;
+      return activityTime(settledAt)&&to<=settledAt&&settledAt<=at&&settledAt-to<=activityRange
+        &&integer(settlementPriceCents)&&(settlementPriceCents===0||settlementPriceCents>=100)
+        &&settlementPriceCents<=999999999&&integer(payoutCents)?row:null;
+    }
+    const {brokerOrderId,action,filledAt,filledQuantity,priceCents,limitCents,feeCents,debitCents,creditCents,status,netPayoutCents}=row;
+    const buy=action==='BUY',total=buy?debitCents:creditCents;
+    const price=hundredthsOfCent(priceCents),fees=hundredthsOfCent(feeCents);
+    return (brokerOrderId===null||activityId(brokerOrderId))&&(buy||action==='SELL')
+      &&activityTime(filledAt)&&from<=filledAt&&filledAt<to&&filledAt<=at&&filledQuantity===quantity
+      &&price>0&&price<10000&&integer(limitCents)&&limitCents>0&&limitCents<100
+      &&(buy?price<=100*limitCents:price>=100*limitCents)&&fees!==null&&integer(total)&&total>0&&total<=999999999
+      &&100*total===quantity*price+(buy?fees:-fees)&&(buy?creditCents:debitCents)===null
+      &&(status==='FILLED'||status==='SETTLED'&&to<=at)
+      &&(netPayoutCents===null||buy&&status==='SETTLED'&&integer(netPayoutCents)&&netPayoutCents<=quantity*100)?row:null;
+  }
+  const sameActivityContract=(a,b)=>a.sourceUrl===b.sourceUrl&&a.marketWindow.start===b.marketWindow.start
+    &&a.side===b.side&&a.targetCents===b.targetCents&&a.quantity===b.quantity&&a.contractId===b.contractId;
+  function reportedGrossMatches(buy,payout){
+    if(payout.reportedGrossCents===undefined)return true;
+    const gross=100*payout.payoutCents-buy.quantity*hundredthsOfCent(buy.priceCents);
+    return Math.sign(gross)===Math.sign(payout.reportedGrossCents)&&Math.abs(100*payout.reportedGrossCents-gross)<=50;
+  }
+  function mergePredictActivity(previous,input){
+    const fields=['ledgerId','profileScope','observedAt','historicalFills'];
+    if(!activityShape(input,fields)&&!activityShape(input,[...fields,'historicalPayouts']))return null;
+    const {ledgerId,profileScope,observedAt,historicalFills,historicalPayouts=[]}=input;
+    if(!activityId(ledgerId)||!activityId(profileScope)||!activityTime(observedAt)
+      ||!Array.isArray(historicalFills)||!Array.isArray(historicalPayouts))return null;
+    if(previous!=null&&(!activityShape(previous,['schema','ledgerId','profileScope','fills','payouts','conflicts'])
+      ||previous.schema!==activitySchema||previous.ledgerId!==ledgerId||previous.profileScope!==profileScope
+      ||![previous.fills,previous.payouts,previous.conflicts].every(Array.isArray)))return null;
+    const cutoff=observedAt-activityRange,conflicts=new Map();
+    const hold=(start,kind)=>{
+      if(conflicts.get(start)!=='fill')conflicts.set(start,kind);
+    };
+    for(const conflict of previous?.conflicts??[]){
+      if(!activityShape(conflict,['start','kind'])||!['fill','payout'].includes(conflict.kind)
+        ||!activityTime(conflict.start)||conflict.start%900000||conflict.start>observedAt)return null;
+      if(conflict.start+900000>cutoff)hold(conflict.start,conflict.kind);
+    }
+    const rows=[],payouts=new Map(),startOf=row=>Date.parse(row.marketWindow.start);
+    let partialQuarter=null;
+    for(const entry of [...(previous?.fills??[]),...historicalFills]){
+      const row=activityRow(entry,fillFields,observedAt);
+      if(!row)return null;
+      if(row.filledAt>=cutoff)rows.push(row);
+      else if(startOf(row)+900000>cutoff)partialQuarter=startOf(row);
+    }
+    // Aging out one entry must not turn a multi-trade quarter into a unique match.
+    if(partialQuarter!==null&&rows.some(row=>startOf(row)===partialQuarter))hold(partialQuarter,'payout');
+    for(const entry of [...(previous?.payouts??[]),...historicalPayouts]){
+      const row=activityRow(entry,payoutFields,observedAt);
+      if(!row)return null;
+      const start=startOf(row);
+      if(start+900000<=cutoff)continue;
+      // The per-contract settlement already incorporates the side. Older cards show the BTC price.
+      const won=row.settlementPriceCents<=100?row.settlementPriceCents===100
+        :(row.settlementPriceCents>=row.targetCents)===(row.side==='YES');
+      const prior=payouts.get(start);
+      if(row.payoutCents!==(won?100*row.quantity:0)||prior&&stable(prior)!==stable(row))hold(start,'payout');
+      else payouts.set(start,row);
+    }
+    // Some cards show only the fill minute. Match a later ID-bearing row before counting an anonymous copy.
+    const byId=new Map(),minutes=new Map(),fills=[];
+    const byTime=(a,b)=>a.filledAt-b.filledAt||stable(a).localeCompare(stable(b));
+    rows.sort((a,b)=>Number(!a.brokerOrderId)-Number(!b.brokerOrderId)||b.filledAt%60000-a.filledAt%60000||byTime(a,b));
+    for(const row of rows){
+      const {brokerOrderId:id,sourceUrl,action,side,filledAt}=row;
+      const key=[sourceUrl,action,side,Math.floor(filledAt/60000)].join('|');
+      const slot=minutes.get(key)??[];
+      const matches=id?[]:slot.filter(other=>other.filledAt===filledAt||filledAt%60000===0||other.filledAt%60000===0);
+      const prior=id?byId.get(id):matches[0];
+      if(!prior){
+        fills.push(row);
+        if(id)byId.set(id,row);
+        slot.push(row);minutes.set(key,slot);continue;
+      }
+      if(matches.length>1||!sameActivityContract(prior,row)||prior.action!==action
+        ||prior.filledAt!==filledAt&&(Math.min(prior.filledAt,filledAt)%60000!==0||Math.abs(prior.filledAt-filledAt)>=60000)
+        ||['limitCents','priceCents','feeCents'].some(key=>prior[key]!==row[key])
+        ||prior.netPayoutCents!==null&&row.netPayoutCents!==null&&prior.netPayoutCents!==row.netPayoutCents){
+        hold(startOf(prior),'fill');hold(startOf(row),'fill');continue;
+      }
+      prior.filledAt=Math.max(prior.filledAt,filledAt);
+      if(row.status==='SETTLED')prior.status='SETTLED';
+      prior.netPayoutCents??=row.netPayoutCents;
+    }
+    const contracts=new Map();
+    for(const row of fills){
+      const start=startOf(row),payout=payouts.get(start);
+      if(contracts.has(start)&&contracts.get(start)!==row.contractId)hold(start,'payout');
+      contracts.set(start,row.contractId);
+      if(payout&&row.action==='BUY'&&(!sameActivityContract(row,payout)||!reportedGrossMatches(row,payout)
+        ||row.netPayoutCents!==null&&row.netPayoutCents!==payout.payoutCents))hold(start,'payout');
+    }
+    return {schema:activitySchema,ledgerId,profileScope,
+      fills:fills.filter(row=>conflicts.get(startOf(row))!=='fill').sort(byTime),
+      payouts:[...payouts.values()].filter(row=>!conflicts.has(startOf(row))).sort((a,b)=>startOf(a)-startOf(b)),
+      conflicts:[...conflicts].sort(([a],[b])=>a-b).map(([start,kind])=>({start,kind}))};
+  }
+  function predictActivitySummary(activity,now){
+    const saved=mergePredictActivity(activity,{ledgerId:activity?.ledgerId,profileScope:activity?.profileScope,
+      observedAt:now,historicalFills:[]});
+    if(!saved)return null;
+    let buys=0,wins=0,losses=0,pairedSells=0,net=0,ambiguous=0;
+    const quarters=new Map();
+    function quarter(start){
+      if(!quarters.has(start))quarters.set(start,{buys:[],sales:[]});
+      return quarters.get(start);
+    }
+    for(const conflict of saved.conflicts)quarter(conflict.start).conflict=true;
+    for(const payout of saved.payouts)quarter(Date.parse(payout.marketWindow.start)).payout=payout;
+    for(const row of saved.fills){
+      const group=quarter(Date.parse(row.marketWindow.start));
+      if(row.action==='BUY')buys++;
+      (row.action==='BUY'?group.buys:group.sales).push(row);
+    }
+    for(const {buys:entries,sales,payout,conflict} of quarters.values()){
+      const [buy]=entries,[sale]=sales;
+      if(conflict||entries.length!==1||sales.length>1||sale&&payout){ambiguous++;continue;}
+      if(!sale&&!payout)continue;
+      // A minute-only purchase time cannot prove a sale later in that same minute.
+      const earliestSale=buy.filledAt+(buy.filledAt%60000===0?60000:1);
+      if(!sameActivityContract(buy,sale||payout)||sale&&(sale.filledAt<earliestSale||buy.netPayoutCents!==null)){
+        ambiguous++;continue;
+      }
+      // Confirmed debits and credits already include opening and closing fees.
+      net+=(sale?sale.creditCents:payout.payoutCents)-buy.debitCents;
+      if(sale)pairedSells++;
+      else if(payout.payoutCents>0)wins++;else losses++;
+    }
+    const pairedPayouts=wins+losses,closed=pairedPayouts+pairedSells;
+    return {buys,sells:saved.fills.length-buys,wins,losses,pending:buys-closed,conflicts:saved.conflicts.length,
+      oldestAt:saved.fills[0]?.filledAt??null,actualRate:pairedPayouts?wins/pairedPayouts:null,
+      pairedPayouts,pairedSells,netCents:closed?net:null,ambiguous};
+  }
+  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

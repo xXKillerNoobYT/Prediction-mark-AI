@@ -982,6 +982,7 @@ if (globalThis.chrome?.storage) {
     setText('ownPoolSaveStatus',feedback);
     if(byId('ownPoolSaveStatus'))byId('ownPoolSaveStatus').hidden=!feedback;
   }
+  const marketDate=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',year:'numeric'});
   function render() {
     renderWorkingBudget();
     renderAutomation();
@@ -1006,6 +1007,13 @@ if (globalThis.chrome?.storage) {
       && (issued.contractFingerprint||PublicRecords.contractFingerprint(issued.inputObservation)) === PublicRecords.contractFingerprint(observation);
     const marketReady=currentMarketReady(),quoteDisplayBound=currentObservationBound(observation);
     const findingMarket=state.enabled===true&&!quoteDisplayBound;
+    const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end);
+    const clockWindow=start<=renderAt&&renderAt<end?observation.window:null;
+    const displayEvent=quoteDisplayBound&&clockWindow?observation:null;
+    const displayTargetPrice=displayEvent&&status.threshold?'$'+status.threshold:null;
+    const eventLabel=displayEvent?marketDate.format(start)+' · '+displayEvent.title
+      :findingMarket?'Waiting for the current BTC window':'Current BTC event unavailable';
+    if(renderAt>=end)eventSource.status='expired';
     const ratings=ratingsRun(observation);
     const ratingsMode=workflowStatus.mode==='auto'?'Auto':'Manual';
     const valid = !pendingJevAction && !stopRequested && marketReady && quoteDisplayBound && providerStatus?.running && providerStatus?.configured
@@ -1047,14 +1055,14 @@ if (globalThis.chrome?.storage) {
     const providerFailure=currentProvider?providerFailureView():null;
     const contextWaiting = currentProvider && providerStatus?.running===true && providerStatus.contextStatus?.status==='unavailable';
     const observationAge=Date.now()-Date.parse(observation?.observedAt);
-    const headerReady=currentMarketReady()&&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
+    const headerReady=displayEvent&&currentMarketReady()&&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
     const price=Number(status.spotContext?.price?.replace(/[$,]/g,'')),threshold=Number(status.threshold?.replace(/,/g,''));
     const relation=headerReady&&Number.isFinite(price)&&Number.isFinite(threshold)?price>threshold?'above':price<threshold?'below':'equal':'unknown';
-    setText('headerTarget',status.threshold?`Round target $${status.threshold}`:'Round target unavailable');
+    setText('headerTarget',displayTargetPrice?'Round target '+displayTargetPrice:'Round target unavailable');
     setText('headerSpotPrice',status.spotContext?.price||'BTC price unavailable');
     setText('headerRelation',relation==='above'?'↑ Above target':relation==='below'?'↓ Below target':relation==='equal'?'At target':'Comparison unavailable');
     byId('headerPriceComparison')?.setAttribute('data-relation',relation);
-    setText('headerPriceAge',status.spotContext?`Captured ${ageLabel(status.spotContext.observedAt)} · source ${btcSource.status} · ${status.spotContext.observedAt} · ${observation?.title||'round unknown'}`:'BTC observation unavailable.');
+    setText('headerPriceAge',status.spotContext?`Captured ${ageLabel(status.spotContext.observedAt)} · source ${btcSource.status} · ${status.spotContext.observedAt} · ${eventLabel}`:'BTC observation unavailable. '+eventLabel);
     const card = byId('recommendationCard');
     if (card) card.style.order = '0';
     const recovering=sourceRecoveryWaiting()||workflowRecovering();
@@ -1182,19 +1190,19 @@ if (globalThis.chrome?.storage) {
         : image?.optedIn ? image.reason || 'waiting for an eligible visible public region' : 'off'}. `
       + `Incomplete scans ${providerStatus?.incompleteScans?.numerator || 0}/${providerStatus?.incompleteScans?.denominator || 0}. `
       + `${captureStatus} This image does not establish current quotes. Legend ranges remain unavailable.`);
-    setText('event', observation?.title || 'Current BTC event unavailable');
-    setText('eventUrl', observation?.sourceUrl || 'Event URL unavailable');
-    if (observation?.window) {
-      const seconds = Math.max(0, Math.ceil((Date.parse(observation.window.end) - Date.now()) / 1000));
+    setText('event', displayEvent?.title || eventLabel);
+    setText('eventUrl', displayEvent?.sourceUrl || 'Event URL unavailable');
+    if (clockWindow) {
+      const seconds = Math.ceil((end-renderAt)/1000);
       setText('countdown', `${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`);
-      setText('window', `UTC ${observation.window.start} to ${observation.window.end} · ${seconds}s remaining`);
+      setText('window', `UTC ${clockWindow.start} to ${clockWindow.end} · ${seconds}s remaining`);
     } else {
       setText('countdown', '—');
       setText('window', 'Verified UTC window unavailable');
     }
     const selected = status.selectedQuote;
     setText('spotPrice', status.spotContext?.price || 'Unavailable');
-    setText('targetPrice', status.threshold ? `$${status.threshold}` : 'Unavailable');
+    setText('targetPrice', displayTargetPrice || 'Unavailable');
     const displayQuotes={};
     for (const side of ['YES','NO']) {
       const quote=liveQuotes[side],captured=Date.parse(quote?.observedAt);
@@ -1897,6 +1905,53 @@ if (globalThis.chrome?.storage) {
       if(!budgetOnly)acceptExecutionBook(unavailable);
     }finally{budgetReadPending=false;renderWorkingBudget();}
   }
+  let accountReading=false,accountVersion=0,accountRefreshAt=0;
+  function showAccountHistory(data){
+    const checked=Number.isSafeInteger(data?.checkedAt)&&data.checkedAt>0&&data.checkedAt<=Date.now()
+      &&['history_partial','history_range_read'].includes(data.status);
+    const rate=checked&&Number.isFinite(data.actualRate)?Number((data.actualRate*100).toFixed(1))+'%':'—';
+    setText('accountRate',rate);
+    setText('accountOutcomes',checked?data.wins+' wins · '+data.losses+' losses':'');
+    const net=checked?data.netCents:null;
+    setText('accountNet',Number.isSafeInteger(net)?(net<0?'−':'')+'$'+(Math.abs(net)/100).toFixed(2):'—');
+    setText('accountTrades',checked?data.buys+' buys · '+data.sells+' filled sells':'');
+    const info=checked?[
+      (data.status==='history_partial'?'Partial history':'History checked')+' · '+new Date(data.checkedAt).toLocaleString(),
+      data.pairedPayouts+' matched payouts · '+data.pairedSells+' matched sales',
+      data.pending?data.pending+' unmatched buys':null,
+      data.ambiguous?data.ambiguous+' ambiguous markets excluded':null,
+      data.unverified?data.unverified+' unverified cards excluded':null
+    ].filter(Boolean).join('. '):'No verified account history read yet.';
+    setText('accountCoverage',info);
+  }
+  async function readAccountHistory(scan=false){
+    const button=byId('readPredictActivity');
+    if(!button||accountReading)return;
+    const version=++accountVersion;
+    accountRefreshAt=Date.now()+60000;
+    if(scan){
+      button.disabled=accountReading=true;
+      setText('accountReadStatus','Reading the observer’s private History tab…');
+    }
+    try{
+      const result=await chrome.runtime.sendMessage({type:scan?'PREDICT_ACTIVITY_READ':'PREDICT_ACTIVITY_STATUS'});
+      if(version!==accountVersion)return;
+      const success=['history_range_read','history_partial'].includes(result?.status);
+      if(success||!scan)showAccountHistory(result);
+      const reasons={
+        inactive:'Start Observer before refreshing history.',
+        ledger_unavailable:'The saved app profile could not be verified.',
+        history_opening:'History is opening. Wait for it to load before refreshing.',
+        history_tab_required:'The observer needs its own History tab. Leave that tab in the background.',
+        submission_pending:'Receipt checks take priority. Refresh again when they finish.',
+        history_save_failed:'Could not verify the saved history.',
+        history_unverified:'The page changed or could not be verified. Keep the observer’s History tab in the background.'
+      };
+      if(scan||success)setText('accountReadStatus',success?'':reasons[result?.status]||'Could not refresh account history.');
+    }catch{if(version===accountVersion)setText('accountReadStatus','Could not read account history.');}
+    finally{if(scan)button.disabled=accountReading=false;}
+  }
+
   async function checkPredictHistory(){
     const button=byId('checkPredictHistory');
     if(!button||button.disabled)return;
@@ -2199,6 +2254,7 @@ if (globalThis.chrome?.storage) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if(area==='session'&&changes.predictHistoryStatus)showHistoryRead(changes.predictHistoryStatus.newValue);
     if (area !== 'local') return;
+    if(changes.verifiedPredictActivity||changes.appOwnedEntryEnrollment)void readAccountHistory();
     if(changes.enabled||changes.collectorCommandId)observationError='';
     if(changes.appOwnedHistoryFills||changes.appOwnedSettledCosts)void refreshOwnPool();
     const preferences=changes.workflowPreferences;
@@ -2228,6 +2284,7 @@ if (globalThis.chrome?.storage) {
     const historyDue=byId('tradeHistory')&&!byId('overview').hidden&&workingBudgetStopped()
       &&budgetBookReadAt!==null&&Date.now()-budgetBookReadAt>=30000;
     if(document.visibilityState==='visible'&&(Date.now()>=budgetRetryAt||historyDue))void refreshOwnPool(true);
+    if(document.visibilityState==='visible'&&Date.now()>=accountRefreshAt&&byId('readPredictActivity'))void readAccountHistory();
     void refreshWorkflow();void refreshShadow();
     if(isSettings)void refreshCompanion();else void visiblePanelTick();
     void publishManualUi();
@@ -2270,6 +2327,8 @@ if (globalThis.chrome?.storage) {
   on('refreshAutomatic','click',()=>refreshWorkflow());
   on('ownPoolEnroll','click',enrollOwnPool);
   on('checkPredictHistory','click',checkPredictHistory);
+  on('readPredictActivity','click',()=>readAccountHistory(true));
+  void readAccountHistory();
   on('ownPoolBudget','input',()=>{dirtyInputs.add('ownPoolBudget');ownPoolSaveResult='';renderWorkingBudget();});
   on('ownPoolSave','click',saveWorkingBudget);
   function showTab(selected) {
