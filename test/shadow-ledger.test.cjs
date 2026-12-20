@@ -187,6 +187,58 @@ test('EV history publishes only verified market resolutions and survives archive
   fs.appendFileSync(f.filePath,'truncated');
   assert.equal(f.reopen().settlementHistory(),null);
 });
+async function withVerifiedHistory(t){
+  const f=fixture(t,{settlementReader:{read:async identity=>settled(identity,f.now,'NO')}});
+  f.ledger.observe(input());f.setNow(T+Q);await f.ledger.resolvePending();
+  const history=f.ledger.settlementHistory();
+  assert.deepEqual(history.map(row=>row.winner),['NO']);
+  return {...f,history};
+}
+for(const [bid,strength] of [[53,1],[64,5],[66,6]])test('shadow CLOSE strength '+strength+' preserves official history through restart',async t=>{
+  const {ledger,history,reopen}=await withVerifiedHistory(t),at=T+Q;
+  ledger.observe(input(at),at);
+  assert.equal(current(ledger.observe(input(at+1000,{yesBid:58,yesAsk:59}),at+1000)).phase,'held');
+  const result=ledger.observe(input(at+2000,{yesBid:bid,yesAsk:bid+1,p:.5}),at+2000);
+  assert.equal(result.status,'recording');assert.equal(current(result).exit.strength,strength);
+  assert.equal(current(result).exit.fill.priceCents,bid);assert.equal(current(result).settlement,null);
+  assert.deepEqual(ledger.settlementHistory(),history);
+  const restart=reopen();assert.deepEqual(restart.status(at+2000),result);
+  assert.deepEqual(restart.settlementHistory(),history);
+});
+test('an invalid prospective shadow order cannot block official results or persist a fake order',async t=>{
+  const {ledger,history,reopen}=await withVerifiedHistory(t),at=T+Q;
+  const policy=require('../extension/auto-policy.js'),select=policy.select;
+  const mock=t.mock.method(policy,'select',(...args)=>({...select(...args),inputAsOf:iso(at+1000)}));
+  const rejected=ledger.observe(input(at),at);mock.mock.restore();
+  assert.equal(rejected.status,'recording');assert.equal(current(rejected).entry,null);
+  assert.deepEqual(ledger.settlementHistory(),history);
+  const restart=reopen();assert.deepEqual(restart.status(at),rejected);
+  assert.deepEqual(restart.settlementHistory(),history);
+  assert.equal(current(restart.observe(input(at+1000),at+1000)).phase,'resting');
+});
+test('shadow archive replay rejects a below-floor BUY or out-of-range CLOSE even with prior history',async t=>{
+  const {ledger,filePath,reopen}=await withVerifiedHistory(t),at=T+Q;
+  ledger.observe(input(at),at);ledger.observe(input(at+1000,{yesBid:58,yesAsk:59}),at+1000);
+  ledger.observe(input(at+2000,{yesBid:75,yesAsk:76,p:.1}),at+2000);
+  const lines=fs.readFileSync(filePath,'utf8').trimEnd().split('\n'),last=lines.pop();
+  for(const [field,strength] of [['entry',6],['exit',0],['exit',11]]){
+    const record=JSON.parse(last);record.value[field].strength=strength;
+    fs.writeFileSync(filePath,[...lines,JSON.stringify(record),''].join('\n'));
+    const damaged=reopen();assert.equal(damaged.status().reason,'archive_unavailable');
+    assert.equal(damaged.settlementHistory(),null);
+  }
+});
+test('shadow archive append failures still block until verified replay',async t=>{
+  const {ledger,filePath,history,reopen}=await withVerifiedHistory(t);
+  const append=fs.appendFileSync;
+  const mock=t.mock.method(fs,'appendFileSync',(file,...args)=>{
+    if(file===filePath)throw Error('simulated write failure');
+    return append(file,...args);
+  });
+  const result=ledger.observe(input(T+Q),T+Q);mock.mock.restore();
+  assert.equal(result.reason,'archive_unavailable');assert.equal(ledger.settlementHistory(),null);
+  assert.deepEqual(reopen().settlementHistory(),history);
+});
 test('early close profit stays separate from a later losing settlement',async t=>{
   const f=fixture(t,{settlementReader:{read:async identity=>settled(identity,f.now,'NO')}});
   f.ledger.observe(input(T,{settlementFee:null}));f.ledger.observe(input(T+1000,{yesBid:58,yesAsk:59,settlementFee:null}),T+1000);
