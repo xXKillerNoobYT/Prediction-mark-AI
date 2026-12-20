@@ -85,11 +85,14 @@
       if(typeof o?.roundKey!=='string')return [];
       const start=Date.parse(o.marketWindow?.start),end=Date.parse(o.marketWindow?.end);
       const amount=o.roundKey.split('|').at(-1);
-      if(!targetCents(amount)||!/\.\d\d$/.test(amount)||end-start!==900000||start%900000||!['YES','NO'].includes(o.side))return [];
-      const target=amount.replaceAll(',','');
+      const value=targetCents(amount);
+      if(!value||end-start!==900000||start%900000||!['YES','NO'].includes(o.side)
+        ||o.createdAt!==undefined&&(!Number.isSafeInteger(o.createdAt)||o.createdAt<start||o.createdAt>=end))return [];
+      const target=(value/100).toFixed(2);
       const from=parts(start),to=parts(end),date=from.month+' '+from.day;
       return [{target,date:date+', '+from.year,window:date+' - '+clock(from)+' to '+clock(to),
-        side:o.side,quantity:o.quantity,limit:o.limitCents,price:o.priceCents}];
+        side:o.side,quantity:o.quantity,limit:o.limitCents,price:o.priceCents??null,
+        ...(o.createdAt===undefined?{}:{createdAt:o.createdAt})}];
     });
   }
   const compact=value=>value?.trim().replace(/\s+/g,' ');
@@ -108,13 +111,39 @@
       &&typeof h.window==='string'&&h.window.startsWith(h.date.split(',')[0]+' - ')
       &&/^.+ - \d{1,2}:\d\d[AP]M E[DS]T to \d{1,2}:\d\d[AP]M E[DS]T$/.test(h.window);
   }
+  const zones={E:'America/New_York',C:'America/Chicago',M:'America/Denver',P:'America/Los_Angeles',U:'UTC'};
+  function fillTimeMatches(value,createdAt,submitted,easternDate){
+    const stamp=/^([A-Z][a-z]{2} \d{1,2}, \d{4})(?:, | at | · | )(\d{1,2}):(\d\d)(?::(\d\d))? ?([AP]M)(?: (UTC|[ECMP][DS]?T))?$/.exec(compact(value));
+    if(!stamp||!Number.isSafeInteger(createdAt)||submitted!==easternDate&&submitted!==stamp[1])return false;
+    const [,date,hour,minute,second,period,zone]=stamp;
+    const format=new Intl.DateTimeFormat('en-US',{timeZone:zones[zone?.[0]],month:'short',day:'numeric',
+      year:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'});
+    const matches=at=>{
+      const p=Object.fromEntries(format.formatToParts(at).map(part=>[part.type,part.value]));
+      return date===p.month+' '+p.day+', '+p.year&&hour===p.hour&&minute===p.minute&&period===p.dayPeriod
+        &&(!zone||zone.length===2||zone===p.timeZoneName);
+    };
+    // A minute label can overlap the dispatch second. A repeated local hour
+    // needs an explicit daylight or standard designation to disambiguate it.
+    const end=Math.min(Date.now()+1,(Math.floor(createdAt/900000)+1)*900000);
+    for(let at=Math.floor(createdAt/60000)*60000;at<end;at+=60000){
+      if(!matches(at))continue;
+      if(matches(at-3600000)||matches(at+3600000))return false;
+      const exact=at+Number(second)*1000;
+      return second===undefined||Number(second)<60&&exact+1000>createdAt&&exact<end;
+    }
+    return false;
+  }
   function fillTerms(row,lines,header,h,index){
     const links=Array.from(row.querySelectorAll('a[href]')).filter(visible);
     if(links.length!==1||readText(links[0])!=='View Event'||!eventUrl(links[0].getAttribute('href')))return null;
     const field=k=>{const i=lines.indexOf(k);return i>=0&&i===lines.lastIndexOf(k)?lines[i+1]:null;};
     const event=/^Will the price of bitcoin be above \$([\d.,]+) at the end of time period (.+)\?$/.exec(field('Event'));
-    if(header.target!==targetCents(event?.[1])||event[2]!==h.window||field('Submitted')!==h.date
+    if(header.target!==targetCents(event?.[1])||event[2]!==h.window
       ||field('Order status')!=='Filled'||field('Filled quantity')!==h.quantity+' of '+h.quantity)return null;
+    const times=lines.flatMap((line,i)=>line==='Filled'&&lines[i-1]!=='Order status'?[lines[i+1]]:[]);
+    const submitted=field('Submitted');
+    if(times.length?times.length!==1||!fillTimeMatches(times[0],h.createdAt,submitted,h.date):submitted!==h.date)return null;
     const feeCents=cents(field('Commission and fees')),priceCents=cents(field('Avg filled price'));
     if(feeCents===null||priceCents!==header.price||cents(field('Limit price'))!==h.limit
       ||cents(field('Total cost'))!==header.cost||priceCents*h.quantity+feeCents!==header.cost)return null;
@@ -122,9 +151,9 @@
   }
   // A collapsed duplicate can hide a second matching fill. Require a unique
   // pairing in both directions before opening a disclosure or returning terms.
-  function compare(document,url,hints,canOpen){
+  function compare(document,url,hints,canOpen,previous){
     const result={matches:[],button:null};
-    if(!isHistoryUrl(url)||!Array.isArray(hints)||!hints.length||hints.length>256)return result;
+    if(!isHistoryUrl(url)||!Array.isArray(hints)||!hints.length||hints.length>512)return result;
     const candidates=new Map();
     for(const button of document.querySelectorAll('main button[aria-expanded]')){
       if(!visible(button))continue;
@@ -136,6 +165,7 @@
         candidates.set(index,indices.length!==1||candidates.has(index)?null:{button,row,header});
       }
     }
+    let afterPrevious=false;
     for(const [index,candidate] of candidates){
       if(!candidate)continue;
       const {button,row,header}=candidate;
@@ -145,30 +175,33 @@
         const lines=row.innerText.split(/\n/).map(x=>x.trim()).filter(Boolean);
         const match=fillTerms(row,lines,header,hints[index],index);
         if(match)result.matches.push(match);
-      }else if(expanded==='false'&&!result.button&&compact(row.innerText)===compact(button.innerText)&&canOpen?.(button)){
-        result.button=button;
+      }else if(expanded==='false'&&compact(row.innerText)===compact(button.innerText)&&canOpen?.(button)){
+        if(!result.button||afterPrevious)result.button=button;
+        afterPrevious=button===previous;
       }
     }
     return result;
   }
   function corroborate(document,url,hints){
-    return compare(document,url,hints).matches.length;
+    return hints?.length<=256?compare(document,url,hints).matches.length:0;
   }
-  function disclosureOnly(button){
+  function disclosureOnly(button,expanded=false){
     const name=compact(button.innerText);
     return button.tagName==='BUTTON'&&button.isConnected&&!button.disabled&&!button.form
-      &&button.getAttribute('aria-expanded')==='false'&&[null,'button'].includes(button.getAttribute('type'))
+      &&button.getAttribute('aria-expanded')===String(expanded)&&[null,'button'].includes(button.getAttribute('type'))
       &&[null,'button'].includes(button.getAttribute('role'))
       &&['aria-label','title'].every(attr=>!button.getAttribute(attr)||compact(button.getAttribute(attr))===name)
       &&!button.closest('a, form, [href], [form], [formaction], [onclick], [command], [popovertarget], [role="link"], [aria-disabled="true"], [aria-hidden="true"], [aria-haspopup], [aria-labelledby], [inert]')
-      &&!button.parentElement.querySelector('a, input, select, textarea, summary, [role="button"]:not(button), [role="link"], [contenteditable]');
+      &&button.parentElement.querySelectorAll('button').length===1
+      &&!button.parentElement.querySelector('input, select, textarea, summary, [role="button"]:not(button), [role="link"], [contenteditable]')
+      &&(expanded||!button.parentElement.querySelector('a'));
   }
   const api={isHistoryUrl,readRows,confirmationHints,corroborate};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
   root.PredictHistory=api;
   if(typeof document!=='undefined'&&typeof chrome!=='undefined'&&isHistoryUrl(location.href)){
     const page=location.href,opened=new WeakSet();
-    let touched=false,opening=false;
+    let touched=false,opening=false,previous=null;
     for(const type of ['pointerdown','keydown','click','input','wheel','touchstart','pagehide']){
       document.addEventListener(type,event=>{if(event.isTrusted)touched=true;},{capture:true,passive:true});
     }
@@ -176,26 +209,49 @@
       &&navigator.userActivation?.hasBeenActive===false&&!touched;
     async function collect(message,sender){
       const {confirmations,orderIds,requestId}=message;
-      let {button,matches}=compare(document,location.href,confirmations,b=>!opened.has(b)&&disclosureOnly(b));
+      const known=message.knownHints??[];
+      const valid=Array.isArray(known)&&known.length<=256
+        &&(confirmations===undefined||Array.isArray(confirmations)&&confirmations.length<=256);
+      const hints=valid?[...(confirmations??[]),...known]:[];
+      let rows,observedAt;
+      let {button,matches}=compare(document,location.href,hints,b=>!opened.has(b)&&disclosureOnly(b),previous);
       if(button&&message.expandMatching===true&&!opening&&!opened.has(button)
         &&Array.isArray(orderIds)&&orderIds.length<=256&&orderIds.every(orderId)
         &&!sender.tab&&!sender.documentId&&sender.frameId===undefined
         &&(sender.url===undefined||sender.url===chrome.runtime.getURL('background.js'))
         &&disclosureOnly(button)&&untouched()){
+        const row=button.parentElement,name=compact(button.innerText),focus=document.activeElement;
+        const stillOpen=()=>untouched()&&focus===document.activeElement&&button.parentElement===row&&visible(button)
+          &&compact(button.innerText)===name&&disclosureOnly(button,true);
+        previous=button;
         opened.add(button);
         opening=true;
         try{
           button.click();
           await Promise.resolve();
           if(!button.parentElement?.innerText.includes('Total cost'))await new Promise(resolve=>setTimeout(resolve,250));
-          matches=untouched()?compare(document,page,confirmations).matches:[];
-        }finally{opening=false;}
+          matches=stillOpen()?compare(document,page,hints).matches:[];
+          if(stillOpen()&&orderIds.length){
+            observedAt=Date.now();
+            rows=readRows(document,page,orderIds,observedAt);
+          }
+        }finally{
+          try{
+            if(stillOpen()){
+              button.click();
+              await Promise.resolve();
+              if(button.getAttribute('aria-expanded')==='false')opened.delete(button);
+            }
+          }finally{opening=false;}
+        }
       }
-      const observedAt=Date.now();
+      observedAt??=Date.now();
+      matches=matches.filter(m=>m.index<(confirmations?.length??0));
       await chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId,observedAt,
-        ...(message.checkRefresh===true&&untouched()&&document.readyState==='complete'?{refreshSafe:true}:{}),
+        ...(message.checkRefresh===true&&!opening&&untouched()&&document.readyState==='complete'
+          ?{readSafe:true,...(!document.querySelectorAll('main button[aria-expanded="true"]').length?{refreshSafe:true}:{})}:{}),
         ...(confirmations?{corroborated:matches.length,matches}:{}),
-        rows:readRows(document,location.href,orderIds,observedAt)});
+        rows:rows??readRows(document,location.href,orderIds,observedAt)});
     }
     chrome.runtime.onMessage.addListener((message,sender,reply)=>{
       if(sender.id!==chrome.runtime.id||message?.type!=='predictHistoryRead'||typeof message.requestId!=='string'||!message.requestId)return;

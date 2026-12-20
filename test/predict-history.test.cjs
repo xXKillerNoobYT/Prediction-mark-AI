@@ -54,14 +54,15 @@ function disclosure({header=title,body=details,expanded='false',href='/events/sy
     querySelector:()=>unsafe?{}:null};
   return button;
 }
-function bridge(buttons){
+function bridge(buttons,now=Date.parse('2026-12-20T00:00:00Z')){
   const listeners={},location={href:URL},userActivation={hasBeenActive:false};
   const document={visibilityState:'hidden',hasFocus:()=>false,addEventListener:(type,fn)=>listeners[type]=fn,
     querySelectorAll:key=>key==='main button[aria-expanded]'?buttons:[]};
   let onMessage,emit;
   const runtime={id:'extension',getURL:path=>'chrome-extension://extension/'+path,
     onMessage:{addListener:fn=>onMessage=fn},sendMessage:async result=>emit(JSON.parse(JSON.stringify(result)))};
-  script.runInNewContext({document,location,chrome:{runtime},URL:global.URL,setTimeout,clearTimeout,navigator:{userActivation}});
+  script.runInNewContext({document,location,chrome:{runtime},URL:global.URL,setTimeout,clearTimeout,
+    Date:class extends Date{static now(){return now;}},navigator:{userActivation}});
   const request=(change={},sender={id:runtime.id,url:runtime.getURL('background.js')})=>new Promise(resolve=>{
     emit=resolve;
     let acknowledged=false;
@@ -75,13 +76,14 @@ test('worker can open one matching untouched hidden disclosure and receive only 
   const other=disclosure({header:title.replace('No ·','Yes ·')}),candidate=disclosure();
   const f=bridge([other,candidate]);
   const result=await f.request({confirmations:[{...hint,target:'100.00'},hint]});
-  assert.equal(candidate.clicks,1);
+  assert.equal(candidate.clicks,2);
+  assert.equal(candidate.getAttribute('aria-expanded'),'false');
   assert.equal(other.clicks,0);
   assert.deepEqual(result,{type:'PREDICT_HISTORY_RESULT',requestId:'synthetic',observedAt:result.observedAt,
     rows:[],corroborated:1,matches:[{index:1,priceCents:39,feeCents:2}]});
   f.document.visibilityState='visible';
-  assert.deepEqual((await f.request()).matches,[{index:0,priceCents:39,feeCents:2}]);
-  assert.equal(candidate.clicks,1);
+  assert.deepEqual((await f.request()).matches,[]);
+  assert.equal(candidate.clicks,2);
 });
 test('an unsafe or unresponsive disclosure never starves the next distinct fill',async()=>{
   for(const unsafe of [true,false]){
@@ -93,8 +95,8 @@ test('an unsafe or unresponsive disclosure never starves the next distinct fill'
       assert.equal(b.clicks,0);
     }
     assert.deepEqual((await f.request({confirmations})).matches,[{index:1,priceCents:39,feeCents:2}]);
-    await f.request({confirmations});
-    assert.equal(a.clicks,unsafe?0:1);assert.equal(b.clicks,1);
+    assert.deepEqual((await f.request({confirmations:[hint]})).matches,[]);
+    assert.equal(a.clicks,unsafe?0:1);assert.equal(b.clicks,2);
   }
 });
 test('only a worker request for an untouched hidden history page may trigger a disclosure',async()=>{
@@ -141,8 +143,69 @@ test('disclosure requires one unambiguous collapsed limit buy and no other actio
   const confirmations=[hint,{...hint,side:'YES'}];
   assert.deepEqual((await f.request({confirmations})).matches,[{index:0,priceCents:39,feeCents:2}]);
   assert.equal(b.clicks,0);
-  assert.deepEqual((await f.request({confirmations})).matches,[{index:0,priceCents:39,feeCents:2},{index:1,priceCents:39,feeCents:2}]);
-  assert.equal(a.clicks,1);assert.equal(b.clicks,1);
+  assert.deepEqual((await f.request({confirmations})).matches,[{index:1,priceCents:39,feeCents:2}]);
+  assert.equal(a.clicks,2);assert.equal(b.clicks,2);
+});
+test('a late fill restores only its own card, preserving earlier disclosures and focus',async()=>{
+  const older=disclosure({header:title.replace('No ·','Yes ·'),expanded:'true'}),candidate=disclosure();
+  const f=bridge([candidate,older]),parent=candidate.parentElement;
+  const read=Object.getOwnPropertyDescriptor(parent,'innerText').get;
+  const focus={};f.document.activeElement=focus;
+  candidate.focus=()=>{f.document.activeElement=candidate;};
+  Object.defineProperty(parent,'innerText',{get(){return candidate.clicks===1?title+'\nLoading':read();}});
+  assert.deepEqual((await f.request()).matches,[]);
+  assert.equal(candidate.getAttribute('aria-expanded'),'false');
+  assert.deepEqual((await f.request()).matches,[{index:0,priceCents:39,feeCents:2}]);
+  assert.equal(candidate.getAttribute('aria-expanded'),'false');
+  assert.equal(older.getAttribute('aria-expanded'),'true');
+  assert.equal(older.clicks,0);assert.equal(f.document.activeElement,focus);
+});
+test('a repeated hour requires a precise zone, and midnight uses the actual local date',async()=>{
+  const read=(start,window,date,stamp,seconds=600)=>{
+    const createdAt=Date.parse(start);
+    const confirmations=History.confirmationHints([{roundKey:'event|12345.10',marketWindow:{start,end:new Date(createdAt+900000).toISOString()},
+      side:'NO',quantity:1,limitCents:40,createdAt}]);
+    const body=details.replace(hint.window,window).replace(hint.date,date)
+      .replace('Commission and fees','Filled\n'+stamp+'\nCommission and fees');
+    return bridge([disclosure({body})],createdAt+seconds*1000).request({confirmations});
+  };
+  const fall=['2026-11-01T05:45Z','Nov 1 - 1:45AM EDT to 1:00AM EST','Nov 1, 2026'];
+  assert.equal((await read(...fall,'Nov 1, 2026 at 1:48 AM EDT')).corroborated,1);
+  assert.equal((await read(...fall,'Nov 1, 2026 at 1:48 AM EST')).corroborated,0);
+  assert.equal((await read(...fall,'Nov 1, 2026 at 1:48 AM ET')).corroborated,0);
+  assert.equal((await read(...fall,'Nov 1, 2026 at 1:48 AM EDT',10)).corroborated,0);
+  const winter=['2027-01-01T05:00Z','Jan 1 - 12:00AM EST to 12:15AM EST','Dec 31, 2026'];
+  assert.equal((await read(...winter,'Dec 31, 2026 at 10:05 PM MST')).corroborated,1);
+  assert.equal((await read(...winter,'Jan 1, 2027 at 10:05 PM MST')).corroborated,0);
+});
+test('interaction, navigation or changed card identity ends cleanup authority',async()=>{
+  for(const change of [
+    f=>f.listeners.pointerdown({isTrusted:true}),f=>{f.location.href=URL+'&page=2';},
+    (f,b)=>{b.innerText=title.replace('No ·','Yes ·');},
+    (f,b)=>{b.parentElement={...b.parentElement};},
+    (f,b)=>{b.isConnected=false;},(f,b)=>{b.form={};}
+  ]){
+    const button=disclosure(),f=bridge([button]),toggle=button.click.bind(button);
+    button.click=()=>{toggle();change(f,button);};
+    assert.deepEqual((await f.request()).matches,[]);
+    assert.equal(button.clicks,1);
+  }
+});
+test('exact fill times constrain matches even when the relative age and cost look plausible',async()=>{
+  const record={marketWindow:{start:'2026-12-09T01:00Z',end:'2026-12-09T01:15Z'},
+    roundKey:'https://robinhood.com/events/btc-12000|2026-12-09T01:00Z|2026-12-09T01:15Z|12,345.1',
+    side:'NO',quantity:1,createdAt:time+10000,limitCents:41,priceCents:41};
+  const confirmations=History.confirmationHints([record]);
+  assert.equal(confirmations.length,1);
+  const read=stamp=>bridge([disclosure({header:title.replace('29s','40m'),body:details.replace('$0.40','$0.41')
+    .replace('Commission and fees','Filled\n'+stamp+'\nCommission and fees')})]).request({confirmations});
+  for(const stamp of ['Dec 8, 2026 at 6:01 PM MST','Dec 8, 2026, 8:14PM EST','Dec 9, 2026 1:01 AM UTC']){
+    assert.deepEqual((await read(stamp)).matches,[{index:0,priceCents:39,feeCents:2}]);
+  }
+  for(const stamp of ['Dec 8, 2026 at 6:00 PM MST','Dec 8, 2026, 8:15PM EST','Dec 8, 2026 6:01 PM MDT',
+    'Dec 7, 2026 6:02 PM MST','15m','Dec 8, 2026 6:02 PM MST\nFilled\nDec 8, 2026 6:02 PM MST']){
+    assert.deepEqual((await read(stamp)).matches,[],stamp);
+  }
 });
 test('only one complete, consistent fill with a visible View Event link can corroborate terms',async()=>{
   const read=options=>bridge([disclosure({...options,expanded:'true'})]).request();

@@ -16,11 +16,11 @@ function fixture(){
       sendMessage:async(id,msg)=>{
         calls.push(msg);if(state.noReceiver)throw Error('Receiving end does not exist.');
         requests.get(msg.requestId).resolve({documentId:state.document,receivedAt:state.at,
-          result:{requestId:msg.requestId,observedAt:state.at,rows:[],refreshSafe:state.safe}});
+          result:{requestId:msg.requestId,observedAt:state.at,rows:[],refreshSafe:state.safe,...state.reply}});
       }}};
   state.wake=()=>vm.runInNewContext(code.slice(start,end)+'\ncheckPredictHistory',{
     observerStartEpoch:0,collectorBindingVersion:1,observerBoot:null,crypto:{randomUUID:()=>String(calls.length)},
-    Date:class extends Date{static now(){return state.at;}},chrome,privateRequests:new Set(),autoSession:null,
+    Date:class extends Date{static now(){return state.at;}},chrome,privateRequests:new Set(),autoSession:{status:()=>({state:state.busy?'submitting':'off'})},setTimeout:state.clock,
     tabNavigationVersions:new Map(),predictHistoryRequests:requests,PredictHistory,messageDeadline:p=>p,
     missingReceiver:()=>true,collectorTab:()=>tab,
     ownExecution:{readBook:async()=>book,reconcilePredictHistory:async ev=>{writes.push(ev.binding.documentId);return 0;}}
@@ -105,4 +105,85 @@ test('unmatched history hints are processed through more than one batch without 
     const check=f.wake();await check(true);await check(true);
     assert.equal(new Set(f.calls.flatMap(c=>c.confirmations||[]).map(h=>h.round)).size,299);
   }finally{PredictHistory.confirmationHints=original;}
+});
+function recent(){
+  const f=fixture(),timers=[];f.at=close-60000;
+  f.book.historyPendingAt=f.at-500;
+  f.memory.dedicatedHistoryId=f.tab.id;
+  f.memory.offeredHistory=1;
+  f.timers=timers;
+  f.clock=(fn,ms)=>{timers.push({fn,ms});return timers.length;};
+  return f;
+}
+test('a dispatched purchase replaces stale history before close, reads late rows and still schedules close +5',async()=>{
+  const f=recent(),check=f.wake();
+  await check(true);
+  assert.deepEqual(f.reloads,[2]);assert.deepEqual(f.writes,[]);
+  await f.wake()(true);assert.deepEqual(f.writes,[]);
+  f.document='fresh';await f.wake()(true);
+  assert.deepEqual(f.writes,['fresh']);assert.equal(f.memory.predictHistoryProgress?.completed,undefined);
+  assert.ok(f.timers.length);
+  f.at+=1000;
+  await f.timers.at(-1).fn();
+  assert.deepEqual(f.writes,['fresh','fresh']);
+  assert.equal(f.memory.predictHistoryStatus.reason,'no_verified_change');
+  delete f.book.historyPendingAt;
+  f.at=due;await check(true);assert.deepEqual(f.reloads,[2,2]);
+  f.document='settlement';await check(true);
+  assert.equal(f.memory.predictHistoryProgress.completed,due);
+});
+test('a busy submission retries after quiet without touching a visible or duplicate user tab',async()=>{
+  const f=recent();delete f.memory.dedicatedHistoryId;delete f.memory.offeredHistory;
+  f.tab.active=true;f.busy=true;
+  const created=[];
+  f.chrome.tabs.query=async()=>[f.tab,{...f.tab,id:3,active:false}];
+  f.chrome.tabs.create=async options=>{created.push({...options});return {id:4};};
+  const check=f.wake();
+  assert.equal((await check(true)).status,'submission_pending');
+  f.busy=false;await f.timers.at(-1).fn();
+  assert.deepEqual(created,[{url:f.tab.url,active:false}]);
+  assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+  const dedicated={...f.tab,id:4,active:false,status:'loading'};
+  f.chrome.tabs.query=async()=>[f.tab,dedicated];f.chrome.tabs.get=async()=>dedicated;
+  await check(true);assert.equal(f.calls.length,0);
+  dedicated.status='complete';f.document='created';await check(true);
+  assert.deepEqual(f.writes,['created']);assert.deepEqual(f.reloads,[]);
+});
+for(const flags of [{active:true},{discarded:true},{frozen:true},{pendingUrl:'https://example.org/'}]){
+  test('no post-submit navigation on unavailable history '+JSON.stringify(flags),async()=>{
+    const f=recent();Object.assign(f.tab,flags);await f.wake()(true);
+    assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+    f.memory.enabled=false;await f.timers.at(-1).fn();
+    assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+  });
+}
+
+test('a user-touched hidden History gets a separate background read without refreshing that page',async()=>{
+  const f=recent(),opened=[];
+  f.safe=false;delete f.memory.offeredHistory;delete f.memory.dedicatedHistoryId;
+  f.chrome.tabs.create=async options=>{opened.push({...options});return {id:9};};
+  await f.wake()(true);
+  assert.deepEqual(opened,[{url:f.tab.url,active:false}]);
+  assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+  assert.equal(f.memory.predictHistoryStatus.readAt,null);
+  assert.equal(f.memory.predictHistoryStatus.reason,'history_opening');
+});
+test('Stop during replacement prevents receipt writes and cancels the retry',async()=>{
+  const f=recent(),check=f.wake();
+  await check(true);f.document='new';f.memory.enabled=false;
+  await f.timers.at(-1).fn();
+  assert.deepEqual(f.writes,[]);assert.equal(f.calls.length,1);
+});
+
+test('an expanded neighbor forbids reload but permits reading the fresh replacement',async()=>{
+  const f=recent(),check=f.wake();
+  Object.assign(f.book.readTargets[0],{roundKey:'example|120.00',side:'YES',quantity:2,limitCents:45,
+    marketWindow:{start:new Date(close-900000).toISOString(),end:new Date(close).toISOString()}});
+  await check(true);f.document='replacement';f.safe=false;
+  f.reply={readSafe:true};
+  assert.equal((await check(true)).status,'history_checked');
+  assert.deepEqual(f.writes,['replacement']);assert.deepEqual(f.reloads,[2]);
+  assert.equal(f.calls.at(-1).knownHints[0].target,'120.00');
+  assert.equal(f.calls.at(-1).expandMatching,true);
+  assert.equal(f.memory.predictHistoryProgress.refreshedThrough,f.book.historyPendingAt);
 });

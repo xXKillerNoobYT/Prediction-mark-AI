@@ -196,7 +196,8 @@ async function harness(options = {}) {
         if(Object.keys(change).length)for(const listener of listeners)listener(change,'local');
       },
       async remove(keys) { for (const key of keys) delete state[key]; },
-    }, onChanged:{addListener(listener) { listeners.push(listener); }}},
+    },session:{get:async()=>({predictHistoryStatus:options.historyStatus})},
+    onChanged:{addListener(listener) { listeners.push(listener); }}},
     tabs:{
       async get(id) { if (!tabs.has(id)) throw Error('missing'); return tabs.get(id); },
       async create(value) {
@@ -4885,5 +4886,15 @@ test('DEC10 secondary Manual Buy keeps an uncertain dispatch blocked through fre
     options.readReply={snapshot,status:{kind:'OFF'},order:{kind:'REVIEW_READY',review:{...review,id}}};
     await f.click('checkTicket');assert.equal(f.elements.get('submitManualOrder').disabled,true);
     await f.click('submitManualOrder');assert.equal(sent().length,1);
+  }
+});
+
+test('History displays redacted check results and separates read time from unknown row freshness',async()=>{
+  for(const panel of [true,false]){
+    const now=Date.parse('2026-12-03T04:00:00Z');
+    const f=await harness({now,panel,historyStatus:{checkedAt:now,readAt:now-1000,reason:'fill_matched',id:'PRIVATE_CANARY'}});
+    const line=f.elements.get('predictHistoryStatus').textContent;
+    assert.match(line,/matching fill.*ownership remains unconfirmed.*Last read .*Row update unknown/);
+    assert.doesNotMatch(line,/PRIVATE_CANARY/);
   }
 });

@@ -172,7 +172,8 @@
         const context=byId.get(a.attemptId),window=context.marketWindow;
         const key=JSON.stringify([Date.parse(window.start),a.side,a.quantity,a.limitCents]);
         counts.set(key,(counts.get(key)||0)+1);
-        if(a.state==='UNKNOWN'&&a.brokerOrderId===null)terms.set(a.attemptId,{a,context,key});
+        const orphaned=a.state==='DISPATCHED'&&!decoders.has(a.attemptId);
+        if((a.state==='UNKNOWN'||orphaned)&&a.brokerOrderId===null)terms.set(a.attemptId,{a,context,key});
       }
       for(const [id,t] of terms)if(counts.get(t.key)!==1)terms.delete(id);
       return terms;
@@ -219,6 +220,24 @@
         return stable(readback)===stable(next)?rows.size-before:null;
       });
     }
+    function historyProjection(value,terms,saved){
+      let historyPendingAt=null;
+      const historyComparisons=[];
+      for(const a of value.ledger.attempts){
+        if(a.brokerOrderId===null){
+          const context=terms.get(a.attemptId)?.context,window=context?.marketWindow;
+          if(!window||!core.verifiedHistoricalAttempt(a,{window,start:Date.parse(window.start),end:Date.parse(window.end)}))continue;
+          const matched=saved?.has(a.attemptId)===true;
+          historyComparisons.push({attemptId:a.attemptId,matched,createdAt:a.createdAt,
+            roundKey:a.roundKey,marketWindow:copy(window),side:a.side,quantity:a.quantity,
+            limitCents:a.limitCents,priceCents:context.completion?.priceCents??null});
+          if(matched)continue;
+        }else if(!pending.has(a.state)&&a.state!=='UNKNOWN'&&a.state!=='FILLED')continue;
+        historyPendingAt=Math.max(historyPendingAt??0,a.createdAt);
+      }
+      return {historyPendingAt,historyComparisons,
+        historyMarketEnds:Array.from(new Set(value.contexts.map(c=>new Date(c.marketWindow.end).toISOString()))).sort()};
+    }
     function book(value,binding,market,{includeHistory=false,runId=null}={}){
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
@@ -234,7 +253,8 @@
       const observedCompletions=unresolved.filter(a=>contextById.get(a.attemptId).completion).map(a=>{
         const {completion,marketWindow}=contextById.get(a.attemptId);
         return {attemptId:a.attemptId,roundKey:a.roundKey,contractFingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,
-          side:a.side,quantity:a.quantity,limitCents:a.limitCents,...completion,marketWindow:copy(marketWindow)};
+          side:a.side,quantity:a.quantity,limitCents:a.limitCents,...completion,marketWindow:copy(marketWindow),
+          ...(saved?.has(a.attemptId)?{matched:true}:{})};
       });
       const priorIds=new Set(summary.priorAttemptIds),receiptedIds=new Set(summary.priorReceiptAttemptIds),
         historicalIds=new Set(summary.historicalAttemptIds);
@@ -283,12 +303,7 @@
         ...(unresolved.length?{receiptEvidence:withReference===0?'first_receipt_missing':withReference===unresolved.length?'known_reference':'mixed'}:{}),
         ...(observedCompletions.length?{observedCompletions}:{}),
         ...(historyFills.length?{historyFills,unreferencedCount:unresolved.length-withReference}:{}),
-        ...(includeHistory?{historyMarketEnds:Array.from(new Set(value.contexts.map(c=>new Date(c.marketWindow.end).toISOString()))).sort(),
-          historyComparisons:Array.from(terms.values(),({a,context})=>{
-            return {attemptId:a.attemptId,matched:saved?.has(a.attemptId)===true,
-              roundKey:a.roundKey,marketWindow:copy(context.marketWindow),side:a.side,quantity:a.quantity,
-              limitCents:a.limitCents,priceCents:context.completion?.priceCents??null};
-          })}:{}),
+        ...(includeHistory?historyProjection(value,terms,saved):{}),
         profileScope:s.accountScope,validatedAt:now(),activeRun:copy(s.runs.find(r=>r.closedAt===null)||null),budget:{kind:'user-declared',declaredCapCents:s.declaredCapCents,reservedCents:summary.reservedCents,
           debitedCents:summary.debitedCents,availableDeclaredCents:summary.availableDeclaredCents},
         currentRound:binding?{roundKey:binding.roundKey,contractFingerprint:binding.contractFingerprint,ownPosition,ownOrders,
@@ -300,6 +315,8 @@
           reservedCents:a.reservedCents,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt})),
         readTargets:value.contexts.filter(c=>c.receipt!==null).map(c=>{const a=byId.get(c.attempt.attemptId);return {
           attemptId:a.attemptId,reviewId:a.reviewId,brokerOrderId:a.brokerOrderId,accountScope:a.accountScope,contractFingerprint:a.contractFingerprint,reviewFingerprint:a.reviewFingerprint,
+          ...(includeHistory&&core.verifiedHistoricalAttempt(a,{window:c.marketWindow,start:Date.parse(c.marketWindow.start),end:Date.parse(c.marketWindow.end)})
+            ?{marketWindow:copy(c.marketWindow),createdAt:a.createdAt}:{}),
           quantity:a.quantity,adapterId:c.attempt.adapterId,roundKey:a.roundKey,sourceUrl:a.sourceUrl,action:'BUY',side:a.side,limitCents:a.limitCents,state:a.state,lastReceipt:copy(c.receipt)};})});
     }
     const blocked=reason=>freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:'blocked',reason,validatedAt:now(),currentRound:null});

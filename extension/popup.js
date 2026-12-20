@@ -632,7 +632,7 @@ if (globalThis.chrome?.storage) {
       &&book.schema==='app-owned-entry/v1'&&book.scope==='app-owned-entry'&&book.authority==='projection-only'
       &&['mixed','first_receipt_missing'].includes(book.receiptEvidence)
       &&current?.roundKey&&current.contractFingerprint&&Array.isArray(book.observedCompletions)
-      &&book.observedCompletions.some(row=>row?.roundKey===current.roundKey&&row.contractFingerprint===current.contractFingerprint))
+      &&book.observedCompletions.some(row=>!row?.matched&&row?.roundKey===current.roundKey&&row.contractFingerprint===current.contractFingerprint))
       return checked+'Robinhood showed a completion in this market without a verified order reference. Costs stay reserved while Predict history is checked. Do not repeat this order.';
     const matches=book?.historyFills;
     if(Array.isArray(matches)&&matches.length&&matches.length<=book.unreferencedCount
@@ -2141,7 +2141,28 @@ if (globalThis.chrome?.storage) {
     render();
     void reconcileDependency();
   });
+  let historyCheckedAt=0;
+  function showHistoryRead(value){
+    if(!Number.isSafeInteger(value?.checkedAt)||value.checkedAt<historyCheckedAt)return;
+    historyCheckedAt=value.checkedAt;
+    const reason=new Map([
+      ['submission_pending','Waiting for submission to finish'],
+      ['history_opening','Opening History in the background'],
+      ['history_tab_required','Waiting for an available History tab'],
+      ['history_refresh_deferred','Waiting for an untouched background tab'],
+      ['history_refresh_pending','Waiting for a fresh History page'],
+      ['history_terms_unverified','Could not verify the market terms'],
+      ['no_verified_change','No verified change'],
+      ['receipt_updated','Order receipt updated'],
+      ['fill_matched','History shows a matching fill. App ownership remains unconfirmed']
+    ]).get(value.reason)||'History unavailable or unverified';
+    const time=at=>Number.isSafeInteger(at)&&at>0&&at<=value.checkedAt?new Date(at).toLocaleString():'unknown';
+    setText('predictHistoryStatus',reason+'. Last read '+time(value.readAt)+'. Row update '+time(value.rowUpdatedAt)+'.');
+  }
+  if(chrome.storage.session&&byId('predictHistoryStatus'))
+    void chrome.storage.session.get('predictHistoryStatus').then(item=>showHistoryRead(item.predictHistoryStatus)).catch(()=>{});
   chrome.storage.onChanged.addListener((changes, area) => {
+    if(area==='session'&&changes.predictHistoryStatus)showHistoryRead(changes.predictHistoryStatus.newValue);
     if (area !== 'local') return;
     if(changes.enabled||changes.collectorCommandId)observationError='';
     if(changes.appOwnedHistoryFills)void refreshOwnPool();
