@@ -40,7 +40,7 @@
     let acquisitionWaiting=false,startBlocker=null,rolloverMarkers=null;
     let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false,entryRecovery=null;
     let recoveryPending=false,ratingsReadLostAt=null,firstForecast=null;
-    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null,finalAutoHold=null;
+    let readRecovery=false,transportProof=null,stopIntent=null,stopTask=null,nativePauseTask=null,finalEntryHold=null;
     let planningCosts=null;
     let diagnosticSequence=0,activeDiagnostic=null,publishedDiagnostic=null;
     const duration=(from,to)=>{const elapsed=to-from;return Number.isFinite(from)&&Number.isFinite(to)&&elapsed>=0&&elapsed<=60000?Math.floor(elapsed):null;};
@@ -70,19 +70,29 @@
       const cost=Number.isFinite(end)?root.AutoPolicy.roundRunningCost(planningCosts?.runningCostEstimate,new Date(end-900000).toISOString(),now()):null;
       return exit!==null&&cost!==null&&limits.maxSpendCents-spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
     }
+    // A saved Manual completion is only a correlation key for confirming shutdown.
+    // It cannot resume analysis, release funds, or acknowledge a fill.
+    function retainManualCompletion(hold){
+      const reserved=reservations.get(hold.reviewId);
+      if(mode!=='manual'||state!=='running'||stopIntent||deadline===null||!transportProof
+        ||reserved?.roundKey!==hold.roundKey||reserved.close||!hold.reviewFingerprint
+        ||now()>=Date.parse(hold.windowEnd)||Date.parse(hold.windowEnd)>deadline)return;
+      // Carry the original correlation through a successful successor window.
+      finalEntryHold={...hold,confirmationStart:new Date(deadline).toISOString()};
+    }
     function retainFinalAutoHold(hold){
       if(mode==='auto'&&state==='running'&&!stopIntent&&deadline!==null&&hold.windowEnd===new Date(deadline).toISOString()
-        &&now()<deadline&&automatic.status().state==='submitting')finalAutoHold=hold;
+        &&now()<deadline&&automatic.status().state==='submitting')finalEntryHold=hold;
     }
-    function expire(){const at=now(),tracking=active(state)||recoveryPending||stopIntent!==null||finalAutoHold!==null;
+    function expire(){const at=now(),tracking=active(state)||recoveryPending||stopIntent!==null||finalEntryHold!==null;
       if(tracking&&lastClock!==null&&at<lastClock){if(stopIntent){stopIntent.nativePause.clockInvalid=true;
           if(ownsDiagnostic(stopIntent.diagnostic))stopIntent.diagnostic.value.clock='reversed';}else void stop('paused','clock_changed');}
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
       if(!tracking&&state==='paused'&&deadline!==null)
         remainingCycles=Math.min(remainingCycles,Math.max(0,Math.ceil((deadline-at)/quarterMs)));
-      // Only a correlated final Auto attempt gets a fresh confirmation window at zero.
-      if(tracking&&deadline!==null&&at>=deadline&&(!stopIntent||finalAutoHold&&!stopIntent.nativePause.clockInvalid))
+      // Only a correlated entry gets a fresh confirmation window at zero.
+      if(tracking&&deadline!==null&&at>=deadline&&(!stopIntent||finalEntryHold&&!stopIntent.nativePause.clockInvalid))
         void stop('completed','countdown_complete');}
     function status(){expire();return {state,mode,reason,startBlocker,recoveryPending,stopPending:stopIntent!==null,cycleLimit,remainingCycles,
       ...(ratingsOnly?{purpose:'ratings_only',ratingsBinding:ratingsBinding&&{...ratingsBinding}}:{}),
@@ -108,7 +118,7 @@
     function providerStopped(intent,provider){
       const session=provider?.analysisSession;
       return providerOff(provider)&&(!intent.finalHold||session?.phase==='completed'&&session.anchorStart===anchor
-        &&session.deadline===intent.finalHold.windowEnd&&session.limit===cycleLimit&&session.elapsedWindows===cycleLimit
+        &&session.deadline===(intent.finalHold.confirmationStart??intent.finalHold.windowEnd)&&session.limit===cycleLimit&&session.elapsedWindows===cycleLimit
         &&transportProof!==null&&transport(provider.safety)===transportProof);
     }
     function confirmStop(intent,provider,confirmedAt){
@@ -132,7 +142,7 @@
     }
     async function pauseForStop(intent,current){
       if(intent.finalHold){
-        const proof=await pauseActions('auto_final_stop',current,null,intent.finalHold);
+        const proof=await pauseActions('entry_final_stop',current,null,intent.finalHold);
         if(proof==='awaiting_market')return proof;
         intent.pauseCurrent=proof?.current;
         return typeof intent.pauseCurrent==='function';
@@ -228,9 +238,9 @@
       ratingsReadLostAt=null;
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
-      const finalHold=next==='completed'&&why==='countdown_complete'?finalAutoHold:null;
+      const finalHold=next==='completed'&&why==='countdown_complete'?finalEntryHold:null;
       firstForecast=null;
-      if(next!=='paused'||!['execution_uncertain','jev_paused','source_or_safety_paused','manual_action'].includes(why))finalAutoHold=null;
+      if(next!=='paused'||!['execution_uncertain','jev_paused','source_or_safety_paused','manual_action'].includes(why))finalEntryHold=null;
       manualContinuation=null;
       entryRecovery=null;
       ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
@@ -537,7 +547,7 @@
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
       const keepSession=state==='running',token=++generation;
-      finalAutoHold=null;
+      finalEntryHold=null;
       ratingsOnly=requestedPurpose==='ratings_only';
       const armOnStart=options.mode==='auto'&&!ratingsOnly;
       ratingsBinding=null;ratingsReadLostAt=null;
@@ -765,6 +775,8 @@
       if(spentCents+expense>limits.maxSpendCents)return 'spending_limit_reached';
       const record={reviewId:review.id,orderId:null,roundKey:p.roundKey,close,quantity:review.quantity,limitCents:review.limitCents,expense,
         runningCost:close||slot.runningCostCharged?0:limits.runningCostCentsPerOrder,exitUsed:close?Math.min(fees,slot.exitReserveCents):0,previousEntry:slot.entry};
+      // A later accepted reservation supersedes the older Manual shutdown proof.
+      if(mode==='manual')finalEntryHold=null;
       if(typeof review.id==='string'&&review.id){reservations.set(review.id,record);if(reservations.size>64)reservations.delete(reservations.keys().next().value);}
       spentCents+=expense;if(close){slot.close=true;slot.exitReserveCents=Math.max(0,slot.exitReserveCents-fees);}else{slot.entry=true;slot.entryContracts+=review.quantity;slot.exitReserveCents+=2*review.quantity;slot.runningCostCharged=true;}
       return null;
@@ -784,9 +796,13 @@
       slot.entryContracts=Math.max(0,slot.entryContracts-unfilled);slot.exitReserveCents=Math.max(0,slot.exitReserveCents-2*unfilled);
       if(filled===0){slot.entry=record.previousEntry;slot.entryRetries++;}
     }
+    function retireReservation(reviewId){
+      if(mode==='manual'&&finalEntryHold?.reviewId===reviewId)finalEntryHold=null;
+      reservations.delete(reviewId);
+    }
     function releaseReview(reviewId){
       const record=reservations.get(reviewId);if(!record)return false;
-      reservations.delete(reviewId);undo(record,0);return true;
+      retireReservation(reviewId);undo(record,0);return true;
     }
     function settleReservation(order){
       const reviewId=order?.review?.id,orderId=order?.result?.id;
@@ -794,10 +810,10 @@
       const record=typeof orderId==='string'&&orderId&&[...reservations.values()].find(value=>value.orderId===orderId)
         ||(typeof reviewId==='string'?reservations.get(reviewId):null);
       if(!record)return;
-      if(['FILLED','SETTLED'].includes(order.kind)){reservations.delete(record.reviewId);return;}
+      if(['FILLED','SETTLED'].includes(order.kind)){retireReservation(record.reviewId);return;}
       if(!['CANCELED','REJECTED','EXPIRED'].includes(order.kind)||order.result?.id!==record.orderId)return;
       const filled=order.result?.filledQuantity;
-      reservations.delete(record.reviewId);
+      retireReservation(record.reviewId);
       undo(record,Number.isSafeInteger(filled)&&filled>=0&&filled<=record.quantity?filled:null);
     }
     async function observePrivate(snapshot,roundEnd,order,observation,{allowBudgetComplete=true}={}){
@@ -848,7 +864,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
+    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,retainManualCompletion,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

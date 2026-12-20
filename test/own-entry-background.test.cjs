@@ -2681,6 +2681,122 @@ test('Auto preserves exact attempt and original deadline across '+scenario,async
   }
 });
 
+for(const fault of ['matching review','different worker','wrong review id','different deadline','missing successor proof','stop']){
+  test('Manual deadline confirms only the recovered run after successful continuation: '+fault,async()=>{
+    const pauseOrder={kind:'PAUSED',reason:'user_pause'};
+    const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
+    const f=fixture({feed:true,realWorkflow:true,completionObserved:true,pauseOrder,
+      continueManual(control,provider){
+        if(!control.priorOrderStart)return Object.assign(provider,{running:true,purpose:'ratings_only'});
+        delete provider.manualRatingsPause;
+        Object.assign(provider,{running:true,purpose:null,safety:{...worker,state:'healthy',ready:true,incidentId:null}});
+        return {...provider,manualEntryContinuation:control.successor};
+      }});
+    Object.assign(f.provider.safety,worker);
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();
+    await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
+    assert.equal(start.state,'running');
+    const anchorStart=f.state.observation.window.start,status=()=>f.call({type:'WORKFLOW_STATUS'});
+    f.advance(1500);
+    Object.assign(f.provider,{running:false,analysisResumePending:true});
+    Object.assign(f.provider.safety,{ready:false,state:'paused',incidentId:'capture',dataRecoveryEligible:true,observerGeneration:null});
+    assert.equal((await status()).reason,'source_recovery_wait');
+    vm.runInContext("observerSocket.readyState=3;connectObserver()",f.context);
+    worker.observerGeneration='reconnected';
+    Object.assign(f.provider,{running:true,analysisResumePending:false});
+    Object.assign(f.provider.safety,{...worker,ready:true,state:'healthy',incidentId:null,dataRecoveryEligible:false});
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(anchorStart)+922000}));
+    f.state.observation.acquisition.generation='reconnected';
+    await f.capture('reconnected');
+    assert.equal((await status()).state,'running');
+    const reviewId=await f.prepare();
+    const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(reply.order.kind,'UNKNOWN');
+    assert.equal(reply.executionBook.observedCompletions.length,1);
+    const old=f.state.observation,end=Date.parse(old.window.end);
+    const safety={...worker,state:'paused',ready:false,incidentId:'held',priorExecutionWindowStart:old.window.start,
+      reasons:['execution_uncertain'],ratingsOnlyReady:true,ratingsOnlyMarket:ratingsMarket(f)};
+    Object.assign(f.provider,{running:false,safety,manualPauseOriginGeneration:'fixture',manualRatingsPause:{...worker,
+      ratingsIncidentId:'held',roundKey:old.roundKey,windowStart:old.window.start,windowEnd:old.window.end,
+      anchorStart,deadline:start.deadline,limit:3}});
+    assert.equal((await status()).reason,'pending_next_cycle');
+    const review=f.controller.status().review;
+    Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review});
+    f.moveTo(fixture({feed:true,marketAt:end+22000}));
+    f.state.observation.acquisition.generation='reconnected';
+    safety.ratingsOnlyMarket=ratingsMarket(f);
+    const resumed=await status();
+    assert.equal(resumed.state,'running');
+    assert.equal(resumed.deadline,start.deadline);
+    if(fault==='stop')await f.call({type:'WORKFLOW_STOP'});
+    if(fault!=='matching review'&&fault!=='wrong review id'){pauseOrder.kind='PAUSED';delete pauseOrder.review;}
+    if(fault==='different worker')f.provider.safety.observerInstanceId='other';
+    if(fault==='wrong review id')pauseOrder.review={...review,id:'foreign'};
+    if(fault==='different deadline')f.provider.analysisSession.deadline=iso(end+1800000);
+    f.moveTo(fixture({feed:fault==='missing successor proof'?'dom-only':true,marketAt:Date.parse(start.deadline)+35000}));
+    f.provider.running=false;
+    Object.assign(f.provider.analysisSession,{phase:'completed',elapsedWindows:3,running:false});
+    f.state.observation.acquisition.generation='reconnected';
+    await f.capture('reconnected');await status();await new Promise(setImmediate);
+    const final=await status();
+    assert.equal(f.clicks(),1);
+    assert.equal(final.deadline,start.deadline);
+    assert.equal(final.automatic.state,'disarmed');
+    if(fault==='matching review')assert.equal(final.state,'completed');
+    else if(fault==='stop')assert.equal(final.reason,'user_stopped');
+    else assert.equal(final.stopPending,true);
+  });
+}
+
+for(const scenario of ['final','earlier','unrelated review','explicit Stop','different observer','unverified market']){
+  test('Manual deadline confirms only this countdown’s recorded completion: '+scenario,async()=>{
+    const pauseOrder={kind:'PAUSED',reason:'user_pause'};
+    const f=fixture({feed:true,realWorkflow:true,completionObserved:true,pauseOrder});
+    const worker={observerGeneration:'fixture',observerInstanceId:'original-manual'};
+    Object.assign(f.provider.safety,worker);
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();
+    await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const cycleLimit=scenario==='earlier'?3:1;
+    const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit,limits:{...limits,roundLimit:cycleLimit},requireStopped:true});
+    assert.equal(started.state,'running');
+    const reviewId=await f.prepare();
+    const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(result.order.kind,'UNKNOWN');
+    assert.equal(result.executionBook.observedCompletions.length,1);
+    const journal=structuredClone(f.state.appOwnedEntryJournal);
+    const review=f.controller.status().review;
+    Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:scenario==='unrelated review'?{...review,fingerprint:'wrong'}:review});
+    Object.assign(f.provider,{running:false,state:'safety_paused'});
+    Object.assign(f.provider.safety,{state:'paused',ready:false,incidentId:'execution',reasons:['execution_uncertain']});
+    const status=()=>f.call({type:'WORKFLOW_STATUS'});
+    for(const delay of [0,1000,1000,1000,1000,60000]){
+      f.advance(delay);await status();await new Promise(setImmediate);
+    }
+    assert.equal((await status()).stopPending,true);
+    if(scenario==='explicit Stop')await f.call({type:'WORKFLOW_STOP'});
+    const at=Date.parse(started.deadline)+35000;
+    if(scenario==='different observer')f.provider.safety.observerInstanceId='other';
+    f.moveTo(fixture({feed:scenario==='unverified market'?'dom-only':true,marketAt:at}));
+    Object.assign(f.provider.analysisSession,{phase:'completed',elapsedWindows:cycleLimit});
+    await f.capture();await status();await new Promise(setImmediate);
+    const final=await status();
+    assert.equal(final.remainingCycles,0);assert.equal(final.deadline,started.deadline);
+    assert.equal(final.automatic.state,'disarmed');
+    if(['final','earlier'].includes(scenario)){
+      assert.equal(final.state,'completed',JSON.stringify(final.diagnostic));
+      assert.equal(final.reason,'countdown_complete');assert.equal(final.stopPending,false);
+    }else if(scenario==='explicit Stop'){
+      assert.notEqual(final.reason,'countdown_complete');
+    }else assert.equal(final.stopPending,true);
+    assert.equal(f.clicks(),1);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,journal.ledger.attempts);
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
+  });
+}
+
 async function finalUnknown(options={}){
   const f=fixture({feed:true,realWorkflow:true,completionObserved:true,...options});
   Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});

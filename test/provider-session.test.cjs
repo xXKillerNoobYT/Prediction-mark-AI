@@ -548,18 +548,19 @@ test('ordinary forecast cannot publish after the market rolls while its archive 
 
 function manualContinuationFixture(options={}){
   const end=Date.parse('2026-11-14T23:45:00Z');
-  let now=end-9000,market=continuityMarket(now,0,true),calls=0,held=false;
+  let now=end-9000,market=continuityMarket(now,0,true),calls=0,heldRound;
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
   const supervisor=createSafetySupervisor({now:()=>now,store:{supported:true,load:require('../companion/incident-store.cjs').emptyState,save(){}}});
-  const connection={connected:true,instanceId:'worker',generation:'same',disconnectSequence:0,hardDisconnectSequence:0},override={},origin=market.observation.roundKey;
-  const safety=()=>({...supervisor.observe({connection,collectorStopped:false,executionUncertain:held,executionIssueRound:held?origin:undefined,
+  const connection={connected:true,instanceId:'worker',generation:'same',disconnectSequence:0,hardDisconnectSequence:0},override={};
+  const safety=()=>({...supervisor.observe({connection:{...connection},collectorStopped:false,executionUncertain:!!heldRound,executionIssueRound:heldRound,
     snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),...override});
   const provider=createProviderSession({now:()=>now,getSafety:safety,getObserverConnection:()=>connection,
+    recoverSafetyData:supervisor.recoverData,ratingsPublishReady:options.ratingsPublishReady,
     getContext:s=>history.packet(market.observation,market.spot,now,s),
     scopePriorOrderStart:proof=>{
       options.onScope?.(proof);
       if(!options.scopePriorOrders||!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;
-      held=false;
+      heldRound=undefined;
       return true;
     },
     appendForecast:options.appendForecast||(()=>{}),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
@@ -585,8 +586,105 @@ function manualContinuationFixture(options={}){
       contractFingerprint:PublicRecords.contractFingerprint(o),eventId,instrumentId,symbol,
       priorOrderMarkets:[{roundKey:pause.roundKey,start:pause.windowStart,end:pause.windowEnd}]};
   };
-  return {provider,start,end,at,now:()=>now,connection,override,successor,priorOrderStart,calls:()=>calls,hold(){held=true;provider.reconcileContext();return provider.status();}};
+  return {provider,start,end,at,now:()=>now,connection,override,successor,priorOrderStart,calls:()=>calls,hold(){
+    heldRound=market.observation.roundKey;provider.reconcileContext();return provider.status();
+  }};
 }
+
+test('Manual countdown retains a second-market execution pause after earlier same-worker recovery',async()=>{
+  const {provider,start,end,at,hold,connection,successor}=manualContinuationFixture();
+  try{
+    const original=start(true,3);
+    Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+    at(end-7000,0,'unpaired');
+    assert.equal(provider.status().analysisResumePending,true);
+    Object.assign(connection,{connected:true,generation:'reconnected'});
+    at(end-3000,0,'reconnected');
+    assert.equal(provider.status().safety.ready,true);
+    assert.equal((await provider.tick()).status,'forecast_recorded');
+    at(end+60000,1,'reconnected');
+    assert.equal((await provider.tick()).status,'forecast_recorded');
+    const second=successor(),paused=hold();
+    assert.equal(paused.running,false);
+    assert.equal(paused.safety.ratingsOnlyReady,true);
+    assert.equal(paused.manualRatingsPause?.roundKey,second.roundKey);
+    assert.equal(paused.manualRatingsPause.observerGeneration,'reconnected');
+    assert.equal(paused.manualPauseOriginGeneration,'same');
+    assert.equal(paused.manualRatingsPause.deadline,original.analysisSession.deadline);
+    at(end+901000,2,'reconnected');
+    const result=provider.control({action:'continue_manual_ratings',commandId:3,...paused.manualRatingsPause,successor:successor()});
+    assert.equal(result.purpose,'ratings_only');
+    assert.equal(result.safety.ready,false);
+    assert.equal(result.analysisSession.deadline,original.analysisSession.deadline);
+    assert.equal(result.recommendation,null);
+    assert.equal(result.manualPauseOriginGeneration,undefined);
+  }finally{provider.stop();}
+});
+
+for(const fault of ['replacement','hard disconnect','missing origin','missing counter','no disconnect','reversed time','unverified pair','Stop','Auto']){
+  test('Manual pause cannot inherit a recovered generation after '+fault,()=>{
+    const {provider,start,end,at,hold,connection}=manualContinuationFixture({ratingsPublishReady:()=>fault!=='unverified pair'});
+    try{
+      if(fault==='missing origin')delete connection.hardDisconnectSequence;
+      start(true,3,fault==='Auto'?'auto':'manual');
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+      at(end-7000,0,'unpaired');
+      assert.equal(provider.status().analysisResumePending,true);
+      if(fault==='Stop')provider.control({action:'stop',commandId:3});
+      if(fault==='missing origin')connection.hardDisconnectSequence=0;
+      if(fault==='replacement')connection.instanceId='different';
+      if(fault==='hard disconnect')connection.hardDisconnectSequence++;
+      if(fault==='missing counter')delete connection.hardDisconnectSequence;
+      if(fault==='no disconnect')connection.disconnectSequence=0;
+      Object.assign(connection,{connected:true,generation:'reconnected'});
+      at(fault==='reversed time'?end-8000:end-3000,0,'reconnected');
+      provider.status();
+      at(end+60000,1,'reconnected');provider.status();
+      const paused=hold();
+      assert.equal(paused.running,false);
+      assert.equal(paused.safety.ready,false);
+      assert.equal(paused.manualRatingsPause,undefined);
+      assert.equal(paused.manualPauseOriginGeneration,undefined);
+      assert.equal(paused.autoPauseOriginGeneration,undefined);
+    }finally{provider.stop();}
+  });
+}
+
+test('Manual pause keeps its original generation through a second disconnect and rejects a replay',async()=>{
+  for(const next of ['third','same']){
+    const {provider,start,end,at,hold,connection,successor}=manualContinuationFixture();
+    try{
+      const original=start(true,3);
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+      at(end-7000,0,'unpaired');provider.reconcileContext();
+      Object.assign(connection,{connected:true,generation:'second'});
+      at(end-3000,0,'reconnected');provider.reconcileContext();
+      at(end+60000,1,'reconnected');
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      const paused=hold();
+      assert.equal(paused.manualPauseOriginGeneration,'same');
+      assert.equal(paused.manualRatingsPause.observerGeneration,'second');
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:2,lastDisconnectReason:'socket_closed'});
+      at(end+62000,1,'unpaired');
+      assert.equal(provider.status().manualPauseAwaitingPair,true);
+      Object.assign(connection,{connected:true,generation:next});
+      at(end+901000,2,'reconnected');
+      const restored=provider.status();
+      if(next==='same'){
+        assert.equal(restored.manualRatingsPause,undefined);
+        assert.equal(restored.running,false);
+        continue;
+      }
+      assert.equal(restored.manualPauseOriginGeneration,'same');
+      assert.deepEqual(restored.manualRatingsPause,{...paused.manualRatingsPause,observerGeneration:'third'});
+      const stale=provider.control({action:'continue_manual_ratings',commandId:3,...paused.manualRatingsPause,successor:successor()});
+      assert.equal(stale.running,false);
+      const result=provider.control({action:'continue_manual_ratings',commandId:4,...restored.manualRatingsPause,successor:successor()});
+      assert.equal(result.purpose,'ratings_only');
+      assert.equal(result.analysisSession.deadline,original.analysisSession.deadline);
+    }finally{provider.stop();}
+  }
+});
 
 test('Manual workflow and companion recover a held countdown only after the new generation has a fresh pair',async()=>{
   const Workflow=require('../extension/workflow-session.js');
