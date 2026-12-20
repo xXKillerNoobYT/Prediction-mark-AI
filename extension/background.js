@@ -1256,6 +1256,9 @@ function queueSettlementProof(context,state){
 }
 const observerInstanceId=globalThis.crypto?.randomUUID?.()||null;
 let observerSocket=null,connectionEpoch=0,pairedCollecting=false,pairOwner=null,connectionGeneration=null,lastSocketCycle=-1,observerRunCanRecover=false;
+chrome.tabs.onActivated?.addListener(({tabId})=>{
+  if(pairOwner&&tabId===pairOwner.spotTabId)pairOwner.spotActivated=true;
+});
 let recordDrain=false;
 const pendingRecords=[];
 function queueRecord(record){
@@ -1539,7 +1542,21 @@ function validatedCapture(result,kind,request){
       &&start<=Date.parse(observation.observedAt)&&start<=now&&now<end&&end-start===900000&&start%900000===0&&!observation.conflicts?.length;
   }catch{return false;}
 }
-async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,outcome='unavailable',isolatedStall=false){
+let previousSpotTimeout=null;
+function consecutiveSpotTimeout(request,state,epoch,event){
+  const previous=previousSpotTimeout;
+  const {eventTabId,spotTabId,collectorCommandId,spotRecovery}=state;
+  const {navigation}=request.captureOwner;
+  const at=Date.now();
+  previousSpotTimeout={epoch,eventTabId,spotTabId,collectorCommandId,at,cycle:request.cycleId,
+    navigation,roundKey:event.observation.roundKey,lastReloadAt:spotRecovery?.lastReloadAt};
+  return previous?.epoch===epoch&&previous.collectorCommandId===collectorCommandId
+    &&previous.eventTabId===eventTabId&&previous.spotTabId===spotTabId
+    &&previous.navigation.event===navigation.event&&previous.navigation.spot===navigation.spot
+    &&previous.roundKey===event.observation.roundKey&&previous.lastReloadAt===spotRecovery?.lastReloadAt
+    &&previous.cycle+1===request.cycleId&&at>=previous.at&&at-previous.at<=10000;
+}
+async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,outcome='unavailable',isolatedStall=false,timeoutEvent=null){
   if(typeof chrome.tabs.reload!=='function')return;
   const key=kind==='event'?'eventTransportRecovery':'spotRecovery';
   if(outcome==='reachable'&&!Number.isFinite(expected[key]?.unavailableSince))return;
@@ -1564,11 +1581,27 @@ async function updateTabRecovery(id,kind,expected,request,epoch,expectedUrl,outc
       unavailableSince:now,reloads}});return;
   }
   const from=Math.max(prior.unavailableSince,Number.isFinite(prior.lastReloadAt)?prior.lastReloadAt:-Infinity);
-  // Shorten only the first wait when the event is healthy and BTC stays unresponsive.
   const cooldown=isolatedStall&&reloads===0?5000:60000*Math.pow(2,reloads);
-  if(reloads>=3||now-from<cooldown)return;
+  if(reloads>=3)return;
+  const early=now-from<cooldown;
+  // Restrict the shorter second wait to a continuously stalled background tab.
+  const hidden=spot=>spot?.active===false&&!spot.discarded&&!spot.frozen&&!request.captureOwner.spotActivated;
+  const healthy=event=>event?.url?.split('?')[0]===timeoutEvent.sourceUrl&&!event.pendingUrl&&event.status!=='loading'
+    &&!event.discarded&&!event.frozen&&validatedCapture(timeoutEvent,'event',request)
+    &&PublicRecords.sourceFresh(timeoutEvent.observation.sourceHealth,Date.now());
+  if(early){
+    if(!timeoutEvent||reloads!==1||prior.settlingSpotTabId!==id||!Number.isFinite(prior.lastReloadAt)
+      ||now-from<30000||!hidden(tab)||!healthy(await collectorTab(expected.eventTabId))||!ownsTab(state,tab))return;
+  }
   await chrome.storage.local.set({[key]:{...prior,reloads:reloads+1,lastReloadAt:now,
     ...(isolatedStall?{settlingSpotTabId:id}:{})},collectorReadyCommandId:null});
+  if(early){
+    const current=await chrome.storage.local.get(keys);
+    const [spot,event]=await Promise.all([collectorTab(id),collectorTab(expected.eventTabId)]);
+    if(request.captureOwner.bindingVersion===collectorBindingVersion&&hidden(spot)&&healthy(event)&&ownsTab(current,spot))
+      await chrome.tabs.reload(id);
+    return;
+  }
   const currentTab=await chrome.tabs.get(id).catch(()=>null);
   const current=await chrome.storage.local.get(keys);
   if(ownsTab(current,currentTab))await chrome.tabs.reload(id);
@@ -1597,7 +1630,7 @@ async function collectPaired(request,epoch){
   if(pairedCollecting)return {status:'coalesced'};
   const expiresAt=Math.min(Date.now()+4500,Date.parse(request.at)+4500);
   if(!Number.isFinite(expiresAt)||Date.now()>=expiresAt)return {status:'unavailable'};
-  const owner={epoch,expiresAt};pairOwner=owner;pairedCollecting=true;
+  const owner={epoch,expiresAt,bindingVersion:collectorBindingVersion};pairOwner=owner;pairedCollecting=true;
   let timer;
   const deadline=new Promise((_,reject)=>{
     timer=setTimeout(()=>reject(Error('capture_deadline')),expiresAt-Date.now());
@@ -1611,6 +1644,7 @@ async function collectPairedTask(request,epoch){
   const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics']);
   if(!captureAlive(request.captureOwner))return {status:'superseded'};
   if(!state.enabled)return {status:'inactive'};
+  request.captureOwner.spotTabId=state.spotTabId;
   const diagnostics={at:new Date().toISOString(),generation:request.generation,cycleId:request.cycleId,event:{result:'missing'},spot:{result:'missing'},
     networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:0,spotAttempts:0};
   const timing=value=>Number.isSafeInteger(value)&&value>=0&&value<=60000?value:null;
@@ -1724,7 +1758,9 @@ async function collectPairedTask(request,epoch){
     const recoverStalledSpot=async event=>{
       if(!stalledSpotUrl)return;
       const isolated=!!event&&PublicRecords.sourceFresh(event.observation.sourceHealth,Date.now());
-      await updateTabRecovery(state.spotTabId,'spot',state,request,epoch,stalledSpotUrl,'unavailable',isolated).catch(()=>{});
+      const repeated=isolated&&diagnostics.spot.result==='timeout'&&diagnostics.retryRole==='spot'
+        &&diagnostics.spotAttempts===2&&consecutiveSpotTimeout(request,state,epoch,event);
+      await updateTabRecovery(state.spotTabId,'spot',state,request,epoch,stalledSpotUrl,'unavailable',isolated,repeated?event:null).catch(()=>{});
       stalledSpotUrl=null;
     };
     const firstDeadline=Math.min(expiresAt,Date.now()+1500);
