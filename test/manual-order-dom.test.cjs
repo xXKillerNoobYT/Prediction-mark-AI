@@ -62,6 +62,8 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
               heading.after(other);
               heading.textContent=side+' · $100.00 or above';
               await checkConflict();
+              other.textContent=heading.textContent;
+              await checkConflict();
               other.remove();limit.readOnly=false;
               heading.textContent=side+' · $100.00 or above';
               const ready=adapter.read(1);

@@ -293,6 +293,10 @@
         // A disabled or temporarily absent input must not mask a conflicting contract.
         const headings=ticketHeadings(scope);
         if(headings.some(label=>label[2]==='TBD'))return {...empty,ticket:{verified:false,reason:'ticket_target_pending'}};
+        // A verified Review can repeat its own target in the header and summary.
+        // Keep it on the scoped Edit path, never treat it as an editable entry.
+        if(headings.length===2&&headings[0][0]===headings[1][0]
+          &&!all(scope,'input, select, textarea').length&&summaryReview(scope,o))continue;
         const identity=headings.length===1&&ticketIdentity(scope,o,headings[0]);
         if(headings.length&&!identity)return {...empty,ticket:{verified:false,reason:'ticket_contract_identity'}};
         const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
