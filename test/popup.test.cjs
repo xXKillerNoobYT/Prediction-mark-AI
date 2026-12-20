@@ -3052,6 +3052,23 @@ test('Manual preparation failure stays on the affected card across passive reads
   assert.doesNotMatch(f.elements.get('noFillState').textContent,/Last Buy/);
 });
 
+test('a compact completion reports Done separately and keeps the order reference unresolved',async()=>{
+  for(const dismissed of [true,false]){
+    const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+      commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',
+        receiptDiagnostic:dismissed?'completion_dismissed':'completion_recorded'}});
+    await f.click('noSelectBUY');
+    const card=f.elements.get('noFillState').textContent;
+    assert.match(card,dismissed?/dismissed Done/:/could not confirm Done/);
+    assert.match(card,/reference is pending.*reserved.*Do not repeat/);
+    assert.doesNotMatch(f.elements.get('yesFillState').textContent,/dismissed Done|confirm Done/);
+    assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN.*completed purchase/);
+    assert.equal(f.elements.get('submitManualOrder').disabled,true);
+    assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+  }
+});
+
 test('receipt diagnostic stays visible for the current Manual unknown across passive reads',async()=>{
   const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
   const unknown={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};

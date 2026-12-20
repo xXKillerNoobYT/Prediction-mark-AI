@@ -643,6 +643,21 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     tick(message).then(reply,error=>handleCollectionError(error).then(reply)).finally(schedule);
     return true;
   }
+  if(message.type==='dismissOwnedCompletion'&&liveSync){
+    if(sender.tab||sender.url&&sender.url!==chrome.runtime.getURL('background.js'))return false;
+    const {proof,expiresAt,tabId}=message;
+    const current=()=>{
+      const order=orderController?.status();
+      return contextAlive&&!pendingOrderCommand&&proof?.generation===liveSequence
+        &&Number.isSafeInteger(expiresAt)&&Date.now()<expiresAt&&Date.now()>=proof.observedAt
+        &&tabId===liveTabId&&liveEnvironment.enabled===true&&liveEnvironment.jevRunning===true
+        &&liveEnvironment.safetyState==='healthy'&&order?.kind==='UNKNOWN'&&!order.paused
+        &&order.review?.id===proof.reviewId&&order.nativeOutcome?.donePending===true;
+    };
+    if(!current()){reply({dismissed:false});return false;}
+    ticketAdapter.dismissCompletion(proof,current).then(dismissed=>reply({dismissed}),()=>reply({dismissed:false}));
+    return true;
+  }
   if(message.type==='privateTicket'&&liveSync){
     const event=message.event;
     if(!['READ','ARM','UPDATE','PAUSE','OFF','CANCEL','PREPARE','COMMIT','PREPARE_CANCEL'].includes(event))return false;

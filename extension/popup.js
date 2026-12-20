@@ -133,7 +133,9 @@ if (globalThis.chrome?.storage) {
     ['review_still_visible','Original review stayed visible after the click.'],
     ['review_gone','Original review disappeared before a receipt could be verified.'],
     ['receipt_id_unverified','Original review showed no verified new order ID.'],
-    ['receipt_fields_unverified','The receipt details could not be verified.']
+    ['receipt_fields_unverified','The receipt details could not be verified.'],
+    ['completion_recorded','Robinhood showed a completed purchase. The app saved the details but could not confirm Done. The order reference is pending. Costs stay reserved. Do not repeat this order.'],
+    ['completion_dismissed','Robinhood showed a completed purchase. The app saved the details and dismissed Done. The order reference is pending. Costs stay reserved. Do not repeat this order.']
   ]);
   const isOwnSubmissionUnknown=order=>order?.kind==='UNKNOWN'&&order.reason==='own_submission_unresolved';
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;

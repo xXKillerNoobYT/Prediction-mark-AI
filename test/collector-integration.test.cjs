@@ -100,7 +100,9 @@ async function fixture(options = {}) {
   const context = {
     Market, CollectorPolicy, PublicRecords, PublicQuoteBridge:options.feed,PublicQuoteFeed:options.networkFeed,Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     ...(options.manual ? {
-      Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false})},
+      Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false,
+        dismissCompletion:options.dismissCompletion})},
+      ...(options.orderController?{OrderController:{create:()=>options.orderController}}:{}),
       LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
     } : {}),
     document:{
@@ -619,6 +621,29 @@ test('invalidated asynchronous replies stop collection and do not retry or rejec
       assert.equal(f.timers.size,0);
     });
   }
+});
+
+test('only the originating live COMMIT can receive a bounded worker dismissal request',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  let submissions=0,dismissals=0;
+  const order={kind:'UNKNOWN',review:{id:'review'},nativeOutcome:{donePending:true}};
+  const f=await fixture({manual:true,now,state:{jevRunning:true,safetyState:'healthy'},
+    orderController:{async submit(){submissions++;return order;},status:()=>order,reconcile:()=>({...order,snapshot:{binding:{}}}),pause(){order.paused=true;}},
+    async dismissCompletion(proof,check){assert.equal(check(),true);dismissals++;return true;}});
+  const request=message=>new Promise(resolve=>f.receive(message,resolve));
+  const ack={type:'dismissOwnedCompletion',tabId:1,expiresAt:now+400,proof:{generation:8,observedAt:now,reviewId:'review'}};
+  const commit={type:'privateTicket',event:'COMMIT',tabId:1,commandId:8,reviewId:'review',expiresAt:now+800};
+  assert.equal((await request(ack)).dismissed,false);
+  const pending=request(commit);
+  assert.equal((await request(ack)).dismissed,false);
+  await pending;
+  assert.equal(f.receive(ack,()=>assert.fail(),{id:'fixture-extension',tab:{id:2}}),false);
+  for(const invalid of [{tabId:2},{proof:{...ack.proof,generation:7}},{proof:{...ack.proof,reviewId:'other'}},{expiresAt:now}])
+    assert.equal((await request({...ack,...invalid})).dismissed,false);
+  assert.equal((await request(ack)).dismissed,true);
+  await request({type:'privateTicket',event:'PAUSE',commandId:9});
+  assert.equal((await request(ack)).dismissed,false);
+  assert.equal(dismissals,1);assert.equal(submissions,1);
 });
 
 test('manual pause replies remain synchronous and invalidation stops collection',async()=>{

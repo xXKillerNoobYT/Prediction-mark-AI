@@ -4,16 +4,17 @@ const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
 const fixture=fs.readFileSync(path.join(__dirname,'ticket-fixture.html'),'utf8');
 const sources=['market.js','public-records.js','estimate.js','order-sizing.js','auto-policy.js','ticket.js','order-controller.js'].map(file=>fs.readFileSync(path.join(__dirname,'../extension',file),'utf8'));
 
-async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true,condition='normal'}={}){
+async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true,condition='normal',ack=null}={}){
   const page=await browser.newPage();
   try{
     await page.route('**/*',route=>route.abort());await page.setContent('<!doctype html><h1>BTC 15 min · 6:30–6:45 PM EST</h1><form></form>');
     for(const content of sources)await page.addScriptTag({content});
-    return await page.evaluate(async ({side,switchSide,role,info,condition})=>{
+    return await page.evaluate(async ({side,switchSide,role,info,condition,ack})=>{
       const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,sideClicks=0,reviewClicks=0,clicks=0,infoClicks=0,editClicks=0,controller;
       Date.now=()=>tick;
       const label=side=>side==='YES'?'Yes':'No',initial=switchSide?(side==='YES'?'NO':'YES'):side,form=document.querySelector('form');
-      let selected=initial;
+      const hydrating=ack?.startsWith('hydrate-');
+      let selected=initial,doneClicks=0,receiptPanel;
       const entryControl=s=>role?`<div role="button" tabindex="0" aria-disabled="false" data-side="${s}"><span>Buy ${label(s)}</span></div>`
         :`<button type="button" data-side="${s}">Buy ${label(s)}</button>`;
       form.innerHTML=`<header><span id="entry-target">${label(initial)} · $100.00 or above</span>${entryControl('YES')}${entryControl('NO')}</header>
@@ -116,7 +117,18 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
           clicks++;tick=base+1;
           if(condition.startsWith('DONE_')){
             const result=document.createElement('div'),done=document.createElement('button');
-            done.type='button';done.textContent='Done';done.onclick=()=>clicks++;
+            done.type='button';done.textContent='Done';done.onclick=()=>{
+              doneClicks++;
+              if(!ack){clicks++;return;}
+              if(ack==='stuck')return;
+              if(ack==='reemerge'){
+                const container=result.parentElement;
+                result.remove();setTimeout(()=>container.append(result),0);return;
+              }
+              if(ack==='replaced')result.replaceWith(result.cloneNode(true));
+              else result.remove();
+            };
+            receiptPanel=result;
             result.innerHTML='<h2>$100.00 or above order is complete</h2><p>Your order to buy 1 contract of '+label(selected)+' · $100.00 or above at 28¢ is complete.</p>'
               +fields([['Filled quantity',condition==='DONE_PARTIAL'?'0 of 1':'1 of 1']])+'<div>Payout if correct</div><div>$1.00</div>';
             if(condition.startsWith('DONE_PAYOUT')){
@@ -146,6 +158,31 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             if(condition==='DONE_ALERT_ID')result.insertAdjacentHTML('beforeend','<span role="alert">Check your order</span>');
             if(condition==='DONE_QUANTITY_ID')result.insertAdjacentHTML('beforeend','<p>Enter a quantity greater than 0.</p>');
             result.append(done);
+            if(hydrating){
+              if(ack==='hydrate-initial')done.type='submit';
+              if(ack==='hydrate-invisible')done.hidden=true;
+              if(ack==='hydrate-child')done.innerHTML='<span>Done</span>';
+              setTimeout(()=>{
+                if(ack==='hydrate-initial')done.type='button';
+                if(ack==='hydrate-invisible')done.hidden=false;
+                if(ack==='hydrate-submit'){done.type='submit';setTimeout(()=>{done.type='button';},10);}
+                if(ack==='hydrate-attribute')done.setAttribute('data-action','other');
+                if(ack==='hydrate-hidden'){done.hidden=true;done.hidden=false;}
+                if(ack==='hydrate-ancestor'){result.inert=true;result.inert=false;}
+                if(ack==='hydrate-child'){done.firstChild.setAttribute('aria-hidden','true');done.firstChild.removeAttribute('aria-hidden');}
+                if(ack==='hydrate-label'){done.firstChild.data='Other';done.firstChild.data='Done';}
+                if(ack==='hydrate-reinsert'){done.remove();result.append(done);}
+                if(ack==='hydrate-swap'){
+                  const clone=done.cloneNode(true);done.replaceWith(clone);clone.replaceWith(done);
+                }
+                if(ack==='hydrate-reference'||ack==='hydrate-reference-changed'){
+                  if(ack==='hydrate-reference-changed')done.dataset.action='other';
+                  result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Order ID</dt><dd>m8-owned-result</dd>');
+                  setTimeout(()=>result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Updated at</dt><dd>'
+                    +new Date(tick).toISOString()+'</dd><dt>Commission and fees</dt><dd>$0.02</dd>'),90);
+                }
+              },80);
+            }
             if(condition==='DONE_INTERFERENCE')body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
             if(condition.startsWith('DONE_HYDRATE')){
               body.replaceWith(result);
@@ -215,8 +252,29 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       if(condition==='STOP_BEFORE')controller.pause('user_pause');
       book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:1}}};
       const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:2,attemptId:'m8-attempt',submitRequestId:'m8-submit',binding:{...before.binding,generation:8},
-        expiresAt:base+(condition.startsWith('DONE_HYDRATE')?1500:100),issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
+        expiresAt:base+(hydrating?2000:condition.startsWith('DONE_HYDRATE')?1500:100),issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
       const submitted=await controller.submit(review.id,1,permit,8);await controller.submit(review.id,1,permit,8);
+      if(ack){
+        const {completion,receipt}=submitted.nativeOutcome,done=receiptPanel.querySelector('button');
+        const beforeAck=doneClicks,proof={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
+          generation:permit.binding.generation,observedAt:(completion||receipt).observedAt};
+        if(ack==='other')proof.attemptId='other';
+        if(ack==='old')proof.generation--;
+        if(ack==='expired')tick=permit.expiresAt;
+        if(ack==='moved')env.collectorCommandId++;
+        if(ack==='edited')receiptPanel.querySelector('p').textContent=receiptPanel.querySelector('p').textContent.replace('28¢','27¢');
+        if(ack==='remounted')done.replaceWith(done.cloneNode(true));
+        if(ack==='submit')done.type='submit';
+        if(ack==='interference')receiptPanel.dispatchEvent(new MouseEvent('click',{bubbles:true}));
+        if(ack==='duplicate')document.body.append(receiptPanel.cloneNode(true));
+        if(ack==='manual')done.click();
+        if(hydrating)await new Promise(resolve=>setTimeout(resolve,55));
+        const pending=submitted.nativeOutcome.donePending===true;
+        if(!hydrating&&!pending)throw Error('no dismissal expected by worker');
+        const confirmed=await adapter.dismissCompletion(proof,()=>ack!=='stopped');
+        const replayed=await adapter.dismissCompletion(proof,()=>true);
+        return {clicks,beforeAck,doneClicks,confirmed,replayed,completion,receipt,pending,visible:form.textContent.includes('order is complete')};
+      }
       if(['DONE_ID','DONE_PAYOUT_ID','DONE_HYDRATE'].includes(condition)){
         const lastReceipt=submitted.nativeOutcome.receipt,target={...before.binding,...lastReceipt,lastReceipt};
         const repeated=adapter.readOwned(target);
@@ -224,7 +282,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
         return {prepared,submitted,clicks,repeated,changed:adapter.readOwned(target)};
       }
       return {prepared,submitted,sideClicks,reviewClicks,clicks,infoClicks,editClicks,book,rawOrders:before.orders.state,rawPosition:before.position.state};
-    },{side,switchSide,role,info,condition});
+    },{side,switchSide,role,info,condition,ack});
   }finally{await page.close();}
 }
 
@@ -736,6 +794,42 @@ test('M8 recognized annotation does not bypass final node, economics, binding or
     for(const condition of ['FINAL_CLONE','FEE_CHANGED','INFO_CHANGED','BINDING_CHANGED','STOP_BEFORE']){
       const r=await m8Scenario(browser,{condition});assert.equal(r.prepared.kind,'REVIEW_READY',condition);assert.equal(r.clicks,0,condition);
       assert.equal(r.submitted.kind,'PAUSED',condition);assert.equal(r.book.currentRound.ownOrders.submissionPendingQuantity,1);
+    }
+  }finally{await browser.close();}
+});
+
+test('a persisted completion dismisses only the original Done once and verifies disappearance',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    for(const side of ['YES','NO'])for(const condition of ['DONE_PAYOUT','DONE_PAYOUT_ID']){
+      const r=await m8Scenario(browser,{side,condition,ack:'persisted'});
+      assert.equal(r.clicks,1);assert.equal(r.beforeAck,0);assert.equal(r.doneClicks,1);
+      assert.equal(r.confirmed,true);assert.equal(r.replayed,false);assert.equal(r.visible,false);
+      if(condition==='DONE_PAYOUT'){assert.equal(r.receipt,undefined);assert.equal(r.completion.priceCents,28);}
+      else assert.equal(r.receipt.status,'FILLED');
+    }
+    for(const ack of ['manual','other','old','stopped','expired','moved','edited','remounted','submit','interference','stuck','replaced','reemerge','duplicate']){
+      const r=await m8Scenario(browser,{side:'NO',condition:'DONE_PAYOUT',ack});
+      assert.equal(r.clicks,1,ack);assert.equal(r.beforeAck,0,ack);
+      assert.equal(r.doneClicks,['manual','stuck','replaced','reemerge'].includes(ack)?1:0,ack);
+      assert.equal(r.confirmed,false,ack);assert.equal(r.replayed,false,ack);
+      assert.equal(r.visible,ack!=='manual',ack);
+    }
+  }finally{await browser.close();}
+});
+
+test('Done must remain unchanged throughout confirmation hydration while separate receipt fields may arrive late',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    for(const mode of ['initial','invisible','submit','attribute','hidden','ancestor','child','label','reinsert','swap',
+      'reference-changed','reference','unchanged']){
+      const ack='hydrate-'+mode,allowed=['reference','unchanged'].includes(mode);
+      const r=await m8Scenario(browser,{side:'NO',condition:'DONE_PAYOUT',ack});
+      assert.equal(r.clicks,1,ack);assert.equal(r.beforeAck,0,ack);assert.equal(r.doneClicks,allowed?1:0,ack);
+      assert.equal(r.pending,allowed,ack);assert.equal(r.confirmed,allowed,ack);assert.equal(r.replayed,false,ack);
+      assert.equal(r.visible,!allowed,ack);
+      if(mode.startsWith('reference'))assert.equal(r.receipt?.status,'FILLED',ack);
+      else assert.equal(r.completion?.priceCents,28,ack);
     }
   }finally{await browser.close();}
 });
