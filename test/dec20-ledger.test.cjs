@@ -138,3 +138,16 @@ for(const status of ['CANCELED','EXPIRED'])test('confirmed zero-fill '+status+' 
   assert.equal(book.currentRound.ownPosition.state,'none');
   assert.deepEqual(book.evHistory,{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null});
 });
+
+test('pending prior market reserves costs without a current position or new-market order',async()=>{
+  const f=await fixture();await f.pending();f.at(910000);
+  const next=await f.read(true,{...binding,roundKey:'next'});
+  assert.equal(next.currentRound.ownPosition.state,'none');
+  assert.equal(next.currentRound.ownOrders.pendingEntryQuantity,0);
+  assert.equal(next.priorOwnedRounds[0].remainingQuantity,3);
+  assert.equal(next.budget.reservedCents,90);
+  assert.equal(next.evHistory.pending,1);
+  assert.equal(next.evHistory.losses,0);
+  assert.equal(await f.reconcile([]),0);
+  assert.equal((await f.read()).budget.reservedCents,90);
+});

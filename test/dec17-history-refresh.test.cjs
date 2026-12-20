@@ -187,3 +187,24 @@ test('an expanded neighbor forbids reload but permits reading the fresh replacem
   assert.equal(f.calls.at(-1).expandMatching,true);
   assert.equal(f.memory.predictHistoryProgress.refreshedThrough,f.book.historyPendingAt);
 });
+
+test('manual and scheduled settlement checks rotate across restarts behind pending reads',async()=>{
+  const f=fixture();
+  const past=Array.from({length:41},(_,i)=>({state:'SETTLED',brokerOrderId:'past'+i,lastReceipt:{feeCents:1},
+    marketWindow:{start:new Date(close-900000).toISOString(),end:new Date(close).toISOString()}}));
+  f.book.readTargets.unshift(...past);
+  await f.wake()(true);
+  assert.deepEqual([...f.calls[0].orderIds],['owned']);
+  const seen=[new Set(),new Set()];
+  for(let i=0;i<6;i++){
+    if(i%2){
+      f.at=due+i*900000;
+      await f.wake()(true);f.document='fresh'+i;
+    }
+    await f.wake()(i%2===1);
+    const ids=f.calls.at(-1).orderIds;
+    assert.deepEqual([...f.calls.at(-2).orderIds],['owned']);assert.equal(ids.length,16);
+    for(const id of ids)seen[i%2].add(id);
+  }
+  assert.deepEqual(seen.map(ids=>ids.size),[41,41]);
+});

@@ -4898,3 +4898,49 @@ test('History displays redacted check results and separates read time from unkno
     assert.doesNotMatch(line,/PRIVATE_CANARY/);
   }
 });
+
+test('Executions keeps current native orders separate from prior exposure and unverified reads',async()=>{
+  for(const panel of [true,false]){
+    for(const [status,filled,remaining,expected] of [['PENDING',0,3,/No open position.*3 pending/],
+      ['PARTIALLY_FILLED',1,2,/Open 1 YES.*2 pending/],['FILLED',3,0,/Open 3 YES/],
+      ['CANCELED',0,0,/No open position.*No fill/],['EXPIRED',0,0,/No open position.*No fill/],['CLOSE',3,0,/Closed/]]){
+      const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),closed=status==='CLOSE';
+      if(filled&&!closed)snapshot.position={state:'held',side:'YES',quantity:filled};
+      snapshot.orders.pendingEntryQuantity=remaining;
+      snapshot.orders.filledCloseQuantity=closed?3:0;
+      snapshot.orders.items=[{roundKey:snapshot.binding.roundKey,status:closed?'FILLED':status,action:closed?'CLOSE':'BUY',side:'YES',
+        quantity:3,filledQuantity:filled,remainingQuantity:remaining}];
+      const f=await harness({...fixture,panel,proposals:true,privateSnapshot:snapshot,orderList:true});
+      await f.click('checkTicket');
+      assert.match(f.elements.get('previousRoundOrders').textContent,expected);
+      assert.equal(f.elements.get('openOrderList').children.length,1);
+      await f.setStorage({collectorCommandId:2,collectorReadyCommandId:2});
+      assert.equal(f.elements.get('openOrderList').children.length,0);
+      assert.match(f.elements.get('previousRoundOrders').textContent,/Awaiting/);
+    }
+  }
+});
+
+test('verified cycle net uses actual fees independently of capped projection',async()=>{
+  for(const panel of [true,false]){
+    const now=Date.parse('2026-12-16T08:01:00Z'),executionBook=tradeHistoryBook(now,80,20);
+    executionBook.realizedCycles=[{start:'2026-12-16T07:30:00Z',netCents:124}];
+    const f=await harness({panel,now,executionBook});
+    assert.match(f.elements.get('tradeSample').textContent,/cycle net after fees .*[$]1.24/);
+    assert.equal(f.elements.get('actualWinRate').textContent,'80%');
+    assert.equal(f.elements.get('evWinRate').textContent,'50%');
+  }
+});
+
+test('market cutoff clears the retained position and order list before the next event arrives',async()=>{
+  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  snapshot.position={state:'held',side:'YES',quantity:1};
+  snapshot.orders.items=[{roundKey:snapshot.binding.roundKey,status:'FILLED',quantity:1,side:'YES',action:'BUY'}];
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,orderList:true});
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('positionChoices').hidden,false);
+  assert.equal(f.elements.get('openOrderList').children.length,1);
+  f.setNow(Date.parse(fixture.state.observation.window.end));f.render();await f.flush();
+  assert.equal(f.elements.get('positionChoices').hidden,true);
+  assert.equal(f.elements.get('openOrderList').children.length,0);
+});

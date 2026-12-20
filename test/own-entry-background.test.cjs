@@ -2193,7 +2193,15 @@ test('Predict history panel reads the open authorized tab and reconciles the exa
   assert.equal(settled.status,'history_checked');
   assert.equal(settled.updated,1);
   assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'SETTLED');
-  assert.equal((await f.call({type:'OWN_HISTORY_READ'})).status,'no_known_receipts');
+  const journal=structuredClone(f.state.appOwnedEntryJournal);
+  for(const rows of [next,[],next]){
+    next=rows;
+    const repeat=await f.call({type:'OWN_HISTORY_READ'});
+    assert.equal(repeat.status,'history_checked');
+    assert.equal(repeat.updated,0);
+    assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+    assert.equal(f.state.appOwnedSettledCosts,undefined);
+  }
   assert.equal(f.clicks(),1,'only the explicit synthetic commit reached the order adapter');
   await assert.rejects(f.call({type:'OWN_HISTORY_READ'},{id:'fixture',url:historyUrl}),/unsupported handler|handler timeout/);
 });

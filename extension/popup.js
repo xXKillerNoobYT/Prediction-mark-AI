@@ -854,9 +854,27 @@ if (globalThis.chrome?.storage) {
     captureManualUi(renderAt,buy,observation);
   }
 
+  function currentEventView(){
+    const snapshot=privateSnapshot,at=Date.parse(snapshot?.observedAt),now=Date.now();
+    if(!receiptDisplayBinding(snapshot?.binding)||!Number.isFinite(at)||at>now||now-at>=5000
+      ||at<Date.parse(state.observation.window.start)||now-Date.parse(state.observation.observedAt)>=5000)return null;
+    if(snapshot.orders?.items?.some(row=>row.roundKey&&row.roundKey!==snapshot.binding.roundKey))return null;
+    return snapshot;
+  }
+  function describeEvent(snapshot){
+    const orders=snapshot?.orders,position=snapshot?.position;
+    if(orders?.state!=='known'||!['held','none'].includes(position?.state))return 'Awaiting current event verification.';
+    const parts=[position.state==='held'?'Open '+position.quantity+' '+position.side:orders.filledCloseQuantity?'Closed':'No open position'];
+    if(orders.pendingEntryQuantity)parts.push(orders.pendingEntryQuantity+' pending entry');
+    if(orders.pendingCloseQuantity)parts.push(orders.pendingCloseQuantity+' pending close');
+    if(orders.submissionPendingQuantity)parts.push(orders.submissionPendingQuantity+' awaiting submission confirmation');
+    if(orders.items?.some(r=>r.action==='BUY'&&['EXPIRED','CANCELED'].includes(r.status)&&r.filledQuantity===0))
+      parts.push('No fill on canceled or expired entry');
+    return parts.join(' · ')+'.';
+  }
   function renderManualOrder(model){
-    const identity=positionIdentity(),freshHeld=model?.position?.state==='held';
-    if(retainedPosition?.identity!==identity)retainedPosition=null;
+    const identity=currentMarketReady()?positionIdentity():null,freshHeld=!!identity&&model?.position?.state==='held';
+    if(!identity||retainedPosition?.identity!==identity)retainedPosition=null;
     const position=freshHeld?model.position:model?.purpose==='ratings_only'?null:retainedPosition?.position,held=position?.state==='held';
     if(byId('positionChoices'))byId('positionChoices').hidden=!held;
     if(byId('entryChoices'))byId('entryChoices').hidden=held;
@@ -892,15 +910,17 @@ if (globalThis.chrome?.storage) {
       ?review.quantity*review.limitCents+(review.action==='CLOSE'?-review.feesCents:review.feesCents):null;
     const sizingReview=review?.sizing?`\n${review.sizing.policy.mode==='auto'?'Auto quantity · budget '+money(review.sizing.budgetCents):'Manual quantity'} · ${review.action==='CLOSE'?'Net proceeds':'Total cost'} ${money(reviewTotal)}`:'';
     setText('manualReviewTerms',review?`${reviewedMarket}\n${review.action.replaceAll('_',' ')} ${review.side||''} · ${review.quantity??'—'} contracts\nLimit ${money(review.limitCents)} · Fees ${money(review.feesCents)}${sizingReview}\n${review.timeInForce||'Time in force unknown'} · ${review.expiration||'Expiry unavailable'}`:'No order selected.');
-    setText('previousRoundOrders',privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.');
+    const eventView=currentEventView();
+    setText('previousRoundOrders',describeEvent(eventView)+' '+(privateSnapshot?.previousRounds?.length?`${privateSnapshot.previousRounds.length} previous market(s) have an unresolved order or position. Settlement has not been verified.`:'No retained unresolved previous-market state.'));
     const submit=byId('submitManualOrder');if(submit){submit.disabled=!ready||!!privateMutation||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady()
       ||review?.action==='BUY'&&!!reviewedBuyBlock(model?.sides?.[review.side]?.find(p=>p.action==='BUY'),review);submit.textContent=review?.action==='CANCEL'?'Confirm cancellation':'Submit order';}
-    const orders=privateSnapshot?.orders?.items||[],orderList=byId('openOrderList');
+    const orders=eventView?.orders?.state==='known'?eventView.orders.items||[]:[],orderList=byId('openOrderList');
     if(orderList?.replaceChildren){
       orderList.replaceChildren();
       for(const order of orders){
         const row=document.createElement('div'),label=document.createElement('p');
         label.textContent=`${order.side||''} ${order.action||''} · ${order.status} · ${order.quantity??'unknown'} contracts`;
+        if(order.status==='PARTIALLY_FILLED')label.textContent+=' · '+order.filledQuantity+' filled · '+order.remainingQuantity+' pending';
         row.appendChild(label);
         if(['PENDING','PARTIALLY_FILLED'].includes(order.status)&&order.id){
           const button=document.createElement('button');button.textContent='Review cancellation';button.disabled=!!privateMutation||workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only';
@@ -924,8 +944,12 @@ if (globalThis.chrome?.storage) {
     setText('tradeOutcomes',history
       ?`${history.wins} ${history.wins===1?'win':'wins'} · ${history.losses} ${history.losses===1?'loss':'losses'}`
       :stale?'History needs refreshing':'History unavailable');
+    const latest=history&&book.realizedCycles?.[0];
+    const realized=Number.isSafeInteger(latest?.netCents)&&Number.isFinite(Date.parse(latest.start))
+      ?' Latest verified cycle net after fees ('+new Date(latest.start).toLocaleString()+') '+(latest.netCents<0?'−':'')+'$'+(Math.abs(latest.netCents)/100).toFixed(2)+'.'
+      :'';
     setText('tradeSample',history
-      ?`${history.settled} settled · ${history.pending} awaiting verification (excluded).${history.settled?'':' No historical rate yet.'}`
+      ?`${history.settled} settled · ${history.pending} awaiting verification (excluded).${history.settled?'':' No historical rate yet.'}`+realized
       :'Waiting for a verified trade history read.');
   }
 
@@ -2165,7 +2189,7 @@ if (globalThis.chrome?.storage) {
     if(area==='session'&&changes.predictHistoryStatus)showHistoryRead(changes.predictHistoryStatus.newValue);
     if (area !== 'local') return;
     if(changes.enabled||changes.collectorCommandId)observationError='';
-    if(changes.appOwnedHistoryFills)void refreshOwnPool();
+    if(changes.appOwnedHistoryFills||changes.appOwnedSettledCosts)void refreshOwnPool();
     const preferences=changes.workflowPreferences;
     if(autoConfirmation&&preferences){
       const fingerprint=raw=>startFingerprint(workflowPreferences(raw??null));
