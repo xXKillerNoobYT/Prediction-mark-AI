@@ -52,8 +52,9 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   }
   const observation={sourceUrl:'https://robinhood.com/events/example',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
     sourceHealth:{lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'},observedAt:iso(0),roundKey:'test-round'};
-  const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
+  const chrome={storage:{onChanged:{addListener(fn){this.fire=fn;}},local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
     tabs:{async get(id){return tabMap.get(id);},async query(options){queries.push(options);return [...tabMap].map(([id,tab])=>({id,...tab}));},
+      onActivated:{addListener(fn){this.fire=fn;}},
       onUpdated:{addListener(fn){this.fire=fn;}},onReplaced:{addListener(fn){this.fire=fn;}},
       async reload(id){reloads.push(id);},async sendMessage(id,message){requests.push({id,message});
       if(message.type==='identifyObserverRole')return identify?identify(id,message):roleIdentity(tabMap.get(id)?.url,message,time);
@@ -1111,4 +1112,157 @@ test('BTC navigation during the final publication storage read rejects the alrea
   f.tick();await f.flush();assert.equal(typeof release,'function');
   f.chrome.tabs.onUpdated.fire(2,{status:'loading'});release();await f.flush();
   assert.equal(f.state.observation,undefined);assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
+});
+
+function stalledPrice(origin=0){
+  let offset=0,cycle=0,healthy=false;
+  const timers=[];
+  const f=worker({deadlineTimer:(fn,ms)=>{timers.push({fn,ms});return null;},reply:(id,message)=>{
+    if(id===1)return freshEvent(f.observation,message,offset);
+    if(healthy)return freshSpot(message,{readAt:iso(offset)});
+    return new Promise(()=>{});
+  }});
+  f.tabMap.get(2).active=false;
+  const at=ms=>{offset=origin+ms;f.setNow(now+offset);};
+  async function tick(ms,recoverOnRetry=false){
+    at(ms);f.tick(++cycle);await f.flush();
+    for(const delay of [1500,3000]){
+      if(f.socket.sent.at(-1)?.cycleId===cycle)break;
+      if(recoverOnRetry)healthy=true;
+      at(ms+delay);timers.findLast(t=>t.ms===1500).fn();await f.flush();
+    }
+    return f.socket.sent.at(-1)?.diagnostics;
+  }
+  return {f,tick,recover(){healthy=true;}};
+}
+
+test('persistent isolated BTC timeouts recover on the second hidden reload inside the rollover window',async()=>{
+  const {f,tick,recover}=stalledPrice();
+  for(const ms of [38000,42000,46000,54000,58000,62000,66000,70000,75999]){
+    const d=await tick(ms);
+    assert.equal(d.spotResult,'timeout');assert.equal(d.spotAttempts,2);assert.equal(d.retryRole,'spot');
+    if(ms===46000)f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+    assert.deepEqual(f.reloads,ms<46000?[]:[2]);
+  }
+  await tick(80000);
+  assert.deepEqual(f.reloads,[2,2]);
+  assert.equal(f.state.spotRecovery.lastReloadAt,now+83000);
+  f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+  const attempts=f.requests.filter(r=>r.id===2).length;
+  recover();await tick(87999);
+  assert.equal(f.requests.filter(r=>r.id===2).length,attempts);
+  assert.equal(f.writes.length,0);
+  await tick(88000);assert.equal(f.writes.length,1);
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  assert.equal(f.state.spotRecovery.reloads,0);
+  assert.equal(f.sockets.length,1);
+  assert.equal(f.requests.some(r=>r.message.type==='privateTicket'),false);
+});
+
+test('second BTC timeout recovery preserves the four minute final backoff and three reload cap',async()=>{
+  const {f,tick}=stalledPrice();
+  for(const ms of [0,8000,34000,38000])await tick(ms);
+  assert.deepEqual(f.reloads,[2,2]);
+  await tick(277999);assert.deepEqual(f.reloads,[2,2]);
+  await tick(282000);assert.deepEqual(f.reloads,[2,2,2]);
+  await tick(535000);assert.deepEqual(f.reloads,[2,2,2]);
+  assert.equal(f.writes.length,0);
+});
+
+test('the second accelerated BTC reload needs consecutive failed retries on the same background tab',async()=>{
+  for(const change of ['responsive','active','event loading','new command','navigation','long gap','first timeout']){
+    const {f,tick}=stalledPrice();
+    await tick(0);await tick(8000);
+    if(change!=='first timeout')await tick(34000);
+    if(change==='active')f.tabMap.get(2).active=true;
+    if(change==='event loading')f.tabMap.get(1).pendingUrl='https://robinhood.com/events/other';
+    if(change==='new command')f.state.collectorCommandId++;
+    if(change==='navigation')f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+    await tick(change==='long gap'?60000:38000,change==='responsive');
+    assert.deepEqual(f.reloads,[2],change);
+    assert.equal(f.writes.length,change==='responsive'?1:0);
+  }
+});
+
+test('Stop, expiry and competing navigation still win the second BTC reload race',async()=>{
+  for(const change of [f=>{f.state.enabled=false;},f=>{f.state.collectorCommandId++;},f=>f.setNow(now+42500),
+    f=>{f.tabMap.get(2).active=true;},f=>{f.tabMap.get(1).pendingUrl='https://robinhood.com/events/other';},
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.chrome.tabs.onReplaced.fire(3,2),f=>f.socket.close()]){
+    const {f,tick}=stalledPrice();
+    for(const ms of [0,8000,34000])await tick(ms);
+    const save=f.chrome.storage.local.set;let guarded=false;
+    f.chrome.storage.local.set=async patch=>{
+      await save(patch);
+      if(patch.spotRecovery?.reloads===2){guarded=true;change(f);}
+    };
+    await tick(38000);
+    assert.equal(guarded,true);assert.deepEqual(f.reloads,[2],String(change));
+    assert.equal(f.writes.length,0);
+  }
+});
+
+test('a late BTC pair in the successor window restores Manual without another provider start',async()=>{
+  const {create,defaults}=require('../extension/workflow-session.js');
+  const {f,tick,recover}=stalledPrice(-240000);
+  const controls=[],anchorStart=iso(-2040000),deadline=iso(660000);
+  let time=now-300000;
+  const provider={configured:true,running:false,state:'configured_stopped',requestInFlight:false,forecastRefreshPending:false,
+    analysisResumePending:false,safety:{state:'healthy',ready:true,observerInstanceId:'fixture'},
+    estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:24,roundLimit:3},
+    analysisSession:{phase:'active',anchorStart,deadline,limit:3,elapsedWindows:2}};
+  const flow=create({now:()=>time,readProvider:async()=>structuredClone(provider),pauseActions:async()=>true,
+    configureProvider:async settings=>assert.equal(settings.intervalSeconds,24),
+    controlProvider:async command=>{
+      controls.push(command.action);
+      provider.running=command.action==='start';
+      provider.state=provider.running?'running':'configured_stopped';
+      return structuredClone(provider);
+    },automatic:{status:()=>({state:'disarmed'}),disarm(){},arm(){assert.fail('unexpected arm');}}});
+  const run=await flow.start({mode:'manual',cycleLimit:3,requireStopped:true,limits:{...defaults,roundLimit:3}});
+  assert.equal(run.state,'running');assert.equal(run.deadline,deadline);
+  provider.analysisSession.elapsedWindows=3;
+  for(const ms of [38000,42000,46000,68000,72000,76000,83999,84000]){
+    if(ms===83999)recover();
+    await tick(ms);
+    time=now-240000+ms;
+    const paired=f.state.observation?.acquisition.status==='paired';
+    Object.assign(provider,{analysisResumePending:!paired,running:paired,state:paired?'running':'waiting_for_data_recovery'});
+    Object.assign(provider.safety,{ready:paired,dataRecoveryEligible:!paired,state:paired?'healthy':'paused'});
+    const result=await flow.refresh();
+    assert.equal(result.deadline,deadline);assert.equal(result.remainingCycles,1);
+    assert.equal(result.state,ms===84000?'running':'paused');
+    if(!paired)assert.equal(result.reason,'source_recovery_wait');
+  }
+  assert.deepEqual(f.reloads,[2,2]);assert.deepEqual(controls,['start']);
+  assert.equal(f.writes.length,1);
+  assert.equal(f.requests.some(r=>r.message.type==='privateTicket'),false);
+});
+
+test('a foreground switch or pending event navigation during the final storage read cancels the early reload',async()=>{
+  for(const change of ['foreground','event navigating','activation during tab read','Stop during tab read']){
+    const {f,tick}=stalledPrice();
+    for(const ms of [0,8000,34000])await tick(ms);
+    const tabs=f.chrome.tabs,storage=f.chrome.storage.local,get=storage.get,tab=tabs.get;
+    let checked=false;
+    storage.get=async keys=>{
+      const result=await get(keys);
+      if(keys.includes('spotRecovery')&&f.state.spotRecovery.reloads===2){
+        checked=true;
+        if(change==='foreground')f.tabMap.get(2).active=true;
+        if(change==='event navigating')f.tabMap.get(1).pendingUrl='https://robinhood.com/events/changed';
+      }
+      return result;
+    };
+    tabs.get=async id=>{
+      const result={...await tab(id)};
+      if(checked&&id===2){
+        if(change==='activation during tab read')tabs.onActivated.fire({tabId:2});
+        if(change==='Stop during tab read')f.chrome.storage.onChanged.fire({enabled:{oldValue:true,newValue:false}},'local');
+      }
+      return result;
+    };
+    await tick(38000);
+    assert.equal(checked,true);assert.deepEqual(f.reloads,[2],change);
+    assert.equal(f.writes.length,0);
+  }
 });
