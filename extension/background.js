@@ -480,9 +480,39 @@ async function prepareOwnedWorkflow(attempt,valid){
     :ownStartReasons.has(error.message)?error.message:'own_ledger_unavailable';
     return {status:'app_entry_blocked',reason};}
 }
+// A completion observation preserves the full liability. Dismissing its panel
+// never supplies an order ID, changes a fill, or grants another submission.
+async function finishOwnedCompletion(record,result,outcome,book){
+  const {ownPermit:permit,ownReview:review}=record,native=result.order?.nativeOutcome;
+  const observed=outcome.kind==='completion',receipt=observed?outcome.completion:outcome.receipt;
+  if(!observed&&(outcome.kind!=='receipt'||receipt.status!=='FILLED'))return;
+  if(record.event!=='COMMIT'||!record.dispatched||!record.completionCurrent?.()||record.commandId!==lastTicketMutation
+    ||book?.ledgerId!==permit.ledgerId||!(book.revision>permit.revision)
+    ||result.order?.review?.id!==permit.reviewId||result.order.review.fingerprint!==review.fingerprint
+    ||!['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].every(key=>
+      result.snapshot?.binding?.[key]===permit.binding[key]))return;
+  const rows=observed?book.observedCompletions:book.readTargets;
+  const saved=rows?.find(row=>row.attemptId===permit.attemptId);
+  if(!saved||!['roundKey','contractFingerprint','sourceUrl'].every(key=>saved[key]===permit.binding[key])
+    ||!['side','quantity','limitCents'].every(key=>saved[key]===review[key]))return;
+  if(observed){
+    if(saved.observedAt!==receipt.observedAt||saved.priceCents!==receipt.priceCents)return;
+  }else if(saved.reviewId!==permit.reviewId||saved.reviewFingerprint!==review.fingerprint||saved.state!=='FILLED'
+    ||saved.brokerOrderId!==receipt.brokerOrderId||saved.lastReceipt?.observedAt!==receipt.observedAt)return;
+  if(native.donePending!==true)return observed?'completion_recorded':undefined;
+  const proof={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:permit.reviewId,
+    generation:permit.binding.generation,observedAt:receipt.observedAt};
+  const expiresAt=Math.min(permit.expiresAt,Date.now()+450);
+  try{
+    const reply=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'dismissOwnedCompletion',
+      tabId:record.tabId,expiresAt,proof}),500);
+    if(reply?.dismissed===true)return observed?'completion_dismissed':undefined;
+  }catch{}
+  return observed?'completion_recorded':undefined;
+}
 async function ownPrivateResponse(value,record){
   const {preClickRefusal,...payload}=value||{};
-  let result=payload,book,verifiedRefusal=false;
+  let result=payload,book,verifiedRefusal=false,completionDiagnostic;
   if(record.ownReadTargets){
     const b=result.snapshot?.binding,rows=Array.isArray(result.ownedReads)?result.ownedReads:[];
     const matched=b?.tabId===record.tabId&&b.collectorCommandId===record.collectorCommandId
@@ -537,6 +567,7 @@ async function ownPrivateResponse(value,record){
       proof:{adapterId:'native-ticket-v1',requestId:permit.submitRequestId,kind:'submit_ack',binding:currentBinding,requestStartedAt:record.ownStartedAt,
         observedAt:r.observedAt,receivedAt:r.receivedAt}};
     try{book=await ownExecution.recordNativeOutcome(permit.attemptId,outcome);}catch{book=ownUnavailable();}
+    completionDiagnostic=await finishOwnedCompletion(record,result,outcome,book);
     if(result.order){const {nativeOutcome,...order}=result.order;result={...result,order};}
   }
   if(!book||entryEvidenceRun)book=await ownBook(record.originalObservation,record.event==='READ'?record:null).catch(ownUnavailable);
@@ -558,6 +589,8 @@ async function ownPrivateResponse(value,record){
       &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(target.state))
       result={...result,order:{kind:'IDLE',reason:'previous_app_order_retained',scope:'app-owned-entry'}};
   }
+  if(completionDiagnostic&&record.receiptDiagnosticCurrent?.()&&result.order?.reason==='own_submission_unresolved')
+    result={...result,order:{...result.order,receiptDiagnostic:completionDiagnostic}};
   return {...result,executionBook:book};
 }
 const terminalPrivateAudit=[];
@@ -2072,6 +2105,7 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
           const isCurrent=()=>!record.terminal&&epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt&&Date.now()<record.expiresAt
             &&entryCurrent(record.entryAuthority,publicState.observation.roundKey)&&workflow?.status().state==='running'
             &&workflow.status().stopPending===false&&workflow.status().recoveryPending===false&&!record.roleInvalidated;
+          record.completionCurrent=isCurrent;
           if(manualUi)record.receiptDiagnosticCurrent=()=>isCurrent()&&workflow.status().mode==='manual';
           const binding={...review.binding,generation:record.commandId};
           record.ownPool=executionBook.profileScope;record.ownReview=review;

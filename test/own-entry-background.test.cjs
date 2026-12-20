@@ -7,7 +7,7 @@ const OwnExecution=require('../extension/own-execution.js'),PredictHistory=requi
 const historyUrl='https://robinhood.com/account/history?type=eventContracts';
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000,settlementRows=[];
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -43,12 +43,12 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
       clicks++;if(afterMockNativeClick)await afterMockNativeClick(check);
       if(lostReply)throw Error('synthetic response lost');
-      if(completionObserved)return {clicked:true,completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,
+      if(completionObserved)return {clicked:true,donePending,completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,
         reviewId:r.id,generation:permit.binding.generation,observedAt:now,priceCents:r.limitCents},observedAt:now,receivedAt:now};
       if(receiptDiagnostic!==undefined){now+=diagnosticDelay;return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};}
        const status=typeof nativeStatus==='function'?nativeStatus(clicks):nativeStatus;
        const brokerOrderId=offset?'own-broker-next':'own-broker-'+clicks;
-       return {clicked:true,receipt:{brokerOrderId,status,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
+       return {clicked:true,donePending,receipt:{brokerOrderId,status,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
           filledQuantity:status==='FILLED'?r.quantity:0,remainingQuantity:['ACKNOWLEDGED','PENDING'].includes(status)?r.quantity:0,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
   const controller=Controller.create({adapter,readExecutionBook:()=>book,now:()=>now});
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
@@ -617,6 +617,49 @@ test('storage failure blocks before native submit and an unknown reply preserves
   assert.equal(lost.clicks(),1);assert.equal(reply.order.kind,'UNKNOWN');assert.equal(lost.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
   await lost.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(lost.clicks(),1);
 });
+test('Done needs the exact durable completion before acknowledgment, never a passive read or another order',async()=>{
+  for(const scenario of ['compact','filled','unknown','paused','expired','writeFailed','transportLost','notDismissible','pending','unresponsive']){
+    const f=fixture({donePending:scenario!=='notDismissible',completionObserved:!['filled','unknown','pending'].includes(scenario),
+      lostReply:scenario==='unknown',transportLost:scenario==='transportLost',nativeStatus:scenario==='pending'?'PENDING':'FILLED'});
+    await f.ready();
+    const reviewId=await f.prepare(),tabs=f.context.chrome.tabs,local=f.context.chrome.storage.local,requests=[];
+    const original=tabs.sendMessage,write=local.set;
+    tabs.sendMessage=async(tab,message)=>{
+      if(message.type!=='dismissOwnedCompletion')return original(tab,message);
+      requests.push({tab,proof:message.proof,saved:journalState(f)});
+      if(scenario==='unresponsive')throw Error('synthetic delivery failed');
+      return {dismissed:true};
+    };
+    local.set=async value=>{
+      if(value.appOwnedEntryEnrollment?.observations?.length){
+        if(scenario==='writeFailed')throw Error('synthetic write failure');
+        if(scenario==='expired')f.advance(3000);
+        if(scenario==='paused')vm.runInContext('revokeOwnExecution()',f.context);
+      }
+      return write(value);
+    };
+    const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    await f.call({type:'privateTicket',event:'READ'});
+    assert.equal(f.clicks(),1,scenario);
+    assert.equal(requests.length,['compact','filled','unresponsive'].includes(scenario)?1:0,scenario);
+    if(!requests.length)continue;
+    const {tab,proof,saved}=requests[0],attempt=saved.appOwnedEntryJournal.ledger.attempts[0];
+    const dispatched=saved.appOwnedEntryJournal.contexts[0].attempt;
+    assert.equal(tab,1);assert.equal(proof.attemptId,attempt.attemptId);assert.equal(proof.reviewId,reviewId);
+    assert.equal(proof.submitRequestId,dispatched.submitRequestId);assert.equal(proof.generation,dispatched.binding.generation);
+    if(scenario==='filled'){
+      assert.equal(reply.order.kind,'FILLED');
+      assert.equal(attempt.state,'FILLED');
+      assert.equal(proof.observedAt,saved.appOwnedEntryJournal.contexts[0].receipt.observedAt);
+    }else{
+      assert.equal(reply.order.kind,'UNKNOWN');assert.equal(attempt.state,'UNKNOWN');assert.equal(attempt.brokerOrderId,null);
+      assert.ok(attempt.reservedCents>0);
+      assert.equal(proof.observedAt,saved.appOwnedEntryEnrollment.observations[0].observedAt);
+      assert.equal(reply.order.receiptDiagnostic,scenario==='compact'?'completion_dismissed':'completion_recorded');
+    }
+  }
+});
+
 test('receipt diagnostic is returned only to the originating Manual commit with a durable unknown',async()=>{
   for(const mode of ['manual','quantity','automatic','unrecognized','expired']){
     const receiptDiagnostic=mode==='unrecognized'?'synthetic private text':mode==='quantity'?'review_quantity_error':'review_gone';
