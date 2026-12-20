@@ -46,7 +46,25 @@ for(const scenario of ['BUY','BUY_NO','CLOSE','FEES_CHANGED','UNKNOWN_FEES','NO_
               review.textContent='Review order';edit.type='button';edit.textContent='Edit order';
               heading.after(review,edit);
               await checkPending();
+              const checkConflict=async()=>{
+                if(adapter.read(1).ticket.reason!=='ticket_contract_identity')throw Error('Conflicting native target was masked');
+                const attempt=await adapter.prepare({roundKey:observation.roundKey,action:'BUY',mode:'BUY',side:side.toUpperCase()},1);
+                if(attempt.verified||attempt.reason!=='ticket_contract_identity'||clicks!==0)throw Error('Conflicting target allowed interaction');
+              };
+              heading.textContent=side+' · $99.00 or above';
+              await checkConflict();
               review.remove();edit.remove();quantity.disabled=false;
+              const limit=document.querySelector('#limit');
+              limit.readOnly=true;
+              heading.textContent=side+' · $100.00 or below';
+              await checkConflict();
+              const other=heading.cloneNode(true);
+              heading.after(other);
+              heading.textContent=side+' · $100.00 or above';
+              await checkConflict();
+              other.textContent=heading.textContent;
+              await checkConflict();
+              other.remove();limit.readOnly=false;
               heading.textContent=side+' · $100.00 or above';
               const ready=adapter.read(1);
               if(!ready.ticket.verified||ready.binding.side!==side.toUpperCase()||clicks!==0)throw Error('Fresh form did not recover passively');

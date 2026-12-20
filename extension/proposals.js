@@ -47,6 +47,11 @@
           :args.executionBook.reason==='own_submission_unresolved'&&(!app||!privateFresh)?'fresh_entry_evidence_required'
           :args.executionBook.reason||'own_ledger_unavailable';
         if(problem)reasons.push(problem);
+        // About can identify the public market while the order form still shows $TBD.
+        // Side selection and editable settings are preparation steps, not identity evidence.
+        const ticket=privateContext?.ticket;
+        if(privateFresh&&ticket?.verified===false&&['ticket_target_pending','ticket_contract_identity',
+          'ambiguous_ticket','current_market_not_verified'].includes(ticket.reason))reasons.push(ticket.reason);
         if(privateFresh&&S.currentEntrySeen(privateContext))reasons.push('current_entry_already_attempted');
         if(!run||run.closedAt!==null||run.quantitySettingsFingerprint!==S.fingerprint(args.orderSizing))reasons.push('own_run_unavailable');
         else if(quantity>run.maxContractsPerCycle||limits?.recommendedCents>run.maxPriceCents)reasons.push('entry_limit_reached');
