@@ -793,7 +793,7 @@ async function workflowProvider(){
   }catch(error){throw workflowError(error);}
 }
 const automaticQuiet=hold=>hold?autoSession?.ownedRolloverHold?.()===hold:automaticStatus().state==='disarmed';
-function matchesFinalAutoPause(book,order,hold){
+function matchesFinalEntryPause(book,order,hold){
   if(book.state!=='ready'||book.ledgerId!==hold.ledgerId||book.priorIdentityConflict
     ||book.activeRun&&book.activeRun.runId!==hold.runId
     ||!book.priorOwnedRounds?.some(row=>row.attemptId===hold.attemptId&&row.roundKey===hold.roundKey
@@ -820,8 +820,8 @@ async function historicalPauseProof(order,route,valid,autoHold,finalHold){
   if(!proof||!current()||route.tabId!==state.eventTabId||route.collectorCommandId!==state.collectorCommandId)return false;
   const book=await ownExecution.readBook(proof.binding,proof);
   if(!current())return false;
-  if(finalHold?proof.observation.window.start!==finalHold.windowEnd||route.tabId!==finalHold.tabId
-    ||route.collectorCommandId!==finalHold.collectorCommandId||!matchesFinalAutoPause(book,order,finalHold)
+  if(finalHold?proof.observation.window.start!==(finalHold.confirmationStart??finalHold.windowEnd)||route.tabId!==finalHold.tabId
+    ||route.collectorCommandId!==finalHold.collectorCommandId||!matchesFinalEntryPause(book,order,finalHold)
     :!matchesOlderAppReview(book,order))return false;
   const after=await chrome.storage.local.get(entryMarketKeys),latest=entryMarketProof(after);
   if(after.eventTabId!==state.eventTabId||after.collectorCommandId!==state.collectorCommandId)return false;
@@ -830,10 +830,10 @@ async function historicalPauseProof(order,route,valid,autoHold,finalHold){
 }
 async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,hold){
   let pauseRoute,dispatch;
-  const finalHold=purpose==='auto_final_stop'?hold:null,autoHold=finalHold?null:hold;
+  const finalHold=purpose==='entry_final_stop'?hold:null,autoHold=finalHold?null:hold;
   if(finalHold){
     const state=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(state);
-    if(!valid()||market?.observation.window.start!==finalHold.windowEnd
+    if(!valid()||market?.observation.window.start!==(finalHold.confirmationStart??finalHold.windowEnd)
       ||state.eventTabId!==finalHold.tabId||state.collectorCommandId!==finalHold.collectorCommandId
       ||!automaticQuiet(null)||[...privateRequests].some(record=>financialCommand(record.event)))return 'awaiting_market';
   }
@@ -2202,6 +2202,18 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       const showDiagnostic=receiptDiagnostics.has(receiptDiagnostic)&&record.dispatched&&record.ownPermit&&record.receiptDiagnosticCurrent?.()
         &&value?.order?.review?.id===message.reviewId&&native?.clicked===true&&!native.receipt
         &&retained?.order===owned?.order&&retained.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved';
+      if(manualUi&&record.dispatched&&record.ownPermit&&retained?.order===owned?.order
+        &&retained?.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved'
+        &&record.receiptDiagnosticCurrent?.()){
+        const book=retained.executionBook,permit=record.ownPermit,review=record.ownReview;
+        const row=book?.observedCompletions?.find(item=>item.attemptId===permit.attemptId);
+        if(row&&book.ledgerId===permit.ledgerId&&book.activeRun?.mode==='manual'
+          &&row.roundKey===permit.binding.roundKey&&row.contractFingerprint===permit.binding.contractFingerprint
+          &&row.sourceUrl===permit.binding.sourceUrl&&review.id===permit.reviewId)
+          workflow.retainManualCompletion?.({attemptId:permit.attemptId,ledgerId:permit.ledgerId,runId:book.activeRun.runId,
+            roundKey:row.roundKey,windowEnd:row.marketWindow.end,reviewId:review.id,reviewFingerprint:review.fingerprint,
+            tabId:record.tabId,documentId:review.binding.documentId,collectorCommandId:record.collectorCommandId});
+      }
       const autoHold=retained?.order===owned?.order?await ownedAutoRolloverProof(record,retained).catch(()=>null):null;
       publish(autoHold?{...retained,ownedRolloverHold:autoHold}:showDiagnostic?{...retained,order:{...retained.order,receiptDiagnostic}}:retained);
     }).finally(()=>{

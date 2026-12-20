@@ -297,16 +297,50 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     else if(prior.exchangeContractId==null&&observed.exchangeContractId!=null)prior.exchangeContractId=observed.exchangeContractId;
     return 'rollover';
   }
+  function transportRecord(intent,connection=getObserverConnection()){
+    return connection?.connected===true&&connection.instanceId===intent.instanceId&&connection.generation===intent.generation
+      &&Number.isSafeInteger(connection.disconnectSequence)&&connection.disconnectSequence>=0
+      &&Number.isSafeInteger(connection.hardDisconnectSequence)&&connection.hardDisconnectSequence>=0
+      ?{instanceId:intent.instanceId,generation:intent.generation,disconnectSequence:connection.disconnectSequence,
+        hardDisconnectSequence:connection.hardDisconnectSequence}:null;
+  }
+  function bindContinuation(intent){
+    if(intent.continuationMode==='manual')intent.transport=transportRecord(intent);
+    return intent;
+  }
+  function observeManualRecovery(safety){
+    const intent=analysisIntent,origin=intent.transport;
+    if(intent.continuationMode!=='manual'||safety.observerGeneration===intent.generation)return;
+    const connection=getObserverConnection(),recovery=transportRecord({instanceId:intent.instanceId,generation:safety.observerGeneration},connection);
+    if(!origin||!recovery||!ownsTransport(origin,connection)||!ownsAnalysisTransport(safety)
+      ||analysisSession.phase!=='active'||!settings.roundLimit||safety.state!=='healthy'||safety.incidentId!==null
+      ||!connection.lastDisconnectReason||recovery.disconnectSequence<=origin.disconnectSequence
+      ||typeof recovery.generation!=='string'||!recovery.generation||recovery.generation===origin.generation){
+      intent.continuationMode=null;return;
+    }
+    // The workflow still owns the original generation. Bind the new one only after seeing its live pair.
+    intent.recovery={...recovery,at:now()};
+  }
   function reconcileManualMarket(packet,safety){
     if(graceForecast&&safety?.ready&&!matchesGraceMarket(packet))graceForecast=null;
     if(!analysisIntent?.continuationMode||!running||safety?.ready!==true||!packet?.current?.liveUsable)return;
-    const o=packet.current.observation,prior=analysisIntent.market;
-    if(!ownsAnalysisTransport(safety)||safety.observerGeneration!==analysisIntent.generation||!o?.roundKey
-      ||o.acquisition?.generation!==analysisIntent.generation||o.acquisition.status!=='paired')return;
+    const o=packet.current.observation,prior=analysisIntent.market,recovery=analysisIntent.recovery;
+    if(!ownsAnalysisTransport(safety)||!o?.roundKey||o.acquisition?.status!=='paired'
+      ||safety.observerGeneration!==(recovery||analysisIntent).generation||o.acquisition.generation!==safety.observerGeneration)return;
     const market={roundKey:o.roundKey,start:o.window.start,end:o.window.end,exchangeContractId:o.exchangeContractId??null};
     if(prior?.start===market.start){
       if(!sameRatingsMarket(prior,market)||conflictingInstrument(prior,market)){analysisIntent.continuationMode=null;return;}
       market.exchangeContractId??=prior.exchangeContractId;
+    }
+    if(recovery){
+      const time=now(),current=transportRecord(recovery);
+      if(!current||current.disconnectSequence!==recovery.disconnectSequence||current.hardDisconnectSequence!==recovery.hardDisconnectSequence
+        ||time<recovery.at||time<analysisIntent.startedAt){analysisIntent.continuationMode=null;return;}
+      if(analysisSession.phase!=='active'||Date.parse(market.start)<Date.parse(analysisSession.anchorStart)
+        ||!freshRatingsMarket({...market,boundary:false,capturedAt:o.acquisition.capturedAt},time)||!ratingsPublishReady(packet))return;
+      analysisIntent.transport.disconnectSequence=recovery.disconnectSequence;
+      analysisIntent.generation=recovery.generation;
+      analysisIntent.recovery=null;
     }
     analysisIntent.market=market;
   }
@@ -318,12 +352,12 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       ||conflictingInstrument(original.market,market))return;
     const proof={ratingsIncidentId:safety.incidentId,observerGeneration:original.generation,observerInstanceId:original.instanceId,
       roundKey:market.roundKey,windowStart:market.start,windowEnd:market.end,anchorStart,deadline:new Date(Date.parse(anchorStart)+limit*900000).toISOString(),limit};
-    const connection=getObserverConnection();
-    const transport=connection?.connected===true&&connection.instanceId===original.instanceId&&connection.generation===original.generation
-      &&Number.isSafeInteger(connection.disconnectSequence)&&connection.disconnectSequence>=0
-      &&Number.isSafeInteger(connection.hardDisconnectSequence)&&connection.hardDisconnectSequence>=0
-      ?{instanceId:original.instanceId,generation:original.generation,disconnectSequence:connection.disconnectSequence,
-        hardDisconnectSequence:connection.hardDisconnectSequence}:null;
+    const transport=transportRecord(original);
+    if(original.transport){
+      if(!transport||transport.disconnectSequence!==original.transport.disconnectSequence
+        ||transport.hardDisconnectSequence!==original.transport.hardDisconnectSequence)return;
+      transport.generation=original.transport.generation;
+    }
     manualRatingsPause={proof,transport,intent:{inherited:true,checkedAt:now(),purpose:'ratings_only',startedAt:original.startedAt,generation:original.generation,
       instanceId:original.instanceId,incidentId:safety.incidentId,continuationMode:original.continuationMode,
       market:{...market,exchangeContractId:market.exchangeContractId??original.market.exchangeContractId}}};
@@ -337,6 +371,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     if(connection.generation===intent.generation)return connection.connected===true
       &&connection.disconnectSequence===transport.disconnectSequence&&ratingsDataState(safety,intent);
     if(connection.disconnectSequence<=transport.disconnectSequence||!connection.lastDisconnectReason
+      ||intent.continuationMode==='manual'&&connection.generation===transport.generation
       ||!(connection.connected===false&&connection.generation===null
         ||connection.connected===true&&typeof connection.generation==='string'&&connection.generation)
       ||safety.state!=='paused'||safety.ready!==false||safety.incidentId!==intent.incidentId)return false;
@@ -389,7 +424,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         if(scopedSafety?.state!=='healthy'||scopedSafety.ready!==true||scopedSafety.incidentId!==null
           ||scopedSafety.observerGeneration!==proof.observerGeneration||scopedSafety.observerInstanceId!==proof.observerInstanceId
           ||!freshRatingsMarket(market,now())||now()>=Date.parse(proof.deadline))return status();
-        analysisIntent={startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:intent.continuationMode,market:{...market}};
+        analysisIntent=bindContinuation({startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:intent.continuationMode,market:{...market}});
         running=true;state='running';waitUntil=null;
         return {...status(),[auto?'autoEntryContinuation':'manualEntryContinuation']:{...successor}};
       }
@@ -437,7 +472,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       ||scoped.observerGeneration!==intent.generation||!ownsAnalysisTransport(scoped,intent)
       ||!freshRatingsMarket(market,acceptedAt))return refused('promotion_confirmation_failed');
     cancel();
-    analysisIntent={startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:body.mode,market:{...market}};
+    analysisIntent=bindContinuation({startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:body.mode,market:{...market}});
     lastForecast=null;lastRequestedCapture=null;forecastRefreshPending=true;manualRatingsPause=null;state='running';waitUntil=null;
     return status();
   }
@@ -491,7 +526,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       if(safety?.dataRecoveryEligible===true&&ownsAnalysisTransport(safety)){
         if(safety.resumeAvailable===true){
           if(recoverSafetyData(analysisIntent)){
-            safety=getSafety();if(safety?.ready){running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;}
+            safety=getSafety();if(safety?.ready){
+              observeManualRecovery(safety);
+              running=true;state='running';forecastRefreshPending=true;lastForecast=null;lastRequestedCapture=null;
+            }
           }else {analysisIntent=null;state='safety_paused';}
         }
       }else {analysisIntent=null;state='safety_paused';}
@@ -661,10 +699,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId,body.manualPublicFeedResume??body.currentMarketResume))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
-      if(key)analysisIntent={startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
+      if(key)analysisIntent=bindContinuation({startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
         ...((body.manualContinuation===true||body.autoContinuation===true)&&safety?.observerInstanceId&&safety?.observerGeneration
           ?{continuationMode:body.autoContinuation===true?'auto':'manual'}:{}),
-        ...(research?{purpose:'ratings_only',incidentId:safety.incidentId,market:safety.ratingsOnlyMarket}:{})};
+        ...(research?{purpose:'ratings_only',incidentId:safety.incidentId,market:safety.ratingsOnlyMarket}:{})});
       if(lastError){clearFailure();lastStartedAt=-Infinity;lastForecast=null;state=running?'running':state;}
     }
     reconcileSession(null);
