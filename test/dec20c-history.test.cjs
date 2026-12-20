@@ -246,13 +246,13 @@ const payoutDetails=['Event','Will the price of bitcoin be above $12,345.10 at t
   'Settlement time','Dec 8, 2026 at 6:17 PM MST','Settlement price','$12,345.10','Quantity','1','Realized profit','$0.59',
   'Futures and event contracts disclosure','View Event'].join('\n');
 const payout={sourceUrl:expected.sourceUrl,marketWindow:expected.marketWindow,side:'YES',targetCents:1234510,quantity:1,
-  settledAt:Date.parse('2026-12-09T01:17Z'),settlementPriceCents:1234510,payoutCents:100};
+  settledAt:Date.parse('2026-12-09T01:17Z'),settlementPriceCents:1234510,payoutCents:100,reportedGrossCents:59};
 const payoutCard=(title=payoutTitle,body=payoutDetails,expanded=true)=>card({title,body,expanded});
 test('an explicit payout at equality and a simultaneous loss stay separate from order fills',async()=>{
   const loss=payoutCard(payoutTitle.replace('Yes','No').replace('+$1.00','$0.00'),payoutDetails.replace('$0.59','-$0.41'));
   const result=await bridge([card(),payoutCard(),loss]).request();
   assert.deepEqual(result.historicalFills,[expected]);
-  assert.deepEqual(result.historicalPayouts,[payout,{...payout,side:'NO',payoutCents:0}]);
+  assert.deepEqual(result.historicalPayouts,[payout,{...payout,side:'NO',payoutCents:0,reportedGrossCents:-41}]);
   assert.equal(result.historyPage.unverified,0);
   assert.deepEqual(read([payoutCard(),loss]),[]);
 });
@@ -415,9 +415,23 @@ test('underlying settlement prices must agree with the sign and bounds of realiz
     assert.equal(parseText(payoutTitle,paid.replace('Realized profit','Realized loss'),href),null);
     assert.equal(parseText(lossTitle,lost.replace('Realized loss','Realized profit'),href),null);
   }
-  const loss={...payout,side:'NO',payoutCents:0};
+  const loss={...payout,side:'NO',payoutCents:0,reportedGrossCents:-41};
   assert.deepEqual(parseText(lossTitle,legacyLoss,payoutLink),{...loss,contractId,reportedGrossCents:-41});
   assert.deepEqual(parseText(lossTitle,legacyLoss,'/events/synthetic'),loss);
+});
+test('a bare event link cannot hide a conflicting reported result',async()=>{
+  const api=require('../extension/own-execution.js');
+  const saleFree=card({title:header.replace('No','Yes'),body:details});
+  const summary=async amount=>{
+    const payout=payoutCard(payoutTitle,payoutDetails.replace('$0.59',amount));
+    const {historicalFills,historicalPayouts}=await bridge([saleFree,payout]).request();
+    const rows=api.mergePredictActivity(null,{ledgerId:'fixture',profileScope:'fixture',observedAt,historicalFills,historicalPayouts});
+    return api.predictActivitySummary(rows,observedAt);
+  };
+  const held=await summary('$0.01');
+  assert.equal(held.ambiguous,1);assert.equal(held.wins,0);assert.equal(held.netCents,null);
+  const matched=await summary('$0.61');
+  assert.equal(matched.wins,1);assert.equal(matched.netCents,59);
 });
 test('malformed trades remain unverified and never open, while cancellations and transfers stay excluded',async()=>{
   const malformed=card({expanded:false,title:header.replace('1 contract','2 contracts')});

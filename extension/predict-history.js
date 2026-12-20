@@ -237,7 +237,9 @@
     const amount=dollars(instrument?reported.replace(/^[+\u2212-]/,''):reported);
     if(!amount||amount>100*quantity||negative===won||loss&&reported.startsWith('+')
       ||payoutCents!==(won?quantity*100:0))return null;
-    if(!instrument||source.contractId)record.reportedGrossCents=negative?-amount:amount;
+    // Legacy links omit the contract query. The realized amount still has
+    // to agree with the matching fill before this can count as a result.
+    record.reportedGrossCents=negative?-amount:amount;
     return record;
   }
   function historicalCard(button,header,observedAt){
