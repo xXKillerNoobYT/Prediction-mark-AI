@@ -202,14 +202,16 @@
         ||binding(c.privateReply?.snapshot?.binding)!==session.binding||!(Date.parse(c.recoveryDeadline)>now()&&Date.parse(c.recoveryDeadline)-now()<=5000)))return false;
       return !privateProblem(c,{pendingReceipt:!!pending,review:c.privateReply?.order?.kind==='REVIEW_READY'});
     }
-    async function arm(value){
+    async function arm(value,acceptsRound){
       if(ownedHold||recoveryPending||busy||state==='armed'||state==='submitting')return status();
       if(!policy){state='paused';reason='automatic_policy_invalid';return status();}
       if(!validLimits(value)){reason='limits_required';return status();}
       const requested=clone(value);
       const token=++generation;let c;expiredGeneration=null;
       try{c=await readContext(token);}catch{if(token===generation){state='paused';reason='context_unavailable';}return status();}
-      if(token!==generation)return status();lastContext=c;
+      if(token!==generation)return status();
+      if(acceptsRound&&!acceptsRound(c?.roundKey))return disarm('observation_session_changed');
+      lastContext=c;
       const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
       limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;

@@ -4944,3 +4944,26 @@ test('market cutoff clears the retained position and order list before the next 
   assert.equal(f.elements.get('positionChoices').hidden,true);
   assert.equal(f.elements.get('openOrderList').children.length,0);
 });
+
+for(const mode of ['manual','auto']){
+  test(mode+' one click shows waiting beyond the usual panel timeout and accepts only the original start',async()=>{
+    const gate=deferred(),now=Date.parse('2026-11-14T23:34:00Z');
+    const f=await harness({panel:true,now,workflowStartGate:gate,state:{enabled:false,
+      workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}}});
+    const starts=()=>f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+    if(mode==='auto'){
+      await f.click('workflowStart');
+      assert.equal(starts().length,0);
+    }
+    const start=f.click('workflowStart');await f.flush();
+    f.setNow(now+31000);f.render();await f.flush();
+    assert.match(f.elements.get('workflowStatus').textContent,/starting.*waiting for fresh BTC/);
+    assert.equal(f.elements.get('workflowStart').disabled,true);
+    assert.equal(f.elements.get('workflowStop').disabled,false);
+    await f.click('workflowStart');await f.click('toggleJev');
+    assert.deepEqual(starts().map(m=>[m.mode,m.cycleLimit]),[[mode,3]]);
+    gate.resolve();await start;await f.flush();
+    assert.match(f.elements.get('workflowStatus').textContent,/running/);
+    assert.equal(f.panelMessages.some(m=>['OBSERVER_START','AUTO_ARM','COMMIT'].includes(m.type)),false);
+  });
+}

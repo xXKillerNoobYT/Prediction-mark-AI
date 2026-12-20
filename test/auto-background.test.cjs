@@ -1664,3 +1664,175 @@ for(const mode of ['manual','auto'])for(const change of ['navigation','stale','d
     if(change==='navigation')assert.equal(r.state.observationBinding,null);
   });
 }
+
+function slowStartup({heartbeatReturns=true}={}){
+  let elapsed=0,r;
+  const timers={setTimeout(fn,ms){
+    if(ms!==500&&ms!==200)return setTimeout(fn,ms);
+    return setImmediate(()=>{elapsed+=ms;r.advance(ms);r.account.observedAt=iso(T+elapsed);fn();});
+  },clearTimeout};
+  r=autoThree({coldStart:true,pairOnStart:false,heartbeat:true,timers,workflowFetch:async(url,options)=>{
+    if(heartbeatReturns&&url.endsWith('/provider/control')&&JSON.parse(options.body).action==='start'){
+      r.sockets.at(-1).onmessage({data:JSON.stringify({type:'collect',generation:'restored',cycleId:1,
+        at:iso(T+elapsed),jevRunning:true,safety:{ready:true,state:'healthy'}})});
+    }
+  }});
+  r.provider.settings.intervalSeconds=24;
+  const pair=()=>{
+    r.account.binding.collectorCommandId=r.state.collectorReadyCommandId=r.state.collectorCommandId;
+    r.state.observationBinding={...r.account.binding,eventTabId:1};
+    r.fresh();
+  };
+  const send=r.tabs.sendMessage;
+  let onProbe=()=>{};
+  r.tabs.sendMessage=async(id,message,...args)=>{
+    if(id===2&&message.type==='observerStartupStatus')await onProbe(elapsed);
+    return send(id,message,...args);
+  };
+  return {r,pair,elapsed:()=>elapsed,probe:fn=>{onProbe=fn;}};
+}
+
+for(const mode of ['manual','auto']){
+  test(mode+' one click retains a slow BTC start through disconnect and duplicate requests',async()=>{
+    const {r,probe,pair,elapsed}=slowStartup(),request={...runOptions(r),mode};
+    let disconnected=false;
+    probe(ms=>{
+      if(ms>=6000&&!disconnected){r.sockets[0].onclose();disconnected=true;}
+      if(ms>=31000)pair();
+    });
+    const first=r.invoke(request),duplicate=r.invoke(structuredClone(request));
+    const conflict=await r.invoke({...request,limits:{...request.limits,minRating:8}});
+    assert.equal(conflict.reason,'run_already_active');
+    const result=await first;
+    assert.equal(result.state,'running',result.reason);
+    assert.deepEqual(await duplicate,result);
+    assert.ok(elapsed()>=31000);assert.equal(r.sockets.length,2);
+    assert.equal(result.mode,mode);assert.equal(result.remainingCycles,3);
+    assert.equal(result.limits.maxSpendCents,request.limits.maxSpendCents);
+    assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+    assert.equal(r.writes.filter(w=>w.body.intervalSeconds===24).length,1);
+    assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  });
+  test(mode+' one click expires once without a pair and ignores late recovery',async()=>{
+    const {r,elapsed,pair}=slowStartup();
+    const result=await r.invoke({...runOptions(r),mode});
+    assert.equal(result.reason,'observer_pair_unavailable');
+    assert.ok(elapsed()>=60000&&elapsed()<61000);
+    pair();await relayFlush();
+    assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'stopped');
+    assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+    assert.equal(r.events.length,0);
+  });
+  test(mode+' one click can be stopped from another panel while a receiver is pending',async()=>{
+    const {r,probe,pair}=slowStartup(),gate=relayGate();
+    let waiting=false;
+    probe(async ms=>{if(ms>=3000){waiting=true;await gate.promise;pair();}});
+    const first=r.invoke({...runOptions(r),mode});
+    await relayUntil(()=>waiting);
+    const status=await r.invoke({type:'WORKFLOW_STATUS'});
+    const stop=await r.invoke({type:'WORKFLOW_STOP'});
+    gate.resolve();await first;
+    assert.equal(status.setupPending,true);assert.equal(status.mode,mode);assert.equal(status.cycleLimit,3);
+    assert.equal(stop.state,'stopped');
+    assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+    assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  });
+}
+
+
+for(const mode of ['manual','auto']){
+  for(const change of ['rollover','new collector','late pair']){
+    test(mode+' one click rejects '+change+' while BTC is loading',async()=>{
+      const {r,pair,probe}=slowStartup();
+      probe(ms=>{
+        if(ms===0){pair();r.stale();}
+        if(ms<27000)return;
+        if(change==='new collector')r.state.collectorCommandId++;
+        if(change==='rollover')r.account.binding.roundKey=r.state.observation.roundKey='new contract';
+        if(change==='late pair')r.advance(34000);
+        pair();
+      });
+      const result=await r.invoke({...runOptions(r),mode});
+      assert.equal(result.reason,change==='late pair'?'observer_pair_unavailable':'collector_changed');
+      assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+      assert.equal(r.status().state,'disarmed');
+    });
+  }
+}
+test('auto one click remains disarmed when Jev status never recovers',async()=>{
+  const {r,probe,pair}=slowStartup({heartbeatReturns:false});
+  probe(ms=>{if(!ms)r.sockets[0].onclose();if(ms>=31000)pair();});
+  const result=await r.invoke(runOptions(r));
+  assert.equal(result.reason,'automatic_not_ready');
+  assert.equal(r.status().state,'disarmed');
+  assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+for(const mode of ['manual','auto']){
+  test(mode+' one click gets past a hung receiver and ignores its stale answer',async()=>{
+    const gate=relayGate(),timers={setTimeout(fn,ms){
+      return ms===1500||ms===200?setTimeout(fn,0):setTimeout(fn,ms);
+    },clearTimeout};
+    const r=autoThree({timers}),send=r.tabs.sendMessage;
+    let attempts=0;
+    r.tabs.sendMessage=async(id,m,...args)=>{
+      if(m.type==='observerStartupStatus'&&id===2&&++attempts===1)return gate.promise;
+      return send(id,m,...args);
+    };
+    const started=await r.invoke({...runOptions(r),mode});
+    assert.equal(started.state,'running');
+    assert.ok(attempts>1);
+    await r.invoke({type:'WORKFLOW_STOP'});
+    gate.resolve({status:'ready',role:'spot',documentId:'retired',collectorCommandId:1,sourceUrl:'https://robinhood.com/crypto/BTC'});
+    await relayFlush();
+    assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'stopped');
+    assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
+    assert.equal(r.status().state,'disarmed');
+  });
+
+  test(mode+' one click rejects a rollover during the provider start reply',async()=>{
+    const r=autoThree({workflowFetch:async(url,options)=>{
+      if(url.endsWith('/provider/control')&&JSON.parse(options.body).action==='start'){
+        r.state.observationBinding.roundKey=r.state.observation.roundKey='next';
+      }
+    }});
+    const result=await r.invoke({...runOptions(r),mode});
+    assert.equal(result.state,'paused');
+    assert.equal(result.diagnostic.code,'observer_tab_changed');
+    assert.equal(r.provider.running,false);
+    assert.equal(r.status().state,'disarmed');
+    assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+  });
+}
+
+for(const mode of ['manual','auto']){
+  test(mode+' one click binds the current contract before the first BTC reply',async()=>{
+    const r=autoThree(),send=r.tabs.sendMessage;
+    r.tabs.sendMessage=async(id,message,...args)=>{
+      if(id===2&&message.type==='observerStartupStatus'){
+        r.state.observationBinding.roundKey=r.account.binding.roundKey=r.state.observation.roundKey='next';
+      }
+      return send(id,message,...args);
+    };
+    const result=await r.invoke({...runOptions(r),mode});
+    assert.equal(result.reason,'collector_changed');
+    assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+    assert.equal(r.status().state,'disarmed');
+  });
+}
+
+test('auto one click keeps the original market through the final private arm check',async()=>{
+  const r=autoThree({heartbeat:true});let changed=false;
+  r.storageRead(keys=>{
+    if(changed||!r.provider.running||!Array.isArray(keys)||!keys.includes('jevRunning')||!keys.includes('orderSizing'))return;
+    changed=true;
+    r.state.observationBinding.roundKey=r.account.binding.roundKey=r.state.observation.roundKey='next';
+    r.changes()({observation:{oldValue:{roundKey:'round'},newValue:r.state.observation}},'local');
+  });
+  const result=await r.invoke(runOptions(r));
+  assert.equal(changed,true);
+  assert.equal(result.state,'paused');
+  assert.equal(r.status().state,'disarmed');
+  assert.equal(r.provider.running,false);
+  assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
