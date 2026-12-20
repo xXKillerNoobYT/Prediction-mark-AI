@@ -57,7 +57,7 @@ chrome.runtime.onInstalled?.addListener(()=>{
 });
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 const tabNavigationVersions=new Map(),replacedTabs=new Map();
-let collectorBindingVersion=0;
+let collectorBindingVersion=0,marketVersion=0;
 chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
 chrome.tabs.onUpdated?.addListener((tabId,change)=>{
   if(change.status==='complete'&&chrome.storage.session){
@@ -330,6 +330,15 @@ function matchesOlderAppReview(book,order){
       &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(row.state));
 }
 const ownStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']);
+async function panelWorkflowStatus(){
+  const status=await workflow.refresh();
+  const attempt=pendingWorkflowStart;
+  if(!attempt||attempt.stopped||attempt.confirmingStop||status.stopPending||status.recoveryPending
+    ||status.state==='running'||status.state==='starting')return status;
+  const {mode,cycleLimit,limits}=attempt.message;
+  return {...status,state:'starting',setupPending:true,reason:null,startBlocker:null,
+    mode,cycleLimit,remainingCycles:cycleLimit||null,limits};
+}
 function startPanelWorkflow(message){
   const initial=workflow.status();
   if(!['manual','auto'].includes(message.mode)||!Number.isInteger(message.cycleLimit)||message.cycleLimit<0||message.cycleLimit>20
@@ -374,7 +383,8 @@ function startPanelWorkflow(message){
     if(!valid())return workflow.status();
     if(!admissionCurrent())return {...workflow.status(),status:'observations_not_ready',reason:'collector_changed'};
     const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
-    const observerProof={current:admissionCurrent,verify:()=>messageDeadline(receivers.verifyPair(),1800).catch(()=>false)};
+    const observerProof={current:admissionCurrent,accepts:roundKey=>admissionCurrent()&&roundKey===receivers.roundKey,
+      verify:()=>messageDeadline(receivers.verifyPair(),1800).catch(()=>false)};
     const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume,observerProof);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
       return workflow.stop('paused','source_or_safety_paused');
@@ -949,6 +959,7 @@ async function prepareRatingsEntry(intent,valid,incidentStart){
 }
 // Standalone observation, Manual and confirmed Auto share one setup operation.
 // Only the workflow caller can proceed to Jev, and only after a fresh pair.
+const observerPairWaitMs=60000;
 function startObserver(requested=()=>true){
   if(observerStartTask)return observerStartTask;
   const epoch=observerStartEpoch;
@@ -966,7 +977,8 @@ function startObserver(requested=()=>true){
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
     }
     try{
-      const receivers=await messageDeadline(ensureWorkflowObservations(valid),23000);
+      const receivers=await messageDeadline(ensureWorkflowObservations(valid),observerPairWaitMs+10000,
+        Object.assign(Error('observer_setup_timeout'),{workflowCode:'observer_setup_timeout'}));
       return valid()&&receivers?{status:'started',receivers}:failed('collector_changed');
     }catch(error){return failed(error.workflowCode||'observations_unavailable');}
   }
@@ -987,7 +999,7 @@ function observedPair(state,url){
   catch{return false;}
 }
 async function ensureWorkflowObservations(valid){
-  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation']);
+  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation','observationBinding']);
   if(!valid())return;
   function matches(tab,kind,url){
     if(!roleUrl(kind,tab?.url))return false;
@@ -1028,11 +1040,22 @@ async function ensureWorkflowObservations(valid){
   void checkPredictHistory(true).catch(()=>{});
   // A reused tab can navigate or still be loading its document-idle receiver.
   const openedAt=Date.now(),refreshed=new Set();
-  let pairedWait=false;
-  for(let n=0;n<100&&valid()&&Date.now()-openedAt<20000;n++){
+  const withinWait=()=>Date.now()>=openedAt&&Date.now()-openedAt<observerPairWaitMs;
+  // An expired binding may be left over from discovery. A current one belongs
+  // to this Start even if the BTC receiver has not answered its first probe.
+  function currentMarket(state){
+    const b=state.observationBinding,o=state.observation,at=Date.now();
+    return b?.collectorCommandId===commandId&&b.eventTabId===eventTabId&&b.roundKey
+      &&b.roundKey===o?.roundKey&&b.sourceUrl===o.sourceUrl
+      &&Date.parse(o.window?.start)<=at&&at<Date.parse(o.window?.end)?b.roundKey:null;
+  }
+  let pairedWait=false,market=reuse?currentMarket(current):null;
+  for(let n=0;n<observerPairWaitMs/200&&valid()&&withinWait();n++){
+    if(!observerSocket&&companionReady())connectObserver();
     const missingReceivers=new Map();
     const probeRoles=()=>Promise.all(roles.map(async({id,kind,url})=>{
-      const version=tabNavigationVersions.get(id),reply=await chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}).catch(error=>{
+      const version=tabNavigationVersions.get(id),reply=await messageDeadline(
+        chrome.tabs.sendMessage(id,{type:'observerStartupStatus',tabId:id,collectorCommandId:commandId},{frameId:0}),1500).catch(error=>{
         if(missingReceiver(error))missingReceivers.set(id,version);
         return null;
       });
@@ -1045,13 +1068,19 @@ async function ensureWorkflowObservations(valid){
     if(!valid())return;
     const bindingVersion=collectorBindingVersion,latest=await chrome.storage.local.get([...entryMarketKeys,'spotTabId']);if(!valid())return;
     if(latest.enabled!==true||!bound(latest))throw changed();
+    if(!withinWait())break;
+    const observed=currentMarket(latest);
+    if(observed!==null&&market!==null&&market!==observed)throw changed();
+    market??=observed;
     if(ready.every(Boolean)){
       const tabs=await Promise.all(roles.map(role=>collectorTab(role.id)));if(!valid())return;
-      const current=()=>bindingVersion===collectorBindingVersion&&ready.every((value,index)=>
+      if(!withinWait())break;
+      const connection=connectionEpoch,version=marketVersion;
+      const current=()=>connection===connectionEpoch&&version===marketVersion&&bindingVersion===collectorBindingVersion&&ready.every((value,index)=>
         value.version===tabNavigationVersions.get(roles[index].id)&&!replacedTabs.has(roles[index].id));
       if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)){
         pairedWait=true;
-        if(observedPair(latest,ready[0].href)){
+        if(observed!==null&&observedPair(latest,ready[0].href)){
           // Keep Stop confirmation bound to the original documents. Recheck the
           // live pair separately after journal writes and provider configuration.
           const verify=async(requirePair=false)=>{
@@ -1063,8 +1092,8 @@ async function ensureWorkflowObservations(valid){
               &&(!requirePair||state.observation?.roundKey===latest.observation.roundKey&&observedPair(state,ready[0].href));
           };
           const verifyPair=()=>verify(true);
-          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current,verifyPair};
-          return {current,verifyPair,verify:()=>verify()};
+          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current,verifyPair,roundKey:observed};
+          return {current,verifyPair,roundKey:observed,verify:()=>verify()};
         }
       }
     }else if(Date.now()-openedAt>=5000&&chrome.tabs.reload){
@@ -1074,6 +1103,7 @@ async function ensureWorkflowObservations(valid){
         if(ready[index]||refreshed.has(role.id)||!missingReceivers.has(role.id))continue;
         const tab=await collectorTab(role.id);
         if(!valid()||bindingVersion!==collectorBindingVersion)throw changed();
+        if(!withinWait())break;
         if(tab?.status!=='complete'||tab.pendingUrl||!matches(tab,role.kind,role.url)
           ||tabNavigationVersions.get(role.id)!==missingReceivers.get(role.id)||replacedTabs.has(role.id))continue;
         refreshed.add(role.id);
@@ -1088,10 +1118,11 @@ async function ensureWorkflowObservations(valid){
 const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:workflowProvider,configureProvider:settings=>workflowPost('/provider/settings',settings),
   controlProvider:value=>workflowPost('/provider/control',{...value,commandId:workflowCommandId=Math.max(Date.now(),workflowCommandId)+1}),
   pauseActions:pauseWorkflowActions,prepareManualContinuation,prepareRatingsEntry,verifyRecoveredMarket,
-  automatic:{status:automaticStatus,arm:limits=>autoSession.arm(limits),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery(),
+  automatic:{status:automaticStatus,arm:(limits,accepts)=>autoSession.arm(limits,accepts),disarm:reason=>autoSession?.disarm(reason),pauseRecovery:()=>autoSession?.pauseRecovery(),
     ownedRolloverHold:()=>autoSession?.ownedRolloverHold?.(),resumeOwnedRollover:(hold,successor)=>autoSession?.resumeOwnedRollover?.(hold,successor)}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
+  if(changes.observation&&changes.observation.oldValue?.roundKey!==changes.observation.newValue?.roundKey)marketVersion++;
   if(changes.enabled||changes.eventTabId||changes.spotTabId||changes.collectorCommandId)collectorBindingVersion++;
   if(changes.enabled?.newValue===false||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
     ||changes.collectorCommandId||changes.eventTabId||changes.observation&&changes.observation.oldValue?.roundKey!==changes.observation.newValue?.roundKey)revokeOwnExecution();
@@ -2459,7 +2490,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if(message.type==='WORKFLOW_START'&&!pendingWorkflowStart&&workflow?.status().state!=='starting')revokeSettlementAuthority();
     const task=!workflow?Promise.resolve({state:'paused',reason:'workflow_unavailable'}):message.type==='WORKFLOW_START'?startPanelWorkflow(message)
       :dependencyStop?workflow.stopForCollectorDependency(()=>collectorDependencyCurrent(message.collectorCommandId),revokeWorkflowStopAuthority)
-        :message.type==='WORKFLOW_STOP'?workflow.stop():workflow.refresh();
+        :message.type==='WORKFLOW_STOP'?workflow.stop():panelWorkflowStatus();
     task.then(reply,()=>reply({state:'paused',reason:'workflow_unavailable'}));return true;
   }
   if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab

@@ -560,6 +560,10 @@
         if(recoveredStart&&!recoveredStart.current())throw sourceChanged();
         return true;
       };
+      async function verifyStartPair(){
+        stageAt('source_wait');
+        return observerProof.current()&&await observerProof.verify()&&observerProof.current();
+      }
       async function verifyRecoveredStart(){
         if(!await recoveredStart.verify())throw sourceChanged();
       }
@@ -606,10 +610,9 @@
                 // A stale provider read cannot authorize a start after either
                 // document, market, or collector changed during setup.
                 if(observerProof){
-                  stageAt('source_wait');
-                  const ready=observerProof.current()&&await observerProof.verify();
+                  const ready=await verifyStartPair();
                   if(!valid())return status();
-                  if(!ready||!observerProof.current())return startStop('startup_data_unavailable','observer_tab_changed');
+                  if(!ready)return startStop('startup_data_unavailable','observer_tab_changed');
                 }
                 if(armOnStart&&allowContinuation&&!recoveredStart&&typeof safety.observerGeneration==='string'&&safety.observerGeneration
                   &&typeof safety.observerInstanceId==='string'&&safety.observerInstanceId)
@@ -630,9 +633,17 @@
               const accepted=accept(provider,record);if(!valid())return status();
               if(accepted&&(ratingsOnly||provider.safety?.ready===true)){
                 if(!armOnStart||provider.estimateValidity?.forecastCurrent===true){
+                  // The provider reply can arrive after the original market has rolled over.
+                  if(observerProof){
+                    const ready=await verifyStartPair();
+                    if(!valid())return status();
+                    if(!ready)return startStop('startup_data_unavailable','observer_tab_changed');
+                  }
                   if(armOnStart){
                     stageAt('automatic_arm');
-                    const armed=await automatic.arm(limits);if(!valid()){automatic.disarm('start_superseded');return status();}
+                    const armed=await automatic.arm(limits,observerProof?.accepts);
+                    if(!valid()){automatic.disarm('start_superseded');return status();}
+                    if(observerProof&&!observerProof.current())return startStop('startup_data_unavailable','observer_tab_changed');
                     if(armed.state!=='armed'){startBlocker=startBlockers.has(armed.reason)?armed.reason:'unknown_startup_blocker';return startStop('automatic_not_ready','unavailable');}
                   }
                   if(!valid())return status();

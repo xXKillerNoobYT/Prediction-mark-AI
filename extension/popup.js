@@ -137,7 +137,7 @@ if (globalThis.chrome?.storage) {
   ]);
   const isOwnSubmissionUnknown=order=>order?.kind==='UNKNOWN'&&order.reason==='own_submission_unresolved';
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
-  let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,workflowReadBusy=false,workflowGeneration=0,autoConfirmation=null,countdownSaving=false;
+  let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,startingMode=null,workflowReadBusy=false,workflowGeneration=0,autoConfirmation=null,countdownSaving=false;
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -1362,6 +1362,7 @@ if (globalThis.chrome?.storage) {
       const runGeneration=workflowGeneration,providerToken=providerGeneration;await refreshWorkflow();
       if(runGeneration!==workflowGeneration||providerToken!==providerGeneration)return;
     }
+    if(action==='start'&&(workflowBusy||workflowStatus.state==='starting'))return;
     if(action==='start'&&(stopUnconfirmed||workflowStopUnconfirmed)){jevControlError='Stop is unconfirmed. Refresh status and retry the run Stop.';render();return;}
     if(action==='start'&&workflowOwnsRun()&&(providerStatus?.purpose==='ratings_only'||workflowStatus.purpose==='ratings_only')){
       jevControlError='Manual research is already running. New orders require verification of the earlier app order.';render();return;
@@ -1401,6 +1402,9 @@ if (globalThis.chrome?.storage) {
         else await startWorkflow('manual',{...preferences,mode:'manual',cycleLimit:5,countdownCycles:5},true);
         if(generation===providerGeneration)await refreshCompanion();
         return;
+      }
+      if(action==='disconnect'&&(startingMode||workflowStatus.state==='starting')){
+        await stopWorkflow();if(generation!==providerGeneration)return;
       }
       if(action==='stop'&&(dependency||workflowOwnsRun()||workflowBusy||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
         const result=await stopWorkflow(stopOrigin);if(generation!==providerGeneration)return;
@@ -1568,7 +1572,8 @@ if (globalThis.chrome?.storage) {
     const autoRatings=mode==='auto'&&workflowStatus.purpose==='ratings_only';
     const entryHeld=active&&mode==='auto'&&workflowStatus.entryRecoveryPending===true;
     const autoNote=autoRatings?' · ratings only':autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
-    setText('workflowStatus',!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
+    const pending=startingMode||(!workflowBusy&&known&&workflowStatus.state==='starting'&&workflowStatus.mode);
+    setText('workflowStatus',pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
     const preview=workflowStatus.state==='stopped'&&!workflowStatus.stopPending;
@@ -1583,7 +1588,8 @@ if (globalThis.chrome?.storage) {
       :'Jev rates YES and NO for this Manual session. The earlier app order still needs verification before buying can resume.');
     const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic,workflowStatus.stopPending):'';
     if(diagnostic)setText('workflowHelp',diagnostic);
-    setText('workflowStart',recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
+    if(pending)setText('workflowHelp','Setup continues automatically. Stop cancels this start.');
+    setText('workflowStart',pending?'Starting…':recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
     if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||companionRetrying||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
     for(const id of [...LIMIT_INPUTS,'saveWorkflowLimits'])if(byId(id))byId(id).disabled=workflowBusy||active;
@@ -1645,17 +1651,19 @@ if (globalThis.chrome?.storage) {
     autoConfirmation=null;return startWorkflow(mode,persisted);
   }
   function observerFailure(reason){
-    if(reason==='observer_pair_unavailable')return 'The observer started. Waiting for matching fresh BTC event and price data. [observer_pair_unavailable]';
+    if(reason==='observer_pair_unavailable')return 'The observer started but timed out waiting for matching fresh BTC event and price data. [observer_pair_unavailable]';
+    if(reason==='observer_setup_timeout')return 'Observer setup timed out. [observer_setup_timeout]';
+    if(reason==='observer_document_unavailable')return 'A required page did not respond in time. [observer_document_unavailable]';
     if(reason==='observer_initialization_failed')return 'The observer stayed stopped. Setup failed. [observer_initialization_failed]';
-    const code=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed','observer_document_unavailable'].includes(reason)?reason:'observations_unavailable';
+    const code=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed'].includes(reason)?reason:'observations_unavailable';
     return `Public observer setup unconfirmed [${code}].`;
   }
   async function startWorkflow(mode,preferences,persistQuickStart=false){
     if(workflowBusy||workflowRecovering()||!stateLoaded)return;
     const generation=++workflowGeneration,providerToken=providerGeneration;
-    workflowBusy=true;privateUiGeneration++;renderWorkflow();
+    startingMode=mode;workflowBusy=true;privateUiGeneration++;renderWorkflow();
     observationError='';
-    setText('workflowControlResult','Checking the observer and current pages before starting Jev.');
+    setText('workflowControlResult','Waiting for the BTC event and price to update together. Jev will start after the checks pass.');
     try{
       const limits={...workflowLimits(preferences,mode),roundLimit:preferences.cycleLimit};
       const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
@@ -1705,9 +1713,10 @@ if (globalThis.chrome?.storage) {
         :autoRatings?'Auto started for ratings only. Auto orders are disarmed while the earlier app order is unverified.'
         :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
-    finally{if(generation===workflowGeneration){workflowBusy=false;render();}}
+    finally{if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}}
   }
   async function stopWorkflow(origin){
+    startingMode=null;
     lastBuyCheck=null;
     autoConfirmation=null;
     const previousUnconfirmed=workflowStopUnconfirmed,providerToken=providerGeneration;
