@@ -616,7 +616,7 @@
       keys.push('contractId');
     }
     if(fields===payoutFields&&Object.hasOwn(input,'reportedGrossCents')){
-      if(![0,100].includes(input.settlementPriceCents)||!Number.isSafeInteger(input.reportedGrossCents)
+      if(!Number.isSafeInteger(input.reportedGrossCents)
         ||Math.abs(input.reportedGrossCents)>999999999)return null;
       keys.push('reportedGrossCents');
     }
@@ -655,7 +655,9 @@
   }
   function mergePredictActivity(previous,input){
     const fields=['ledgerId','profileScope','observedAt','historicalFills'];
-    if(!activityShape(input,fields)&&!activityShape(input,[...fields,'historicalPayouts']))return null;
+    if(input&&Object.hasOwn(input,'historicalPayouts'))fields.push('historicalPayouts');
+    if(input&&Object.hasOwn(input,'cutoffQuarter'))fields.push('cutoffQuarter');
+    if(!activityShape(input,fields))return null;
     const {ledgerId,profileScope,observedAt,historicalFills,historicalPayouts=[]}=input;
     if(!activityId(ledgerId)||!activityId(profileScope)||!activityTime(observedAt)
       ||!Array.isArray(historicalFills)||!Array.isArray(historicalPayouts))return null;
@@ -663,6 +665,8 @@
       ||previous.schema!==activitySchema||previous.ledgerId!==ledgerId||previous.profileScope!==profileScope
       ||![previous.fills,previous.payouts,previous.conflicts].every(Array.isArray)))return null;
     const cutoff=observedAt-activityRange,conflicts=new Map();
+    if(Object.hasOwn(input,'cutoffQuarter')&&(!activityTime(input.cutoffQuarter)
+      ||input.cutoffQuarter!==Math.floor(cutoff/900000)*900000))return null;
     const hold=(start,kind)=>{
       if(conflicts.get(start)!=='fill')conflicts.set(start,kind);
     };
@@ -672,36 +676,51 @@
       if(conflict.start+900000>cutoff)hold(conflict.start,conflict.kind);
     }
     const rows=[],payouts=new Map(),startOf=row=>Date.parse(row.marketWindow.start);
-    let partialQuarter=null;
-    for(const entry of [...(previous?.fills??[]),...historicalFills]){
-      const row=activityRow(entry,fillFields,observedAt);
-      if(!row)return null;
-      if(row.filledAt>=cutoff)rows.push(row);
-      else if(startOf(row)+900000>cutoff)partialQuarter=startOf(row);
+    let partialQuarter=input.cutoffQuarter??null;
+    // Separate scans can rediscover a card. Two cards in one scan need distinct evidence.
+    const minuteKey=row=>[row.sourceUrl,row.action,row.side,Math.floor(row.filledAt/60000)].join('|');
+    const overlaps=(a,b)=>a.filledAt===b.filledAt||a.filledAt%60000===0||b.filledAt%60000===0;
+    for(const scan of [previous?.fills??[],historicalFills]){
+      const seen=new Map();
+      for(const entry of scan){
+        const row=activityRow(entry,fillFields,observedAt);
+        if(!row)return null;
+        if(row.filledAt<cutoff){
+          if(startOf(row)+900000>cutoff)partialQuarter=startOf(row);
+          continue;
+        }
+        const key=minuteKey(row),slot=seen.get(key)??[];
+        if(slot.some(prior=>(!row.brokerOrderId||!prior.brokerOrderId)&&overlaps(row,prior)))hold(startOf(row),'fill');
+        slot.push(row);seen.set(key,slot);rows.push(row);
+      }
     }
     // Aging out one entry must not turn a multi-trade quarter into a unique match.
     if(partialQuarter!==null&&rows.some(row=>startOf(row)===partialQuarter))hold(partialQuarter,'payout');
-    for(const entry of [...(previous?.payouts??[]),...historicalPayouts]){
-      const row=activityRow(entry,payoutFields,observedAt);
-      if(!row)return null;
-      const start=startOf(row);
-      if(start+900000<=cutoff)continue;
-      // The per-contract settlement already incorporates the side. Older cards show the BTC price.
-      const won=row.settlementPriceCents<=100?row.settlementPriceCents===100
-        :(row.settlementPriceCents>=row.targetCents)===(row.side==='YES');
-      const prior=payouts.get(start);
-      if(row.payoutCents!==(won?100*row.quantity:0)||prior&&stable(prior)!==stable(row))hold(start,'payout');
-      else payouts.set(start,row);
+    for(const scan of [previous?.payouts??[],historicalPayouts]){
+      const seen=new Set();
+      for(const entry of scan){
+        const row=activityRow(entry,payoutFields,observedAt);
+        if(!row)return null;
+        const start=startOf(row);
+        if(start+900000<=cutoff)continue;
+        // The per-contract settlement already incorporates the side. Older cards show the BTC price.
+        const won=row.settlementPriceCents<=100?row.settlementPriceCents===100
+          :(row.settlementPriceCents>=row.targetCents)===(row.side==='YES');
+        const prior=payouts.get(start);
+        if(seen.has(start)||row.payoutCents!==(won?100*row.quantity:0)||prior&&stable(prior)!==stable(row))hold(start,'payout');
+        else payouts.set(start,row);
+        seen.add(start);
+      }
     }
     // Some cards show only the fill minute. Match a later ID-bearing row before counting an anonymous copy.
     const byId=new Map(),minutes=new Map(),fills=[];
     const byTime=(a,b)=>a.filledAt-b.filledAt||stable(a).localeCompare(stable(b));
     rows.sort((a,b)=>Number(!a.brokerOrderId)-Number(!b.brokerOrderId)||b.filledAt%60000-a.filledAt%60000||byTime(a,b));
     for(const row of rows){
-      const {brokerOrderId:id,sourceUrl,action,side,filledAt}=row;
-      const key=[sourceUrl,action,side,Math.floor(filledAt/60000)].join('|');
+      const {brokerOrderId:id,action,filledAt}=row;
+      const key=minuteKey(row);
       const slot=minutes.get(key)??[];
-      const matches=id?[]:slot.filter(other=>other.filledAt===filledAt||filledAt%60000===0||other.filledAt%60000===0);
+      const matches=id?[]:slot.filter(other=>overlaps(row,other));
       const prior=id?byId.get(id):matches[0];
       if(!prior){
         fills.push(row);

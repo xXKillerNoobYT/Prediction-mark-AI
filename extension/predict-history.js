@@ -229,15 +229,15 @@
     const marketWindow=settlementWindow(window,settledAt);
     if(!marketWindow)return null;
     const record={...source,marketWindow,side,targetCents:target,quantity,settledAt,settlementPriceCents,payoutCents};
-    if(settlementPriceCents===0||settlementPriceCents===100){
-      const amount=dollars(reported);
-      if(amount===null||settlementPriceCents*quantity!==payoutCents)return null;
-      record.reportedGrossCents=loss&&amount?-amount:amount;
-    }else{
-      const won=(settlementPriceCents>=target)===(side==='YES');
-      if(settlementPriceCents<=100||payoutCents!==(won?quantity*100:0)
-        ||dollars(reported.replace(/^[+\u2212-]/,''))===null)return null;
-    }
+    const instrument=settlementPriceCents>100;
+    if(!instrument&&settlementPriceCents!==0&&settlementPriceCents!==100)return null;
+    const won=instrument?(settlementPriceCents>=target)===(side==='YES'):settlementPriceCents===100;
+    // Earlier cards can show a signed loss under the generic profit label.
+    const negative=loss||instrument&&/^[\u2212-]/.test(reported);
+    const amount=dollars(instrument?reported.replace(/^[+\u2212-]/,''):reported);
+    if(!amount||amount>100*quantity||negative===won||loss&&reported.startsWith('+')
+      ||payoutCents!==(won?quantity*100:0))return null;
+    if(!instrument||source.contractId)record.reportedGrossCents=negative?-amount:amount;
     return record;
   }
   function historicalCard(button,header,observedAt){
@@ -261,10 +261,19 @@
     const record=historicalTerms(terms,text,href,observedAt);
     return record&&observedAt-(record.filledAt??record.settledAt)<=14*86400000?record:null;
   }
+  const regulatoryFooter=[
+    'Futures, options on futures, and cleared swaps trading is offered through Robinhood Derivatives, LLC, a registered futures commission merchant with the',
+    'CFTC','and','NFA','Member.','View Event'
+  ];
   function historicalTerms(header,body,href,observedAt){
     const source=historicalSource(href,header.action);
     if(!source)return null;
     const lines=body.split('\n').map(compact).filter(Boolean);
+    const footer=lines.findIndex(line=>line.startsWith('Futures, options'));
+    if(footer>=0){
+      if(lines.length!==footer+regulatoryFooter.length||!regulatoryFooter.every((line,i)=>lines[footer+i]===line))return null;
+      lines.length=footer;
+    }
     if(lines.some(line=>/^\$[\d.,]+ or above (?:Limit (?:Buy|Sell)|Payout)\b/.test(line)))return null;
     const fields=new Map();
     for(let i=0;i<lines.length;i++){
@@ -317,8 +326,9 @@
     const cards=[];
     for(const button of document.querySelectorAll('main button[aria-expanded]')){
       if(!visible(button))continue;
-      const header=historicalHeader(button.innerText);
-      if(header)cards.push({button,header});
+      const text=compact(button.innerText),header=historicalHeader(text);
+      if(header||/^\$[\d.,]+ or above (?:Limit (?:Buy|Sell)|Payout)\b/.test(text)
+        &&!/\b(?:cancelled|canceled|transfer)\b/i.test(text))cards.push({button,header});
     }
     return cards;
   }
@@ -328,7 +338,7 @@
     for(const card of cards){
       const {button,header}=card;
       if(button.getAttribute('aria-expanded')!=='true')continue;
-      const record=historicalCard(button,header,observedAt);
+      const record=header?historicalCard(button,header,observedAt):null;
       if(!record){
         const text=button.parentElement?.innerText??'';
         for(const match of text.matchAll(/^Order (?:ID|number)\s*\n\s*([A-Za-z0-9_:-]{1,120})\s*$/gm))ambiguous.add(match[1]);
@@ -350,15 +360,18 @@
       if(requested.has(card))found.get(key).count++;
     }
     const historicalFills=[],historicalPayouts=[];
-    let unverified=selected.length,reachedCutoff=false;
+    const cutoff=observedAt-14*86400000;
+    let unverified=selected.length,reachedCutoff=false,cutoffQuarter;
     for(const [key,{record,settlement,count}] of found){
       if(!count||ambiguous.has(key)||settlementPrices.get(settlement)===null)continue;
       unverified-=count;
-      if(observedAt-(record.filledAt??record.settledAt)>14*86400000)reachedCutoff=true;
-      else if(settlement)historicalPayouts.push(record);
+      if((record.filledAt??record.settledAt)<cutoff){
+        reachedCutoff=true;
+        if(!settlement&&Date.parse(record.marketWindow.end)>cutoff)cutoffQuarter=Date.parse(record.marketWindow.start);
+      }else if(settlement)historicalPayouts.push(record);
       else historicalFills.push(record);
     }
-    return {historicalFills,historicalPayouts,unverified,reachedCutoff};
+    return {historicalFills,historicalPayouts,unverified,reachedCutoff,...(cutoffQuarter===undefined?{}:{cutoffQuarter})};
   }
   function readHistoricalFills(document,url,observedAt){
     if(!isHistoryUrl(url)||!Number.isSafeInteger(observedAt)||observedAt<1)return [];
@@ -414,6 +427,33 @@
   function corroborate(document,url,hints){
     return hints?.length<=256?compare(document,url,hints).matches.length:0;
   }
+  function disclosureLinks(button,expanded){
+    const row=button.parentElement;
+    if(!row.querySelector('a'))return true;
+    // The site retains a collapsed zero-height sibling after the first read.
+    // Only the original heading button is ever clicked, never a nested link.
+    if(button.querySelector('a')||row.querySelector('a:not([href]), a[onclick], a[download]'))return false;
+    const links=[...row.querySelectorAll('a[href]')];
+    if(!links.length||links.length>3)return false;
+    const details=button.nextElementSibling;
+    if(!expanded&&(!details||details.getBoundingClientRect().height!==0
+      ||getComputedStyle(details).overflowY!=='hidden'||!links.every(link=>details.contains(link))))return false;
+    let views=0;
+    for(const link of links){
+      const href=link.getAttribute('href');
+      if(readText(link)==='View Event'){
+        if(!eventUrl(href)||++views>1)return false;
+      }else{
+        try{
+          const url=new URL(href);
+          if(url.protocol!=='https:'||url.username||url.password||url.port
+            ||!(/^(?:www\.)?cftc\.gov$/.test(url.hostname)&&readText(link)==='CFTC'
+            ||/^(?:www\.)?nfa\.futures\.org$/.test(url.hostname)&&readText(link)==='NFA'))return false;
+        }catch{return false;}
+      }
+    }
+    return views===1;
+  }
   function disclosureOnly(button,expanded=false){
     const name=compact(button.innerText);
     return button.tagName==='BUTTON'&&button.isConnected&&!button.disabled&&!button.form
@@ -422,8 +462,8 @@
       &&['aria-label','title'].every(attr=>!button.getAttribute(attr)||compact(button.getAttribute(attr))===name)
       &&!button.closest('a, form, [href], [form], [formaction], [onclick], [command], [popovertarget], [role="link"], [aria-disabled="true"], [aria-hidden="true"], [aria-haspopup], [aria-labelledby], [inert]')
       &&button.parentElement.querySelectorAll('button').length===1
-      &&!button.parentElement.querySelector('input, select, textarea, summary, [role="button"]:not(button), [role="link"], [contenteditable]')
-      &&(expanded||!button.parentElement.querySelector('a'));
+      &&!button.parentElement.querySelector('input, select, textarea, summary, [role="button"]:not(button), [role="link"]:not(a), [contenteditable]')
+      &&disclosureLinks(button,expanded);
   }
   const api={isHistoryUrl,readRows,readHistoricalFills,parseHistoricalEvidence,confirmationHints,corroborate};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;
@@ -514,7 +554,7 @@
       const permitted=()=>page===origin+historyPath+'?type=eventContracts'&&document.readyState==='complete'
         &&untouched()&&focus===document.activeElement;
       if(!expand)read();
-      else if(button&&permitted()){
+      else if(button&&selected[0].header&&permitted()){
         if(button.getAttribute('aria-expanded')==='true')read();
         else if(!opened.has(button)&&disclosureOnly(button)&&compact(button.parentElement.innerText)===compact(button.innerText))
           await disclose(button,read);
@@ -525,7 +565,7 @@
         hasMore=pageBoundary();
         if(expand&&button&&cursor+1<cards.length)pagination='rendered';
         else if(hasMore===false)pagination='exhausted';
-        else if(expand&&button&&hasMore===null&&!opened.has(button)
+        else if(expand&&button&&selected[0].header&&hasMore===null&&!opened.has(button)
           &&button.getAttribute('aria-expanded')==='false'&&disclosureOnly(button)
           &&!document.querySelectorAll('main button[aria-expanded="true"]').length){
           pagination=await appendHistory(cards,permitted);
@@ -535,7 +575,7 @@
       if(pagination==='blocked')result=null;
       const {historicalFills=[],historicalPayouts=[],unverified=selected.length,reachedCutoff=false}=result??{};
       const historyPage={nextCursor:['rendered','advanced'].includes(pagination)?cursor+1:null,hasMore,pagination,
-        unverified,reachedCutoff,complete:false};
+        unverified,reachedCutoff,complete:false,...(result?.cutoffQuarter!==undefined?{cutoffQuarter:result.cutoffQuarter}:{})};
       await chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId,rows:[],observedAt,historicalFills,historicalPayouts,historyPage});
     }
     async function collect(message,sender){

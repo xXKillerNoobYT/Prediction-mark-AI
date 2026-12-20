@@ -2377,7 +2377,7 @@ async function scanPredictActivity(){
       &&!tab.discarded&&!tab.frozen&&!tab.pendingUrl;
   }
   const fills=[],payouts=[];
-  let documentId=null,unverified=0,reachedCutoff=false,checkedAt;
+  let documentId=null,unverified=0,reachedCutoff=false,checkedAt,cutoffQuarter;
   // Always start at the newest item after a document replacement. Bound the
   // scan and publish partial coverage explicitly when older rows do not load.
   for(let cursor=0;cursor<512;cursor++){
@@ -2405,6 +2405,11 @@ async function scanPredictActivity(){
       ||!p.reachedCutoff&&!p.unverified&&!historicalFills.length&&!historicalPayouts.length
         &&['rendered','advanced'].includes(p.pagination)
       ||p.nextCursor!==(['advanced','rendered'].includes(p.pagination)?cursor+1:null))return fail;
+    if(p.cutoffQuarter!==undefined){
+      const cutoff=result.observedAt-14*86400000;
+      if(!p.reachedCutoff||p.cutoffQuarter!==Math.floor(cutoff/900000)*900000)return fail;
+      cutoffQuarter=p.cutoffQuarter;
+    }
     fills.push(...historicalFills);payouts.push(...historicalPayouts);
     unverified+=p.unverified;
     checkedAt=result.observedAt;
@@ -2412,7 +2417,8 @@ async function scanPredictActivity(){
     if(reachedCutoff||p.nextCursor===null)break;
   }
   const activity=OwnExecution.mergePredictActivity(saved[activityKey]?.activity,{ledgerId:owner.ledgerId,
-    profileScope:owner.profileScope,observedAt:checkedAt,historicalFills:fills,historicalPayouts:payouts});
+    profileScope:owner.profileScope,observedAt:checkedAt,historicalFills:fills,historicalPayouts:payouts,
+    ...(cutoffQuarter===undefined?{}:{cutoffQuarter})});
   if(!activity||!await safe())return fail;
   const next={activity,checkedAt,reachedCutoff,unverified};
   try{

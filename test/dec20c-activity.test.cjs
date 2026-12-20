@@ -78,11 +78,58 @@ test('per-contract amounts must reconcile and never use the legacy underlying pr
   }
   for(const price of [1,50,99])assert.equal(merge(null,packet([buy()],[payout(0,'YES',price,0)])),null);
   for(const value of [null,'61',61.25,Infinity])assert.equal(merge(null,packet([],[{...payout(0,'YES',100,100),reportedGrossCents:value}])),null);
-  assert.equal(merge(null,packet([],[{...payout(),reportedGrossCents:61}])),null);
+  assert.equal(merge(null,packet([],[{...payout(),reportedGrossCents:'61'}])),null);
+});
+
+test('an underlying-price settlement also verifies the reported gross against the matched entry',()=>{
+  for(const side of ['YES','NO']){
+    const win=side==='YES';
+    const fill={...buy(0,side),contractId,priceCents:39.55,feeCents:1.45};
+    const paid={...payout(0,side,1234510,win?100:0),contractId,reportedGrossCents:win?60:-40};
+    const saved=merge(null,packet([fill],[paid]));
+    assert.equal(summary(saved,now).netCents,win?59:-41);
+    assert.deepEqual(merge(saved,packet([fill],[paid])),saved);
+    for(const reportedGrossCents of [win?59:-41,-paid.reportedGrossCents]){
+      const bad=merge(null,packet([fill],[{...paid,reportedGrossCents}]));
+      assert.equal(summary(bad,now).conflicts,1);
+      assert.equal(summary(bad,now).netCents,null);
+      assert.equal(summary(merge(bad,packet([fill],[paid])),now).actualRate,null);
+    }
+  }
+});
+
+test('identical anonymous cards in one scan persist as ambiguity, unlike rescans of a single card',()=>{
+  for(const [fills,payouts] of [
+    [[buy(),buy()],[payout()]],[[buy()],[payout(),payout()]],[[buy(),sale(),sale()],[]],
+    [[buy(),buy(),sale()],[]],[[buy(),{...buy(),brokerOrderId:'known'}],[payout()]],
+  ]){
+    const single=packet(fills.filter((f,i)=>fills.findIndex(other=>other.action===f.action)===i),payouts.slice(0,1));
+    const good=merge(null,single);
+    assert.deepEqual(merge(good,single),good);
+    assert.equal(summary(good,now).netCents,payouts.length?59:-4);
+    for(const prior of [null,good]){
+      const conflict=merge(prior,packet(fills,payouts));
+      const result=summary(conflict,now);
+      assert.equal(result.conflicts,1);assert.equal(result.ambiguous,1);
+      assert.equal(result.netCents,null);assert.equal(result.actualRate,null);
+      assert.equal(result.pairedSells+result.pairedPayouts,0);
+      assert.deepEqual(merge(conflict,single),conflict);
+    }
+  }
+});
+
+test('duplicate evidence affects only its own quarter and a shared explicit order ID still deduplicates',()=>{
+  const identified={...buy(1),brokerOrderId:'verified'};
+  const batch=packet([buy(),buy(),identified,{...identified},buy(2)],[payout(),payout(1),payout(2),payout(2)]);
+  const saved=merge(null,batch),result=summary(saved,now);
+  assert.equal(result.conflicts,2);assert.equal(result.ambiguous,2);
+  assert.equal(result.wins,1);assert.equal(result.netCents,59);
+  assert.deepEqual(merge(saved,batch),saved);
+  assert.deepEqual(merge(null,packet(batch.historicalFills.toReversed(),batch.historicalPayouts.toReversed())),saved);
 });
 
 test('overlapping account history is repeatable, independent of order and detached from execution',()=>{
-  const batch=packet([buy(),buy(1,'NO'),buy(2,'NO'),sale(3),sale(3)],[payout(),payout(1,'NO',1234510,0),payout(2,'NO',1234509),payout()]);
+  const batch=packet([buy(),buy(1,'NO'),buy(2,'NO'),sale(3)],[payout(),payout(1,'NO',1234510,0),payout(2,'NO',1234509)]);
   const original=structuredClone(batch),saved=merge(null,batch);
   assert.deepEqual(saved,{schema:'predict-activity/v1',...scope,fills:batch.historicalFills.slice(0,4),
     payouts:batch.historicalPayouts.slice(0,3),conflicts:[]});
@@ -100,12 +147,12 @@ test('adding an ID, finer time or settlement to the same fill never creates anot
   const linked={...buy(),brokerOrderId:'example',filledAt:base+83000,status:'SETTLED',netPayoutCents:100};
   const updated=merge(initial,packet([linked]));
   assert.deepEqual(updated.fills,[linked]);
-  assert.deepEqual(merge(updated,packet([buy(),{...linked,status:'FILLED',netPayoutCents:null}])),updated);
+  assert.deepEqual(merge(merge(updated,packet([buy()])),packet([{...linked,status:'FILLED',netPayoutCents:null}])),updated);
   assert.deepEqual(summary(updated,now),{...empty,buys:1,pending:1,oldestAt:linked.filledAt});
   assert.equal(summary(merge(updated,packet([],[payout()])),now).wins,1);
   assert.equal(initial.fills[0].brokerOrderId,null);
   const minuteId={...buy(),brokerOrderId:'example'};
-  assert.deepEqual(merge(null,packet([minuteId,{...linked,brokerOrderId:null}])).fills,[linked]);
+  assert.deepEqual(merge(merge(null,packet([minuteId])),packet([{...linked,brokerOrderId:null}])).fills,[linked]);
 });
 
 test('separate fills survive, but sales, multiple entries and mismatched quantities do not imply outcomes',()=>{
@@ -148,7 +195,7 @@ test('the 14-day cutoff includes its exact millisecond and ages out without anot
 
 test('only a later matching sale realizes a close, with fees already included and no effect on win rate',()=>{
   const closing=sale();
-  const closed=merge(null,packet([closing,buy(),closing]));
+  const closed=merge(merge(null,packet([closing,buy()])),packet([closing]));
   assert.deepEqual(summary(closed,now),{...empty,buys:1,sells:1,pairedSells:1,netCents:-4,oldestAt:buy().filledAt});
   const profitable={...sale(1),priceCents:60,creditCents:58};
   const more=merge(closed,packet([buy(1),profitable,buy(2),buy(3)],[payout(2),payout(3,'YES',1234509,0)]));
@@ -177,7 +224,7 @@ test('multiple contracts count once using the exact debit and matching credited 
   const fill={...buy(),filledAt:base+83000,quantity:3,filledQuantity:3,debitCents:122,feeCents:5};
   const close={...sale(),filledAt:base+86000,quantity:3,filledQuantity:3,priceCents:43,creditCents:124,feeCents:5};
   const paid={...payout(),quantity:3,payoutCents:300};
-  const result=summary(merge(null,packet([close,fill,fill])),now);
+  const result=summary(merge(merge(null,packet([close,fill])),packet([fill])),now);
   assert.deepEqual(result,{...empty,buys:1,sells:1,pairedSells:1,oldestAt:fill.filledAt,netCents:2});
   assert.deepEqual(summary(merge(null,packet([fill],[paid])),now),
     {...empty,buys:1,wins:1,actualRate:1,pairedPayouts:1,oldestAt:fill.filledAt,netCents:178});
@@ -188,6 +235,22 @@ test('an expiring second buy cannot turn an uncertain sale into a uniquely match
   const later=merge(first,packet([],[],old.filledAt+days14+1));
   assert.equal(later.fills.length,2);
   assert.equal(summary(later,old.filledAt+days14+1).pairedSells,0);
+});
+
+test('the reader can flag an otherwise invisible entry in the quarter straddling the 14-day boundary',()=>{
+  const observedAt=base+days14+30000;
+  for(const [fills,payouts] of [[[buy(),sale()],[]],[[buy()],[payout()]]]){
+    const input=packet([...fills,buy(1)],[...payouts,payout(1)],observedAt);
+    const without=summary(merge(null,input),observedAt);
+    assert.equal(without.pairedPayouts+without.pairedSells,2);
+    const saved=merge(null,{...input,cutoffQuarter:base});
+    const result=summary(saved,observedAt);
+    assert.equal(result.ambiguous,1);assert.equal(result.pairedSells,0);
+    assert.equal(result.pairedPayouts,1);assert.equal(result.netCents,59);
+    assert.deepEqual(merge(saved,input),saved);
+    for(const cutoffQuarter of [null,undefined,String(base),base-1,base+1,base-quarter,base+quarter])
+      assert.equal(merge(null,{...input,cutoffQuarter}),null);
+  }
 });
 
 test('invalid fields, malformed saved data, impossible timestamps and another account fail closed',()=>{

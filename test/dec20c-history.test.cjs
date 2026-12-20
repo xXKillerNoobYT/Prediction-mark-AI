@@ -361,10 +361,10 @@ const lossTitle=payoutTitle.replace('Yes','No').replace('+$1.00','+$0.00');
 test('canonical event links bind contract and source to order or payout in text and the bridge',async()=>{
   assert.deepEqual(parseText(header,details,orderLink),{...expected,contractId});
   const full='https://robinhood.com'+payoutLink;
-  assert.deepEqual(parseText(payoutTitle,payoutDetails,full),{...payout,contractId});
+  assert.deepEqual(parseText(payoutTitle,payoutDetails,full),{...payout,contractId,reportedGrossCents:59});
   const result=await bridge([card({href:orderLink}),card({title:payoutTitle,body:payoutDetails,href:full})]).request();
   assert.deepEqual(result.historicalFills,[{...expected,contractId}]);
-  assert.deepEqual(result.historicalPayouts,[{...payout,contractId}]);
+  assert.deepEqual(result.historicalPayouts,[{...payout,contractId,reportedGrossCents:59}]);
   for(const href of [payoutLink,orderLink+'&x=1',orderLink+'#',orderLink.replace('source','Source'),
     orderLink.replace('&contract','&source=event_contract_order&contract'),orderLink.replace('1234','x1234'),
     orderLink.replace(contractId,'bad'),orderLink.replace('?source=event_contract_order&contract='+contractId,
@@ -402,4 +402,65 @@ test('fractional prices and fees reconcile only at exact hundredths of cents in 
   for(const bad of [body.replace('$0.3955','$0.3956'),body.replace('$0.0145','$0.0144'),body.replace('$0.0145','$0.01450'),
     body.replace('$0.41','$0.4100'),body.replace('$0.3955','39.55¢'),body.replace('$0.0145','1.45¢')])
     assert.equal(parseText(title,bad,orderLink),null);
+});
+test('underlying settlement prices must agree with the sign and bounds of realized gross',()=>{
+  const legacyLoss=payoutDetails.replace('Realized profit\n$0.59','Realized loss\n$0.41');
+  for(const href of [payoutLink,'/events/synthetic']){
+    assert.equal(parseText(payoutTitle,legacyLoss,href),null);
+    assert.equal(parseText(lossTitle,payoutDetails,href),null);
+    for(const invalid of ['-$0.59','$1.01','$0.00'])
+      assert.equal(parseText(payoutTitle,payoutDetails.replace('$0.59',invalid),href),null);
+    assert.equal(parseText(lossTitle,legacyLoss.replace('$0.41','$1.01'),href),null);
+    assert.equal(parseText(lossTitle,legacyLoss.replace('$0.41','+$0.41'),href),null);
+    assert.equal(parseText(payoutTitle,paid.replace('Realized profit','Realized loss'),href),null);
+    assert.equal(parseText(lossTitle,lost.replace('Realized loss','Realized profit'),href),null);
+  }
+  const loss={...payout,side:'NO',payoutCents:0};
+  assert.deepEqual(parseText(lossTitle,legacyLoss,payoutLink),{...loss,contractId,reportedGrossCents:-41});
+  assert.deepEqual(parseText(lossTitle,legacyLoss,'/events/synthetic'),loss);
+});
+test('malformed trades remain unverified and never open, while cancellations and transfers stay excluded',async()=>{
+  const malformed=card({expanded:false,title:header.replace('1 contract','2 contracts')});
+  const cancelled=card({expanded:false,title:'$12,345.1 or above Limit Buy\nNo · 17h\nCanceled'});
+  const transfer=card({expanded:false,title:'Transfer to account\n17h\n+$1.00'});
+  const f=bridge([cancelled,transfer,malformed,card()]);
+  const passive=await f.request();
+  assert.deepEqual(passive.historicalFills,[expected]);
+  assert.equal(passive.historyPage.unverified,1);
+  const first=await f.request(automatic);
+  assert.equal(first.historyPage.unverified,1);
+  assert.equal(first.historyPage.nextCursor,1);
+  assert.deepEqual(first.historicalFills,[]);
+  assert.equal(malformed.clicks+cancelled.clicks+transfer.clicks,0);
+  assert.deepEqual((await f.request({...automatic,historyCursor:1})).historicalFills,[expected]);
+});
+test('the split regulatory footer is recognized only as an exact trailing sequence',async()=>{
+  const footer=['Futures, options on futures, and cleared swaps trading is offered through Robinhood Derivatives, LLC, a registered futures commission merchant with the ',
+    'CFTC',' and ','NFA',' Member.','View Event'].join('\n');
+  const body=paid.replace('Futures and event contracts disclosure\nView Event',footer);
+  const win={...payout,contractId,settlementPriceCents:100,reportedGrossCents:59};
+  assert.deepEqual(parseText(payoutTitle,body,payoutLink),win);
+  assert.deepEqual(parseText(header,details.replace('View Event',footer),orderLink),{...expected,contractId});
+  const result=await bridge([card({title:payoutTitle,body,href:payoutLink})]).request();
+  assert.deepEqual(result.historicalPayouts,[win]);
+  for(const change of [footer.replace('CFTC','NFA'),footer.replace(' and ',' or '),footer.replace('Member.','Member'),
+    footer.replace(' Member.\n',''),footer.replace('View Event','Quantity\n2\nView Event'),footer+'\nOther\nDetails']){
+    assert.equal(parseText(payoutTitle,body.replace(footer,change),payoutLink),null);
+    assert.equal(parseText(header,details.replace('View Event',change),orderLink),null);
+  }
+});
+test('an older fill in the cutoff quarter reports its exact start without retaining the fill',async()=>{
+  const now=expected.filledAt+14*86400000+1;
+  const older=await bridge([card()],[],now).request(automatic);
+  assert.deepEqual(older.historicalFills,[]);
+  assert.equal(older.historyPage.cutoffQuarter,Date.parse('2026-12-09T01:00:00Z'));
+  assert.equal(older.historyPage.reachedCutoff,true);
+  assert.equal(older.historyPage.unverified,0);
+  const earlier=await bridge([card()],[],Date.parse('2026-12-23T01:15Z')).request();
+  assert.equal(Object.hasOwn(earlier.historyPage,'cutoffQuarter'),false);
+  const exact=await bridge([card()],[],now-1).request();
+  assert.deepEqual(exact.historicalFills,[expected]);
+  assert.equal(Object.hasOwn(exact.historyPage,'cutoffQuarter'),false);
+  const oldPayout=await bridge([payoutCard()],[],payout.settledAt+14*86400000+1).request();
+  assert.equal(Object.hasOwn(oldPayout.historyPage,'cutoffQuarter'),false);
 });
