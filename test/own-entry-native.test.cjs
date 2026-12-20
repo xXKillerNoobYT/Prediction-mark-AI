@@ -13,6 +13,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,sideClicks=0,reviewClicks=0,clicks=0,infoClicks=0,editClicks=0,controller;
       Date.now=()=>tick;
       const label=side=>side==='YES'?'Yes':'No',initial=switchSide?(side==='YES'?'NO':'YES'):side,form=document.querySelector('form');
+      const hydrating=ack?.startsWith('hydrate-');
       let selected=initial,doneClicks=0,receiptPanel;
       const entryControl=s=>role?`<div role="button" tabindex="0" aria-disabled="false" data-side="${s}"><span>Buy ${label(s)}</span></div>`
         :`<button type="button" data-side="${s}">Buy ${label(s)}</button>`;
@@ -157,6 +158,31 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             if(condition==='DONE_ALERT_ID')result.insertAdjacentHTML('beforeend','<span role="alert">Check your order</span>');
             if(condition==='DONE_QUANTITY_ID')result.insertAdjacentHTML('beforeend','<p>Enter a quantity greater than 0.</p>');
             result.append(done);
+            if(hydrating){
+              if(ack==='hydrate-initial')done.type='submit';
+              if(ack==='hydrate-invisible')done.hidden=true;
+              if(ack==='hydrate-child')done.innerHTML='<span>Done</span>';
+              setTimeout(()=>{
+                if(ack==='hydrate-initial')done.type='button';
+                if(ack==='hydrate-invisible')done.hidden=false;
+                if(ack==='hydrate-submit'){done.type='submit';setTimeout(()=>{done.type='button';},10);}
+                if(ack==='hydrate-attribute')done.setAttribute('data-action','other');
+                if(ack==='hydrate-hidden'){done.hidden=true;done.hidden=false;}
+                if(ack==='hydrate-ancestor'){result.inert=true;result.inert=false;}
+                if(ack==='hydrate-child'){done.firstChild.setAttribute('aria-hidden','true');done.firstChild.removeAttribute('aria-hidden');}
+                if(ack==='hydrate-label'){done.firstChild.data='Other';done.firstChild.data='Done';}
+                if(ack==='hydrate-reinsert'){done.remove();result.append(done);}
+                if(ack==='hydrate-swap'){
+                  const clone=done.cloneNode(true);done.replaceWith(clone);clone.replaceWith(done);
+                }
+                if(ack==='hydrate-reference'||ack==='hydrate-reference-changed'){
+                  if(ack==='hydrate-reference-changed')done.dataset.action='other';
+                  result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Order ID</dt><dd>m8-owned-result</dd>');
+                  setTimeout(()=>result.querySelector('dl').insertAdjacentHTML('beforeend','<dt>Updated at</dt><dd>'
+                    +new Date(tick).toISOString()+'</dd><dt>Commission and fees</dt><dd>$0.02</dd>'),90);
+                }
+              },80);
+            }
             if(condition==='DONE_INTERFERENCE')body.dispatchEvent(new MouseEvent('click',{bubbles:true}));
             if(condition.startsWith('DONE_HYDRATE')){
               body.replaceWith(result);
@@ -226,7 +252,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       if(condition==='STOP_BEFORE')controller.pause('user_pause');
       book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...book.currentRound.ownOrders,submissionPendingQuantity:1}}};
       const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:2,attemptId:'m8-attempt',submitRequestId:'m8-submit',binding:{...before.binding,generation:8},
-        expiresAt:base+(condition.startsWith('DONE_HYDRATE')?1500:100),issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
+        expiresAt:base+(hydrating?2000:condition.startsWith('DONE_HYDRATE')?1500:100),issuedAt:base,reviewId:review.id,reviewFingerprint:review.fingerprint,action:'BUY',side,quantity:1,limitCents:29,feesCents:2};
       const submitted=await controller.submit(review.id,1,permit,8);await controller.submit(review.id,1,permit,8);
       if(ack){
         const {completion,receipt}=submitted.nativeOutcome,done=receiptPanel.querySelector('button');
@@ -242,10 +268,12 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
         if(ack==='interference')receiptPanel.dispatchEvent(new MouseEvent('click',{bubbles:true}));
         if(ack==='duplicate')document.body.append(receiptPanel.cloneNode(true));
         if(ack==='manual')done.click();
-        if(submitted.nativeOutcome.donePending!==true)throw Error('no dismissal expected by worker');
+        if(hydrating)await new Promise(resolve=>setTimeout(resolve,55));
+        const pending=submitted.nativeOutcome.donePending===true;
+        if(!hydrating&&!pending)throw Error('no dismissal expected by worker');
         const confirmed=await adapter.dismissCompletion(proof,()=>ack!=='stopped');
         const replayed=await adapter.dismissCompletion(proof,()=>true);
-        return {clicks,beforeAck,doneClicks,confirmed,replayed,completion,receipt,visible:form.textContent.includes('order is complete')};
+        return {clicks,beforeAck,doneClicks,confirmed,replayed,completion,receipt,pending,visible:form.textContent.includes('order is complete')};
       }
       if(['DONE_ID','DONE_PAYOUT_ID','DONE_HYDRATE'].includes(condition)){
         const lastReceipt=submitted.nativeOutcome.receipt,target={...before.binding,...lastReceipt,lastReceipt};
@@ -786,6 +814,22 @@ test('a persisted completion dismisses only the original Done once and verifies 
       assert.equal(r.doneClicks,['manual','stuck','replaced','reemerge'].includes(ack)?1:0,ack);
       assert.equal(r.confirmed,false,ack);assert.equal(r.replayed,false,ack);
       assert.equal(r.visible,ack!=='manual',ack);
+    }
+  }finally{await browser.close();}
+});
+
+test('Done must remain unchanged throughout confirmation hydration while separate receipt fields may arrive late',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    for(const mode of ['initial','invisible','submit','attribute','hidden','ancestor','child','label','reinsert','swap',
+      'reference-changed','reference','unchanged']){
+      const ack='hydrate-'+mode,allowed=['reference','unchanged'].includes(mode);
+      const r=await m8Scenario(browser,{side:'NO',condition:'DONE_PAYOUT',ack});
+      assert.equal(r.clicks,1,ack);assert.equal(r.beforeAck,0,ack);assert.equal(r.doneClicks,allowed?1:0,ack);
+      assert.equal(r.pending,allowed,ack);assert.equal(r.confirmed,allowed,ack);assert.equal(r.replayed,false,ack);
+      assert.equal(r.visible,!allowed,ack);
+      if(mode.startsWith('reference'))assert.equal(r.receipt?.status,'FILLED',ack);
+      else assert.equal(r.completion?.priceCents,28,ack);
     }
   }finally{await browser.close();}
 });

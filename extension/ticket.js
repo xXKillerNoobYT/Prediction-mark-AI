@@ -797,7 +797,7 @@
       if([...form.querySelectorAll('*')].some(node=>completionHeading.test(normalized(node.textContent))))return null;
       const previousControls=new WeakSet(document.querySelectorAll('button, [role="button"]'));
       let clickedAt=null,submitted=false,conflict=false,changed=false,removed=false,successor,pendingId;
-      let panel,done,observedPrice,expiry;
+      let panel,done,observedPrice,expiry,doneChanged=false;
       const events=['click','input','change','submit'];
       function interaction(event){
         if(writing&&event.type==='click'&&event.target===button&&clickedAt===null)clickedAt=now();
@@ -806,7 +806,10 @@
       }
       function mutations(records){
         for(const record of records){
-          if(expiry!==undefined)conflict=true;
+          if(done&&(done.contains(record.target)||record.type==='attributes'&&record.target.contains(done)
+            ||[...record.removedNodes].some(node=>node.contains(done))))doneChanged=true;
+          if(expiry!==undefined&&(record.target===parent||parent.contains(record.target)))conflict=true;
+          if(record.type!=='childList')continue;
           if(record.target===scope)changed=true;
           if(record.target!==parent)continue;
           for(const node of record.removedNodes){
@@ -822,6 +825,17 @@
       const observer=new MutationObserver(mutations);
       observer.observe(parent,{childList:true,subtree:true});
       for(const event of events)document.addEventListener(event,interaction,true);
+      // A changed control loses its dismissal permission permanently. The
+      // purchase facts and any later ID or timestamp remain independently readable.
+      function pinControl(result){
+        if(panel||![...result.querySelectorAll('button, [role="button"]')].some(node=>normalized(node.textContent)==='Done'))return;
+        panel=result;
+        done=text(result).includes('Payout if correct')?doneControl(result):null;
+        if(!done)return;
+        observer.observe(parent,{childList:true,subtree:true,attributes:true,characterData:true});
+        for(let ancestor=parent.parentNode;ancestor;ancestor=ancestor.parentNode)
+          observer.observe(ancestor,{childList:true,attributes:true});
+      }
       function read(result,expectedPrice){
         mutations(observer.takeRecords());
         if(conflict||clickedAt===null||clickedAt<startedAt||button.isConnected||!result.isConnected||result.closest('form')!==form||result.parentElement!==parent
@@ -833,14 +847,14 @@
           ||documentId!==review.binding.documentId||location.origin+location.pathname!==o.sourceUrl)return null;
         if(left?.tagName==='HEADER'&&(!left.contains(identity)||ticketIdentity(left,o)?.[1].toUpperCase()!==review.side))return null;
         if(all(result,'button, [role="button"]').some(control=>previousControls.has(control)))return null;
+        pinControl(result);
         const details=completionDetails(result,review,o),observedAt=now();
         if(!details||expectedPrice!==undefined&&details.priceCents!==expectedPrice||observedAt<clickedAt||observedAt>=permit.expiresAt)return null;
         const {priceCents,brokerOrderId,feeCents,sourceUpdatedAt}=details,quantity=review.quantity;
         const candidateId=details.pendingId??brokerOrderId;
         if(pendingId&&pendingId!==candidateId||existingIds.has(candidateId)){conflict=true;return null;}
         pendingId=candidateId;
-        panel=result;observedPrice=priceCents;
-        done=!details.pendingId&&text(result).includes('Payout if correct')?doneControl(result):null;
+        observedPrice=priceCents;
         // A missing ID or timestamp leaves only a diagnostic. Keep the full reservation.
         if(!brokerOrderId)return {completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
           generation:permit.binding.generation,observedAt,priceCents}};
@@ -867,7 +881,8 @@
       // Keep the original control and interaction monitor only through the
       // immediate journal readback. An ordinary ticket read cannot recreate it.
       function hold(outcome,current){
-        if(!done||!outcome||conflict||!current()||now()>=permit.expiresAt)return false;
+        mutations(observer.takeRecords());
+        if(!done||doneChanged||!outcome||pendingId&&!outcome.receipt||conflict||!current()||now()>=permit.expiresAt)return false;
         const observedAt=(outcome.completion||outcome.receipt).observedAt;
         const expected={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
           generation:permit.binding.generation,observedAt};
@@ -875,9 +890,13 @@
         const held={close,async dismiss(proof,check){
           if(Object.keys(expected).some(key=>proof?.[key]!==expected[key])||!current()||!check()
             ||now()<observedAt||now()>=permit.expiresAt||doneControl(body)!==original
-            ||!read(body,observedPrice)||conflict||done!==original)return false;
-          close();
-          if(!click(original,()=>current()&&check()&&now()<permit.expiresAt))return false;
+            ||!read(body,observedPrice)||conflict||doneChanged)return false;
+          if(!click(original,()=>{
+            if(!current()||!check()||now()>=permit.expiresAt)return false;
+            mutations(observer.takeRecords());
+            if(conflict||doneChanged)return false;
+            close();return true;
+          }))return false;
           let absent=false;
           for(let i=0;i<7;i++){
             if(!check())return false;
@@ -890,7 +909,6 @@
           return false;
         }};
         pendingDone=held;
-        observer.observe(parent,{childList:true,subtree:true,attributes:true,characterData:true});
         expiry=setTimeout(()=>{if(pendingDone===held)pendingDone=null;close();},Math.min(1000,permit.expiresAt-now()));
         return true;
       }
