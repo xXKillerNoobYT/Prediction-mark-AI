@@ -2841,3 +2841,25 @@ test('a missing receiver never reloads a formerly visible history route',async()
   for(let n=0;n<2;n++)await vm.runInContext('checkPredictHistory(true)',g.context);
   assert.deepEqual(refresh,[]);assert.equal(g.clicks(),0);
 });
+
+for(const scenario of ['lostReply','transportLost','completionObserved']){
+  test('dispatched '+scenario+' automatically consults History with no second submit or released funds',async()=>{
+    const calls=[];
+    const f=fixture({[scenario]:true,historyRead:(ids,hints)=>{
+      calls.push({ids,hints});
+      return {rows:[],corroborated:1,matches:[{index:0,priceCents:hints[0].limit-2,feeCents:2}]};
+    }});
+    await f.ready();
+    const reviewId=await f.prepare();
+    await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    for(let i=0;i<10;i++)await new Promise(setImmediate);
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].ids.length,0);
+    const status=await f.call({type:'OWN_POOL_STATUS'});
+    assert.equal(status.historyFills.length,1);
+    assert.equal(status.historyFills[0].priceCents,calls[0].hints[0].limit-2);
+    assert.ok(status.budget.reservedCents>0);
+    assert.equal(status.budget.debitedCents,0);
+    assert.equal(f.clicks(),1);
+  });
+}
