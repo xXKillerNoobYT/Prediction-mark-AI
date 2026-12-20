@@ -96,12 +96,13 @@
       const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
       return combos.length===1?normalized(combos[0].getAttribute('aria-valuetext')||text(combos[0])):null;
     }
-    function ticketLabel(scope){
+    function ticketHeadings(scope){
       const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+|TBD) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
-      const pending=found.find(item=>item.match[2]==='TBD');
-      if(pending)return pending.match;
-      const leaves=found.filter(item=>!found.some(other=>other!==item&&item.node.contains(other.node)));
-      return leaves.length===1?leaves[0].match:null;
+      return found.filter(item=>!found.some(other=>other!==item&&item.node.contains(other.node))).map(item=>item.match);
+    }
+    function ticketLabel(scope){
+      const headings=ticketHeadings(scope);
+      return headings.length===1?headings[0]:null;
     }
     function ticketIdentity(scope,o,match=ticketLabel(scope)){
       if(!match||match[2]==='TBD')return null;
@@ -289,12 +290,14 @@
         ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
       const candidates=[];let mappingReason='contracts_or_limit_price_label';
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
-        const heading=ticketLabel(scope);
-        if(heading?.[2]==='TBD')return {...empty,ticket:{verified:false,reason:'ticket_target_pending'}};
+        // A disabled or temporarily absent input must not mask a conflicting contract.
+        const headings=ticketHeadings(scope);
+        if(headings.some(label=>label[2]==='TBD'))return {...empty,ticket:{verified:false,reason:'ticket_target_pending'}};
+        const identity=headings.length===1&&ticketIdentity(scope,o,headings[0]);
+        if(headings.length&&!identity)return {...empty,ticket:{verified:false,reason:'ticket_contract_identity'}};
         const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
         if(!quantity||!price)continue;
         mappingReason='ticket_contract_identity';
-        const identity=ticketIdentity(scope,o,heading);
         if(!identity)continue;
         const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(text);
         const side=identity[1].toUpperCase();
@@ -585,15 +588,16 @@
         proof={...fresh,validUntil};
       }
       summaryOrigin=null;
-      const pendingTarget={verified:false,reason:'ticket_target_pending'};
+      const conflictingTarget=snapshot=>proposal.action==='BUY'
+        &&['ticket_target_pending','ticket_contract_identity','ambiguous_ticket'].includes(snapshot.ticket?.reason);
       let snapshot=read(tabId);
-      if(proposal.action==='BUY'&&snapshot.ticket?.reason==='ticket_target_pending')return pendingTarget;
+      if(conflictingTarget(snapshot))return snapshot.ticket;
       const reviews=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node))));
       if(reviews.length){
         const edit=reviews.length===1?uniqueButton(reviews[0],/^Edit order$/):null;
         if(!click(edit,check)||!await waitFor(()=>read(tabId).ticket?.stage==='ENTRY',check))return {verified:false,reason:'edit_review_control_unavailable'};
         snapshot=read(tabId);
-        if(proposal.action==='BUY'&&snapshot.ticket?.reason==='ticket_target_pending')return pendingTarget;
+        if(conflictingTarget(snapshot))return snapshot.ticket;
       }
       let scope=fields?.scope;
       if(proposal.action==='BUY'&&!snapshot.ticket?.verified){
