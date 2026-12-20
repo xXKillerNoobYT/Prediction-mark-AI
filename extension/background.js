@@ -103,7 +103,8 @@ let autoContinuationRun=null;
 let confirmedAutoPause=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
 const historyFillKey='appOwnedHistoryFills';
-let historyFillSnapshot;
+let historyFillSnapshot,settledCostSnapshot;
+const settledCostKey='appOwnedSettledCosts';
 const ratingsFenceKey='manualRatingsOrderHold';
 let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
 const ratingsFenceBoot=chrome.storage.local.get(ratingsFenceKey).then(value=>{
@@ -139,13 +140,18 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
   settlements:()=>Date.now()<nextSettlementRead?settlementRows:null,
   noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
     &&['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(value.order?.kind)),
-  storage:{history:()=>historyFillSnapshot,async writeHistory(value){
+  storage:{costs:()=>settledCostSnapshot,async writeCosts(value){
+    await chrome.storage.local.set({[settledCostKey]:value});
+    settledCostSnapshot=(await chrome.storage.local.get(settledCostKey))[settledCostKey];
+    return settledCostSnapshot;
+  },history:()=>historyFillSnapshot,async writeHistory(value){
     await chrome.storage.local.set({[historyFillKey]:value});
     historyFillSnapshot=(await chrome.storage.local.get(historyFillKey))[historyFillKey];
     return historyFillSnapshot;
   },async read(){
-    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey,historyFillKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
+    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey,historyFillKey,settledCostKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
     historyFillSnapshot=saved[historyFillKey];
+    settledCostSnapshot=saved[settledCostKey];
     if(marker!==undefined){
       if(marker?.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value?.ledger?.ledgerId||marker.profileScope!==value?.ledger?.accountScope)throw Error('own_ledger_unavailable');
     }
@@ -2185,13 +2191,17 @@ async function collectPredictHistory(automatic,check){
   if(!quiet())return {status:'submission_pending'};
   const book=await ownExecution.readBook(null,null,{includeHistory:true});
   if(!book.ledgerId)return {status:'ledger_unavailable'};
-  const orderIds=book.readTargets.filter(target=>target.state!=='SETTLED'||target.lastReceipt.feeCents===null).map(target=>target.brokerOrderId);
+  const orderIds=[],settled=[];
+  for(const target of book.readTargets){
+    if(target.state!=='SETTLED'||target.lastReceipt.feeCents===null)orderIds.push(target.brokerOrderId);
+    else if(target.marketWindow)settled.push(target.brokerOrderId);
+  }
   // Hints omit local identifiers. Maintain the association after rejecting
   // unsupported terms, and never interpret an aggregate count as a receipt.
   const session=chrome.storage?.session;
   const comparisons=book.historyComparisons||[];
   const known=new Map(book.readTargets.map(t=>[t.brokerOrderId,t]));
-  if(!orderIds.length&&!comparisons.length)return {status:'no_known_receipts'};
+  if(!orderIds.length&&!comparisons.length&&!settled.length)return {status:'no_known_receipts'};
   const progress=automatic?(await chrome.storage.local.get('predictHistoryProgress')).predictHistoryProgress:null;
   const due=automatic?historySchedule(book.historyMarketEnds,Date.now()):null;
   const pending=book.historyPendingAt;
@@ -2199,6 +2209,23 @@ async function collectPredictHistory(automatic,check){
   const recent=automatic&&session&&Number.isSafeInteger(pending)&&age>=0&&age<1200000;
   check.recent=recent&&age<45000;
   const scheduled=due!==null&&progress?.completed!==due;
+  // A verified payout can be corrected later. Use a bounded rotating tail
+  // behind unresolved IDs, leaving ordinary observer ticks free of this work.
+  const settlementIds=[];
+  const cursorKey=automatic?'predictSettlementCursor':'manualSettlementCursor';
+  let nextSettlement=null;
+  if(settled.length&&(!automatic||scheduled)){
+    const cursor=(await chrome.storage.local.get(cursorKey))[cursorKey];
+    const first=Number.isSafeInteger(cursor)&&cursor>=0&&cursor<settled.length?cursor:settled.length-1;
+    const count=Math.min(16,settled.length);
+    for(let i=0;i<count;i++)settlementIds.push(settled[(first-i+settled.length)%settled.length]);
+    // Each replacement can disclose one settled card. A coprime stride lets
+    // every ID lead a batch, even when the queue size is a multiple of 16.
+    const gcd=(a,b)=>b?gcd(b,a%b):a;
+    let stride=count;
+    while(gcd(stride,settled.length)!==1)stride--;
+    nextSettlement=(first-stride+settled.length)%settled.length;
+  }
   const immediate=recent&&(!progress?.refreshedThrough||pending>progress.refreshedThrough);
   const needsRefresh=scheduled||immediate;
   const refreshAt=immediate?Math.max(pending,scheduled?due:0):scheduled?due:null;
@@ -2211,7 +2238,7 @@ async function collectPredictHistory(automatic,check){
   if(targets.length<256)targets.push(...unresolved.slice(0,Math.min(cursor,256-targets.length)));
   const candidates=targets.flatMap(row=>PredictHistory.confirmationHints([row]).map(hint=>({attemptId:row.attemptId,hint})));
   const confirmations=candidates.map(item=>item.hint);
-  if(!orderIds.length&&!confirmations.length)return {status:unresolved.length||comparisons.some(row=>!row.matched)?'history_terms_unverified':'no_known_receipts'};
+  if(!orderIds.length&&!confirmations.length&&!settlementIds.length)return {status:unresolved.length||comparisons.some(row=>!row.matched)?'history_terms_unverified':'no_known_receipts'};
   const previous=session?(await session.get('predictHistoryReload')).predictHistoryReload:null;
   let tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
     .filter(tab=>Number.isInteger(tab.id)&&(PredictHistory.isHistoryUrl(tab.url)||PredictHistory.isHistoryUrl(tab.pendingUrl)));
@@ -2237,9 +2264,13 @@ async function collectPredictHistory(automatic,check){
   let document=null,updated=0,corroborated=0;
   // The bridge accepts at most 256 exact, already-owned IDs per read. Each batch
   // has a separate deadline, navigation check and ledger write. Absence carries no outcome.
-  for(let offset=0;offset<Math.max(orderIds.length,1);offset+=256){
+  const batches=[];
+  for(let i=0;i<orderIds.length;i+=256)batches.push(orderIds.slice(i,i+256));
+  if(!batches.length&&confirmations.length)batches.push([]);
+  if(settlementIds.length)batches.push(settlementIds);
+  for(const [offset,batch] of batches.entries()){
     if(!quiet()||!sameTab())return {status:'history_unverified',updated};
-    const batch=orderIds.slice(offset,offset+256),requestId=crypto.randomUUID(),requestStartedAt=Date.now();
+    const requestId=crypto.randomUUID(),requestStartedAt=Date.now();
     const knownHints=automatic&&tab.active===false?batch.flatMap(id=>{
       const target=known.get(id);
       return target?.marketWindow&&(needsRefresh||['UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(target.state))
@@ -2320,7 +2351,7 @@ async function collectPredictHistory(automatic,check){
         check.matched=true;
       }
     }
-    if(!batch.length)break;
+    if(!batch.length)continue;
     const count=await ownExecution.reconcilePredictHistory({rows:result.rows,binding:{documentId,collectorCommandId:0,generation:navigation},
       requestId,requestStartedAt,observedAt:result.observedAt,receivedAt,isCurrent});
     if(count===null)return {status:'history_unverified',updated};
@@ -2328,6 +2359,8 @@ async function collectPredictHistory(automatic,check){
     if(count===1&&result.rows.length===1&&Number.isSafeInteger(result.rows[0].sourceUpdatedAt))
       check.rowUpdatedAt=result.rows[0].sourceUpdatedAt;
   }
+  if(nextSettlement!==null&&quiet()&&sameTab()&&settled.length>1)
+    await chrome.storage.local.set({[cursorKey]:nextSettlement});
   if(automatic&&quiet()&&sameTab()&&(refreshed||unresolved.length>256)){
     await chrome.storage.local.set({predictHistoryProgress:{
       ...(refreshed&&scheduled?{completed:due}:progress?.completed?{completed:progress.completed}:{}),

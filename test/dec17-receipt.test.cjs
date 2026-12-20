@@ -130,3 +130,12 @@ test('refresh permission requires a specific request on a fully loaded untouched
   userActivation.hasBeenActive=false;listeners.pointerdown({isTrusted:true});
   assert.equal((await read(true)).refreshSafe,undefined);
 });
+
+test('only an explicit net payout and an exact settled debit supply actual results',()=>{
+  const row={...partial,'Order status':'Settled','Filled quantity':'3 of 3','Avg filled price':'25¢','Total cost':'$0.77',
+    'Commission and fees':'$0.02','Net payout':'$2.99'};
+  const [settled]=history([row]);
+  assert.equal(settled.priceCents,25);assert.equal(settled.debitCents,77);assert.equal(settled.netPayoutCents,299);
+  for(const change of [{'Net payout':'N/A'},{'Total cost':'$0.87'},{'Order status':'Filled'},{'Net payout':'$3.01'}])
+    assert.equal(history([{...row,...change}])[0]?.netPayoutCents,undefined);
+});

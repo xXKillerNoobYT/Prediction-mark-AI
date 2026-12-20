@@ -297,3 +297,44 @@ test('Predict history cannot pair an ID with another order’s descendant fields
   const outer={values:{'Order ID':id},borrowed:Object.entries(detail),links:['/events/btc-synthetic']};
   assert.deepEqual(History.readRows(dom([outer]),URL,['order-known'],time),[]);
 });
+
+for(const size of [2,32])test('replacement documents rotate collapsed settled disclosures behind unresolved reads, queue '+size,async()=>{
+  const worker=fs.readFileSync(require.resolve('../extension/background.js'),'utf8');
+  const begin=worker.indexOf('async function readPredictHistory()'),end=worker.indexOf('chrome.runtime.onMessage.addListener',begin);
+  const memory={enabled:true,collectorCommandId:1},requests=new Map(),visits=[],calls=[];
+  const tab={id:2,url:URL,active:false,status:'complete'};
+  const marketWindow={start:'2026-12-09T01:00Z',end:'2026-12-09T01:15Z'};
+  const pending={brokerOrderId:'pending',state:'PENDING',lastReceipt:{feeCents:null},marketWindow,
+    roundKey:'synthetic|999.00',side:'NO',quantity:1,limitCents:40};
+  const targets=Array.from({length:size},(_,i)=>({...pending,brokerOrderId:'s'+i,state:'SETTLED',
+    lastReceipt:{feeCents:2},roundKey:'synthetic|'+(100+i)+'.00'}));
+  let now=time,doc=0,current,buttons;
+  function fresh(){
+    doc++;
+    buttons=targets.map((_,i)=>disclosure({header:title.replace('12,345.1',String(100+i))}));
+    current=bridge(buttons,now);current.document.readyState='complete';
+  }
+  const storage={get:async()=>structuredClone(memory),set:async value=>Object.assign(memory,structuredClone(value))};
+  const chrome={storage:{local:storage,session:storage},tabs:{query:async()=>[tab],get:async()=>tab,reload:async()=>fresh(),
+    sendMessage:async(id,msg)=>{
+      calls.push([...msg.orderIds]);
+      const result=await current.request({confirmations:undefined,expandMatching:false,...msg});
+      requests.get(msg.requestId).resolve({documentId:'doc'+doc,receivedAt:now,result});
+    }}};
+  const wake=()=>vm.runInNewContext(worker.slice(begin,end)+'\ncheckPredictHistory',{
+    observerStartEpoch:0,collectorBindingVersion:1,observerBoot:null,crypto:require('node:crypto').webcrypto,
+    Date:class extends Date{static now(){return now;}},chrome,privateRequests:new Set(),autoSession:null,
+    tabNavigationVersions:new Map(),predictHistoryRequests:requests,PredictHistory:History,messageDeadline:p=>p,
+    ownExecution:{readBook:async()=>({ledgerId:'test',readTargets:[...targets,pending],historyMarketEnds:[marketWindow.end]}),
+      reconcilePredictHistory:async()=>0}});
+  for(let i=0;i<size;i++){
+    now=Date.parse(marketWindow.end)+300000+900000*i;fresh();
+    assert.equal((await wake()(true)).status,'history_refresh_pending');
+    assert.equal((await wake()(true)).status,'history_checked');
+    assert.ok(calls.at(-2).includes('pending'));
+    assert.equal(buttons.reduce((n,b)=>n+b.clicks,0),2);
+    visits.push(buttons.findIndex(b=>b.clicks===2));
+    await wake()(false);
+  }
+  assert.equal(new Set(visits).size,size);
+});

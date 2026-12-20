@@ -141,3 +141,90 @@ test('conflicts, malformed proof and unavailable history never count as losses o
   f.stored=corrupt;
   assert.deepEqual((await store.readBook()).evHistory,expected(0,0,1));
 });
+
+test('verified settled History records actual cycle net once and never uses the budget limit as cost',async()=>{
+  const f=history(2,['SETTLED','PENDING']);
+  f.stored=structuredClone(f.stored);
+  const a=f.stored.ledger.attempts[0],settledAt=start+quarter+1;
+  const times={sourceUpdatedAt:settledAt,observedAt:settledAt,receivedAt:settledAt};
+  Object.assign(a,times,{updatedAt:settledAt});
+  Object.assign(f.stored.contexts[0].receipt,times);
+  let costs,writes=0;
+  const wake=()=>Own.create({storage:{read:async()=>structuredClone(f.stored),write:async()=>assert.fail('no journal mutation'),
+    costs:()=>structuredClone(costs),writeCosts:async value=>{writes++;return costs=structuredClone(value);}},
+    core:Core,receipts:require('../extension/own-order-receipt.js'),now:()=>f.now,noKnownLegacyOwnUnresolved:()=>true,settlements:()=>f.results});
+  const row={brokerOrderId:a.brokerOrderId,sourceUrl:a.sourceUrl,side:a.side,status:'SETTLED',quantity:2,limitCents:40,
+    filledQuantity:2,remainingQuantity:0,feeCents:4,feeUnit:'cents',sourceUpdatedAt:a.sourceUpdatedAt,
+    priceCents:35,debitCents:74,netPayoutCents:198};
+  const read=(rows,current=true)=>wake().reconcilePredictHistory({binding:{documentId:'history',collectorCommandId:0,generation:1},
+    requestId:'test',requestStartedAt:f.now-1,observedAt:f.now,receivedAt:f.now,isCurrent:()=>current,rows});
+  const before=await wake().readBook();
+  assert.equal(before.realizedCycles.length,0);
+  await read([row],false);await read([{...row,debitCents:80}]);await read([row,row]);
+  assert.equal(writes,0);
+  await read([row]);await read([row]);await read([]);
+  assert.equal(writes,1);
+  const after=await wake().readBook();
+  assert.deepEqual(after.realizedCycles,[{start:f.results[0].window.start,netCents:124}]);
+  assert.deepEqual(after.budget,before.budget);
+  assert.deepEqual(after.evHistory,expected(1,0,1));
+  const old=f.results;
+  f.results=[];assert.deepEqual((await wake().readBook()).realizedCycles,[]);
+  f.results=old;
+  const paid=structuredClone(costs);
+  f.results[0].winner='NO';
+  assert.deepEqual((await wake().readBook()).evHistory,expected(0,0,2));
+  costs=undefined;
+  await read([{...row,netPayoutCents:0}]);
+  const lost=await wake().readBook();
+  assert.deepEqual(lost.evHistory,expected(0,1,1));
+  assert.deepEqual(lost.realizedCycles,[{start:f.results[0].window.start,netCents:-74}]);
+  f.results[0].winner='YES';
+  assert.deepEqual((await wake().readBook()).evHistory,expected(0,0,2));
+  costs=paid;
+  await read([{...row,netPayoutCents:197}]);
+  assert.deepEqual((await wake().readBook()).evHistory,expected(0,0,2));
+  assert.deepEqual((await wake().readBook()).realizedCycles,[]);
+  await read([row]);assert.deepEqual((await wake().readBook()).realizedCycles,[]);
+});
+
+for(const scheduled of [true,false])test('worker revalidates a settled payout via '+(scheduled?'scheduled':'manual')+' History without a second ledger change',async()=>{
+  const f=history(2,['SETTLED','PENDING']);f.stored=structuredClone(f.stored);
+  const a=f.stored.ledger.attempts[0],at=start+quarter+1;
+  const times={sourceUpdatedAt:at,observedAt:at,receivedAt:at};
+  Object.assign(a,times,{updatedAt:at});Object.assign(f.stored.contexts[0].receipt,times);
+  const row={brokerOrderId:a.brokerOrderId,sourceUrl:a.sourceUrl,side:a.side,status:'SETTLED',quantity:2,limitCents:40,
+    filledQuantity:2,remainingQuantity:0,feeCents:4,feeUnit:'cents',sourceUpdatedAt:at,
+    priceCents:35,debitCents:74,netPayoutCents:198};
+  let costs,writes=0,documentId='initial',replies=[row];
+  const ownExecution=Own.create({storage:{read:async()=>structuredClone(f.stored),write:async()=>assert.fail('unexpected journal mutation'),
+    costs:()=>structuredClone(costs),writeCosts:async value=>{writes++;return costs=structuredClone(value);}},
+    core:Core,receipts:require('../extension/own-order-receipt.js'),now:()=>f.now,noKnownLegacyOwnUnresolved:()=>true,settlements:()=>f.results});
+  const source=require('node:fs').readFileSync(require.resolve('../extension/background.js'),'utf8');
+  const begin=source.indexOf('async function readPredictHistory()'),end=source.indexOf('chrome.runtime.onMessage.addListener',begin);
+  const memory={enabled:true,collectorCommandId:1},requests=new Map(),calls=[];
+  const tab={id:5,url:'https://robinhood.com/account/history?type=eventContracts',active:false,status:'complete'};
+  const store={get:async()=>structuredClone(memory),set:async v=>Object.assign(memory,structuredClone(v))};
+  const chrome={storage:{local:store,session:store},tabs:{query:async()=>[tab],get:async()=>tab,
+    reload:async()=>{documentId+='x';},sendMessage:async(id,message)=>{
+      assert.equal(message.type,'predictHistoryRead');
+      const {orderIds,requestId}=message;calls.push([...orderIds]);
+      requests.get(requestId).resolve({documentId,receivedAt:f.now,result:{requestId,observedAt:f.now,
+        refreshSafe:true,rows:replies.filter(r=>orderIds.includes(r.brokerOrderId))}});
+    }}};
+  const wake=()=>require('node:vm').runInNewContext(source.slice(begin,end)+'\ncheckPredictHistory',{
+    observerStartEpoch:0,collectorBindingVersion:1,observerBoot:null,crypto:require('node:crypto').webcrypto,
+    Date:class extends Date{static now(){return f.now;}},chrome,privateRequests:new Set(),autoSession:null,
+    tabNavigationVersions:new Map(),predictHistoryRequests:requests,PredictHistory:require('../extension/predict-history.js'),
+    messageDeadline:p=>p,ownExecution});
+  for(const [rows,count] of [[[row],1],[[row],1],[[],1],[[{...row,netPayoutCents:197}],2],[[row],2]]){
+    replies=rows;f.now+=quarter;
+    if(scheduled)assert.equal((await wake()(true)).status,'history_refresh_pending');
+    assert.equal((await wake()(scheduled)).status,'history_checked');
+    assert.deepEqual(calls.slice(-2),[['broker1'],['broker0']]);
+    const view=await ownExecution.readBook();
+    assert.equal(writes,count);
+    assert.deepEqual(view.evHistory,count===1?expected(1,0,1):expected(0,0,2));
+    assert.deepEqual(view.realizedCycles,count===1?[{start:f.results[0].window.start,netCents:124}]:[]);
+  }
+});

@@ -53,8 +53,15 @@
     const sourceUpdatedAt=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(datetime??'')?Date.parse(datetime):NaN;
     if(!['YES','NO'].includes(side)||!status||!quantity||!limitCents||limitCents>=100||filledQuantity===null||remainingQuantity===null
       ||feeField!==undefined&&feeCents===null||!Number.isSafeInteger(sourceUpdatedAt)||sourceUpdatedAt>observedAt)return null;
-    return {brokerOrderId,sourceUrl,side,status,quantity,limitCents,filledQuantity,remainingQuantity,
+    const row={brokerOrderId,sourceUrl,side,status,quantity,limitCents,filledQuantity,remainingQuantity,
       feeCents,feeUnit:feeCents===null?null:'cents',sourceUpdatedAt};
+    if(status==='SETTLED'&&feeCents!==null){
+      const priceCents=cents(get('Avg filled price')),debitCents=cents(get('Total cost')),netPayoutCents=cents(get('Net payout'));
+      if(priceCents>0&&priceCents<=limitCents&&debitCents===filledQuantity*priceCents+feeCents
+        &&netPayoutCents!==null&&netPayoutCents<=100*filledQuantity)
+        Object.assign(row,{priceCents,debitCents,netPayoutCents});
+    }
+    return row;
   }
   function readRows(document,url,ids,observedAt){
     if(!isHistoryUrl(url)||!Array.isArray(ids)||!ids.length||ids.length>256||!ids.every(orderId)||!Number.isSafeInteger(observedAt))return [];
@@ -166,7 +173,7 @@
       }
     }
     let afterPrevious=false;
-    for(const [index,candidate] of candidates){
+    for(const [index,candidate] of [...candidates].sort(([a],[b])=>a-b)){
       if(!candidate)continue;
       const {button,row,header}=candidate;
       if(typeof row?.innerText!=='string'||row.querySelectorAll('button').length!==1)continue;

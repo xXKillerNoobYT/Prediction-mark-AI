@@ -139,28 +139,87 @@
       }
       return result.threshold===terms.threshold&&result.condition===terms.condition;
     }
-    function tradeHistory(attempts,contexts){
+    // Exact settled amounts are reporting evidence only. They cannot change a reservation.
+    function costIndex(ledger){
+      const saved=storage.costs?.();
+      if(saved===undefined)return new Map();
+      if(!exact(saved,'ledgerId profileScope rows')||saved.ledgerId!==ledger.ledgerId||saved.profileScope!==ledger.accountScope||!Array.isArray(saved.rows)
+        ||saved.rows.length>ledger.attempts.length)return null;
+      const index=new Map();
+      for(const row of saved.rows){
+        if(!text(row?.attemptId)||index.has(row.attemptId))return null;
+        index.set(row.attemptId,row);
+      }
+      return index;
+    }
+    function verifiedCost(a,receipt,cost){
+      return exact(cost,'attemptId brokerOrderId priceCents debitCents netPayoutCents sourceUpdatedAt')
+        &&a.state==='SETTLED'&&receipt?.status==='SETTLED'&&cost.attemptId===a.attemptId
+        &&cost.sourceUpdatedAt>=(Math.floor(a.createdAt/900000)+1)*900000
+        &&cost.brokerOrderId===a.brokerOrderId&&cost.sourceUpdatedAt===receipt.sourceUpdatedAt
+        &&integer(receipt.feeCents)&&integer(cost.priceCents)&&cost.priceCents>0&&cost.priceCents<=a.limitCents
+        &&cost.debitCents===cost.priceCents*a.filledQuantity+receipt.feeCents
+        &&integer(cost.netPayoutCents)&&cost.netPayoutCents<=100*a.filledQuantity;
+    }
+    async function saveSettledCosts(ledger,contexts,rows,isCurrent){
+      if(!storage.writeCosts||!rows.some(r=>r?.status==='SETTLED'&&r.netPayoutCents!==undefined))return true;
+      const costs=costIndex(ledger);
+      if(!costs)return false;
+      const receipts=new Map(contexts.map(c=>[c.attempt.attemptId,c.receipt]));
+      let changed=false;
+      for(const a of ledger.attempts){
+        if(a.state!=='SETTLED')continue;
+        const receipt=receipts.get(a.attemptId),matching=rows.filter(r=>r?.brokerOrderId===a.brokerOrderId);
+        if(matching.length!==1)continue;
+        const row=matching[0];
+        if(!['sourceUrl','side','quantity','limitCents'].every(k=>row[k]===a[k])
+          ||!['status','filledQuantity','remainingQuantity','feeCents','feeUnit','sourceUpdatedAt'].every(k=>row[k]===receipt[k]))continue;
+        const {brokerOrderId,priceCents,debitCents,netPayoutCents,sourceUpdatedAt}=row;
+        const cost={attemptId:a.attemptId,brokerOrderId,priceCents,debitCents,netPayoutCents,sourceUpdatedAt};
+        if(!verifiedCost(a,receipt,cost))continue;
+        const prior=costs.get(a.attemptId);
+        if(prior?.conflict||prior&&stable(prior)===stable(cost))continue;
+        const conflict=prior&&(prior.priceCents!==priceCents||prior.debitCents!==debitCents||prior.netPayoutCents!==netPayoutCents);
+        costs.set(a.attemptId,conflict?{attemptId:a.attemptId,conflict:true}:cost);
+        changed=true;
+      }
+      if(!changed)return true;
+      const next={ledgerId:ledger.ledgerId,profileScope:ledger.accountScope,rows:[...costs.values()]};
+      return isCurrent()&&stable(await storage.writeCosts(copy(next)))===stable(next);
+    }
+    function tradeHistory(attempts,contexts,costs){
       let results;
       try{
         const rows=settlements();
         if(Array.isArray(rows))results=settlementIndex(rows,now());
       }catch{results=null;}
-      const outcomes=[];
+      const outcomes=[],cycles=new Map();
       let awaiting=0;
       for(const a of attempts){
-        if(uncertain.has(a.state)||pending.has(a.state)){awaiting++;continue;}
+        if(uncertain.has(a.state)||pending.has(a.state)){cycles.set(a.roundKey,null);awaiting++;continue;}
         if(!a.filledQuantity)continue;
         const context=contexts.get(a.attemptId);
-        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {status:'unavailable'};
+        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {evHistory:{status:'unavailable'},realizedCycles:[]};
         const result=results?.get(a.roundKey);
         if(!a.brokerOrderId||context.receipt?.status!==a.state||!matchesSettlement(a,context.marketWindow,result)){
-          awaiting++;continue;
+          cycles.set(a.roundKey,null);awaiting++;continue;
         }
-        outcomes.push({at:a.createdAt,won:a.side===result.winner});
+        const won=a.side===result.winner,cost=costs?.get(a.attemptId);
+        const hasAmounts=verifiedCost(a,context.receipt,cost);
+        if(cost?.conflict||hasAmounts&&won!==(cost.netPayoutCents>0)){
+          cycles.set(a.roundKey,null);awaiting++;continue;
+        }
+        outcomes.push({at:a.createdAt,won});
+        if(!hasAmounts){cycles.set(a.roundKey,null);continue;}
+        if(cycles.get(a.roundKey)!==null){
+          const prior=cycles.get(a.roundKey)?.netCents??0;
+          cycles.set(a.roundKey,{start:context.marketWindow.start,netCents:prior+cost.netPayoutCents-cost.debitCents});
+        }
       }
       const recent=outcomes.sort((a,b)=>a.at-b.at).slice(-100),settled=recent.length;
       const wins=recent.filter(row=>row.won).length,actualRate=settled?wins/settled:null;
-      return {wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null};
+      const realizedCycles=[...cycles.values()].filter(Boolean).sort((a,b)=>Date.parse(b.start)-Date.parse(a.start));
+      return {realizedCycles,evHistory:{wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null}};
     }
     // A filled row without an order reference can corroborate ticket terms, but
     // cannot mint a receipt. Keep it outside both the journal and spending math.
@@ -243,7 +302,7 @@
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
       const unresolved=all.filter(a=>uncertain.has(a.state));
       const terms=includeHistory||storage.history?.()?.rows?.length?historyIndex(value):new Map();
-      const saved=savedFills(value,terms,now());
+      const saved=savedFills(value,terms,now()),costs=costIndex(s);
       const historyFills=Array.from(saved?.values()||[],({attemptId,priceCents,feeCents,observedAt})=>{
         const {a,context}=terms.get(attemptId);
         return {side:a.side,quantity:a.quantity,priceCents,feeCents,observedAt,completionSeen:!!context.completion,
@@ -296,7 +355,7 @@
           quantity:a.quantity,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,limitCents:a.limitCents,feeCents:a.confirmedFeeCents,
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
-        evHistory:tradeHistory(all,contextById),
+        ...tradeHistory(all,contextById,costs),
         ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
@@ -496,7 +555,11 @@
           return {...context,receipt:next};
         });
         if(!isCurrent())return null;
-        if(updated){outcomeGeneration++;await persist(previous,{...previous,ledger,contexts});}
+        if(updated){
+          outcomeGeneration++;
+          if(!await persist(previous,{...previous,ledger,contexts},isCurrent))return null;
+        }
+        if(!await saveSettledCosts(ledger,contexts,rows,isCurrent))return null;
         return updated;
       });
     }
