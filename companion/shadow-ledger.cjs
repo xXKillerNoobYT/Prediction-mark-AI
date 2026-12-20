@@ -45,8 +45,10 @@ function cleanCoverage(value,start,end){
 }
 function cleanOrder(value,action,start,end){
   if(value===null)return null;
+  // The reference policy applies the 7/10 minimum to entries only.
+  const minStrength=action==='CLOSE'?1:7;
   if(!value||value.action!==action||!HEX.test(value.decisionId||'')||!['YES','NO'].includes(value.side)||value.quantity!==1
-    ||!Number.isInteger(value.limitCents)||value.limitCents<1||value.limitCents>99||!Number.isInteger(value.strength)||value.strength<7||value.strength>10
+    ||!Number.isInteger(value.limitCents)||value.limitCents<1||value.limitCents>99||!Number.isInteger(value.strength)||value.strength<minStrength||value.strength>10
     ||!Number.isFinite(value.probability)||value.probability<0||value.probability>1)return undefined;
   const times=Object.fromEntries(['preparedAt','forecastInputAt','forecastExpiresAt','quoteSourceAt'].map(key=>[key,iso(value[key])]));
   if(Object.values(times).some(t=>!t)||Date.parse(times.preparedAt)<start||Date.parse(times.preparedAt)>=end
@@ -275,7 +277,11 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
         const order={action,decisionId:hash(candidate.id),side:candidate.side,quantity:1,limitCents:candidate.limits.recommendedCents,
           strength:candidate.strength,probability:candidate.probability,preparedAt:stamp(at),forecastInputAt:iso(candidate.inputAsOf),
           forecastExpiresAt:iso(candidate.expiresAt),quoteSourceAt:iso(candidate.currentQuoteObservedAt),wouldPrepare:true,exactLiveSubmission:false,fill:null};
-        fill(order);if(action==='BUY')round.entry=order;else round.exit=order;
+        fill(order);
+        // Reject an invalid simulation before it reaches the archive. Keep verified
+        // observations and any earlier fills, including one from this same tick.
+        const field=action==='BUY'?'entry':'exit',proposed={...round,[field]:order};
+        if(isDeepStrictEqual(cleanRound(proposed),proposed))round[field]=order;
       }
     }
     save(round,at);return status(at);
