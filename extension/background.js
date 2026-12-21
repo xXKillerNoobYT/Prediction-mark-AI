@@ -2322,7 +2322,7 @@ async function maybeReadAccountHistory(result){
   const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorReadyCommandId',activityKey]);
   if(!state.enabled||!state.collectorCommandId||state.collectorReadyCommandId!==state.collectorCommandId)return;
   const last=state[activityKey],age=Date.now()-last?.checkedAt;
-  if(age>=0&&age<(last.reachedCutoff&&!last.unverified?900000:120000))return;
+  if(age>=0&&age<(last.reachedCutoff&&last.latestCovered&&!last.unverified?900000:120000))return;
   activityRetryAt=Date.now()+120000;
   return backfillPredictActivity();
 }
@@ -2350,6 +2350,7 @@ function backfillPredictActivity(){
   activityRead=scanPredictActivity().catch(()=>({status:'history_unavailable'})).finally(()=>{activityRead=null;});
   return activityRead;
 }
+let activityContinuation=null;
 async function scanPredictActivity(){
   const epoch=observerStartEpoch,version=collectorBindingVersion;
   const quiet=()=>epoch===observerStartEpoch&&version===collectorBindingVersion&&!historyTask
@@ -2388,17 +2389,28 @@ async function scanPredictActivity(){
       &&tab.id===id&&tab.active===false&&tab.url===predictHistoryUrl&&tab.status==='complete'
       &&!tab.discarded&&!tab.frozen&&!tab.pendingUrl;
   }
-  const fills=[],payouts=[];
-  let documentId=null,unverified=0,reachedCutoff=false,checkedAt,cutoffQuarter;
-  // Always start at the newest item after a document replacement. Bound the
-  // scan and publish partial coverage explicitly when older rows do not load.
-  for(let cursor=0;cursor<512;cursor++){
+  const scope={epoch,version,id,navigation,command,ledgerId:owner.ledgerId,profileScope:owner.profileScope};
+  const prior=activityContinuation;
+  activityContinuation=null;
+  const resume=prior&&samePrivateHistory(scope,prior.scope)&&prior.checkedAt===saved[activityKey]?.checkedAt
+    &&Date.now()>=prior.checkedAt&&Date.now()-prior.checkedAt<20*60000;
+  let {fills=[],payouts=[],documentId=null,unverified=0,reachedCutoff=false,checkedAt,
+    cursor=0,previousHistoryRequest=null,restarted=false}=resume?prior:{};
+  let exhausted=false,latestCovered=false,more=false;
+  let nextDepthCheck=200;
+  const input=()=>({ledgerId:owner.ledgerId,profileScope:owner.profileScope,
+    observedAt:checkedAt,historicalFills:fills,historicalPayouts:payouts});
+  const deadline=Date.now()+20000;
+  // Keep the request budget across restarts. Replaying an anonymous card
+  // within one merge would turn a single trade into ambiguous evidence.
+  for(let request=0;request<512;request++){
     if(!await safe())return fail;
     const requestId=crypto.randomUUID(),start=Date.now();
     const pending=new Promise((resolve,reject)=>{
       predictHistoryRequests.set(requestId,{tabId:id,url:predictHistoryUrl,resolve});
       chrome.tabs.sendMessage(id,{type:'predictHistoryRead',requestId,orderIds:[],readHistoricalFills:true,
-        expandHistorical:true,historyCursor:cursor},{frameId:0,...(documentId?{documentId}:{})}).catch(reject);
+        expandHistorical:true,includeOlder:true,historyCursor:cursor,previousHistoryRequest},
+        {frameId:0,...(documentId?{documentId}:{})}).catch(reject);
     });
     let receipt;
     try{receipt=await messageDeadline(pending,3500);}
@@ -2411,34 +2423,64 @@ async function scanPredictActivity(){
     documentId=receipt.documentId;
     const {historicalFills,historicalPayouts,historyPage:p}=result;
     if(!Array.isArray(historicalFills)||!Array.isArray(historicalPayouts)||historicalFills.length+historicalPayouts.length>1
-      ||!p||!['advanced','rendered','exhausted','incomplete'].includes(p.pagination)
+      ||!p||!['advanced','rendered','waiting','exhausted','incomplete','changed'].includes(p.pagination)
       ||!Number.isSafeInteger(p.unverified)||p.unverified<0||p.unverified>1||typeof p.reachedCutoff!=='boolean'
       ||p.unverified+historicalFills.length+historicalPayouts.length>1
       ||!p.reachedCutoff&&!p.unverified&&!historicalFills.length&&!historicalPayouts.length
-        &&['rendered','advanced'].includes(p.pagination)
-      ||p.nextCursor!==(['advanced','rendered'].includes(p.pagination)?cursor+1:null))return fail;
-    if(p.cutoffQuarter!==undefined){
-      const cutoff=result.observedAt-14*86400000;
-      if(!p.reachedCutoff||p.cutoffQuarter!==Math.floor(cutoff/900000)*900000)return fail;
-      cutoffQuarter=p.cutoffQuarter;
+        &&['rendered','advanced','waiting'].includes(p.pagination)
+      ||p.nextCursor!==(['advanced','rendered','waiting'].includes(p.pagination)?cursor+1:null))return fail;
+    more=false;
+    if(p.pagination==='changed'){
+      if(p.reachedCutoff||p.cutoffQuarter!==undefined||p.unverified||historicalFills.length||historicalPayouts.length)return fail;
+      if(restarted||request===511||Date.now()>=deadline){
+        if(!cursor)return fail;
+        break;
+      }
+      restarted=true;
+      nextDepthCheck=200;
+      fills.length=payouts.length=cursor=unverified=0;
+      reachedCutoff=false;
+      previousHistoryRequest=null;
+      continue;
     }
+    const at=historicalFills[0]?.filledAt??historicalPayouts[0]?.settledAt;
+    if(p.cutoffQuarter!==undefined||p.reachedCutoff!==(Number.isSafeInteger(at)&&at<result.observedAt-14*86400000))return fail;
     fills.push(...historicalFills);payouts.push(...historicalPayouts);
     unverified+=p.unverified;
     checkedAt=result.observedAt;
-    reachedCutoff=p.reachedCutoff||p.pagination==='exhausted';
-    if(reachedCutoff||p.nextCursor===null)break;
+    exhausted=p.pagination==='exhausted';
+    reachedCutoff||=p.reachedCutoff||exhausted;
+    if(exhausted){latestCovered=true;break;}
+    if(reachedCutoff&&Number.isSafeInteger(at)&&fills.length+payouts.length>=nextDepthCheck
+      &&typeof OwnExecution.predictActivityReport==='function'){
+      // Use just this traversal for depth. Old cached pairs cannot prove
+      // that the current page actually covered the 100th settlement.
+      const scan=OwnExecution.mergePredictActivity(null,input());
+      if(!scan)return fail;
+      const latest=OwnExecution.predictActivityReport(scan,checkedAt)?.latest;
+      if(latest?.settled===100&&Number.isSafeInteger(latest.oldestStart)&&at<latest.oldestStart){
+        latestCovered=true;
+        break;
+      }
+      nextDepthCheck=fills.length+payouts.length+Math.max(1,100-(latest?.settled??0));
+    }
+    if(p.nextCursor===null)break;
+    cursor=p.nextCursor;
+    previousHistoryRequest=requestId;
+    more=cursor<4096;
+    if(!more||Date.now()>=deadline)break;
   }
-  const activity=OwnExecution.mergePredictActivity(saved[activityKey]?.activity,{ledgerId:owner.ledgerId,
-    profileScope:owner.profileScope,observedAt:checkedAt,historicalFills:fills,historicalPayouts:payouts,
-    ...(cutoffQuarter===undefined?{}:{cutoffQuarter})});
+  const activity=OwnExecution.mergePredictActivity(saved[activityKey]?.activity,input());
   if(!activity||!await safe())return fail;
-  const next={activity,checkedAt,reachedCutoff,unverified};
+  const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered};
   try{
     await chrome.storage.local.set({[activityKey]:next});
     const read=(await chrome.storage.local.get(activityKey))[activityKey];
     if(!samePrivateHistory(read,next))return {status:'history_save_failed'};
   }catch{return {status:'history_save_failed'};}
   if(!await safe())return fail;
+  if(more)activityContinuation={scope,documentId,cursor,previousHistoryRequest,fills,payouts,
+    unverified,reachedCutoff,checkedAt,restarted};
   return activityView(next,owner);
 }
 async function readPredictHistory(){

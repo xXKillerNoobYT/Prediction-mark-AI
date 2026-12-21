@@ -26,14 +26,14 @@ function card({title=header,body=details,expanded=true,href='/events/synthetic',
 function page(cards,more=[]){
   return {querySelectorAll:key=>key==='main button[aria-expanded]'?cards:key.includes('button')?more:[]};
 }
-function bridge(cards,more=[],now=observedAt){
+function bridge(cards,more=[],now=observedAt,timer=setTimeout){
   const listeners={},location={href:url},userActivation={hasBeenActive:false};
   const document={...page(cards,more),visibilityState:'hidden',readyState:'complete',hasFocus:()=>false,
     addEventListener:(type,fn)=>listeners[type]=fn};
   let onMessage,emit;
   const runtime={id:'fixture',getURL:path=>'chrome-extension://fixture/'+path,
     onMessage:{addListener:fn=>onMessage=fn},sendMessage:async result=>emit(JSON.parse(JSON.stringify(result)))};
-  script.runInNewContext({document,location,chrome:{runtime},URL,setTimeout,clearTimeout,
+  script.runInNewContext({document,location,chrome:{runtime},URL,setTimeout:timer,clearTimeout,
     Date:class extends Date{static now(){return now;}},navigator:{userActivation}});
   const request=(change={},sender={id:runtime.id,url:runtime.getURL('background.js')})=>new Promise(resolve=>{
     emit=resolve;
@@ -477,4 +477,106 @@ test('an older fill in the cutoff quarter reports its exact start without retain
   assert.equal(Object.hasOwn(exact.historyPage,'cutoffQuarter'),false);
   const oldPayout=await bridge([payoutCard()],[],payout.settledAt+14*86400000+1).request();
   assert.equal(Object.hasOwn(oldPayout.historyPage,'cutoffQuarter'),false);
+});
+
+function delayed(render){
+  let elapsed=0;
+  return (fn,ms)=>queueMicrotask(()=>{
+    elapsed+=ms;
+    if(elapsed>=650)render();
+    fn();
+  });
+}
+function markEnd(f){
+  const prior=f.document.querySelectorAll;
+  f.document.querySelectorAll=key=>key.includes('aria-live')?[{getClientRects:()=>[1],innerText:'End of history'}]:prior(key);
+}
+test('late detail fields and links on a hidden page recover the same verified buy, sale and zero payout',async()=>{
+  const loss=payoutCard(payoutTitle.replace('Yes','No').replace('+$1.00','$0.00'),payoutDetails.replace('$0.59','-$0.41'),false);
+  for(const [button,record] of [[card({expanded:false}),expected],[card({...sale,expanded:false}),sold],
+    [loss,{...payout,side:'NO',payoutCents:0,reportedGrossCents:-41}]]){
+    let ready=false;
+    const row=button.parentElement,query=row.querySelectorAll;
+    row.querySelectorAll=key=>key==='a[href]'&&!ready?[]:query(key);
+    const f=bridge([button],[],observedAt,delayed(()=>{ready=true;}));
+    const r=await f.request(automatic);
+    assert.deepEqual([...r.historicalFills,...r.historicalPayouts],[record]);
+    assert.equal(r.historyPage.unverified,0);
+    assert.equal(button.clicks,2);
+  }
+});
+test('rows appended during disclosure take precedence over a newly visible end marker',async()=>{
+  const first=card({expanded:false}),cards=[first],f=bridge(cards),toggle=first.click.bind(first);
+  first.click=()=>{toggle();if(first.clicks===1){cards.push(card(sale));markEnd(f);}};
+  const r=await f.request(automatic);
+  assert.equal(r.historyPage.nextCursor,1);
+  const next=await f.request({...automatic,historyCursor:1,previousHistoryRequest:'test'});
+  assert.deepEqual(next.historicalFills,[sold]);
+  assert.equal(next.historyPage.pagination,'exhausted');
+});
+test('a replaced or prepended prefix invalidates an in-flight cursor before another disclosure',async()=>{
+  for(const prepend of [true,false]){
+    const second=card({...sale,expanded:false}),cards=[card(),second],f=bridge(cards);
+    assert.equal((await f.request(automatic)).historyPage.nextCursor,1);
+    cards.splice(0,prepend?0:1,card());
+    markEnd(f);
+    const r=await f.request({...automatic,historyCursor:1,previousHistoryRequest:'test'});
+    assert.equal(r.historyPage.pagination,'changed');
+    assert.deepEqual(r.historicalFills,[]);
+    assert.equal(second.clicks,0);
+  }
+});
+test('an initially empty list and an already scrolled list wait for delayed cards',async()=>{
+  for(const empty of [false,true]){
+    const cards=empty?[]:[card({expanded:false})];
+    const f=bridge(cards,[],observedAt,delayed(()=>cards.push(card({...sale,expanded:false}))));
+    f.document.scrollingElement={scrollHeight:900,clientHeight:800,scrollTop:100,scrollTo(){assert.fail('already at bottom');}};
+    const r=await f.request(automatic);
+    assert.deepEqual(r.historicalFills,empty?[sold]:[expected]);
+    if(!empty)assert.equal(r.historyPage.nextCursor,1);
+  }
+});
+test('only the extended dedicated scan returns verified pre-cutoff evidence',async()=>{
+  const now=observedAt+7*86400000;
+  for(const [button,expectedRow] of [[card({expanded:false}),expected],[card({...sale,expanded:false}),sold],
+    [payoutCard(payoutTitle,payoutDetails,false),payout]]){
+    const f=bridge([button],[],now);
+    const r=await f.request({...automatic,includeOlder:true});
+    assert.deepEqual([...r.historicalFills,...r.historicalPayouts],[expectedRow]);
+    assert.equal(r.historyPage.reachedCutoff,true);
+    const narrow=await f.request(automatic);
+    assert.deepEqual([...narrow.historicalFills,...narrow.historicalPayouts],[]);
+  }
+});
+test('a late page gets one bounded follow-up without reopening or double-counting the last fill',async()=>{
+  for(const loaded of [false,true]){
+    const first=card({expanded:false}),cards=[first];
+    const f=bridge(cards,[],observedAt,delayed(()=>{if(loaded)cards.push(card(sale));}));
+    const r=await f.request({...automatic,includeOlder:true});
+    assert.deepEqual(r.historicalFills,[expected]);
+    assert.equal(r.historyPage.pagination,'waiting');
+    const next=await f.request({...automatic,includeOlder:true,historyCursor:1,previousHistoryRequest:'test'});
+    assert.deepEqual(next.historicalFills,loaded?[sold]:[]);
+    if(!loaded){
+      assert.equal(next.historyPage.pagination,'incomplete');
+      assert.equal(next.historyPage.nextCursor,null);
+    }
+    assert.equal(first.clicks,2);
+  }
+});
+test('a virtualized tail cannot become a new first page just because it shows an end marker',async()=>{
+  const first=card({expanded:false}),tail=card({...sale,expanded:false});
+  const f=scrollFixture((cards,fixture)=>{cards.splice(0,1,tail);markEnd(fixture);});
+  f.cards[0]=first;
+  const r=await f.request({...automatic,includeOlder:true});
+  assert.equal(r.historyPage.pagination,'incomplete');
+  assert.equal(r.historyPage.reachedCutoff,false);
+  assert.deepEqual(r.historicalFills,[expected]);
+  assert.equal(tail.clicks,0);
+  const retry=await f.request({...automatic,includeOlder:true});
+  assert.equal(retry.historyPage.pagination,'incomplete');
+  assert.equal(tail.clicks,0);
+  f.cards.unshift(first);
+  const restored=await f.request({...automatic,includeOlder:true});
+  assert.equal(restored.historyPage.nextCursor,1);
 });

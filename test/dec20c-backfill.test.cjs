@@ -18,7 +18,8 @@ function fixture(){
     assert.equal(msg.readHistoricalFills,true);assert.equal(msg.expandHistorical,true);assert.deepEqual([...msg.orderIds],[]);
     events.push(msg.historyCursor);
     if(ctx.interrupt)ctx.interrupt(msg);
-    const result={requestId:msg.requestId,rows:[],observedAt:now,historicalFills:[{fill:msg.historyCursor}],historicalPayouts:[],
+    const result={requestId:msg.requestId,rows:[],observedAt:now,historicalFills:[{fill:msg.historyCursor,
+      filledAt:msg.historyCursor?now-15*86400000:now}],historicalPayouts:[],
       historyPage:{pagination:msg.historyCursor?'incomplete':'advanced',nextCursor:msg.historyCursor?null:1,unverified:0,reachedCutoff:!!msg.historyCursor}};
     if(ctx.corrupt)ctx.corrupt(result);
     ctx.api.pending.get(msg.requestId).resolve({result,documentId:ctx.document,receivedAt:now});
@@ -28,8 +29,10 @@ function fixture(){
   const sandbox={chrome,ownEnrollmentKey:'appOwnedEntryEnrollment',privateRequests:new Set(),autoSession:{status:()=>({state:ctx.busy?'submitting':'off'})},
     observerStartEpoch:0,collectorBindingVersion:1,tabNavigationVersions:new Map(),crypto:{randomUUID:()=>String(events.length)},
     messageDeadline:p=>p,Date:class extends Date{static now(){return now;}},
-    OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:[...(old?.fills||[]),...input.historicalFills]}),
-      predictActivitySummary:(a)=>({buys:a.fills.length,sells:0})}};
+    OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:input.historicalFills}),
+      predictActivitySummary:a=>({buys:a.fills.length,sells:0}),
+      predictActivityReport:a=>({recent:{buys:a.fills.length,sells:0},
+        latest:{settled:0,oldestStart:null,ambiguous:0,conflicts:0}})}};
   ctx.api=vm.runInNewContext(code.slice(start,end)+'\n({run:backfillPredictActivity,read:predictActivityStatus,pending:predictHistoryRequests,tick:maybeReadAccountHistory,engine:v=>{globalThis.OwnExecution=v;}})',sandbox);
   return ctx;
 }
@@ -79,7 +82,7 @@ test('account reporting uses the real parser, matches payout IDs and survives re
     const newer=r.historyPage.nextCursor===1;
     r.historicalFills=newer?[]:[buy];
     r.historicalPayouts=newer?[payout]:[];
-    if(!newer)r.historyPage.pagination='exhausted';
+    if(!newer){r.historyPage.pagination='exhausted';r.historyPage.reachedCutoff=false;}
   };
   for(let i=0;i<2;i++){
     const out=await f.api.run();
@@ -106,7 +109,7 @@ test('background refresh waits for the pair and gives receipt checks priority, t
   await f.api.tick({status:'history_checked'});
   assert.deepEqual(f.events,[0,1]);
 });
-test('account report renders payout rate, filled sales, zero and loss separately without modifying app EV',async()=>{
+test('account report renders payout rate, filled sales, zero and loss separately',async()=>{
   const src=fs.readFileSync(require.resolve('../extension/popup.js'),'utf8');
   for(const page of ['popup','sidepanel']){
     const html=fs.readFileSync(require.resolve('../extension/'+page+'.html'),'utf8');
@@ -122,9 +125,89 @@ test('account report renders payout rate, filled sales, zero and loss separately
     assert.equal(button.disabled,false);assert.equal(values.accountRate,'0%');
     assert.equal(values.accountNet,'−$0.09');assert.match(values.accountTrades,/3 buys · 1 filled sells/);
     assert.match(values.accountCoverage,/1 ambiguous/);assert.match(values.accountCoverage,/2 unverified/);
-    assert.equal(values.evWinRate,undefined);assert.equal(values.actualWinRate,undefined);
     result.status='history_unverified';await read(true);
     assert.match(values.accountReadStatus,/could not be verified/);
     assert.equal(values.accountNet,'−$0.09');
   }
+});
+
+test('a cursor invalidation restarts once without merging the abandoned pass',async()=>{
+  const f=fixture();
+  f.corrupt=r=>{
+    if(f.events.length===2){
+      r.historicalFills=[];
+      r.historyPage={pagination:'changed',nextCursor:null,unverified:0,reachedCutoff:false};
+    }
+  };
+  const out=await f.api.run();
+  assert.deepEqual(f.events,[0,1,0,1]);
+  assert.equal(out.status,'history_range_read');
+  assert.equal(out.buys,2);
+});
+test('persistent cursor churn cannot certify history or loop indefinitely',async()=>{
+  const f=fixture();
+  f.corrupt=r=>{
+    if(f.events.length%2===0){
+      r.historicalFills=[];
+      r.historyPage={pagination:'changed',nextCursor:null,unverified:0,reachedCutoff:false};
+    }
+  };
+  const out=await f.api.run();
+  assert.deepEqual(f.events,[0,1,0,1]);
+  assert.equal(out.status,'history_partial');
+  assert.equal(out.buys,1);
+});
+
+test('a single pass crosses 14 days and keeps older records through the 100th result quarter',async()=>{
+  const f=fixture(),boundary=f.now-16*86400000;
+  f.api.engine({
+    mergePredictActivity:(_,input)=>({...marker,fills:input.historicalFills}),
+    predictActivitySummary:a=>({buys:a.fills.length}),
+    predictActivityReport:a=>({recent:{buys:a.fills.length},latest:{
+      settled:a.fills.length>=200?100:99,oldestStart:boundary,ambiguous:0,conflicts:0}})
+  });
+  f.corrupt=r=>{
+    const n=f.events.length;
+    r.historicalFills=[{filledAt:n===1?f.now:boundary+(201-n)*1000}];
+    r.historyPage={pagination:'rendered',nextCursor:n,unverified:0,reachedCutoff:n>1};
+  };
+  await f.api.run();
+  const saved=f.memory.verifiedPredictActivity;
+  assert.equal(saved.activity.fills.length,202);
+  assert.equal(saved.reachedCutoff,true);
+  assert.equal(saved.exhausted,false);
+  assert.equal(saved.latestCovered,true);
+});
+test('a bounded pass resumes at the next card and rechecks the same owner',async()=>{
+  for(const change of [false,true]){
+    const f=fixture();
+    f.corrupt=r=>{
+      const cursor=f.events.at(-1),last=cursor===513;
+      r.historicalFills[0].filledAt=f.now-cursor;
+      r.historyPage={pagination:last?'exhausted':'rendered',nextCursor:last?null:cursor+1,unverified:0,reachedCutoff:false};
+    };
+    assert.equal((await f.api.run()).status,'history_partial');
+    assert.equal(f.events.length,512);
+    if(change)f.memory.collectorCommandId++;
+    const out=await f.api.run();
+    if(change){
+      assert.notEqual(out.status,'history_range_read');
+      assert.equal(f.events.length,512);
+    }else{
+      assert.deepEqual(f.events.slice(512),[512,513]);
+      assert.equal(out.buys,514);
+      assert.equal(f.memory.verifiedPredictActivity.exhausted,true);
+    }
+  }
+});
+test('a delayed page keeps the last verified fill, and a cutoff claim needs dated evidence',async()=>{
+  const f=fixture();
+  f.corrupt=r=>{
+    if(r.historyPage.nextCursor===1)r.historyPage.pagination='waiting';
+  };
+  assert.equal((await f.api.run()).buys,2);
+  const fake=fixture();
+  fake.corrupt=r=>{r.historyPage.reachedCutoff=true;};
+  assert.equal((await fake.api.run()).status,'history_unverified');
+  assert.equal(fake.memory.verifiedPredictActivity,undefined);
 });

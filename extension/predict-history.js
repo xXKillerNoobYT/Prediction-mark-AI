@@ -330,11 +330,11 @@
       if(!visible(button))continue;
       const text=compact(button.innerText),header=historicalHeader(text);
       if(header||/^\$[\d.,]+ or above (?:Limit (?:Buy|Sell)|Payout)\b/.test(text)
-        &&!/\b(?:cancelled|canceled|transfer)\b/i.test(text))cards.push({button,header});
+        &&!/\b(?:cancelled|canceled|transfer)\b/i.test(text))cards.push({button,header,row:button.parentElement,text});
     }
     return cards;
   }
-  function scanHistory(cards,observedAt,selected=cards){
+  function scanHistory(cards,observedAt,selected=cards,includeOlder=false){
     const found=new Map(),ambiguous=new Set(),requested=new Set(selected);
     const settlementPrices=new Map();
     for(const card of cards){
@@ -369,8 +369,12 @@
       unverified-=count;
       if((record.filledAt??record.settledAt)<cutoff){
         reachedCutoff=true;
-        if(!settlement&&Date.parse(record.marketWindow.end)>cutoff)cutoffQuarter=Date.parse(record.marketWindow.start);
-      }else if(settlement)historicalPayouts.push(record);
+        if(!includeOlder){
+          if(!settlement&&Date.parse(record.marketWindow.end)>cutoff)cutoffQuarter=Date.parse(record.marketWindow.start);
+          continue;
+        }
+      }
+      if(settlement)historicalPayouts.push(record);
       else historicalFills.push(record);
     }
     return {historicalFills,historicalPayouts,unverified,reachedCutoff,...(cutoffQuarter===undefined?{}:{cutoffQuarter})};
@@ -480,7 +484,7 @@
       &&navigator.userActivation?.hasBeenActive===false&&!touched;
     const fromWorker=sender=>!sender.tab&&!sender.documentId&&sender.frameId===undefined
       &&(sender.url===undefined||sender.url===chrome.runtime.getURL('background.js'));
-    async function disclose(button,read){
+    async function disclose(button,read,settle){
       const row=button.parentElement,name=compact(button.innerText),focus=document.activeElement;
       const stillOpen=()=>untouched()&&focus===document.activeElement&&button.parentElement===row&&visible(button)
         &&compact(button.innerText)===name&&disclosureOnly(button,true);
@@ -489,9 +493,12 @@
       try{
         button.click();
         await Promise.resolve();
-        if(!/Total (?:cost|credit|proceeds)|Realized (?:profit|loss)/.test(button.parentElement?.innerText))
-          await new Promise(resolve=>setTimeout(resolve,250));
-        if(stillOpen())read();
+        if(settle)await settle(stillOpen);
+        else{
+          if(!/Total (?:cost|credit|proceeds)|Realized (?:profit|loss)/.test(button.parentElement?.innerText))
+            await new Promise(resolve=>setTimeout(resolve,250));
+          if(stillOpen())read();
+        }
       }finally{
         try{
           if(stillOpen()){
@@ -510,33 +517,51 @@
         visible(node)&&/^(?:No more transactions|End of history)\.?$/i.test(compact(node.innerText)));
       return end?false:null;
     }
+    let continuation=null,missingHead=null;
+    function samePrefix(before,after){
+      return before.every(({button,row,text,header},i)=>button===after[i]?.button&&row===after[i].row
+        &&(text===after[i].text||header&&JSON.stringify(header)===JSON.stringify(after[i].header)));
+    }
+    // Background tabs throttle timers. Observe DOM changes and use one
+    // deadline per wait, including a final read when no mutation fires.
+    async function waitForHistory(ready){
+      if(ready())return;
+      await new Promise(resolve=>{
+        let observer;
+        const timer=setTimeout(finish,900);
+        function finish(){
+          observer?.disconnect();
+          clearTimeout(timer);
+          resolve();
+        }
+        if(typeof MutationObserver==='function'){
+          observer=new MutationObserver(()=>{if(ready())finish();});
+          observer.observe(document,{childList:true,subtree:true,characterData:true,attributes:true});
+        }
+      });
+    }
     async function appendHistory(cards,permitted){
       const scroll=document.scrollingElement;
       if(!scroll?.scrollTo||!permitted()||!scroll.clientHeight)return 'incomplete';
       const top=scroll.scrollTop,bottom=scroll.scrollHeight-scroll.clientHeight;
-      if(!Number.isFinite(top)||!Number.isFinite(bottom)||bottom<=top)return 'incomplete';
+      if(!Number.isFinite(top)||!Number.isFinite(bottom)||bottom<top)return 'incomplete';
       let position;
       const ownsPosition=()=>permitted()&&document.scrollingElement===scroll&&scroll.scrollTop===position;
       opening=true;
       try{
-        scroll.scrollTo({top:bottom,behavior:'instant'});
+        if(top!==bottom)scroll.scrollTo({top:bottom,behavior:'instant'});
         position=scroll.scrollTop;
         if(Math.abs(position-bottom)>=1)return 'incomplete';
-        const deadline=Date.now()+500;
-        for(let i=0;i<5&&ownsPosition();i++){
-          await new Promise(resolve=>setTimeout(resolve,100));
-          if(!ownsPosition()||Date.now()>=deadline||historyCards(document).length>cards.length||pageBoundary()===false)break;
-        }
+        await waitForHistory(()=>!ownsPosition()||historyCards(document).length>cards.length||pageBoundary()===false);
         if(!ownsPosition())return 'blocked';
       }finally{
-        try{if(ownsPosition())scroll.scrollTo({top,behavior:'instant'});}
+        try{if(top!==position&&ownsPosition())scroll.scrollTo({top,behavior:'instant'});}
         finally{opening=false;}
       }
       if(!permitted()||document.scrollingElement!==scroll||scroll.scrollTop!==top)return 'blocked';
       const after=historyCards(document);
       // A virtualized replacement or a prepended receipt invalidates the cursor.
-      if(!cards.every((entry,i)=>entry.button===after[i]?.button
-        &&JSON.stringify(entry.header)===JSON.stringify(after[i].header)))return 'incomplete';
+      if(!samePrefix(cards,after))return 'changed';
       if(after.length>cards.length)return 'advanced';
       return pageBoundary()===false?'exhausted':'incomplete';
     }
@@ -545,38 +570,91 @@
       const valid=fromWorker(sender)&&location.href===page&&!opening
         &&Array.isArray(message.orderIds)&&!message.orderIds.length
         &&(!expand||expand===true&&Number.isSafeInteger(cursor)&&cursor>=0);
-      const cards=valid?historyCards(document):[];
+      const focus=document.activeElement;
+      const permitted=()=>page===origin+historyPath+'?type=eventContracts'&&document.readyState==='complete'
+        &&untouched()&&focus===document.activeElement;
+      let cards=valid?historyCards(document):[];
+      if(valid&&expand&&cursor===0&&!cards.length&&permitted()){
+        opening=true;
+        try{await waitForHistory(()=>!permitted()||historyCards(document).length>0);}
+        finally{opening=false;}
+        cards=historyCards(document);
+      }
+      let changed=valid&&expand&&cursor>0&&(message.previousHistoryRequest!==undefined||message.includeOlder===true)
+        &&(!continuation||message.previousHistoryRequest!==continuation.requestId||cursor!==continuation.cursor
+          ||!samePrefix(continuation.cards,cards));
+      if(valid&&expand&&!changed&&cursor>0&&cursor===cards.length&&continuation?.waiting&&permitted()){
+        opening=true;
+        try{await waitForHistory(()=>!permitted()||historyCards(document).length!==cursor||pageBoundary()===false);}
+        finally{opening=false;}
+        cards=historyCards(document);
+        changed=!samePrefix(continuation.cards,cards);
+      }
       const selected=expand?cards.slice(cursor,cursor+1):cards;
+      const extended=valid&&expand===true&&message.includeOlder===true;
+      if(extended&&missingHead&&cards.some(card=>samePrefix([missingHead],[card])))missingHead=null;
+      const head=extended&&(cursor?continuation?.cards[0]:cards[0]);
       let result,observedAt=Date.now();
       const read=()=>{
         observedAt=Date.now();
-        result=scanHistory(cards,observedAt,selected);
+        result=scanHistory(cards,observedAt,selected,expand===true&&message.includeOlder===true);
       };
-      const button=selected[0]?.button,focus=document.activeElement;
-      const permitted=()=>page===origin+historyPath+'?type=eventContracts'&&document.readyState==='complete'
-        &&untouched()&&focus===document.activeElement;
+      const button=selected[0]?.button;
+      const settle=async stillOpen=>{
+        await waitForHistory(()=>{
+          if(!permitted()||!button.isConnected||button.parentElement!==selected[0].row
+            ||compact(button.innerText)!==selected[0].text)return true;
+          return stillOpen()&&!!historicalCard(button,selected[0].header,Date.now());
+        });
+        if(permitted()&&stillOpen())read();
+      };
       if(!expand)read();
-      else if(button&&selected[0].header&&permitted()){
-        if(button.getAttribute('aria-expanded')==='true')read();
+      else if(!changed&&!(extended&&missingHead)&&button&&selected[0].header&&permitted()){
+        if(button.getAttribute('aria-expanded')==='true'){
+          opening=true;
+          try{await settle(()=>button.getAttribute('aria-expanded')==='true'&&visible(button)
+            &&button.parentElement===selected[0].row&&compact(button.innerText)===selected[0].text);}
+          finally{opening=false;}
+        }
         else if(!opened.has(button)&&disclosureOnly(button)&&compact(button.parentElement.innerText)===compact(button.innerText))
-          await disclose(button,read);
+          await disclose(button,read,settle);
       }
       let pagination='incomplete',hasMore=null;
       if(!valid||location.href!==page||expand&&!permitted())pagination='blocked';
+      else if(extended&&missingHead)pagination='incomplete';
+      else if(changed)pagination='changed';
       else{
+        const current=expand?historyCards(document):cards;
         hasMore=pageBoundary();
-        if(expand&&button&&cursor+1<cards.length)pagination='rendered';
+        if(expand&&!samePrefix(cards,current))pagination='changed';
+        else if(expand&&button&&cursor+1<current.length)pagination='rendered';
         else if(hasMore===false)pagination='exhausted';
         else if(expand&&button&&selected[0].header&&hasMore===null&&!opened.has(button)
           &&button.getAttribute('aria-expanded')==='false'&&disclosureOnly(button)
           &&!document.querySelectorAll('main button[aria-expanded="true"]').length){
-          pagination=await appendHistory(cards,permitted);
+          pagination=await appendHistory(current,permitted);
           hasMore=pagination==='advanced'?true:pagination==='exhausted'?false:null;
         }
+        if(extended&&button&&pagination==='incomplete'&&result)pagination='waiting';
+        if(expand&&['rendered','advanced','waiting'].includes(pagination)){
+          const next=pagination==='advanced'?historyCards(document):current;
+          continuation={requestId,cursor:cursor+1,cards:next,waiting:pagination==='waiting'};
+        }else if(expand){
+          continuation=null;
+        }
+      }
+      // Losing the first card can leave only the virtualized tail visible.
+      // Never restart there and mistake its end marker for full coverage.
+      if(pagination==='changed'&&head&&!historyCards(document).some(card=>samePrefix([head],[card]))){
+        missingHead=head;
+        continuation=null;
+        pagination='incomplete';
+        hasMore=null;
       }
       if(pagination==='blocked')result=null;
+      if(pagination==='changed')result={unverified:message.includeOlder===true?0:selected.length};
       const {historicalFills=[],historicalPayouts=[],unverified=selected.length,reachedCutoff=false}=result??{};
-      const historyPage={nextCursor:['rendered','advanced'].includes(pagination)?cursor+1:null,hasMore,pagination,
+      const historyPage={nextCursor:['rendered','advanced','waiting'].includes(pagination)?cursor+1:null,hasMore,pagination,
         unverified,reachedCutoff,complete:false,...(result?.cutoffQuarter!==undefined?{cutoffQuarter:result.cutoffQuarter}:{})};
       await chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId,rows:[],observedAt,historicalFills,historicalPayouts,historyPage});
     }
