@@ -2406,6 +2406,7 @@ test('source recovery blocks all trade choices until companion freshness is conf
 test('source recovery arriving during preparation prevents a late Manual commit',async()=>{
   const fixture=candidateFixture('YES'),prepareGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),prepareGate});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   const selecting=f.click('yesSelectBUY');await f.flush();
   assert.equal(f.panelMessages.filter(value=>value.event==='PREPARE').length,1);
   f.updateProvider({safety:{state:'syncing',ready:false,acquisitionGrace:true}});f.render();await f.flush();
@@ -2808,6 +2809,7 @@ test('budget enrollment is explicit and missing enrolled history has distinct re
 test('selecting another ineligible side revokes a prior review before reading the new proposal',async()=>{
   const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
   assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
   await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
@@ -2817,6 +2819,7 @@ test('selecting another ineligible side revokes a prior review before reading th
 test('a pending Jev Stop cannot prepare another candidate and unavailable gauges do not announce numeric strength',async()=>{
   const fixture=candidateFixture('YES'),providerStopGate=deferred();fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),providerStopGate});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   await f.click('yesSelectBUY');const stopping=f.click('toggleJev');await f.flush();await f.click('yesSelectBUY');
   assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);providerStopGate.resolve();await stopping;
@@ -3017,6 +3020,7 @@ test('unknown submission outcomes remain visible and are never replayed by refre
   const fixture=candidateFixture('YES');
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
     commitOutcome:{kind:'UNKNOWN',reason:'submission_outcome_unconfirmed'}});
+  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   await f.click('yesSelectBUY');await f.click('submitManualOrder');
   for(let i=0;i<3;i++){f.render();await f.flush();await f.click('submitManualOrder');}
   assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
@@ -3029,6 +3033,7 @@ test('Manual shows the quantity error only on the attempted side and never retri
   const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
     commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',receiptDiagnostic:'review_quantity_error'}});
+  await f.click('checkTicket');assert.equal(f.elements.get('noSelectBUY').disabled,false);
   await f.click('noSelectBUY');
   assert.match(f.elements.get('noFillState').textContent,/quantity error.*unconfirmed/);
   assert.doesNotMatch(f.elements.get('yesFillState').textContent,/quantity error/);
@@ -3090,6 +3095,7 @@ test('Manual preparation failure stays on the affected card across passive reads
   const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
     privateReplies:{PREPARE:{snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason:'ticket_quantity_unverified'}}}});
+  await f.click('checkTicket');assert.equal(f.elements.get('noSelectBUY').disabled,false);
   await f.click('noSelectBUY');await f.click('checkTicket');f.render();
   assert.match(f.elements.get('noFillState').textContent,/Last Buy NO stopped during form preparation.*ticket quantity unverified/);
   assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Last Buy/);
@@ -3104,6 +3110,7 @@ test('a compact completion reports Done separately and keeps the order reference
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
       commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',
         receiptDiagnostic:dismissed?'completion_dismissed':'completion_recorded'}});
+    await f.click('checkTicket');assert.equal(f.elements.get('noSelectBUY').disabled,false);
     await f.click('noSelectBUY');
     const card=f.elements.get('noFillState').textContent;
     assert.match(card,dismissed?/dismissed Done/:/could not confirm Done/);
@@ -3121,6 +3128,7 @@ test('receipt diagnostic stays visible for the current Manual unknown across pas
   const readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'IDLE'}};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,readReply,
     commitOutcome:{...unknown,receiptDiagnostic:'review_gone'}});
+  await f.click('checkTicket');assert.equal(f.elements.get('noSelectBUY').disabled,false);
   await f.click('noSelectBUY');
   const status=()=>f.elements.get('manualOrderStatus').textContent;
   assert.match(status(),/UNKNOWN.*own submission unresolved.*Original review disappeared/);
@@ -3141,6 +3149,7 @@ test('receipt diagnostic from a delayed commit cannot overwrite the next collect
   const fixture=candidateFixture('NO'),commitGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate,
     commitOutcome:{kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry',receiptDiagnostic:'review_gone'}});
+  await f.click('checkTicket');assert.equal(f.elements.get('noSelectBUY').disabled,false);
   const selected=f.click('noSelectBUY');await f.flush();
   assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
   await f.setStorage({collectorCommandId:fixture.state.collectorCommandId+1});
@@ -3163,6 +3172,7 @@ for(const transition of ['clear-first','read-first','reply-during-clear','reply-
     const rebind=()=>f.setStorage({collectorReadyCommandId:f.state.collectorCommandId,observationBinding:{...bound}});
     const status=()=>f.elements.get('manualOrderStatus').textContent;
     const onlyUnknown=()=>assert.equal(status(),'Order preparation: UNKNOWN · own submission unresolved');
+    await f.click('checkTicket');assert.equal(f.elements.get('noSelectBUY').disabled,false);
     const submitted=f.click('noSelectBUY');await f.flush();
     assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='COMMIT').length,1);
     if(delayed){
@@ -4980,9 +4990,50 @@ for(const side of ['YES','NO']){
     assert.equal(f.elements.get('submitManualOrder').disabled,false);
     assert.equal(f.panelMessages.some(m=>['PAUSE','PREPARE','COMMIT'].includes(m.event)),false);
   });
+  for(const change of ['aged before click','expired during read','document','run']){
+    test('Manual Review pins original evidence on '+side+' despite '+change,async()=>{
+      const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture);
+      if(change.includes('aged')||change.includes('expired'))snapshot.observedAt=new Date(fixture.now-4950).toISOString();
+      const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+        executionBook:ownedBookFixture(fixture,snapshot),workflowStatus:{limits:{minRating:1}}};
+      options.executionBook.activeRun.runId='original-run';
+      const f=await harness(options);await f.click('checkTicket');await f.flush();
+      const gate=deferred();options.readGate=gate;
+      assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+      const later=fixture.now+100;
+      options.privateSnapshot={...snapshot,observedAt:new Date(later).toISOString()};
+      if(change==='document')options.privateSnapshot.binding={...snapshot.binding,documentId:'replacement'};
+      if(change==='run')options.executionBook={...options.executionBook,activeRun:{...options.executionBook.activeRun,runId:'different'}};
+      if(change==='aged before click')f.setNow(later);
+      const selected=f.click(prefix+'SelectBUY');await f.flush();
+      f.setNow(later);gate.resolve();await selected;await f.flush();
+      assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);
+    });
+  }
+  test('Manual Review pins the clicked price before the first ticket read '+side,async()=>{
+    const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture);
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+      executionBook:ownedBookFixture(fixture,snapshot),workflowStatus:{limits:{minRating:1}}};
+    const f=await harness(options);await f.click('checkTicket');await f.flush();
+    const gate=deferred();options.readGate=gate;
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+    assert.equal(f.elements.get(prefix+'Recommended').textContent,'34¢');
+    const selected=f.click(prefix+'SelectBUY');await f.flush();
+    const o=fixture.state.observation,at=new Date(fixture.now+100).toISOString();
+    const next=PublicRecords.sanitizeObservation(pairedObservation({...o,observedAt:at,pairs:o.pairs.map(p=>{
+      const move=p.side===side?1:-1;
+      return {...p,observedAt:at,bid:p.bid+move,ask:p.ask+move};
+    })}));
+    f.setNow(fixture.now+100);
+    await f.setStorage({observation:next,spot:spotObservation(at),collectorCommandId:1,collectorReadyCommandId:1,
+      observationBinding:{collectorCommandId:1,eventTabId:f.state.eventTabId,sourceUrl:next.sourceUrl,roundKey:next.roundKey}});
+    f.render();await f.flush();gate.resolve();await selected;await f.flush();
+    assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);
+  });
   test('Manual Review vetoes a changed quote while preparing '+side,async()=>{
     const fixture=candidateFixture(side),snapshot=privateFixture(fixture),prepareGate=deferred();
     const f=await harness({...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,prepareGate});
+    await f.click('checkTicket');assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
     const selected=f.click(prefix+'SelectBUY');await f.flush();
     assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
     await advancePublicCandidate(f,fixture,new Date(fixture.now+100).toISOString(),{bid:41});
@@ -4999,7 +5050,9 @@ for(const side of ['YES','NO']){
       const order=['review_fields_unverified','proposal_expired'].includes(reason)?{kind:'PAUSED',reason}:{kind:'REVIEW_READY',review};
       const options={...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,
         privateReplies:{PREPARE:{snapshot,status:{kind:'PAUSED'},order}}};
-      const f=await harness(options);await f.click(prefix+'SelectBUY');
+      const f=await harness(options);
+      await f.click('checkTicket');assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+      await f.click(prefix+'SelectBUY');
       assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
       assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
       options.readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
@@ -5021,7 +5074,9 @@ for(const side of ['YES','NO']){
     review.id='fixture-review';
     const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,diagnostics:true,
       commitOutcome:{kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',observeUntil:fixture.now+1000,review}};
-    const f=await harness(options);await f.click(prefix+'SelectBUY');
+    const f=await harness(options);
+    await f.click('checkTicket');assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+    await f.click(prefix+'SelectBUY');
     options.executionBook={...ownedBookFixture(fixture,snapshot),state:'held',reason:'own_submission_unresolved'};
     await f.click('checkTicket');
     assert.match(f.elements.get(prefix+'FillState').textContent,/Waiting for broker receipt/);
@@ -5055,7 +5110,9 @@ for(const side of ['YES','NO']){
       const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
         commitOutcome:{kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',observeUntil:fixture.now+1000,review}};
       if(outcome==='missing deadline')delete options.commitOutcome.observeUntil;
-      const f=await harness(options);await f.click(prefix+'SelectBUY');await f.flush();
+      const f=await harness(options);
+      await f.click('checkTicket');assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+      await f.click(prefix+'SelectBUY');await f.flush();
       const reports=()=>f.providerRequests.filter(r=>r.url.endsWith('/safety/issue')).map(r=>r.body.active);
       if(outcome==='missing deadline'){
         assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN/);

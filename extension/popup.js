@@ -128,6 +128,7 @@ if (globalThis.chrome?.storage) {
   const entryRatingDisplayMs=60000;
   let executionAttempt=null,executionSafetyReported=null;
   let lastBuyCheck=null;
+  const displayedBuys=new Map();
   const receiptDiagnosticText=new Map([
     ['review_quantity_error','Robinhood reported a quantity error. Submission is unconfirmed. Check broker history before trying again.'],
     ['review_still_visible','Original review stayed visible after the click.'],
@@ -856,7 +857,11 @@ if (globalThis.chrome?.storage) {
         const blocker=manualActionBlock(proposal);
         button.hidden=actionName!=='BUY'&&!proposal;
         button.disabled=blocker!==null;
-        if(actionName==='BUY')buy[side]={hidden:button.hidden,disabled:button.disabled,blocker};
+        if(actionName==='BUY'){
+          buy[side]={hidden:button.hidden,disabled:button.disabled,blocker};
+          if(!button.disabled)displayedBuys.set(side,buyIntent(proposal));
+          else displayedBuys.delete(side);
+        }
         else button.textContent=proposal?`${actionName.replace('_',' ')}${actionName==='HOLD'?'':' & submit'} ${proposal.strength??'—'}/10 ${proposal.action==='BUY_MORE'?'EV':''}`:actionName;
       }
       if(state.liveSyncEnabled===true){
@@ -2116,6 +2121,19 @@ if (globalThis.chrome?.storage) {
       }
     }finally{if(privateRead===read)privateRead=null;if(mutation&&privateMutation===mutation)privateMutation=null;render();}
   }
+  function buyIntent(p){
+    return {proposal:p,owner:JSON.stringify([receiptDisplayBinding(privateSnapshot?.binding),executionBook?.activeRun?.runId,
+      executionBook?.ledgerId,p?.eligibilityScope,workflowGeneration,workflowStatus.deadline,entryAuthority?.instance,entryAuthority?.epoch])};
+  }
+  function changedBuyIntent(original,p){
+    const selected=original?.proposal;
+    if(!selected||!p||original.owner!==buyIntent(p).owner)return 'proposal_changed';
+    if(!Number.isFinite(selected.validUntil)||Date.now()>=selected.validUntil||Date.now()<selected.validFrom)return 'proposal_expired';
+    if(p.askCents!==selected.askCents||p.bidCents!==selected.bidCents)return 'quote_changed';
+    if(!p.id||p.id!==selected.id||p.quantity!==selected.quantity||p.limits?.recommendedCents!==selected.limits?.recommendedCents)
+      return 'proposal_changed';
+    return null;
+  }
   async function selectProposal(side,action){
     if(manualStatus.kind==='AWAITING_RECEIPT'||action==='BUY'&&newBuyBlock())return;
     if(privateMutation||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting())return;
@@ -2126,6 +2144,11 @@ if (globalThis.chrome?.storage) {
     if(privateRead&&manualActionBlock(actionProposals()?.sides[side]?.find(value=>value.action===action))!==null){
       if(action==='BUY'&&workflowStatus.mode==='manual')renderActions(Date.now());
       return;
+    }
+    // Keep the terms shown on the card before PAUSE or a fresh account read can replace them.
+    const selected=action==='BUY'?displayedBuys.get(side):null;
+    if(selected&&changedBuyIntent(selected,actionProposals()?.sides[side]?.find(p=>p.action==='BUY'))){
+      render();return;
     }
     const mutation=beginPrivateMutation();if(!mutation)return;
     let binding=null;
@@ -2154,6 +2177,8 @@ if (globalThis.chrome?.storage) {
       const proposal=actionProposals()?.sides[side]?.find(value=>value.action===action);
       const entryDecision=action==='BUY'?Proposals.entryDecision(proposal,actionThreshold()):null;
       if(proposal?.reviewOnlyId|| (entryDecision?!entryDecision.eligible:!proposal?.eligible)){manualStatus={kind:'PAUSED',reason:entryDecision?.blocker||proposal?.reasons?.[0]||'proposal_unavailable'};return;}
+      const changed=action==='BUY'&&changedBuyIntent(selected,proposal);
+      if(changed){manualStatus={kind:'PAUSED',reason:changed};return;}
       manualStatus={kind:'PREPARING'};render();
       stage='form preparation';
       const result=await privateRequest('PREPARE',{...proposal,entryAuthority:authority});if(!privateOperationCurrent(mutation))return;acceptPrivate(result);
@@ -2166,16 +2191,17 @@ if (globalThis.chrome?.storage) {
       await refreshWorkflow();if(!privateOperationCurrent(mutation))return;
       if(!manualWorkflowReady()||sourceRecoveryWaiting()){manualStatus={kind:'PAUSED',reason:sourceRecoveryWaiting()?'waiting_for_fresh_data':'workflow_stopped'};await privateRequest('PAUSE');return;}
       const current=actionProposals()?.sides[side]?.find(value=>value.action===action),review=manualStatus.review;
-      const reason=action==='BUY'&&Date.now()>=proposal.validUntil?'proposal_expired'
+      const reason=selected&&changedBuyIntent(selected,current)||(
+        action==='BUY'&&Date.now()>=proposal.validUntil?'proposal_expired'
         :action==='BUY'&&current&&(current.askCents!==proposal.askCents||current.bidCents!==proposal.bidCents)?'quote_changed'
         :current?.id!==proposal.id?'proposal_changed'
         :review.action!==action||review.side!==side||review.quantity!==proposal.quantity
           ||review.limitCents!==proposal.limits.recommendedCents||review.binding?.roundKey!==proposal.roundKey?'review_changed'
-        :action==='BUY'?reviewedBuyBlock(current,review,mutation):current?.eligible?null:'proposal_changed';
+        :action==='BUY'?reviewedBuyBlock(current,review,mutation):current?.eligible?null:'proposal_changed');
       if(reason){manualStatus={kind:'PAUSED',reason};await privateRequest('PAUSE');return;}
       stage=null;
       beginExecutionAttempt(review);
-      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id,...(action==='BUY'?{expiresAt:Math.min(proposal.validUntil,current.validUntil,Date.parse(review.preparedAt)+5000)}:{})});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,true);
+      const receipt=await privateRequest('COMMIT',undefined,{reviewId:review.id,...(action==='BUY'?{expiresAt:Math.min(selected.proposal.validUntil,proposal.validUntil,current.validUntil,Date.parse(review.preparedAt)+5000)}:{})});if(!privateOperationCurrent(mutation))return;acceptPrivate(receipt,true);
     }finally{
       if(stage&&binding&&privateOperationCurrent(mutation)&&!stopRequested&&binding===receiptDisplayBinding(privateSnapshot?.binding)){
         const reason=manualStatus.reason;
