@@ -3607,3 +3607,46 @@ test('Manual final shutdown after receipt timeout preserves the dispatch and its
   assert.deepEqual([end.state,end.remainingCycles,end.stopPending,end.diagnostic.nativePause],
     ['completed',0,false,'acknowledged']);
 });
+
+for(const card of ['expired final','successor','expired original','unverified final','wrong generation','intervening quarter']){
+  test('Manual deadline after a first-round fill with '+card+' displayed',async()=>{
+    const f=fixture({feed:true,realWorkflow:true,pauseOrder:{kind:'PAUSED',reason:'user_pause'}});
+    Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();
+    await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
+    assert.equal(start.state,'running');
+    const end=Date.parse(start.deadline),status=()=>f.call({type:'WORKFLOW_STATUS'});
+    const reviewId=await f.prepare();
+    const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(reply.order.kind,'FILLED');
+    const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    const samples=card==='expired original'?[]:card==='intervening quarter'?[end-1700000]:[end-1700000,end-850000,end-3000];
+    for(const marketAt of samples){
+      f.moveTo(fixture({feed:true,marketAt}));
+      await f.capture();
+      assert.equal((await status()).state,'running');
+    }
+    if(card==='unverified final')f.moveTo(fixture({feed:'dom-only',marketAt:end-1000}));
+    if(card==='wrong generation')f.state.observation.acquisition.generation='different';
+    if(card==='successor')f.moveTo(fixture({feed:true,marketAt:end+1000}));
+    else f.advance(end+1000-vm.runInContext('Date.now()',f.context));
+    f.provider.running=false;
+    Object.assign(f.provider.analysisSession,{phase:'completed',elapsedWindows:3,running:false});
+    const count=()=>f.events.filter(x=>x.event==='PAUSE').length,before=count();
+    for(const delay of [0,1000,1000,30000,60000,30000]){
+      f.advance(delay);await status();await new Promise(setImmediate);
+    }
+    const result=await status();
+    assert.equal(result.remainingCycles,0);
+    assert.equal(f.clicks(),1);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+    if(['unverified final','wrong generation','intervening quarter'].includes(card)){
+      assert.equal(result.reason,'stop_unconfirmed');assert.equal(count(),before);
+    }else{
+      assert.equal(result.state,'completed');assert.equal(count()-before,1);
+      assert.equal(result.diagnostic.nativePause,'acknowledged');
+    }
+  });
+}

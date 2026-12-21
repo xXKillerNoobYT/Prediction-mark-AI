@@ -888,7 +888,8 @@ function manualStopPage(state,hold){
   if(o.roundKey===hold.roundKey)return o.sourceUrl===hold.sourceUrl&&contractFingerprint===hold.contractFingerprint?contractFingerprint:null;
   // On a changed page check identity at capture only. This is never a trading proof.
   const captured=Date.parse(o.observedAt);
-  return o.window?.start===hold.confirmationStart&&captured<=Date.now()
+  const finalPage=o.window?.end===hold.confirmationStart&&Date.parse(o.window.start)>=Date.parse(hold.windowEnd);
+  return (finalPage||o.window?.start===hold.confirmationStart)&&captured<=Date.now()
     &&PublicSettlementProof.captureIdentity(o,{roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint},captured)?contractFingerprint:null;
 }
 function matchesManualStop(book,order,hold){
