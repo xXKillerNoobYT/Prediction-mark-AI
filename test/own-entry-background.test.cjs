@@ -3650,3 +3650,26 @@ for(const card of ['expired final','successor','expired original','unverified fi
     }
   });
 }
+
+test('Auto Review diagnostic survives the final-cycle workflow disarm only until user Stop',async()=>{
+  const f=fixture({feed:true,realWorkflow:true,receiptDiagnostic:'review_still_visible'});
+  f.offer('YES',23);
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const start=await f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:1,limits:{...limits,roundLimit:1},requireStopped:true});
+  assert.equal(start.automatic.state,'armed');
+  const paused=await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(paused.receiptDiagnostic,'review_still_visible');
+  const {automatic}=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(automatic.state,'disarmed');
+  assert.equal(automatic.reason,'execution_uncertain');
+  assert.equal(automatic.lastSubmissionStage,'execution_uncertain');
+  assert.equal(automatic.lastReceipt,'awaiting_receipt');
+  assert.equal(automatic.receiptDiagnostic,'review_still_visible');
+  await f.call({type:'WORKFLOW_STOP'});
+  assert.equal((await f.call({type:'AUTO_STATUS'})).receiptDiagnostic,undefined);
+  assert.equal(f.clicks(),1);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
+});

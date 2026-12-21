@@ -1618,7 +1618,8 @@ if (globalThis.chrome?.storage) {
       +` Stop replies: provider ${value.providerStop.replaceAll('_',' ')}, native ${value.nativePause.replaceAll('_',' ')}.${value.clock==='reversed'?' Clock moved backwards.':''}${detail}`;
   }
   function autoReviewWarning(auto){
-    return auto?.state==='paused'&&auto.reason==='execution_uncertain'&&auto.lastReceipt==='awaiting_receipt'
+    return (auto?.state==='paused'||auto?.state==='disarmed'&&auto.lastSubmissionStage==='execution_uncertain')
+      &&auto.reason==='execution_uncertain'&&auto.lastReceipt==='awaiting_receipt'
       &&auto.receiptDiagnostic==='review_still_visible'
       ?' Review remained visible after the click. No broker acknowledgment was verified. Do not submit again. Check the order in Robinhood.':'';
   }
@@ -1849,6 +1850,7 @@ if (globalThis.chrome?.storage) {
       ||!Number.isInteger(value.limits.roundLimit)||value.limits.roundLimit<0||!Number.isFinite(value.limits.runningCostCentsPerOrder)||value.limits.runningCostCentsPerOrder<0))throw Error('armed_limits_unverified');
     automaticStatus={state:value.state,reason:typeof value.reason==='string'?value.reason:null,recoveryPending:value.recoveryPending===true,canArm:value.canArm===true,
       limits:value.limits||null,progress:value.progress||null,lastReceipt:value.lastReceipt,
+      lastSubmissionStage:value.lastSubmissionStage==='execution_uncertain'?value.lastSubmissionStage:null,
       receiptDiagnostic:value.receiptDiagnostic==='review_still_visible'?value.receiptDiagnostic:null};
     automaticCheckedAt=Date.now();
   }

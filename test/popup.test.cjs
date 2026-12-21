@@ -2704,13 +2704,15 @@ test('Auto shows a verified late receipt separately from the pause and ignores u
 });
 
 test('Auto Review diagnostic warns against a repeat only for the uncertain click awaiting a receipt',async()=>{
-  for(const override of [{},{lastReceipt:'filled_receipt'},{receiptDiagnostic:'PRIVATE_CANARY'},{state:'disarmed'}]){
+  for(const override of [{},{lastReceipt:'filled_receipt'},{receiptDiagnostic:'PRIVATE_CANARY'},{state:'disarmed'},
+    {state:'disarmed',lastSubmissionStage:'execution_uncertain'},{state:'disarmed',lastSubmissionStage:'execution_uncertain',reason:'user_stopped'}]){
+    const warn=!Object.keys(override).length||override.lastSubmissionStage==='execution_uncertain'&&!override.reason;
     const automaticStatus={state:'paused',reason:'execution_uncertain',lastReceipt:'awaiting_receipt',receiptDiagnostic:'review_still_visible',...override};
     const workflowStatus={state:'running',mode:'auto',cycleLimit:5,remainingCycles:4,automatic:automaticStatus};
     const f=await harness({panel:true,automaticStatus,workflowStatus});
-    assert.equal(f.elements.get('workflowStatus').textContent.includes('Do not submit again'),!Object.keys(override).length);
+    assert.equal(f.elements.get('workflowStatus').textContent.includes('Do not submit again'),warn);
     const message=f.elements.get('automaticStatus').textContent;
-    if(!Object.keys(override).length)assert.match(message,/Review remained visible after the click.*broker acknowledgment.*Do not submit again/i);
+    if(warn)assert.match(message,/Review remained visible after the click.*broker acknowledgment.*Do not submit again/i);
     else assert.doesNotMatch(message,/Review remained visible|PRIVATE_CANARY/);
   }
 });

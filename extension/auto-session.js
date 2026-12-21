@@ -134,7 +134,8 @@
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null,
         ...(lastSubmissionStage?{lastSubmissionStage}:{}),
         ...(lastReceipt?{lastReceipt}:{}),
-        ...(state==='paused'&&reason==='execution_uncertain'&&lastReceipt==='awaiting_receipt'&&lastReview.reviewVisible
+        ...((state==='paused'||state==='disarmed'&&lastSubmissionStage==='execution_uncertain')
+          &&reason==='execution_uncertain'&&lastReceipt==='awaiting_receipt'&&lastReview.reviewVisible
           ?{receiptDiagnostic:'review_still_visible'}:{}),
         ...(entryEvaluation&&now()>=entryEvaluation.evaluatedAt&&now()<entryEvaluation.expiresAt?{entryEvaluation:clone(entryEvaluation)}:{})};
     }
