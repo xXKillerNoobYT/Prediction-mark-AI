@@ -27,7 +27,14 @@
   }
   function create({document,location,documentId,readPublic,now=Date.now}) {
     let nodeId=0,writing=false,fields=null,reviewOwnership=null,summaryOrigin=null;const nodes=new WeakMap(),accountHistory=new Map();
-    let guardedReview=null,pendingDone=null;
+    let guardedReview=null,pendingDone=null,pendingObservation=null;
+    function cancelObservation(){
+      pendingObservation?.close();pendingObservation=null;
+      pendingDone?.close();pendingDone=null;
+    }
+    async function observeCompletion(request,check=()=>false){
+      return pendingObservation?.observe(request,check)??null;
+    }
     const hasInactiveBook=o=>o?.pairs?.some(row=>row.quoteEvidence?.quoteState==='inactive');
     const nativeQuote=value=>{
       const match=/^(?:Limit Price(?: \([¢$]\))?\s*)?Bid\s+(\d+(?:\.\d+)?¢|\$\d+(?:\.\d+)?)\s*·\s*Ask\s+(\d+(?:\.\d+)?¢|\$\d+(?:\.\d+)?)$/i.exec(normalized(value));
@@ -792,11 +799,11 @@
         ||all(document,'button, [role="button"]').some(other=>other!==node&&text(other)==='Done'))return null;
       return node;
     }
-    async function dismissCompletion(proof,check=()=>false){
+    async function dismissCompletion(proof,check=()=>false,reportPosition){
       const pending=pendingDone;
       if(!pending)return false;
       pendingDone=null;
-      try{return await pending.dismiss(proof,check);}
+      try{return await pending.dismiss(proof,check,reportPosition);}
       finally{pending.close();}
     }
     function watchCompletion(slot,scope,button,review,permit,startedAt,existingIds){
@@ -807,6 +814,7 @@
       const previousControls=new WeakSet(document.querySelectorAll('button, [role="button"]'));
       let clickedAt=null,submitted=false,conflict=false,changed=false,removed=false,successor,pendingId;
       let panel,done,observedPrice,expiry,pendingTime,compactPayout,doneChanged=false;
+      let deadline=permit.expiresAt,observationTimer,closed=false;
       const events=['click','input','change','submit'];
       function interaction(event){
         if(writing&&event.type==='click'&&event.target===button&&clickedAt===null)clickedAt=now();
@@ -820,6 +828,8 @@
           if(compactPayout&&[...record.removedNodes].some(node=>node.contains(compactPayout.label)||node.contains(compactPayout.amount)))compactPayout=null;
           if(expiry!==undefined&&(record.target===parent||parent.contains(record.target)))conflict=true;
           if(record.type!=='childList')continue;
+          if(permit.observeUntil&&[...record.removedNodes].some(node=>node.contains(parent)
+            ||left?.tagName==='HEADER'&&node.contains(identity)))conflict=true;
           if(record.target===scope)changed=true;
           if(record.target!==parent)continue;
           for(const node of record.removedNodes){
@@ -834,6 +844,8 @@
       }
       const observer=new MutationObserver(mutations);
       observer.observe(parent,{childList:true,subtree:true});
+      if(permit.observeUntil)for(let ancestor=parent.parentNode;ancestor;ancestor=ancestor.parentNode)
+        observer.observe(ancestor,{childList:true});
       for(const event of events)document.addEventListener(event,interaction,true);
       // A changed control loses its dismissal permission permanently. The
       // purchase facts and any later ID or timestamp remain independently readable.
@@ -860,7 +872,7 @@
         if(all(result,'button, [role="button"]').some(control=>previousControls.has(control)))return null;
         pinControl(result);
         const details=completionDetails(result,review,o),observedAt=now();
-        if(!details||expectedPrice!==undefined&&details.priceCents!==expectedPrice||observedAt<clickedAt||observedAt>=permit.expiresAt)return null;
+        if(!details||expectedPrice!==undefined&&details.priceCents!==expectedPrice||observedAt<clickedAt||observedAt>=deadline)return null;
         const {priceCents,brokerOrderId,feeCents,sourceUpdatedAt}=details,quantity=review.quantity;
         const candidateId=details.pendingId??brokerOrderId;
         if(pendingId&&pendingId!==candidateId||existingIds.has(candidateId)){conflict=true;return null;}
@@ -885,7 +897,7 @@
       // observe the very same result and Done control, never dispatch again.
       async function follow(result,first,check,attempt){
         const done=all(result,'button, [role="button"]')[0];
-        for(let poll=attempt+1;poll<waitAttempts&&permit.expiresAt-now()>200;poll++){
+        for(let poll=attempt+1;poll<waitAttempts&&deadline-now()>200;poll++){
           await new Promise(resolve=>setTimeout(resolve,40));
           if(!check()||!result.contains(done)||all(result,'button, [role="button"]')[0]!==done)return null;
           const next=read(result,first.completion.priceCents);
@@ -894,24 +906,24 @@
         return pendingTime?null:first;
       }
       function close(){
-        clearTimeout(expiry);observer.disconnect();
+        closed=true;clearTimeout(observationTimer);clearTimeout(expiry);observer.disconnect();
         for(const event of events)document.removeEventListener(event,interaction,true);
       }
       // Keep the original control and interaction monitor only through the
       // immediate journal readback. An ordinary ticket read cannot recreate it.
       function hold(outcome,current){
         mutations(observer.takeRecords());
-        if(!done||doneChanged||!outcome||conflict||!current()||now()>=permit.expiresAt)return false;
+        if(!done||doneChanged||!outcome||conflict||!current()||now()>=deadline)return false;
         if(!outcome.receipt&&(!compactPayout||pendingId||pendingTime))return false;
         const {observedAt}=outcome.receipt||outcome.completion;
         const expected={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
           generation:permit.binding.generation,observedAt,...(outcome.receipt?
             {brokerOrderId:outcome.receipt.brokerOrderId,sourceUpdatedAt:outcome.receipt.sourceUpdatedAt}:{})};
         const original=done,body=panel;
-        const held={close,async dismiss(proof,check){
+        const held={close,async dismiss(proof,check,reportPosition){
           if(!outcome.receipt&&(proof?.brokerOrderId!==undefined||proof?.sourceUpdatedAt!==undefined))return false;
           if(Object.keys(expected).some(key=>proof?.[key]!==expected[key])||!current()||!check()
-            ||now()<observedAt||now()>=permit.expiresAt||doneControl(body)!==original
+            ||now()<observedAt||now()>=deadline||doneControl(body)!==original
             ||conflict||doneChanged)return false;
           const confirmed=read(body,observedPrice);
           if(!confirmed||conflict||doneChanged)return false;
@@ -919,34 +931,94 @@
             if(!confirmed.receipt||!['brokerOrderId','sourceUpdatedAt','feeCents'].every(key=>confirmed.receipt[key]===outcome.receipt[key]))return false;
           }else if(!confirmed.completion||!compactPayout||pendingId||pendingTime)return false;
           if(!click(original,()=>{
-            if(!current()||!check()||now()>=permit.expiresAt)return false;
+            if(!current()||!check()||now()>=deadline)return false;
             mutations(observer.takeRecords());
             if(conflict||doneChanged)return false;
             close();return true;
           }))return false;
-          let absent=false;
+          let absent=false,matched=false;
           for(let i=0;i<7;i++){
             if(!check())return false;
             const gone=!original.isConnected&&!all(document,'button, [role="button"]').some(node=>text(node)==='Done')
               &&!text(document.body).includes('order is complete');
             if(absent&&gone){
-              const {binding}=readAccount(review.binding.tabId);
-              return check()&&['documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint']
-                .every(key=>binding?.[key]===review.binding[key]);
+              const {binding,position}=readAccount(review.binding.tabId);
+              if(!check()||!['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint']
+                .every(key=>binding?.[key]===review.binding[key]))return false;
+              // Disappearance and a matching visible position are independent of the journal receipt.
+              const exact=position.state==='held'&&position.side===review.side&&position.quantity===review.quantity
+                &&position.averageEntryCents===observedPrice;
+              if(!reportPosition)return true;
+              if(matched&&exact||position.state==='held'&&!exact||i===6){
+                reportPosition(matched&&exact);
+                return true;
+              }
+              matched=exact;
             }
+            if(absent&&!gone)return false;
             absent=gone;
             await new Promise(resolve=>setTimeout(resolve,40));
           }
           return false;
         }};
         pendingDone=held;
-        expiry=setTimeout(()=>{if(pendingDone===held)pendingDone=null;close();},Math.min(1000,permit.expiresAt-now()));
+        expiry=setTimeout(()=>{if(pendingDone===held)pendingDone=null;close();},Math.min(1000,deadline-now()));
         return true;
       }
-      return {read,follow,hold,close};
+      function defer(initial){
+        mutations(observer.takeRecords());
+        const until=permit.observeUntil;
+        if(!Number.isSafeInteger(until)||until<=permit.expiresAt||until>startedAt+60000||now()>=until
+          ||conflict||panel||clickedAt===null||clickedAt<startedAt||clickedAt>=permit.expiresAt)return false;
+        deadline=until;
+        let claimed=false;
+        const watch={close,attemptId:permit.attemptId,async observe(request,check){
+          if(claimed||request.observeUntil!==until||request.attemptId!==permit.attemptId
+            ||request.submitRequestId!==permit.submitRequestId||request.reviewId!==review.id
+            ||request.generation!==permit.binding.generation)return null;
+          claimed=true;
+          let held=false;
+          try{
+            const valid=()=>!closed&&check()&&now()>=clickedAt&&now()<until;
+            while(valid()){
+              mutations(observer.takeRecords());
+              const result=removed?successor:scope;
+              if(conflict||doneChanged||!form.isConnected||!form.contains(parent)||left&&!parent.contains(left)
+                ||left?.tagName==='HEADER'&&!left.contains(identity)||!result?.isConnected||result.parentElement!==parent
+                ||result.previousElementSibling!==left||result.nextElementSibling!==right||parent.childElementCount!==slot.count)return null;
+              const {binding}=readAccount(review.binding.tabId);
+              if(!['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint']
+                .every(key=>binding?.[key]===review.binding[key]))return null;
+              if(visible(result)&&!button.isConnected){
+                if(all(document,'button, [role="button"]').some(node=>text(node)==='Done'&&!result.contains(node)))return null;
+                const first=read(result);
+                if(conflict||doneChanged||panel&&!first)return null;
+                if(first){
+                  const outcome=first.completion?await follow(result,first,valid,0):first;
+                  if(!outcome||!valid()||conflict||doneChanged||initial&&(outcome.receipt?.brokerOrderId!==initial.orderId
+                    ||outcome.receipt.sourceUpdatedAt<initial.sourceUpdatedAt))return null;
+                  held=hold(outcome,valid);
+                  return {binding,...outcome,donePending:held};
+                }
+                const id=value(result,['Order ID','Order number']);
+                if(id&&(id!==initial?.orderId||existingIds.has(id)))return null;
+              }
+              await new Promise(resolve=>setTimeout(resolve,200));
+            }
+            return null;
+          }finally{
+            if(pendingObservation===watch)pendingObservation=null;
+            if(!held)close();
+          }
+        }};
+        pendingObservation=watch;
+        observationTimer=setTimeout(()=>{if(pendingObservation===watch){pendingObservation=null;close();}},until-now());
+        return true;
+      }
+      return {read,follow,hold,close,defer};
     }
     async function submitOwned(review,tabId,permit,check=()=>false){
-      pendingDone?.close();pendingDone=null;
+      cancelObservation();
       const startedAt=now(),noClick=reason=>({clicked:false,reason,observedAt:now(),receivedAt:now()});
       if(!guardedReview&&hasInactiveBook(readPublic().observation))return noClick('native_entry_quote_unverified');
       const actual=readReview(tabId,review.action),scope=reviewOwnership?.scope,summary=reviewOwnership?.summary;
@@ -1001,6 +1073,11 @@
           }
           receiptDiagnostic=conflict?'receipt_id_unverified':facts.diagnostic||'receipt_id_unverified';return null;
         },()=>check()&&now()<permit.expiresAt);
+        if(watch&&!conflict&&!outcome?.completion&&(!outcome||['PENDING','PARTIALLY_FILLED'].includes(outcome.receipt?.status))
+          &&receiptDiagnostic!=='review_quantity_error'&&watch.defer(reference)){
+          held=true;
+          return {clicked:true,...outcome,observationPending:true,observedAt:now(),receivedAt:now()};
+        }
         held=watch?.hold(outcome,check)===true;
         return {clicked:true,...(outcome??(receiptDiagnostic?{receiptDiagnostic}:{})),...(held?{donePending:true}:{}),observedAt:now(),receivedAt:now()};
       }finally{if(!held)watch?.close();}
@@ -1015,10 +1092,10 @@
       if(ids.length!==1)return {kind:'conflict'};
       const scope=ids[0].closest('article, li, [role="row"], form');
       if(!scope)return {kind:'unobserved'};
-      if(scope.tagName==='FORM'&&target.lastReceipt.status==='FILLED'){
+      if(scope.tagName==='FORM'&&(target.lastReceipt.status==='FILLED'||pendingObservation?.attemptId===target.attemptId)){
         const same=completionDetails(scope,target,o);
-        if(same?.brokerOrderId===target.brokerOrderId&&same.sourceUpdatedAt===target.lastReceipt.sourceUpdatedAt
-          &&same.feeCents===target.lastReceipt.feeCents)return {kind:'unobserved'};
+        if(same?.brokerOrderId===target.brokerOrderId&&(pendingObservation?.attemptId===target.attemptId
+          ||same.sourceUpdatedAt===target.lastReceipt.sourceUpdatedAt&&same.feeCents===target.lastReceipt.feeCents))return {kind:'unobserved'};
       }
       const {receipt}=ownedFacts(scope,{binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl},side:target.side,quantity:target.quantity,limitCents:target.limitCents},target.lastReceipt?.sourceUpdatedAt);
       return receipt?.brokerOrderId===target.brokerOrderId?{kind:'receipt',receipt}:{kind:'conflict'};
@@ -1028,7 +1105,7 @@
       if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
       return !!(reviewOwnership?.scope?.isConnected&&reviewOwnership.scope.contains(node));
     }
-    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,dismissCompletion,readOwned,isWriting:()=>writing,owns};
+    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,observeCompletion,cancelObservation,dismissCompletion,readOwned,isWriting:()=>writing,owns};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.Ticket=api;
 })(globalThis);

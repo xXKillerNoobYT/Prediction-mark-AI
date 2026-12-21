@@ -436,7 +436,8 @@
       const market=entryMarket?freeze(copy(entryMarket)):null,target=binding?copy(binding):null;
       return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,{includeHistory,runId}):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
     }
-    function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent;review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,notBefore:now()});return enqueue(async()=>{
+    function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent,observe=context.observationCurrent;
+      review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,observationCurrent:observe,notBefore:now()});return enqueue(async()=>{
       if(!current(token,context))fail('execution_revoked');checkReview(review,context);const previous=await load();if(!current(token,context))fail('execution_revoked');
       const s=previous.ledger;if(s.attempts.some(a=>a.attemptId===context.attemptId||a.reviewId===review.id))fail('review_already_used');
       if(previous.contexts.some(c=>c.attempt.submitRequestId===context.submitRequestId))fail('submit_request_reused');
@@ -454,8 +455,12 @@
       if(quarter.some(a=>['roundKey','sourceUrl','contractFingerprint'].some(key=>a[key]!==context.binding[key])))fail('own_quarter_identity_changed');
       const consumed=quarter.reduce((sum,a)=>sum+(uncertain.has(a.state)||pending.has(a.state)?a.quantity:a.filledQuantity),0),run=s.runs.find(r=>r.runId===context.runId);
       if(consumed+review.quantity>run.maxContractsPerCycle)fail('cycle_quantity_exceeded');
+      // Only the receipt decoder may outlive dispatch. The permit and claim still use context.expiresAt.
+      const receiptUntil=mode==='manual'&&integer(context.observeUntil)&&context.observeUntil<=event.at+60000
+        &&context.observeUntil<=Date.parse(context.marketWindow.end)&&context.observeUntil>context.expiresAt
+        ?context.observeUntil:context.expiresAt;
       const attempt={attemptId:event.attemptId,accountScope:s.accountScope,contractFingerprint:event.contractFingerprint,reviewFingerprint:review.fingerprint,
-        quantity:review.quantity,createdAt:event.at,expiresAt:context.expiresAt,binding:receiptBinding(context.binding),adapterId:context.adapterId,submitRequestId:context.submitRequestId};
+        quantity:review.quantity,createdAt:event.at,expiresAt:receiptUntil,binding:receiptBinding(context.binding),adapterId:context.adapterId,submitRequestId:context.submitRequestId};
       const decoder=receipts.begin(attempt,now());if(!decoder)fail('owned_attempt_unverified');
       const reserved={schema:SCHEMA,ledger:core.reserveAttempt(s,event,evidence),contexts:[...previous.contexts,{attempt,receipt:null,marketWindow:copy(context.marketWindow)}]};
       const saved=await persist(previous,reserved);if(!current(token,context))fail('execution_revoked');checkReview(review,context);
@@ -481,10 +486,19 @@
       let completion;
       try{
         const grant=permits.get(outcome.permit),live=grant?.used&&grant.token===epoch&&outcome.permit.attemptId===attemptId;
+        const observing=outcome.continuation===true&&live&&grant.mode==='manual'
+          &&context.attempt.expiresAt===grant.context.observeUntil&&now()<context.attempt.expiresAt
+          &&grant.context.observationCurrent?.()===true&&legacyClear();
+        // A concurrent known-ID read can advance the journal before the observer returns.
+        // Never replace that newer proof or downgrade it to UNKNOWN.
+        if(outcome.continuation===true&&(!observing||(outcome.kind==='read'
+          ?!pending.has(item.state)||context.receipt?.receiptSequence+1!==outcome.receipt?.receiptSequence
+          :item.state!=='DISPATCHED')))
+          return book(previous,{roundKey:item.roundKey,contractFingerprint:item.contractFingerprint});
         if(outcome.kind==='completion'){
           const c=outcome.completion,a=context.attempt,at=now();
           ledger=core.markUnknown(s,{expectedRevision:s.revision,attemptId,at});
-          if(live&&current(grant.token,grant.context)&&exact(c,'attemptId submitRequestId reviewId generation observedAt priceCents')
+          if(live&&(observing||current(grant.token,grant.context))&&exact(c,'attemptId submitRequestId reviewId generation observedAt priceCents')
             &&c.attemptId===attemptId&&c.submitRequestId===a.submitRequestId&&c.reviewId===item.reviewId&&c.generation===a.binding.generation
             &&exact(outcome.currentBinding,'documentId collectorCommandId generation')&&Object.keys(a.binding).every(key=>a.binding[key]===outcome.currentBinding[key])
             &&integer(outcome.requestStartedAt)&&item.updatedAt<=outcome.requestStartedAt&&outcome.requestStartedAt<=c.observedAt
@@ -500,7 +514,7 @@
             const proof={kind:'validated-own-journal',ledgerId:s.ledgerId,revision:s.revision,attemptId,brokerOrderId:r.brokerOrderId,
               accountScope:r.accountScope,contractFingerprint:r.contractFingerprint,reviewFingerprint:r.reviewFingerprint,receiptSequence:r.receiptSequence,validatedAt:now()};
             result=receipts.resumeKnown(anchor,outcome.receipt,proof,outcome.proof,outcome.currentBinding,now());
-          }else if(outcome.kind==='receipt'&&live&&outcome.proof?.kind==='submit_ack'&&decoders.has(attemptId)){
+          }else if(outcome.kind==='receipt'&&live&&(observing||now()<outcome.permit.expiresAt)&&outcome.proof?.kind==='submit_ack'&&decoders.has(attemptId)){
             const initial=decoders.get(attemptId);
             result=receipts.accept(initial,outcome.receipt,outcome.proof,outcome.currentBinding,now());
             // The original submit can replay after a newer journal read. A replay never supersedes it.

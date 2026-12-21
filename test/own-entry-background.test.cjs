@@ -3353,3 +3353,93 @@ for(const side of ['YES','NO'])test('PMAI-12 Manual panel refuses a late '+side+
   assert.equal(messages.some(x=>x.message.event==='PREPARE'),false);
   assert.equal(f.clicks(),0);
 });
+
+for(const side of ['YES','NO'])for(const scenario of ['filled','pending','compact','wrong ID','changed document','Stop','timeout','write failure']){
+  test('Manual delayed '+side+' receipt after 39 seconds, '+scenario,async()=>{
+    const known=['pending','wrong ID'].includes(scenario);
+    const f=fixture({nativeStatus:'PENDING',feed:true,realWorkflow:true});
+    f.offer(side);await f.ready();
+    const reviewId=await f.prepare({side}),tabs=f.context.chrome.tabs,original=tabs.sendMessage;
+    const continuation=Promise.withResolvers(),dismissals=[];
+    let binding,permit,watches=0;
+    tabs.sendMessage=async(tab,message)=>{
+      if(message.type==='observeOwnedCompletion'){watches++;return continuation.promise;}
+      if(message.type==='dismissOwnedCompletion'){
+        dismissals.push({proof:message.proof,attempt:structuredClone(f.state.appOwnedEntryJournal.ledger.attempts[0])});
+        return {dismissed:true};
+      }
+      const reply=await original(tab,message);
+      if(message.event==='COMMIT'){
+        binding=reply.snapshot.binding;permit=message.ownPermit;
+        if(!known)delete reply.order.nativeOutcome.receipt;
+        reply.order.nativeOutcome.observationPending=true;
+      }
+      return reply;
+    };
+    const initial=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(initial.order.kind,known?'PENDING':'AWAITING_RECEIPT');
+    assert.ok(permit.expiresAt<=T+2000);
+    assert.equal(watches,1);
+    for(let i=0;i<3;i++){
+      f.advance(1000);
+      assert.equal((await f.call({type:'privateTicket',event:'READ'})).order.kind,initial.order.kind);
+      assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'running');
+    }
+    if(scenario==='Stop')await f.call({type:'WORKFLOW_STOP'});
+    if(scenario==='write failure'){
+      const local=f.context.chrome.storage.local,write=local.set;
+      local.set=value=>{if(value.appOwnedEntryJournal?.contexts[0]?.receipt)throw Error('write failed');return write(value);};
+    }
+    f.advance(scenario==='timeout'?70000:36000);
+    const at=T+39000,receipt={brokerOrderId:scenario==='wrong ID'?'other':'own-broker-1',status:'FILLED',side,
+      quantity:permit.quantity,limitCents:permit.limitCents,filledQuantity:permit.quantity,remainingQuantity:0,
+      observedAt:at,receivedAt:at,sourceUpdatedAt:at,feeCents:2,feeUnit:'cents'};
+    const completion={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId,generation:permit.binding.generation,
+      observedAt:at,priceCents:permit.limitCents};
+    continuation.resolve({binding:{...binding,...(scenario==='changed document'?{documentId:'other'}:{})},
+      attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId,generation:permit.binding.generation,
+      donePending:true,...(scenario==='compact'?{completion}:{receipt})});
+    await new Promise(setImmediate);
+    const accepted=['filled','pending','compact'].includes(scenario);
+    for(let i=0;i<2;i++)await f.call({type:'privateTicket',event:'READ'});
+    assert.equal(watches,1);assert.equal(f.clicks(),1);
+    assert.equal(dismissals.length,accepted?1:0);
+    if(accepted){
+      const {attempt,proof}=dismissals[0];
+      assert.equal(proof.attemptId,permit.attemptId);
+      assert.equal(attempt.state,scenario==='compact'?'UNKNOWN':'FILLED');
+      if(scenario==='compact'){
+        assert.equal(attempt.brokerOrderId,null);
+        assert.equal(attempt.reservedCents,permit.quantity*permit.limitCents+2);
+        assert.equal(f.state.appOwnedEntryEnrollment.observations[0].observedAt,at);
+      }else assert.equal(attempt.receiptSequence,known?2:1);
+    }else assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].filledQuantity,0);
+  });
+}
+
+test('Manual delayed receipt callback timeout keeps the original dispatch reserved and surfaces UNKNOWN',async()=>{
+  const f=fixture({realWorkflow:true,feed:true});await f.ready();
+  const reviewId=await f.prepare(),tabs=f.context.chrome.tabs,original=tabs.sendMessage,clock=f.context.setTimeout;
+  let expire,watches=0;
+  f.context.setTimeout=(run,ms)=>{
+    if(ms===60000){expire=run;return 0;}
+    return clock(run,ms);
+  };
+  tabs.sendMessage=async(tab,message)=>{
+    if(message.type==='observeOwnedCompletion'){watches++;return new Promise(()=>{});}
+    const response=await original(tab,message);
+    if(message.event==='COMMIT')response.order.nativeOutcome={clicked:true,observationPending:true};
+    return response;
+  };
+  const commit={type:'privateTicket',event:'COMMIT',reviewId};
+  assert.equal((await f.call(commit)).order.kind,'AWAITING_RECEIPT');
+  assert.equal((await f.call(commit)).status.reason,'native_order_pending');
+  f.advance(60000);expire();await new Promise(setImmediate);
+  const result=await f.call({type:'privateTicket',event:'READ'});
+  assert.equal(result.order.kind,'UNKNOWN');
+  assert.equal(result.order.reason,'own_submission_unresolved');
+  const attempt=f.state.appOwnedEntryJournal.ledger.attempts[0];
+  assert.equal(attempt.state,'DISPATCHED');
+  assert.equal(attempt.reservedCents,attempt.limitCents*attempt.quantity+2);
+  assert.equal(watches,1);assert.equal(f.clicks(),1);
+});

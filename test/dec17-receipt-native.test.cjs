@@ -17,7 +17,8 @@ async function scenario(browser,mode,side='YES'){
         sourceHealth:{sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at},
         pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:29,ask:30}))});
       const env={enabled:true,observation,collectorCommandId:1};
-      let tick=base,clicks=0,polls=0,done=0,result;
+      const late=mode.startsWith('late-');
+      let tick=base,clicks=0,polls=0,done=0,result,originalBody;
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic'},
         documentId:'doc',readPublic:()=>env,now:()=>tick});
       const binding=adapter.readAccount(1).binding;
@@ -46,8 +47,24 @@ async function scenario(browser,mode,side='YES'){
           result=document.createElement('div');
           result.innerHTML='<h2>$100.00 or above order is complete</h2><p>Your order to buy 1 contract of '+label+' · $100.00 or above at 28¢ is complete.</p>'+
             '<dl><dt>Filled quantity</dt><dd>1 of 1</dd></dl><button type="button">Done</button>';
-          result.querySelector('button').onclick=()=>done++;
-          body.replaceWith(result);
+          result.querySelector('button').onclick=()=>{
+            done++;
+            if(!late||mode==='late-stuck')return;
+            result.remove();
+            if(mode==='late-compact')return;
+            const heldSide=mode==='late-pending'?(side==='YES'?'No':'Yes'):label;
+            const quantity=mode==='late-quantity'?2:1,price=mode==='late-price'?27:28;
+            document.body.insertAdjacentHTML('beforeend','<section><h2>Your positions</h2><span>$100.00 or above</span><p>'+
+              quantity+' '+heldSide+' · '+title+' @ '+price+'¢</p></section>');
+          };
+          if(mode==='late-pending'||mode==='late-swapped'){
+            body.innerHTML='<h2>'+label+' · $100.00 or above</h2><dl>'+id+updated+
+              '<dt>Action</dt><dd>Buy</dd><dt>Side</dt><dd>'+label+'</dd><dt>Contracts</dt><dd>1</dd>'+
+              '<dt>Order status</dt><dd>Pending</dd><dt>Filled quantity</dt><dd>0</dd><dt>Remaining contracts</dt><dd>1</dd>'+
+              '<dt>Limit price</dt><dd>29¢</dd></dl>';
+          }
+          if(late)originalBody=body;
+          else body.replaceWith(result);
         };
       };
       const prepared=await adapter.prepare({...binding,action:'BUY',mode:'BUY',side,quantity:1,limits:{recommendedCents:29}},1);
@@ -55,7 +72,24 @@ async function scenario(browser,mode,side='YES'){
       const review={...prepared,id:'review',fingerprint:'fingerprint'};
       const permit={reviewId:review.id,reviewFingerprint:review.fingerprint,attemptId:'attempt',submitRequestId:'request',
         binding:{...binding,generation:1},expiresAt:base+(mode==='expires'?290:1500)};
+      if(late)permit.observeUntil=base+60000;
       window.setTimeout=(resume,delay)=>{
+        if(late){
+          if(![40,200].includes(delay))return 0;
+          tick+=delay;
+          if(originalBody&&tick>=base+39000){
+            if(mode==='late-stop')adapter.cancelObservation();
+            if(mode==='late-action')document.body.click();
+            if(mode==='late-market')env.collectorCommandId++;
+            if(mode==='late-foreign')result.querySelector('p').textContent='Unrelated order';
+            result.querySelector('dl').insertAdjacentHTML('beforeend',mode==='late-compact'?
+              '<dt>Payout if correct</dt><dd>$1.00</dd>':id+'<dt>Updated at</dt><dd>'+new Date(tick).toISOString()+'</dd>');
+            if(mode==='late-swapped')result.querySelectorAll('dd')[1].textContent='different-id';
+            originalBody.replaceWith(result);originalBody=null;
+            if(mode==='late-remount')result.replaceWith(result.cloneNode(true));
+          }
+          queueMicrotask(resume);return 0;
+        }
         if(delay!==40)return 0;
         polls++;tick+=delay;
         const dl=result.querySelector('dl');
@@ -82,6 +116,19 @@ async function scenario(browser,mode,side='YES'){
         queueMicrotask(resume);
       };
       const outcome=await adapter.submitOwned(review,1,permit,()=>!['stop','time-stop'].includes(mode)||polls<6);
+      if(late){
+        const request={attemptId:'attempt',submitRequestId:'request',reviewId:review.id,generation:1,observeUntil:permit.observeUntil};
+        const observed=await adapter.observeCompletion(request,()=>true);
+        const duplicate=await adapter.observeCompletion(request,()=>true);
+        const facts=observed?.receipt||observed?.completion;
+        const proof={...request,observedAt:facts?.observedAt,...(observed?.receipt?
+          {brokerOrderId:facts.brokerOrderId,sourceUpdatedAt:facts.sourceUpdatedAt}:{})};
+        if(mode==='late-wrong-proof')proof.reviewId='other';
+        let positionVerified=null;
+        const dismissed=await adapter.dismissCompletion(proof,()=>true,verified=>{positionVerified=verified;});
+        const replay=await adapter.dismissCompletion(proof,()=>true);
+        return {outcome,observed,duplicate,dismissed,positionVerified,replay,clicks,done,elapsed:tick-base};
+      }
       return {outcome,clicks,done,polls};
     },{mode,side});
   }finally{await page.close();}
@@ -141,6 +188,32 @@ test('a timestamp alone or a change during confirmation cannot verify a fill',as
       assert.equal(outcome.receipt,undefined,mode);
       assert.equal(outcome.donePending,undefined,mode);
       assert.ok(polls<=25,mode);
+    }
+  }finally{await browser.close();}
+});
+
+for(const side of ['YES','NO'])test(side+' late Manual confirmation preserves original Review ownership through the read-only wait',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const gone=['late-filled','late-pending','late-compact','late-quantity','late-price'];
+    for(const mode of [...gone,'late-swapped','late-stuck','late-wrong-proof','late-remount','late-action','late-market','late-foreign','late-stop']){
+      const r=await scenario(browser,mode,side);
+      assert.equal(r.outcome.observationPending,true,mode);
+      assert.equal(r.clicks,1,mode);
+      assert.equal(r.duplicate,null,mode);
+      assert.equal(r.replay,false,mode);
+      assert.equal(r.done,gone.includes(mode)||mode==='late-stuck'?1:0,mode);
+      assert.equal(r.dismissed,gone.includes(mode),mode);
+      assert.equal(r.positionVerified,gone.includes(mode)?mode==='late-filled':null,mode);
+      if(mode==='late-pending'||mode==='late-swapped')assert.equal(r.outcome.receipt?.status,'PENDING',mode);
+      if(gone.includes(mode)&&mode!=='late-compact'){
+        assert.equal(r.observed.receipt.brokerOrderId,'synthetic-id');
+        assert.equal(r.observed.receipt.side,side);
+        assert.ok(r.elapsed>=39000);
+      }else if(mode==='late-compact'){
+        assert.equal(r.observed.completion.priceCents,28);
+        assert.equal(r.observed.receipt,undefined);
+      }else if(!['late-stuck','late-wrong-proof'].includes(mode))assert.equal(r.observed,null,mode);
     }
   }finally{await browser.close();}
 });

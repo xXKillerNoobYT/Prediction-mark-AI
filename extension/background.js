@@ -519,13 +519,56 @@ async function finishOwnedCompletion(record,result,outcome,book){
   const proof={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:permit.reviewId,
     generation:permit.binding.generation,observedAt:receipt.observedAt,...(observed?{}:
       {brokerOrderId:saved.brokerOrderId,sourceUpdatedAt:saved.lastReceipt.sourceUpdatedAt})};
-  const expiresAt=Math.min(permit.expiresAt,Date.now()+450);
+  const expiresAt=Math.min(record.continuation?record.observeUntil:permit.expiresAt,Date.now()+450);
   try{
     const reply=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'dismissOwnedCompletion',
       tabId:record.tabId,expiresAt,proof}),500);
     if(reply?.dismissed===true)return observed?'completion_dismissed':undefined;
   }catch{}
   return observed?'completion_recorded':undefined;
+}
+let manualObservation=null;
+function sameObservationBinding(binding,permit){
+  return ['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint']
+    .every(key=>binding?.[key]===permit.binding[key]);
+}
+function waitingForReceipt(record){
+  return {kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',
+    review:record.ownReview,observeUntil:record.observeUntil};
+}
+async function observeManualCompletion(record,target){
+  const {ownPermit:permit,ownReview:review,observeUntil}=record;
+  const identity={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,
+    reviewId:review.id,generation:record.commandId};
+  const current=()=>manualObservation===record&&record.observationCurrent();
+  try{
+    if(!current())return;
+    const late=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'observeOwnedCompletion',
+      tabId:record.tabId,...identity,observeUntil}),observeUntil-Date.now());
+    if(!current()||!sameObservationBinding(late?.binding,permit)
+      ||!Object.keys(identity).every(key=>late[key]===identity[key]))return;
+    const {receipt,completion}=late;
+    if(!!receipt===!!completion||target&&receipt?.brokerOrderId!==target.brokerOrderId
+      ||receipt&&(receipt.status!=='FILLED'||receipt.filledQuantity!==review.quantity||receipt.remainingQuantity!==0
+        ||!['side','quantity','limitCents'].every(key=>receipt[key]===review[key])))return;
+    const at=Date.now(),facts=receipt||completion;
+    if(!Number.isSafeInteger(facts.observedAt)||facts.observedAt<record.ownStartedAt||facts.observedAt>at||at-facts.observedAt>=5000)return;
+    const latest=await chrome.storage.local.get(['enabled','eventTabId','collectorCommandId','observation','jevRunning','safetyState']);
+    if(!current()||latest.enabled!==true||latest.jevRunning!==true||latest.safetyState!=='healthy'
+      ||latest.eventTabId!==record.tabId||latest.collectorCommandId!==record.collectorCommandId
+      ||PublicRecords.contractFingerprint(latest.observation)!==permit.binding.contractFingerprint)return;
+    const nativeOutcome={clicked:true,receipt,completion,donePending:late.donePending===true};
+    const observed=await ownPrivateResponse({snapshot:{binding:late.binding},order:{review,nativeOutcome}},
+      {...record,continuation:true,knownTarget:target,completionCurrent:current,receiptDiagnosticCurrent:current});
+    if(current()&&observed.order?.kind==='FILLED')await workflow?.observePrivate(null,undefined,observed.order);
+  }catch{
+    // Lost delivery never authorizes a second observation or another submission.
+  }finally{
+    if(manualObservation===record)manualObservation=null;
+    const prior=privateRounds.get(permit.binding.roundKey);
+    if(prior?.order?.kind==='AWAITING_RECEIPT'&&prior.order.review?.id===permit.reviewId)
+      prior.order={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};
+  }
 }
 async function ownPrivateResponse(value,record){
   const {preClickRefusal,...payload}=value||{};
@@ -583,8 +626,28 @@ async function ownPrivateResponse(value,record){
         ownership:'native-submit-correlated',observedAt:r.observedAt,receivedAt:r.receivedAt,sourceUpdatedAt:r.sourceUpdatedAt,feeCents:r.feeCents,feeUnit:r.feeUnit},
       proof:{adapterId:'native-ticket-v1',requestId:permit.submitRequestId,kind:'submit_ack',binding:currentBinding,requestStartedAt:record.ownStartedAt,
         observedAt:r.observedAt,receivedAt:r.receivedAt}};
-    try{book=await ownExecution.recordNativeOutcome(permit.attemptId,outcome);}catch{book=ownUnavailable();}
+    if(record.continuation){
+      if(!record.completionCurrent())return {};
+      outcome.continuation=true;
+      if(record.knownTarget&&outcome.kind==='receipt'){
+        outcome.receipt.receiptSequence=record.knownTarget.lastReceipt.receiptSequence+1;
+        outcome.proof={...outcome.proof,kind:'own_order_read',requestId:'read-'+crypto.randomUUID()};
+      }
+    }
+    const watching=!record.continuation&&native?.clicked===true&&native.observationPending===true
+      &&record.observationCurrent?.()&&record.dispatched&&result.order.review?.id===permit.reviewId
+      &&result.order.review.fingerprint===review.fingerprint&&sameObservationBinding(binding,permit)
+      &&!native.completion&&(!r||['PENDING','PARTIALLY_FILLED'].includes(r.status));
+    if(watching&&!r)outcome={kind:'unobserved'};
+    try{book=await ownExecution.recordNativeOutcome(permit.attemptId,record.knownTarget?{...outcome,kind:'read'}:outcome);}catch{book=ownUnavailable();}
     completionDiagnostic=await finishOwnedCompletion(record,result,outcome,book);
+    if(watching&&record.observationCurrent()&&book.ledgerId===permit.ledgerId&&book.activeRun?.mode==='manual'){
+      const target=book.readTargets?.find(t=>t.attemptId===permit.attemptId);
+      if(r?target?.brokerOrderId===r.brokerOrderId&&target?.state===r.status:!target&&book.reason==='own_submission_unresolved'){
+        manualObservation=record;
+        void observeManualCompletion(record,target);
+      }
+    }
     if(result.order){const {nativeOutcome,...order}=result.order;result={...result,order};}
   }
   if(!book||entryEvidenceRun)book=await ownBook(record.originalObservation,record.event==='READ'?record:null).catch(ownUnavailable);
@@ -608,6 +671,10 @@ async function ownPrivateResponse(value,record){
   }
   if(completionDiagnostic&&record.receiptDiagnosticCurrent?.()&&result.order?.reason==='own_submission_unresolved')
     result={...result,order:{...result.order,receiptDiagnostic:completionDiagnostic}};
+  const active=manualObservation;
+  if(!record.continuation&&active&&active.observationCurrent()&&result.order?.reason==='own_submission_unresolved'
+    &&book.ledgerId===active.ownPermit.ledgerId&&sameObservationBinding(result.snapshot?.binding,active.ownPermit))
+    result={...result,order:waitingForReceipt(active)};
   return {...result,executionBook:book};
 }
 const terminalPrivateAudit=[];
@@ -1197,7 +1264,7 @@ chrome.storage.onChanged?.addListener((changes,area)=>{
     revokeSettlementAuthority();autoSession?.disarm('settings_or_session_changed');
   }
 });
-const unresolvedOrder=order=>['SUBMITTING','UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(order?.kind);
+const unresolvedOrder=order=>['SUBMITTING','AWAITING_RECEIPT','UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(order?.kind);
 const knownOrderKinds=new Set(['IDLE','PAUSED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']);
 function knownOrdersClear(orders){return orders?.state==='known'
   &&['submissionPendingQuantity','pendingEntryQuantity','pendingCloseQuantity'].every(key=>orders[key]===0)
@@ -2050,6 +2117,8 @@ async function ownedAutoRolloverProof(record,reply){
 }
 function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,registerCommitAbort){
   const fenceGeneration=ratingsGeneration;
+  if(financialCommand(message.event)&&manualObservation?.observationCurrent())
+    return Promise.resolve({status:{kind:'PAUSED',reason:'native_order_pending'}});
   if(message.event==='COMMIT'&&workingBudgetSavePending)return Promise.resolve({status:{kind:'PAUSED',reason:'working_budget_save_pending'}});
   if(financialCommand(message.event)&&ratingsHold())return Promise.resolve(ratingsLocked());
   const read=message.event==='READ';
@@ -2188,16 +2257,23 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
           const entryMarket=scopedEntry?await currentRunEntryMarket(publicState.observation):null;
           checkManualRouting();
           if(scopedEntry&&(!entryMarket||executionBook.activeRun.runId!==entryEvidenceRun?.runId))throw Error('own_entry_unverified');
-          const isCurrent=()=>!record.terminal&&epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt&&Date.now()<record.expiresAt
+          const stillBound=()=>!record.terminal&&epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt
             &&entryCurrent(record.entryAuthority,publicState.observation.roundKey)&&workflow?.status().state==='running'
             &&workflow.status().stopPending===false&&workflow.status().recoveryPending===false&&!record.roleInvalidated;
+          const isCurrent=()=>Date.now()<record.expiresAt&&stillBound();
+          if(manualUi&&executionBook.activeRun.mode==='manual'){
+            record.observeUntil=Math.min(issuedAt+60000,Date.parse(publicState.observation.window.end));
+            record.observationCurrent=()=>Date.now()<record.observeUntil&&lastTicketMutation===record.commandId
+              &&stillBound()&&workflow.status().mode==='manual';
+          }
           record.completionCurrent=isCurrent;
           if(manualUi)record.receiptDiagnosticCurrent=()=>isCurrent()&&workflow.status().mode==='manual';
           const binding={...review.binding,generation:record.commandId};
           record.ownPool=executionBook.profileScope;record.ownReview=review;
           record.ownPermit=await ownExecution.reserveForCommit(review,{runId:executionBook.activeRun.runId,attemptId:'attempt-'+crypto.randomUUID(),
             adapterId:'native-ticket-v1',submitRequestId:'submit-'+crypto.randomUUID(),quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing),binding,
-            marketWindow:publicState.observation.window,expiresAt:record.expiresAt,isCurrent,...(entryMarket?{entryMarket}:{})});
+            marketWindow:publicState.observation.window,expiresAt:record.expiresAt,isCurrent,
+            observeUntil:record.observeUntil,observationCurrent:record.observationCurrent,...(entryMarket?{entryMarket}:{})});
           checkManualRouting();
           const latest=await chrome.storage.local.get(['eventTabId','collectorCommandId','observation','enabled','jevRunning','safetyState']);
           if(!isCurrent()||latest.eventTabId!==state.eventTabId||latest.collectorCommandId!==state.collectorCommandId||latest.enabled!==true||latest.jevRunning!==true
@@ -2212,7 +2288,7 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
             ||!isCurrent()||!ownExecution.claimPermit(record.ownPermit))throw Error('own_execution_revoked');
           record.ownStartedAt=Date.now();
           record.ownTransport={...record.ownPermit,reviewFingerprint:review.fingerprint,action:review.action,side:review.side,quantity:review.quantity,
-            limitCents:review.limitCents,feesCents:review.feesCents,issuedAt:record.ownStartedAt};
+            limitCents:review.limitCents,feesCents:review.feesCents,issuedAt:record.ownStartedAt,...(record.observeUntil?{observeUntil:record.observeUntil}:{})};
           if(!manualUi&&executionBook.activeRun?.mode==='auto'&&workflow.status().mode==='auto'&&autoSession?.status().state==='submitting'){
             record.autoDispatchEpoch=epoch;
             record.autoNavigationVersion=tabNavigationVersions.get(state.eventTabId);

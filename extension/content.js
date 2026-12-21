@@ -571,6 +571,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if(orderController && (changes.enabled?.newValue===false||changes.collectorCommandId||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
     ||changes.observation?.oldValue?.roundKey&&changes.observation.oldValue.roundKey!==changes.observation.newValue?.roundKey)){
+    ticketAdapter.cancelObservation?.();
     orderController.pause('observation_or_session_changed');
   }
   if (changes.collectorRecovery && changes.collectorRecovery.newValue === undefined && enabled) {
@@ -643,6 +644,23 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     tick(message).then(reply,error=>handleCollectionError(error).then(reply)).finally(schedule);
     return true;
   }
+  if(message.type==='observeOwnedCompletion'&&liveSync){
+    if(sender.tab||sender.url&&sender.url!==chrome.runtime.getURL('background.js'))return false;
+    const {attemptId,submitRequestId,reviewId,generation,observeUntil,tabId}=message;
+    const current=()=>{
+      const order=orderController?.status();
+      return contextAlive&&!pendingOrderCommand&&generation===liveSequence&&tabId===liveTabId
+        &&Number.isSafeInteger(observeUntil)&&Date.now()<observeUntil
+        &&liveEnvironment.enabled===true&&liveEnvironment.jevRunning===true&&liveEnvironment.safetyState==='healthy'
+        &&order?.review?.id===reviewId&&!order.paused&&['UNKNOWN','PENDING','PARTIALLY_FILLED','FILLED'].includes(order.kind)
+        &&order.nativeOutcome?.observationPending===true;
+    };
+    if(!current()){reply(null);return false;}
+    ticketAdapter.observeCompletion(message,current).then(value=>{
+      reply(value&&current()?{...value,attemptId,submitRequestId,reviewId,generation}:null);
+    },()=>reply(null));
+    return true;
+  }
   if(message.type==='dismissOwnedCompletion'&&liveSync){
     if(sender.tab||sender.url&&sender.url!==chrome.runtime.getURL('background.js'))return false;
     const {proof,expiresAt,tabId}=message;
@@ -651,11 +669,14 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
       return contextAlive&&!pendingOrderCommand&&proof?.generation===liveSequence
         &&Number.isSafeInteger(expiresAt)&&Date.now()<expiresAt&&Date.now()>=proof.observedAt
         &&tabId===liveTabId&&liveEnvironment.enabled===true&&liveEnvironment.jevRunning===true
-        &&liveEnvironment.safetyState==='healthy'&&order?.kind==='UNKNOWN'&&!order.paused
-        &&order.review?.id===proof.reviewId&&order.nativeOutcome?.donePending===true;
+        &&liveEnvironment.safetyState==='healthy'&&order?.review?.id===proof.reviewId&&!order.paused
+        &&(order.kind==='UNKNOWN'&&order.nativeOutcome?.donePending===true
+          ||['UNKNOWN','PENDING','PARTIALLY_FILLED','FILLED'].includes(order.kind)&&order.nativeOutcome?.observationPending===true);
     };
     if(!current()){reply({dismissed:false});return false;}
-    ticketAdapter.dismissCompletion(proof,current).then(dismissed=>reply({dismissed}),()=>reply({dismissed:false}));
+    let positionVerified=false;
+    ticketAdapter.dismissCompletion(proof,current,matched=>{positionVerified=matched===true;})
+      .then(dismissed=>reply({dismissed,positionVerified:dismissed&&positionVerified}),()=>reply({dismissed:false,positionVerified:false}));
     return true;
   }
   if(message.type==='privateTicket'&&liveSync){
@@ -667,11 +688,12 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
     const readObsolete=()=>!mutation&&(!Number.isSafeInteger(sequence)||sequence<=liveSequence||readSequence!==liveSequence
       ||pendingOrderCommand?.sequence===liveSequence&&Date.now()<pendingOrderCommand.expiresAt);
     if(event==='CANCEL'){
-      if(Number.isSafeInteger(sequence)&&sequence>=liveSequence){liveSequence=sequence;liveSync.pause('request_timeout');orderController?.pause('request_timeout');}
+      if(Number.isSafeInteger(sequence)&&sequence>=liveSequence){liveSequence=sequence;ticketAdapter.cancelObservation?.();liveSync.pause('request_timeout');orderController?.pause('request_timeout');}
       reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;
     }
     if(mutation){if(!Number.isSafeInteger(sequence)||sequence<=liveSequence){reply({status:liveSync.status()});return false;}liveSequence=sequence;}
     if(event==='PAUSE'||event==='OFF'){
+      ticketAdapter.cancelObservation?.();
       if(event==='OFF')liveSync.setEnabled(false);else liveSync.pause('user_pause');
       orderController?.pause('user_pause');
       reply({status:liveSync.status(),...(orderController?{order:orderController.status()}:{})});return false;

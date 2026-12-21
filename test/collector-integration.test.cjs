@@ -101,7 +101,7 @@ async function fixture(options = {}) {
     Market, CollectorPolicy, PublicRecords, PublicQuoteBridge:options.feed,PublicQuoteFeed:options.networkFeed,Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     ...(options.manual ? {
       Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false,
-        dismissCompletion:options.dismissCompletion})},
+        observeCompletion:options.observeCompletion,cancelObservation:options.cancelObservation,dismissCompletion:options.dismissCompletion})},
       ...(options.orderController?{OrderController:{create:()=>options.orderController}}:{}),
       LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
     } : {}),
@@ -1082,4 +1082,28 @@ test('valid partial feed evidence preserves actual prices without falling back t
  assert.equal(o.pairs[0].provenance,'page-public-feed');assert.equal(o.pairs[0].bid,32);assert.equal(o.pairs[0].ask,33);
  assert.equal(o.pairs[1].bid,74);assert.equal(o.pairs[1].ask,null);assert.equal(o.sourceHealth.sourceStatus,'fresh');
  assert.equal(o.pairs[1].observedAt,o.sourceHealth.lastSourceUpdateAt);assert.ok(o.exchangeContractId);
+});
+
+for(const action of ['PAUSE','OFF','CANCEL','READ'])test(action+' during delayed Manual receipt preserves one dispatch and invalidates before Stop acknowledgement',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),gate=Promise.withResolvers();
+  let submissions=0,observations=0,canceled=0;
+  const order={kind:'UNKNOWN',review:{id:'review'},nativeOutcome:{observationPending:true}};
+  const f=await fixture({manual:true,now,state:{jevRunning:true,safetyState:'healthy'},
+    orderController:{async submit(){submissions++;return order;},status:()=>order,reconcile:()=>({...order,snapshot:{binding:{}}}),pause(){order.paused=true;}},
+    async observeCompletion(message,check){assert.equal(check(),true);observations++;await gate.promise;return {donePending:true};},
+    cancelObservation(){canceled++;}});
+  const request=message=>new Promise(resolve=>f.receive(message,resolve));
+  await request({type:'privateTicket',event:'COMMIT',tabId:1,commandId:8,reviewId:'review',expiresAt:now+800});
+  const observe={type:'observeOwnedCompletion',tabId:1,generation:8,reviewId:'review',attemptId:'attempt',submitRequestId:'submit',observeUntil:now+60000};
+  assert.equal(f.receive(observe,()=>assert.fail(),{id:'fixture-extension',tab:{id:1}}),false);
+  assert.equal(await request({...observe,generation:7}),null);
+  const pending=request(observe);
+  f.setNow(now+39000);
+  await request({type:'privateTicket',event:action,tabId:1,commandId:9,expiresAt:now+40000});
+  assert.equal(canceled,action==='READ'?0:1);
+  gate.resolve();
+  const reply=await pending;
+  if(action==='READ')assert.equal(reply.attemptId,'attempt');
+  else assert.equal(reply,null);
+  assert.equal(submissions,1);assert.equal(observations,1);
 });
