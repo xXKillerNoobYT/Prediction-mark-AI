@@ -70,9 +70,9 @@
       const cost=Number.isFinite(end)?root.AutoPolicy.roundRunningCost(planningCosts?.runningCostEstimate,new Date(end-900000).toISOString(),now()):null;
       return exit!==null&&cost!==null&&limits.maxSpendCents-spentCents<Math.ceil(1+2+exit+limits.runningCostCentsPerOrder);
     }
-    // A saved Manual completion is only a correlation key for confirming shutdown.
+    // A dispatched Manual entry is only a correlation key for confirming shutdown.
     // It cannot resume analysis, release funds, or acknowledge a fill.
-    function retainManualCompletion(hold){
+    function retainManualDispatch(hold){
       const reserved=reservations.get(hold.reviewId);
       if(mode!=='manual'||state!=='running'||stopIntent||deadline===null||!transportProof
         ||reserved?.roundKey!==hold.roundKey||reserved.close||!hold.reviewFingerprint
@@ -810,7 +810,7 @@
       const record=typeof orderId==='string'&&orderId&&[...reservations.values()].find(value=>value.orderId===orderId)
         ||(typeof reviewId==='string'?reservations.get(reviewId):null);
       if(!record)return;
-      if(['FILLED','SETTLED'].includes(order.kind)){retireReservation(record.reviewId);return;}
+      if(['FILLED','SETTLED'].includes(order.kind)){reservations.delete(record.reviewId);return;}
       if(!['CANCELED','REJECTED','EXPIRED'].includes(order.kind)||order.result?.id!==record.orderId)return;
       const filled=order.result?.filledQuantity;
       retireReservation(record.reviewId);
@@ -864,7 +864,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,retainManualCompletion,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
+    return {start,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,retainManualDispatch,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

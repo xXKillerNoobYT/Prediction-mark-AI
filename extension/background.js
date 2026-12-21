@@ -877,6 +877,31 @@ async function workflowProvider(){
   }catch(error){throw workflowError(error);}
 }
 const automaticQuiet=hold=>hold?autoSession?.ownedRolloverHold?.()===hold:automaticStatus().state==='disarmed';
+// A stop needs a bound receiver. The displayed contract can already have expired.
+function manualStopPage(state,hold){
+  const o=state.observation,b=state.observationBinding;
+  if(state.enabled!==true||state.eventTabId!==hold.tabId||state.collectorCommandId!==hold.collectorCommandId
+    ||state.collectorReadyCommandId!=null&&state.collectorReadyCommandId!==hold.collectorCommandId||b?.eventTabId!==hold.tabId
+    ||b.collectorCommandId!==hold.collectorCommandId||!o||b.roundKey!==o.roundKey||b.sourceUrl!==o.sourceUrl
+    ||!connectionGeneration||o.acquisition?.generation!==connectionGeneration||observerSocket?.readyState!==1)return null;
+  const contractFingerprint=PublicRecords.contractFingerprint(o);
+  if(o.roundKey===hold.roundKey)return o.sourceUrl===hold.sourceUrl&&contractFingerprint===hold.contractFingerprint?contractFingerprint:null;
+  // On a changed page check identity at capture only. This is never a trading proof.
+  const captured=Date.parse(o.observedAt);
+  return o.window?.start===hold.confirmationStart&&captured<=Date.now()
+    &&PublicSettlementProof.captureIdentity(o,{roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint},captured)?contractFingerprint:null;
+}
+function matchesManualStop(book,order,hold){
+  const row=book.priorOwnedRounds?.find(item=>item.attemptId===hold.attemptId);
+  if(book.ledgerId!==hold.ledgerId||book.activeRun&&book.activeRun.runId!==hold.runId
+    ||row?.roundKey!==hold.roundKey||!['UNKNOWN','PENDING','PARTIALLY_FILLED','FILLED','SETTLED','CANCELED','REJECTED','EXPIRED'].includes(row.state)
+    ||order?.reason!=='user_pause')return false;
+  if(order.kind==='PAUSED')return !order.review&&order.paused!==false;
+  const review=order.review;
+  return ['UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(order.kind)&&order.paused===true
+    &&review?.eligibilityScope==='app-owned-entry'&&review.id===hold.reviewId&&review.fingerprint===hold.reviewFingerprint
+    &&['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].every(key=>review.binding?.[key]===hold[key]);
+}
 function matchesFinalEntryPause(book,order,hold){
   if(book.state!=='ready'||book.ledgerId!==hold.ledgerId||book.priorIdentityConflict
     ||book.activeRun&&book.activeRun.runId!==hold.runId
@@ -900,7 +925,16 @@ async function historicalPauseProof(order,route,valid,autoHold,finalHold){
     return quiet()&&route.bindingVersion===collectorBindingVersion&&route.navigationVersion===tabNavigationVersions.get(route.tabId);
   };
   if(!current())return false;
-  const state=await chrome.storage.local.get(entryMarketKeys),proof=entryMarketProof(state);
+  const state=await chrome.storage.local.get(entryMarketKeys);
+  if(finalHold?.confirmationStart){
+    const page=manualStopPage(state,finalHold);
+    if(!page||!current()||route.tabId!==finalHold.tabId||route.collectorCommandId!==finalHold.collectorCommandId)return false;
+    const book=await ownExecution.readBook(null);
+    if(!current()||!matchesManualStop(book,order,finalHold))return false;
+    const after=await chrome.storage.local.get(entryMarketKeys);
+    return current()&&manualStopPage(after,finalHold)===page;
+  }
+  const proof=entryMarketProof(state);
   if(!proof||!current()||route.tabId!==state.eventTabId||route.collectorCommandId!==state.collectorCommandId)return false;
   const book=await ownExecution.readBook(proof.binding,proof);
   if(!current())return false;
@@ -915,9 +949,11 @@ async function historicalPauseProof(order,route,valid,autoHold,finalHold){
 async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,hold){
   let pauseRoute,dispatch;
   const finalHold=purpose==='entry_final_stop'?hold:null,autoHold=finalHold?null:hold;
+  const epoch=connectionEpoch;
   if(finalHold){
-    const state=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(state);
-    if(!valid()||market?.observation.window.start!==(finalHold.confirmationStart??finalHold.windowEnd)
+    const state=await chrome.storage.local.get(entryMarketKeys);
+    const bound=finalHold.confirmationStart?manualStopPage(state,finalHold):entryMarketProof(state)?.observation.window.start===finalHold.windowEnd;
+    if(!valid()||!bound
       ||state.eventTabId!==finalHold.tabId||state.collectorCommandId!==finalHold.collectorCommandId
       ||!automaticQuiet(null)||[...privateRequests].some(record=>financialCommand(record.event)))return 'awaiting_market';
   }
@@ -944,6 +980,7 @@ async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,h
   if(finalHold){
     const generation=connectionGeneration;
     return {current:provider=>valid()&&automaticQuiet(null)&&![...privateRequests].some(record=>financialCommand(record.event))
+      &&epoch===connectionEpoch&&observerSocket?.readyState===1
       &&generation===connectionGeneration&&generation===provider.safety?.observerGeneration
       &&dispatch.commandId===lastTicketMutation&&dispatch.bindingVersion===collectorBindingVersion
       &&dispatch.navigationVersion===tabNavigationVersions.get(dispatch.tabId)};
@@ -2306,6 +2343,13 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       if(pausing&&receiptTimeout===0)throw pauseDeadline;
       checkManualRouting();
       record.dispatched=true;
+      if(manualUi&&record.ownPermit&&executionBook.activeRun?.mode==='manual'){
+        const {attemptId,ledgerId,reviewId,binding}=record.ownPermit;
+        workflow.retainManualDispatch?.({attemptId,ledgerId,reviewId,runId:executionBook.activeRun.runId,
+          reviewFingerprint:record.ownReview.fingerprint,windowEnd:record.originalObservation.window.end,
+          roundKey:binding.roundKey,sourceUrl:binding.sourceUrl,contractFingerprint:binding.contractFingerprint,
+          tabId:binding.tabId,documentId:binding.documentId,collectorCommandId:binding.collectorCommandId});
+      }
       if(pausing)onPauseDispatch?.({tabId:state.eventTabId,collectorCommandId:state.collectorCommandId,commandId:message.commandId,
         bindingVersion:collectorBindingVersion,navigationVersion:tabNavigationVersions.get(state.eventTabId),
         sentAt:Date.now(),expiresAt:record.expiresAt});
@@ -2364,18 +2408,6 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       const showDiagnostic=receiptDiagnostics.has(receiptDiagnostic)&&record.dispatched&&record.ownPermit&&record.receiptDiagnosticCurrent?.()
         &&value?.order?.review?.id===message.reviewId&&native?.clicked===true&&!native.receipt
         &&retained?.order===owned?.order&&retained.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved';
-      if(manualUi&&record.dispatched&&record.ownPermit&&retained?.order===owned?.order
-        &&retained?.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved'
-        &&record.receiptDiagnosticCurrent?.()){
-        const book=retained.executionBook,permit=record.ownPermit,review=record.ownReview;
-        const row=book?.observedCompletions?.find(item=>item.attemptId===permit.attemptId);
-        if(row&&book.ledgerId===permit.ledgerId&&book.activeRun?.mode==='manual'
-          &&row.roundKey===permit.binding.roundKey&&row.contractFingerprint===permit.binding.contractFingerprint
-          &&row.sourceUrl===permit.binding.sourceUrl&&review.id===permit.reviewId)
-          workflow.retainManualCompletion?.({attemptId:permit.attemptId,ledgerId:permit.ledgerId,runId:book.activeRun.runId,
-            roundKey:row.roundKey,windowEnd:row.marketWindow.end,reviewId:review.id,reviewFingerprint:review.fingerprint,
-            tabId:record.tabId,documentId:review.binding.documentId,collectorCommandId:record.collectorCommandId});
-      }
       const autoHold=retained?.order===owned?.order?await ownedAutoRolloverProof(record,retained).catch(()=>null):null;
       publish(autoHold?{...retained,ownedRolloverHold:autoHold}:showDiagnostic?{...retained,order:{...retained.order,receiptDiagnostic}}:retained);
     }).finally(()=>{

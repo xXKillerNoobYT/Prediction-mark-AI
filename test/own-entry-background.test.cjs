@@ -2881,6 +2881,98 @@ for(const scenario of ['final','earlier','unrelated review','explicit Stop','dif
   });
 }
 
+for(const scenario of ['lost reply','observed completion','late fill','stale successor','pair unavailable','foreign review','disconnected',
+  'late pause','wrong session','in flight','explicit Stop','timeout','unpaused','submitting','changed collector']){
+  test('Manual final shutdown on the expired ticket: '+scenario,async()=>{
+    const pauseOrder={kind:'PAUSED',reason:'user_pause'};
+    let finalProbe=false;
+    const f=fixture({feed:true,realWorkflow:true,pauseOrder:scenario==='lost reply'?undefined:pauseOrder,lostReply:!['observed completion','late fill'].includes(scenario),
+      completionObserved:scenario==='observed completion',nativeStatus:'ACKNOWLEDGED',
+      beforeNativePause(){
+        if(!finalProbe)return;
+        if(scenario==='late pause')f.advance(2000);
+        if(scenario==='disconnected')vm.runInContext('observerSocket.readyState=3',f.context);
+        if(scenario==='in flight')f.provider.requestInFlight=true;
+      }});
+    Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'original-manual'});
+    await f.capture();
+    await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:1,limits:{...limits,roundLimit:1},requireStopped:true});
+    assert.equal(started.state,'running');
+    const reviewId=await f.prepare(),reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(reply.order.kind,'UNKNOWN');
+    const review=f.controller.status().review;
+    Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:scenario==='foreign review'?{...review,id:'other'}:review});
+    if(scenario==='unpaused')pauseOrder.paused=false;
+    if(scenario==='submitting')pauseOrder.kind='SUBMITTING';
+    if(scenario==='late fill'){
+      const a=f.state.appOwnedEntryJournal.ledger.attempts[0];
+      f.advance(50);
+      f.readReceipt({brokerOrderId:a.brokerOrderId,status:'FILLED',side:a.side,quantity:a.quantity,limitCents:a.limitCents,
+        filledQuantity:a.quantity,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+50});
+      assert.equal((await f.call({type:'privateTicket',event:'READ'})).order.kind,'FILLED');
+    }
+    const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    assert.equal(attempts[0].state,scenario==='late fill'?'FILLED':'UNKNOWN');
+    Object.assign(f.provider,{running:false,state:'safety_paused'});
+    Object.assign(f.provider.safety,{state:'paused',ready:false,incidentId:'execution',reasons:['execution_uncertain']});
+    const status=()=>f.call({type:'WORKFLOW_STATUS'});
+    for(const delay of [0,1000,1000,1000,60000]){
+      f.advance(delay);await status();await new Promise(setImmediate);
+    }
+    assert.equal((await status()).stopPending,true);
+    if(scenario==='explicit Stop')await f.call({type:'WORKFLOW_STOP'});
+    finalProbe=true;
+    if(scenario==='pair unavailable')f.state.collectorReadyCommandId=null;
+    if(scenario==='changed collector')f.state.collectorCommandId++;
+    if(scenario==='stale successor'){
+      f.moveTo(fixture({feed:true,marketAt:Date.parse(started.deadline)+1000}));
+      f.advance(35000);
+    }else f.advance(Date.parse(started.deadline)-vm.runInContext('Date.now()',f.context)+(scenario==='timeout'?120000:1000));
+    Object.assign(f.provider.analysisSession,{phase:'completed',elapsedWindows:1});
+    if(scenario==='wrong session')f.provider.analysisSession.limit=2;
+    await status();await new Promise(setImmediate);
+    const result=await status();
+    assert.equal(result.remainingCycles,0);
+    assert.equal(result.automatic.state,'disarmed');
+    if(['lost reply','observed completion','late fill','stale successor','pair unavailable'].includes(scenario)){
+      assert.deepEqual([result.state,result.reason,result.stopPending,result.diagnostic.nativePause],
+        ['completed','countdown_complete',false,'acknowledged']);
+    }else assert.deepEqual([result.state,result.reason,result.stopPending],['paused','stop_unconfirmed',true]);
+    assert.equal(f.clicks(),1);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
+  });
+}
+
+test('Manual deadline waits for an outstanding COMMIT and never replays the click',async()=>{
+  let release,entered;
+  const pending=new Promise(resolve=>{release=resolve;}),clicked=new Promise(resolve=>{entered=resolve;});
+  const pauseOrder={kind:'PAUSED',reason:'user_pause'};
+  const f=fixture({feed:true,realWorkflow:true,pauseOrder,lostReply:true,afterMockNativeClick:()=>{entered();return pending;}});
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'original-manual'});
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:1,limits:{...limits,roundLimit:1},requireStopped:true});
+  const reviewId=await f.prepare(),command=f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  const status=()=>f.call({type:'WORKFLOW_STATUS'}),pauses=()=>f.events.filter(event=>event.event==='PAUSE').length;
+  try{
+    await Promise.race([clicked,command]);
+    assert.equal(f.clicks(),1);
+    const initial=pauses();
+    f.advance(Date.parse(started.deadline)-T+1000);
+    Object.assign(f.provider.analysisSession,{phase:'completed',elapsedWindows:1});
+    assert.equal((await status()).stopPending,true);
+    assert.equal(pauses(),initial);
+  }finally{release();await command;}
+  f.advance(1000);await status();await new Promise(setImmediate);
+  const result=await status();
+  assert.equal(result.state,'completed');
+  assert.equal(result.diagnostic.nativePause,'acknowledged');
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
+  assert.equal(f.clicks(),1);
+});
+
 async function finalUnknown(options={}){
   const f=fixture({feed:true,realWorkflow:true,completionObserved:true,...options});
   Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
