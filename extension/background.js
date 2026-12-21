@@ -2518,7 +2518,33 @@ function backfillPredictActivity(){
   activityRead=scanPredictActivity().catch(()=>({status:'history_unavailable'})).finally(()=>{activityRead=null;});
   return activityRead;
 }
-let activityContinuation=null;
+// Only retain references to rows verified during this traversal. The merged
+// archive may also contain earlier evidence that this pass has not seen.
+function activityIndices(rows,stored){
+  const byTime=new Map();
+  for(const [index,row] of stored.entries()){
+    const time=row.filledAt??row.settledAt;
+    if(!byTime.has(time))byTime.set(time,[]);
+    byTime.get(time).push(index);
+  }
+  return rows.flatMap(row=>byTime.get(row.filledAt??row.settledAt)
+    ?.find(i=>samePrivateHistory(row,stored[i]))??[]);
+}
+function resumeActivity(prior,saved,scope){
+  const activity=saved?.activity;
+  if(!prior||!activity||!samePrivateHistory(prior.scope,scope)||prior.checkedAt!==saved.checkedAt
+    ||activity.ledgerId!==scope.ledgerId||activity.profileScope!==scope.profileScope
+    ||!Number.isSafeInteger(prior.checkedAt)||Date.now()<prior.checkedAt||Date.now()-prior.checkedAt>=20*60000
+    ||!Number.isSafeInteger(prior.cursor)||prior.cursor<1||prior.cursor>=4096
+    ||typeof prior.restarted!=='boolean'||typeof prior.reachedCutoff!=='boolean'
+    ||saved.exhausted||saved.latestCovered||saved.reachedCutoff
+    ||!Number.isSafeInteger(prior.unverified)||prior.unverified<0||prior.unverified<saved.unverified
+    ||![prior.documentId,prior.previousHistoryRequest].every(s=>typeof s==='string'&&s.length>0&&s.length<=128)
+    ||!['fills','payouts'].every(k=>Array.isArray(prior[k])&&Array.isArray(activity[k])
+      &&prior[k].every(i=>Number.isSafeInteger(i)&&i>=0&&i<activity[k].length))
+    ||prior.fills.length+prior.payouts.length+prior.unverified!==prior.cursor)return {};
+  return {...prior,fills:prior.fills.map(i=>activity.fills[i]),payouts:prior.payouts.map(i=>activity.payouts[i])};
+}
 async function scanPredictActivity(){
   const epoch=observerStartEpoch,version=collectorBindingVersion;
   const quiet=()=>epoch===observerStartEpoch&&version===collectorBindingVersion&&!historyTask
@@ -2557,13 +2583,14 @@ async function scanPredictActivity(){
       &&tab.id===id&&tab.active===false&&tab.url===predictHistoryUrl&&tab.status==='complete'
       &&!tab.discarded&&!tab.frozen&&!tab.pendingUrl;
   }
-  const scope={epoch,version,id,navigation,command,ledgerId:owner.ledgerId,profileScope:owner.profileScope};
-  const prior=activityContinuation;
-  activityContinuation=null;
-  const resume=prior&&samePrivateHistory(scope,prior.scope)&&prior.checkedAt===saved[activityKey]?.checkedAt
-    &&Date.now()>=prior.checkedAt&&Date.now()-prior.checkedAt<20*60000;
+  // Worker counters reset on suspension. The observer command, owner, tab,
+  // pinned document and content script's prefix check survive a worker restart.
+  const scope={id,command,ledgerId:owner.ledgerId,profileScope:owner.profileScope};
+  const {activityContinuation:prior}=await session.get('activityContinuation');
+  if(!await safe())return fail;
+  if(prior)await session.set({activityContinuation:null});
   let {fills=[],payouts=[],documentId=null,unverified=0,reachedCutoff=false,checkedAt,
-    cursor=0,previousHistoryRequest=null,restarted=false}=resume?prior:{};
+    cursor=0,previousHistoryRequest=null,restarted=false}=resumeActivity(prior,saved[activityKey],scope);
   let exhausted=false,latestCovered=false,more=false,oldestCovered=null;
   let nextDepthCheck=200;
   const input=()=>({ledgerId:owner.ledgerId,profileScope:owner.profileScope,
@@ -2598,10 +2625,18 @@ async function scanPredictActivity(){
         &&['rendered','advanced','waiting'].includes(p.pagination)
       ||p.nextCursor!==(['advanced','rendered','waiting'].includes(p.pagination)?cursor+1:null))return fail;
     more=false;
+    if(p.retryCursor===true){
+      if(!cursor||p.pagination!=='incomplete'||p.reachedCutoff||p.cutoffQuarter!==undefined
+        ||p.unverified||historicalFills.length||historicalPayouts.length)return fail;
+      previousHistoryRequest=requestId;
+      more=true;
+      break;
+    }
     if(p.pagination==='changed'){
       if(p.reachedCutoff||p.cutoffQuarter!==undefined||p.unverified||historicalFills.length||historicalPayouts.length)return fail;
       if(restarted||request===511||Date.now()>=deadline){
         if(!cursor)return fail;
+        reachedCutoff=false;
         break;
       }
       restarted=true;
@@ -2642,11 +2677,11 @@ async function scanPredictActivity(){
   const activity=OwnExecution.mergePredictActivity(saved[activityKey]?.activity,input());
   if(!activity||!await safe())return fail;
   const recentFrom=checkedAt-14*86400000;
-  const coveredFrom=exhausted?0:reachedCutoff?Math.min(recentFrom,oldestCovered??recentFrom):null;
+  const coveredFrom=unverified||more?null:exhausted?0:reachedCutoff?Math.min(recentFrom,oldestCovered??recentFrom):null;
   const omitted=omittedHistoryMarkets(saved[activityKey],activity,input(),coveredFrom);
   if(!omitted)return fail;
   const {missingFills,missingPayouts}=omitted;
-  const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered,
+  const next={activity,checkedAt,reachedCutoff:reachedCutoff&&!more,unverified,exhausted,latestCovered,
     ...(missingFills.length?{omitted:missingFills}:{}),...(missingPayouts.length?{missingPayouts}:{})};
   try{
     await chrome.storage.local.set({[activityKey]:next});
@@ -2654,8 +2689,12 @@ async function scanPredictActivity(){
     if(!samePrivateHistory(read,next))return {status:'history_save_failed'};
   }catch{return {status:'history_save_failed'};}
   if(!await safe())return fail;
-  if(more)activityContinuation={scope,documentId,cursor,previousHistoryRequest,fills,payouts,
-    unverified,reachedCutoff,checkedAt,restarted};
+  if(more){
+    const fillRefs=activityIndices(fills,activity.fills),payoutRefs=activityIndices(payouts,activity.payouts);
+    await session.set({activityContinuation:{scope,documentId,cursor,previousHistoryRequest,
+      fills:fillRefs,payouts:payoutRefs,unverified:cursor-fillRefs.length-payoutRefs.length,
+      reachedCutoff,checkedAt,restarted}});
+  }
   return activityView(next,owner);
 }
 async function readPredictHistory(){

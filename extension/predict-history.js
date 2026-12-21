@@ -619,7 +619,7 @@
         else if(!opened.has(button)&&disclosureOnly(button)&&compact(button.parentElement.innerText)===compact(button.innerText))
           await disclose(button,read,settle);
       }
-      let pagination='incomplete',hasMore=null;
+      let pagination='incomplete',hasMore=null,retryCursor=false;
       if(!valid||location.href!==page||expand&&!permitted())pagination='blocked';
       else if(extended&&missingHead)pagination='incomplete';
       else if(changed)pagination='changed';
@@ -639,6 +639,11 @@
         if(expand&&['rendered','advanced','waiting'].includes(pagination)){
           const next=pagination==='advanced'?historyCards(document):current;
           continuation={requestId,cursor:cursor+1,cards:next,waiting:pagination==='waiting'};
+        }else if(extended&&pagination==='incomplete'&&!button&&cursor===current.length
+          &&continuation?.waiting&&!continuation.retried){
+          // One later refresh may pick up a slow append without replaying the last disclosure.
+          retryCursor=true;
+          continuation={requestId,cursor,cards:current,waiting:true,retried:true};
         }else if(expand){
           continuation=null;
         }
@@ -655,7 +660,7 @@
       if(pagination==='changed')result={unverified:message.includeOlder===true?0:selected.length};
       const {historicalFills=[],historicalPayouts=[],unverified=selected.length,reachedCutoff=false}=result??{};
       const historyPage={nextCursor:['rendered','advanced','waiting'].includes(pagination)?cursor+1:null,hasMore,pagination,
-        unverified,reachedCutoff,complete:false,...(result?.cutoffQuarter!==undefined?{cutoffQuarter:result.cutoffQuarter}:{})};
+        unverified,reachedCutoff,complete:false,...(retryCursor?{retryCursor}:{}),...(result?.cutoffQuarter!==undefined?{cutoffQuarter:result.cutoffQuarter}:{})};
       await chrome.runtime.sendMessage({type:'PREDICT_HISTORY_RESULT',requestId,rows:[],observedAt,historicalFills,historicalPayouts,historyPage});
     }
     async function collect(message,sender){

@@ -564,6 +564,19 @@ test('a late page gets one bounded follow-up without reopening or double-countin
     assert.equal(first.clicks,2);
   }
 });
+test('a late append after the bounded wait resumes without replaying the prefix',async()=>{
+  const first=card({expanded:false}),cards=[first],f=bridge(cards,[],observedAt,delayed(()=>{}));
+  const initial=await f.request({...automatic,includeOlder:true,requestId:'first'});
+  assert.equal(initial.historyPage.pagination,'waiting');
+  const stalled=await f.request({...automatic,includeOlder:true,requestId:'wait',historyCursor:1,previousHistoryRequest:'first'});
+  assert.equal(stalled.historyPage.pagination,'incomplete');
+  cards.push(card({...sale,expanded:false}));
+  markEnd(f);
+  const late=await f.request({...automatic,includeOlder:true,requestId:'retry',historyCursor:1,previousHistoryRequest:'wait'});
+  assert.deepEqual(late.historicalFills,[sold]);
+  assert.equal(late.historyPage.pagination,'exhausted');
+  assert.equal(first.clicks,2);
+});
 test('a virtualized tail cannot become a new first page just because it shows an end marker',async()=>{
   const first=card({expanded:false}),tail=card({...sale,expanded:false});
   const f=scrollFixture((cards,fixture)=>{cards.splice(0,1,tail);markEnd(fixture);});

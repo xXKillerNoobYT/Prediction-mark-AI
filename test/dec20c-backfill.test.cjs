@@ -4,7 +4,7 @@ const code=fs.readFileSync(require.resolve('../extension/background.js'),'utf8')
 const start=code.indexOf('const predictHistoryRequests='),end=code.indexOf('chrome.runtime.onMessage.addListener',start);
 const origin='https://robinhood.com/account/history?type=eventContracts';
 const marker={schema:'app-owned-enrollment/v1',ledgerId:'local',profileScope:'scope'};
-function fixture(){
+function fixture(persisted={}){
   const now=Date.parse('2026-12-20T23:00Z'),events=[],memory={enabled:true,collectorCommandId:8,appOwnedEntryEnrollment:marker};
   const dedicated={id:4,status:'complete',active:false,url:origin};
   const ctx={memory,events,dedicated,now,document:'doc',online:true};
@@ -18,17 +18,18 @@ function fixture(){
     assert.equal(msg.readHistoricalFills,true);assert.equal(msg.expandHistorical,true);assert.deepEqual([...msg.orderIds],[]);
     events.push(msg.historyCursor);
     if(ctx.interrupt)ctx.interrupt(msg);
-    const result={requestId:msg.requestId,rows:[],observedAt:now,historicalFills:[{fill:msg.historyCursor,
+    const result={requestId:msg.requestId,rows:[],observedAt:ctx.now,historicalFills:[{fill:msg.historyCursor,
       filledAt:msg.historyCursor?now-15*86400000:now}],historicalPayouts:[],
       historyPage:{pagination:msg.historyCursor?'incomplete':'advanced',nextCursor:msg.historyCursor?null:1,unverified:0,reachedCutoff:!!msg.historyCursor}};
     if(ctx.corrupt)ctx.corrupt(result);
-    ctx.api.pending.get(msg.requestId).resolve({result,documentId:ctx.document,receivedAt:now});
+    ctx.api.pending.get(msg.requestId).resolve({result,documentId:ctx.document,receivedAt:ctx.now});
   }};
-  const session={get:async()=>({dedicatedHistoryId:ctx.online?4:null,offeredHistory:8})};
+  const session={get:async()=>({...structuredClone(persisted),dedicatedHistoryId:ctx.online?4:null,offeredHistory:8}),
+    set:async patch=>Object.assign(persisted,structuredClone(patch))};
   const chrome={storage:{local:storage,session},tabs};
   const sandbox={chrome,ownEnrollmentKey:'appOwnedEntryEnrollment',privateRequests:new Set(),autoSession:{status:()=>({state:ctx.busy?'submitting':'off'})},
     observerStartEpoch:0,collectorBindingVersion:1,tabNavigationVersions:new Map(),crypto:{randomUUID:()=>String(events.length)},
-    messageDeadline:p=>p,Date:class extends Date{static now(){return now;}},
+    messageDeadline:p=>p,Date:class extends Date{static now(){return ctx.now;}},
     OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:input.historicalFills,payouts:input.historicalPayouts}),
       predictActivitySummary:a=>({buys:a.fills.length,sells:0}),
       predictActivityReport:a=>({recent:{buys:a.fills.length,sells:0},
@@ -305,6 +306,109 @@ test('a bounded pass resumes at the next card and rechecks the same owner',async
       assert.equal(out.buys,514);
       assert.equal(f.memory.verifiedPredictActivity.exhausted,true);
     }
+  }
+});
+function historyWorker(session,previous){
+  const f=fixture(session);
+  if(previous){
+    f.now=previous.now+120000;
+    f.memory.verifiedPredictActivity=structuredClone(previous.memory.verifiedPredictActivity);
+  }
+  f.api.engine(require('../extension/own-execution.js'));
+  f.interrupt=()=>{f.now+=1150;};
+  f.corrupt=r=>{
+    const cursor=f.events.at(-1),n=Math.floor(cursor/2),last=cursor===69;
+    const from=Date.parse('2026-12-19T23:00:00Z')-n*86400000;
+    const market={sourceUrl:'https://robinhood.com/events/synthetic-'+n,side:'YES',targetCents:1234510,quantity:1,
+      marketWindow:{start:new Date(from).toISOString(),end:new Date(from+900000).toISOString()}};
+    r.historicalFills=cursor%2?[{...market,action:'BUY',brokerOrderId:null,filledAt:from+60000,filledQuantity:1,
+      limitCents:40,priceCents:39,feeCents:2,debitCents:41,creditCents:null,status:'FILLED',netPayoutCents:null}]:[];
+    r.historicalPayouts=cursor%2?[]:[{...market,settledAt:from+905000,settlementPriceCents:100,payoutCents:100}];
+    r.historyPage={pagination:last?'exhausted':'rendered',nextCursor:last?null:cursor+1,unverified:0,
+      reachedCutoff:from+(cursor%2?60000:905000)<f.now-14*86400000};
+  };
+  return f;
+}
+test('worker suspensions resume the same dedicated scan from nine to 35 verified pairs',async()=>{
+  const session={};
+  let f=historyWorker(session);
+  assert.equal((await f.api.run()).latest.settled,9);
+  for(const cursor of [18,36,54]){
+    assert.doesNotMatch(JSON.stringify(session),/sourceUrl|filledAt|payoutCents/);
+    f=historyWorker(session,f);
+    const out=await f.api.run();
+    assert.equal(f.events[0],cursor);
+    if(cursor===36)assert.equal(out.status,'history_partial');
+    if(cursor===54){
+      assert.equal(out.latest.settled,35);
+      assert.equal(out.latest.actualRate,1);
+      assert.equal(out.latest.evRate,.5);
+      assert.equal(out.pairedPayouts,13);
+      assert.equal(out.latest.complete,true);
+      assert.equal(out.latest.omitted,0);
+    }
+  }
+  const fresh=historyWorker(session,f);
+  const partial=await fresh.api.run();
+  assert.equal(fresh.events[0],0);
+  assert.equal(partial.latest.settled,35);
+  assert.equal(partial.latest.complete,false);
+});
+test('a stalled tail retries the same index once on the next guarded read',async()=>{
+  const session={},f=historyWorker(session);
+  const normal=f.corrupt;
+  f.corrupt=r=>{
+    normal(r);
+    if(f.events.length===1)r.historyPage.pagination='waiting';
+    else {
+      r.historicalFills=[];
+      r.historyPage={pagination:'incomplete',retryCursor:true,nextCursor:null,unverified:0,reachedCutoff:false};
+    }
+  };
+  const stalled=await f.api.run();
+  assert.equal(stalled.latest.unmatchedPayouts,1);
+  const next=historyWorker(session,f);
+  const out=await next.api.run();
+  assert.equal(next.events[0],1);
+  assert.equal(out.latest.settled,9);
+  assert.equal(out.latest.ambiguous,0);
+});
+test('unreadable cards cannot erase previously accepted pairs or certify the refresh',async()=>{
+  const session={},first=historyWorker(session);
+  await first.api.run();
+  const next=historyWorker({},first);
+  next.corrupt=r=>{
+    r.historicalFills=[];
+    r.historicalPayouts=[];
+    r.historyPage={pagination:'exhausted',nextCursor:null,unverified:1,reachedCutoff:false};
+  };
+  const out=await next.api.run();
+  assert.equal(out.latest.settled,9);
+  assert.equal(out.latest.complete,false);
+  assert.equal(out.latest.unverified,1);
+  assert.equal(out.status,'history_partial');
+});
+test('a new document cannot inherit the previous scan or lose its verified rows',async()=>{
+  const session={},first=historyWorker(session);
+  await first.api.run();
+  const next=historyWorker(session,first);
+  next.document='changed';
+  assert.equal((await next.api.run()).status,'history_unverified');
+  assert.equal((await next.api.read()).latest.settled,9);
+  const fresh=historyWorker(session,next);
+  await fresh.api.run();
+  assert.equal(fresh.events[0],0);
+});
+test('a damaged or expired checkpoint cannot skip to an older card',async()=>{
+  for(const change of ['expired','revision','invalid index']){
+    const session={},f=historyWorker(session);
+    await f.api.run();
+    const next=historyWorker(session,f);
+    if(change==='expired')next.now+=20*60000;
+    else if(change==='revision')next.memory.verifiedPredictActivity.checkedAt--;
+    else session.activityContinuation.fills[0]=9999;
+    assert.equal((await next.api.run()).latest.settled,9);
+    assert.equal(next.events[0],0);
   }
 });
 test('a delayed page keeps the last verified fill, and a cutoff claim needs dated evidence',async()=>{
