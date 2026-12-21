@@ -3330,16 +3330,24 @@ for(const side of ['YES','NO'])test('PMAI-12 Manual panel checks '+side+' ticket
   assert.equal(f.clicks(),0);
 });
 
-for(const side of ['YES','NO'])test('PMAI-12 Manual panel refuses a late '+side+' quote with a current forecast and workflow',async()=>{
+for(const reading of [false,true])
+for(const side of ['YES','NO'])test('PMAI-12 Manual panel refuses a late '+side+' quote with a current forecast and workflow'+(reading?' during a private read':''),async()=>{
   const f=await manualWorker();
   f.offer(side);f.provider.lastForecast.expiresAt=iso(T+10000);
   const {get,refresh,messages}=await manualPanel(f);
   f.advance(2500);
+  const pending=Promise.withResolvers(),call=f.call;
+  let deferred=false;
+  if(reading)f.call=async message=>{
+    if(message.event==='READ'){deferred=true;await pending.promise;}
+    return call(message);
+  };
   await refresh();
+  assert.equal(deferred,reading);
   const key=side.toLowerCase(),button=get(key+'SelectBUY');
   assert.equal(button.disabled,false,get(key+'ActionReason').textContent);
   f.advance(2500);
-  await button.click();
+  try{await button.click();}finally{pending.resolve();}
   assert.match(get(key+'ActionReason').textContent,/fresh observed quote required/);
   assert.equal(button.disabled,true);
   assert.equal(messages.some(x=>x.message.event==='PREPARE'),false);

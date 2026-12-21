@@ -964,6 +964,7 @@ if (globalThis.chrome?.storage) {
       tally(history.unmatchedSells,'unmatched sell'),
       tally(history.ambiguous,'ambiguous market',' excluded'),
       tally(history.unverified,'unverified card',' excluded'),
+      tally(history.omitted,'previous market',' missing on refresh, excluded'),
       tally(history.pairedSells,'matched sell',' excluded'),
       tally(history.older,'older payout',' excluded'),
       history.settled?null:'No historical rate yet'
@@ -1641,9 +1642,9 @@ if (globalThis.chrome?.storage) {
     setText('workflowControlResult','Saving the countdown. Start is unavailable until the save finishes.');
     try{
       await chrome.storage.local.set({workflowPreferences:saved});
-      if(generation!==workflowGeneration)return;
       if(state.workflowPreferences===previous)state.workflowPreferences=saved;
       if(Number(byId('workflowCycles')?.value)===cycles&&startFingerprint()===startFingerprint(saved))dirtyInputs.delete('workflowCycles');
+      if(generation!==workflowGeneration)return;
       setText('workflowControlResult',dirtyInputs.has('workflowCycles')?'Countdown changed again. Save it before starting.':'Countdown saved. Review your run before starting.');
     }catch(error){if(generation===workflowGeneration)setText('workflowControlResult',`Countdown not saved: ${storageError(error)}.`);}
     finally{countdownSaving=false;renderWorkflow();}
@@ -1953,6 +1954,7 @@ if (globalThis.chrome?.storage) {
       (data.status==='history_partial'?'Partial history':'History checked')+' · '+new Date(data.checkedAt).toLocaleString(),
       data.pairedPayouts+' matched payouts · '+data.pairedSells+' matched sales',
       data.pending?data.pending+' unmatched buys':null,
+      data.omitted?data.omitted+' previously seen markets missing on refresh, excluded':null,
       data.ambiguous?data.ambiguous+' ambiguous markets excluded':null,
       data.unverified?data.unverified+' unverified cards excluded':null
     ].filter(Boolean).join('. '):'No verified account history read yet.';
@@ -2088,7 +2090,10 @@ if (globalThis.chrome?.storage) {
       if(action==='BUY'&&workflowStatus.mode==='manual')renderActions(Date.now());
       return;
     }
-    if(privateRead&&manualActionBlock(actionProposals()?.sides[side]?.find(value=>value.action===action))!==null)return;
+    if(privateRead&&manualActionBlock(actionProposals()?.sides[side]?.find(value=>value.action===action))!==null){
+      if(action==='BUY'&&workflowStatus.mode==='manual')renderActions(Date.now());
+      return;
+    }
     const mutation=beginPrivateMutation();if(!mutation)return;
     let binding=null;
     if(action==='BUY')lastBuyCheck=null;

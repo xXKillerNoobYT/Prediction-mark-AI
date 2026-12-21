@@ -349,7 +349,7 @@ async function harness(options = {}) {
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
 
 test('the sidebar Buy controls stay visible and disabled when a forecast goes away',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book});
   await f.click('checkTicket');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -364,7 +364,7 @@ test('the sidebar Buy controls stay visible and disabled when a forecast goes aw
 });
 
 test('NO waits for verified market data when a read loses its contract, and reports a real current hold',async()=>{
-  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate('NO'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
   const blocker=async()=>{
     f.render();await f.flush();
@@ -389,7 +389,7 @@ test('NO waits for verified market data when a read loses its contract, and repo
 
 test('B1 Manual UI diagnostic reports the actual initial BUY buttons without action or private values',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+    const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
     book.privateCanary='DO_NOT_REPORT_BOOK';snapshot.privateCanary='DO_NOT_REPORT_NATIVE';
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
     for(let i=0;i<3;i++){f.render();await f.flush();}
@@ -422,7 +422,7 @@ test('B1 Manual UI diagnostic reports the actual initial BUY buttons without act
 });
 
 test('B1 Manual UI diagnostic is coalesced, document scoped and independent of Stop or failed transport',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot),gate=deferred();
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot),gate=deferred();
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
   const f=await harness({...options,diagnosticGate:gate}),second=await harness(options);
   f.render();await f.flush();second.render();await second.flush();
@@ -442,7 +442,7 @@ test('B1 Manual UI diagnostic is coalesced, document scoped and independent of S
 });
 
 test('B1 Manual UI diagnostic preserves control clock samples, polling and button decisions',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,
     readClock:(now,index)=>index%13===0?now-1:now};
   const disabled=await harness(options),enabled=await harness({...options,diagnostics:true});
@@ -485,7 +485,7 @@ test('B2 context verification distinguishes cached binding and age failures with
     ['book fingerprint mismatch','YES',(s,b)=>{b.currentRound.contractFingerprint='synthetic-other';},{bookMatchesNative:false},'own_ledger_unavailable'],
   ];
   for(const [name,side,change,flags,blocker]of cases){
-    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);change(snapshot,book,fixture);
+    const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);change(snapshot,book,fixture);
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
     for(let i=0;i<3;i++){f.render();await f.flush();}
     const report=f.diagnosticRequests.at(-1)?.manualUiDiagnostic;assert.equal(report?.version,2,name);
@@ -540,7 +540,7 @@ test('Manual ratings-only diagnostics compare fresh public and native identity w
 });
 
 for(const side of ['YES','NO'])test('the '+side+' card waits for a matching native target and recovers on a passive read',async()=>{
-  const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
   const f=await harness(options),prefix=side.toLowerCase();
   const button=f.elements.get(prefix+'SelectBUY');
@@ -559,7 +559,7 @@ for(const side of ['YES','NO'])test('the '+side+' card waits for a matching nati
 });
 
 test('B2 context ticket facts are finite and fresh matching READ recovery remains passive',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
   const f=await harness(options);
   const reasons=['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force'];
@@ -576,7 +576,7 @@ test('B2 context ticket facts are finite and fresh matching READ recovery remain
 });
 
 test('B2 context actual sender shape remains below the unchanged collector body bound at maximum field sizes',async t=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
   for(let i=0;i<2;i++){f.render();await f.flush();}
   const wrapper=structuredClone(f.diagnosticRequests.at(-1)),report=wrapper.manualUiDiagnostic;
@@ -591,7 +591,7 @@ test('B2 context actual sender shape remains below the unchanged collector body 
 });
 
 for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{
-  const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,proposals:true,privateSnapshot:snapshot,executionBook:book};
   const sidebar=await harness({...options,panel:true});
   await sidebar.click('openCompact');
@@ -608,7 +608,7 @@ for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifyin
 });
 
 async function compactMirror(side='YES'){
-  const fixture=candidateFixture(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   fixture.state.workflowPreferences={mode:'manual',cycleLimit:5,countdownCycles:5};
   snapshot.position={state:'unknown'};snapshot.orders={state:'unknown'};
   const provider={...fixture.providerStatus,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,
@@ -653,7 +653,7 @@ async function compactMirror(side='YES'){
 }
 
 for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public entry values with buying locked in the sidebar and compact view`,async()=>{
-  const fixture=candidateFixture('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
+  const fixture=qualifyingCandidate('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
   const current=PublicRecords.sanitizeObservation(fixture.state.observation);
   const deadline=new Date(Date.parse(current.window.start)+5*900000).toISOString();
   const workflowStatus={mode,state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:5,remainingCycles:5,
@@ -674,8 +674,8 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
       assert.match(f.elements.get('workflowHelp').textContent,/Auto orders are disarmed/);
       assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);
     }
-    assert.match(f.elements.get('yesFillState').textContent,/\+15\.00¢ per contract/);
-    assert.match(f.elements.get('noFillState').textContent,/-28\.00¢ per contract/);
+    assert.match(f.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
+    assert.match(f.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
     for(const side of ['yes','no']){
       assert.match(f.elements.get(side+'FillState').textContent,/Buying is locked/);
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
@@ -699,8 +699,8 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
   const capped=await harness({...options,panel:true,executionBook:tradeHistoryBook(fixture.now,60,40)});
   capped.render();await capped.flush();capped.render();await capped.flush();
   assert.equal(capped.elements.get('evWinRate').textContent,'50%');
-  assert.match(capped.elements.get('yesFillState').textContent,/\+1\.00¢ per contract/);
-  assert.match(capped.elements.get('noFillState').textContent,/-28\.00¢ per contract/);
+  assert.match(capped.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
+  assert.match(capped.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
   assert.equal(capped.elements.get('yesSelectBUY').disabled,true);
 });
 
@@ -723,7 +723,7 @@ test('explicit Auto confirmation retains the preset EV trigger and reports a dis
 });
 
 test('Auto cards report the worker score, trigger and blocker for the exact live market',async()=>{
-  const fixture=candidateFixture('YES'),observation=PublicRecords.sanitizeObservation(bindCandidateBook(fixture));
+  const fixture=qualifyingCandidate('YES'),observation=PublicRecords.sanitizeObservation(bindCandidateBook(fixture));
   fixture.state.workflowPreferences={mode:'auto',cycleLimit:5,countdownCycles:5,autoMinRating:9};
   const limits={maxSpendCents:500,maxContracts:5,maxOrders:5,minRating:7,runningCostCentsPerOrder:0,roundLimit:5};
   const entryEvaluation={state:'evaluated',roundKey:observation.roundKey,contractFingerprint:PublicRecords.contractFingerprint(observation),
@@ -762,7 +762,7 @@ test('Auto cards report the worker score, trigger and blocker for the exact live
 });
 
 test('second-quarter Manual ratings refresh while the previous research entry read is pending',async()=>{
-  const fixture=candidateFixture('YES'),first=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const fixture=qualifyingCandidate('YES'),first=PublicRecords.sanitizeObservation(fixture.state.observation);
   const deadline=new Date(Date.parse(first.window.start)+5*900000).toISOString();
   const ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
   const safety=o=>({state:'paused',ready:false,ratingsOnlyReady:true,incidentId:ratingsBinding.ratingsIncidentId,
@@ -838,7 +838,7 @@ test('B2 both views receive backend-only forecasts and a valid current forecast 
   await s.tick(sidebar,compact);
   for(const view of [sidebar,compact]){
     assert.match(view.elements.get('forecastDetails').textContent,/advisory strength 3\/10/);
-    assert.match(view.elements.get('yesSignalMath').textContent,/\+31\.00¢ per contract/);
+    assert.match(view.elements.get('yesSignalMath').textContent,/\+12\.00¢ per contract/);
     assert.equal(view.elements.get('yesSelectBUY').disabled,false);
   }
   s.provider.requestInFlight=true;await s.tick(sidebar,compact);
@@ -1604,10 +1604,13 @@ test('resume finds the current market before accepting a cached recommendation o
   await f.click('toggleObservations');assert.equal(f.state.enabled,false);
 });
 
-function candidateFixture(side) {
+function qualifyingCandidate(side) {
+  return candidateFixture(side,side==='YES'?{bid:32,ask:34}:{bid:66,ask:68});
+}
+function candidateFixture(side,{bid=40,ask=45}={}) {
   const f=estimateFixture(),o=f.state.observation;
-  o.selectedSide=null;o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid:40,ask:45},
-    {side:'NO',threshold:'63,713.28',condition:'or above',bid:55,ask:60}];
+  o.selectedSide=null;o.pairs=[{side:'YES',threshold:'63,713.28',condition:'or above',bid,ask},
+    {side:'NO',threshold:'63,713.28',condition:'or above',bid:100-ask,ask:100-bid}];
   const clean=PublicRecords.sanitizeObservation(o),rec={action:'BUY '+side,side,strength:8};
   Object.assign(f.providerStatus.lastForecast,{modelAction:side,strength:8,probabilityYes:side==='YES'?.64:.1,
     inputObservation:{...clean,spotContext:f.state.spot},inputFingerprint:PublicRecords.marketFingerprint(clean,f.state.spot),recommendation:rec});
@@ -1625,9 +1628,9 @@ function bindCandidateBook(fixture){
   fixture.providerStatus.lastForecast.inputObservation={...observation,spotContext:fixture.state.spot};
   return observation;
 }
-async function advancePublicCandidate(f,fixture,at,{strength=7,bid=50,observation=fixture.state.observation,commandId=f.state.collectorCommandId}={}){
+async function advancePublicCandidate(f,fixture,at,{strength=7,bid=30,observation=fixture.state.observation,commandId=f.state.collectorCommandId}={}){
   const spot=spotObservation(at,'$63,810.00'),current=PublicRecords.sanitizeObservation(pairedObservation({...observation,observedAt:at,
-    pairs:observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side==='YES'?{bid,ask:bid+2}:{})}))}));
+    pairs:observation.pairs.map(pair=>({...pair,observedAt:at,...(pair.side==='YES'?{bid,ask:bid+2}:{bid:98-bid,ask:100-bid})}))}));
   const recommendation={action:'BUY YES',side:'YES',strength};
   const lastForecast={...fixture.providerStatus.lastForecast,strength,probabilityYes:.72,inputAsOf:at,expiresAt:new Date(Date.parse(at)+30000).toISOString(),
     roundKey:current.roundKey,contractFingerprint:PublicRecords.contractFingerprint(current),inputObservation:{...current,spotContext:spot},
@@ -1849,10 +1852,10 @@ test('delayed private READ leaves each public forecast refresh live through the 
   assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
   for(let second=1;second<=3;second++){
     const at=new Date(fixture.now+second*1000).toISOString();
-    await advancePublicCandidate(f,fixture,at,{strength:6+second,bid:49+second});
+    await advancePublicCandidate(f,fixture,at,{strength:6+second,bid:29+second});
     assert.equal(f.snapshotReads.length,initialReads+second,'public status refresh must not wait for the private READ');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+`${6+second}/10`+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,`${51+second}¢`);
+    assert.equal(f.elements.get('yesRecommended').textContent,`${31+second}¢`);
     assert.match(f.elements.get('lastSuccess').textContent,new RegExp(at.replace('.000Z','')));
     assert.equal(f.elements.get('yesSelectBUY').disabled,true,'pending private verification still blocks actions');
     assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1,'coalesce private reads while one is pending');
@@ -1860,7 +1863,7 @@ test('delayed private READ leaves each public forecast refresh live through the 
   assert.equal(f.fireTimeout(3000),true);await f.flush();
   assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN.*ticket timeout stop unconfirmed/);
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'34¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   readGate.resolve();await f.flush();
   assert.match(f.elements.get('liveSyncStatus').textContent,/UNKNOWN/,'a response after timeout cannot restore private authority');
@@ -1871,14 +1874,14 @@ test('delayed private READ resolution preserves the latest forecast without over
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),readGate,workflowStatus:{limits:{minRating:1}}});
   f.render();await f.flush();
   await advancePublicCandidate(f,fixture,'2026-11-14T23:34:01.000Z');
-  await advancePublicCandidate(f,fixture,'2026-11-14T23:34:02.000Z',{strength:9,bid:51});
+  await advancePublicCandidate(f,fixture,'2026-11-14T23:34:02.000Z',{strength:9,bid:31});
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'53¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'33¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
   readGate.resolve();await f.flush();
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'53¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'33¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false,'a resolved current private read can restore an eligible manual action');
   assert.equal(f.fireTimeout(3000),false);
   assertPassivePanel(f);
@@ -1894,16 +1897,16 @@ test('public polling stays fresh when a private READ resolves within its timeout
   f.setNow(fixture.now+1500);entryGate.resolve();await f.flush();
   assert.equal(f.panelMessages.filter(message=>message.event==='READ').length,1);
   for(let second=2;second<=4;second++){
-    await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:52});
+    await advancePublicCandidate(f,fixture,new Date(fixture.now+second*1000).toISOString(),{strength:9,bid:32});
     assert.equal(f.snapshotReads.length,initialReads+second,'a READ pending for less than three seconds cannot starve public polling');
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-    assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
+    assert.equal(f.elements.get('yesRecommended').textContent,'34¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   }
   f.setNow(fixture.now+4200);readGate.resolve();await f.flush();
   assert.equal(f.fireTimeout(3000),false,'the READ resolved after 2700ms, before its production timeout');
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'9/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'54¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'34¢');
   assertPassivePanel(f);
 });
 test('a pending public capture cannot hold the panel status refresh lock or duplicate captures',async()=>{
@@ -1948,7 +1951,7 @@ for(const change of ['collector command','market rollover'])test(`late private R
   }
   await advancePublicCandidate(f,fixture,at,{observation,commandId});
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
-  assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
+  assert.equal(f.elements.get('yesRecommended').textContent,'32¢');
   readGate.resolve();await f.flush();
   assert.match(f.elements.get('positionStatus').textContent,/position or relevant order state unknown/);
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
@@ -2516,7 +2519,7 @@ function ownedBookFixture(f,snapshot){return {schema:'app-owned-entry/v1',scope:
     ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0,items:[]}},priorOwnedRounds:[]};}
 
 async function b3StoredPanel(side){
-  const fixture=candidateFixture(side),canonical=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const fixture=qualifyingCandidate(side),canonical=PublicRecords.sanitizeObservation(fixture.state.observation);
   const sort=value=>Array.isArray(value)?value.map(sort):value&&typeof value==='object'
     ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,sort(value[key])])):value;
   const stored=sort(canonical);fixture.state.observation=stored;
@@ -2596,7 +2599,7 @@ test('P1 null-context rejects incomplete matching identities without manufacturi
 
 test('P1 null-context actual panel storage refresh stays responsive and recovers only on a complete fresh context',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=candidateFixture(side),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw),prefix=side.toLowerCase();
+    const fixture=qualifyingCandidate(side),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw),prefix=side.toLowerCase();
     raw.position={state:'unknown'};raw.orders={state:'unknown'};
     const fullBinding={...raw.binding},fullRound=structuredClone(book.currentRound);
     const options={...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook:book},f=await harness(options);
@@ -2629,7 +2632,7 @@ test('P1 null-context actual panel storage refresh stays responsive and recovers
 });
 test('app entry uses separate own book and keeps a still-valid forecast actionable while its next request is in flight',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=candidateFixture(side),raw=privateFixture(fixture),executionBook=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
+    const fixture=qualifyingCandidate(side),raw=privateFixture(fixture),executionBook=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
     const options={...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook,providerStatus:{...fixture.providerStatus,requestInFlight:true,state:'requesting'}};
     const f=await harness(options);await f.click('checkTicket');const prefix=side.toLowerCase();
     assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);assert.match(f.elements.get('positionStatus').textContent,/This app.*External positions remain unknown/);
@@ -2659,7 +2662,7 @@ test('Manual expiry distinguishes waiting for the next request from a mismatched
 });
 test('in-flight forecast does not bypass expired, changed-market or durable own-UNKNOWN entry holds',async()=>{
   for(const fault of ['expired','market','unknown']){
-    const fixture=candidateFixture('YES'),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
+    const fixture=qualifyingCandidate('YES'),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
     if(fault==='expired')fixture.providerStatus.lastForecast.expiresAt=new Date(fixture.now).toISOString();
     if(fault==='market')fixture.providerStatus.lastForecast.contractFingerprint='different-contract';
     if(fault==='unknown'){book.state='blocked';book.reason='own_submission_unresolved';book.currentRound.ownOrders.submissionPendingQuantity=1;}
@@ -2928,6 +2931,22 @@ test('current candidate limit follows eligible YES and NO quotes while original 
     commitGate.resolve();await chosen;
     assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
     assert.equal(f.panelMessages.filter(message=>message.event==='COMMIT').length,1);
+  }
+});
+
+for(const side of ['YES','NO'])test('account entry keeps a 52¢ '+side+' ask blocked even at the lowest EV trigger',async()=>{
+  const fixture=candidateFixture(side,side==='YES'?{bid:50,ask:52}:{bid:48,ask:50}),snapshot=privateFixture(fixture);
+  for(const sample of [null,[0,0],[80,20]]){
+    const book=ownedBookFixture(fixture,snapshot);
+    if(sample)book.evHistory=tradeHistoryBook(fixture.now,...sample).evHistory;
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus:{limits:{minRating:1}}});
+    await f.click('checkTicket');
+    const prefix=side.toLowerCase();
+    assert.match(f.elements.get(prefix+'SignalMath').textContent,/-6\.00¢ per contract/);
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+    assert.equal(f.elements.get('recommendationTitle').textContent,'WAIT');
+    await f.click(prefix+'SelectBUY');
+    assertPassivePanel(f);
   }
 });
 
@@ -3980,9 +3999,13 @@ test('Manual first click has a visible reason while a countdown is dirty or savi
   const save=f.elements.get('workflowCycles').handlers.change();
   assert.match(f.elements.get('workflowControlResult').textContent,/Saving.*countdown/);
   await f.click('workflowStart');await f.click('workflowStop');
-  gate.resolve();await save;
+  gate.resolve();await save;f.render();await f.flush();
   assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);
   assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+  assert.equal(f.elements.get('workflowStart').disabled,false);
+  await f.click('workflowStart');
+  assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>[m.mode,m.cycleLimit]),[['manual',1]]);
+  assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');
 });
 
 test('Manual first click shows the current setup failure until another view starts successfully',async()=>{
@@ -4030,7 +4053,7 @@ test('dirty invalid and saving countdowns revoke Auto consent until the saved va
   }
 });
 
-test('failed countdown saves and late saves after Stop keep Start blocked until another durable save',async()=>{
+test('failed countdown saves and edits newer than a late save after Stop keep Start blocked',async()=>{
   for(const surface of [{settings:true},{panel:true}]){
     const failed=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}},failCyclesStorage:true});
     await failed.click('workflowStart');failed.edit('workflowCycles','1');await failed.elements.get('workflowCycles').handlers.change();
@@ -4038,11 +4061,29 @@ test('failed countdown saves and late saves after Stop keep Start blocked until 
     await failed.click('workflowStart');assert.equal(failed.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
     const gate=deferred(),f=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}},delayCyclesStorage:gate});
     await f.click('workflowStart');f.edit('workflowCycles','1');const saving=f.elements.get('workflowCycles').handlers.change();await f.flush();
-    await f.click('workflowStop');gate.resolve();await saving;
+    f.edit('workflowCycles','2');await f.click('workflowStop');gate.resolve();await saving;
     assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);assert.equal(f.elements.get('workflowStart').disabled,true);
     await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
     await f.elements.get('workflowCycles').handlers.change();await f.click('workflowStart');
     assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    assert.match(f.elements.get('workflowControlResult').textContent,/2 cycles/);
+  }
+});
+
+test('a matching countdown saved after Stop still requires fresh Auto confirmation',async()=>{
+  for(const surface of [{settings:true},{panel:true}]){
+    const gate=deferred(),f=await harness({...surface,state:{workflowPreferences:{mode:'auto',cycleLimit:5,countdownCycles:5}},delayCyclesStorage:gate});
+    await f.click('workflowStart');f.edit('workflowCycles','1');const saving=f.elements.get('workflowCycles').handlers.change();await f.flush();
+    await f.click('workflowStop');gate.resolve();await saving;f.render();await f.flush();
+    assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);
+    assert.equal(f.elements.get('workflowStart').disabled,false);
+    assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
+    await f.click('workflowStart');
+    assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
+    assert.match(f.elements.get('workflowControlResult').textContent,/1 cycles/);
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+    await f.click('workflowStart');
+    assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>[m.mode,m.cycleLimit]),[['auto',1]]);
   }
 });
 
@@ -4414,7 +4455,7 @@ test('entry cards keep the last rated YES and NO display through same-market ref
   for(const boundary of ['Stop','rollover','age','changed forecast identity','missing instrument','changed instrument','different owned run','remote Start']){
     const fixture=candidateFixture('YES'),original=bindCandidateBook(fixture);
     Object.assign(fixture.providerStatus.lastForecast,{modelAction:'WAIT',probabilityYes:.8});
-    Object.assign(original.pairs[0],{bid:59,ask:60});Object.assign(original.pairs[1],{bid:29,ask:30});
+    Object.assign(original.pairs[0],{bid:32,ask:34});Object.assign(original.pairs[1],{bid:29,ask:30});
     const snapshot=privateFixture(fixture),book=boundary==='different owned run'?ownedBookFixture(fixture,snapshot):null;
     if(book)book.activeRun.runId='original-run';
     const workflowStatus=boundary==='remote Start'?{diagnostic:{operation:'start',sequence:1}}:undefined;
@@ -5028,7 +5069,7 @@ test('verified cycle net uses actual fees independently of capped projection',as
     const now=Date.parse('2026-12-16T08:01:00Z'),executionBook=tradeHistoryBook(now,80,20);
     executionBook.realizedCycles=[{start:'2026-12-16T07:30:00Z',netCents:124}];
     const f=await harness({panel,now,executionBook});
-    assert.match(f.elements.get('tradeSample').textContent,/cycle net after fees .*[$]1.24/);
+    assert.match(f.elements.get('appReceiptStatus').textContent,/cycle net after fees .*[$]1\.24/);
     assert.equal(f.elements.get('actualWinRate').textContent,'80%');
     assert.equal(f.elements.get('evWinRate').textContent,'50%');
   }
