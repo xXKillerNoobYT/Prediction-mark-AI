@@ -554,6 +554,15 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     }
     return safety;
   }
+  function sessionDeadline(){
+    return ['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0
+      ? Date.parse(analysisSession.anchorStart)+settings.roundLimit*900000 : null;
+  }
+  function isRunning(){
+    const deadline=sessionDeadline();
+    if(analysisSession.phase==='active'&&deadline!==null&&now()>=deadline)reconcileSession(null);
+    return running;
+  }
   function reconcileSession(packet) {
     const currentTime=now();
     if (analysisSession.phase==='waiting' && running && (packet?.current?.usable || freshResearchContext(packet,currentTime))) {
@@ -563,7 +572,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
       }
     }
     const start=Date.parse(analysisSession.anchorStart);
-    const deadline=['active','completed'].includes(analysisSession.phase) && settings.roundLimit>0 ? start+settings.roundLimit*900000 : null;
+    const deadline=sessionDeadline();
     if (analysisSession.phase==='active' && deadline!==null && currentTime>=deadline) {
       manualRatingsPause=null;
       analysisSession={...analysisSession,phase:'completed'}; cancel(); running=false;
@@ -923,15 +932,14 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
   }
   reconcileSession(null);
   function simulationState(){
-    const anchor=Date.parse(analysisSession.anchorStart);
+    const deadline=sessionDeadline();
     const estimate=runningCostEstimate(),planning=planningCosts(settings,estimate);
-    return {running,forecast:lastForecast?.forecast?structuredClone(lastForecast.forecast):null,
+    return {running:isRunning(),forecast:lastForecast?.forecast?structuredClone(lastForecast.forecast):null,
       decisionCosts:planning.decisionCosts,planningCostBasis:planning.planningCostBasis,
       runningCostEstimate:estimate,sessionId:analysisSession.anchorStart,
-      sessionDeadline:Number.isFinite(anchor)&&settings.roundLimit>0
-        ?new Date(anchor+settings.roundLimit*900000).toISOString():null};
+      sessionDeadline:deadline===null?null:new Date(deadline).toISOString()};
   }
   return {configure, forget, control, stop, updateSettings, status, runtimeState, tick, acceptImage, reconcileContext,simulationState,captureCostBoundary,canCaptureCostStart,
-    isRunning:()=>running,entryResearchRunning:()=>running&&!ratingsOnly()};
+    isRunning,entryResearchRunning:()=>isRunning()&&!ratingsOnly()};
 }
 module.exports = {createProviderSession};

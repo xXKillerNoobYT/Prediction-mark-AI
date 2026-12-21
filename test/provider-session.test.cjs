@@ -555,7 +555,7 @@ function manualContinuationFixture(options={}){
   const safety=()=>({...supervisor.observe({connection:{...connection},collectorStopped:false,executionUncertain:!!heldRound,executionIssueRound:heldRound,
     snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),...override});
   const provider=createProviderSession({now:()=>now,getSafety:safety,getObserverConnection:()=>connection,
-    recoverSafetyData:supervisor.recoverData,ratingsPublishReady:options.ratingsPublishReady,
+    recoverSafetyData:supervisor.recoverData,ratingsPublishReady:options.ratingsPublishReady,stateStore:options.stateStore,
     getContext:s=>history.packet(market.observation,market.spot,now,s),
     scopePriorOrderStart:proof=>{
       options.onScope?.(proof);
@@ -567,6 +567,7 @@ function manualContinuationFixture(options={}){
   function at(time,quarter,source){
     now=time;market=continuityMarket(now,quarter,true);
     if(source==='reconnected')market.observation.acquisition.generation=connection.generation;
+    if(source==='btc_missing')market.spot=null;
     if(source==='missing')market.observation=null;
     if(source==='unpaired')market.observation={...market.observation,acquisition:null};
   }
@@ -589,6 +590,117 @@ function manualContinuationFixture(options={}){
   return {provider,start,end,at,now:()=>now,connection,override,successor,priorOrderStart,calls:()=>calls,hold(){
     heldRound=market.observation.roundKey;provider.reconcileContext();return provider.status();
   }};
+}
+
+for(const reader of ['isRunning','entryResearchRunning','simulationState']){
+  test('Manual 3 expires on the first '+reader+' read while disconnected with the timer delayed',()=>{
+    let saved;
+    const stateStore={supported:true,load:()=>null,save:value=>{saved=structuredClone(value);}};
+    const {provider,start,connection,at,end,calls}=manualContinuationFixture({stateStore});
+    const running=()=>reader==='simulationState'?provider.simulationState().running:provider[reader]();
+    try{
+      const initial=start(true,3);
+      assert.equal(initial.analysisSession.deadline,'2026-11-15T00:15:00.000Z');
+      at(end+1799999,2);
+      assert.equal(running(),true);
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+      at(end+1800000,3,'missing');
+      assert.equal(running(),false);
+      assert.equal(saved.analysisSession.phase,'completed');
+      const status=provider.status();
+      assert.equal(status.analysisSession.phase,'completed');
+      assert.equal(status.analysisSession.elapsedWindows,3);
+      assert.equal(status.analysisSession.deadline,initial.analysisSession.deadline);
+      assert.equal(status.analysisResumePending,false);
+      assert.equal(calls(),0);
+    }finally{provider.stop();}
+  });
+}
+
+for(const outcome of ['resume','stop','expired']){
+  test('Manual 3 at 24s across BTC gaps with a delayed continuation receipt: '+outcome,async()=>{
+    const stop=outcome==='stop';
+    const Workflow=require('../extension/workflow-session.js');
+    const {provider,hold,at,end,now,calls}=manualContinuationFixture();
+    const actions=[],receipt=pendingForecastIo(),sent=pendingForecastIo();
+    let commandId=1;
+    const flow=Workflow.create({now,automatic:require('../extension/auto-session.js').create({now}),
+      readProvider:()=>provider.status(),configureProvider:settings=>provider.updateSettings(settings),
+      prepareManualContinuation:()=>true,
+      controlProvider:async body=>{
+        actions.push(body.action);
+        const result=provider.control({...body,commandId:++commandId});
+        if(body.action==='continue_manual_ratings'){sent.resolve();await receipt.promise;}
+        return result;
+      }});
+    const check=(cycles,state)=>{
+      const status=flow.status();
+      assert.equal(status.mode,'manual');
+      assert.equal(status.automatic.state,'disarmed');
+      assert.equal(status.deadline,'2026-11-15T00:15:00.000Z');
+      assert.equal(status.remainingCycles,cycles);
+      assert.equal(status.state,state);
+    };
+    try{
+      provider.configure({key:'synthetic-offline-key',commandId});
+      provider.updateSettings({intervalSeconds:24});
+      await flow.start({mode:'manual',cycleLimit:3,limits:{...Workflow.defaults,roundLimit:3},requireStopped:true});
+      check(3,'running');
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      assert.ok(hold().safety.reasons.includes('execution_uncertain'));
+      assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      check(3,'paused');
+      at(end+500,1,'btc_missing');
+      assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      assert.equal((await provider.tick()).status,'not_started');
+      assert.deepEqual(actions,['start']);
+      check(2,'paused');
+      at(end+1000,1);
+      const pending=flow.refresh();
+      await Promise.race([sent.promise,pending.then(()=>assert.fail('missing continuation'))]);
+      at(end+4000,1);
+      if(stop)await flow.stop();
+      if(outcome==='expired')at(end+1800000,3,'missing');
+      receipt.resolve();
+      await pending;
+      if(outcome!=='resume'){
+        if(stop)check(2,'stopped');
+        assert.equal((await provider.tick()).status,'not_started');
+        assert.equal(calls(),1);
+      }else{
+        check(2,'running');
+        assert.equal(flow.status().purpose,'ratings_only');
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        for(const offset of [15000,39000]){
+          at(end+offset-1,1);
+          assert.equal((await provider.tick()).status,'not_due');
+          at(end+offset,1);
+          assert.equal((await provider.tick()).status,'forecast_recorded');
+          assert.equal(provider.status().recommendation,null);
+        }
+        at(end+900100,2,'btc_missing');
+        assert.equal((await flow.refresh()).reason,'source_recovery_wait');
+        check(1,'paused');
+        assert.equal((await provider.tick()).status,'waiting_for_current_data');
+        assert.equal(calls(),3);
+        at(end+906000,2);
+        await flow.refresh();
+        check(1,'running');
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        assert.equal(calls(),4);
+      }
+      at(end+1800000,3,'missing');
+      await flow.refresh();
+      assert.equal(flow.publicStatus().remainingCycles,0);
+      check(0,stop?'stopped':'completed');
+      assert.equal(flow.status().reason,stop?'user_stopped':'countdown_complete');
+      assert.equal(provider.status().analysisSession.phase,'completed');
+      assert.equal((await provider.tick()).status,'not_started');
+      assert.equal(calls(),stop||outcome==='expired'?1:4);
+      assert.deepEqual(actions,['start','continue_manual_ratings','stop']);
+    }finally{receipt.resolve();provider.stop();}
+  });
 }
 
 test('Manual countdown retains a second-market execution pause after earlier same-worker recovery',async()=>{

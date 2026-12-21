@@ -89,7 +89,7 @@
           if(ownsDiagnostic(stopIntent.diagnostic))stopIntent.diagnostic.value.clock='reversed';}else void stop('paused','clock_changed');}
       lastClock=at;
       if(tracking&&anchor!==null&&at>=Date.parse(anchor))remainingCycles=cycleLimit===0?null:Math.max(0,cycleLimit-Math.floor((at-Date.parse(anchor))/900000));
-      if(!tracking&&state==='paused'&&deadline!==null)
+      if(!tracking&&(state==='paused'||state==='stopped')&&deadline!==null)
         remainingCycles=Math.min(remainingCycles,Math.max(0,Math.ceil((deadline-at)/quarterMs)));
       // Only a correlated entry gets a fresh confirmation window at zero.
       if(tracking&&deadline!==null&&at>=deadline&&(!stopIntent||finalEntryHold&&!stopIntent.nativePause.clockInvalid))
