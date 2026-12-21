@@ -97,6 +97,49 @@ test('account reporting uses the real parser, matches payout IDs and survives re
   reopened.memory.appOwnedEntryEnrollment={...marker,profileScope:'changed'};
   assert.equal((await reopened.api.read()).status,'history_not_read');
   assert.equal(f.memory.appOwnedEntryJournal,undefined);
+  // Three quarters, two outside the date filter. One older pair was already
+  // marked missing. A 14-day pass can change only the covered quarter.
+  const partial=fixture();
+  partial.api.engine(require('../extension/own-execution.js'));
+  function shift(row,days,id){
+    const copy=structuredClone(row),offset=days*86400000;
+    copy.contractId=id+'-1234-1234-1234-123456789abc';
+    if('filledAt' in copy)copy.filledAt-=offset;
+    else copy.settledAt-=offset;
+    for(const k of ['start','end'])copy.marketWindow[k]=new Date(Date.parse(row.marketWindow[k])-offset).toISOString();
+    return copy;
+  }
+  function scan(rows,end){
+    partial.corrupt=r=>{
+      const cursor=partial.events.at(-1),row=rows[cursor],last=cursor===rows.length-1;
+      r.historicalFills=row.filledAt?[row]:[];
+      r.historicalPayouts=row.settledAt?[row]:[];
+      r.historyPage={pagination:last?end:'advanced',nextCursor:last?null:cursor+1,
+        unverified:0,reachedCutoff:(row.filledAt??row.settledAt)<partial.now-14*86400000};
+    };
+    return partial.api.run();
+  }
+  const older=[payout,buy].map(r=>shift(r,6,'ae678910'));
+  const oldest=[payout,buy].map(r=>shift(r,7,'be678910'));
+  const boundary=shift(buy,5,'ce678910');
+  const all=[payout,buy,boundary,...older,...oldest];
+  assert.equal((await scan(all,'exhausted')).latest.settled,3);
+  const prior=await scan(all.slice(0,-2),'exhausted');
+  assert.equal(prior.latest.omitted,1);assert.equal(prior.latest.settled,2);
+  const partialMissing=await scan([buy,boundary],'incomplete');
+  assert.equal(partialMissing.status,'history_partial');
+  assert.equal(partialMissing.omitted,1);
+  assert.equal(partialMissing.pairedPayouts,0);
+  assert.equal(partialMissing.latest.omitted,2);
+  assert.equal(partialMissing.latest.settled,1);
+  assert.equal(partial.memory.verifiedPredictActivity.activity.payouts.length,3);
+  const partialRestored=await scan([payout,buy,boundary],'incomplete');
+  assert.equal(partialRestored.status,'history_range_read');
+  assert.equal(partialRestored.losses,1);
+  assert.equal(partialRestored.latest.omitted,1);
+  assert.equal(partialRestored.latest.settled,2);
+  assert.equal(partialRestored.latest.evRate,0);
+  assert.equal(partialRestored.latest.complete,false);
   // Preserve broker evidence, but a later exhaustive pass must not renew an
   // omitted record's membership in either report, even after a worker restart.
   f.corrupt=r=>{

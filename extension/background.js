@@ -2340,10 +2340,10 @@ function samePrivateHistory(a,b){
 // Keep old records for reconciliation. A complete pass must corroborate
 // both legs of a market before it can renew that market's reporting status.
 // Store only missing quarter keys, never a second copy of the private rows.
-function omittedHistoryMarkets(saved,activity,batch,covered){
+function omittedHistoryMarkets(saved,activity,batch,coveredFrom){
   const previous=saved?.omitted??[];
   if(!Array.isArray(previous)||!previous.every(t=>Number.isSafeInteger(t)&&t>0&&t%900000===0))return null;
-  if(!saved?.activity||!covered)return previous;
+  if(!saved?.activity||coveredFrom===null)return previous;
   const scan=OwnExecution.mergePredictActivity(null,batch);
   if(!scan)return null;
   const counts=new Map();
@@ -2353,10 +2353,14 @@ function omittedHistoryMarkets(saved,activity,batch,covered){
       counts.set(key,(counts.get(key)??0)+1);
     }
   }
-  const missing=new Set();
+  // Reaching 14 days certifies the recent range independently of the last
+  // 100. Leave unvisited older quarters exactly as the previous pass left them.
+  const covered=start=>start+900000>coveredFrom;
+  const missing=new Set(previous.filter(start=>!covered(start)));
   for(const row of [...activity.fills,...activity.payouts]){
-    const key=row.marketWindow.start;
-    if(!counts.get(key))missing.add(Date.parse(key));
+    const key=row.marketWindow.start,start=Date.parse(key);
+    if(!covered(start))continue;
+    if(!counts.get(key))missing.add(start);
     else counts.set(key,counts.get(key)-1);
   }
   return [...missing];
@@ -2442,7 +2446,7 @@ async function scanPredictActivity(){
     &&Date.now()>=prior.checkedAt&&Date.now()-prior.checkedAt<20*60000;
   let {fills=[],payouts=[],documentId=null,unverified=0,reachedCutoff=false,checkedAt,
     cursor=0,previousHistoryRequest=null,restarted=false}=resume?prior:{};
-  let exhausted=false,latestCovered=false,more=false;
+  let exhausted=false,latestCovered=false,more=false,oldestCovered=null;
   let nextDepthCheck=200;
   const input=()=>({ledgerId:owner.ledgerId,profileScope:owner.profileScope,
     observedAt:checkedAt,historicalFills:fills,historicalPayouts:payouts});
@@ -2506,6 +2510,7 @@ async function scanPredictActivity(){
       const latest=OwnExecution.predictActivityReport(scan,checkedAt)?.latest;
       if(latest?.settled===100&&Number.isSafeInteger(latest.oldestStart)&&at<latest.oldestStart){
         latestCovered=true;
+        oldestCovered=latest.oldestStart;
         break;
       }
       nextDepthCheck=fills.length+payouts.length+Math.max(1,100-(latest?.settled??0));
@@ -2518,7 +2523,9 @@ async function scanPredictActivity(){
   }
   const activity=OwnExecution.mergePredictActivity(saved[activityKey]?.activity,input());
   if(!activity||!await safe())return fail;
-  const omitted=omittedHistoryMarkets(saved[activityKey],activity,input(),latestCovered);
+  const recentFrom=checkedAt-14*86400000;
+  const coveredFrom=exhausted?0:reachedCutoff?Math.min(recentFrom,oldestCovered??recentFrom):null;
+  const omitted=omittedHistoryMarkets(saved[activityKey],activity,input(),coveredFrom);
   if(!omitted)return fail;
   const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered,...(omitted.length?{omitted}:{})};
   try{
