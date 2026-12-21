@@ -21,7 +21,7 @@
     const history=validateEvHistory(book?.evHistory);
     if(book?.evHistory!=null&&!history)return false;
     return (proposal?.entryHistoryKey??null)===historyKey(history)
-      &&(!history?.settled||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=history.evRate);
+      &&(!history||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=(history.evRate??.5));
   }
   function entryValue(p,ask,reserve){
     const a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);
@@ -107,7 +107,7 @@
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
     const history=validateEvHistory(executionBook?.evHistory),entryHistoryKey=historyKey(history);
     const historyInvalid=executionBook?.evHistory!=null&&!history;
-    const ceiling=historyInvalid?null:history?.evRate??1;
+    const ceiling=historyInvalid?null:history?.evRate??(executionBook?.scope==='app-owned-entry' ? .5 : 1);
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
       const q=scenarios[side],raw=E.sideRatio(estimate?.probabilityYes,side);

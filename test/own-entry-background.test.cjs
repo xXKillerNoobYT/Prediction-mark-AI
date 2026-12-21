@@ -323,7 +323,75 @@ test('Manual BUY persists and reads back own reservation before one native dispa
   await f.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(f.clicks(),1);
 });
 
-test('late public result joins only a verified private fill and updates EV without another click or ledger write',async()=>{
+test('latest account coverage requires the cursor to pass the oldest included market or exhaust history',async()=>{
+  const f=fixture();
+  const quarter=900000,base=Math.floor(T/quarter)*quarter-101*quarter;
+  const historicalFills=[],historicalPayouts=[];
+  for(let i=0;i<100;i++){
+    const start=base+i*quarter;
+    const contract={sourceUrl:'https://robinhood.com/events/market-'+i,side:'YES',targetCents:10000,quantity:1,
+      marketWindow:{start:iso(start),end:iso(start+quarter)}};
+    historicalFills.push({...contract,brokerOrderId:null,filledAt:start+60000,action:'BUY',filledQuantity:1,
+      limitCents:40,priceCents:39,feeCents:2,debitCents:41,creditCents:null,status:'FILLED',netPayoutCents:null});
+    historicalPayouts.push({...contract,settledAt:start+901000,settlementPriceCents:i<40?100:0,payoutCents:i<40?100:0});
+  }
+  const owner={schema:'app-owned-enrollment/v1',ledgerId:'sample',profileScope:'scope'};
+  const activity=OwnExecution.mergePredictActivity(null,{ledgerId:'sample',profileScope:'scope',observedAt:T,historicalFills,historicalPayouts});
+  const view=vm.runInContext('activityView',f.context);
+  for(const [latestCovered,reachedCutoff,unverified,complete] of [[false,true,0,false],[true,false,0,false],[true,true,1,false],[true,true,0,true]]){
+    const result=view({activity,checkedAt:T,latestCovered,reachedCutoff,unverified},owner);
+    assert.equal(result.latest.complete,complete);
+    assert.equal(result.latest.oldestStart,base);
+    assert.equal(result.latest.actualRate,.4);
+    assert.equal(result.latest.evRate,.4);
+    assert.equal(result.actualRate,.4);
+  }
+});
+
+test('account payout sample reaches EV without app ownership or changes to commitments',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  await f.capture();await f.ready();
+  const status=()=>f.call({type:'OWN_POOL_STATUS'});
+  const initial=await status(),journal=structuredClone(f.state.appOwnedEntryJournal);
+  assert.equal(initial.evHistory.checkedAt,null);
+  const {ledgerId,profileScope}=f.state.appOwnedEntryEnrollment;
+  const start=Math.floor(T/900000)*900000-15*86400000;
+  const contract={sourceUrl:'https://robinhood.com/events/direct',side:'YES',targetCents:10000,quantity:1,
+    marketWindow:{start:iso(start),end:iso(start+900000)}};
+  const fill={...contract,brokerOrderId:null,filledAt:start+60000,action:'BUY',filledQuantity:1,
+    limitCents:40,priceCents:39,feeCents:2,debitCents:41,creditCents:null,status:'FILLED',netPayoutCents:null};
+  const paid={...contract,settledAt:start+901000,settlementPriceCents:100,payoutCents:100};
+  const activity=OwnExecution.mergePredictActivity(null,{ledgerId,profileScope,observedAt:T,
+    historicalFills:[fill],historicalPayouts:[paid]});
+  const saved={activity,checkedAt:T,reachedCutoff:true,unverified:0,exhausted:true};
+  f.state.verifiedPredictActivity=saved;
+  const report=await f.call({type:'PREDICT_ACTIVITY_STATUS'}),after=await status();
+  assert.equal(report.pairedPayouts,0);
+  assert.equal(report.latest.complete,true);
+  assert.deepEqual(after.evHistory,report.latest);
+  assert.equal(after.evHistory.actualRate,1);assert.equal(after.evHistory.evRate,.5);
+  assert.equal(after.appHistory.settled,0);
+  assert.deepEqual(after.budget,initial.budget);
+  assert.deepEqual(after.readTargets,initial.readTargets);
+  assert.doesNotMatch(JSON.stringify(report),/brokerOrderId|sourceUrl|ledgerId|profileScope|marketWindow/);
+  for(const change of [{unverified:1},{exhausted:false}]){
+    f.state.verifiedPredictActivity={...saved,...change};
+    const partial=await status();
+    assert.equal(partial.evHistory.complete,false);
+    assert.equal(partial.evHistory.wins,1);
+  }
+  for(const change of [{activity:{...activity,profileScope:'another'}},{checkedAt:T+60000},
+    {checkedAt:paid.settledAt-1},{unverified:-1},{activity:{...activity,fills:[{...fill,feeCents:null}]}}]){
+    f.state.verifiedPredictActivity={...saved,...change};
+    const invalid=await status();
+    assert.equal(invalid.evHistory.status,'unavailable');
+    assert.deepEqual(invalid.budget,initial.budget);
+  }
+  assert.deepEqual(f.state.appOwnedEntryJournal,journal);
+  assert.equal(f.clicks(),0);
+});
+
+test('late public result joins only a verified private fill and updates app history without another click or ledger write',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
   await f.capture();await f.ready();
   const {roundKey,sourceUrl,window,terms:{condition,threshold}}=f.state.observation;
@@ -335,18 +403,19 @@ test('late public result joins only a verified private fill and updates EV witho
   const status=()=>f.call({type:'OWN_POOL_STATUS'});
   const journal=structuredClone(f.state.appOwnedEntryJournal);
   const pending=await status();
-  assert.equal(pending.evHistory.pending,1);
-  assert.equal(pending.evHistory.actualRate,null);
+  assert.equal(pending.appHistory.pending,1);
+  assert.equal(pending.appHistory.actualRate,null);
   const row={roundKey,sourceUrl,window,condition,threshold,winner:'YES',observedAt:iso(marketAt)};
   f.settlementRows.push(row,row);
   f.advance(31000);
   for(const result of await Promise.all([status(),status()])){
-    assert.deepEqual({...result.evHistory},{wins:1,losses:0,settled:1,pending:0,actualRate:1,evRate:.5});
+    assert.equal(result.evHistory.settled,0);
+    assert.deepEqual({...result.appHistory},{wins:1,losses:0,settled:1,pending:0,actualRate:1,evRate:.5});
   }
   assert.deepEqual(f.state.appOwnedEntryJournal,journal);
   assert.equal(f.clicks(),1);
 });
-test('a cold or failed result lookup never presents unknown past fills as an empty or current EV sample',async()=>{
+test('a cold or failed result lookup never presents unknown past fills as an empty or current app sample',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
   await f.capture();await f.ready();
   const {roundKey,sourceUrl,window,terms:{condition,threshold}}=f.state.observation;
@@ -356,7 +425,7 @@ test('a cold or failed result lookup never presents unknown past fills as an emp
   assert.equal(order.order.kind,'FILLED');
   const marketAt=Date.parse(window.end)+900000+1000;
   f.moveTo(fixture({feed:true,marketAt}));
-  const status=async()=> (await f.call({type:'OWN_POOL_STATUS'})).evHistory;
+  const status=async()=> (await f.call({type:'OWN_POOL_STATUS'})).appHistory;
   assert.equal((await status()).status,'unavailable');
   f.settlementRows.offline=false;
   f.settlementRows.push({roundKey,sourceUrl,window,condition,threshold,winner:'NO',observedAt:iso(marketAt)});

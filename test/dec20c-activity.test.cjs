@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
-const {mergePredictActivity:merge,predictActivitySummary:summary}=require('../extension/own-execution.js');
+const {mergePredictActivity:merge,predictActivitySummary:summary,predictActivityReport:report}=require('../extension/own-execution.js');
 const scope={ledgerId:'local',profileScope:'scope'};
 const base=Date.parse('2026-12-19T23:00:00Z'),now=base+86400000,quarter=900000,days14=14*86400000;
 function market(n=0,side='YES'){
@@ -190,7 +190,7 @@ test('the 14-day cutoff includes its exact millisecond and ages out without anot
   const saved=merge(null,packet([buy()],[payout()],last));
   assert.equal(summary(saved,last).wins,1);
   assert.deepEqual(summary(saved,last+1),{...empty,ambiguous:1});
-  assert.deepEqual(merge(saved,packet([],[],last+1)).fills,[]);
+  assert.deepEqual(merge(saved,packet([],[],last+1)).fills,[buy()]);
 });
 
 test('only a later matching sale realizes a close, with fees already included and no effect on win rate',()=>{
@@ -233,7 +233,7 @@ test('multiple contracts count once using the exact debit and matching credited 
 test('an expiring second buy cannot turn an uncertain sale into a uniquely matched profit',()=>{
   const old={...buy(),filledAt:base+5000},first=merge(null,packet([old,buy(),sale()]));
   const later=merge(first,packet([],[],old.filledAt+days14+1));
-  assert.equal(later.fills.length,2);
+  assert.equal(later.fills.length,3);
   assert.equal(summary(later,old.filledAt+days14+1).pairedSells,0);
 });
 
@@ -270,4 +270,64 @@ test('invalid fields, malformed saved data, impossible timestamps and another ac
     assert.equal(merge({...saved,...changes},input),null);
     assert.equal(summary({...saved,...changes},now),null);
   }
+});
+
+test('the same account store retains older direct payouts and takes 100 by settlement time',()=>{
+  const entries=Array.from({length:101},(_,i)=>buy(i));
+  const paid=entries.map((_,i)=>i===1?payout(i):payout(i,'YES',0,0));
+  paid[0].settledAt=base+102*quarter;
+  const at=base+days14+2*quarter;
+  const batch=packet(entries.toReversed(),paid,at),store=merge(null,batch);
+  assert.equal(store.fills.length,101);
+  assert.deepEqual(merge(store,batch),store);
+  const {recent,latest}=report(store,at);
+  assert.equal(recent.pairedPayouts,99);
+  assert.equal(recent.wins,0);
+  assert.equal(latest.settled,100);
+  assert.equal(latest.oldestStart,base);
+  assert.equal(latest.losses,100);
+  assert.equal(latest.actualRate,0);
+  assert.equal(latest.evRate,0);
+  assert.equal(latest.older,1);
+  assert.equal(report(store,at+days14).recent.buys,0);
+  assert.deepEqual(report(store,at+days14).latest,latest);
+});
+
+test('URL aliases require a shared contract UUID, including on repeated reads',()=>{
+  const fill={...buy(),contractId},paid={...payout(),contractId,sourceUrl:market(1).sourceUrl};
+  const stored=merge(null,packet([fill],[paid]));
+  assert.equal(summary(stored,now).wins,1);
+  const repeat=merge(stored,packet([{...fill,sourceUrl:paid.sourceUrl}],[{...paid,sourceUrl:fill.sourceUrl}]));
+  assert.equal(repeat.fills.length,1);
+  assert.equal(report(repeat,now).latest.wins,1);
+  assert.equal(report(repeat,now).latest.evRate,.5);
+  for(const bad of [buy(),{...fill,contractId:'11111111-1111-1111-1111-111111111111'},{...fill,targetCents:1234511}]){
+    assert.equal(report(merge(null,packet([bad],[paid])),now).latest.settled,0);
+  }
+});
+
+test('a reused contract UUID cannot pair different quarters, even after a rescan',()=>{
+  const rows=packet([{...buy(),contractId},{...buy(1),contractId:contractId.toUpperCase()}],
+    [{...payout(),contractId},{...payout(1),contractId}]);
+  const saved=merge(null,rows);
+  assert.equal(report(saved,now).latest.ambiguous,2);
+  assert.equal(report(merge(saved,rows),now).latest.settled,0);
+  assert.equal(summary(saved,now).netCents,null);
+});
+
+test('latest excludes unmatched buys, ambiguous markets, sales and missing purchases separately',()=>{
+  const store=merge(null,packet([buy(),buy(1),buy(2),sale(2),buy(3),buy(3),buy(4)],
+    [payout(),payout(3),payout(4),payout(5)]));
+  const {latest,recent}=report(store,now);
+  assert.equal(recent.pairedSells,1);
+  assert.equal(recent.netCents,114);
+  assert.equal(latest.settled,2);
+  assert.equal(latest.actualRate,1);
+  assert.equal(latest.evRate,.5);
+  assert.equal(latest.pending,1);
+  assert.equal(latest.pairedSells,1);
+  assert.equal(latest.ambiguous,1);
+  assert.equal(latest.unmatchedPayouts,1);
+  assert.equal(latest.oldestStart,null);
+  assert.doesNotMatch(JSON.stringify(latest),/contractId|ledgerId|sourceUrl|brokerOrderId|fills/);
 });

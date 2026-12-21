@@ -91,18 +91,19 @@
         <div><dt>Net after fees</dt><dd><strong id="accountNet">—</strong><span class="mini" id="accountTrades"></span></dd></div>
       </dl>
       <p class="mini" id="accountCoverage">Checking saved history…</p>
-      <p class="mini">Includes direct Robinhood trades. Only matched payouts count toward win rate. Filled sales count toward net. This report does not change EV or spending limits.</p>
-      <button id="readPredictActivity" type="button">Refresh 14-day history</button>
+      <p class="mini">Includes direct Robinhood trades. Only matched payouts count toward win rate. Filled sales count toward net. Both samples use the same account history. The 14-day view counts purchases by fill time.</p>
+      <button id="readPredictActivity" type="button">Refresh account history</button>
       <p class="mini" role="status" id="accountReadStatus"></p>
     </section>
     <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
-      <h2 id="tradeHistoryTitle">Win rate · last 100 settled app trades</h2>
+      <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · latest 100 matched payouts</h2>
       <dl>
         <div><dt>Actual results</dt><dd><strong id="actualWinRate">—</strong><span id="tradeOutcomes" class="mini">Checking verified results…</span></dd></div>
         <div><dt>Used for EV</dt><dd><strong id="evWinRate">—</strong><span class="mini">50% maximum</span></dd></div>
       </dl>
       <p id="tradeSample" class="mini"></p>
-      <p class="mini">A lower side forecast can reduce the entry estimate further. Past wins do not guarantee future results.</p>
+      <p id="appReceiptStatus" class="mini"></p>
+      <p class="mini">Includes direct trades across all dates in saved history. Filled sells are excluded. Entry EV uses the lower of the side forecast and the capped rate. Without payouts, the ceiling is 50%.</p>
     </section>
     <button id="openCompact">Compact view</button><p id="cadenceMode" class="mini">Background collection continues with this panel closed.</p><p class="notice">Experimental, uncalibrated estimates. BTC context is not the contract settlement feed.</p>
   </div>

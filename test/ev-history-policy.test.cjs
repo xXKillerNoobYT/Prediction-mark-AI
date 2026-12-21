@@ -81,10 +81,11 @@ for(const side of ['YES','NO']){
     }
   });
 }
-test('absent and pending-only samples retain forecast-only values, distinct from zero wins',()=>{
+test('absent and pending-only account samples use the 50% ceiling, distinct from zero wins',()=>{
   const baseline=proposal(fixture()),empty=proposal(fixture(history(0,0,5)));
   assert.deepEqual(empty,baseline);
-  assert.equal(empty.probability,.8);
+  assert.equal(empty.probability,.5);
+  assert.equal(A.matchesEntryHistory({...empty,probability:.8},{evHistory:history(0,0)}),false);
   assert.equal(A.matchesEntryHistory(empty,{evHistory:history(0,1)}),false);
   assert.equal(proposal(fixture(history(0,1))).eligible,false);
 });

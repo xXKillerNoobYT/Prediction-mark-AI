@@ -199,7 +199,7 @@
         if(uncertain.has(a.state)||pending.has(a.state)){cycles.set(a.roundKey,null);awaiting++;continue;}
         if(!a.filledQuantity)continue;
         const context=contexts.get(a.attemptId);
-        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {evHistory:{status:'unavailable'},realizedCycles:[]};
+        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {appHistory:{status:'unavailable'},realizedCycles:[]};
         const result=results?.get(a.roundKey);
         if(!a.brokerOrderId||context.receipt?.status!==a.state||!matchesSettlement(a,context.marketWindow,result)){
           cycles.set(a.roundKey,null);awaiting++;continue;
@@ -219,7 +219,7 @@
       const recent=outcomes.sort((a,b)=>a.at-b.at).slice(-100),settled=recent.length;
       const wins=recent.filter(row=>row.won).length,actualRate=settled?wins/settled:null;
       const realizedCycles=[...cycles.values()].filter(Boolean).sort((a,b)=>Date.parse(b.start)-Date.parse(a.start));
-      return {realizedCycles,evHistory:{wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null}};
+      return {realizedCycles,appHistory:{wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null}};
     }
     // A filled row without an order reference can corroborate ticket terms, but
     // cannot mint a receipt. Keep it outside both the journal and spending math.
@@ -356,6 +356,8 @@
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
         ...tradeHistory(all,contextById,costs),
+        appReceiptsPending:all.filter(a=>uncertain.has(a.state)||pending.has(a.state)).length,
+        evHistory:storage.evHistory?.()??{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null,checkedAt:null},
         ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
@@ -622,6 +624,7 @@
     }
     if(!activityShape(input,keys))return null;
     const row=Object.fromEntries(keys.map(key=>[key,input[key]]));
+    if(row.contractId)row.contractId=row.contractId.toLowerCase();
     const {start,end}=row.marketWindow,from=Date.parse(start),to=Date.parse(end);
     const {sourceUrl,side,targetCents,quantity}=row;
     if(typeof sourceUrl!=='string'||!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]{1,200}$/.test(sourceUrl)
@@ -646,8 +649,9 @@
       &&(status==='FILLED'||status==='SETTLED'&&to<=at)
       &&(netPayoutCents===null||buy&&status==='SETTLED'&&integer(netPayoutCents)&&netPayoutCents<=quantity*100)?row:null;
   }
-  const sameActivityContract=(a,b)=>a.sourceUrl===b.sourceUrl&&a.marketWindow.start===b.marketWindow.start
-    &&a.side===b.side&&a.targetCents===b.targetCents&&a.quantity===b.quantity&&a.contractId===b.contractId;
+  const contractKey=row=>row.contractId??row.sourceUrl;
+  const sameActivityContract=(a,b)=>contractKey(a)===contractKey(b)&&a.marketWindow.start===b.marketWindow.start
+    &&a.side===b.side&&a.targetCents===b.targetCents&&a.quantity===b.quantity;
   function reportedGrossMatches(buy,payout){
     if(payout.reportedGrossCents===undefined)return true;
     const gross=100*payout.payoutCents-buy.quantity*hundredthsOfCent(buy.priceCents);
@@ -673,28 +677,32 @@
     for(const conflict of previous?.conflicts??[]){
       if(!activityShape(conflict,['start','kind'])||!['fill','payout'].includes(conflict.kind)
         ||!activityTime(conflict.start)||conflict.start%900000||conflict.start>observedAt)return null;
-      if(conflict.start+900000>cutoff)hold(conflict.start,conflict.kind);
+      hold(conflict.start,conflict.kind);
     }
     const rows=[],payouts=new Map(),startOf=row=>Date.parse(row.marketWindow.start);
-    let partialQuarter=input.cutoffQuarter??null;
+    const partialQuarter=input.cutoffQuarter??null;
+    const contractWindows=new Map();
+    function checkContract(row){
+      if(!row.contractId)return;
+      const start=startOf(row),prior=contractWindows.get(row.contractId);
+      if(prior!==undefined&&prior!==start){hold(prior,'fill');hold(start,'fill');}
+      contractWindows.set(row.contractId,start);
+    }
     // Separate scans can rediscover a card. Two cards in one scan need distinct evidence.
-    const minuteKey=row=>[row.sourceUrl,row.action,row.side,Math.floor(row.filledAt/60000)].join('|');
+    const minuteKey=row=>[contractKey(row),row.action,row.side,Math.floor(row.filledAt/60000)].join('|');
     const overlaps=(a,b)=>a.filledAt===b.filledAt||a.filledAt%60000===0||b.filledAt%60000===0;
     for(const scan of [previous?.fills??[],historicalFills]){
       const seen=new Map();
       for(const entry of scan){
         const row=activityRow(entry,fillFields,observedAt);
         if(!row)return null;
-        if(row.filledAt<cutoff){
-          if(startOf(row)+900000>cutoff)partialQuarter=startOf(row);
-          continue;
-        }
+        checkContract(row);
         const key=minuteKey(row),slot=seen.get(key)??[];
         if(slot.some(prior=>(!row.brokerOrderId||!prior.brokerOrderId)&&overlaps(row,prior)))hold(startOf(row),'fill');
         slot.push(row);seen.set(key,slot);rows.push(row);
       }
     }
-    // Aging out one entry must not turn a multi-trade quarter into a unique match.
+    // Older scans could stop partway through the boundary quarter. Keep that uncertainty.
     if(partialQuarter!==null&&rows.some(row=>startOf(row)===partialQuarter))hold(partialQuarter,'payout');
     for(const scan of [previous?.payouts??[],historicalPayouts]){
       const seen=new Set();
@@ -702,13 +710,14 @@
         const row=activityRow(entry,payoutFields,observedAt);
         if(!row)return null;
         const start=startOf(row);
-        if(start+900000<=cutoff)continue;
+        checkContract(row);
         // The per-contract settlement already incorporates the side. Older cards show the BTC price.
         const won=row.settlementPriceCents<=100?row.settlementPriceCents===100
           :(row.settlementPriceCents>=row.targetCents)===(row.side==='YES');
         const prior=payouts.get(start);
-        if(seen.has(start)||row.payoutCents!==(won?100*row.quantity:0)||prior&&stable(prior)!==stable(row))hold(start,'payout');
-        else payouts.set(start,row);
+        if(seen.has(start)||row.payoutCents!==(won?100*row.quantity:0)||prior&&(!sameActivityContract(prior,row)
+          ||stable({...row,sourceUrl:prior.sourceUrl})!==stable(prior)))hold(start,'payout');
+        else if(!prior)payouts.set(start,row);
         seen.add(start);
       }
     }
@@ -750,41 +759,59 @@
       payouts:[...payouts.values()].filter(row=>!conflicts.has(startOf(row))).sort((a,b)=>startOf(a)-startOf(b)),
       conflicts:[...conflicts].sort(([a],[b])=>a-b).map(([start,kind])=>({start,kind}))};
   }
-  function predictActivitySummary(activity,now){
+  function predictActivityReport(activity,now,checkedAt=now){
+    if(!activityTime(now)||checkedAt>now)return null;
     const saved=mergePredictActivity(activity,{ledgerId:activity?.ledgerId,profileScope:activity?.profileScope,
-      observedAt:now,historicalFills:[]});
+      observedAt:checkedAt,historicalFills:[]});
     if(!saved)return null;
-    let buys=0,wins=0,losses=0,pairedSells=0,net=0,ambiguous=0;
-    const quarters=new Map();
+    const cutoff=now-activityRange,quarters=new Map(),outcomes=[];
     function quarter(start){
-      if(!quarters.has(start))quarters.set(start,{buys:[],sales:[]});
+      if(!quarters.has(start))quarters.set(start,{start,buys:[],sales:[]});
       return quarters.get(start);
     }
     for(const conflict of saved.conflicts)quarter(conflict.start).conflict=true;
     for(const payout of saved.payouts)quarter(Date.parse(payout.marketWindow.start)).payout=payout;
+    const recent={buys:0,sells:0,wins:0,losses:0,conflicts:0,oldestAt:null,pairedSells:0,netCents:null,ambiguous:0};
+    const latest={pending:0,pairedSells:0,ambiguous:0,unmatchedPayouts:0,unmatchedSells:0,conflicts:saved.conflicts.length};
     for(const row of saved.fills){
       const group=quarter(Date.parse(row.marketWindow.start));
-      if(row.action==='BUY')buys++;
       (row.action==='BUY'?group.buys:group.sales).push(row);
+      if(row.filledAt<cutoff)continue;
+      recent.oldestAt??=row.filledAt;
+      if(row.action==='BUY')recent.buys++;else recent.sells++;
     }
-    for(const {buys:entries,sales,payout,conflict} of quarters.values()){
-      const [buy]=entries,[sale]=sales;
-      if(conflict||entries.length!==1||sales.length>1||sale&&payout){ambiguous++;continue;}
-      if(!sale&&!payout)continue;
-      // A minute-only purchase time cannot prove a sale later in that same minute.
-      const earliestSale=buy.filledAt+(buy.filledAt%60000===0?60000:1);
-      if(!sameActivityContract(buy,sale||payout)||sale&&(sale.filledAt<earliestSale||buy.netPayoutCents!==null)){
-        ambiguous++;continue;
-      }
-      // Confirmed debits and credits already include opening and closing fees.
-      net+=(sale?sale.creditCents:payout.payoutCents)-buy.debitCents;
-      if(sale)pairedSells++;
-      else if(payout.payoutCents>0)wins++;else losses++;
+    // Resolve the entire quarter before filtering. Aging out a buy cannot make a second one unique.
+    for(const {start,buys,sales,payout,conflict} of quarters.values()){
+      const [buy]=buys,[sale]=sales,inRange=start+900000>cutoff;
+      const exit=sale||payout;
+      const earliestSale=buy&&buy.filledAt+(buy.filledAt%60000===0?60000:1);
+      const ambiguous=conflict||buys.length>1||sales.length>1||sale&&payout
+        ||buy&&exit&&(!sameActivityContract(buy,exit)||sale&&(sale.filledAt<earliestSale||buy.netPayoutCents!==null));
+      if(ambiguous)latest.ambiguous++;
+      else if(!buy){
+        if(payout)latest.unmatchedPayouts++;
+        if(sale)latest.unmatchedSells++;
+      }else if(!exit)latest.pending++;
+      else if(sale)latest.pairedSells++;
+      else outcomes.push({start,settledAt:payout.settledAt,won:payout.payoutCents>0});
+      if(!inRange)continue;
+      if(conflict)recent.conflicts++;
+      if(ambiguous||!buy||buy.filledAt<cutoff){recent.ambiguous++;continue;}
+      if(!exit)continue;
+      recent.netCents=(recent.netCents??0)+(sale?sale.creditCents:payout.payoutCents)-buy.debitCents;
+      if(sale)recent.pairedSells++;
+      else if(payout.payoutCents>0)recent.wins++;else recent.losses++;
     }
-    const pairedPayouts=wins+losses,closed=pairedPayouts+pairedSells;
-    return {buys,sells:saved.fills.length-buys,wins,losses,pending:buys-closed,conflicts:saved.conflicts.length,
-      oldestAt:saved.fills[0]?.filledAt??null,actualRate:pairedPayouts?wins/pairedPayouts:null,
-      pairedPayouts,pairedSells,netCents:closed?net:null,ambiguous};
+    recent.pairedPayouts=recent.wins+recent.losses;
+    recent.pending=recent.buys-recent.pairedPayouts-recent.pairedSells;
+    recent.actualRate=recent.pairedPayouts?recent.wins/recent.pairedPayouts:null;
+    const sample=outcomes.sort((a,b)=>b.settledAt-a.settledAt||b.start-a.start).slice(0,100);
+    const settled=sample.length,wins=sample.filter(row=>row.won).length,actualRate=settled?wins/settled:null;
+    return {recent,latest:{...latest,wins,losses:settled-wins,settled,actualRate,evRate:settled?Math.min(actualRate,.5):null,
+      older:outcomes.length-settled,oldestStart:settled===100?Math.min(...sample.map(row=>row.start)):null}};
   }
-  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
+  function predictActivitySummary(activity,now){
+    return predictActivityReport(activity,now)?.recent??null;
+  }
+  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary,predictActivityReport};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

@@ -943,16 +943,32 @@ if (globalThis.chrome?.storage) {
     const rate=value=>Number.isFinite(value)?Number((value*100).toFixed(1))+'%':'—';
     setText('actualWinRate',rate(history?.actualRate));
     setText('evWinRate',rate(history?.evRate));
+    const unread=history?.checkedAt===null;
     setText('tradeOutcomes',history
-      ?`${history.wins} ${history.wins===1?'win':'wins'} · ${history.losses} ${history.losses===1?'loss':'losses'}`
+      ?unread?'Account history not read':`${history.wins} ${history.wins===1?'win':'wins'} · ${history.losses} ${history.losses===1?'loss':'losses'}`
       :stale?'History needs refreshing':'History unavailable');
-    const latest=history&&book.realizedCycles?.[0];
+    const latest=verified&&!stale&&book.realizedCycles?.[0];
     const realized=Number.isSafeInteger(latest?.netCents)&&Number.isFinite(Date.parse(latest.start))
-      ?' Latest verified cycle net after fees ('+new Date(latest.start).toLocaleString()+') '+(latest.netCents<0?'−':'')+'$'+(Math.abs(latest.netCents)/100).toFixed(2)+'.'
+      ?' Latest verified app cycle net after fees ('+new Date(latest.start).toLocaleString()+') '+(latest.netCents<0?'−':'')+'$'+(Math.abs(latest.netCents)/100).toFixed(2)+'.'
       :'';
-    setText('tradeSample',history
-      ?`${history.settled} settled · ${history.pending} awaiting verification (excluded).${history.settled?'':' No historical rate yet.'}`+realized
-      :'Waiting for a verified trade history read.');
+    const count=verified&&!stale?book.appReceiptsPending:null;
+    setText('appReceiptStatus',(Number.isSafeInteger(count)&&count>0
+      ?count+' app '+(count===1?'order awaits':'orders await')+' receipt verification.':'')+realized);
+    const tally=(n,label,suffix='')=>Number.isSafeInteger(n)&&n>0?n+' '+label+(n===1?'':'s')+suffix:null;
+    const sample=history&&!unread?[
+      history.settled+(history.settled===1?' matched payout':' matched payouts'),
+      history.complete?'Coverage checked':'Partial history',
+      history.checkedAt?'Checked '+new Date(history.checkedAt).toLocaleString():null,
+      tally(history.pending,'unmatched buy'),
+      tally(history.unmatchedPayouts,'unmatched payout'),
+      tally(history.unmatchedSells,'unmatched sell'),
+      tally(history.ambiguous,'ambiguous market',' excluded'),
+      tally(history.unverified,'unverified card',' excluded'),
+      tally(history.pairedSells,'matched sell',' excluded'),
+      tally(history.older,'older payout',' excluded'),
+      history.settled?null:'No historical rate yet'
+    ].filter(Boolean).join(' · '):'Waiting for a verified account history read.';
+    setText('tradeSample',sample);
   }
 
   function renderWorkingBudget(){
@@ -2274,7 +2290,7 @@ if (globalThis.chrome?.storage) {
     if (area !== 'local') return;
     if(changes.verifiedPredictActivity||changes.appOwnedEntryEnrollment)void readAccountHistory();
     if(changes.enabled||changes.collectorCommandId)observationError='';
-    if(changes.appOwnedHistoryFills||changes.appOwnedSettledCosts)void refreshOwnPool();
+    if(changes.verifiedPredictActivity||changes.appOwnedHistoryFills||changes.appOwnedSettledCosts)void refreshOwnPool();
     const preferences=changes.workflowPreferences;
     if(autoConfirmation&&preferences){
       const fingerprint=raw=>startFingerprint(workflowPreferences(raw??null));

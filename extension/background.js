@@ -103,7 +103,7 @@ let autoContinuationRun=null;
 let confirmedAutoPause=null;
 const ownStoreKey='appOwnedEntryJournal',ownEnrollmentKey='appOwnedEntryEnrollment';
 const historyFillKey='appOwnedHistoryFills';
-let historyFillSnapshot,settledCostSnapshot;
+let historyFillSnapshot,settledCostSnapshot,accountSample;
 const settledCostKey='appOwnedSettledCosts';
 const ratingsFenceKey='manualRatingsOrderHold';
 let ratingsFence=false,ordinaryRunAdmitted=false,ratingsGeneration=0;
@@ -140,7 +140,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
   settlements:()=>Date.now()<nextSettlementRead?settlementRows:null,
   noKnownLegacyOwnUnresolved:()=>![...privateRounds.values()].some(value=>value.order?.review?.eligibilityScope!=='app-owned-entry'&&value.order?.scope!=='app-owned-entry'
     &&['UNKNOWN','SUBMITTING','PENDING','PARTIALLY_FILLED'].includes(value.order?.kind)),
-  storage:{costs:()=>settledCostSnapshot,async writeCosts(value){
+  storage:{evHistory:()=>accountSample,costs:()=>settledCostSnapshot,async writeCosts(value){
     await chrome.storage.local.set({[settledCostKey]:value});
     settledCostSnapshot=(await chrome.storage.local.get(settledCostKey))[settledCostKey];
     return settledCostSnapshot;
@@ -149,9 +149,14 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     historyFillSnapshot=(await chrome.storage.local.get(historyFillKey))[historyFillKey];
     return historyFillSnapshot;
   },async read(){
-    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey,historyFillKey,settledCostKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
+    const saved=await chrome.storage.local.get([ownStoreKey,ownEnrollmentKey,historyFillKey,settledCostKey,activityKey]),marker=saved[ownEnrollmentKey],value=saved[ownStoreKey];
     historyFillSnapshot=saved[historyFillKey];
     settledCostSnapshot=saved[settledCostKey];
+    accountSample=undefined;
+    if(saved[activityKey]!==undefined){
+      const view=activityView(saved[activityKey],marker);
+      accountSample=view.latest??{status:'unavailable'};
+    }
     if(marker!==undefined){
       if(marker?.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value?.ledger?.ledgerId||marker.profileScope!==value?.ledger?.accountScope)throw Error('own_ledger_unavailable');
     }
@@ -2333,13 +2338,20 @@ function samePrivateHistory(a,b){
   return keys.length===Object.keys(b).length&&keys.every(k=>Object.hasOwn(b,k)&&samePrivateHistory(a[k],b[k]));
 }
 function activityView(saved,owner){
-  if(!saved||!owner||saved.activity?.ledgerId!==owner.ledgerId||saved.activity.profileScope!==owner.profileScope)
+  if(!saved?.activity||owner?.schema!=='app-owned-enrollment/v1'
+    ||saved.activity.ledgerId!==owner.ledgerId||saved.activity.profileScope!==owner.profileScope)
     return {status:'history_not_read'};
-  const summary=OwnExecution.predictActivitySummary(saved.activity,Date.now());
-  if(!summary)return {status:'history_unverified'};
-  const {checkedAt,reachedCutoff,unverified}=saved;
-  return {...summary,checkedAt,reachedCutoff,unverified,status:reachedCutoff&&!unverified&&!summary.conflicts&&!summary.ambiguous
-    ?'history_range_read':'history_partial'};
+  const {checkedAt,reachedCutoff,unverified,exhausted=false,latestCovered=false}=saved;
+  const now=Date.now();
+  if(!Number.isSafeInteger(checkedAt)||checkedAt<=0||checkedAt>now||!Number.isSafeInteger(unverified)||unverified<0
+    ||[reachedCutoff,exhausted,latestCovered].some(flag=>typeof flag!=='boolean'))return {status:'history_unverified'};
+  const report=OwnExecution.predictActivityReport(saved.activity,now,checkedAt);
+  if(!report)return {status:'history_unverified'};
+  const {recent,latest}=report;
+  const complete=(exhausted||latestCovered&&reachedCutoff&&latest.settled===100)
+    &&!unverified&&!latest.conflicts&&!latest.ambiguous&&!latest.unmatchedPayouts&&!latest.unmatchedSells;
+  return {...recent,checkedAt,reachedCutoff,unverified,exhausted,latest:{...latest,checkedAt,unverified,complete},
+    status:reachedCutoff&&!unverified&&!recent.conflicts&&!recent.ambiguous?'history_range_read':'history_partial'};
 }
 async function predictActivityStatus(){
   const saved=await chrome.storage.local.get([activityKey,ownEnrollmentKey]);
