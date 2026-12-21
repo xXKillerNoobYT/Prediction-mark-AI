@@ -618,8 +618,8 @@ test('storage failure blocks before native submit and an unknown reply preserves
   await lost.call({type:'privateTicket',event:'COMMIT',reviewId});assert.equal(lost.clicks(),1);
 });
 test('Done needs the exact durable completion before acknowledgment, never a passive read or another order',async()=>{
-  for(const scenario of ['compact','filled','unknown','paused','expired','writeFailed','transportLost','notDismissible','pending','unresponsive']){
-    const f=fixture({donePending:scenario!=='notDismissible',completionObserved:!['filled','unknown','pending'].includes(scenario),
+  for(const scenario of ['compact','filled','unknown','paused','expired','writeFailed','transportLost','notDismissible','pending','unresponsive','lostFilledAck','filledWriteFailed']){
+    const f=fixture({donePending:scenario!=='notDismissible',completionObserved:!['filled','unknown','pending','lostFilledAck','filledWriteFailed'].includes(scenario),
       lostReply:scenario==='unknown',transportLost:scenario==='transportLost',nativeStatus:scenario==='pending'?'PENDING':'FILLED'});
     await f.ready();
     const reviewId=await f.prepare(),tabs=f.context.chrome.tabs,local=f.context.chrome.storage.local,requests=[];
@@ -627,10 +627,11 @@ test('Done needs the exact durable completion before acknowledgment, never a pas
     tabs.sendMessage=async(tab,message)=>{
       if(message.type!=='dismissOwnedCompletion')return original(tab,message);
       requests.push({tab,proof:message.proof,saved:journalState(f)});
-      if(scenario==='unresponsive')throw Error('synthetic delivery failed');
+      if(['unresponsive','lostFilledAck'].includes(scenario))throw Error('synthetic delivery failed');
       return {dismissed:true};
     };
     local.set=async value=>{
+      if(scenario==='filledWriteFailed'&&value.appOwnedEntryJournal?.contexts[0]?.receipt)throw Error('synthetic write failure');
       if(value.appOwnedEntryEnrollment?.observations?.length){
         if(scenario==='writeFailed')throw Error('synthetic write failure');
         if(scenario==='expired')f.advance(3000);
@@ -641,19 +642,22 @@ test('Done needs the exact durable completion before acknowledgment, never a pas
     const reply=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
     await f.call({type:'privateTicket',event:'READ'});
     assert.equal(f.clicks(),1,scenario);
-    assert.equal(requests.length,['compact','filled','unresponsive'].includes(scenario)?1:0,scenario);
+    assert.equal(requests.length,['compact','filled','unresponsive','lostFilledAck'].includes(scenario)?1:0,scenario);
     if(!requests.length)continue;
     const {tab,proof,saved}=requests[0],attempt=saved.appOwnedEntryJournal.ledger.attempts[0];
     const dispatched=saved.appOwnedEntryJournal.contexts[0].attempt;
     assert.equal(tab,1);assert.equal(proof.attemptId,attempt.attemptId);assert.equal(proof.reviewId,reviewId);
     assert.equal(proof.submitRequestId,dispatched.submitRequestId);assert.equal(proof.generation,dispatched.binding.generation);
-    if(scenario==='filled'){
+    if(['filled','lostFilledAck'].includes(scenario)){
+      assert.equal(proof.brokerOrderId,attempt.brokerOrderId);
+      assert.equal(proof.sourceUpdatedAt,saved.appOwnedEntryJournal.contexts[0].receipt.sourceUpdatedAt);
       assert.equal(reply.order.kind,'FILLED');
       assert.equal(attempt.state,'FILLED');
       assert.equal(proof.observedAt,saved.appOwnedEntryJournal.contexts[0].receipt.observedAt);
     }else{
       assert.equal(reply.order.kind,'UNKNOWN');assert.equal(attempt.state,'UNKNOWN');assert.equal(attempt.brokerOrderId,null);
-      assert.ok(attempt.reservedCents>0);
+      assert.equal(attempt.reservedCents,attempt.quantity*attempt.limitCents+2);
+      assert.equal(proof.brokerOrderId,undefined);
       assert.equal(proof.observedAt,saved.appOwnedEntryEnrollment.observations[0].observedAt);
       assert.equal(reply.order.receiptDiagnostic,scenario==='compact'?'completion_dismissed':'completion_recorded');
     }

@@ -763,20 +763,21 @@
       if(text(result).replace(/\s/g,'')!==expected.join('').replace(/\s/g,''))return null;
       // An ID-less result has no trusted status or fee fields. Never echo
       // additional definition pairs as evidence that the order completed.
-      if(!ids.length)return fields.every(node=>node===filledTerm||node===payoutTerm)?{priceCents}:null;
-      const details=ids[0].closest('dl'),brokerOrderId=value(result,['Order ID','Order number']),updated=value(result,['Updated at']);
+      const times=fields.filter(node=>text(node)==='Updated at');
+      if(!ids.length&&!times.length)return fields.every(node=>node===filledTerm||node===payoutTerm)?{priceCents,payout,amount}:null;
+      const details=(ids[0]||times[0]).closest('dl'),brokerOrderId=value(result,['Order ID','Order number']),updated=value(result,['Updated at']);
       const sourceUpdatedAt=Date.parse(updated),feeNames=['Commission and fees','Fees paid','Total fees'];
       const fees=fields.filter(node=>feeNames.includes(text(node))),feeCents=cents(value(result,feeNames));
-      if(ids.length!==1||!details||label.closest('dl')!==details
+      if(ids.length>1||times.length>1||!details||label.closest('dl')!==details
         ||fields.some(node=>node.closest('dl')!==details
           ||!['Order ID','Order number','Updated at','Filled quantity','Payout if correct',...feeNames].includes(text(node)))
-        ||!/^[A-Za-z0-9_:-]{1,120}$/.test(brokerOrderId||'')
-        ||all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))&&text(node.nextElementSibling)===brokerOrderId).length!==1
+        ||ids.length&&!/^[A-Za-z0-9_:-]{1,120}$/.test(brokerOrderId||'')
+        ||ids.length&&all(document,'dt').filter(node=>['Order ID','Order number'].includes(text(node))&&text(node.nextElementSibling)===brokerOrderId).length!==1
         ||fees.length&&(!Number.isSafeInteger(feeCents)||feeCents<0))return null;
-      if(!fields.some(node=>text(node)==='Updated at'))return {priceCents,pendingId:brokerOrderId};
+      if(!times.length)return {priceCents,pendingId:brokerOrderId};
       if(!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(updated)
         ||!Number.isSafeInteger(sourceUpdatedAt))return null;
-      return {brokerOrderId,sourceUpdatedAt,feeCents,priceCents};
+      return {brokerOrderId,sourceUpdatedAt,feeCents,priceCents,timeNode:times[0].nextElementSibling};
     }
     function doneControl(result){
       const controls=result.querySelectorAll('button, [role="button"]'),node=controls[0];
@@ -805,7 +806,7 @@
       if([...form.querySelectorAll('*')].some(node=>completionHeading.test(normalized(node.textContent))))return null;
       const previousControls=new WeakSet(document.querySelectorAll('button, [role="button"]'));
       let clickedAt=null,submitted=false,conflict=false,changed=false,removed=false,successor,pendingId;
-      let panel,done,observedPrice,expiry,doneChanged=false;
+      let panel,done,observedPrice,expiry,pendingTime,compactPayout,doneChanged=false;
       const events=['click','input','change','submit'];
       function interaction(event){
         if(writing&&event.type==='click'&&event.target===button&&clickedAt===null)clickedAt=now();
@@ -816,6 +817,7 @@
         for(const record of records){
           if(done&&(done.contains(record.target)||record.type==='attributes'&&record.target.contains(done)
             ||[...record.removedNodes].some(node=>node.contains(done))))doneChanged=true;
+          if(compactPayout&&[...record.removedNodes].some(node=>node.contains(compactPayout.label)||node.contains(compactPayout.amount)))compactPayout=null;
           if(expiry!==undefined&&(record.target===parent||parent.contains(record.target)))conflict=true;
           if(record.type!=='childList')continue;
           if(record.target===scope)changed=true;
@@ -838,7 +840,8 @@
       function pinControl(result){
         if(panel||![...result.querySelectorAll('button, [role="button"]')].some(node=>normalized(node.textContent)==='Done'))return;
         panel=result;
-        done=text(result).includes('Payout if correct')?doneControl(result):null;
+        done=doneControl(result);
+        if(!text(result).includes('Payout if correct'))compactPayout=null;
         if(!done)return;
         observer.observe(parent,{childList:true,subtree:true,attributes:true,characterData:true});
         for(let ancestor=parent.parentNode;ancestor;ancestor=ancestor.parentNode)
@@ -861,12 +864,20 @@
         const {priceCents,brokerOrderId,feeCents,sourceUpdatedAt}=details,quantity=review.quantity;
         const candidateId=details.pendingId??brokerOrderId;
         if(pendingId&&pendingId!==candidateId||existingIds.has(candidateId)){conflict=true;return null;}
+        if(pendingTime&&(pendingTime.timeNode!==details.timeNode||pendingTime.sourceUpdatedAt!==sourceUpdatedAt)
+          ||sourceUpdatedAt!==undefined&&(sourceUpdatedAt<clickedAt||sourceUpdatedAt>observedAt)){
+          conflict=true;return null;
+        }
+        if(!brokerOrderId&&details.timeNode)pendingTime=details;
+        if(!brokerOrderId){
+          if(compactPayout===undefined)compactPayout=details.payout?{label:details.payout,amount:details.amount}:null;
+          if(compactPayout&&(compactPayout.label!==details.payout||compactPayout.amount!==details.amount))compactPayout=null;
+        }
         pendingId=candidateId;
         observedPrice=priceCents;
         // A missing ID or timestamp leaves only a diagnostic. Keep the full reservation.
         if(!brokerOrderId)return {completion:{attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
           generation:permit.binding.generation,observedAt,priceCents}};
-        if(sourceUpdatedAt<clickedAt||sourceUpdatedAt>observedAt)return null;
         return {receipt:{brokerOrderId,status:'FILLED',side:review.side,quantity,limitCents:review.limitCents,filledQuantity:quantity,
           remainingQuantity:0,feeCents,feeUnit:feeCents===null?null:'cents',observedAt,receivedAt:observedAt,sourceUpdatedAt}};
       }
@@ -880,7 +891,7 @@
           const next=read(result,first.completion.priceCents);
           if(!next||next.receipt)return next;
         }
-        return first;
+        return pendingTime?null:first;
       }
       function close(){
         clearTimeout(expiry);observer.disconnect();
@@ -890,15 +901,23 @@
       // immediate journal readback. An ordinary ticket read cannot recreate it.
       function hold(outcome,current){
         mutations(observer.takeRecords());
-        if(!done||doneChanged||!outcome||pendingId&&!outcome.receipt||conflict||!current()||now()>=permit.expiresAt)return false;
-        const observedAt=(outcome.completion||outcome.receipt).observedAt;
+        if(!done||doneChanged||!outcome||conflict||!current()||now()>=permit.expiresAt)return false;
+        if(!outcome.receipt&&(!compactPayout||pendingId||pendingTime))return false;
+        const {observedAt}=outcome.receipt||outcome.completion;
         const expected={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
-          generation:permit.binding.generation,observedAt};
+          generation:permit.binding.generation,observedAt,...(outcome.receipt?
+            {brokerOrderId:outcome.receipt.brokerOrderId,sourceUpdatedAt:outcome.receipt.sourceUpdatedAt}:{})};
         const original=done,body=panel;
         const held={close,async dismiss(proof,check){
+          if(!outcome.receipt&&(proof?.brokerOrderId!==undefined||proof?.sourceUpdatedAt!==undefined))return false;
           if(Object.keys(expected).some(key=>proof?.[key]!==expected[key])||!current()||!check()
             ||now()<observedAt||now()>=permit.expiresAt||doneControl(body)!==original
-            ||!read(body,observedPrice)||conflict||doneChanged)return false;
+            ||conflict||doneChanged)return false;
+          const confirmed=read(body,observedPrice);
+          if(!confirmed||conflict||doneChanged)return false;
+          if(outcome.receipt){
+            if(!confirmed.receipt||!['brokerOrderId','sourceUpdatedAt','feeCents'].every(key=>confirmed.receipt[key]===outcome.receipt[key]))return false;
+          }else if(!confirmed.completion||!compactPayout||pendingId||pendingTime)return false;
           if(!click(original,()=>{
             if(!current()||!check()||now()>=permit.expiresAt)return false;
             mutations(observer.takeRecords());
@@ -910,7 +929,11 @@
             if(!check())return false;
             const gone=!original.isConnected&&!all(document,'button, [role="button"]').some(node=>text(node)==='Done')
               &&!text(document.body).includes('order is complete');
-            if(absent&&gone)return true;
+            if(absent&&gone){
+              const {binding}=readAccount(review.binding.tabId);
+              return check()&&['documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint']
+                .every(key=>binding?.[key]===review.binding[key]);
+            }
             absent=gone;
             await new Promise(resolve=>setTimeout(resolve,40));
           }

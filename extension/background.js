@@ -499,16 +499,21 @@ async function finishOwnedCompletion(record,result,outcome,book){
     ||!['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].every(key=>
       result.snapshot?.binding?.[key]===permit.binding[key]))return;
   const rows=observed?book.observedCompletions:book.readTargets;
-  const saved=rows?.find(row=>row.attemptId===permit.attemptId);
+  const matching=rows?.filter(row=>row.attemptId===permit.attemptId);
+  const saved=matching?.length===1?matching[0]:null;
   if(!saved||!['roundKey','contractFingerprint','sourceUrl'].every(key=>saved[key]===permit.binding[key])
     ||!['side','quantity','limitCents'].every(key=>saved[key]===review[key]))return;
   if(observed){
-    if(saved.observedAt!==receipt.observedAt||saved.priceCents!==receipt.priceCents)return;
+    if(saved.observedAt!==receipt.observedAt||saved.priceCents!==receipt.priceCents
+      ||book.readTargets?.some(row=>row.attemptId===permit.attemptId))return;
   }else if(saved.reviewId!==permit.reviewId||saved.reviewFingerprint!==review.fingerprint||saved.state!=='FILLED'
-    ||saved.brokerOrderId!==receipt.brokerOrderId||saved.lastReceipt?.observedAt!==receipt.observedAt)return;
+    ||saved.brokerOrderId!==receipt.brokerOrderId||saved.lastReceipt?.status!=='FILLED'
+    ||!['brokerOrderId','sourceUpdatedAt','observedAt','filledQuantity','remainingQuantity','feeCents','feeUnit']
+      .every(key=>saved.lastReceipt[key]===receipt[key]))return;
   if(native.donePending!==true)return observed?'completion_recorded':undefined;
   const proof={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:permit.reviewId,
-    generation:permit.binding.generation,observedAt:receipt.observedAt};
+    generation:permit.binding.generation,observedAt:receipt.observedAt,...(observed?{}:
+      {brokerOrderId:saved.brokerOrderId,sourceUpdatedAt:saved.lastReceipt.sourceUpdatedAt})};
   const expiresAt=Math.min(permit.expiresAt,Date.now()+450);
   try{
     const reply=await messageDeadline(chrome.tabs.sendMessage(record.tabId,{type:'dismissOwnedCompletion',
