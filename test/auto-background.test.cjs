@@ -1117,6 +1117,31 @@ test('actual background preparation uncertainty cannot become an automatic retry
   }
 });
 
+test('Manual first click reports setup on the observer until Stop cancels the pending three cycles',async()=>{
+  const gate=relayGate(),r=rig({workflowWrites:true,heartbeat:true,coldStart:true,collectorGate:gate.promise});
+  r.provider.running=false;
+  const start=r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,requireStopped:true,limits:{...r.limits,roundLimit:3}});
+  const frame=async cycleId=>{
+    const socket=r.sockets[0];
+    socket.onmessage({data:JSON.stringify({type:'collect',generation:'cycle-1',cycleId,at:iso(T),jevRunning:false,safety:r.provider.safety})});
+    await relayUntil(()=>socket.sent.length===cycleId);
+    return socket.sent.at(-1).diagnostics.workflow;
+  };
+  try{
+    await relayUntil(()=>r.writes.some(v=>v.url.endsWith('/collector')));
+    const panel=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(panel.setupPending,true);
+    assert.equal(panel.remainingCycles,3);
+    const pending=await frame(1);
+    await r.invoke({type:'WORKFLOW_STOP'});
+    assert.equal((await frame(2)).state,'stopped');
+    assert.deepEqual(pending,{state:'starting',mode:'manual',reason:null,cycleLimit:3,remainingCycles:3,
+      stopPending:false,recoveryPending:false,deadline:null});
+  }finally{gate.resolve();await start;}
+  assert.equal(r.status().state,'disarmed');
+  assert.equal(r.writes.filter(w=>w.body.action==='start').length,0);
+});
+
 test('heartbeat carries public workflow state without financial details and cannot enrich provider requests',async()=>{
   const r=rig({workflowWrites:true,heartbeat:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
   const socket=r.sockets[0];socket.onmessage({data:JSON.stringify({type:'collect',generation:'cycle-1',cycleId:1,at:iso(T),jevRunning:true,safety:r.provider.safety})});

@@ -73,6 +73,7 @@ async function harness(options = {}) {
       async openOptionsPage(){optionsOpened.push(true);},
       async sendMessage(message){
         panelMessages.push(message);
+        if(options.workflowWorker&&message.type.startsWith('WORKFLOW_'))return options.workflowWorker(message);
         if(message.type==='OBSERVER_START'){
           if(options.observerReply)return options.observerReply;
           const previous=state.collectorCommandId;
@@ -3956,6 +3957,55 @@ test('Stop revokes pending Auto consent even when its outcome is unconfirmed',as
       await f.click('workflowStart');assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
     }
   }
+});
+
+test('Manual first click after a saved countdown uses three even before its storage notification',async()=>{
+  const f=await harness({panel:true,delayWorkflowPreferenceNotifications:true,
+    state:{workflowPreferences:{mode:'manual',cycleLimit:5,countdownCycles:5}}});
+  f.edit('workflowCycles','3');
+  await f.elements.get('workflowCycles').handlers.change();
+  assert.equal(f.state.workflowPreferences.cycleLimit,3);
+  await f.click('workflowStart');
+  assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>[m.mode,m.cycleLimit]),[['manual',3]]);
+  f.deliverPreferenceChanges();
+  assert.equal(f.elements.get('workflowRemaining').textContent,'3 cycles left');
+});
+
+test('Manual first click has a visible reason while a countdown is dirty or saving and Stop wins',async()=>{
+  const gate=deferred(),f=await harness({panel:true,delayCyclesStorage:gate,
+    state:{workflowPreferences:{mode:'manual',cycleLimit:5,countdownCycles:5}}});
+  f.edit('workflowCycles','1');
+  assert.equal(f.elements.get('workflowStart').disabled,true);
+  assert.match(f.elements.get('workflowControlResult').textContent,/Save.*countdown/);
+  const save=f.elements.get('workflowCycles').handlers.change();
+  assert.match(f.elements.get('workflowControlResult').textContent,/Saving.*countdown/);
+  await f.click('workflowStart');await f.click('workflowStop');
+  gate.resolve();await save;
+  assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.type==='AUTO_ARM'),false);
+});
+
+test('Manual first click shows the current setup failure until another view starts successfully',async()=>{
+  const f=await harness({panel:true,state:{workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}},
+    workflowStartPreflight:{status:'companion_not_ready',dependency:{state:'blocked',code:'PORT_OWNER_UNVERIFIED'}}});
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/PORT_OWNER_UNVERIFIED/);
+  await f.setStorage({companionStartup:{state:'ready_preserved',code:'COMPANION_READY'}});
+  f.render();await f.flush();
+  assert.match(f.elements.get('workflowControlResult').textContent,/PORT_OWNER_UNVERIFIED/);
+  f.updateWorkflow({state:'running',cycleLimit:3,remainingCycles:3,reason:null});
+  f.render();await f.flush();
+  assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');
+  assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/PORT_OWNER_UNVERIFIED/);
+  assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'),false);
+});
+
+test('Manual first click reports a worker refusal even when the old run had a different countdown',async()=>{
+  const f=await harness({panel:true,state:{workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}},
+    workflowStartPreflight:{state:'stopped',mode:'manual',cycleLimit:5,remainingCycles:5,reason:'working_budget_save_pending'}});
+  await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/working_budget_save_pending/);
+  assert.equal(f.elements.get('workflowStart').disabled,false);
 });
 
 test('dirty invalid and saving countdowns revoke Auto consent until the saved value is freshly reviewed',async()=>{

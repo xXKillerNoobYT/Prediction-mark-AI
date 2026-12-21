@@ -330,14 +330,21 @@ function matchesOlderAppReview(book,order){
       &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(row.state));
 }
 const ownStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']);
-async function panelWorkflowStatus(){
-  const status=await workflow.refresh();
+function pendingSetupStatus(status){
   const attempt=pendingWorkflowStart;
   if(!attempt||attempt.stopped||attempt.confirmingStop||status.stopPending||status.recoveryPending
-    ||status.state==='running'||status.state==='starting')return status;
-  const {mode,cycleLimit,limits}=attempt.message;
-  return {...status,state:'starting',setupPending:true,reason:null,startBlocker:null,
-    mode,cycleLimit,remainingCycles:cycleLimit||null,limits};
+    ||status.state==='running'||status.state==='starting')return null;
+  const {mode,cycleLimit}=attempt.message;
+  return {state:'starting',mode,cycleLimit,remainingCycles:cycleLimit||null,deadline:null,reason:null,
+    stopPending:false,recoveryPending:false};
+}
+async function panelWorkflowStatus(){
+  const status=await workflow.refresh(),setup=pendingSetupStatus(status);
+  return setup?{...status,...setup,setupPending:true,startBlocker:null,limits:pendingWorkflowStart.message.limits}:status;
+}
+function observerWorkflowStatus(){
+  const status=workflow.publicStatus();
+  return pendingSetupStatus(status)??status;
 }
 function startPanelWorkflow(message){
   const initial=workflow.status();
@@ -1971,7 +1978,7 @@ function connectObserver(){
       const automatic=autoSession?.status()?.state;
       const automaticState=['disarmed','armed','submitting','paused','completed'].includes(automatic)?automatic:null;
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status,
-        diagnostics:{...result.diagnostics,automaticState,...(workflow?{workflow:workflow.publicStatus()}: {})}}));
+        diagnostics:{...result.diagnostics,automaticState,...(workflow?{workflow:observerWorkflowStatus()}: {})}}));
       if(epoch===connectionEpoch)await workflow?.refresh();
       // During a public rollover no current order can be prepared. Wait for proof before
       // asking the automatic session to interpret the ledger's deliberately unscoped read.

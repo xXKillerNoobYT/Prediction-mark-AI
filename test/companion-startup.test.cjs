@@ -234,10 +234,64 @@ test('reachable companion Settings exposes a launcher-only retry for a blocked n
   assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)),false);
   assert.equal(f.providerRequests.length,0);assert.equal(f.modelTicks(),0);
 });
-test('blocked Manual and Auto headers recover the launcher before a separate deliberate Start',async()=>{
+test('Manual first click delegates blocked launcher recovery and the saved three cycles to one worker request',async()=>{
+  const {harness}=popup();
+  for(const surface of [{panel:true},{settings:true},{}]){
+    const f=await harness({...surface,workflowStatus:{state:'stopped',reason:'not_started',cycleLimit:5,remainingCycles:5},
+      state:{companionStartup:{state:'blocked',code:'HOST_UNAVAILABLE'},workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}}});
+    assert.equal(f.elements.get('workflowRemaining').textContent,'3 cycles left');
+    assert.equal(f.elements.get('workflowStatus').textContent,'stopped · not started');
+    await f.click('workflowStart');
+    assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');
+    assert.deepEqual(f.panelMessages.filter(m=>['COMPANION_ENSURE','WORKFLOW_START','AUTO_ARM'].includes(m.type))
+      .map(m=>[m.type,m.mode,m.cycleLimit,m.limits?.roundLimit,m.requireStopped]),[['WORKFLOW_START','manual',3,3,true]]);
+  }
+});
+for(const outcome of ['ready','blocked','stop','wrong deadline'])test('Manual first click through the worker during launcher recovery: '+outcome,async t=>{
+  let finish;
+  const host=fixture((m,port)=>{
+    const blocked={v:1,requestId:m.requestId,state:'blocked',code:'PORT_OWNER_UNVERIFIED'};
+    if(host.sent.length===1)port.onMessage.emit(blocked);
+    else finish=()=>port.onMessage.emit(outcome==='blocked'?blocked:reply(m));
+  });
+  t.after(()=>host.client.dispose());
+  const r=background({store:host.chrome.storage.session,connectNative:host.chrome.runtime.connectNative});
+  r.provider.running=false;
+  const session=r.provider.analysisSession;
+  if(outcome!=='wrong deadline')session.deadline=new Date(Date.parse(session.anchorStart)+3*900000).toISOString();
+  await flush();
+  assert.equal(r.state.companionStartup.code,'PORT_OWNER_UNVERIFIED');
+  const f=await popup().harness({panel:true,workflowWorker:r.invoke,state:{companionStartup:r.state.companionStartup,
+    workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}}});
+  const starting=f.click('workflowStart');
+  await flush();
+  assert.equal(host.sent.length,2);
+  assert.match(f.elements.get('workflowStatus').textContent,/Manual starting/);
+  await f.click('workflowStart');
+  if(outcome==='stop')await f.click('workflowStop');
+  finish();await starting;
+  const status=await r.invoke({type:'WORKFLOW_STATUS'});
+  assert.equal(status.automatic.state,'disarmed');
+  assert.equal(r.events.some(m=>['ARM','PREPARE','COMMIT'].includes(m.event)),false);
+  assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+  assert.equal(r.writes.filter(w=>w.body.action==='start').length,['ready','wrong deadline'].includes(outcome)?1:0);
+  if(outcome==='ready'){
+    assert.equal(status.state,'running');
+    assert.equal(status.remainingCycles,3);
+    assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');
+  }else if(outcome==='wrong deadline'){
+    assert.equal(status.state,'paused');
+    assert.equal(status.diagnostic.code,'countdown_unverified');
+    assert.match(f.elements.get('workflowHelp').textContent,/countdown_unverified/);
+  }else{
+    assert.equal(status.state,'stopped');
+    assert.match(f.elements.get('workflowControlResult').textContent,outcome==='stop'?/Run stopped/:/PORT_OWNER_UNVERIFIED/);
+  }
+});
+test('blocked Auto headers recover the launcher before a separate deliberate Start',async()=>{
   const {harness,deferred}=popup();
-  for(const mode of ['manual','auto']){
-    const startupGate=deferred(),f=await harness({panel:true,startupGate,state:{companionStartup:{state:'blocked',code:'HOST_UNAVAILABLE'},workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}}});
+  for(const surface of [{panel:true},{settings:true}]){
+    const startupGate=deferred(),f=await harness({...surface,startupGate,state:{companionStartup:{state:'blocked',code:'HOST_UNAVAILABLE'},workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3}}});
     const recovery=f.click('workflowStart');await f.flush();
     assert.match(f.elements.get('workflowControlResult').textContent,/Checking the companion launcher/);
     await f.click('workflowStart');
@@ -248,11 +302,9 @@ test('blocked Manual and Auto headers recover the launcher before a separate del
     assert.equal(f.providerRequests.length,0);assert.equal(f.modelTicks(),0);
     assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM'].includes(m.type)),false);
     await f.click('workflowStart');
-    if(mode==='auto'){
-      assert.match(f.elements.get('workflowControlResult').textContent,/Confirm Start Auto/);
-      assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);await f.click('workflowStart');
-    }
-    assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>m.mode),[mode]);
+    assert.match(f.elements.get('workflowControlResult').textContent,/Confirm Start Auto/);
+    assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false);await f.click('workflowStart');
+    assert.deepEqual(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>m.mode),['auto']);
     assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);
   }
 });
@@ -260,7 +312,7 @@ test('launcher warmup gets a read-only refresh and a failed retry reports the bl
   const {harness}=popup();const warming=await harness({settings:true,offlineSnapshot:true,state:{companionStartup:{state:'starting',code:'STARTUP_BUSY'}}});
   assert.equal(warming.elements.get('refreshSettings').textContent,'Refresh status');await warming.click('refreshSettings');
   assert.equal(warming.panelMessages.some(m=>m.type==='COMPANION_ENSURE'),false);
-  const f=await harness({panel:true,startupReply:{state:'blocked',code:'HOST_UNAVAILABLE'},state:{companionStartup:{state:'unavailable',code:'HOST_DISCONNECTED'}}});
+  const f=await harness({panel:true,startupReply:{state:'blocked',code:'HOST_UNAVAILABLE'},state:{workflowPreferences:{mode:'auto'},companionStartup:{state:'unavailable',code:'HOST_DISCONNECTED'}}});
   await f.click('workflowStart');
   assert.match(f.elements.get('workflowControlResult').textContent,/Companion blocked.*HOST_UNAVAILABLE/);
   assert.equal(f.panelMessages.filter(m=>m.type==='COMPANION_ENSURE').length,1);

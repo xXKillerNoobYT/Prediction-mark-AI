@@ -1491,6 +1491,11 @@ if (globalThis.chrome?.storage) {
   function limitEditsPending(){return LIMIT_INPUTS.some(id=>dirtyInputs.has(id));}
   function manualWorkflowReady(){return workflowFresh()&&workflowStatus.state==='running'&&workflowStatus.mode==='manual'&&!workflowBusy
     &&workflowStatus.purpose!=='ratings_only'&&providerStatus?.purpose!=='ratings_only';}
+  let setupFailure=null;
+  function showSetupFailure(message){
+    setupFailure=message;
+    setText('workflowControlResult',message);
+  }
   function acceptWorkflow(value){
     if(!value||!['stopped','starting','running','paused','completed'].includes(value.state)||!['manual','auto'].includes(value.mode)
       ||!Number.isInteger(value.cycleLimit)||value.cycleLimit<0||value.cycleLimit>20
@@ -1498,6 +1503,11 @@ if (globalThis.chrome?.storage) {
       ||value.cycleLimit===0&&value.remainingCycles!==null||value.cycleLimit>0&&(!Number.isInteger(value.remainingCycles)||value.remainingCycles<0||value.remainingCycles>value.cycleLimit))throw Error('workflow_status_unverified');
     if(value.mode==='auto'&&value.purpose==='ratings_only'
       &&(value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==false))throw Error('workflow_status_unverified');
+    if(setupFailure&&(['starting','running'].includes(value.state)||value.stopPending
+      ||value.reason==='user_stopped'&&workflowStatus.reason!=='user_stopped')){
+      if(byId('workflowControlResult')?.textContent===setupFailure)setText('workflowControlResult','');
+      setupFailure=null;
+    }
     workflowStatus=value;workflowCheckedAt=Date.now();
     if(value.stopPending===true||['stopped','starting','completed'].includes(value.state))entryRatingDisplay=null;
     if(value.stopPending===true)workflowStopUnconfirmed=true;
@@ -1609,11 +1619,15 @@ if (globalThis.chrome?.storage) {
     autoConfirmation=null;dirtyInputs.add('workflowCycles');renderWorkflow();
     const preferences=workflowPreferences(),cycles=Number(byId('workflowCycles')?.value);
     if(!Number.isInteger(cycles)||cycles<1||cycles>20){setText('workflowControlResult','Choose 1 to 20 market cycles. Each cycle ends at the next 15-minute boundary.');return;}
-    const generation=workflowGeneration;countdownSaving=true;renderWorkflow();
+    const generation=workflowGeneration,previous=state.workflowPreferences;
+    const saved={...preferences,countdownCycles:cycles,cycleLimit:enabled?cycles:0};
+    countdownSaving=true;renderWorkflow();
+    setText('workflowControlResult','Saving the countdown. Start is unavailable until the save finishes.');
     try{
-      await chrome.storage.local.set({workflowPreferences:{...preferences,countdownCycles:cycles,cycleLimit:enabled?cycles:0}});
+      await chrome.storage.local.set({workflowPreferences:saved});
       if(generation!==workflowGeneration)return;
-      if(Number(byId('workflowCycles')?.value)===cycles)dirtyInputs.delete('workflowCycles');
+      if(state.workflowPreferences===previous)state.workflowPreferences=saved;
+      if(Number(byId('workflowCycles')?.value)===cycles&&startFingerprint()===startFingerprint(saved))dirtyInputs.delete('workflowCycles');
       setText('workflowControlResult',dirtyInputs.has('workflowCycles')?'Countdown changed again. Save it before starting.':'Countdown saved. Review your run before starting.');
     }catch(error){if(generation===workflowGeneration)setText('workflowControlResult',`Countdown not saved: ${storageError(error)}.`);}
     finally{countdownSaving=false;renderWorkflow();}
@@ -1633,7 +1647,7 @@ if (globalThis.chrome?.storage) {
   }
   async function requestStart(){
     if(workflowBusy||companionRetrying||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
-    if(companionRetryAvailable())return retryCompanionStartup();
+    if(workflowMode()==='auto'&&companionRetryAvailable())return retryCompanionStartup();
     if(countdownEditsPending()){setText('workflowControlResult','Save a valid countdown before starting.');return;}
     if(limitEditsPending()){setText('workflowControlResult','You have unsaved limit edits. Save limits (or reload to discard them) before starting, so the run uses what you see.');return;}
     const mode=workflowMode(),preferences=workflowPreferences(),limits=workflowLimits(preferences,mode);
@@ -1671,7 +1685,7 @@ if (globalThis.chrome?.storage) {
   async function startWorkflow(mode,preferences,persistQuickStart=false){
     if(workflowBusy||workflowRecovering()||!stateLoaded)return;
     const generation=++workflowGeneration,providerToken=providerGeneration;
-    startingMode=mode;workflowBusy=true;privateUiGeneration++;renderWorkflow();
+    setupFailure=null;startingMode=mode;workflowBusy=true;privateUiGeneration++;renderWorkflow();
     observationError='';
     setText('workflowControlResult','Waiting for the BTC event and price to update together. Jev will start after the checks pass.');
     try{
@@ -1679,10 +1693,10 @@ if (globalThis.chrome?.storage) {
       const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
       if(value?.status==='companion_not_ready'){
         if(value.dependency)state.companionStartup=value.dependency;
-        autoConfirmation=null;setText('workflowControlResult',companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
+        autoConfirmation=null;showSetupFailure(value.dependency&&companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
       }
       if(value?.status==='observations_not_ready'){
-        setText('workflowControlResult',`${observerFailure(value.reason)} ${mode==='auto'?'Auto':'Manual'} did not start.`);return;
+        showSetupFailure(`${observerFailure(value.reason)} ${mode==='auto'?'Auto':'Manual'} did not start.`);return;
       }
       if(value?.status==='prior_stop'){
         setText('workflowControlResult','Public observation is enabled. The prior Stop completed during setup. Press Start again to begin a new run.');return;
@@ -1691,7 +1705,7 @@ if (globalThis.chrome?.storage) {
         const allowed=['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','execution_uncertain'];
         const code=allowed.includes(value.reason)?value.reason:'unknown_startup_blocker';
         const observer=value.observations==='active'?'Public observation is enabled. ':'';
-        setText('workflowControlResult',`${observer}${mode==='auto'?'Auto':'Manual'} Start blocked · ${code}. ${startupMessages[code]}`);return;
+        showSetupFailure(`${observer}${mode==='auto'?'Auto':'Manual'} Start blocked · ${code}. ${startupMessages[code]}`);return;
       }
       if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
       if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){
@@ -1701,6 +1715,10 @@ if (globalThis.chrome?.storage) {
         const detail=workflowDiagnosticText(value.diagnostic,true);
         setText('workflowControlResult',(value.observations==='active'?'Public observation is enabled. ':'')+'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
           +(detail?' '+detail:''));return;
+      }
+      if(value?.reason==='working_budget_save_pending'||value?.reason==='invalid_workflow_limits'){
+        showSetupFailure(value.reason==='working_budget_save_pending'?'Start blocked. Wait for the working budget to save. [working_budget_save_pending]'
+          :'Start blocked. Check the saved run limits. [invalid_workflow_limits]');return;
       }
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
       if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
@@ -1726,7 +1744,7 @@ if (globalThis.chrome?.storage) {
     finally{if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}}
   }
   async function stopWorkflow(origin){
-    startingMode=null;
+    setupFailure=null;startingMode=null;
     lastBuyCheck=null;
     autoConfirmation=null;
     const previousUnconfirmed=workflowStopUnconfirmed,providerToken=providerGeneration;
@@ -2309,7 +2327,11 @@ if (globalThis.chrome?.storage) {
     };
     on(id,'input',()=>{
       markEdited();
-      if(id==='workflowCycles'){autoConfirmation=null;renderWorkflow();}
+      if(id==='workflowCycles'){
+        autoConfirmation=null;
+        setText('workflowControlResult','Save the countdown before starting. Choose 1 to 20 cycles, then leave the field.');
+        renderWorkflow();
+      }
     });
     on(id,'change',markEdited);
   }
