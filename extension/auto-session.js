@@ -551,7 +551,8 @@
     function tick(){
       if(busy){
         if(state==='completed')return Promise.resolve(status());
-        if((state==='armed'||state==='submitting'||recoveryPending)&&countdownComplete())return Promise.resolve(finishCountdown());
+        if((state==='armed'||state==='submitting'||recoveryPending||state==='paused'&&reason==='execution_uncertain')
+          &&countdownComplete())return Promise.resolve(finishCountdown());
         return busy;
       }
       busy=run().finally(()=>{busy=null;});return busy;
