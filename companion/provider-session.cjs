@@ -345,10 +345,17 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     analysisIntent.market=market;
   }
   function retainManualPause(safety){
-    const original=analysisIntent,market=safety?.ratingsOnlyMarket,anchorStart=analysisSession.anchorStart,limit=settings.roundLimit;
+    const original=analysisIntent,anchorStart=analysisSession.anchorStart,limit=settings.roundLimit;
     if(!running||!original?.continuationMode||!original.market||analysisSession.phase!=='active'||!limit||!inheritedHoldAllowed(safety)
-      ||!matchesRatingsHold(safety,safety?.incidentId,original.generation)||!ownsAnalysisTransport(safety,original)
-      ||safety.ratingsOnlyReady!==true||!freshRatingsMarket(market,now())||!sameRatingsMarket(original.market,market)
+      ||!matchesRatingsHold(safety,safety?.incidentId,original.generation)||!ownsAnalysisTransport(safety,original))return;
+    // A simultaneous feed gap can retain the last paired Manual quarter for ratings only.
+    const feedGap=safety.ratingsOnlyReady===false,market=feedGap?original.market:safety.ratingsOnlyMarket;
+    if(feedGap){
+      const at=now(),first=Date.parse(safety.firstSeenAt),healthy=Date.parse(safety.lastHealthyAt);
+      if(original.continuationMode!=='manual'||!original.transport||original.recovery||!market.exchangeContractId
+        ||!safety.reasons.includes('capture_unpaired')||safety.reasons.includes('transport_disconnected')
+        ||!(healthy>=original.startedAt&&healthy>=Date.parse(market.start)&&healthy<=first&&first<=at&&at<Date.parse(market.end)))return;
+    }else if(safety.ratingsOnlyReady!==true||!freshRatingsMarket(market,now())||!sameRatingsMarket(original.market,market)
       ||conflictingInstrument(original.market,market))return;
     const proof={ratingsIncidentId:safety.incidentId,observerGeneration:original.generation,observerInstanceId:original.instanceId,
       roundKey:market.roundKey,windowStart:market.start,windowEnd:market.end,anchorStart,deadline:new Date(Date.parse(anchorStart)+limit*900000).toISOString(),limit};
@@ -358,9 +365,10 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         ||transport.hardDisconnectSequence!==original.transport.hardDisconnectSequence)return;
       transport.generation=original.transport.generation;
     }
-    manualRatingsPause={proof,transport,intent:{inherited:true,checkedAt:now(),purpose:'ratings_only',startedAt:original.startedAt,generation:original.generation,
+    const pause={proof,transport,feedGap,intent:{inherited:true,checkedAt:now(),purpose:'ratings_only',startedAt:original.startedAt,generation:original.generation,
       instanceId:original.instanceId,incidentId:safety.incidentId,continuationMode:original.continuationMode,
       market:{...market,exchangeContractId:market.exchangeContractId??original.market.exchangeContractId}}};
+    if(!feedGap||pausedMarketValid(safety,pause))manualRatingsPause=pause;
   }
   function pausedMarketValid(safety,{proof,intent,transport}){
     if(!transport)return ratingsDataState(safety,intent);
@@ -418,7 +426,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         ||entry.roundKey!==successor.roundKey||entry.instrumentId!==successor.exchangeContractId
         ||!Array.isArray(entry.priorOrderMarkets)||!entry.priorOrderMarkets.some(row=>row?.roundKey===proof.roundKey
           &&row.start===proof.windowStart&&row.end===proof.windowEnd))return status();
-      if(scopePriorOrderStart(entry)===true){
+      if(!pause.feedGap&&scopePriorOrderStart(entry)===true){
         manualRatingsPause=null;
         const scopedSafety=getSafety();
         if(scopedSafety?.state!=='healthy'||scopedSafety.ready!==true||scopedSafety.incidentId!==null

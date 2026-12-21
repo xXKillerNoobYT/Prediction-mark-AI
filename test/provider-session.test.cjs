@@ -703,6 +703,78 @@ for(const outcome of ['resume','stop','expired']){
   });
 }
 
+for(const outcome of ['ratings','Stop','missing proof']){
+  test('Manual 3 execution hold during second-round feed loss: '+outcome,async()=>{
+    const Workflow=require('../extension/workflow-session.js'),scopes=[],actions=[];
+    const {provider,hold,at,end,now,priorOrderStart,calls}=manualContinuationFixture({scopePriorOrders:true,onScope:p=>scopes.push(p)});
+    let commandId=1;
+    const flow=Workflow.create({now,automatic:require('../extension/auto-session.js').create({now}),
+      readProvider:()=>provider.status(),configureProvider:settings=>provider.updateSettings(settings),
+      prepareManualContinuation:pause=>outcome==='missing proof'?false:{priorOrderStart:priorOrderStart(pause),accept:()=>true},
+      controlProvider:body=>{actions.push(body.action);return provider.control({...body,commandId:++commandId});}});
+    try{
+      provider.configure({key:'synthetic-offline-key',commandId});
+      const started=await flow.start({mode:'manual',cycleLimit:3,limits:{...Workflow.defaults,roundLimit:3},requireStopped:true});
+      assert.equal(started.state,'running');
+      at(end+479000,1);
+      assert.equal((await flow.refresh()).remainingCycles,2);
+      at(end+480000,1,'btc_missing');
+      const paused=hold();
+      assert.ok(paused.safety.reasons.includes('execution_uncertain'));
+      assert.ok(paused.safety.reasons.includes('btc_missing'));
+      assert.equal(paused.safety.ratingsOnlyReady,false);
+      await flow.refresh();await flushForecastIo();
+      assert.equal(flow.status().reason,'pending_next_cycle');
+      assert.equal(flow.status().recoveryPending,true);
+      at(end+490000,1);
+      assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      assert.equal((await provider.tick()).status,'not_started');
+      if(outcome==='Stop')await flow.stop();
+      at(end+901000,2,'unpaired');
+      await flow.refresh();
+      assert.equal(provider.status().running,false);
+      assert.equal(calls(),0);
+      at(end+902000,2);
+      const result=await flow.refresh();
+      assert.equal(result.deadline,started.deadline);
+      assert.equal(result.remainingCycles,1);
+      assert.equal(result.automatic.state,'disarmed');
+      assert.deepEqual(scopes,[]);
+      assert.equal(provider.status().safety.incidentId,paused.safety.incidentId);
+      if(outcome==='ratings'){
+        assert.equal(result.purpose,'ratings_only');assert.equal(result.state,'running');
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        assert.deepEqual(actions,['start','continue_manual_ratings']);
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(provider.status().recommendation,null);
+      }else{
+        assert.equal(result.reason,outcome==='Stop'?'user_stopped':'pending_next_cycle');
+        assert.equal(provider.status().running,false);assert.equal(calls(),0);
+        assert.ok(!actions.includes('continue_manual_ratings'));
+      }
+    }finally{provider.stop();}
+  });
+}
+
+test('Execution with a missing feed cannot inherit an unverified Manual quarter or change Auto',()=>{
+  for(const fault of ['Auto','missing transport','changed generation','different contract','old incident','mixed incident','expired']){
+    const {provider,start,at,end,hold,connection,override,successor}=manualContinuationFixture();
+    try{
+      if(fault==='missing transport')delete connection.hardDisconnectSequence;
+      start(true,3,fault==='Auto'?'auto':'manual');
+      at(end+479000,1);assert.equal(provider.status().safety.ready,true);
+      if(fault==='changed generation')connection.generation='replacement';
+      if(fault==='old incident')override.firstSeenAt=new Date(end-1000).toISOString();
+      if(fault==='mixed incident')override.reasons=['execution_uncertain','capture_unpaired','archive_unavailable'];
+      if(fault==='different contract')override.ratingsOnlyMarket={...successor(),exchangeContractId:'other'};
+      at(fault==='expired'?end+901000:end+480000,1,'btc_missing');
+      const paused=hold();
+      assert.equal(paused.state,'safety_paused',fault);
+      assert.equal(paused.manualRatingsPause,undefined,fault);
+    }finally{provider.stop();}
+  }
+});
+
 test('Manual countdown retains a second-market execution pause after earlier same-worker recovery',async()=>{
   const {provider,start,end,at,hold,connection,successor}=manualContinuationFixture();
   try{
