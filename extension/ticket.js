@@ -295,8 +295,11 @@
       const url=location.origin+location.pathname;
       if(!env.enabled||!o?.terms||url!==o.sourceUrl||text(document.querySelector('h1'))!==o.title
         ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
-      const candidates=[];let mappingReason='contracts_or_limit_price_label';
+      const candidates=[];let mappingReason='contracts_or_limit_price_label',reviewVisible=false;
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
+        if(all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node)))
+          ||all(scope,'span').some(node=>!node.children.length&&text(node)==='Order Summary')
+            &&all(scope,'button').some(node=>text(node)==='Buy'))reviewVisible=true;
         // A disabled or temporarily absent input must not mask a conflicting contract.
         const headings=ticketHeadings(scope);
         if(headings.some(label=>label[2]==='TBD'))return {...empty,ticket:{verified:false,reason:'ticket_target_pending'}};
@@ -329,7 +332,8 @@
         candidates.push({scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null});
       }
       const unique=[...new Map(candidates.map(c=>[id(c.quantity)+'|'+id(c.price),c])).values()];
-      if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason}};
+      if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason,
+        ...(reviewVisible?{stage:'REVIEW'}:{})}};
       const c=unique[0],q=normalized(c.quantity.value),priceValue=normalized(c.price.value);
       const ticket={verified:!c.reason,reason:c.reason,stage:c.stage,quantity:q===''?null:count(q),
         limitCents:priceValue===''?null:cents(priceValue,c.unit),available:c.available,
@@ -440,8 +444,9 @@
       if(form?.tagName!=='FORM'||!form.isConnected||!visible(form))return null;
       const leaves=(scope,name)=>all(scope,'span').filter(node=>!node.children.length&&text(node)===name);
       const summaries=leaves(form,'Order Summary');if(summaries.length!==1)return null;
+      const quoteCaption=/^Bid (?:\d+(?:\.\d+)?¢|[—–-]) · Ask (?:\d+(?:\.\d+)?¢|[—–-])$/;
       const quoteAuxiliary=aux=>{
-        if(!aux||!visible(aux)||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(aux))
+        if(!aux||!visible(aux)||!quoteCaption.test(text(aux))
           ||aux.matches('[role],[contenteditable],[tabindex]')||aux.closest('[disabled],[inert],[aria-disabled="true"]'))return false;
         const buttons=Array.from(aux.querySelectorAll('button'));
         if(!buttons.length)return !aux.querySelector('input,select,textarea,a,[role],[contenteditable],[tabindex],button,[disabled],[inert],[aria-disabled="true"]');
@@ -468,10 +473,10 @@
             if(Number.isSafeInteger(primaryCents)&&primaryCents>=1&&primaryCents<=99){
               if(!visible(label.nextElementSibling)||next?.tagName!=='SPAN'||!visible(next)||next.nextElementSibling?.tagName==='SPAN'
                 ||next.matches('[role],[contenteditable],[tabindex]')||next.querySelector('input,button,select,textarea,a,[role],[contenteditable],[tabindex]')
-                ||!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(next)))return null;
+                ||!quoteCaption.test(text(next)))return null;
               return primaryText;
             }
-            if(!/^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(primaryText))return null;
+            if(!quoteCaption.test(primaryText))return null;
           }
           const aux=wrapper.children[1];
           if(wrapper.firstElementChild!==label||!next||wrapper.parentElement.children.length!==2||next.tagName!=='SPAN'||next.children.length)return null;
@@ -675,7 +680,13 @@
       if(proof)guardedReview={proof,proposalId:proposal.id,tabId,quantity:proposal.quantity,limit:proposal.limits.recommendedCents,
         form:fields.scope,binding:JSON.stringify(account.binding),scope:null,final:null};
       if(!click(review,check))return {verified:false,reason:'review_control_unavailable'};
-      return await waitFor(()=>{const value=readReview(tabId,proposal.action);return value.verified?value:null;},check)||{verified:false,reason:'review_fields_unverified'};
+      let reason='review_fields_unverified';
+      return await waitFor(()=>{
+        const value=readReview(tabId,proposal.action);
+        if(value.verified)return value;
+        reason=value.reason||'review_fields_unverified';
+        return null;
+      },check)||{verified:false,reason};
     }
     async function prepareCancel(orderId,tabId,check=()=>true){
       const account=readAccount(tabId),o=readPublic().observation,orderSection=section('Your orders');

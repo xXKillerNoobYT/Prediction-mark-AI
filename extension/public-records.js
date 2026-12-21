@@ -285,6 +285,10 @@ function sanitizeRolloverMarkers(value) {
 }
 
 const manualUiBlockers=new Set(['ticket_target_pending','ticket_contract_identity','ambiguous_ticket','current_market_not_verified',
+  'review_pending','awaiting_receipt','review_fields_unverified','review_mapping_unavailable','review_not_verified','review_changed','quote_changed',
+  'proposal_changed','proposal_expired','review_expired','reviewed_edge_unverified','review_control_unavailable','native_entry_quote_unverified',
+  'ticket_quantity_unverified','ticket_write_unverified','side_control_unavailable','selected_action_unverified',
+  'private_read_unverified','workflow_stopped','review_or_proposal_changed','edit_review_control_unavailable',
   'fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid',
   'current_market_unverified','entry_edge_not_positive','no_eligible_opportunity','entry_quantity_invalid','opposite_entry_fill_unresolved',
   'own_quarter_identity_changed','current_entry_already_attempted','unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
@@ -306,7 +310,10 @@ function manualUiTicketReason(value){return manualUiTicketReasons.has(value)?val
 function sanitizeManualUiDiagnostic(value){
   const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===keys.slice().sort().join(',');
   const v2=value?.version===2,contextKeys=['bookPresent','bookTagged','bookReady','activeRun','nativeBindingPresent'];
-  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus',...(v2?['ticket']:[])])||![1,2].includes(value.version)
+  const failed=v2&&Object.hasOwn(value,'lastBuy');
+  if(failed&&(!exact(value.lastBuy,['side','stage','reason'])||!['YES','NO'].includes(value.lastBuy.side)
+    ||!['ticket','prepare','review'].includes(value.lastBuy.stage)||!manualUiBlockers.has(value.lastBuy.reason)))throw Error('invalid manual UI diagnostic');
+  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus',...(v2?['ticket']:[]),...(failed?['lastBuy']:[])])||![1,2].includes(value.version)
     ||typeof value.view!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.view)
     ||!Number.isSafeInteger(value.sequence)||value.sequence<1||!Number.isSafeInteger(value.capturedAt)||value.capturedAt<0
     ||!['panel','legacy-popup'].includes(value.surface)||!['OFF','ARMED','SYNCING','PAUSED','unknown'].includes(value.privateStatus)
@@ -326,6 +333,7 @@ function sanitizeManualUiDiagnostic(value){
     buy[side]=v===null?null:{hidden:v.hidden,disabled:v.disabled,blocker:v.blocker};
   }
   return {version:value.version,view:value.view,sequence:value.sequence,capturedAt:value.capturedAt,surface:value.surface,buy,
+    ...(failed?{lastBuy:{...value.lastBuy}}:{}),
     context:{...value.context,...(v2?{verification:{...value.context.verification}}:{})},privateStatus:value.privateStatus,...(v2?{ticket:{...value.ticket}}:{})};
 }
 

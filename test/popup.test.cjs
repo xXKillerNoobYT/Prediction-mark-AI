@@ -162,7 +162,8 @@ async function harness(options = {}) {
           if(message.event==='UPDATE'&&options.updateGate)await options.updateGate.promise;
           if(message.event==='PREPARE_CANCEL'&&options.cancelGate)await options.cancelGate.promise;
           if(message.event==='PREPARE') {
-            privateOrder={kind:'REVIEW_READY',review:{id:'fixture-review',action:message.proposal.action,side:message.proposal.side,
+            privateOrder={kind:'REVIEW_READY',review:{id:options.reviewId||'fixture-review',action:message.proposal.action,side:message.proposal.side,
+              verified:true,proposalId:message.proposal.id,preparedAt:new Date(now).toISOString(),fingerprint:'fixture-fingerprint',
               quantity:message.proposal.quantity,limitCents:message.proposal.limits.recommendedCents,feesCents:2,
               timeInForce:'Good till date',expiration:'2026-11-14T23:44:00Z',binding:options.privateSnapshot.binding}};
             if(options.prepareGate)await options.prepareGate.promise;
@@ -586,6 +587,7 @@ test('B2 context actual sender shape remains below the unchanged collector body 
   for(const key of Object.keys(report.context))if(key!=='verification')report.context[key]=false;
   for(const key of Object.keys(report.context.verification))report.context.verification[key]=false;
   report.ticket={state:'unverified',reason:'contracts_or_limit_price_label'};
+  report.lastBuy={side:'YES',stage:'prepare',reason:'forecast_unavailable_or_changed'};
   assert.deepEqual(PublicRecords.sanitizeManualUiDiagnostic(report),report);
   const bodyBytes=Buffer.byteLength(JSON.stringify(wrapper));assert.ok(bodyBytes<=1024);t.diagnostic(JSON.stringify({bodyBytes,bodyLimit:1024}));assertPassivePanel(f);
 });
@@ -637,6 +639,7 @@ async function compactMirror(side='YES'){
       if(workflow.status().state!=='running'||workflow.status().stopPending||book.state!=='ready')return {order:{kind:'PAUSED',reason:'shared_authority_rejected'},status:{kind:'PAUSED'}};
       if(message.event==='PREPARE'){
         review={id:'mirror-review',action:'BUY',side:message.proposal.side,quantity:message.proposal.quantity,
+          verified:true,proposalId:message.proposal.id,preparedAt:new Date(fixture.now).toISOString(),fingerprint:'mirror-fingerprint',
           limitCents:message.proposal.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',expiration:'2026-11-14T23:44:00Z',binding:snapshot.binding};
         options.reviewEpoch=nativeEpoch;return {order:{kind:'REVIEW_READY',review},snapshot:structuredClone(snapshot),executionBook:structuredClone(book)};
       }
@@ -1768,7 +1771,8 @@ test('M3 explicit PAUSE owns the lock until its own completion after an older pr
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED/);
 });
 test('M3 UPDATE is exclusive and a superseding PAUSE rejects its late reply',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitOutcome:{kind:'IDLE'}};
+  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    commitOutcome:{kind:'IDLE',noClickConfirmed:true,review:{...separateBuyReview(fixture,privateFixture(fixture)),id:'fixture-review'}}};
   const f=await harness(options);await f.click('checkTicket');await f.click('yesSelectBUY');
   const update=deferred();options.updateGate=update;options.readReply={snapshot:options.privateSnapshot,status:{kind:'ARMED'},order:{kind:'IDLE'}};
   const refreshing=f.click('checkTicket');await f.flush();
@@ -1778,7 +1782,10 @@ test('M3 UPDATE is exclusive and a superseding PAUSE rejects its late reply',asy
   update.resolve();await refreshing;await f.flush();assert.equal(f.elements.get('yesSelectBUY').disabled,true);
   pause.resolve();await pausing;options.pauseGate=null;options.updateGate=null;options.readReply=null;
   assert.match(f.elements.get('manualOrderStatus').textContent,/PAUSED/);
+  options.reviewId='second-review';
+  options.commitOutcome=null;
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,2);
+  assert.deepEqual(f.panelMessages.filter(m=>m.event==='COMMIT').map(m=>m.reviewId),['fixture-review','second-review']);
 });
 
 test('M3 separate Submit needs REVIEW_READY and ignores an older READ while committing',async()=>{
@@ -4960,6 +4967,117 @@ test('working budget retains the stored cap and commitments after an invalid sav
   assert.equal(reopened.panelMessages.some(m=>['OWN_POOL_ENROLL','OWN_POOL_UPDATE'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
 });
 
+for(const side of ['YES','NO']){
+  const prefix=side.toLowerCase();
+  test('Manual Review blocks a new Buy on either side until resolved '+side,async()=>{
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review}});
+    await f.click('checkTicket');
+    for(const id of ['yesSelectBUY','noSelectBUY']){
+      assert.equal(f.elements.get(id).disabled,true);
+      await f.click(id);
+    }
+    assert.equal(f.elements.get('submitManualOrder').disabled,false);
+    assert.equal(f.panelMessages.some(m=>['PAUSE','PREPARE','COMMIT'].includes(m.event)),false);
+  });
+  test('Manual Review vetoes a changed quote while preparing '+side,async()=>{
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),prepareGate=deferred();
+    const f=await harness({...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,prepareGate});
+    const selected=f.click(prefix+'SelectBUY');await f.flush();
+    assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
+    await advancePublicCandidate(f,fixture,new Date(fixture.now+100).toISOString(),{bid:41});
+    prepareGate.resolve();await selected;await f.flush();f.render();await f.flush();
+    assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
+    assert.match(f.elements.get(prefix+'FillState').textContent,/quoted price changed during Review/);
+    assert.deepEqual(f.diagnosticRequests.at(-1).manualUiDiagnostic.lastBuy,{side,stage:'review',reason:'quote_changed'});
+  });
+  for(const reason of ['review_fields_unverified','proposal_changed','reviewed_edge_not_positive','proposal_expired']){
+    test('Manual Review retains safe failure '+side+' '+reason,async()=>{
+      const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+      if(reason==='proposal_changed')review.proposalId='PRIVATE_CANARY';
+      if(reason==='reviewed_edge_not_positive')review.feesCents=90;
+      const order=['review_fields_unverified','proposal_expired'].includes(reason)?{kind:'PAUSED',reason}:{kind:'REVIEW_READY',review};
+      const options={...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,
+        privateReplies:{PREPARE:{snapshot,status:{kind:'PAUSED'},order}}};
+      const f=await harness(options);await f.click(prefix+'SelectBUY');
+      assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
+      assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
+      options.readReply={snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
+      await f.click('checkTicket');f.render();await f.flush();
+      const message=f.elements.get(prefix+'FillState').textContent;
+      assert.match(message,new RegExp('Last Buy '+side+' stopped during Review verification'));
+      assert.doesNotMatch(message,/PRIVATE_CANARY/);
+      const report=f.diagnosticRequests.at(-1).manualUiDiagnostic;
+      assert.deepEqual(report.lastBuy,{side,stage:'review',reason});
+      assert.doesNotMatch(JSON.stringify(report),/PRIVATE_CANARY/);
+      for(const bad of [{...report.lastBuy,reason:'PRIVATE_CANARY'},{...report.lastBuy,raw:'PRIVATE_CANARY'}])
+        assert.throws(()=>PublicRecords.sanitizeManualUiDiagnostic({...report,lastBuy:bad}));
+      f.setNow(fixture.now+30000);f.render();await f.flush();
+      assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.lastBuy,undefined);
+    });
+  }
+  test('Manual Review waits for broker receipt without another action '+side,async()=>{
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+    review.id='fixture-review';
+    const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,diagnostics:true,
+      commitOutcome:{kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',observeUntil:fixture.now+1000,review}};
+    const f=await harness(options);await f.click(prefix+'SelectBUY');
+    options.executionBook={...ownedBookFixture(fixture,snapshot),state:'held',reason:'own_submission_unresolved'};
+    await f.click('checkTicket');
+    assert.match(f.elements.get(prefix+'FillState').textContent,/Waiting for broker receipt/);
+    assert.match(f.elements.get('manualOrderStatus').textContent,/Waiting for broker receipt/);
+    for(const id of ['yesSelectBUY','noSelectBUY','submitManualOrder']){
+      assert.equal(f.elements.get(id).disabled,true);await f.click(id);
+    }
+    assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+    assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
+    assert.equal(f.providerRequests.some(r=>r.url.endsWith('/safety/issue')),false);
+    f.setNow(fixture.now+1000);
+    await f.click('checkTicket');await f.flush();
+    assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN/);
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+    assert.deepEqual(f.providerRequests.filter(r=>r.url.endsWith('/safety/issue')).map(r=>r.body.active),[true]);
+  });
+  test('Manual Review blocks an unverified native summary after a passive read '+side,async()=>{
+    const fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    snapshot.ticket={verified:false,stage:'REVIEW',reason:'review_mapping_unavailable'};
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+    assert.match(f.elements.get(prefix+'FillState').textContent,/Review is still open/);
+    await f.click(prefix+'SelectBUY');
+    assert.equal(f.panelMessages.some(m=>['PAUSE','PREPARE','COMMIT'].includes(m.event)),false);
+  });
+  for(const outcome of ['PENDING','FILLED','missing deadline','Stop']){
+    test('Manual Review receipt watch '+side+' '+outcome,async()=>{
+      const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+      review.id='fixture-review';
+      const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+        commitOutcome:{kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',observeUntil:fixture.now+1000,review}};
+      if(outcome==='missing deadline')delete options.commitOutcome.observeUntil;
+      const f=await harness(options);await f.click(prefix+'SelectBUY');await f.flush();
+      const reports=()=>f.providerRequests.filter(r=>r.url.endsWith('/safety/issue')).map(r=>r.body.active);
+      if(outcome==='missing deadline'){
+        assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN/);
+        assert.deepEqual(reports(),[true]);
+      }else{
+        assert.match(f.elements.get('manualOrderStatus').textContent,/Waiting for broker receipt/);
+        assert.deepEqual(reports(),[]);
+        if(outcome==='Stop'){
+          await f.click('workflowStop');
+          assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_STOP'),true);
+          assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+        }else{
+          options.readReply={snapshot,status:{kind:'PAUSED'},order:{kind:outcome,review}};
+          await f.click('checkTicket');await f.flush();
+          assert.match(f.elements.get('manualOrderStatus').textContent,new RegExp(outcome));
+          assert.deepEqual(reports(),[false]);
+        }
+      }
+      assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+    });
+  }
+}
 function separateBuyReview(fixture, snapshot, side='YES') {
   const o=PublicRecords.sanitizeObservation(fixture.state.observation);
   const proposal=require('../extension/proposals.js').build({forecast:fixture.providerStatus.lastForecast,
