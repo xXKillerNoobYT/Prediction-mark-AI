@@ -234,7 +234,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'m8-document',readPublic:()=>env,now:()=>tick});
       const before=adapter.readAccount(1);
       const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:1,eligible:true,eligibilityScope:'app-owned-entry',expiresAt:new Date(base+30000).toISOString(),
-        probability:.85,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:65},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+        probability:.5,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:65},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
       let book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'m8-ledger',revision:1,state:'ready',reason:null,validatedAt:base,
         activeRun:{closedAt:null,quantitySettingsFingerprint:OrderSizing.fingerprint(policy),maxContractsPerCycle:1,maxPriceCents:65},budget:{availableDeclaredCents:300},
         currentRound:{roundKey:before.binding.roundKey,contractFingerprint:before.contractFingerprint,initialBuyBlockedReason:null,ownPosition:{state:'none'},
@@ -298,7 +298,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
     for(const content of sources)await page.addScriptTag({content});
     return await page.evaluate(async ({mode,summaryLayout})=>{
       const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,clicks=0,reviewClicks=0,editClicks=0,controller;
-      const reviewFees=mode==='FEE_ZERO'?162:mode==='FEE_NEGATIVE'?163:2;
+      const reviewFees=mode==='FEE_ZERO'?57:mode==='FEE_NEGATIVE'?58:2;
       Date.now=()=>tick;
       const at=new Date(tick).toISOString(),url='https://robinhood.com/events/synthetic-ticket',title=document.querySelector('h1').textContent;
       const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
@@ -432,7 +432,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'owned-document',readPublic:()=>env,now:()=>tick});
       const before=adapter.readAccount(1);
       const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:3,eligible:true,expiresAt:new Date(base+30000).toISOString(),
-        probability:.85,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:50},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+        probability:.5,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:50},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
       if(mode==='PROBABILITY_MISSING')delete proposal.probability;
       if(mode==='PROBABILITY_NONFINITE')proposal.probability=NaN;
       if(mode==='PROBABILITY_INVALID')proposal.probability=1.1;
@@ -462,7 +462,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
         [...form.querySelectorAll('dt')].find(node=>node.textContent===name).nextElementSibling.textContent=value;
       };
       if(mode==='REVIEW_FEES_CHANGED')changeReview('Fees','3¢');
-      if(mode==='FEE_NEGATIVE_BEFORE_SUBMIT')changeReview('Fees','163¢');
+      if(mode==='FEE_NEGATIVE_BEFORE_SUBMIT')changeReview('Fees','58¢');
       if(mode==='REVIEW_PRICE_CHANGED')changeReview('Limit price','30¢');
       if(summaryLayout){
         const inner=form.querySelector('#summary-review'),spans=[...inner.querySelectorAll('span')].filter(n=>!n.children.length);
@@ -574,7 +574,7 @@ test('actual native initial BUY never submits zero/negative reviewed value or mi
     for(const mode of ['PENDING','NO_PENDING']){const r=await scenario(browser,mode);assert.equal(r.prepared.kind,'REVIEW_READY');assert.equal(r.clicks,1);}
     for(const mode of ['FEE_ZERO','FEE_NEGATIVE','PROBABILITY_MISSING','PROBABILITY_NONFINITE','PROBABILITY_INVALID','RESERVE_MISSING','RESERVE_NONFINITE','RESERVE_BELOW_FLOOR']){
       const r=await scenario(browser,mode);assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
-      assert.equal(r.prepared.reason,mode.startsWith('FEE_')?'reviewed_edge_not_positive':'reviewed_edge_unverified',mode);
+      assert.equal(r.prepared.reason,mode.startsWith('PROBABILITY_')?'entry_history_changed':mode.startsWith('FEE_')?'reviewed_edge_not_positive':'reviewed_edge_unverified',mode);
     }
     const changed=await scenario(browser,'FEE_NEGATIVE_BEFORE_SUBMIT');assert.equal(changed.prepared.kind,'REVIEW_READY');assert.equal(changed.submitted.kind,'PAUSED');assert.equal(changed.clicks,0);
   }finally{await browser.close();}

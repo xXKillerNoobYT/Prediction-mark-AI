@@ -2337,6 +2337,30 @@ function samePrivateHistory(a,b){
   const keys=Object.keys(a);
   return keys.length===Object.keys(b).length&&keys.every(k=>Object.hasOwn(b,k)&&samePrivateHistory(a[k],b[k]));
 }
+// Keep old records for reconciliation. A complete pass must corroborate
+// both legs of a market before it can renew that market's reporting status.
+// Store only missing quarter keys, never a second copy of the private rows.
+function omittedHistoryMarkets(saved,activity,batch,covered){
+  const previous=saved?.omitted??[];
+  if(!Array.isArray(previous)||!previous.every(t=>Number.isSafeInteger(t)&&t>0&&t%900000===0))return null;
+  if(!saved?.activity||!covered)return previous;
+  const scan=OwnExecution.mergePredictActivity(null,batch);
+  if(!scan)return null;
+  const counts=new Map();
+  for(const records of [scan.fills,scan.payouts]){
+    for(const row of records){
+      const key=row.marketWindow.start;
+      counts.set(key,(counts.get(key)??0)+1);
+    }
+  }
+  const missing=new Set();
+  for(const row of [...activity.fills,...activity.payouts]){
+    const key=row.marketWindow.start;
+    if(!counts.get(key))missing.add(Date.parse(key));
+    else counts.set(key,counts.get(key)-1);
+  }
+  return [...missing];
+}
 function activityView(saved,owner){
   if(!saved?.activity||owner?.schema!=='app-owned-enrollment/v1'
     ||saved.activity.ledgerId!==owner.ledgerId||saved.activity.profileScope!==owner.profileScope)
@@ -2345,13 +2369,23 @@ function activityView(saved,owner){
   const now=Date.now();
   if(!Number.isSafeInteger(checkedAt)||checkedAt<=0||checkedAt>now||!Number.isSafeInteger(unverified)||unverified<0
     ||[reachedCutoff,exhausted,latestCovered].some(flag=>typeof flag!=='boolean'))return {status:'history_unverified'};
-  const report=OwnExecution.predictActivityReport(saved.activity,now,checkedAt);
+  const omitted=saved.omitted??[];
+  if(!Array.isArray(omitted)||!omitted.every(t=>Number.isSafeInteger(t)&&t>0&&t<=checkedAt&&t%900000===0))
+    return {status:'history_unverified'};
+  const skip=new Set(omitted),eligible=row=>!skip.has(Date.parse(row?.marketWindow?.start));
+  const activity=saved.activity;
+  if(skip.size&&(!Array.isArray(activity.fills)||!Array.isArray(activity.payouts)))return {status:'history_unverified'};
+  const report=OwnExecution.predictActivityReport(skip.size?{...activity,
+    fills:activity.fills.filter(eligible),payouts:activity.payouts.filter(eligible)}:activity,now,checkedAt);
   if(!report)return {status:'history_unverified'};
   const {recent,latest}=report;
-  const complete=(exhausted||latestCovered&&reachedCutoff&&latest.settled===100)
+  const recentOmitted=omitted.filter(start=>start+900000>now-14*86400000).length;
+  const missing=omitted.filter(start=>exhausted||latest.settled<100||start>=latest.oldestStart).length;
+  const complete=!missing&&(exhausted||latestCovered&&reachedCutoff&&latest.settled===100)
     &&!unverified&&!latest.conflicts&&!latest.ambiguous&&!latest.unmatchedPayouts&&!latest.unmatchedSells;
-  return {...recent,checkedAt,reachedCutoff,unverified,exhausted,latest:{...latest,checkedAt,unverified,complete},
-    status:reachedCutoff&&!unverified&&!recent.conflicts&&!recent.ambiguous?'history_range_read':'history_partial'};
+  return {...recent,checkedAt,reachedCutoff,unverified,exhausted,omitted:recentOmitted,
+    latest:{...latest,checkedAt,unverified,complete,omitted:missing},
+    status:reachedCutoff&&!recentOmitted&&!unverified&&!recent.conflicts&&!recent.ambiguous?'history_range_read':'history_partial'};
 }
 async function predictActivityStatus(){
   const saved=await chrome.storage.local.get([activityKey,ownEnrollmentKey]);
@@ -2484,7 +2518,9 @@ async function scanPredictActivity(){
   }
   const activity=OwnExecution.mergePredictActivity(saved[activityKey]?.activity,input());
   if(!activity||!await safe())return fail;
-  const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered};
+  const omitted=omittedHistoryMarkets(saved[activityKey],activity,input(),latestCovered);
+  if(!omitted)return fail;
+  const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered,...(omitted.length?{omitted}:{})};
   try{
     await chrome.storage.local.set({[activityKey]:next});
     const read=(await chrome.storage.local.get(activityKey))[activityKey];

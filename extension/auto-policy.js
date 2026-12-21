@@ -21,7 +21,8 @@
     const history=validateEvHistory(book?.evHistory);
     if(book?.evHistory!=null&&!history)return false;
     return (proposal?.entryHistoryKey??null)===historyKey(history)
-      &&(!history||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=(history.evRate??.5));
+      &&(!history&&book?.scope!=='app-owned-entry'
+        ||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=(history?.evRate??.5));
   }
   function entryValue(p,ask,reserve){
     const a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);

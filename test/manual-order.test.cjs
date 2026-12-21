@@ -94,7 +94,7 @@ test('native controller distinguishes a retained earlier app attempt from a curr
     const r=rig(),{controller,account,proposal,review}=r;
     account.orderSizing={mode:'manual',manualContracts:1,autoBudgetCents:null,autoMaxContracts:null,revision:1};
     const settings=fingerprint(account.orderSizing);
-    Object.assign(proposal,{eligibilityScope:'app-owned-entry',probability:.9,exitFeeReserveCents:2,sizing:{settingsFingerprint:settings}});
+    Object.assign(proposal,{eligibilityScope:'app-owned-entry',probability:.5,exitFeeReserveCents:2,sizing:{settingsFingerprint:settings}});
     const book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'ledger',revision:1,state:'ready',reason:null,
       validatedAt:T,activeRun:{closedAt:null,quantitySettingsFingerprint:settings,maxContractsPerCycle:1,maxPriceCents:60},budget:{availableDeclaredCents:200},
       currentRound:{roundKey:'round',contractFingerprint:'contract',ownOrders:{...account.orders},ownPosition:{state:'none'}},priorOwnedRounds:[]};

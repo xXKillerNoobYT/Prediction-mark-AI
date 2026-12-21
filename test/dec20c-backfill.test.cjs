@@ -29,7 +29,7 @@ function fixture(){
   const sandbox={chrome,ownEnrollmentKey:'appOwnedEntryEnrollment',privateRequests:new Set(),autoSession:{status:()=>({state:ctx.busy?'submitting':'off'})},
     observerStartEpoch:0,collectorBindingVersion:1,tabNavigationVersions:new Map(),crypto:{randomUUID:()=>String(events.length)},
     messageDeadline:p=>p,Date:class extends Date{static now(){return now;}},
-    OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:input.historicalFills}),
+    OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:input.historicalFills,payouts:input.historicalPayouts}),
       predictActivitySummary:a=>({buys:a.fills.length,sells:0}),
       predictActivityReport:a=>({recent:{buys:a.fills.length,sells:0},
         latest:{settled:0,oldestStart:null,ambiguous:0,conflicts:0}})}};
@@ -96,6 +96,38 @@ test('account reporting uses the real parser, matches payout IDs and survives re
   assert.equal((await reopened.api.read()).losses,1);
   reopened.memory.appOwnedEntryEnrollment={...marker,profileScope:'changed'};
   assert.equal((await reopened.api.read()).status,'history_not_read');
+  assert.equal(f.memory.appOwnedEntryJournal,undefined);
+  // Preserve broker evidence, but a later exhaustive pass must not renew an
+  // omitted record's membership in either report, even after a worker restart.
+  f.corrupt=r=>{
+    r.historicalFills=[];r.historicalPayouts=[];
+    r.historyPage={pagination:'exhausted',nextCursor:null,reachedCutoff:false,unverified:0};
+  };
+  const empty=await f.api.run();
+  assert.equal(empty.latest.settled,0);
+  assert.equal(empty.pairedPayouts,0);
+  assert.equal(empty.latest.complete,false);
+  assert.equal(empty.status,'history_partial');
+  assert.equal(empty.latest.omitted,1);
+  const saved=structuredClone(f.memory.verifiedPredictActivity);
+  assert.equal(saved.activity.fills.length,1);assert.equal(saved.activity.payouts.length,1);
+  reopened.memory.appOwnedEntryEnrollment=marker;
+  reopened.memory.verifiedPredictActivity=saved;
+  assert.equal((await reopened.api.read()).latest.settled,0);
+  f.corrupt=r=>{
+    const newer=r.historyPage.nextCursor===1;
+    r.historicalFills=[];r.historicalPayouts=newer?[payout]:[];
+    if(!newer)r.historyPage={pagination:'exhausted',nextCursor:null,reachedCutoff:false,unverified:1};
+  };
+  assert.equal((await f.api.run()).latest.settled,0);
+  f.corrupt=r=>{
+    const newer=r.historyPage.nextCursor===1;
+    r.historicalFills=newer?[]:[buy];r.historicalPayouts=newer?[payout]:[];
+    if(!newer)r.historyPage={pagination:'exhausted',nextCursor:null,reachedCutoff:false,unverified:0};
+  };
+  const restored=await f.api.run();
+  assert.equal(restored.latest.settled,1);assert.equal(restored.latest.evRate,0);
+  assert.equal(restored.latest.complete,true);assert.equal(restored.losses,1);
   assert.equal(f.memory.appOwnedEntryJournal,undefined);
 });
 test('background refresh waits for the pair and gives receipt checks priority, then throttles',async()=>{
@@ -184,6 +216,7 @@ test('a bounded pass resumes at the next card and rechecks the same owner',async
     f.corrupt=r=>{
       const cursor=f.events.at(-1),last=cursor===513;
       r.historicalFills[0].filledAt=f.now-cursor;
+      r.historicalFills[0].marketWindow={start:new Date(Math.floor((f.now-cursor)/900000)*900000).toISOString()};
       r.historyPage={pagination:last?'exhausted':'rendered',nextCursor:last?null:cursor+1,unverified:0,reachedCutoff:false};
     };
     assert.equal((await f.api.run()).status,'history_partial');

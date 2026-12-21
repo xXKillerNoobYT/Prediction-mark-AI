@@ -21,14 +21,14 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
           const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl),health={sourceStatus:'fresh',lastReadAt:iso(t),lastSourceUpdateAt:iso(t)};
           const observation=PublicRecords.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(t),sourceHealth:health,
             acquisition:{generation:'fixture',cycleId:1,capturedAt:iso(t),eventReadAt:iso(t),spotReadAt:iso(t),pairSkewMs:0,status:'paired'},
-            pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:46.3,ask:47.1},{side:'NO',threshold:'100.00',condition:'or above',bid:52.9,ask:53.7}]});
+            pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:side==='YES'?32.3:66.9,ask:side==='YES'?33.1:67.7},{side:'NO',threshold:'100.00',condition:'or above',bid:side==='NO'?32.3:66.9,ask:side==='NO'?33.1:67.7}]});
           observation.exchangeContractId=instrumentId;
           for(const row of observation.pairs){
             row.provenance='companion-public-book';row.quoteEvidence={kind:row.provenance,roundKey,sourceUrl,instrumentId,eventId:'11111111-1111-4111-8111-111111111111',symbol:'KXBTC15M-SYNTHETIC',
               quoteState:'inactive',eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',
               bidVenueTimestamp:iso(t),askVenueTimestamp:iso(t),sourceUpdatedAt:iso(t),receivedAt:iso(t),validatedAt:iso(t),identityVerifiedAt:iso(t),metadataReceivedAt:iso(t)};
           }
-          observation.pairs[0].quoteEvidence.nativeTicketQuote={side:'YES',bid:46.3,ask:47.1,roundKey,instrumentId,observedAt:iso(t)};
+          observation.pairs[0].quoteEvidence.nativeTicketQuote={side:'YES',bid:observation.pairs[0].bid,ask:observation.pairs[0].ask,roundKey,instrumentId,observedAt:iso(t)};
           const spot={price:'$101.00',observedAt:iso(t),...health};
           const orderSizing={mode:'manual',manualContracts:1,autoBudgetCents:null,autoMaxContracts:null,revision:1};
           const env={enabled:true,observation,spot,collectorCommandId:4,orderSizing};
