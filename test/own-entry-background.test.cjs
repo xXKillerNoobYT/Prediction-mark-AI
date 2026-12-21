@@ -3535,3 +3535,40 @@ test('Manual delayed receipt callback timeout keeps the original dispatch reserv
   assert.equal(attempt.reservedCents,attempt.limitCents*attempt.quantity+2);
   assert.equal(watches,1);assert.equal(f.clicks(),1);
 });
+
+test('Manual final shutdown after receipt timeout preserves the dispatch and its reservation',async()=>{
+  const f=fixture({feed:true,realWorkflow:true,nativeStatus:'PENDING'});
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'original-manual'});
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:1,limits:{...limits,roundLimit:1},requireStopped:true});
+  assert.equal(started.state,'running');
+  const reviewId=await f.prepare(),tabs=f.context.chrome.tabs,original=tabs.sendMessage;
+  const continuation=Promise.withResolvers();
+  tabs.sendMessage=async(tab,message)=>{
+    if(message.type==='observeOwnedCompletion')return continuation.promise;
+    const reply=await original(tab,message);
+    if(message.event==='COMMIT')reply.order.nativeOutcome={clicked:true,observationPending:true};
+    return reply;
+  };
+  const initial=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(initial.order.kind,'AWAITING_RECEIPT');
+  f.advance(61000);continuation.resolve(null);await new Promise(setImmediate);
+  assert.equal((await f.call({type:'privateTicket',event:'READ'})).order.kind,'UNKNOWN');
+  const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  assert.equal(attempts[0].state,'DISPATCHED');
+  assert.equal(attempts[0].reservedCents,attempts[0].limitCents*attempts[0].quantity+2);
+  const status=()=>f.call({type:'WORKFLOW_STATUS'});
+  Object.assign(f.provider,{running:false,state:'safety_paused'});
+  Object.assign(f.provider.safety,{state:'paused',ready:false,incidentId:'execution',reasons:['execution_uncertain']});
+  for(const delay of [0,1000,1000,1000,60000]){f.advance(delay);await status();await new Promise(setImmediate);}
+  assert.equal((await status()).stopPending,true);
+  f.advance(Date.parse(started.deadline)-vm.runInContext('Date.now()',f.context)+1000);
+  Object.assign(f.provider.analysisSession,{phase:'completed',elapsedWindows:1});
+  await status();await new Promise(setImmediate);
+  const end=await status();
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+  assert.deepEqual([end.state,end.remainingCycles,end.stopPending,end.diagnostic.nativePause],
+    ['completed',0,false,'acknowledged']);
+});

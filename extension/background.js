@@ -893,8 +893,10 @@ function manualStopPage(state,hold){
 }
 function matchesManualStop(book,order,hold){
   const row=book.priorOwnedRounds?.find(item=>item.attemptId===hold.attemptId);
+  // A receipt timeout keeps the original dispatch reserved. An acknowledged
+  // pause proves this receiver stopped, without resolving that dispatch.
   if(book.ledgerId!==hold.ledgerId||book.activeRun&&book.activeRun.runId!==hold.runId
-    ||row?.roundKey!==hold.roundKey||!['UNKNOWN','PENDING','PARTIALLY_FILLED','FILLED','SETTLED','CANCELED','REJECTED','EXPIRED'].includes(row.state)
+    ||row?.roundKey!==hold.roundKey||!['DISPATCHED','UNKNOWN','PENDING','PARTIALLY_FILLED','FILLED','SETTLED','CANCELED','REJECTED','EXPIRED'].includes(row.state)
     ||order?.reason!=='user_pause')return false;
   if(order.kind==='PAUSED')return !order.review&&order.paused!==false;
   const review=order.review;
