@@ -2341,29 +2341,33 @@ function samePrivateHistory(a,b){
 // both legs of a market before it can renew that market's reporting status.
 // Store only missing quarter keys, never a second copy of the private rows.
 function omittedHistoryMarkets(saved,activity,batch,coveredFrom){
-  const previous=saved?.omitted??[];
-  if(!Array.isArray(previous)||!previous.every(t=>Number.isSafeInteger(t)&&t>0&&t%900000===0))return null;
-  if(!saved?.activity||coveredFrom===null)return previous;
+  const missingFills=saved?.omitted??[],missingPayouts=saved?.missingPayouts??[];
+  if(![missingFills,missingPayouts].every(keys=>Array.isArray(keys)&&keys.every(t=>Number.isSafeInteger(t)&&t>0&&t%900000===0)))return null;
+  if(!saved?.activity||coveredFrom===null)return {missingFills,missingPayouts};
   const scan=OwnExecution.mergePredictActivity(null,batch);
   if(!scan)return null;
-  const counts=new Map();
-  for(const records of [scan.fills,scan.payouts]){
-    for(const row of records){
-      const key=row.marketWindow.start;
-      counts.set(key,(counts.get(key)??0)+1);
-    }
+  // Check fills by quarter and payouts by settlement time. A delayed payout
+  // can be in scope while its verified purchase is outside the traversal.
+  const counts=new Map(),unseenFills=new Set(missingFills),unseenPayouts=new Set(missingPayouts);
+  for(const row of scan.fills){
+    const start=Date.parse(row.marketWindow.start);
+    counts.set(start,(counts.get(start)??0)+1);
   }
-  // Reaching 14 days certifies the recent range independently of the last
-  // 100. Leave unvisited older quarters exactly as the previous pass left them.
-  const covered=start=>start+900000>coveredFrom;
-  const missing=new Set(previous.filter(start=>!covered(start)));
-  for(const row of [...activity.fills,...activity.payouts]){
-    const key=row.marketWindow.start,start=Date.parse(key);
-    if(!covered(start))continue;
-    if(!counts.get(key))missing.add(start);
-    else counts.set(key,counts.get(key)-1);
+  for(const row of activity.fills){
+    const start=Date.parse(row.marketWindow.start);
+    if(start+900000<=coveredFrom)continue;
+    const count=counts.get(start)??0;
+    if(!count)unseenFills.add(start);
+    else {unseenFills.delete(start);counts.set(start,count-1);}
   }
-  return [...missing];
+  const seen=new Set(scan.payouts.map(row=>Date.parse(row.marketWindow.start)));
+  for(const row of activity.payouts){
+    if(row.settledAt<coveredFrom)continue;
+    const start=Date.parse(row.marketWindow.start);
+    if(seen.has(start))unseenPayouts.delete(start);
+    else unseenPayouts.add(start);
+  }
+  return {missingFills:[...unseenFills],missingPayouts:[...unseenPayouts]};
 }
 function activityView(saved,owner){
   if(!saved?.activity||owner?.schema!=='app-owned-enrollment/v1'
@@ -2373,9 +2377,10 @@ function activityView(saved,owner){
   const now=Date.now();
   if(!Number.isSafeInteger(checkedAt)||checkedAt<=0||checkedAt>now||!Number.isSafeInteger(unverified)||unverified<0
     ||[reachedCutoff,exhausted,latestCovered].some(flag=>typeof flag!=='boolean'))return {status:'history_unverified'};
-  const omitted=saved.omitted??[];
-  if(!Array.isArray(omitted)||!omitted.every(t=>Number.isSafeInteger(t)&&t>0&&t<=checkedAt&&t%900000===0))
+  const keys=[saved.omitted??[],saved.missingPayouts??[]];
+  if(!keys.every(list=>Array.isArray(list)&&list.every(t=>Number.isSafeInteger(t)&&t>0&&t<=checkedAt&&t%900000===0)))
     return {status:'history_unverified'};
+  const omitted=[...new Set(keys.flat())];
   const skip=new Set(omitted),eligible=row=>!skip.has(Date.parse(row?.marketWindow?.start));
   const activity=saved.activity;
   if(skip.size&&(!Array.isArray(activity.fills)||!Array.isArray(activity.payouts)))return {status:'history_unverified'};
@@ -2384,7 +2389,12 @@ function activityView(saved,owner){
   if(!report)return {status:'history_unverified'};
   const {recent,latest}=report;
   const recentOmitted=omitted.filter(start=>start+900000>now-14*86400000).length;
-  const missing=omitted.filter(start=>exhausted||latest.settled<100||start>=latest.oldestStart).length;
+  const relevant=new Set(omitted.filter(start=>exhausted||latest.settled<100||start>=latest.oldestStart));
+  if(skip.size)for(const payout of activity.payouts){
+    const start=Date.parse(payout?.marketWindow?.start);
+    if(skip.has(start)&&payout.settledAt>=latest.oldestStart)relevant.add(start);
+  }
+  const missing=relevant.size;
   const complete=!missing&&(exhausted||latestCovered&&reachedCutoff&&latest.settled===100)
     &&!unverified&&!latest.conflicts&&!latest.ambiguous&&!latest.unmatchedPayouts&&!latest.unmatchedSells;
   return {...recent,checkedAt,reachedCutoff,unverified,exhausted,omitted:recentOmitted,
@@ -2527,7 +2537,9 @@ async function scanPredictActivity(){
   const coveredFrom=exhausted?0:reachedCutoff?Math.min(recentFrom,oldestCovered??recentFrom):null;
   const omitted=omittedHistoryMarkets(saved[activityKey],activity,input(),coveredFrom);
   if(!omitted)return fail;
-  const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered,...(omitted.length?{omitted}:{})};
+  const {missingFills,missingPayouts}=omitted;
+  const next={activity,checkedAt,reachedCutoff,unverified,exhausted,latestCovered,
+    ...(missingFills.length?{omitted:missingFills}:{}),...(missingPayouts.length?{missingPayouts}:{})};
   try{
     await chrome.storage.local.set({[activityKey]:next});
     const read=(await chrome.storage.local.get(activityKey))[activityKey];

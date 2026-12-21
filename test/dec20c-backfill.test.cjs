@@ -140,6 +140,37 @@ test('account reporting uses the real parser, matches payout IDs and survives re
   assert.equal(partialRestored.latest.settled,2);
   assert.equal(partialRestored.latest.evRate,0);
   assert.equal(partialRestored.latest.complete,false);
+  // The newest 100 are ordered by settlement, not the quarter when we bought.
+  // A late payout may be covered even when its original buy is out of range.
+  const q=900000,day=86400000;
+  function contract(i){
+    const start=f.now-i*16*q,contractId=String(i).padStart(8,'0')+'-1234-1234-1234-123456789abc';
+    const marketWindow={start:new Date(start).toISOString(),end:new Date(start+q).toISOString()};
+    return [{...payout,marketWindow,contractId,settledAt:start+q+60000},
+      {...buy,marketWindow,contractId,filledAt:start+300000}];
+  }
+  const losses=Array.from({length:100},(_,i)=>contract(i+1)).flat();
+  const [late,earlyBuy]=contract(103);
+  Object.assign(late,{settledAt:f.now-13*day+10000,payoutCents:100,settlementPriceCents:100});
+  delete late.reportedGrossCents;
+  const ordered=rows=>rows.sort((a,b)=>(b.settledAt??b.filledAt)-(a.settledAt??a.filledAt));
+  delete partial.memory.verifiedPredictActivity;
+  const priorLate=await scan(ordered([...losses,late,earlyBuy]),'exhausted');
+  assert.equal(priorLate.latest.wins,1);
+  const refreshed=[...losses,contract(101)[1],contract(102)[1]];
+  const noLate=await scan(ordered(refreshed),'incomplete');
+  assert.equal(noLate.latest.wins,0);
+  assert.equal(noLate.latest.losses,100);
+  assert.equal(noLate.latest.evRate,0);
+  assert.equal(noLate.latest.omitted,1);
+  assert.equal(noLate.latest.complete,false);
+  assert.equal((await partial.api.read()).latest.wins,0);
+  // Reappearance on a fresh, covered scan can use a retained, verified buy.
+  const lateAgain=await scan(ordered([...refreshed,late]),'incomplete');
+  assert.equal(lateAgain.latest.wins,1);
+  assert.equal(lateAgain.latest.losses,99);
+  assert.equal(lateAgain.latest.evRate,.01);
+  assert.equal(lateAgain.latest.omitted,0);
   // Preserve broker evidence, but a later exhaustive pass must not renew an
   // omitted record's membership in either report, even after a worker restart.
   f.corrupt=r=>{
