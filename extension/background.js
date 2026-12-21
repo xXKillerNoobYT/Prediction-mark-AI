@@ -2411,7 +2411,13 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
         &&value?.order?.review?.id===message.reviewId&&native?.clicked===true&&!native.receipt
         &&retained?.order===owned?.order&&retained.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved';
       const autoHold=retained?.order===owned?.order?await ownedAutoRolloverProof(record,retained).catch(()=>null):null;
-      publish(autoHold?{...retained,ownedRolloverHold:autoHold}:showDiagnostic?{...retained,order:{...retained.order,receiptDiagnostic}}:retained);
+      const autoReviewVisible=record.autoHoldCandidate&&record.dispatched&&record.commandId===lastTicketMutation
+        &&receiptDiagnostic==='review_still_visible'&&native?.clicked===true&&!native.receipt&&!native.completion
+        &&value.order.kind==='UNKNOWN'&&value.order.review?.id===record.ownPermit.reviewId&&value.order.review.fingerprint===record.ownReview.fingerprint
+        &&sameObservationBinding(value.snapshot?.binding,record.ownPermit)&&record.completionCurrent()
+        &&retained?.order===owned?.order&&retained.order?.kind==='UNKNOWN'&&retained.order.reason==='own_submission_unresolved';
+      const responseWithHold=autoHold?{...retained,ownedRolloverHold:autoHold}:retained;
+      publish(showDiagnostic||autoReviewVisible?{...responseWithHold,order:{...retained.order,receiptDiagnostic}}:responseWithHold);
     }).finally(()=>{
       endManualRouting?.();privateRequests.delete(record);
       if(message.event==='COMMIT'&&record.dispatched){

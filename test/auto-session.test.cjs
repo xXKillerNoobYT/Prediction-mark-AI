@@ -620,6 +620,29 @@ test('zero unlimited rounds keeps finite spend, order and contract caps',async()
   await f.engine.arm({...LIMITS,roundLimit:0,maxOrders:1});assert.equal(f.engine.status().state,'armed');
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
 });
+test('Auto YES 23 cent Review rejects a new 29/30 proposal and keeps the unchanged limit otherwise',async()=>{
+  for(const changed of [true,false]){
+    const f=engineFixture();
+    Object.assign(f.proposal,{quantity:1,askCents:23,bidCents:22,limits:{recommendedCents:23}});
+    f.commit(()=>({order:{kind:'FILLED'}}));
+    f.read(()=>{
+      if(changed&&f.context.privateReply.order.kind==='REVIEW_READY')
+        Object.assign(f.proposal,{bidCents:29,askCents:30,limits:{recommendedCents:30}});
+    });
+    await f.engine.arm(LIMITS);
+    const status=await f.engine.tick();
+    assert.equal(f.prepares()[0].p.limits.recommendedCents,23);
+    assert.equal(f.context.privateReply.order.review.limitCents,23);
+    if(changed){
+      assert.equal(status.reason,'proposal_changed');
+      assert.equal(f.commits().length,0);
+    }else{
+      assert.equal(status.lastSubmissionStage,'filled_receipt');
+      assert.equal(f.commits().length,1);
+    }
+  }
+});
+
 test('post-review manual edit, identity, proposal and native fee changes block commit',async()=>{
   // Routine changes discard the review and keep the run armed; authority or identity changes still stop it.
   for(const [change,expected,why] of [

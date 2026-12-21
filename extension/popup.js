@@ -1617,6 +1617,11 @@ if (globalThis.chrome?.storage) {
     return `Last ${value.operation==='start'?'Start':'Stop'} check #${value.sequence}: ${value.stage.replaceAll('_',' ')}${value.code===null?'':` [${value.code}]`}${value.elapsedMs===null?'':` (${value.elapsedMs} ms)`}.`
       +` Stop replies: provider ${value.providerStop.replaceAll('_',' ')}, native ${value.nativePause.replaceAll('_',' ')}.${value.clock==='reversed'?' Clock moved backwards.':''}${detail}`;
   }
+  function autoReviewWarning(auto){
+    return auto?.state==='paused'&&auto.reason==='execution_uncertain'&&auto.lastReceipt==='awaiting_receipt'
+      &&auto.receiptDiagnostic==='review_still_visible'
+      ?' Review remained visible after the click. No broker acknowledgment was verified. Do not submit again. Check the order in Robinhood.':'';
+  }
   function renderWorkflow(){
     const known=workflowFresh(),preferences=workflowPreferences(),active=workflowOwnsRun(),recovering=workflowRecovering();
     const mode=workflowMode(),cycleLimit=active?workflowStatus.cycleLimit:preferences.cycleLimit;
@@ -1637,9 +1642,11 @@ if (globalThis.chrome?.storage) {
     const entryHeld=active&&mode==='auto'&&workflowStatus.entryRecoveryPending===true;
     const autoNote=autoRatings?' · ratings only':autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
     const pending=startingMode||(!workflowBusy&&known&&workflowStatus.state==='starting'&&workflowStatus.mode);
-    setText('workflowStatus',pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
+    const runStatus=pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
-      :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`);
+      :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`;
+    const warning=known&&mode==='auto'&&!pending&&!workflowBusy?autoReviewWarning(workflowStatus.automatic):'';
+    setText('workflowStatus',runStatus+warning);
     const preview=workflowStatus.state==='stopped'&&!workflowStatus.stopPending;
     const remaining=preview?preferences.cycleLimit:workflowStatus.remainingCycles;
     const unlimited=(preview?preferences.cycleLimit:workflowStatus.cycleLimit)===0;
@@ -1841,7 +1848,8 @@ if (globalThis.chrome?.storage) {
       ||!Number.isInteger(value.limits.minRating)||value.limits.minRating<1||value.limits.minRating>10
       ||!Number.isInteger(value.limits.roundLimit)||value.limits.roundLimit<0||!Number.isFinite(value.limits.runningCostCentsPerOrder)||value.limits.runningCostCentsPerOrder<0))throw Error('armed_limits_unverified');
     automaticStatus={state:value.state,reason:typeof value.reason==='string'?value.reason:null,recoveryPending:value.recoveryPending===true,canArm:value.canArm===true,
-      limits:value.limits||null,progress:value.progress||null,lastReceipt:value.lastReceipt};
+      limits:value.limits||null,progress:value.progress||null,lastReceipt:value.lastReceipt,
+      receiptDiagnostic:value.receiptDiagnostic==='review_still_visible'?value.receiptDiagnostic:null};
     automaticCheckedAt=Date.now();
   }
   function renderAutomation(){
@@ -1855,7 +1863,7 @@ if (globalThis.chrome?.storage) {
       ['reference_pending','reference verified, awaiting status'],['completion_unlinked','completion observed, ownership unconfirmed'],
       ['awaiting_receipt','awaiting verification'],['not_clicked','no submission']]);
     const receipt=known&&receipts.get(automaticStatus.lastReceipt);
-    setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}${receipt?' Latest Auto receipt · '+receipt+'.':''}`);
+    setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}${receipt?' Latest Auto receipt · '+receipt+'.':''}`+(known?autoReviewWarning(automaticStatus):''));
     const p=automaticStatus.progress,limits=automaticStatus.limits;
     const money=value=>Number.isFinite(value)?'$'+(value/100).toFixed(2):'unknown';
     setText('automaticProgress',p?`Run spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Entry contracts ${p.contracts??'unknown'}. Market cycles ${p.elapsedRounds??'unknown'}.`:'No verified run progress.');

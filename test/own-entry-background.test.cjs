@@ -1159,6 +1159,41 @@ test('Auto keeps its countdown when feed recovery interrupts an unsent COMMIT',a
   }
 });
 
+test('Auto Review diagnostic follows one unresolved YES click with stable or later 29/30 quotes',async()=>{
+  for(const scenario of ['stable','moved','lost','expired','unrecognized','filled']){
+    const f=fixture({feed:true,realWorkflow:true,transportLost:scenario==='lost',diagnosticDelay:scenario==='expired'?2000:0,
+      receiptDiagnostic:scenario==='filled'?undefined:scenario==='unrecognized'?'PRIVATE_CANARY':'review_still_visible',
+      afterMockNativeClick(){if(scenario==='moved')f.offer('YES',30);}});
+    f.offer('YES',23);
+    Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();await f.ready('auto');
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const status=await tick();
+    const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(attempts.length,1);
+    assert.equal(attempts[0].side,'YES');
+    assert.equal(attempts[0].limitCents,23);
+    const {bid,ask}=f.state.observation.pairs.find(pair=>pair.side==='YES');
+    assert.deepEqual([bid,ask],scenario==='moved'?[29,30]:[22,23]);
+    if(scenario==='filled'){
+      assert.equal(status.lastReceipt,'filled_receipt');
+      assert.equal(status.receiptDiagnostic,undefined);
+      continue;
+    }
+    assert.equal(attempts[0].state,'UNKNOWN');
+    assert.equal(status.reason,'execution_uncertain');
+    assert.equal(status.lastReceipt,'awaiting_receipt');
+    assert.equal(status.receiptDiagnostic,['stable','moved'].includes(scenario)?'review_still_visible':undefined,scenario);
+    assert.equal((await tick()).state,'paused');
+    assert.equal((await f.call({type:'AUTO_STATUS'})).receiptDiagnostic,status.receiptDiagnostic);
+    assert.equal(f.clicks(),1);
+    assert.doesNotMatch(JSON.stringify([f.state.appOwnedEntryJournal,f.publicRequests,status]),/PRIVATE_CANARY/);
+    assert.doesNotMatch(JSON.stringify([f.state.appOwnedEntryJournal,f.publicRequests]),/review_still_visible/);
+    assert.equal((await f.call({type:'AUTO_DISARM'})).receiptDiagnostic,undefined);
+  }
+});
+
 test('only the correlated Auto COMMIT from the original market can retain next-cycle authority',async()=>{
   for(const [late,transportLost,forgedNativeHold] of [[false,false,false],[false,true,false],[true,true,false],[false,false,true]]){
     const quarterEnd=Math.floor(T/900000)*900000+900000;

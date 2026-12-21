@@ -134,6 +134,8 @@
         limits:limits?clone(limits):null,progress:{...progress},cycle:lastContext?.roundKey?clone(cycle(lastContext.roundKey)):null,
         ...(lastSubmissionStage?{lastSubmissionStage}:{}),
         ...(lastReceipt?{lastReceipt}:{}),
+        ...(state==='paused'&&reason==='execution_uncertain'&&lastReceipt==='awaiting_receipt'&&lastReview.reviewVisible
+          ?{receiptDiagnostic:'review_still_visible'}:{}),
         ...(entryEvaluation&&now()>=entryEvaluation.evaluatedAt&&now()<entryEvaluation.expiresAt?{entryEvaluation:clone(entryEvaluation)}:{})};
     }
     function stop(next,why){
@@ -171,6 +173,7 @@
       // Public verification can finish before the original ticket is replaced.
       // Remember only this successor until the first successful private check.
       session.resumedSuccessor={roundKey:successor.roundKey,instrumentId:successor.exchangeContractId,end};
+      if(lastReview)delete lastReview.reviewVisible;
       ownedHold=null;state='armed';reason=null;return true;
     }
     function pauseRecovery(){
@@ -514,6 +517,8 @@
         if(canceledForRecovery)return recoveryPending&&countdownComplete()?finishCountdown():status();
         progress.spentCents+=reserved;progress.reservedCents=0;
         // An attempted submission stays charged before its uncertain reply revokes authority.
+        if(token===generation&&result?.order?.receiptDiagnostic==='review_still_visible'
+          &&result.order.kind==='UNKNOWN'&&result.order.reason==='own_submission_unresolved')lastReview.reviewVisible=true;
         if(retainOwnedRollover(result,c,token))return status();
         if(haltUncertainty(result,token,c.roundKey))return status();
         const kind=result?.order?.kind;
