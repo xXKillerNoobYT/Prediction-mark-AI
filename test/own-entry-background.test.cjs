@@ -3608,6 +3608,55 @@ test('Manual final shutdown after receipt timeout preserves the dispatch and its
     ['completed',0,false,'acknowledged']);
 });
 
+test('Manual delayed timeout in round two permits ratings only on the verified third market',async()=>{
+  let resumes=0;
+  const f=fixture({feed:true,realWorkflow:true,completionObserved:true,continueManual(control,provider){
+    assert.equal(control.priorOrderStart,undefined);resumes++;
+    return Object.assign(provider,{running:true,purpose:'ratings_only'});
+  }});
+  const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
+  Object.assign(f.provider.safety,worker);f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
+  const anchorStart=f.state.observation.window.start,status=()=>f.call({type:'WORKFLOW_STATUS'});
+  f.moveTo(fixture({feed:true,marketAt:Date.parse(anchorStart)+922000}));await f.capture();
+  assert.equal((await status()).state,'running');
+  const reviewId=await f.prepare(),tabs=f.context.chrome.tabs,original=tabs.sendMessage;
+  const continuation=Promise.withResolvers();
+  tabs.sendMessage=async(tab,message)=>{
+    if(message.type==='observeOwnedCompletion')return continuation.promise;
+    const reply=await original(tab,message);
+    if(message.event==='COMMIT')reply.order.nativeOutcome={clicked:true,observationPending:true};
+    return reply;
+  };
+  const initial=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(initial.order.kind,'AWAITING_RECEIPT');
+  const book=()=>vm.runInContext('ownExecution.readBook(null,null,{includeHistory:true})',f.context);
+  const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  assert.equal((await book()).historyComparisons.length,0);
+  f.advance(61000);continuation.resolve(null);await new Promise(setImmediate);
+  assert.equal((await f.call({type:'privateTicket',event:'READ'})).order.kind,'UNKNOWN');
+  const h=await book();
+  const old=f.state.observation,end=Date.parse(old.window.end);
+  const safety={...worker,state:'paused',ready:false,incidentId:'held',priorExecutionWindowStart:old.window.start,
+    reasons:['execution_uncertain','capture_unpaired'],ratingsOnlyReady:false};
+  Object.assign(f.provider,{running:false,safety,manualPauseAwaitingPair:true,manualRatingsPause:{...worker,ratingsIncidentId:'held',
+    roundKey:old.roundKey,windowStart:old.window.start,windowEnd:old.window.end,anchorStart,deadline:start.deadline,limit:3}});
+  assert.equal((await status()).reason,'pending_next_cycle');
+  assert.equal(resumes,0);
+  for(const delta of [22000,24000,26000,28000]){
+    f.moveTo(fixture({feed:true,marketAt:end+delta}));
+    safety.ratingsOnlyReady=true;safety.ratingsOnlyMarket=ratingsMarket(f);
+    if((await status()).state==='running')break;
+  }
+  const result=await status();
+  assert.equal(result.purpose,'ratings_only');assert.equal(result.deadline,start.deadline);
+  assert.equal(result.remainingCycles,1);assert.equal(resumes,1);assert.equal(h.historyComparisons.length,1);
+  assert.equal(result.automatic.state,'disarmed');assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+});
+
 for(const card of ['expired final','successor','expired original','unverified final','wrong generation','intervening quarter']){
   test('Manual deadline after a first-round fill with '+card+' displayed',async()=>{
     const f=fixture({feed:true,realWorkflow:true,pauseOrder:{kind:'PAUSED',reason:'user_pause'}});

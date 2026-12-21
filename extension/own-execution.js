@@ -475,6 +475,16 @@
       tracked=grant.mode==='auto'?{ledgerId:permit.ledgerId,attemptId:permit.attemptId,runId:grant.context.runId,
         requestId:permit.submitRequestId,roundKey:permit.binding.roundKey,reviewId:permit.reviewId,fingerprint:grant.fingerprint,stage:null}:null;
       grant.used=true;permits.set(permit,grant);return permit;}
+    // A watcher that actually ran to its deadline can supply a correlation
+    // key for ratings only. Keep DISPATCHED and the entire reserve intact.
+    let expiredWatch=null;
+    function expireManualWatch(permit){
+      const grant=permits.get(permit),until=grant?.context.observeUntil;
+      if(!grant?.used||grant.mode!=='manual'||grant.token!==epoch||!integer(until)
+        ||until<=permit.expiresAt||now()<until||!decoders.delete(permit.attemptId))return;
+      permits.delete(permit);
+      expiredWatch={attemptId:permit.attemptId,runId:grant.context.runId,ledgerId:permit.ledgerId,until};
+    }
     function recordNativeOutcome(attemptId,outcome){
       if(outcome?.kind!=='unobserved')outcomeGeneration++;
       return enqueue(async()=>{
@@ -588,9 +598,12 @@
         const history=auto||successor?core.entrySummary(ledger,market.binding,scope(value,market,mode),at):null;
         const olderExpired=order=>(!auto||order.roundKey!==roundKey)&&history?.historicalAttemptIds?.includes(order.attemptId)
           &&contexts.some(context=>context.attempt.attemptId===order.attemptId&&Date.parse(context.marketWindow.end)<=Date.parse(windowStart));
-        if(ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state)&&!olderExpired(order)))return null;
+        const timedOut=order=>!auto&&successor&&order.state==='DISPATCHED'&&order.runId===run.runId
+          &&order.roundKey===roundKey&&expiredWatch?.attemptId===order.attemptId&&expiredWatch.runId===run.runId
+          &&expiredWatch.ledgerId===ledger.ledgerId&&at>=expiredWatch.until&&history.priorAttemptIds?.includes(order.attemptId);
+        if(ledger.attempts.some(order=>['RESERVED','DISPATCHED'].includes(order.state)&&!olderExpired(order)&&!timedOut(order)))return null;
         const held=ledger.attempts.find(order=>order.runId===run.runId&&order.roundKey===roundKey
-          &&(order.state==='UNKNOWN'||successor&&history.priorReceiptAttemptIds?.includes(order.attemptId))
+          &&(order.state==='UNKNOWN'||timedOut(order)||successor&&history.priorReceiptAttemptIds?.includes(order.attemptId))
           &&(!auto||order.attemptId===attemptId&&order.reviewFingerprint===reviewFingerprint)
           &&contexts.some(context=>context.attempt.attemptId===order.attemptId
             &&context.marketWindow.start===windowStart&&context.marketWindow.end===windowEnd));
@@ -607,7 +620,7 @@
     }
     const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
-    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,receiptStage,reserveForCommit,claimPermit,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
+    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,receiptStage,reserveForCommit,claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
   }
   // History is account-wide. These facts never enter the execution journal or an ownership proof.
   const activitySchema='predict-activity/v1',activityRange=14*86400000;

@@ -564,7 +564,10 @@ async function observeManualCompletion(record,target){
   }catch{
     // Lost delivery never authorizes a second observation or another submission.
   }finally{
-    if(manualObservation===record)manualObservation=null;
+    if(manualObservation===record){
+      manualObservation=null;
+      if(!target&&Date.now()>=observeUntil)ownExecution.expireManualWatch(permit);
+    }
     const prior=privateRounds.get(permit.binding.roundKey);
     if(prior?.order?.kind==='AWAITING_RECEIPT'&&prior.order.review?.id===permit.reviewId)
       prior.order={kind:'UNKNOWN',reason:'own_submission_unresolved',scope:'app-owned-entry'};
@@ -1035,6 +1038,7 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
 
   const epoch=ownEpoch;
   const scopedForRun=book=>book.state==='ready'&&book.priorIdentityConflict!==true&&book.activeRun?.runId===heldRun&&book.activeRun.mode===mode
+    &&!(manual&&book.priorOwnedRounds?.some(row=>row.roundKey===pause.roundKey&&row.state==='DISPATCHED'))
     &&(book.priorMarketSubmissionHeld===true||book.historicalAccounting===true)&&book.currentRound?.initialBuyBlockedReason===null
     &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
   const book=await ownExecution.readBook(after.binding,{...after,mode});
