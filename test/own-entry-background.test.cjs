@@ -3123,3 +3123,204 @@ for(const scenario of ['lostReply','transportLost','completionObserved']){
     assert.equal(f.clicks(),1);
   });
 }
+
+async function manualPanel(f,page='sidepanel'){
+  const html=fs.readFileSync(require.resolve('../extension/'+page+'.html'),'utf8');
+  const nodes=new Map([...html.matchAll(/id="([^"]+)"/g)].map(([,id])=>[id,{
+    value:'',textContent:'',style:{},setAttribute(){},removeAttribute(){},
+    addEventListener(event,fn){this[event]=fn;}
+  }]));
+  const get=id=>nodes.get(id),messages=[];
+  let changed,tick;
+  const {Date:Clock,chrome}=f.context;
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'),'utf8'),{
+    ExportData:require('../extension/export-data.js'),Market:M,PublicRecords:P,OrderSizing:S,Estimates:require('../extension/estimate.js'),
+    AutoPolicy:require('../extension/auto-policy.js'),ResearchReview:require('../extension/research-review.js'),
+    Proposals:{...Proposals,entryDecision:(p,min,at=Clock.now())=>Proposals.entryDecision(p,min,at)},
+    Date:Clock,AbortSignal,setTimeout,clearTimeout,setInterval(fn){tick=fn;},
+    document:{visibilityState:'visible',body:{dataset:{surface:html.match(/data-surface="([^"]+)"/)[1]}},getElementById:get,
+      createElement(){return {appendChild(){}};}},
+    chrome:{storage:{local:chrome.storage.local,onChanged:{addListener(fn){changed=fn;}}},
+      runtime:{...chrome.runtime,async sendMessage(message){
+        const request={message:structuredClone(message)};
+        messages.push(request);
+        request.reply=await f.call(request.message);
+        return structuredClone(request.reply);
+      }}},
+    fetch:async url=>Response.json(url.endsWith('/provider/status')?f.provider:{})
+  });
+  async function refresh(){
+    changed(Object.fromEntries(['observation','spot','observationBinding'].map(key=>[key,{newValue:structuredClone(f.state[key])}])),'local');
+    for(let i=0;i<2;i++){tick();await new Promise(setImmediate);}
+    if(page==='popup')await get('checkTicket').click();
+  }
+  await new Promise(setImmediate);
+  await refresh();
+  return {get,refresh,messages};
+}
+
+async function manualWorker(minRating=7,cap=500,options={}){
+  const f=fixture({feed:true,realWorkflow:true,...options});
+  await f.capture();
+  const budget=await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:cap});
+  assert.equal(budget.state,'ready');
+  const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits:{...limits,minRating,maxSpendCents:cap}});
+  assert.equal(start.state,'running',JSON.stringify(start));
+  return f;
+}
+
+for(const page of ['sidepanel','popup'])for(const side of ['YES','NO'])
+test(`PMAI-12 Manual panel redraws a stale ${side} click in ${page} before the next poll`,async()=>{
+  const f=await manualWorker();
+  Object.assign(f.provider.lastForecast,{modelAction:side,probabilityYes:side==='YES' ? .85 : .1});
+  const {get,messages}=await manualPanel(f,page);
+  const prefix=side.toLowerCase(),button=get(prefix+'SelectBUY'),status=get(prefix+'FillState');
+  assert.equal(button.disabled,false);
+  assert.match(status.textContent,/Fill eligible/);
+  const before=messages.length;
+  f.advance(3000);
+  await button.click();
+  assert.equal(messages.length,before);
+  assert.equal(f.clicks(),0);
+  assert.match(status.textContent,/Fill blocked · run status unverified/);
+  assert.equal(button.disabled,true);
+});
+
+for(const [first,lostReply] of [['YES',false],['NO',false],['YES',true],['NO',true]]){
+  const sides=first==='YES'?['YES','NO','NO']:['NO','YES','NO','NO'];
+  test(`PMAI-12 Manual panel ${sides.join(' then ')} on one run after ${lostReply?'UNKNOWN':'FILLED'}`,async()=>{
+    const f=await manualWorker(7,500,{lostReply});
+    const started=await f.call({type:'WORKFLOW_STATUS'});
+    const panel=await manualPanel(f);
+    const prior=[];
+    for(const [index,side] of sides.entries()){
+      if(index){
+        const old=f.state.observation;
+        f.moveTo(fixture({feed:true,marketAt:Date.parse(old.window.end)+1000}));
+        f.changes({observation:{oldValue:old,newValue:f.state.observation}});
+        await f.capture();
+      }
+      const {roundKey}=f.state.observation;
+      const current=await f.call({type:'WORKFLOW_STATUS'});
+      assert.equal(current.state,'running');
+      assert.equal(current.remainingCycles,5-index);
+      assert.equal(current.deadline,started.deadline);
+      assert.equal(current.automatic.state,'disarmed');
+      Object.assign(f.provider.lastForecast,{modelAction:side,probabilityYes:side==='YES' ? .85 : .1});
+      f.broker.ticket={verified:true,quantity:1,limitCents:side==='YES'?40:60,feesCents:2};
+      await panel.refresh();
+      const button=panel.get(side.toLowerCase()+'SelectBUY'),other=side==='YES'?'no':'yes';
+      assert.equal(button.disabled,false);
+      assert.equal(panel.get(other+'SelectBUY').disabled,true);
+      assert.match(panel.get(other+'ActionReason').textContent,/entry edge not positive/);
+      assert.equal(f.clicks(),index);
+      const before=panel.messages.length;
+      await Promise.all([button.click(),button.click()]);
+      const steps=panel.messages.slice(before).filter(x=>x.message.event);
+      assert.deepEqual(steps.map(x=>x.message.event),['PAUSE','READ','PREPARE','COMMIT']);
+      const [,read,prepare,commit]=steps;
+      assert.equal(read.reply.snapshot.ticket.verified,true);
+      assert.equal(prepare.reply.order.kind,'REVIEW_READY');
+      const review=prepare.reply.order.review;
+      assert.equal(review.verified,true);
+      assert.equal(review.side,side);
+      assert.equal(review.binding.roundKey,roundKey);
+      assert.equal(commit.message.reviewId,review.id);
+      assert.equal(commit.reply.order.kind,lostReply?'UNKNOWN':'FILLED');
+      const {ledger}=f.state.appOwnedEntryJournal;
+      assert.equal(ledger.runs.length,1);
+      assert.deepEqual(ledger.attempts.slice(0,-1),prior);
+      const attempt=ledger.attempts.at(-1);
+      assert.equal(attempt.reviewId,review.id);
+      assert.equal(attempt.roundKey,roundKey);
+      assert.equal(attempt.side,side);
+      assert.equal(attempt.state,lostReply?'UNKNOWN':'FILLED');
+      prior.push(structuredClone(attempt));
+      Object.assign(f.provider.lastForecast,{modelAction:other.toUpperCase(),probabilityYes:side==='YES' ? .1 : .85});
+      await panel.refresh();
+      assert.equal(panel.get(other+'ActionStrength').textContent,'10');
+      for(const prefix of ['yes','no'])assert.equal(panel.get(prefix+'SelectBUY').disabled,true);
+      await f.call(commit.message);
+      assert.equal(f.clicks(),index+1);
+    }
+    assert.equal(f.events.filter(m=>m.event==='COMMIT').length,sides.length);
+  });
+}
+
+for(const side of ['YES','NO'])test('PMAI-12 Manual panel retains a lost receipt across storage restart before '+side,async()=>{
+  const saved=await pastUnknown(T,side==='YES'?'NO':'YES');
+  const prior=saved.initialState.appOwnedEntryJournal;
+  const f=fixture({...saved,feed:true,realWorkflow:true,offset:900000});
+  stoppedPriorRun(f);
+  await f.capture();
+  const panel=await manualPanel(f);
+  for(const key of ['yes','no'])assert.equal(panel.get(key+'SelectBUY').disabled,true);
+  assert.equal(f.clicks(),0);
+  const started=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
+  assert.equal(started.state,'running');
+  Object.assign(f.provider.lastForecast,{modelAction:side,probabilityYes:side==='YES' ? .85 : .1});
+  await panel.refresh();
+  const button=panel.get(side.toLowerCase()+'SelectBUY');
+  assert.equal(button.disabled,false,panel.get(side.toLowerCase()+'FillState').textContent);
+  await button.click();
+  assert.equal(f.clicks(),1);
+  const {ledger,contexts}=f.state.appOwnedEntryJournal;
+  assert.deepEqual(contexts[0],prior.contexts[0]);
+  assert.deepEqual(ledger.attempts[0],prior.ledger.attempts[0]);
+  assert.equal(OwnOrders.summarize(ledger).reservedCents,prior.ledger.attempts[0].reservedCents);
+  assert.equal(ledger.attempts[1].side,side);
+  assert.equal(ledger.attempts[1].state,'FILLED');
+});
+
+for(const [minimum,cap] of [[7,500],[8,500],[8,40]]){
+  test(`PMAI-12 Manual panel evaluates each side at minimum ${minimum} with ${cap} cents`,async()=>{
+    const f=await manualWorker(minimum,cap);
+    const panel=await manualPanel(f);
+    for(const [side,probabilityYes,score] of [['YES',.47,7],['NO',.33,7],['YES',.50,8],['NO',.30,8]]){
+      Object.assign(f.provider.lastForecast,{modelAction:side,probabilityYes});
+      await panel.refresh();
+      const key=side.toLowerCase(),reason=panel.get(key+'ActionReason').textContent;
+      assert.equal(panel.get(key+'ActionStrength').textContent,String(score));
+      assert.equal(panel.get(key+'SelectBUY').disabled,cap===40||score<minimum);
+      assert.match(reason,cap===40?/declared cap exceeded/:score<minimum?/strength below entry threshold/:/Eligible at your/);
+      assert.equal(panel.get(side==='YES'?'noSelectBUY':'yesSelectBUY').disabled,true);
+    }
+    assert.equal(f.clicks(),0);
+  });
+}
+
+for(const side of ['YES','NO'])test('PMAI-12 Manual panel checks '+side+' ticket identity and changed Review',async()=>{
+  const other=side==='YES'?'NO':'YES',key=side.toLowerCase();
+  const f=await manualWorker(7,500,{reviewChange:{side:other}});
+  Object.assign(f.provider.lastForecast,{modelAction:side,probabilityYes:side==='YES' ? .85 : .1});
+  const {get,refresh,messages}=await manualPanel(f);
+  const button=get(key+'SelectBUY');
+  assert.equal(button.disabled,false);
+  f.broker.ticket={verified:false,reason:'ticket_contract_identity'};
+  await button.click();
+  assert.match(get(key+'FillState').textContent,/stopped during ticket check.*No final click/);
+  assert.equal(messages.some(x=>x.message.event==='PREPARE'),false);
+  delete f.broker.ticket;
+  await refresh();
+  assert.equal(button.disabled,false);
+  await button.click();
+  assert.equal(messages.find(x=>x.message.event==='PREPARE').reply.order.kind,'REVIEW_READY');
+  assert.equal(messages.find(x=>x.message.event==='COMMIT').reply.order.reason,'review_changed');
+  assert.equal(f.clicks(),0);
+});
+
+for(const side of ['YES','NO'])test('PMAI-12 Manual panel refuses a late '+side+' quote with a current forecast and workflow',async()=>{
+  const f=await manualWorker();
+  Object.assign(f.provider.lastForecast,{modelAction:side,probabilityYes:side==='YES' ? .85 : .1,expiresAt:iso(T+10000)});
+  const {get,refresh,messages}=await manualPanel(f);
+  f.advance(2500);
+  await refresh();
+  const key=side.toLowerCase(),button=get(key+'SelectBUY');
+  assert.equal(button.disabled,false,get(key+'ActionReason').textContent);
+  f.advance(2500);
+  await button.click();
+  assert.match(get(key+'ActionReason').textContent,/fresh observed quote required/);
+  assert.equal(button.disabled,true);
+  assert.equal(messages.some(x=>x.message.event==='PREPARE'),false);
+  assert.equal(f.clicks(),0);
+});

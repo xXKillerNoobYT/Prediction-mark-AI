@@ -2083,7 +2083,11 @@ if (globalThis.chrome?.storage) {
     }finally{if(privateRead===read)privateRead=null;if(mutation&&privateMutation===mutation)privateMutation=null;render();}
   }
   async function selectProposal(side,action){
-    if(privateMutation||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting()||!manualWorkflowReady())return;
+    if(privateMutation||pendingJevAction||state.enabled!==true||providerStatus?.safety?.state==='paused'||sourceRecoveryWaiting())return;
+    if(!manualWorkflowReady()){
+      if(action==='BUY'&&workflowStatus.mode==='manual')renderActions(Date.now());
+      return;
+    }
     if(privateRead&&manualActionBlock(actionProposals()?.sides[side]?.find(value=>value.action===action))!==null)return;
     const mutation=beginPrivateMutation();if(!mutation)return;
     let binding=null;
