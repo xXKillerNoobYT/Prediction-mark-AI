@@ -1,8 +1,21 @@
 'use strict';
 const Feed=require('../extension/public-quote-feed.js');
 const Market=require('../extension/market.js');
+const {createHash}=require('node:crypto');
 const MAX_BYTES=262144;
 const MAX_INSTRUMENTS=8;
+// Retry timing only. Expired inputs never enter the verified evidence map.
+function ordinaryExpiredPoll(history,quote){
+  const id=quote.instrumentId,stamp=Date.parse(quote.updatedAt),prior=history.get(id);
+  if(prior?stamp<prior.stamp:history.size>=MAX_INSTRUMENTS)return false;
+  const digest=createHash('sha256').update(JSON.stringify(quote)).digest('hex');
+  if(prior&&stamp===prior.stamp&&digest!==prior.digest){
+    prior.digest=null; // Neither version can restore ordinary pacing at this timestamp.
+    return false;
+  }
+  history.set(id,{stamp,digest});
+  return true;
+}
 const TRANSIENT=new Set(['request_timeout','network_unavailable','http_unavailable','rate_limited']);
 const REASONS=new Set(['response_invalid','identity_invalid','network_identity_unverified','quote_identity_or_state','quote_stale','book_incomplete',
   'source_regressed','conflicting_quote','body_too_large','body_unavailable','body_invalid',...TRANSIENT]);
@@ -160,6 +173,7 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
         timer=setTimeout(()=>{live=false;activeController?.abort();reject(Error('request_timeout'));},timeoutMs);
       })]);
       assertOverall();
+      current.expiredPolls.delete(records[1].value.instrumentId);
       current.records=records;current.lastQuote=records[1];current.failures=0;current.reason=null;current.nextAt=now()+1000;
     }catch(error){
       const reason=hardFailure||(unverifiedState()?'quote_identity_or_state':rateLimited?'rate_limited':error?.message);
@@ -168,7 +182,8 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
       if(current.records&&result(current).status!=='fresh')current.records=null;
       const expiredOnly=reason==='quote_stale'&&expiredQuote&&currentBinding&&!rateLimited&&!quoteStateChanged
         &&expiredQuote.instrumentId===currentBinding.contract.id&&expiredQuote.symbol===currentBinding.contract.symbol
-        &&Feed.networkBookStateAllowed(currentBinding.event,currentBinding.contract,expiredQuote.state);
+        &&Feed.networkBookStateAllowed(currentBinding.event,currentBinding.contract,expiredQuote.state)
+        &&ordinaryExpiredPoll(current.expiredPolls,expiredQuote);
       // Keep the normal one-second cadence for valid expired responses. Never
       // retry inside this read or restore the prior book for an expired source.
       current.failures=expiredOnly?0:Math.min(5,current.failures+1);
@@ -179,7 +194,7 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
   return {async read(sourceUrl){
     const request=requestFor(sourceUrl);if(!request)return unavailable('source_url_invalid');
     if(pending&&entry?.sourceUrl!==sourceUrl)return unavailable('reader_busy');
-    if(entry?.sourceUrl!==sourceUrl)entry={sourceUrl,records:null,reason:'not_read',nextAt:0,failures:0,quoteEvidence:new Map()};
+    if(entry?.sourceUrl!==sourceUrl)entry={sourceUrl,records:null,reason:'not_read',nextAt:0,failures:0,quoteEvidence:new Map(),expiredPolls:new Map()};
     const current=entry;
     if(!pending&&now()>=current.nextAt)pending=refresh(current,request).finally(()=>{pending=null;});
     if(pending)await pending;

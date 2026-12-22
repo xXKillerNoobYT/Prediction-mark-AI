@@ -111,6 +111,43 @@ test('Eastern midnight binds the published cutoff alias to its preceding quarter
   }
 });
 
+test('cold expired book polls penalize only same-instrument contradictions and regressions',async()=>{
+  for(const change of ['equal','YES','NO','regression','newer','other instrument']){
+    const f=fixture(),q=f.quote.data[0].data;
+    q.updated_at=iso(T-10000);assert.deepEqual((await f.reader.read(URL)).records,[]);
+    if(change==='YES')q.yes_ask_price=null;
+    if(change==='NO')q.no_bid_price='0.41';
+    if(change==='regression')q.updated_at=iso(T-20000);
+    if(change==='newer')q.updated_at=iso(T-9000);
+    if(change==='other instrument'){
+      q.instrument_id=f.meta.event.eventContracts[0].id='33333333-3333-4333-8333-333333333333';
+      q.no_bid_price='0.50';
+    }
+    f.setNow(T+1000);const second=await f.reader.read(URL);
+    assert.deepEqual(second.records,[]);assert.equal(f.calls.length,4);
+    const penalized=['YES','NO','regression'].includes(change);
+    f.setNow(T+2000);q.updated_at=iso(T+1900);q.no_bid_price='0.48';
+    const third=await f.reader.read(URL);assert.equal(f.calls.length,penalized?4:6,change);
+    if(penalized){assert.deepEqual(third,second);f.setNow(T+3000);}
+    const fresh=penalized?await f.reader.read(URL):third;
+    assert.equal(fresh.status,'fresh');assert.equal(fresh.records[1].value.book.NO.bid,48);
+    assert.equal(fresh.records[1].value.updatedAt,iso(T+1900));
+  }
+});
+
+test('expired instruments have a separate bounded retry history and cannot fill the verified cache',async()=>{
+  const f=fixture(),q=f.quote.data[0].data;
+  q.updated_at=iso(T-10000);
+  for(let i=0;i<9;i++){
+    f.setNow(T+i*1000);
+    q.instrument_id=f.meta.event.eventContracts[0].id=String(i+1).padStart(8,'0')+'-1111-4111-8111-111111111111';
+    assert.deepEqual((await f.reader.read(URL)).records,[]);
+  }
+  f.setNow(T+9000);assert.deepEqual((await f.reader.read(URL)).records,[]);assert.equal(f.calls.length,18);
+  q.updated_at=iso(T+9900);f.setNow(T+10000);
+  assert.equal((await f.reader.read(URL)).status,'fresh');assert.equal(f.calls.length,20);
+});
+
 test('invalid stale peers keep failure backoff and never supply prices',async()=>{
   for(const change of [f=>{f.quote.data[0].data.updated_at=iso(T+6000);},
     f=>{f.quote.data[0].data.updated_at=iso(T-101);},f=>{f.quote.data[0].data.no_bid_price='0.54';},
