@@ -43,7 +43,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
-  const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
+  const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC',active:false}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
     constructor(url,protocols){this.url=url;this.protocols=protocols;this.readyState=0;this.sent=[];sockets.push(this);}
@@ -1114,15 +1114,14 @@ test('BTC navigation during the final publication storage read rejects the alrea
   assert.equal(f.state.observation,undefined);assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
 });
 
-function stalledPrice(origin=0){
+function stalledPrice(origin=0,spotReply){
   let offset=0,cycle=0,healthy=false;
   const timers=[];
   const f=worker({deadlineTimer:(fn,ms)=>{timers.push({fn,ms});return null;},reply:(id,message)=>{
     if(id===1)return freshEvent(f.observation,message,offset);
     if(healthy)return freshSpot(message,{readAt:iso(offset)});
-    return new Promise(()=>{});
+    return spotReply?.(message,offset)??new Promise(()=>{});
   }});
-  f.tabMap.get(2).active=false;
   const at=ms=>{offset=origin+ms;f.setNow(now+offset);};
   async function tick(ms,recoverOnRetry=false){
     at(ms);f.tick(++cycle);await f.flush();
@@ -1135,6 +1134,113 @@ function stalledPrice(origin=0){
   }
   return {f,tick,recover(){healthy=true;}};
 }
+
+function missingPrice(message,offset){
+  return {...capture('spot',offset),generation:message.generation,cycleId:message.cycleId,status:'incomplete',spot:null};
+}
+
+test('alternating BTC timeouts and current missing prices recover once and wait for a fresh pair',async()=>{
+  const {f,tick,recover}=stalledPrice(0,(message,offset)=>message.cycleId%2===0?missingPrice(message,offset):null);
+  assert.equal((await tick(0)).spotAttempts,2);
+  const missing=await tick(4000);
+  assert.equal(missing.eventSource,'fresh');assert.equal(missing.spotResult,'incomplete');
+  assert.equal(missing.pairStatus,'incomplete');assert.deepEqual(f.reloads,[]);
+  assert.equal(f.state.spotRecovery.unavailableSince,now+3000);
+  await tick(6000);assert.deepEqual(f.reloads,[2]);
+  f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+  const attempts=f.requests.filter(r=>r.id===2).length;
+  recover();await tick(13999);
+  assert.equal(f.requests.filter(r=>r.id===2).length,attempts);assert.equal(f.writes.length,0);
+  await tick(14000);assert.equal(f.writes.length,1);
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  assert.equal(f.state.spotRecovery.reloads,0);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+  assert.equal(f.requests.some(r=>r.message.type==='privateTicket'),false);
+});
+
+test('current missing BTC prices after a timeout retry use normal capped backoff without accelerating',async()=>{
+  const {f,tick}=stalledPrice(0,(message,offset)=>offset===0?null:missingPrice(message,offset));
+  const first=await tick(0);
+  assert.equal(first.spotAttempts,2);assert.equal(first.spotResult,'incomplete');
+  for(const [ms,count] of [[6499,0],[6500,1],[31500,1],[36500,1],[126499,1],[126500,2],[366499,2],[366500,3],[620000,3]]){
+    assert.equal((await tick(ms)).pairStatus,'incomplete');
+    assert.deepEqual(f.reloads,Array(count).fill(2),String(ms));
+  }
+  assert.equal(f.writes.length,0);assert.equal(f.state.observation,undefined);
+});
+
+test('inactive, unbound or stale missing BTC replies cannot renew or spend a recovery attempt',async()=>{
+  for(const invalid of [{status:'inactive'},{kind:'event'},{spot:{}},{generation:'old'},{cycleId:42},{documentId:''},
+    {readAt:iso(-1)},{readAt:iso(6001)},{sourceUrl:'https://robinhood.com/crypto/ETH'}]){
+    const {f,tick}=stalledPrice(0,(message,offset)=>({...missingPrice(message,offset),...invalid}));
+    f.state.spotRecovery={unavailableSince:now-6000,reloads:0};
+    await tick(6000);
+    assert.deepEqual(f.reloads,[]);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+    assert.equal(f.writes.length,0);
+  }
+});
+
+test('a missing BTC value needs an independently fresh event and a hidden idle tab',async()=>{
+  for(const reason of ['missing event','stale event','active','frozen event','loading','pending event','unknown visibility']){
+    const {f,tick}=stalledPrice(0,missingPrice);
+    await tick(0);
+    const send=f.chrome.tabs.sendMessage;
+    f.chrome.tabs.sendMessage=async(id,message)=>{
+      const reply=await send(id,message);
+      if(id===1&&message.type==='capturePair'){
+        if(reason==='missing event')return incompleteEvent(message);
+        if(reason==='stale event')reply.observation.sourceHealth.lastSourceUpdateAt=iso(0);
+      }
+      return reply;
+    };
+    if(reason==='active')f.tabMap.get(2).active=true;
+    if(reason==='unknown visibility')delete f.tabMap.get(2).active;
+    if(reason==='frozen event')f.tabMap.get(1).frozen=true;
+    if(reason==='loading')f.tabMap.get(2).status='loading';
+    if(reason==='pending event')f.tabMap.get(1).pendingUrl='https://robinhood.com/events/other';
+    await tick(5000);
+    assert.deepEqual(f.reloads,[],reason);assert.equal(f.writes.length,0);
+    if(reason==='missing event'||reason==='stale event')assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+  }
+});
+
+test('the first missing BTC wait starts over on command, event or document changes',async()=>{
+  const prior=stalledPrice(0,missingPrice);
+  prior.f.state.spotRecovery={unavailableSince:now-60000,reloads:0};
+  await prior.tick(0);assert.deepEqual(prior.f.reloads,[],'no short wait inherited from an unrelated transport failure');
+  assert.equal(prior.f.state.spotRecovery.unavailableSince,now);
+  for(const change of [f=>f.state.collectorCommandId++,f=>{f.observation.roundKey='next-round';},
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.chrome.tabs.onUpdated.fire(2,{status:'loading'})]){
+    const {f,tick}=stalledPrice(0,missingPrice);
+    await tick(0);change(f);await tick(5000);
+    assert.deepEqual(f.reloads,[],String(change));assert.equal(f.state.spotRecovery.unavailableSince,now+5000);
+    await tick(10000);assert.deepEqual(f.reloads,[2]);assert.equal(f.writes.length,0);
+  }
+});
+
+test('Stop, expiry, activation and conflicting navigation fence the first missing BTC reload',async()=>{
+  for(const change of [f=>{f.state.enabled=false;},f=>{f.state.collectorCommandId++;},f=>f.setNow(now+9500),
+    f=>f.chrome.tabs.onActivated.fire({tabId:2}),f=>{f.tabMap.get(2).active=true;},f=>{f.state.spotTabId=9;},
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.chrome.tabs.onReplaced.fire(3,2),f=>f.socket.close()]){
+    const {f,tick}=stalledPrice(0,missingPrice);
+    await tick(0);
+    const save=f.chrome.storage.local.set;let guarded=false;
+    f.chrome.storage.local.set=async patch=>{
+      await save(patch);
+      if(patch.spotRecovery?.reloads===1){guarded=true;change(f);}
+    };
+    await tick(5000);
+    assert.equal(guarded,true);assert.deepEqual(f.reloads,[],String(change));assert.equal(f.writes.length,0);
+  }
+});
+
+test('a stale captured price cannot replenish a spent BTC recovery budget',async()=>{
+  const {f,tick,recover}=stalledPrice(0,(message,offset)=>freshSpot(message,{readAt:iso(offset),
+    spot:{sourceStatus:'stale',lastSourceUpdateAt:iso(0)}}));
+  f.state.spotRecovery={unavailableSince:now,reloads:3,lastReloadAt:now,settlingSpotTabId:2};
+  await tick(6000);assert.equal(f.state.spotRecovery.reloads,3);
+  recover();await tick(7000);assert.equal(f.state.spotRecovery.reloads,0);
+  assert.deepEqual(f.reloads,[]);
+});
 
 test('persistent isolated BTC timeouts recover on the second hidden reload inside the rollover window',async()=>{
   const {f,tick,recover}=stalledPrice();
