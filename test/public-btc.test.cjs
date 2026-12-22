@@ -55,6 +55,24 @@ test('wrong identity, invalid price, future and stale timestamps fail closed',as
   }
 });
 
+test('BTC stale heartbeat does not prolong an outage once the genuine source advances',async()=>{
+  let now=T,updated=T-500,calls=0;
+  const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{
+    calls++;return response(body({updated_at:new Date(updated).toISOString()}));
+  }});
+  const initial=await reader.read();
+  for(let i=0;i<7;i++){
+    now=T+4500+i*1000;
+    assert.deepEqual(await reader.read(),{status:'unavailable',reason:'source_stale',spot:null});
+    now+=999;await reader.read();assert.equal(calls,i+2);
+  }
+  now++;updated=now-100;
+  const fresh=await reader.read();assert.equal(fresh.status,'fresh');assert.equal(calls,9);
+  assert.equal(fresh.spot.lastSourceUpdateAt,new Date(updated).toISOString());
+  assert.equal(initial.spot.lastSourceUpdateAt,new Date(T-500).toISOString());
+  now+=1000;updated=now+100;await reader.read();now+=1000;await reader.read();assert.equal(calls,10);
+});
+
 test('failed BTC requests back off and strip raw error text',async()=>{
   let now=T,calls=0;const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{calls++;throw Error('private failure text');}});
   const first=await reader.read();assert.equal(first.reason,'request_failed');

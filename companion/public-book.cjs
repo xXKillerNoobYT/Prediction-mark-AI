@@ -38,7 +38,7 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
   async function refresh(current,request){
     const startedAt=now(),deadlineAt=startedAt+timeoutMs,priorRecords=current.records,prior=current.lastQuote;
     let timer,live=true,activeController=null,hardFailure=null,identityChanged=false,rateLimited=false,retryAfterAt=0;
-    let currentBinding=null,quoteStateChanged=false,priorBookContradicted=false;const inactiveIds=new Set();
+    let currentBinding=null,quoteStateChanged=false,priorBookContradicted=false,expiredQuote=null;const inactiveIds=new Set();
     const unverifiedState=()=>currentBinding?inactiveIds.has(currentBinding.contract.id)
       &&!Feed.networkBookStateAllowed(currentBinding.event,currentBinding.contract,'inactive'):inactiveIds.size>0;
     function assertOverall(){
@@ -65,8 +65,15 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
         inactiveIds.add(quote.instrumentId);
         if(currentBinding&&unverifiedState())throw Error('quote_identity_or_state');
       }
-      if(!(stamp<=received&&received<=at&&at-stamp<5000&&at-received<5000))throw Error('quote_stale');
       const seen=current.quoteEvidence.get(quote.instrumentId),previous=seen&&Date.parse(seen.record.value.updatedAt);
+      if(!(stamp<=received&&received<=at&&at-stamp<5000&&at-received<5000)){
+        // A valid but old source heartbeat is never a usable quote. Distinguish
+        // it from clock errors, regressions and contradictory evidence for pacing.
+        if(stamp<=received&&received<=at&&at-received<5000&&at-stamp>=5000
+          &&(!seen||stamp>previous||stamp===previous&&!seen.conflicted&&JSON.stringify(quote)===JSON.stringify(seen.record.value)))
+          expiredQuote=quote;
+        throw Error('quote_stale');
+      }
       if(seen){
         if(quote.symbol!==seen.record.value.symbol)throw Error('quote_identity_or_state');
         if(stamp<previous)throw Error('source_regressed');
@@ -159,7 +166,12 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
       current.reason=REASONS.has(reason)?reason:'request_failed';
       current.records=TRANSIENT.has(reason)&&!identityChanged&&!quoteStateChanged&&!priorBookContradicted?priorRecords:null;
       if(current.records&&result(current).status!=='fresh')current.records=null;
-      current.failures=Math.min(5,current.failures+1);
+      const expiredOnly=reason==='quote_stale'&&expiredQuote&&currentBinding&&!rateLimited&&!quoteStateChanged
+        &&expiredQuote.instrumentId===currentBinding.contract.id&&expiredQuote.symbol===currentBinding.contract.symbol
+        &&Feed.networkBookStateAllowed(currentBinding.event,currentBinding.contract,expiredQuote.state);
+      // Keep the normal one-second cadence for valid expired responses. Never
+      // retry inside this read or restore the prior book for an expired source.
+      current.failures=expiredOnly?0:Math.min(5,current.failures+1);
       const delay=current.records&&reason!=='rate_limited'?1000:Math.min(30000,1000*2**current.failures);
       current.nextAt=Math.max(now()+delay,retryAfterAt);
     }finally{live=false;clearTimeout(timer);activeController?.abort();}

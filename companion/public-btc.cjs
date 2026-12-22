@@ -35,7 +35,7 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
   }
   async function refresh(){
     const started=now(),deadline=started+2000,controller=new AbortController();
-    let live=true,timer,activeReader=null,responseBody=null;
+    let live=true,timer,activeReader=null,responseBody=null,expiredOnly=false;
     const assertLive=()=>{if(!live||now()<started||now()>=deadline)throw Error('request_timeout');};
     const work=(async()=>{
       assertLive();
@@ -50,8 +50,13 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
       if(body?.results?.length!==1||quote?.id!==PAIR_ID||quote.symbol!=='BTCUSD'
         ||typeof quote.mark_price!=='string'||!/^\d{1,10}(?:\.\d{1,18})?$/.test(quote.mark_price))throw Error('identity_invalid');
       const price=Number(quote.mark_price),updated=Date.parse(quote.updated_at),received=now();
-      if(!Number.isFinite(price)||price<=0||price>1e9||!Number.isFinite(updated)
-        ||updated>received||received-updated>=5000)throw Error('source_stale');
+      if(!Number.isFinite(price)||price<=0||price>1e9||!Number.isFinite(updated)||updated>received)throw Error('source_stale');
+      if(received-updated>=5000){
+        // Keep polling a valid expired source at the normal cadence. Never
+        // renew its timestamps or treat a regressing source as a heartbeat.
+        expiredOnly=!cached||updated>=Date.parse(cached.updatedAt);
+        throw Error('source_stale');
+      }
       if(cached&&updated<Date.parse(cached.updatedAt))throw Error('source_regressed');
       return {price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
         updatedAt:new Date(updated).toISOString(),receivedAt:new Date(received).toISOString()};
@@ -63,7 +68,7 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
       assertLive();cached=quote;
       failures=0;lastError=null;nextAttemptAt=now()+1000;
     }catch(error){
-      failures=Math.min(failures+1,5);nextAttemptAt=now()+Math.min(30000,1000*2**failures);
+      failures=expiredOnly?0:Math.min(failures+1,5);nextAttemptAt=now()+Math.min(30000,1000*2**failures);
       lastError=['response_invalid','identity_invalid','source_stale','source_regressed','body_too_large','body_unavailable','request_timeout'].includes(error?.message)
         ?error.message:'request_failed';
     }finally{live=false;clearTimeout(timer);controller.abort();cancelBody(activeReader||responseBody);}

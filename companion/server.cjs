@@ -156,6 +156,18 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  // Last completed reader calls only. A snapshot must not initiate a refresh
+  // or present an older result as evidence for the current tab or cycle.
+  const publicReaderDiagnostics={event:null,spot:null};
+  const readerReasons=new Set(['response_invalid','identity_invalid','network_identity_unverified','quote_identity_or_state',
+    'quote_stale','book_incomplete','source_regressed','conflicting_quote','body_too_large','body_unavailable','body_invalid',
+    'request_timeout','network_unavailable','http_unavailable','rate_limited','request_failed','source_stale',
+    'reader_busy','source_url_invalid','not_read']);
+  function readerResult(kind,result){
+    publicReaderDiagnostics[kind]={at:new Date(now()).toISOString(),status:result.status==='fresh'?'fresh':'unavailable',
+      reason:readerReasons.has(result.reason)?result.reason:result.reason==null?null:'unknown'};
+    return result;
+  }
   const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const cycles=createBtcCycles(logFile+'.btc-cycles.sqlite');
   const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader,
@@ -338,7 +350,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     }
     if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,await researchPanel());
     if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
-      try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
+      try{return reply(200,readerResult('spot',await publicBtc.read()));}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
     }
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
@@ -346,6 +358,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       const snapshotAt=now();
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, snapshotAt),
         btcCycleStats:cycles.snapshot(snapshotAt,collectorStopped),
+        publicReaderDiagnostics,
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
         manualUiDiagnostics:{version:1,views:[...manualUiViews.values()].map(value=>({...value,
@@ -421,7 +434,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if(req.url==='/public-book'){
           if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');
-          return reply(200,await publicBook.read(incoming.sourceUrl));
+          return reply(200,readerResult('event',await publicBook.read(incoming.sourceUrl)));
         }
         if(req.url==='/safety/ack'){
           if(Object.keys(incoming).sort().join(',')!=='incidentId'||typeof incoming.incidentId!=='string')throw Error('invalid acknowledgement');

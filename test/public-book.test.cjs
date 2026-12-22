@@ -64,6 +64,63 @@ test('public reader preserves an inactive quote only with exact active tradable 
   }
 });
 
+for(const closing of [false,true])test((closing?'Rothera':'Kalshi')+' stale heartbeat recovers both original sides on the next normal poll',async()=>{
+  const f=fixture(),q=f.quote.data[0].data,c=f.meta.event.eventContracts[0];
+  if(closing){
+    f.meta.event.state='ARSENAL_EVENT_STATE_ACTIVE';
+    f.meta.event.longDescription="Will BTC be at or above the $100.00 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.";
+    c.exchange='EXCHANGE_SOURCE_ROTHERA';c.tradability='EVENT_CONTRACT_TRADABILITY_TRADABLE';
+    q.symbol=c.symbol='BTC15M-26NOV141845-45';q.state='inactive';
+  }
+  const initial=await f.reader.read(URL);assert.equal(initial.status,'fresh');
+  for(let i=0;i<7;i++){
+    const at=T+4900+i*1000;f.setNow(at);
+    assert.deepEqual(await f.reader.read(URL),{status:'unavailable',reason:'quote_stale',records:[]});
+    f.setNow(at+999);await f.reader.read(URL);
+    assert.equal(f.calls.length,4+i*2);
+  }
+  f.setNow(T+11900);q.updated_at=iso(T+11800);q.no_bid_price='0.47';q.yes_ask_price=null;
+  const [first,peer]=await Promise.all([f.reader.read(URL),f.reader.read(URL)]);
+  assert.equal(first.status,'fresh');assert.deepEqual(peer,first);assert.equal(f.calls.length,18);
+  assert.deepEqual(first.records[1].value.book,{YES:{bid:42,ask:null},NO:{bid:47,ask:60}});
+  assert.equal(first.records[1].value.state,q.state);assert.equal(first.records[1].value.updatedAt,q.updated_at);
+  assert.equal(initial.records[1].value.updatedAt,iso(T-100));
+  f.setNow(T+12900);q.updated_at=iso(T+12800);q.yes_ask_price='0.44';q.no_bid_price=null;
+  assert.deepEqual((await f.reader.read(URL)).records[1].value.book,{YES:{bid:42,ask:44},NO:{bid:null,ask:60}});
+});
+
+test('Eastern midnight binds the published cutoff alias to its preceding quarter, never the prior day',async()=>{
+  const slug=day=>'btc-15-min-11-45-pm-12-00-am-est-dec-'+day+'-2026';
+  const start=Date.parse('2026-12-22T04:45:00Z'),at=start+60000;
+  for(const change of ['none','priorAlias','priorWindow','priorSymbol','wrongOpen','expired']){
+    const day=change==='priorWindow'?21:22,alias=slug(day),f=fixture(),event=f.meta.event,c=event.eventContracts[0];
+    f.setNow(change==='expired'?start+900000:at);
+    event.name='BTC 15 min · 11:45–12:00 AM EST';event.urlSlugs=[alias];event.state='ARSENAL_EVENT_STATE_ACTIVE';
+    event.longDescription="Will BTC be at or above the $100.00 target price at the end of the 15-minute window (11:45 PM - 12:00 AM EST)? The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 12:00 AM EST on "
+      +(day===22?'Tuesday, December 22':'Monday, December 21')+', 2026.';
+    c.openDate=iso(start-(day===21||change==='wrongOpen'?86400000:0));
+    c.exchange='EXCHANGE_SOURCE_ROTHERA';c.tradability='EVENT_CONTRACT_TRADABILITY_TRADABLE';
+    c.symbol='BTC15M-26DEC'+(change==='priorSymbol'?21:day)+'0000-00';
+    Object.assign(f.quote.data[0].data,{symbol:c.symbol,state:'inactive',updated_at:iso(at-100)});
+    const result=await f.reader.read('https://robinhood.com/events/'+(change==='priorAlias'?slug(21):alias));
+    assert.equal(result.status,change==='none'?'fresh':'unavailable',change);
+    if(change==='none'){
+      assert.equal(result.records[1].value.symbol,'BTC15M-26DEC220000-00');
+      assert.equal(result.records[1].value.updatedAt,iso(at-100));
+    }else assert.deepEqual(result.records,[]);
+  }
+});
+
+test('invalid stale peers keep failure backoff and never supply prices',async()=>{
+  for(const change of [f=>{f.quote.data[0].data.updated_at=iso(T+6000);},
+    f=>{f.quote.data[0].data.updated_at=iso(T-101);},f=>{f.quote.data[0].data.no_bid_price='0.54';},
+    f=>{f.quote.data[0].data.state='inactive';},f=>{f.meta.event.state='ARSENAL_EVENT_STATE_INACTIVE';}]){
+    const f=fixture();await f.reader.read(URL);change(f);f.setNow(T+4900);
+    assert.equal((await f.reader.read(URL)).status,'unavailable');
+    f.setNow(T+5900);assert.equal((await f.reader.read(URL)).status,'unavailable');assert.equal(f.calls.length,4);
+  }
+});
+
 test('a newer quote state cannot fall back to the prior state when retry metadata hangs',async()=>{
   for(const [before,after] of [['active','inactive'],['inactive','active']]){
     let at=T,warm=false,metadataCalls=0,bookCalls=0,lateMetadata;
@@ -236,6 +293,28 @@ test('public book rejects redirects, non-JSON and oversized bodies without arbit
     const f=fixture({fetchImpl:async()=>response});assert.equal((await f.reader.read(URL)).status,'unavailable');
   }
 });
+test('reader outcomes expose only completed status, time and bounded reason without triggering refresh',async t=>{
+  const folder=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-reader-summary-')),origin='chrome-extension://'+'a'.repeat(32);
+  let calls=0;
+  const server=createServer({extensionId:'a'.repeat(32),logFile:path.join(folder,'records.jsonl'),now:()=>T,
+    fetchImpl:async()=>{throw Error('Model calls are forbidden');},publicFetchImpl:async url=>{
+      calls++;
+      if(url.includes('/prediction-markets/'))return json(metadata());
+      if(url.includes('/marketdata/event/'))return json(book(T-5000));
+      throw Error('synthetic-private-canary');
+    }});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(async()=>{await new Promise(resolve=>server.close(resolve));assert.equal(path.dirname(fs.realpathSync(folder)),fs.realpathSync(os.tmpdir()));fs.rmSync(folder,{recursive:true,force:true});});
+  const base='http://127.0.0.1:'+server.address().port,headers={Origin:origin,'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'};
+  const summary=async()=>(await (await fetch(base+'/snapshot',{headers})).json()).publicReaderDiagnostics;
+  assert.deepEqual(await summary(),{event:null,spot:null});assert.equal(calls,0);
+  await fetch(base+'/public-book',{method:'POST',headers,body:JSON.stringify({sourceUrl:URL})});
+  await fetch(base+'/public-btc',{headers});
+  assert.deepEqual(await summary(),{event:{at:iso(T),status:'unavailable',reason:'quote_stale'},
+    spot:{at:iso(T),status:'unavailable',reason:'request_failed'}});
+  assert.equal(calls,3);
+});
+
 test('public book HTTP route enforces origin/header/body scope and never calls a model',async t=>{
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-public-book-')),origin='chrome-extension://'+'a'.repeat(32);let calls=0;
   const server=createServer({extensionId:'a'.repeat(32),logFile:path.join(folder,'records.jsonl'),now:()=>T,
