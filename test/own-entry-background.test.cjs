@@ -873,6 +873,84 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
+test('Manual refusal carries only a verified reason and a real Stop wins while the earlier-order check is outstanding',async()=>{
+  const saved=await pastUnknown(T);
+  saved.initialState.appOwnedEntryJournal.ledger.attempts[0].state='DISPATCHED';
+  for(const refusal of ['promotion_scope_market','PRIVATE_CANARY','Stop']){
+    const f=fixture({...structuredClone(saved),realWorkflow:true,feed:true,offset:900000});
+    stoppedPriorRun(f);await f.capture();
+    const send=f.context.fetch;
+    let posts=0;
+    f.context.fetch=async(url,options)=>{
+      if(!url.endsWith('/safety/prior-order-start'))return send(url,options);
+      posts++;
+      if(refusal==='Stop')await f.call({type:'WORKFLOW_STOP'});
+      return new Response(JSON.stringify({entryRefusal:refusal}),{status:409});
+    };
+    const result=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
+    const panel=await f.call({type:'WORKFLOW_STATUS'});
+    if(refusal==='Stop'){
+      assert.equal(posts,1);assert.equal(panel.reason,'user_stopped');assert.equal(panel.diagnostic.operation,'stop');
+      assert.equal(result.reason,'user_stopped');assert.equal(result.setupStatus,undefined);
+    }else{
+      const reason=refusal==='PRIVATE_CANARY'?'prior_order_proof_refused':refusal;
+      assert.equal(posts,2);assert.equal(panel.entryDiagnosticReason,reason);
+      assert.equal(result.setupStatus.entryDiagnosticReason,reason);
+      assert.equal(vm.runInContext('observerWorkflowStatus().entry.reason',f.context),reason);
+      assert.doesNotMatch(JSON.stringify([result,panel]),/PRIVATE_CANARY/);
+    }
+    assert.equal(f.provider.safety.incidentId,'held-original');assert.equal(f.provider.running,false);
+    assert.deepEqual(f.state.appOwnedEntryJournal,saved.initialState.appOwnedEntryJournal);assert.equal(f.clicks(),0);
+  }
+});
+test('Manual refusal keeps three selected cycles apart from a previous Stop until an explicit recheck or Stop',async()=>{
+  const saved=await pastUnknown(T);
+  saved.initialState.appOwnedEntryJournal.ledger.attempts[0].state='DISPATCHED';
+  const original=structuredClone(saved.initialState.appOwnedEntryJournal);
+  const start={type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true};
+  for(const previousStop of [false,true]){
+    const f=fixture({...structuredClone(saved),realWorkflow:true,feed:true,offset:900000,priorAckFailures:2});
+    stoppedPriorRun(f);await f.capture();
+    if(previousStop)assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+    const controls=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action);
+    const refusals=()=>f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length;
+    const refused=await f.call(start);
+    assert.equal(refused.status,'app_entry_blocked');assert.equal(refused.reason,'execution_uncertain');
+    const panel=await f.call({type:'WORKFLOW_STATUS'});
+    const heartbeat=require('../companion/observer-transport.cjs').workflowHealth(vm.runInContext('observerWorkflowStatus()',f.context));
+    for(const status of [panel,heartbeat,refused.setupStatus]){
+      assert.equal(status.reason,'execution_uncertain');
+      assert.equal(status.state,'stopped');assert.equal(status.mode,'manual');assert.equal(status.cycleLimit,3);
+      assert.equal(status.remainingCycles,3);assert.equal(status.deadline,null);assert.equal(status.diagnostic,undefined);
+      assert.equal(status.stopPending,false);assert.equal(status.recoveryPending,false);
+    }
+    assert.equal(panel.entryDiagnosticReason,'prior_order_proof_refused');
+    assert.equal(heartbeat.entry.reason,'prior_order_proof_refused');
+    assert.equal(panel.automatic.state,'disarmed');
+    assert.equal(refusals(),2);assert.deepEqual(controls(),previousStop?['stop']:[]);
+    assert.equal(f.provider.safety.incidentId,'held-original');
+    assert.deepEqual(f.state.appOwnedEntryJournal,original);
+    await f.capture();
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'execution_uncertain');
+    assert.equal(refusals(),2);
+    if(previousStop){
+      const stopped=await f.call({type:'WORKFLOW_STOP'});
+      assert.equal(stopped.reason,'user_stopped');assert.equal(stopped.diagnostic.sequence,2);
+      assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+      assert.equal(vm.runInContext('observerWorkflowStatus().reason',f.context),'user_stopped');
+      assert.deepEqual(controls(),['stop','stop']);
+    }else{
+      const retry=await f.call(start);
+      assert.equal(retry.state,'running');assert.equal(retry.mode,'manual');assert.equal(retry.remainingCycles,3);
+      assert.equal(retry.deadline,iso(Date.parse(f.state.observation.window.start)+3*900000));
+      assert.equal(refusals(),3);assert.deepEqual(controls(),['start']);
+      assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,null);
+    }
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original.ledger.attempts);
+    assert.deepEqual(f.state.appOwnedEntryJournal.contexts,original.contexts);
+    assert.equal(f.clicks(),0);
+  }
+});
 for(const mode of ['manual','auto'])test('PARITY '+mode+' Stop acknowledges only the verified historical review and keeps its reservation',async()=>{
   const saved=await pastUnknown(T,'YES'),original=structuredClone(saved.initialState.appOwnedEntryJournal);
   const start={type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true};

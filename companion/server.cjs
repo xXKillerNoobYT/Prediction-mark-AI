@@ -5,7 +5,7 @@ const cliStartupTiming=require.main===module?createStartupTiming():null;
 cliStartupTiming?.mark('dependencies','begin','pending');
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic} = require('../extension/public-records.js');
+const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizePromotionRefusal} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
@@ -451,7 +451,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if(req.url==='/safety/prior-order-start'){
           const stopped=provider.status();
           if(stopped.running!==false||stopped.requestInFlight!==false||stopped.analysisResumePending!==false||stopped.forecastRefreshPending!==false)return reply(409,safetyStatus());
-          if(!scopePriorOrderStart(incoming))return reply(409,safetyStatus());
+          let entryRefusal='promotion_scope_refused';
+          if(!scopePriorOrderStart(incoming,reason=>{entryRefusal=sanitizePromotionRefusal(reason)??'promotion_scope_refused';}))
+            return reply(409,{...safetyStatus(),entryRefusal});
           const scoped=safetyStatus();
           return reply(scoped.ready===true&&scoped.state==='healthy'&&scoped.incidentId===null&&scoped.observerGeneration===incoming.observerGeneration?200:409,scoped);
         }

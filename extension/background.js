@@ -96,6 +96,7 @@ let privateRelaySequence=0;
 const privateRounds=new Map();
 let ownEpoch=0;
 let pendingWorkflowStart=null;
+let refusedManualSetup=null;
 let workingBudgetSavePending=false,automaticArmPending=0;
 let entryEvidenceRun=null;
 let manualContinuationRun=null;
@@ -168,6 +169,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
   }}});
 function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
+  refusedManualSetup=null;
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   const heldRun=manualContinuationRun||autoContinuationRun||autoSession?.ownedRolloverHold?.()?.runId;
   manualContinuationRun=null;autoContinuationRun=null;
@@ -294,7 +296,9 @@ async function authorizePriorMarketStart(attempt,book,current){
     &&!['armed','submitting'].includes(autoSession?.status().state);
   if(!attempt.message.requireStopped||!quiet())return null;
   const unresolved=book.reason==='own_submission_unresolved',mode=attempt.message.mode;
+  attempt.entryDiagnosticReason=null;
   const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+  if(!proof)attempt.entryDiagnosticReason='current_market_unverified';
   if(!proof||!quiet())return null;
   const scoped=await ownExecution.readBook(proof.binding,{...proof,mode});
   if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
@@ -306,14 +310,20 @@ async function authorizePriorMarketStart(attempt,book,current){
   const recovered=manualPublicFeedResume?.market;
   if(recovered&&(recovered.roundKey!==proof.binding.roundKey||!samePublicContract(recovered,proof.identity)))return null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
-    if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId
-      ||!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true)return null;
+    if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId)return null;
+    if(!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true){
+      attempt.entryDiagnosticReason='promotion_scope_history';
+      return null;
+    }
     const captured=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
     const checked=await ownExecution.readBook(captured.binding,{...captured,mode}),audit=currentEntryAudit(captured,checked);
     if(!quiet()||!audit||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
-    const authorized=await workflowPost('/safety/prior-order-start',priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart));
+    attempt.entryDiagnosticReason='prior_order_proof_refused';
+    const authorized=await workflowPost('/safety/prior-order-start',
+      priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart),
+      mode==='manual'?reason=>{attempt.entryDiagnosticReason=reason;}:null);
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
   }else if(!unresolved&&!scoped.historicalAccounting)return null;
@@ -343,13 +353,22 @@ function pendingSetupStatus(status){
   return {state:'starting',mode,cycleLimit,remainingCycles:cycleLimit||null,deadline:null,reason:null,
     stopPending:false,recoveryPending:false};
 }
+function canShowRefusal(status){
+  return status.state==='stopped'&&!status.stopPending&&!status.recoveryPending;
+}
+function refusedSetupStatus(status){
+  if(!refusedManualSetup||!canShowRefusal(status))return null;
+  const {summary,limits}=refusedManualSetup;
+  const {diagnostic,...session}=status;
+  return {...session,...summary,setupBlocked:true,startBlocker:null,entryDiagnosticReason:summary.entry?.reason,limits};
+}
 async function panelWorkflowStatus(){
   const status=await workflow.refresh(),setup=pendingSetupStatus(status);
-  return setup?{...status,...setup,setupPending:true,startBlocker:null,limits:pendingWorkflowStart.message.limits}:status;
+  return setup?{...status,...setup,setupPending:true,startBlocker:null,limits:pendingWorkflowStart.message.limits}:refusedSetupStatus(status)??status;
 }
 function observerWorkflowStatus(){
   const status=workflow.publicStatus();
-  return pendingSetupStatus(status)??status;
+  return pendingSetupStatus(status)??(refusedManualSetup&&canShowRefusal(status)?refusedManualSetup.summary:status);
 }
 function startPanelWorkflow(message){
   const initial=workflow.status();
@@ -369,6 +388,7 @@ function startPanelWorkflow(message){
   const confirmOriginal=initial.stopPending&&message.requireStopped===true?workflow.pendingStopForStart():null;
   const attempt={message,confirmingStop:!!confirmOriginal,stopped:false,provisionalRunId:null};
   const valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
+  refusedManualSetup=null;
   pendingWorkflowStart=attempt;
   const start=async()=>{
     const observer=await startObserver(valid);
@@ -414,7 +434,20 @@ function startPanelWorkflow(message){
     }
     return valid()?{...result,observations:'active'}:workflow.status();
   };
-  attempt.task=start().finally(()=>{
+  attempt.task=start().then(result=>{
+    if(!valid()||message.mode!=='manual'||message.requireStopped!==true)return result;
+    const execution=result.status==='app_entry_blocked'&&result.reason==='execution_uncertain';
+    if(!execution&&result.status!=='observations_not_ready')return result;
+    const status=workflow.status();
+    if(!canShowRefusal(status))return result;
+    // Setup precedes workflow.start. Keep this refusal out of the session that owns Stop and its proof.
+    const {cycleLimit,limits}=message;
+    const summary={state:'stopped',mode:'manual',reason:execution?'execution_uncertain':'startup_data_unavailable',
+      cycleLimit,remainingCycles:cycleLimit||null,deadline:null,stopPending:false,recoveryPending:false};
+    if(execution)summary.entry={phase:'held',reason:attempt.entryDiagnosticReason??'own_submission_unresolved'};
+    refusedManualSetup={summary,limits};
+    return {...result,setupStatus:refusedSetupStatus(status)};
+  }).finally(()=>{
     // Queue retirement behind the original journal write and before a subsequent Start can enroll.
     if(attempt.provisionalRunId&&entryEvidenceRun?.runId===attempt.provisionalRunId)entryEvidenceRun=null;
     if(attempt.provisionalRunId)void ownExecution.discardProvisionalRun(attempt.provisionalRunId).catch(()=>{});
@@ -868,10 +901,17 @@ function workflowError(error){
     :['AbortError','TimeoutError'].includes(error?.name)?'timeout':error?.name==='SyntaxError'?'malformed_reply':'unavailable';
   return Object.assign(Error('workflow_unavailable'),{workflowCode:code,...(error?.httpStatus===409?{httpStatus:409}:{})});
 }
-async function workflowPost(path,value){
+async function workflowPost(path,value,reportRefusal){
   try{const response=await fetch('http://127.0.0.1:8765'+path,{method:'POST',headers:{'Content-Type':'application/json','X-Market-Observer':'1'},
     credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2500),body:JSON.stringify(value)});
-    if(!response.ok)throw Object.assign(Error('workflow_unavailable'),{workflowCode:'http_error',httpStatus:response.status});return await response.json();
+    if(!response.ok){
+      if(response.status===409&&reportRefusal){
+        const reason=PublicRecords.sanitizePromotionRefusal((await response.json().catch(()=>null))?.entryRefusal);
+        if(reason)reportRefusal(reason);
+      }
+      throw Object.assign(Error('workflow_unavailable'),{workflowCode:'http_error',httpStatus:response.status});
+    }
+    return await response.json();
   }catch(error){throw workflowError(error);}
 }
 async function workflowProvider(){

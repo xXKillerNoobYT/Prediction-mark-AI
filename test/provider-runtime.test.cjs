@@ -40,6 +40,15 @@ test('prior-order Start checks all four provider flags and returns only the curr
       flags[name]=value;assert.equal((await post()).code,409);flags[name]=false;
     }
     assert.equal(scopeCalls,0);
+    const authorize=supervisor.scopePriorOrderStart;
+    for(const reason of ['promotion_scope_market','promotion_scope_history','PRIVATE_CANARY']){
+      supervisor.scopePriorOrderStart=(_proof,_observation,_accepted,refuse)=>{refuse?.(reason);return false;};
+      const denied=await post();
+      assert.equal(denied.code,409);
+      assert.deepEqual(denied.body,{state:'paused',ready:false,incidentId:'old',observerGeneration:generation,
+        entryRefusal:reason==='PRIVATE_CANARY'?'promotion_scope_refused':reason});
+    }
+    supervisor.scopePriorOrderStart=authorize;
     reportedGeneration='replacement';assert.equal((await post()).code,409);
     admitted=false;reportedGeneration=generation;const result=await post();
     assert.equal(result.code,200);assert.deepEqual(result.body,{state:'healthy',ready:true,incidentId:null,observerGeneration:generation});

@@ -1744,7 +1744,13 @@ for(const mode of ['manual','auto']){
     assert.equal(result.reason,'observer_pair_unavailable');
     assert.ok(elapsed()>=60000&&elapsed()<61000);
     pair();await relayFlush();
-    assert.equal((await r.invoke({type:'WORKFLOW_STATUS'})).state,'stopped');
+    const status=await r.invoke({type:'WORKFLOW_STATUS'});
+    assert.equal(status.state,'stopped');
+    if(mode==='manual'){
+      assert.equal(status.reason,'startup_data_unavailable');
+      assert.equal(status.cycleLimit,3);assert.equal(status.remainingCycles,3);assert.equal(status.deadline,null);
+      assert.equal(status.diagnostic,undefined);
+    }
     assert.equal(r.writes.some(w=>w.body.action==='start'),false);
     assert.equal(r.events.length,0);
   });

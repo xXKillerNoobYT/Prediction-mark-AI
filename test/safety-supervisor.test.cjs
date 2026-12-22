@@ -116,6 +116,25 @@ test('prior-order Start rejects ambiguous, current, malformed or missing evidenc
   const f=priorOrderFixture();assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,false),false);
 });
 
+test('the closing BRTI target family retains the earlier execution hold even when ratings are ready',()=>{
+  const {supervisor,current,proof}=priorOrderFixture({restore:true});
+  const o=current.observation,symbol='BTC15M-26DEC311915-15';
+  const about=`Will BTC be at or above the $${o.terms.threshold} target price at the end of the 15-minute window (7:00 PM - 7:15 PM EST)? `
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 7:15 PM EST on Thursday, December 31, 2026.";
+  const terms=Market.parseAbout(about,o.title,o.window);
+  const observation=Public.sanitizeObservation({...o,terms,pairs:o.pairs.map(p=>({...p,quoteEvidence:{...p.quoteEvidence,symbol}}))});
+  const snapshot=Public.snapshot(observation,current.spot,false,'recording',Date.parse(o.observedAt));
+  assert.equal(Market.settlementFamily(snapshot),'closing_brti_at_least_target');
+  const status=supervisor.observe({...current,observation,snapshot});
+  assert.equal(status.ratingsOnlyReady,true);assert.equal(status.resumeAvailable,false);
+  const incident=supervisor.incidents()[0],codes=[];
+  const attempt={...proof,symbol,contractFingerprint:Public.contractFingerprint(observation)};
+  assert.equal(supervisor.scopePriorOrderStart(attempt,observation,true,reason=>codes.push(reason)),false);
+  assert.deepEqual(codes,['promotion_scope_market']);
+  assert.deepEqual(supervisor.incidents()[0],incident);
+});
+
 test('earlier-order scope reports a typed failure without touching the durable hold',()=>{
   for(const [reason,change] of [
     ['promotion_scope_incident',f=>{f.proof.incidentId='different';}],

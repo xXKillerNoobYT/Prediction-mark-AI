@@ -4582,6 +4582,29 @@ test('VR2 startup blockers show safe concrete reasons and never promise automati
     assert.doesNotMatch(f.elements.get('workflowStatus').textContent,/PRIVATE_CANARY|resumes automatically/);
   }
 });
+test('Manual refusal replaces the previous Stop in the panel and identifies an earlier order without claiming a countdown',async()=>{
+  const setupStatus={state:'stopped',mode:'manual',cycleLimit:3,remainingCycles:3,deadline:null,reason:'execution_uncertain',
+    setupBlocked:true,entryDiagnosticReason:'prior_order_proof_refused',stopPending:false,recoveryPending:false,automatic:{state:'disarmed'}};
+  const f=await harness({panel:true,state:{enabled:true,workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}},
+    workflowStatus:{state:'stopped',mode:'manual',reason:'user_stopped',cycleLimit:5,remainingCycles:5},
+    workflowStartPreflight:{status:'app_entry_blocked',reason:'execution_uncertain',observations:'active',setupStatus}});
+  await f.click('workflowStart');
+  const status=()=>f.elements.get('workflowStatus').textContent;
+  assert.match(status(),/Manual Start blocked.*execution_uncertain/);
+  assert.match(f.elements.get('workflowControlResult').textContent,/earlier order.*different market/i);
+  f.updateWorkflow(setupStatus);f.render();await f.flush();
+  assert.match(status(),/Manual Start blocked/);
+  assert.match(f.elements.get('workflowHelp').textContent,/Do not (repeat|resubmit)/i);
+  assert.match(f.elements.get('workflowRemaining').textContent,/3 cycles selected/i);
+  f.updateWorkflow({entryDiagnosticReason:'promotion_scope_market'});f.render();await f.flush();
+  assert.match(f.elements.get('workflowHelp').textContent,/current market.*earlier.order check/i);
+  assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/different market/i);
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_STOP'),false);
+  assert.equal(f.state.workflowPreferences.cycleLimit,3);
+  await f.click('workflowStop');
+  assert.equal(status(),'stopped · user stopped');
+  assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+});
 test('typed app-entry preflight rejection gives an actionable reason without accepting Start or overwriting mode preferences',async()=>{
   for(const [code,phrase]of [['declared_pool_required','Settings'],['own_ledger_unavailable','repair'],['own_fees_unknown','fees'],['own_contract_conflict','identity'],
     ['own_opposite_positions','opposing'],['declared_cap_exceeded','working budget'],['run_cap_exceeded','spend limit'],['execution_uncertain','Reconcile'],['PRIVATE_CANARY','unknown']]){
