@@ -89,6 +89,7 @@ async function harness(options = {}) {
         if(message.type==='OWN_POOL_STATUS')return options.readBudget?options.readBudget():options.executionBook||{status:'unsupported-fixture'};
         if(message.type==='OWN_POOL_UPDATE')return options.updateBudget?.(message);
         if(message.type==='OWN_HISTORY_READ')return options.historyResult;
+        if(message.type==='PREDICT_ACTIVITY_READ'&&options.activityReadResult)return options.activityReadResult;
         if(message.type==='OWN_POOL_ENROLL')return options.enrolledBook||options.executionBook||{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'};
         if(options.workflowSession&&['WORKFLOW_START','WORKFLOW_STOP','WORKFLOW_STATUS'].includes(message.type)){
           const value=await (message.type==='WORKFLOW_START'?options.workflowSession.start(message):message.type==='WORKFLOW_STOP'
@@ -2678,6 +2679,17 @@ test('in-flight forecast does not bypass expired, changed-market or durable own-
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true,fault);await f.click('yesSelectBUY');
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,fault);
   }
+});
+test('Activity and Executions explain the different History tab requirements without starting another action',async()=>{
+  const deferred={status:'history_tab_required'};
+  const f=await harness({panel:true,historyResult:deferred,activityReadResult:deferred});
+  await f.click('readPredictActivity');await f.flush();
+  assert.match(f.elements.get('accountReadStatus').textContent,/untouched background History tab opened by Observer/i);
+  assert.match(f.elements.get('accountReadStatus').textContent,/saved history/i);
+  await f.click('checkPredictHistory');await f.flush();
+  assert.match(f.elements.get('predictHistoryStatus').textContent,/one.*History.*Predictions.*same.*window/i);
+  assert.deepEqual(f.panelMessages.filter(m=>['PREDICT_ACTIVITY_READ','OWN_HISTORY_READ','WORKFLOW_START','OBSERVER_START','AUTO_ARM'].includes(m.type)||m.event==='COMMIT').map(m=>m.type),
+    ['PREDICT_ACTIVITY_READ','OWN_HISTORY_READ']);
 });
 test('Executions separates read-only history comparisons from ledger updates',async()=>{
   for(const [corroborated,expected] of [[1,/1 expanded order matches the ticket terms.*does not prove ownership.*reserved/],

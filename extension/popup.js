@@ -2164,7 +2164,7 @@ if (globalThis.chrome?.storage) {
         inactive:'Start Observer before refreshing history.',
         ledger_unavailable:'The saved app profile could not be verified.',
         history_opening:'History is opening. Wait for it to load before refreshing.',
-        history_tab_required:'The observer needs its own History tab. Leave that tab in the background.',
+        history_tab_required:'Activity needs the untouched background History tab opened by Observer. Hiding your own tab won’t enable scanning. Saved history is unchanged.',
         submission_pending:'Receipt checks take priority. Refresh again when they finish.',
         history_save_failed:'Could not verify the saved history.',
         history_unverified:'The page changed or could not be verified. Keep the observer’s History tab in the background.'
@@ -2186,7 +2186,7 @@ if (globalThis.chrome?.storage) {
         ?result.updated>0?`Verified updates for ${result.updated} app order${result.updated===1?'':'s'}.`
           :result.corroborated>0?'No new order reference.':'No new matching broker evidence. Unverified commitments stay reserved.'
         :status==='submission_pending'?'Wait for the active submission to finish before checking history.'
-        :status==='history_tab_required'?'The observer opens Predict history when needed. If you closed it, reopen it to retry. Keep only one history tab.'
+        :status==='history_tab_required'?'Use one Account → History tab with Predictions selected in the same window as the BTC event. Expand the matching receipt, then check again. This check leaves Activity unchanged.'
         :status==='no_known_receipts'?'No app receipts are ready for a history check. Unverified commitments stay reserved.'
         :'Predict history could not be verified. Commitments are unchanged.';
       const comparison=status==='history_checked'&&Number.isSafeInteger(result.corroborated)
