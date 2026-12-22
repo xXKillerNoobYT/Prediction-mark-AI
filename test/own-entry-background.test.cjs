@@ -945,6 +945,60 @@ for(const state of ['DISPATCHED','UNKNOWN','ready'])test('target Manual 3 withou
   }),
     [{action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'held-original',observerGeneration:'fixture'},{action:'stop'}]);
 });
+function reserveEntireCap(f){
+  const ledger=f.state.appOwnedEntryJournal.ledger;
+  ledger.declaredCapCents=ledger.attempts[0].reservedCents;
+  assert.ok(ledger.declaredCapCents>0);
+}
+for(const state of ['DISPATCHED','UNKNOWN'])test('target Manual ratings preserve the fully reserved cap / '+state,async()=>{
+  const f=await targetWorker(state);
+  reserveEntireCap(f);
+  const original=structuredClone(f.state.appOwnedEntryJournal);
+  const result=await f.call(targetRequest);
+  assert.equal(result.state,'running',JSON.stringify(result));assert.equal(result.purpose,'ratings_only');
+  assert.equal(result.remainingCycles,3);assert.equal(result.automatic.state,'disarmed');
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).purpose,'ratings_only');
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  for(const event of ['PREPARE','COMMIT'])
+    assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  assert.equal(f.provider.running,false);assert.equal(f.provider.safety.incidentId,'held-original');
+  assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['start','stop']);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.writes.length,0);assert.equal(f.clicks(),0);
+});
+test('fully reserved cap never permits Auto dispatch, legacy prior-order clearance or ratings promotion',async()=>{
+  for(const [state,mode,feed] of [['DISPATCHED','auto','target'],['DISPATCHED','manual',true],['UNKNOWN','manual',true],['UNKNOWN','auto',true]]){
+    const f=await targetWorker(state,{feed});
+    reserveEntireCap(f);
+    const started=await f.call({...targetRequest,mode});
+    if(state==='DISPATCHED')assert.equal(started.reason,'execution_uncertain');
+    else assert.equal(started.purpose,'ratings_only');
+    const status=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(status.automatic.state,'disarmed');
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')||
+      r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='promote_ratings_entry'),false);
+    assert.equal(f.clicks(),0);
+  }
+});
+test('target Manual refuses invalid budgets even under a verified prior hold',async()=>{
+  for(const invalid of [{availableDeclaredCents:-1},{availableDeclaredCents:null},{availableDeclaredCents:1},{reservedCents:undefined},
+    {debitedCents:1},{declaredCapCents:0,reservedCents:0},{kind:'unknown'}]){
+    const executionModule={...OwnExecution,create(options){
+      const real=OwnExecution.create(options);
+      return {...real,async readBook(...args){
+        const book=await real.readBook(...args);
+        return {...book,budget:{...book.budget,...invalid}};
+      }};
+    }};
+    const f=await targetWorker('DISPATCHED',{executionModule});
+    reserveEntireCap(f);
+    assert.equal((await f.call(targetRequest)).reason,'execution_uncertain');
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);
+    assert.equal(f.writes.length,0);assert.equal(f.clicks(),0);
+  }
+});
 test('target Manual after a completed Stop starts ratings once and honors the next Stop',async()=>{
   const f=await targetWorker('DISPATCHED');
   assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');

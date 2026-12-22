@@ -210,7 +210,7 @@ async function verifyRecoveredMarket(resume){
   return !!proof&&proof.observation.acquisition.generation===resume.observerGeneration
     &&proof.binding.roundKey===resume.market.roundKey&&samePublicContract(resume.market,proof.identity);
 }
-function currentEntryAudit(proof,book){
+function verifiedCurrentRound(proof,book){
   const round=book?.currentRound,budget=book?.budget,orders=round?.ownOrders,at=Date.now();
   if(!proof||book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
     ||book.state!=='ready'||book.reason!==null||book.priorIdentityConflict===true
@@ -221,7 +221,12 @@ function currentEntryAudit(proof,book){
     ||round.initialBuyBlockedReason!==null||round.ownPosition?.state!=='none'||orders?.state!=='known'
     ||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].every(k=>orders[k]===0)
     ||budget?.kind!=='user-declared'||!['declaredCapCents','reservedCents','debitedCents','availableDeclaredCents'].every(k=>Number.isSafeInteger(budget[k])&&budget[k]>=0)
-    ||budget.availableDeclaredCents<=0||budget.availableDeclaredCents!==budget.declaredCapCents-budget.reservedCents-budget.debitedCents)return null;
+    ||budget.declaredCapCents<=0||budget.availableDeclaredCents!==budget.declaredCapCents-budget.reservedCents-budget.debitedCents)return null;
+  return round;
+}
+function currentEntryAudit(proof,book){
+  const round=verifiedCurrentRound(proof,book);
+  if(!round||book.budget.availableDeclaredCents<=0)return null;
   return {schema:'current-entry-audit/v1',roundKey:round.roundKey,contractFingerprint:round.contractFingerprint,
     coverageStartedAt:book.coverageStartedAt,validatedAt:book.validatedAt};
 }
@@ -296,6 +301,7 @@ async function waitForEntryMarket(attempt,current){
 const manualRatingsReasons=new Set(['execution_uncertain','event_missing','event_stale','btc_missing','btc_stale','quotes_missing',
   'quotes_stale','capture_unpaired','source_unverified','round_expired','transport_disconnected','round_unverified']);
 function manualRatingsProof(proof,book,safety){
+  if(!verifiedCurrentRound(proof,book))return false;
   const market=safety.ratingsOnlyMarket,at=Date.now(),prior=Date.parse(safety.priorExecutionWindowStart);
   const captured=Date.parse(market?.capturedAt),start=Date.parse(proof.observation.window.start);
   const history=book.priorOrderMarkets??[];
@@ -343,8 +349,8 @@ async function authorizePriorMarketStart(attempt,book,current){
     const captured=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
-    const checked=await ownExecution.readBook(captured.binding,{...captured,mode}),audit=currentEntryAudit(captured,checked);
-    if(!quiet()||!audit||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
+    const checked=await ownExecution.readBook(captured.binding,{...captured,mode});
+    if(!quiet()||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
     if(manualTarget){
       // A target-based market supports public ratings only under this hold. Never request entry clearance.
       const safety=provider.safety;
@@ -357,10 +363,12 @@ async function authorizePriorMarketStart(attempt,book,current){
           ||!samePublicContract(latest.identity,proof.identity))return false;
         const ledger=await ownExecution.readBook(latest.binding,{...latest,mode});
         return ratingsHold()&&automaticQuiet()&&![...privateRequests].some(record=>financialCommand(record.event))
-          &&ledger.ledgerId===checked.ledgerId&&ledger.revision===checked.revision&&!!currentEntryAudit(latest,ledger)
+          &&ledger.ledgerId===checked.ledgerId&&ledger.revision===checked.revision
           &&manualRatingsProof(latest,ledger,next);
       }};
     }
+    const audit=currentEntryAudit(captured,checked);
+    if(!audit)return null;
     attempt.entryDiagnosticReason='prior_order_proof_refused';
     const authorized=await workflowPost('/safety/prior-order-start',
       priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart),
