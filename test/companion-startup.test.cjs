@@ -55,6 +55,61 @@ test('S1 startup coalesces concurrent ensures and sends only the fixed native op
   assert.equal((await f.client.ensure()).state,'ready_started');assert.equal(f.sent.length,1);assert.equal(f.ports[0].closed,false);
 });
 
+const expired=m=>({v:1,requestId:m.requestId,state:'blocked',code:'HOST_REQUEST_EXPIRED'});
+
+test('first native expiry rechecks readiness once inside the original incident',async t=>{
+  const f=fixture((m,p)=>{
+    if(f.sent.length===1){f.advance(19999);p.onMessage.emit(expired(m));}
+    else{
+      f.ports[0].onMessage.emit(reply(f.sent[0]));
+      p.onMessage.emit(reply(m,{state:'ready_preserved'}));
+    }
+  });
+  t.after(()=>f.client.dispose());
+  const task=f.client.ensure({retry:true});
+  assert.equal(f.client.ensure({retry:true}),task);
+  assert.equal((await task).state,'ready_preserved');
+  assert.deepEqual(f.sent.map(m=>m.op),['ENSURE_STATUS','ENSURE_STATUS']);
+  assert.notEqual(f.sent[0].requestId,f.sent[1].requestId);
+  assert.equal(f.ports[0].closed,true);
+  assert.deepEqual(f.sent.map(m=>Date.parse(m.expiresAt)),[T+20000,T+30000]);
+  assert.ok(f.writes.every(w=>w[Startup.KEY].incidentId===f.store[Startup.KEY].incidentId&&w[Startup.KEY].deadlineAt===T+30000));
+  assert.equal(f.store[Startup.KEY].attempts,2);
+  assert.equal(f.ready.length,1);
+  assert.ok(!f.changes.some(value=>value.state==='blocked'));
+});
+
+test('a second native expiry stays blocked across worker wakes',async t=>{
+  const f=fixture((m,p)=>p.onMessage.emit(expired(m)));
+  t.after(()=>f.client.dispose());
+  assert.equal((await f.client.ensure()).code,'HOST_REQUEST_EXPIRED');
+  assert.equal(f.sent.length,2);
+  const wake=f.make();t.after(()=>wake.dispose());
+  assert.equal((await wake.ensure({refresh:true})).cached,true);
+  assert.equal(f.sent.length,2);
+  assert.equal(f.ready.length,0);
+});
+
+test('native expiry recheck rejects wrong correlation, proof fields, late replies and expired incidents',async t=>{
+  for(const mode of ['correlation','proof','late','sleep','dispose']){
+    const f=fixture((m,p)=>{
+      if(mode==='late')f.advance(20000);
+      const response=expired(m);
+      if(mode==='correlation')response.requestId=ID;
+      if(mode==='proof')response.instanceId=ID;
+      p.onMessage.emit(response);
+    },{},()=>{
+      if(mode==='sleep')f.advance(30000);
+      if(mode==='dispose')f.client.dispose();
+    });
+    t.after(()=>f.client.dispose());
+    const result=await f.client.ensure();
+    assert.equal(result.code,mode==='sleep'?'STARTUP_BUDGET_EXHAUSTED':mode==='dispose'?'HOST_TRANSPORT_UNAVAILABLE':'HOST_RESPONSE_UNVERIFIED',mode);
+    assert.equal(f.sent.length,1);
+    assert.equal(f.ready.length,0);
+  }
+});
+
 test('cold handoff accepts a verified launch after slow restore within the original incident',async t=>{
   const f=fixture((m,p)=>{
     if(f.sent.length===1){
@@ -188,6 +243,29 @@ test('Start Observer alone retries an old port block without Jev or Auto activat
   assert.equal(r.writes.some(w=>w.body?.action==='start'),false);
   assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
 });
+for(const stop of [false,true])test('Manual native expiry recheck '+(stop?'honors Stop':'starts the provider once'),async()=>{
+  const saved={},messages=[],recheck=Promise.withResolvers();
+  const r=background({store:{async get(k){return {[k]:saved[k]};},async set(v){Object.assign(saved,v);}},
+    connectNative(){let respond;return {onMessage:{addListener(fn){respond=fn;}},onDisconnect:{addListener(){}},disconnect(){},
+      postMessage(m){
+        messages.push(m);
+        if(messages.length===1)queueMicrotask(()=>respond(reply(m)));
+        else if(messages.length===2)queueMicrotask(()=>respond(expired(m)));
+        else recheck.resolve(()=>respond(reply(m)));
+      }};}});
+  await flush();
+  assert.equal(messages.length,1);
+  const task=r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits,requireStopped:true});
+  const finish=await Promise.race([recheck.promise,task]);
+  assert.equal(messages.length,3);
+  assert.equal(r.writes.some(w=>w.body?.action==='start'),false);
+  if(stop)await r.invoke({type:'WORKFLOW_STOP'});
+  finish();
+  assert.equal((await task).state,stop?'stopped':'running');
+  assert.equal(r.writes.filter(w=>w.body?.action==='start').length,stop?0:1);
+  assert.equal(r.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+});
+
 test('one Manual header Start survives cold host readiness and sends one provider Start',async()=>{
   let accept,request;const saved={};
   const r=background({store:{async get(k){return {[k]:saved[k]};},async set(v){Object.assign(saved,v);}},
