@@ -31,7 +31,7 @@ function inputs(t, side, score) {
       bid:name===side?30:66,ask:name===side?34:70}))});
   const roundKey = observation.roundKey, contractFingerprint = Public.contractFingerprint(observation);
   const binding = {tabId:1,collectorCommandId:1,documentId:'doc-'+i,roundKey,sourceUrl,contractFingerprint};
-  const probability = {8:44,9:47,10:50}[score];
+  const probability = {6:39,7:41,8:44,9:47,10:50}[score];
   const forecast = {kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'WAIT',
     probabilityYes:(side==='YES'?probability:100-probability)/100,strength:5,inputAsOf:at,
     expiresAt:iso(Math.min(t+30000,Date.parse(terms.window.end))),inputObservation:{...observation,spotContext:spot},
@@ -128,10 +128,15 @@ async function compare(f, side, score, threshold) {
     for (const name of ['YES','NO']) {
       const decision = Proposals.entryDecision(manual.sides[name][0],minimum,f.clock.t);
       assert.deepEqual(Proposals.entryDecision(proposals.find(p=>p.side===name),minimum,f.clock.t),decision);
-      assert.equal(decision.baseEligible,name===side,decision.reasons.join(','));
-      assert.equal(decision.eligible,name===side && score>=minimum);
+      const withinPriceLimit = score>=7;
+      assert.equal(decision.baseEligible,name===side && withinPriceLimit,decision.reasons.join(','));
+      assert.equal(decision.eligible,name===side && withinPriceLimit && score>=minimum);
       if (name===side) {
         assert.equal(decision.score,score);
+        if (!withinPriceLimit) {
+          assert.ok(decision.reasons.includes('ask_above_maximum'));
+          continue;
+        }
         assert.equal(decision.limitCents,34);
         assert.equal(decision.requiredCents,36);
       }
@@ -140,7 +145,7 @@ async function compare(f, side, score, threshold) {
   return roundKey;
 }
 
-for (const rounds of [3,5,10]) for (const threshold of [9,10]) for (const side of ['YES','NO'])
+for (const rounds of [3,5,10]) for (const threshold of rounds===3?[7,8,9,10]:[9,10]) for (const side of ['YES','NO'])
 for (const delayed of [false,true]) {
   test('Auto '+rounds+' '+side+' EV '+(threshold-1)+' vs '+threshold+(delayed?' pending across outage':' immediate fill'),async()=>{
     const f = await fixture(rounds,side,threshold,delayed);
@@ -155,7 +160,8 @@ for (const delayed of [false,true]) {
       const s = await tick();
       assert.equal(s.progress.elapsedRounds,i+1);
       assert.equal(s.entryEvaluation.selectedSide,null);
-      assert.deepEqual(s.entryEvaluation.sides[side],{score:threshold-1,blocker:'strength_below_entry_threshold'});
+      const blocker = threshold===7?'ask_above_maximum':'strength_below_entry_threshold';
+      assert.deepEqual(s.entryEvaluation.sides[side],{score:threshold-1,blocker});
     }
     await compare(f,side,threshold-1,threshold);
     assert.deepEqual(f.events,[]);

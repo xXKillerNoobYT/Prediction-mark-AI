@@ -2334,6 +2334,30 @@ test('model WAIT is advisory and entry EV remains separate from action confidenc
   assert.doesNotMatch(f.elements.get('yesSignalMath').textContent,/Model confidence 8/);
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
 });
+for(const side of ['YES','NO'])for(const minimum of [7,8]){
+  test(`Manual 3 can display ${side} EV at minimum ${minimum} without a Buy or prior Stop`,async()=>{
+    for(const [score,yesProbability,noProbability] of [[6,.39,.61],[7,.41,.59],[8,.44,.56]]){
+      const fixture=candidateFixture(side,side==='YES'?{bid:30,ask:34}:{bid:66,ask:70});
+      const snapshot=privateFixture(fixture);
+      snapshot.binding.side=side;
+      fixture.providerStatus.lastForecast.probabilityYes=side==='YES'?yesProbability:noProbability;
+      fixture.state.workflowPreferences={mode:'manual',cycleLimit:3,limits:{minRating:minimum},autoMinRating:10};
+      const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+        workflowStatus:{state:'stopped'},executionBook:ownedBookFixture(fixture,snapshot)});
+      await f.click('workflowStart');
+      const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+      assert.equal(starts.length,1);
+      assert.deepEqual([starts[0].mode,starts[0].cycleLimit,starts[0].limits.minRating],['manual',3,minimum]);
+      await f.click('checkTicket');
+      const name=side.toLowerCase();
+      assert.equal(f.elements.get(name+'ActionStrength').textContent,String(score));
+      assert.equal(f.elements.get(name+'SelectBUY').disabled,score<minimum);
+      assert.equal(f.elements.get((side==='YES'?'no':'yes')+'SelectBUY').disabled,true);
+      assert.equal(f.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_ARM'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
+    }
+  });
+}
+
 test('Manual action threshold follows the active frozen limit instead of the legacy strength setting',async()=>{
   for(const [active,saved,disabled]of [[9,9,false],[10,9,true]]){
     const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;fixture.providerStatus.lastForecast.strength=5;
