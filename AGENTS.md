@@ -6,6 +6,25 @@
 - Check relevant saved project memory when available. Verify changeable facts against the current code, logs and installed build. Report conflicts to the coordinator.
 - When a repair establishes a reusable fact, update the relevant section with its verification method in the same review. Keep personal details, logs, live state and credentials out of this file and the facts file. Save private memory notes only when requested.
 
+## Route errors to the responsible project chat
+
+This applies to the coordinator, every specialist chat and every subagent working on Prediction-mark-AI.
+
+1. When you find an error, check the project's existing chats and current assignments for the component and failure. If your chat owns it, investigate and test it there. Keep related findings together.
+2. If another chat owns it, send that chat a direct, non-interrupting handoff. Include the symptom, expected behavior, affected revision, minimal sanitized evidence, reproduction steps, related files and requested verification. Distinguish observed facts from suspected causes.
+3. If no suitable chat exists, check again for a concurrent assignment, then create one clearly labeled chat in this project for the uncovered issue. Give it the same handoff, a run ID, the scope, the path to these instructions and the coordinator's return route. Keep one writer per change. Coordinate shared files before editing.
+4. Report the issue, destination and handoff status to the coordinator. The receiving chat must acknowledge ownership and report its fix or blocker, exact revision, tests and remaining gaps back to the coordinator. A sent message alone does not establish ownership or a fix.
+5. If you cannot identify or contact the owner, lack chat tools, or encounter a hold, return the evidence and exact blocker to the coordinator for routing. Do not start a duplicate, resume a paused task, bypass a denial or expand permissions. Keep unrelated work moving.
+
+Apply this rule to any further errors discovered during a repair. Do not bounce the same issue between chats. Return disputed ownership to the coordinator. Routing never authorizes trading, changing live controls, publishing or installing.
+
+## Work together on overlapping fixes
+
+- Before editing, compare the affected behavior, files, functions, shared data and tests with active assignments. Contact the other owners directly when changes overlap, even if their files differ. Share the base revision, reproduction and expected behavior.
+- Agree on the interface, who edits each section, how the changes fit together, and who runs the combined tests. Name one integration owner. If two fixes need the same lines, one agent edits them and the other supplies requirements, tests or review. Pause only disputed edits while resolving ownership.
+- Tell each other and the coordinator when an interface, shared assumption or patch changes. Preserve other contributors' work. Return exact revisions or patch hashes and outstanding risks.
+- The integration owner checks the combined revision against each original failure and their interactions. Include any relevant Stop, rollover and duplicate-action protections. Report combined results separately from individual tests. Route failures back to the appropriate owners before claiming readiness.
+
 ## Observer workflow
 
 Isaac's workflow corrections, November 14, 2026. These instructions preserve platform safeguards, usage pacing, and active review holds.
