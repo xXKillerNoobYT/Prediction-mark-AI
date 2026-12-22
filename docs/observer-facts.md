@@ -23,6 +23,24 @@ Compare the installed files with the reviewed candidate, the host configuration 
 - **Offline update.** If using the disabled-extension installer, verify the current switch-off and matching disconnect, check for idle work again, and preserve rollback files and history. A dropped connection alone cannot establish that the extension is disabled. Never reuse an earlier Stop or switch-off record.
 - **After installation.** Keep modes off. Tell Isaac when to reload or re-enable BTC Market Observer in Edge. Recheck the live content scripts on the existing tabs. If a tab still has an old script, verify it is safe to refresh that tab first. Preserve tabs, orders and unresolved receipts. Record on-disk verification separately from live acceptance.
 
+## Start analysis before checking entry
+
+Use this sequence as the acceptance test for startup and recovery.
+
+1. **Observer** collects BTC, contract terms and both sides of the market. Check for a fresh, verified pair. Observer can collect history while Jev is stopped.
+2. **Start Manual** starts the selected countdown and Jev analysis once the data and analysis checks pass. No previous Stop, order, position or EV rating is required. Jev can display ratings and finish every cycle with zero purchases. Buying is optional and requires an explicit choice.
+3. **Check entry separately.** Show each side's EV even when entry is blocked. Evaluate YES and NO independently at or above the configured minimum, with quote freshness, price, identity, spending and order checks still in force. A verified new market gets its own attempt checks. Never clear an unresolved order or its reservation on rollover. A verified earlier incident may permit ratings only, with both Buy buttons locked.
+4. **Auto is an optional add-on to Manual.** It uses the same analysis and entry checks and adds explicit arming and automatic triggers. It can start directly. Starting Manual never arms Auto. The proposed falling-price reversal trigger is tracked in PMAI-30.
+5. **Check the countdown.** Verify fresh analysis in each eligible cycle and a confirmed stop at zero. Test Manual 3 with no purchases, Stop during startup, both sides at settings 7 and 8, and a previous execution hold. Use `test/own-entry-background.test.cjs`, `test/popup.test.cjs` and `test/auto-entry-parity.test.cjs`.
+
+`HOST_REQUEST_EXPIRED` concerns the launcher's readiness request. Check the request deadline and reply identity in `test/companion-startup.test.cjs`. Retrying a readiness check must never replay a Start or order command. Diagnose `execution_uncertain` separately.
+
+## Check the entry estimate
+
+For each 30-second interval from market open, use up to 100 verified payouts by fill time. Add 30 simulated outcomes at 50% until 70 verified, then reduce the simulated count to fit 100 total. At 30 verified the two groups have equal weight. At 90 verified only 10 simulated remain. At 100 use verified results alone. This estimate covers both entry sides and is separate from the market chart and realized profit.
+
+Check `test/dec20c-activity.test.cjs` and `test/dec20c-history.test.cjs`. Entries without verified seconds can count in overall history but cannot be assigned to either half of a minute. Keep those exclusions separate from losses. A zero-second timestamp needs explicit evidence of seconds.
+
 ## Diagnose missing prices
 
 **Observer alone does not run Jev.** New forecasts require an active Manual run or an explicitly armed Auto run in the normal sidebar workflow. A saved interval or a blocked start does not prove Jev ran. Verify the workflow mode and state against provider activity and fresh forecast timestamps before assessing cadence.
