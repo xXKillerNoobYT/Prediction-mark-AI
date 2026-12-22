@@ -34,11 +34,18 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
           set('evWinRate','50%');
           set('tradeOutcomes','60 wins · 40 losses');
           set('tradeSample','100 settled · 3 awaiting verification (excluded).');
+          const activity=byId('activity'),overview=byId('overview');
+          if(!activity.hidden||!activity.contains(byId('tradeHistory'))||!activity.contains(byId('predictActivity')))
+            throw Error('Expected both account history views in the inactive Activity panel');
+          overview.hidden=true;
+          activity.hidden=false;
           const box=byId('tradeHistory').getBoundingClientRect();
           const actual=byId('actualWinRate').getBoundingClientRect(),used=byId('evWinRate').getBoundingClientRect();
-          if(!(box.top>buttons[0].getBoundingClientRect().bottom&&actual.height>0&&used.top>=actual.bottom
+          if(!(box.top>=byId('predictActivity').getBoundingClientRect().bottom&&actual.height>0&&used.top>=actual.bottom
               &&actual.right<=box.right&&used.right<=box.right&&used.bottom<=box.bottom))
-            throw Error('Expected distinct actual and EV rate rows below the entry controls');
+            throw Error('Expected distinct actual and EV rate rows in Activity');
+          activity.hidden=true;
+          overview.hidden=false;
           set('headerPriceAge','Captured 2s old · source fresh · 2026-12-03T20:22:50.513Z · BTC 15 min · 3:15–3:30 PM EST');
           set('recommendationTitle','BUY YES');
           set('signal','BUY YES · recommended target 38¢ · 10/10 entry EV heuristic');
