@@ -1868,6 +1868,7 @@ if (globalThis.chrome?.storage) {
       const entryHeld=mode==='auto'&&value.entryRecoveryPending===true;
       setText('workflowControlResult',entryHeld?'Auto started with entries on hold. Eligible entries may resume within this confirmed run after verification.'
         :autoRatings?'Auto started for ratings only. Auto orders are disarmed while the earlier app order is unverified.'
+        :value.state==='running'&&mode==='manual'&&value.purpose==='ratings_only'?'Manual started for ratings only. Buying is locked while the earlier app order is unverified.'
         :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
     finally{if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}}

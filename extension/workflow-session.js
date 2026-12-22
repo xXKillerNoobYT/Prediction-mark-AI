@@ -549,6 +549,7 @@
       const keepSession=state==='running',token=++generation;
       finalEntryHold=null;
       ratingsOnly=requestedPurpose==='ratings_only';
+      const manualRatings=observerProof?.verifyManualRatings;
       const armOnStart=options.mode==='auto'&&!ratingsOnly;
       ratingsBinding=null;ratingsReadLostAt=null;
       manualContinuation=null;
@@ -570,9 +571,10 @@
         if(recoveredStart&&!recoveredStart.current())throw sourceChanged();
         return true;
       };
-      async function verifyStartPair(){
+      async function verifyStartPair(safety){
         stageAt('source_wait');
-        return observerProof.current()&&await observerProof.verify()&&observerProof.current();
+        return observerProof.current()&&await observerProof.verify()&&observerProof.current()
+          &&(!manualRatings||await manualRatings(safety)&&observerProof.current());
       }
       async function verifyRecoveredStart(){
         if(!await recoveredStart.verify())throw sourceChanged();
@@ -585,11 +587,17 @@
           stageAt('provider_read');
           if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
           const before=await readProvider();if(!valid())return status();
+          if(manualRatings){
+            const ready=ratingsOnly&&mode==='manual'&&!keepSession&&options.requireStopped===true&&providerOff(before)
+              &&await manualRatings(before.safety);
+            if(!valid())return status();
+            if(!ready)return startStop('startup_data_unavailable','source_unavailable');
+          }
           stageAt('provider_configure');
           if(recoveredStart){await verifyRecoveredStart();if(!valid())return status();}
           const runSettings=before.supportsRoundLimitOnly===true?{roundLimit:cycleLimit}:{...before.settings,roundLimit:cycleLimit};
-          await configureProvider(runSettings);if(!valid())return status();
-          let provider=before,startSent=false,forecastBinding=null;const waitingAt=now(),until=waitingAt+10000;
+          const configured=await configureProvider(runSettings);if(!valid())return status();
+          let provider=manualRatings?configured:before,startSent=false,forecastBinding=null;const waitingAt=now(),until=waitingAt+10000;
           for(let attempt=0;attempt<40&&valid();attempt++){
             expire();if(!valid())return status();
             if(!startSent){
@@ -620,7 +628,7 @@
                 // A stale provider read cannot authorize a start after either
                 // document, market, or collector changed during setup.
                 if(observerProof){
-                  const ready=await verifyStartPair();
+                  const ready=(!manualRatings||providerOff(provider))&&await verifyStartPair(safety);
                   if(!valid())return status();
                   if(!ready)return startStop('startup_data_unavailable','observer_tab_changed');
                 }
@@ -645,7 +653,8 @@
                 if(!armOnStart||provider.estimateValidity?.forecastCurrent===true){
                   // The provider reply can arrive after the original market has rolled over.
                   if(observerProof){
-                    const ready=await verifyStartPair();
+                    const ready=await verifyStartPair(provider.safety)
+                      &&(!manualRatings||provider.safety.ratingsOnlyMarket.start===anchor);
                     if(!valid())return status();
                     if(!ready)return startStop('startup_data_unavailable','observer_tab_changed');
                   }
@@ -660,7 +669,7 @@
                   const {observerGeneration,observerInstanceId}=provider.safety;
                   if(allowContinuation&&typeof observerGeneration==='string'&&observerGeneration&&typeof observerInstanceId==='string'&&observerInstanceId)
                     manualContinuation={observerGeneration,observerInstanceId,pause:null,attempts:0,lastAttemptAt:null};
-                  if(prepareRatingsEntry&&ratingsOnly&&options.requireStopped===true&&!keepSession&&observerInstanceId){
+                  if(prepareRatingsEntry&&ratingsOnly&&!manualRatings&&options.requireStopped===true&&!keepSession&&observerInstanceId){
                     const intent=Object.freeze({mode,limits:Object.freeze(clone(limits)),anchorStart:anchor,
                       deadline:provider.analysisSession.deadline,limit:cycleLimit,incidentId:ratingsBinding.ratingsIncidentId,
                       observerGeneration,observerInstanceId});
