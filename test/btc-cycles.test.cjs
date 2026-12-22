@@ -148,6 +148,19 @@ test('each line replaces 100 mock weights independently, with a stable rolling f
   }
 });
 
+test('closing releases the ledger and late records cannot reopen it',t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'btc-late-')),file=path.join(dir,'cycles.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const book=createBtcCycles(file);
+  record(book,1,30000,'$101.00');
+  book.close();
+  book.close();
+  rmSync(file);
+  record(book,2,30000,'$101.00');
+  assert.equal(book.snapshot(2*Q+30000,false),null);
+  assert.equal(require('node:fs').existsSync(file),false);
+});
+
 test('Stop drops current context, no private fields or seed fractions enter forecasts',t=>{
   const book=createBtcCycles(':memory:');
   t.after(()=>book.close());

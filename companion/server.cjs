@@ -562,6 +562,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     void shadow.resolvePending().catch(()=>{shadowError=true;});
     void repair.drain().catch(()=>{});
   },healthIntervalMs);healthTimer.unref?.();});
+  // An upgraded Observer socket can delay the close event beyond local storage cleanup.
+  const closeServer=server.close.bind(server);
+  server.close=(...args)=>{
+    cycles.close();
+    return closeServer(...args);
+  };
   server.on('close',()=>{clearInterval(healthTimer);cycles.close();repair.close();shadow.close();settlementReader.close();});
   timing.mark('create_server','end','returned');return server;
 }

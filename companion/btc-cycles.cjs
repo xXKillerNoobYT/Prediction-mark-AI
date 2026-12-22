@@ -76,7 +76,7 @@ function forecastStats(stats) {
 }
 
 function createBtcCycles(file) {
-  let db, failed = false, current = null, live = null, curves;
+  let db, unavailable = false, current = null, live = null, curves;
   const rows = new Map();
   function open() {
     if (db) return;
@@ -169,17 +169,23 @@ function createBtcCycles(file) {
     return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES']};
   }
 
+  function close() {
+    unavailable = true;
+    db?.close();
+    db = null;
+  }
+
   function guard(fn) {
     return (...args) => {
-      if (!failed) {
+      if (!unavailable) {
         try { return fn(...args); }
-        catch { failed = true; db?.close(); db = null; }
+        catch { close(); }
       }
       return null;
     };
   }
   if (fs.existsSync(file)) guard(open)();
   return {observe:guard(observe),advance:guard(advance),settle:guard(settle),snapshot:guard(snapshot),
-    stop(){live = null;},close(){db?.close();}};
+    stop(){live = null;},close};
 }
 module.exports = {createBtcCycles, currentStats, forecastStats, summarize, curve};
