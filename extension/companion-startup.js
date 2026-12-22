@@ -42,6 +42,7 @@
       if(keys.some(k=>!allowed.includes(k))||value?.v!==1||value.requestId!==pending.id||now()>=pending.deadline
         ||!['starting','blocked',...READY].includes(value.state)||!CODES.has(value.code)
         ||value.state==='starting'&&value.code!=='STARTUP_BUSY'||value.state==='blocked'&&value.code==='COMPANION_READY'
+        ||value.code==='HOST_REQUEST_EXPIRED'&&keys.length!==4
         ||ready&&(value.code!=='COMPANION_READY'||!uuid(value.instanceId)||!/^[a-f0-9]{64}$/.test(value.sourceHash||''))){
         const item=pending;pending=null;clearTimer(item.timer);item.reject(failure('HOST_RESPONSE_UNVERIFIED'));return;
       }
@@ -107,9 +108,13 @@
           }
           record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();publish('starting',record.code);
           const deadline=Math.min(record.deadlineAt,now()+REQUEST_MS);
-          let reply;
+          let reply,recheckExpiry=false;
           attempted=true;
-          try{reply=await request(deadline);}catch(error){reply={state:'blocked',code:code(error?.code)};}
+          try{
+            reply=await request(deadline);
+            // The host can report expiry while the original incident still has time for another check.
+            recheckExpiry=reply.code==='HOST_REQUEST_EXPIRED'&&record.attempts===1&&now()>=before&&now()<deadline;
+          }catch(error){reply={state:'blocked',code:code(error?.code)};}
           record.checkedAt=now();
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
           if(READY.has(reply.state)){
@@ -118,9 +123,10 @@
           }
           detach();
           if(reply.state!=='starting'){
-            record={...record,state:'blocked',code:reply.code};await persist();publish('blocked',reply.code);
+            record={...record,state:'blocked',code:reply.code};await persist();
+            if(!recheckExpiry)publish('blocked',reply.code);
           }
-          if(!TRANSIENT.has(reply.code))return status();
+          if(!recheckExpiry&&!TRANSIENT.has(reply.code))return status();
           if(record.attempts>=MAX_ATTEMPTS||now()>=record.deadlineAt)continue;
           await delay(Math.min(record.attempts===1?1000:3000,Math.max(0,record.deadlineAt-now())));
         }
