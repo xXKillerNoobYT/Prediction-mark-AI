@@ -119,7 +119,7 @@ function economics(round,at){
   return {phase,settlementOutcome:outcome,grossPnlCents:gross,feesCents:entry&&!exit&&outcome!==null&&settlementFee===null?null:fees,
     runningCostCents:running,netAfterAllCostsCents:net,profitable:net===null?null:net>0,completed:ended};
 }
-function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
+function createShadowLedger({filePath,now=Date.now,settlementReader=null,onSettlement=null}={}){
   if(typeof filePath!=='string'||!filePath.endsWith('.shadow.jsonl'))throw Error('shadow file path required');
   let cohort=null,error=null,closed=false,pending=null,lastClock=null;
   const rounds=new Map(),seen=new Set(),researchPlans=new Map(),researchStudies=new Map(),researchReferences=new Map();
@@ -162,7 +162,9 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null}={}){
         const {winner,observedAt}=value.settlement;
         if(roundKey&&value.start===window.start&&value.end===window.end){
           // Keep contradictions visible to the join. Never choose the last result by arrival time.
-          results.set(JSON.stringify([roundKey,condition,winner]),{roundKey,sourceUrl,window,threshold,condition,winner,observedAt});
+          const result={roundKey,sourceUrl,window,threshold,condition,winner,observedAt};
+          results.set(JSON.stringify([roundKey,condition,winner]),result);
+          onSettlement?.(result);
         }
       }
       rounds.set(value.id,value);retain();

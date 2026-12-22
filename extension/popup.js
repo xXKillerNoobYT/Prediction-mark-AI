@@ -960,6 +960,66 @@ if (globalThis.chrome?.storage) {
     }
   }
 
+  let cycleTableKey=null;
+  function renderCycleChart(){
+    const plot=byId('cyclePlot');
+    if(!plot)return;
+    const stats=companion?.btcCycleStats,points=stats?.points;
+    const validSample=(percent,count)=>Number.isInteger(count)&&count>=0&&count<=672
+      &&(percent===null?count===0:Number.isInteger(percent)&&percent>=0&&percent<=100);
+    const valid=Array.isArray(points)&&points.length===29
+      &&points.every((p,i)=>p?.secondsLeft===870-i*30&&validSample(p.crossPercent,p.crossCount)&&validSample(p.winPercent,p.winCount))
+      &&Number.isInteger(stats.recordedCycles)&&stats.recordedCycles>=0&&stats.recordedCycles<=672
+      &&points.every(p=>Math.max(p.crossCount,p.winCount)<=stats.recordedCycles);
+    plot.hidden=!valid;
+    if(!valid){
+      setText('cycleStatus',companionCheckedAt?'Observer chart unavailable.':'Waiting for Observer data…');
+      return;
+    }
+    const clock=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+    const side=['YES','NO'].includes(stats.side)?stats.side:null;
+    const index=points.findIndex(p=>p.secondsLeft===stats.checkpointSeconds);
+    const current=side?points[index]:null;
+    const checkpoint=index<0?'No active checkpoint':clock(stats.checkpointSeconds)+' left';
+    const readAt=new Date(companionCheckedAt).toLocaleTimeString();
+    setText('cycleStatus',(side?side+' side':'Side unknown · YES preview')+' · '+checkpoint+' · Read '+readAt);
+    setText('cycleCoverage',stats.recordedCycles+' of 672 markets recorded');
+    const weights=n=>n+' real · '+Math.max(0,100-n)+' simulated';
+    const x=i=>36+10*i;
+    byId('cycleMarker').setAttribute('d',index<0?'':'M'+x(index)+' 5V115');
+    for(const key of ['cross','win']){
+      const percent=key+'Percent',count=key+'Count';
+      setText(percent,current?.[percent]==null?'—':current[percent]+'%');
+      setText(count,current?.[percent]==null?'':weights(current[count]));
+      let path='',connected=false;
+      for(const [i,p] of points.entries()){
+        if(p[percent]==null){connected=false;continue;}
+        path+=(connected?'L':'M')+x(i)+' '+(110-p[percent])+(connected?'':'h0');
+        connected=true;
+      }
+      byId(key+'Line').setAttribute('d',path);
+      const dot=byId(key+'Dot');
+      dot.setAttribute('r',current?.[percent]==null?0:4);
+      if(current?.[percent]!=null){
+        dot.setAttribute('cx',x(index));
+        dot.setAttribute('cy',110-current[percent]);
+      }
+    }
+    const rows=byId('cycleRows');
+    const tableKey=JSON.stringify([points,current?.secondsLeft]);
+    if(!rows?.insertRow||cycleTableKey===tableKey)return;
+    cycleTableKey=tableKey;
+    rows.replaceChildren();
+    const sample=(percent,count)=>percent===null?'—':percent+'% ('+count+' + '+Math.max(0,100-count)+')';
+    for(const p of points){
+      const row=rows.insertRow();
+      if(p===current)row.setAttribute('aria-current','true');
+      row.insertCell().textContent=clock(p.secondsLeft);
+      row.insertCell().textContent=sample(p.crossPercent,p.crossCount);
+      row.insertCell().textContent=sample(p.winPercent,p.winCount);
+    }
+  }
+
   function renderTradeHistory(){
     if(!byId('tradeHistory'))return;
     const book=workingBudgetBook,at=book?.validatedAt,now=Date.now();
@@ -1387,6 +1447,7 @@ if (globalThis.chrome?.storage) {
       refreshing = false;
       render();
       void reconcileDependency();
+      renderCycleChart();
     }
     // The ticket refresh waits for entry status. Public polling can already read the next forecast.
     await entryTask;
@@ -1988,6 +2049,66 @@ if (globalThis.chrome?.storage) {
     }finally{budgetReadPending=false;renderWorkingBudget();}
   }
   let accountReading=false,accountVersion=0,accountRefreshAt=0;
+  function renderIntervals(report){
+    const period=byId('entryPeriod'),results=byId('entryResults');
+    if(!period||!results)return;
+    const rows=report?.rows;
+    const count=n=>Number.isSafeInteger(n)&&n>=0;
+    const valid=row=>row&&count(row.entries)&&row.entries<=100&&[row.sample,row.wins,row.losses,row.pending,
+      row.ambiguous,row.sales,row.contracts].every(count)&&row.wins+row.losses===row.sample
+      &&row.sample+row.pending+row.ambiguous+row.sales===row.entries;
+    results.hidden=true;
+    period.disabled=true;
+    period.onchange=null;
+    if(!Array.isArray(rows)||rows.length!==30||!count(report.unassigned)
+      ||!rows.every((row,index)=>valid(row)&&row.index===index&&Array.isArray(row.groups)
+        &&row.groups.every(g=>valid(g)&&['YES','NO'].includes(g.side)&&Number.isFinite(g.priceCents)))){
+      period.replaceChildren?.();
+      setText('entryStatus','Interval results unavailable. Refresh account history to check again.');
+      return;
+    }
+    const tally=(value,singular,plural=singular+'s')=>value+' '+(value===1?singular:plural);
+    const previous=period.value;
+    const clock=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
+    period.replaceChildren(...rows.map(row=>new Option(clock(row.index*30)+' – '+clock(row.index*30+30)
+      +' · '+tally(row.sample,'payout'),String(row.index))));
+    if(previous)period.value=previous;
+    period.disabled=false;
+    const amount=n=>Number.isFinite(n)?(n>0?'+':'')+Number(n.toFixed(2))+'¢':'—';
+    function actual(row,label){
+      const block=document.createElement('div');
+      const title=document.createElement('h3');
+      title.textContent=label;
+      block.append(title);
+      for(const line of [
+        tally(row.entries,'entry','entries')+' · '+tally(row.wins,'win')+' · '+tally(row.losses,'loss','losses'),
+        row.pending+' pending · '+row.ambiguous+' ambiguous · '+tally(row.sales,'filled sale'),
+        'Realized net after fees '+amount(row.netCents)+' · '+amount(row.averageNetCents)+' per contract',
+        tally(row.sample,'verified payout')+' · '+(row.coverage==='complete'?'Complete':'Partial')+' coverage'
+      ]){
+        const detail=document.createElement('p');
+        detail.className='mini';
+        detail.textContent=line;
+        block.append(detail);
+      }
+      return block;
+    }
+    function show(){
+      const row=rows[period.selectedIndex],preview=row.preview;
+      setText('entryStatus',(row.sample<30?row.sample+' of 30 verified payouts':'30-payout milestone reached')
+        +(report.unassigned?' · '+tally(report.unassigned,'entry','entries')+' excluded for uncertain fill times':''));
+      byId('entryActual').replaceChildren(actual(row,'Actual results'));
+      const usable=preview?.verified===row.sample&&preview.simulated===100-row.sample&&Number.isFinite(preview.estimateNetCents);
+      setText('entryEstimate',usable?amount(preview.estimateNetCents)+' per contract':'Unavailable');
+      setText('entryWeights',usable?row.sample+' verified · '+preview.simulated+' simulated':'');
+      byId('entryGroups').hidden=!row.groups.length;
+      byId('entryBreakdown').replaceChildren(...row.groups.map(g=>actual(g,g.side+' · '+g.priceCents+'¢ paid')));
+      results.hidden=false;
+    }
+    period.onchange=show;
+    show();
+  }
+
   function showAccountHistory(data){
     const checked=Number.isSafeInteger(data?.checkedAt)&&data.checkedAt>0&&data.checkedAt<=Date.now()
       &&['history_partial','history_range_read'].includes(data.status);
@@ -2006,6 +2127,7 @@ if (globalThis.chrome?.storage) {
       data.unverified?data.unverified+' unverified cards excluded':null
     ].filter(Boolean).join('. '):'No verified account history read yet.';
     setText('accountCoverage',info);
+    renderIntervals(checked?data.intervals:null);
   }
   async function readAccountHistory(scan=false){
     const button=byId('readPredictActivity');
@@ -2406,7 +2528,7 @@ if (globalThis.chrome?.storage) {
   setInterval(()=>{
     render();
     // Settlement can arrive while stopped. Refresh the display without replacing the current ticket book.
-    const historyDue=byId('tradeHistory')&&!byId('overview').hidden&&workingBudgetStopped()
+    const historyDue=byId('tradeHistory')&&!byId('activity').hidden&&workingBudgetStopped()
       &&budgetBookReadAt!==null&&Date.now()-budgetBookReadAt>=30000;
     if(document.visibilityState==='visible'&&(Date.now()>=budgetRetryAt||historyDue))void refreshOwnPool(true);
     if(document.visibilityState==='visible'&&Date.now()>=accountRefreshAt&&byId('readPredictActivity'))void readAccountHistory();

@@ -1,5 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
+const {forecastStats} = require('./btc-cycles.cjs');
 const {marketFingerprint,quoteStatuses,snapshot,sanitizeObservation,sanitizeSpot,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
@@ -37,6 +38,7 @@ function forecastState(packet) {
   const asOf=Date.parse(packet.asOf);
   const state={
     schemaVersion:packet.schemaVersion,asOf:packet.asOf,
+    ...forecastStats(packet.btcCycleStats),
     current:{
       ...publicFields(current,['status','usable','liveUsable','liveMissing','missing','liveQuoteFreshnessMs','selectedSide','units']),
       observation,spotContext,

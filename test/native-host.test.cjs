@@ -56,7 +56,7 @@ function Protect-FixtureItem([string]$Target,[bool]$Directory){
 Protect-FixtureItem $folder $true
 foreach($file in [IO.Directory]::GetFiles($folder)){Protect-FixtureItem $file $false}
 `);}
-const fixtureDiagnosticRoles=['host_directory','host_config','host_binary','synthetic_repo','synthetic_node',...SOURCE.map((_,i)=>'source_index'+i)];
+const fixtureDiagnosticRoles=['host_directory','host_config','host_binary','synthetic_repo','synthetic_node',...SOURCE.map((_,i)=>'src'+i)];
 const fixtureDiagnosticFacts=['configExists','configSizeBound','keysExact','versionValid','extensionValid','ownerSidMatches','repoMatches','nodeMatches','portValid','sourceHashFormat','aggregateMatches'];
 const ownData=(value,key)=>value&&typeof value==='object'?Object.getOwnPropertyDescriptor(value,key)?.value:undefined;
 function canonicalDetail(raw,invocation){
@@ -99,7 +99,7 @@ function fixtureDiagnostic(ordinal,before,after){
 function readFixtureDiagnostic(f){
   try{
     assert(fixtures.has(f));ownedTree(f.host);ownedTree(f.repo);
-    const targets=[{role:'host_directory',file:f.host,directory:true},{role:'host_config',file:path.join(f.host,'host-config.json')},{role:'host_binary',file:path.join(f.host,'CompanionHost.exe')},{role:'synthetic_repo',file:f.repo,directory:true},{role:'synthetic_node',file:nodeBinary},...SOURCE.map((relative,i)=>({role:'source_index'+i,file:path.join(f.repo,relative),relative}))];
+    const targets=[{role:'host_directory',file:f.host,directory:true},{role:'host_config',file:path.join(f.host,'host-config.json')},{role:'host_binary',file:path.join(f.host,'CompanionHost.exe')},{role:'synthetic_repo',file:f.repo,directory:true},{role:'synthetic_node',file:nodeBinary},...SOURCE.map((relative,i)=>({role:'src'+i,file:path.join(f.repo,relative),relative}))];
     for(const target of targets){ownedTree(path.dirname(target.file));if(fs.existsSync(target.file))ownedTree(target.file);}
     const shell=path.join(process.env.WINDIR||'','System32/WindowsPowerShell/v1.0/powershell.exe');if(!path.isAbsolute(shell)||!fs.existsSync(shell))return null;
     const script=`
@@ -189,7 +189,7 @@ function startupBridge(f,{stored={},beforePost=()=>{},afterReply=()=>{}}={}){
   return {controller,sent,replies,writes,stored,ready,ports,transportErrors,async close(){controller.dispose();await Promise.all(closing);}};
 }
 test.before(()=>{
-  assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
+  assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,55);assert.equal(new Set(SOURCE).size,55);
   tempParent=fixtureTempParent(fs.realpathSync(os.tmpdir()));temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
   nodeBinary=path.join(temp,'PMAIStartupFixtureNode.exe');fs.copyFileSync(process.execPath,nodeBinary);assert.equal(HASH(fs.readFileSync(nodeBinary)),HASH(fs.readFileSync(process.execPath)));
   sid=powershell('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value');assert.match(sid,/^S-1-/);
@@ -245,7 +245,7 @@ test('fixture diagnostic projects closed data and keeps its bounded payload in t
   const raw={available:true,facts,rows,path:'C:\\PRIVATE_CANARY_NOT_REAL',sid:'SID_CANARY_NOT_REAL',exception:'EXCEPTION_CANARY_NOT_REAL'};
   const positive=fixtureDiagnostic(1,raw,raw);
   assert.deepEqual(positive.rows[0],{role:'host_directory',preflight:['pass','pass',true,0],readback:['pass','pass',true,0]});
-  assert.equal(positive.facts.preflight.keysExact,true);assert.equal(positive.nativeActualContextObserved,false);assert.equal(positive.rows.length,59);
+  assert.equal(positive.facts.preflight.keysExact,true);assert.equal(positive.nativeActualContextObserved,false);assert.equal(positive.rows.length,60);
   let getters=0;Object.defineProperty(facts,'configExists',{get(){getters++;return 'GETTER_CANARY_NOT_REAL';}});
   rows[0].checks=['PATH_CANARY_NOT_REAL','SID_CANARY_NOT_REAL','true',999999];rows[6]={role:'ROLE_CANARY_NOT_REAL',checks:['pass',true]};
   const negative=fixtureDiagnostic(-1,raw,{available:'true',rows:'ERROR_CANARY_NOT_REAL',facts:{sourceHashFormat:'false'}}),message=JSON.stringify(negative);
@@ -257,7 +257,7 @@ test('fixture diagnostic projects closed data and keeps its bounded payload in t
 test('fixture diagnostic bounds the complete paired payload using the longest allowed enum',()=>{
   const raw={available:true,facts:Object.fromEntries(fixtureDiagnosticFacts.map(key=>[key,false])),rows:fixtureDiagnosticRoles.map((role,i)=>({role,checks:i===0?['host_config_unverified','host_config_unverified',false,4096]:i<3?['host_config_unverified',false,4096]:i===3?['host_config_unverified']:['host_config_unverified',false]})),canonical:{at:'2026-12-01T00:00:00.000Z',method:true,argc:1,arg:'string',nonempty:true,same:true,hostFailure:true,code:'host_config_unverified',rooted:true,unc:false,quoted:false,normalized:false,selfReparse:false,ancestorReparse:false,scanComplete:false}};
   const result=fixtureDiagnostic(1000,raw,raw),text=JSON.stringify(result);assert.ok(Buffer.byteLength(text)<=8192);assert.ok(result.rows.length<=80);
-  assert.equal(result.truncated,false);assert.equal(result.rows.length,59);assert.deepEqual(result.rows[58].readback,['host_config_unverified',false]);
+  assert.equal(result.truncated,false);assert.equal(result.rows.length,60);assert.deepEqual(result.rows[59].readback,['host_config_unverified',false]);
 });
 
 test('canonical detail separates original rejection predicates from unknown binding and incomplete walks',()=>{
@@ -269,7 +269,7 @@ test('canonical detail separates original rejection predicates from unknown bind
 test('canonical detail closes raw metadata and the paired payload survives the release failure filter',()=>{
   let getters=0;const raw={at:'DATE_CANARY',method:'true',argc:99,arg:{path:'PATH_CANARY'},nonempty:'true',same:'true',hostFailure:'true',code:'EXCEPTION_CANARY',rooted:'true',unc:'false',quoted:'false',normalized:'true',selfReparse:'false',ancestorReparse:'false',scanComplete:'true',reason:'REASON_CANARY',sid:'SID_CANARY'};Object.defineProperty(raw,'path',{get(){getters++;return 'GETTER_CANARY';}});
   const detail=canonicalDetail(raw,'host_config_unverified');assert.equal(detail.at,null);assert.equal(detail.method,null);assert.equal(detail.argc,null);assert.equal(detail.arg,'unavailable');assert.equal(detail.code,'unavailable');assert.equal(detail.reason,'unavailable');assert.equal(getters,0);assert.doesNotMatch(JSON.stringify(detail),/CANARY/);
-  const payload=fixtureDiagnostic(1,{canonical:raw},{canonical:raw}),message=JSON.stringify(payload);assert.ok(Buffer.byteLength(message)<=8192);assert.equal(payload.rows.length,59);assert.equal(payload.nativeActualContextObserved,false);assert.deepEqual(payload.canonical.reason,['unavailable','unavailable']);assert.doesNotMatch(message,/CANARY/);
+  const payload=fixtureDiagnostic(1,{canonical:raw},{canonical:raw}),message=JSON.stringify(payload);assert.ok(Buffer.byteLength(message)<=8192);assert.equal(payload.rows.length,60);assert.equal(payload.nativeActualContextObserved,false);assert.deepEqual(payload.canonical.reason,['unavailable','unavailable']);assert.doesNotMatch(message,/CANARY/);
   let assertion;try{assert.equal('blocked','starting',message);}catch(error){assertion=error;}assert.equal(assertion.code,'ERR_ASSERTION');
   const block='not ok 1 - controlled fixture\n  ---\n  message: '+assertion.message+'\n  ...\n# Subtest: next\n';const retained=block.match(/not ok [\s\S]*?(?=\n# Subtest:|\n1\.\.|$)/g);assert.equal(retained.length,1);assert.ok(retained[0].includes('"canonical"'));assert.ok(retained[0].includes('"scanComplete"'));assert.doesNotMatch(retained[0],/CANARY/);
 });

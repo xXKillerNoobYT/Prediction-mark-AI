@@ -4818,12 +4818,12 @@ function tradeHistoryBook(now,wins,losses,pending=0){
     appReceiptsPending:2,evHistory:{wins,losses,settled,pending,actualRate,evRate:settled?Math.min(.5,actualRate):null,checkedAt:now,complete:false}};
 }
 
-for(const panel of [true,false])test('trade history separates actual and capped win rates in '+(panel?'Predictions sidebar':'popup'),async()=>{
+for(const panel of [true,false])test('trade history separates actual and capped win rates in '+(panel?'Activity sidebar':'popup'),async()=>{
   const now=Date.parse('2026-12-16T08:01:00Z');
   for(const [wins,losses,actual,used] of [[60,40,'60%','50%'],[42,58,'42%','42%'],[0,4,'0%','0%'],[1,2,'33.3%','33.3%'],[0,0,'—','—']]){
     const f=await harness({panel,now,executionBook:tradeHistoryBook(now,wins,losses,3)});
     const text=id=>f.elements.get(id).textContent;
-    assert.match(f.html,/id="overview"[^>]*>[\s\S]*id="tradeHistory"[\s\S]*id="observationsPane"/);
+    assert.match(f.html,/id="activity"[^>]*>[\s\S]*id="predictActivity"[\s\S]*id="tradeHistory"/);
     assert.equal(text('actualWinRate'),actual);
     assert.equal(text('evWinRate'),used);
     assert.equal(text('tradeOutcomes'),wins+' '+(wins===1?'win':'wins')+' · '+losses+' losses');
@@ -4861,10 +4861,11 @@ test('trade history hides missing, stale, future or inconsistent evidence instea
   }
 });
 
-test('trade history refreshes delayed results on visible stopped Predictions without starting a session',async()=>{
+test('trade history refreshes delayed results on visible stopped Activity without starting a session',async()=>{
   let now=Date.parse('2026-12-16T08:01:00Z'),reads=0;
   const f=await harness({panel:true,now,readBudget:()=>++reads===1?tradeHistoryBook(now,0,0,1):tradeHistoryBook(now,1,0)});
   const tick=async()=>{f.setNow(now+=1000);f.render();await f.flush();};
+  await f.click('activityTab');
   for(let i=0;i<29;i++)await tick();
   assert.equal(reads,1);assert.equal(f.elements.get('actualWinRate').textContent,'—');
   f.setVisibility('hidden');await tick();assert.equal(reads,1);

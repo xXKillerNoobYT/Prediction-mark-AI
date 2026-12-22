@@ -84,27 +84,6 @@
     <section class="section"><h2>Predictions</h2><p class="detail-copy">Starting Jev starts observations. Stopping Jev leaves observations collecting history.</p><p id="jevControlStatus" role="status" class="mini"></p></section>
     <section class="section"><h2>Analysis proposal</h2><div class="row"><span class="label">Current candidate limit</span><strong id="proposalLimit" class="preferred-text">—</strong></div><p id="proposalStatus" class="detail-copy">No eligible current proposal.</p><p class="mini">Extension preview only. Only a current eligible side receives the green outline. Estimates and fills remain separate.</p></section>
     <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
-    <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
-      <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
-      <dl>
-        <div><dt>Payout win rate</dt><dd><strong id="accountRate">—</strong><span class="mini" id="accountOutcomes"></span></dd></div>
-        <div><dt>Net after fees</dt><dd><strong id="accountNet">—</strong><span class="mini" id="accountTrades"></span></dd></div>
-      </dl>
-      <p class="mini" id="accountCoverage">Checking saved history…</p>
-      <p class="mini">Includes direct Robinhood trades. Only matched payouts count toward win rate. Filled sales count toward net. Both samples use the same account history. The 14-day view counts purchases by fill time.</p>
-      <button id="readPredictActivity" type="button">Refresh account history</button>
-      <p class="mini" role="status" id="accountReadStatus"></p>
-    </section>
-    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
-      <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · latest 100 matched payouts</h2>
-      <dl>
-        <div><dt>Actual results</dt><dd><strong id="actualWinRate">—</strong><span id="tradeOutcomes" class="mini">Checking verified results…</span></dd></div>
-        <div><dt>Used for EV</dt><dd><strong id="evWinRate">—</strong><span class="mini">50% maximum</span></dd></div>
-      </dl>
-      <p id="tradeSample" class="mini"></p>
-      <p id="appReceiptStatus" class="mini"></p>
-      <p class="mini">Includes direct trades across all dates in saved history. Filled sells are excluded. Entry EV uses the lower of the side forecast and the capped rate. Without payouts, the ceiling is 50%.</p>
-    </section>
     <button id="openCompact">Compact view</button><p id="cadenceMode" class="mini">Background collection continues with this panel closed.</p><p class="notice">Experimental, uncalibrated estimates. BTC context is not the contract settlement feed.</p>
   </div>
   <div id="observationsPane" class="body" role="tabpanel" aria-labelledby="observationsTab" hidden>
@@ -180,6 +159,68 @@
 
   </div>
   <div id="activity" class="body" role="tabpanel" aria-labelledby="activityTab" hidden>
+    <section class="section cycle-chart" aria-labelledby="cycleTitle">
+      <h2 id="cycleTitle">Robinhood BTC · 15-minute cycles</h2>
+      <p class="mini" id="cycleStatus">Waiting for Observer data…</p>
+      <div id="cyclePlot" hidden>
+        <div class="cycle-key">
+          <div class="cross">Crosses again<strong id="crossPercent"></strong><span class="mini" id="crossCount"></span></div>
+          <div class="win">Current side wins<strong id="winPercent"></strong><span class="mini" id="winCount"></span></div>
+        </div>
+        <svg viewBox="0 0 326 140" role="img" aria-label="Crossings and official wins by time left. All values are listed below.">
+          <path d="M36 10H316 M36 60H316 M36 110H316" stroke="var(--j-line)"/>
+          <g text-anchor="end"><text x="30" y="14">100%</text><text x="30" y="64">50%</text><text x="30" y="114">0%</text></g>
+          <g><text x="36" y="133">14:30</text><text x="176" y="133" text-anchor="middle">7:30 left</text><text x="316" y="133" text-anchor="end">0:30</text></g>
+          <path id="cycleMarker" stroke="var(--j-dim)" stroke-dasharray="3 3"/>
+          <path id="crossLine" class="cross series"/><path id="winLine" class="win series"/>
+          <circle id="crossDot" class="cross"/><circle id="winDot" class="win"/>
+        </svg>
+        <p class="mini" id="cycleCoverage"></p>
+        <p class="mini">Crossings use Robinhood BTC prices. Wins use official results. Each verified result replaces one simulated sample until 100.</p>
+        <details><summary>All checkpoints and sample sizes</summary>
+          <p class="mini">Counts show real + simulated results.</p>
+          <table><thead><tr><th>Time left</th><th>Crosses</th><th>Wins</th></tr></thead><tbody id="cycleRows"></tbody></table>
+        </details>
+      </div>
+    </section>
+    <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
+      <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
+      <dl>
+        <div><dt>Payout win rate</dt><dd><strong id="accountRate">—</strong><span class="mini" id="accountOutcomes"></span></dd></div>
+        <div><dt>Net after fees</dt><dd><strong id="accountNet">—</strong><span class="mini" id="accountTrades"></span></dd></div>
+      </dl>
+      <p class="mini" id="accountCoverage">Checking saved history…</p>
+      <p class="mini">Includes direct Robinhood trades. Only matched payouts count toward win rate. Filled sales count toward net. Both samples use the same account history. The 14-day view counts purchases by fill time.</p>
+      <button id="readPredictActivity" type="button">Refresh account history</button>
+      <p class="mini" role="status" id="accountReadStatus"></p>
+    </section>
+    <section id="entryIntervals" class="section trade-history" aria-labelledby="intervalTitle">
+      <h2 id="intervalTitle">Entry results by fill time</h2>
+      <p class="mini">Latest 100 entries in each 30-second interval. Time starts at market open.</p>
+      <label for="entryPeriod">Elapsed time</label>
+      <select id="entryPeriod" disabled></select>
+      <p class="mini" id="entryStatus" role="status">Waiting for account history…</p>
+      <div id="entryResults" hidden>
+        <div id="entryActual"></div>
+        <div class="interval-estimate">
+          <h3>Rolling estimate</h3>
+          <strong id="entryEstimate"></strong>
+          <p class="mini" id="entryWeights"></p>
+          <p class="mini">Each simulated payout assumes +1¢ net per contract. Only verified outcomes count toward realized net.</p>
+        </div>
+        <details id="entryGroups"><summary>By side and price paid</summary><div id="entryBreakdown"></div></details>
+      </div>
+    </section>
+    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
+      <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · latest 100 matched payouts</h2>
+      <dl>
+        <div><dt>Actual results</dt><dd><strong id="actualWinRate">—</strong><span id="tradeOutcomes" class="mini">Checking verified results…</span></dd></div>
+        <div><dt>Used for EV</dt><dd><strong id="evWinRate">—</strong><span class="mini">50% maximum</span></dd></div>
+      </dl>
+      <p id="tradeSample" class="mini"></p>
+      <p id="appReceiptStatus" class="mini"></p>
+      <p class="mini">Includes direct trades across all dates in saved history. Filled sells are excluded. Entry EV uses the lower of the side forecast and the capped rate. Without payouts, the ceiling is 50%.</p>
+    </section>
     <section class="section"><div class="section-head"><h2>Status &amp; diagnostics</h2><button id="refreshSettings">Refresh status</button></div><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
     <section class="section"><h2>Session usage</h2><div class="usage"><div><p id="usageCalls" class="number">—</p><p class="label">Jev calls</p></div><div><p id="usageCost" class="number">Unknown</p><p class="label">Reported cost</p></div><div><p id="contextSize" class="number">Unknown</p><p class="label">Context size</p></div></div></section>
     <section class="section"><h2>Local public records</h2><p class="detail-copy">Recorded log preferred. Recent-snapshot fallback is labeled with its coverage.</p><div class="actions"><button id="exportJsonl">Export JSONL</button><button id="exportCsv">Export CSV</button><button id="exportContext">Context JSON</button></div><p id="exportStatus" role="status" class="detail-copy">Local files only.</p></section>

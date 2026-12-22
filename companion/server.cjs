@@ -9,6 +9,7 @@ const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitiz
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
+const {createBtcCycles,currentStats} = require('./btc-cycles.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
@@ -41,7 +42,7 @@ const sourceHash=files=>researchHash(files.map(file=>[file,readSource(file).toSt
 // These are repository code/dependency files, never credential backing stores,
 // environment files, runtime state, logs or agent instructions.
 const RUNTIME_FILES=[
-  'server.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
+  'server.cjs','btc-cycles.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
   'forecast.cjs','market-context.cjs','context-budget.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
   'public-settlement.cjs','public-book.cjs','public-btc.cjs','legend-public.cjs','observer-transport.cjs','safety-supervisor.cjs',
   'screenshot.cjs','log-store.cjs','incident-store.cjs','repair-dispatcher.cjs','credential-store.cjs','codex-usage.cjs','jev.cjs',
@@ -154,7 +155,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
-  const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader}));
+  const cycles=createBtcCycles(logFile+'.btc-cycles.sqlite');
+  const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader,
+    onSettlement:result=>{if(!collectorStopped)cycles.settle(result,now());}}));
   const runningCosts=createRunningCostEstimator({now});
   let shadowError=false;
   const researchMarks=[];let trimmedMarks=0,researchAt=-Infinity,researchCache=null,researchError=false;
@@ -184,6 +187,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   } catch { logStatus = 'restore_unavailable'; }
   function context(settings = {}) {
     const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
+    const stats=currentStats(cycles.snapshot(Date.parse(packet.asOf),collectorStopped));
+    if(stats)packet.btcCycleStats=stats;
     packet.evidenceAvailability.archiveStatus = logStatus;
     packet.evidenceAvailability.importedArchive = archiveMetadata ? {
       loadedAt:archiveMetadata.loadedAt,partial:archiveMetadata.archivePartial,
@@ -333,6 +338,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       const runtime=provider.runtimeState();
       const snapshotAt=now();
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, snapshotAt),
+        btcCycleStats:cycles.snapshot(snapshotAt,collectorStopped),
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
         manualUiDiagnostics:{version:1,views:[...manualUiViews.values()].map(value=>({...value,
@@ -394,7 +400,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
             :canonical[key]!==incoming.identity[key]))throw Error('noncanonical settlement identity');
           let result;try{result=await settlementReader.read(canonical);}catch{}
           const receipt=await SettlementProof.verifyTerminalProof(canonical,{status:'settled',identity,proof:result},now());
-          if(receipt){const {reason,...proof}=receipt;return reply(200,{status:'settled',identity,proof});}
+          if(receipt){
+            const {reason,...proof}=receipt;
+            if(!collectorStopped)cycles.settle({...identity,winner:proof.winner,observedAt:proof.observedAt},now());
+            return reply(200,{status:'settled',identity,proof});
+          }
           const allowed=new Set(['closed','identity_or_cutoff_unverified','reader_busy','settlement_unverified','response_invalid','response_too_large','request_timeout','request_failed']);
           return reply(200,{status:'unknown',reason:allowed.has(result?.reason)?result.reason:'settlement_unverified',identityFingerprint:fingerprint});
         }
@@ -473,7 +483,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
               return reply(409, {error:'command ID required'});
             }
             collectorStopped = !incoming.active;
-            if (collectorStopped) provider.stop();
+            if (collectorStopped) {cycles.stop();provider.stop();}
             collectorPhase = collectorStopped ? 'stopped' : 'waiting';
           } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed','boundary_wait','catching_up','verifying','clock_uncertain'].includes(incoming?.status)) {
             if (!collectorStopped) collectorPhase = incoming.status;
@@ -520,6 +530,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if (!append(record)) {
           return reply(507, {error:'log unavailable'});
         }
+        if(!collectorStopped&&!olderCycle&&(record.type==='observation'||record.type==='spot')){
+          cycles.observe(latest,latestSpot,Date.parse(record.evidenceReceivedAt));
+        }
         rememberResearchMark(record);
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
         remember(seen, hash);
@@ -534,11 +547,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
     getSafety:()=>{provider.reconcileContext();return safety.status();}});
   server.on('listening',()=>{timing.mark('listen','end','returned');healthTimer=setInterval(()=>{
+    if(!collectorStopped)cycles.advance(now());
     runningCosts.heartbeat(now());provider.reconcileContext();advanceShadow();
     void shadow.resolvePending().catch(()=>{shadowError=true;});
     void repair.drain().catch(()=>{});
   },healthIntervalMs);healthTimer.unref?.();});
-  server.on('close',()=>{clearInterval(healthTimer);repair.close();shadow.close();settlementReader.close();});
+  server.on('close',()=>{clearInterval(healthTimer);cycles.close();repair.close();shadow.close();settlementReader.close();});
   timing.mark('create_server','end','returned');return server;
 }
 

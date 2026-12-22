@@ -1,0 +1,111 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const path=require('node:path');
+const {pathToFileURL}=require('node:url');
+const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
+
+for(const [surface,width] of [['popup',410],['sidepanel',320]]){
+  test(surface+' shows the Observer chart and both account views only under Activity',async()=>{
+    const browser=await chromium.launch({headless:true});
+    try{
+      const page=await browser.newPage({viewport:{width,height:760}});
+      const errors=[],requests=[];
+      page.setDefaultTimeout(5000);
+      page.on('pageerror',e=>errors.push(e.message));
+      await page.route(/^https?:/,route=>{requests.push(route.request().url());return route.abort();});
+      await page.addInitScript(()=>{
+        window.messages=[];
+        window.intervals={unassigned:1,rows:Array.from({length:30},(_,index)=>{
+          const sample=[0,15,29,30,90,99,100][index]??0;
+          const metrics={entries:sample,wins:0,losses:sample,sample,pending:0,ambiguous:0,sales:0,coverage:'partial',
+            netCents:sample?-3*sample:null,contracts:sample,averageNetCents:sample?-3:null};
+          return {index,...metrics,preview:{verified:sample,simulated:100-sample,estimateNetCents:(100-4*sample)/100},
+            groups:sample?[{...metrics,side:'NO',priceCents:2}]:[]};
+        })};
+        window.chrome??={};
+        window.chrome.storage={local:{get:async()=>({enabled:false}),set:async()=>{}},onChanged:{addListener(){}}};
+        window.chrome.runtime={sendMessage:async({type})=>{
+          messages.push(type);
+          const now=Date.now();
+          if(type==='OWN_POOL_STATUS')return {schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
+            state:'ready',validatedAt:now,evHistory:{wins:60,losses:40,settled:100,pending:0,actualRate:.6,evRate:.5,checkedAt:now,complete:true}};
+          if(type==='PREDICT_ACTIVITY_READ'||type==='PREDICT_ACTIVITY_STATUS'){
+            const wins=type==='PREDICT_ACTIVITY_READ'?3:2;
+            return {intervals:structuredClone(intervals),checkedAt:now,status:'history_range_read',wins,losses:4-wins,actualRate:wins/4,
+              pairedPayouts:4,pairedSells:0,buys:4,sells:0,netCents:42};
+          }
+          return {};
+        }};
+        window.stats={recordedCycles:42,side:'NO',checkpointSeconds:450,
+          points:Array.from({length:29},(_,i)=>({secondsLeft:870-i*30,crossPercent:Math.round(100-i*100/28),
+            winPercent:Math.round(50+i*50/28),crossCount:30,winCount:20}))};
+        window.fetch=async url=>({ok:true,json:async()=>url.endsWith('/snapshot')?{btcCycleStats:structuredClone(stats)}:{}});
+      });
+      await page.goto(pathToFileURL(path.resolve(__dirname,'../extension/'+surface+'.html')).href);
+      const chart=page.locator('#activity .cycle-chart');
+      const text=id=>page.locator('#'+id).textContent();
+      assert.equal(await chart.isVisible(),false);
+      await page.locator('#activityTab').click();
+      assert.deepEqual(errors,[]);
+      assert.equal(await chart.isVisible(),true);
+      assert.equal(await page.locator('#activity #readPredictActivity').isVisible(),true);
+      assert.equal(await page.locator('#activity #tradeHistory').isVisible(),true);
+      assert.equal(await text('actualWinRate'),'60%');
+      assert.equal(await text('evWinRate'),'50%');
+      assert.equal(await text('accountRate'),'50%');
+      assert.match(await text('cycleStatus'),/^NO side · 7:30 left/);
+      assert.equal(await text('cycleCoverage'),'42 of 672 markets recorded');
+      assert.equal(await text('crossPercent'),'50%');
+      assert.equal(await text('winPercent'),'75%');
+      assert.equal(await text('crossCount'),'30 real · 70 simulated');
+      assert.equal(await text('winCount'),'20 real · 80 simulated');
+      assert.equal(await page.locator('#cycleRows tr').count(),29);
+      assert.deepEqual(await page.locator('#cycleRows tr[aria-current] td').allTextContents(),['7:30','50% (30 + 70)','75% (20 + 80)']);
+      assert.equal(await page.locator('#crossDot').getAttribute('cx'),'176');
+      assert.equal(await chart.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+      const interval=page.locator('#entryPeriod');
+      assert.equal(await interval.locator('option').count(),30);
+      assert.match(await interval.locator('option').last().textContent(),/14:30 – 15:00/);
+      for (const [index,sample,estimate] of [[0,0,'+1'],[1,15,'+0.4'],[2,29,'−0.16'],[3,30,'−0.2'],[4,90,'−2.6'],[5,99,'−2.96'],[6,100,'−3']]){
+        await interval.selectOption(String(index));
+        assert.equal(await text('entryWeights'),sample+' verified · '+(100-sample)+' simulated');
+        assert.equal(await text('entryEstimate'),estimate.replace('−','-')+'¢ per contract');
+        assert.match(await text('entryStatus'),sample<30?/of 30 verified/:/milestone reached/);
+      }
+      await interval.selectOption('3');
+      assert.match(await text('entryBreakdown'),/NO · 2¢ paid/);
+      assert.match(await text('entryActual'),/Realized net after fees -90¢/);
+      assert.equal(await page.locator('#entryIntervals').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+      if(process.env.PMAI_ACTIVITY_SCREENSHOTS){
+        await page.locator('#activity').screenshot({path:path.join(process.env.PMAI_ACTIVITY_SCREENSHOTS,surface+'.png')});
+      }
+      await page.evaluate(()=>{intervals.rows[3]={...intervals.rows[2],index:3};});
+      await page.locator('#readPredictActivity').click();
+      assert.equal(await text('entryWeights'),'29 verified · 71 simulated');
+      assert.equal(await text('entryEstimate'),'-0.16¢ per contract');
+      assert.equal(await text('accountRate'),'75%');
+      assert.equal(await text('winPercent'),'75%');
+      assert.deepEqual(await page.evaluate(()=>messages.filter(t=>t==='PREDICT_ACTIVITY_READ'||t==='WORKFLOW_START'||t==='AUTO_ARM')),['PREDICT_ACTIVITY_READ']);
+      await page.evaluate(()=>{
+        stats.recordedCycles=672;
+        Object.assign(stats.points[14],{crossPercent:null,crossCount:0,winPercent:46,winCount:267});
+      });
+      await page.locator('#refreshSettings').click();
+      await page.waitForFunction(()=>document.getElementById('winPercent').textContent==='46%');
+      assert.equal(await text('crossPercent'),'—');
+      assert.equal((await page.locator('#crossLine').getAttribute('d')).split('M').length,3);
+      assert.equal(await page.locator('#crossDot').getAttribute('r'),'0');
+      await page.evaluate(()=>{stats.side=null;stats.checkpointSeconds=null;});
+      await page.locator('#refreshSettings').click();
+      assert.match(await text('cycleStatus'),/^Side unknown · YES preview · No active checkpoint/);
+      assert.equal(await text('winPercent'),'—');
+      assert.equal(await page.locator('#cycleMarker').getAttribute('d'),'');
+      await page.evaluate(()=>{window.stats=null;});
+      await page.locator('#refreshSettings').click();
+      assert.equal(await page.locator('#cyclePlot').isVisible(),false);
+      assert.equal(await text('cycleStatus'),'Observer chart unavailable.');
+      assert.deepEqual(requests,[]);
+      assert.deepEqual(errors,[]);
+    }finally{await browser.close();}
+  });
+}
