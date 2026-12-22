@@ -9,13 +9,14 @@ const {roundKey} = require('../extension/market.js');
 const iso = ms => new Date(ms).toISOString();
 const Q = 900000;
 
-function record(book,n,offset,price,age=0) {
+function record(book,n,offset,price,age=0,change=()=>{}) {
   const now = Q*n+offset, window = {start:iso(n*Q),end:iso((n+1)*Q)};
   const sourceUrl = 'https://robinhood.com/events/btc-test-'+n, threshold = '100.00';
   const sourceHealth = {lastReadAt:iso(now),lastSourceUpdateAt:iso(now-age),sourceStatus:'fresh'};
   const event = {roundKey:roundKey(window,threshold,sourceUrl),sourceUrl,window,threshold,
     observedAt:iso(now),terms:{condition:'fixture'},conflicts:[],sourceHealth:{...sourceHealth,lastSourceUpdateAt:iso(now)}};
   const spot = {price,observedAt:iso(now),...sourceHealth,sourceEvidence:{kind:'robinhood-public-btc'}};
+  change(event,spot);
   book.observe(event,spot,now);
   return {sourceUrl,window,threshold,condition:event.terms.condition};
 }
@@ -61,6 +62,31 @@ test('as-of excludes delayed prices and stale prices, touch never crosses, incom
   assert.deepEqual(last(prices),{side:'NO',crossed:false});
   prices.splice(3,1);
   assert.deepEqual(last(prices),{side:'NO',crossed:null});
+});
+
+test('fresh BTC reversals count with unchanged contract quotes, including paired Observer reads',t=>{
+  for(const kind of ['public','paired','unsupported','stale']){
+    const book=createBtcCycles(':memory:');
+    t.after(()=>book.close());
+    record(book,1,870000,'$101.00');
+    record(book,1,871000,'$99.00',0,(event,spot)=>{
+      event.sourceHealth.sourceStatus='stale';
+      event.sourceHealth.lastSourceUpdateAt=iso(Q+862000);
+      if(kind==='stale')event.sourceHealth.lastReadAt=iso(Q+862000);
+      if(kind!=='public')delete spot.sourceEvidence;
+      if(kind==='paired'||kind==='stale'){
+        event.acquisition={status:'paired'};
+        event.spotContext=spot;
+      }
+    });
+    const valid=kind==='public'||kind==='paired';
+    assert.equal(book.snapshot(Q+871000,false).side,valid?'NO':null);
+    for(let ms=872000;ms<Q;ms+=2000)record(book,1,ms,'$101.00');
+    book.advance(2*Q);
+    const point=book.snapshot(2*Q,false).points[28];
+    assert.equal(point.crossCount,1);
+    assert.equal(point.crossPercent,valid?1:0);
+  }
 });
 
 test('restart, duplicate replay, correction and chronological replacement at 1/671/672/673',t=>{

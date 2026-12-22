@@ -117,18 +117,22 @@ function createBtcCycles(file) {
     const end = Date.parse(event?.window?.end), start = end - WINDOW;
     const id = event?.roundKey;
     const observed = Date.parse(event?.observedAt);
+    const read = Date.parse(event?.sourceHealth?.lastReadAt ?? event?.observedAt);
     live = null;
     if (!id || !event.terms || event.conflicts.length || start > now || end <= now ||
         !(observed >= start && observed <= now && now-observed < FRESH) ||
-        !sourceFresh(event.sourceHealth,now) || rows.has(id)) return;
+        !(read >= start && read <= now && now-read < FRESH) || rows.has(id)) return;
     if (!current) {
       open();
       const target = cents(event.threshold), condition = event.terms.condition;
       db.prepare("INSERT INTO cycles(id,end,target,condition,prices) VALUES(?,?,?,?,'[]')").run(id,end,target,condition);
       current = {id,end,target,condition,prices:[]};
     }
+    const pairedBtc = event.acquisition?.status === 'paired' && event.spotContext &&
+      event.spotContext.observedAt === spot?.observedAt && event.spotContext.price === spot?.price &&
+      event.spotContext.lastSourceUpdateAt === spot?.lastSourceUpdateAt;
     if (id !== current.id || event.terms.condition !== current.condition ||
-        spot?.sourceEvidence?.kind !== 'robinhood-public-btc' || !sourceFresh(spot,now) ||
+        (!pairedBtc && spot?.sourceEvidence?.kind !== 'robinhood-public-btc') || !sourceFresh(spot,now) ||
         !(Date.parse(spot.observedAt) <= now)) return;
     const source = Date.parse(spot.lastSourceUpdateAt), price = cents(spot.price);
     if (source < start || !Number.isSafeInteger(price) || price <= 0) return;
@@ -138,7 +142,7 @@ function createBtcCycles(file) {
       current.prices.push([now,source,price]);
       db.prepare('UPDATE cycles SET prices=? WHERE id=?').run(JSON.stringify(current.prices),id);
     } else if (last[2] !== price) return;
-    live = {at:now,side:sideOf(price-current.target),expires:Math.min(source,Date.parse(event.sourceHealth.lastSourceUpdateAt))+FRESH};
+    live = {at:now,side:sideOf(price-current.target),expires:Math.min(source,read,observed)+FRESH};
   }
 
   function settle(result, now) {
