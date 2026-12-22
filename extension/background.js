@@ -58,11 +58,13 @@ chrome.runtime.onInstalled?.addListener(()=>{
 const publicCapture = globalThis.PublicCapture?.createCapture(chrome,fetch);
 const tabNavigationVersions=new Map(),replacedTabs=new Map();
 let collectorBindingVersion=0,marketVersion=0;
-chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);});
+chrome.tabs.onReplaced?.addListener((added,removed)=>{replacedTabs.set(removed,added);releaseHistoryTab(removed);});
+chrome.tabs.onRemoved?.addListener(releaseHistoryTab);
 chrome.tabs.onUpdated?.addListener((tabId,change)=>{
+  if(change.url&&change.url!==predictHistoryUrl)releaseHistoryTab(tabId);
   if(change.status==='complete'&&chrome.storage.session){
-    void chrome.storage.session.get('predictHistoryReload').then(({predictHistoryReload:reload})=>{
-      if(reload?.tabId!==tabId)return;
+    void chrome.storage.session.get(['predictHistoryReload','dedicatedHistoryId','dedicatedHistoryDocument']).then(state=>{
+      if(state.predictHistoryReload?.tabId!==tabId&&(state.dedicatedHistoryId!==tabId||state.dedicatedHistoryDocument))return;
       const read=()=>checkPredictHistory(true).catch(()=>{});
       return historyTask?historyTask.then(read,read):read();
     }).catch(()=>{});
@@ -1478,6 +1480,7 @@ function queueSettlementProof(context,state){
 const observerInstanceId=globalThis.crypto?.randomUUID?.()||null;
 let observerSocket=null,connectionEpoch=0,pairedCollecting=false,pairOwner=null,connectionGeneration=null,lastSocketCycle=-1,observerRunCanRecover=false;
 chrome.tabs.onActivated?.addListener(({tabId})=>{
+  releaseHistoryTab(tabId);
   if(pairOwner&&tabId===pairOwner.spotTabId)pairOwner.spotActivated=true;
 });
 let recordDrain=false;
@@ -2659,19 +2662,19 @@ async function scanPredictActivity(){
   if(!quiet())return {status:'submission_pending'};
   const session=chrome.storage.session;
   if(!session)return fail;
-  let {dedicatedHistoryId:id,offeredHistory:offered}=await session.get(['dedicatedHistoryId','offeredHistory']);
-  if(!Number.isInteger(id)||offered!==command){
-    if(!await offerHistory(command,quiet,null))return {status:'history_tab_required'};
-    id=null;
+  const target=await resolveHistoryTab(command,quiet,null);
+  if(!target?.dedicated)return {status:'history_tab_required'};
+  const {id,windowId}=target.tab;
+  if(target.created){
     for(let i=0;i<8&&quiet();i++){
       await new Promise(resolve=>setTimeout(resolve,1000));
       const state=await session.get(['dedicatedHistoryId','offeredHistory']);
-      if(state.offeredHistory!==command||!Number.isInteger(state.dedicatedHistoryId)||!quiet())return fail;
-      const opened=await chrome.tabs.get(state.dedicatedHistoryId);
+      if(state.offeredHistory!==command||state.dedicatedHistoryId!==id||!quiet())return fail;
+      const opened=await chrome.tabs.get(id);
       if(opened.active)return fail;
-      if(i>=4&&opened.status==='complete'&&!opened.pendingUrl){id=opened.id;break;}
+      if(i>=4&&opened.status==='complete'&&!opened.pendingUrl)break;
+      if(i===7)return {status:'history_opening'};
     }
-    if(!Number.isInteger(id)||!quiet())return {status:'history_opening'};
   }
   const navigation=tabNavigationVersions.get(id)||0;
   async function safe(){
@@ -2681,8 +2684,7 @@ async function scanPredictActivity(){
     return quiet()&&authority.dedicatedHistoryId===id&&authority.offeredHistory===command&&!authority.predictHistoryReload
       &&state.enabled===true&&state.collectorCommandId===command&&state[ownEnrollmentKey]?.ledgerId===owner.ledgerId
       &&state[ownEnrollmentKey].profileScope===owner.profileScope&&navigation===(tabNavigationVersions.get(id)||0)
-      &&tab.id===id&&tab.active===false&&tab.url===predictHistoryUrl&&tab.status==='complete'
-      &&!tab.discarded&&!tab.frozen&&!tab.pendingUrl;
+      &&tab.id===id&&tab.active===false&&historyTabReady(tab,windowId);
   }
   // Worker counters reset on suspension. The observer command, owner, tab,
   // pinned document and content script's prefix check survive a worker restart.
@@ -2692,6 +2694,8 @@ async function scanPredictActivity(){
   if(prior)await session.set({activityContinuation:null});
   let {fills=[],payouts=[],documentId=null,unverified=0,reachedCutoff=false,checkedAt,
     cursor=0,previousHistoryRequest=null,restarted=false}=resumeActivity(prior,saved[activityKey],scope);
+  if(target.documentId&&documentId&&documentId!==target.documentId)return fail;
+  documentId??=target.documentId??null;
   let exhausted=false,latestCovered=false,more=false,oldestCovered=null;
   let nextDepthCheck=200;
   const input=()=>({ledgerId:owner.ledgerId,profileScope:owner.profileScope,
@@ -2717,6 +2721,7 @@ async function scanPredictActivity(){
       ||!Number.isSafeInteger(result.observedAt)||!Number.isSafeInteger(receivedAt)
       ||result.observedAt<start||receivedAt<result.observedAt||receivedAt>Date.now()||Date.now()-start>=5000)return fail;
     documentId=receipt.documentId;
+    if(request===0&&!target.documentId)await session.set({dedicatedHistoryDocument:{id,windowId,documentId}});
     const {historicalFills,historicalPayouts,historyPage:p}=result;
     if(!Array.isArray(historicalFills)||!Array.isArray(historicalPayouts)||historicalFills.length+historicalPayouts.length>1
       ||!p||!['advanced','rendered','waiting','exhausted','incomplete','changed'].includes(p.pagination)
@@ -2805,7 +2810,7 @@ let historyTask=null;
 const predictHistoryUrl='https://robinhood.com/account/history?type=eventContracts';
 // Remember an already offered tab for this observation command. Closing it
 // must not cause a new tab every 30 seconds or on the next worker wake.
-let offeredHistory=null;
+let offeredHistory=null,historyOpening=false;
 // Derive work from durable execution windows. A missed alarm is recovered by
 // the ordinary observer heartbeat or a fresh Start, including after a restart.
 function historySchedule(ends,now){
@@ -2818,17 +2823,79 @@ function historySchedule(ends,now){
   if(chrome.alarms?.create)void Promise.resolve(chrome.alarms.create('predict-history-due',{when})).catch(()=>{});
   return due;
 }
-async function offerHistory(commandId,current,due){
+function releaseHistoryTab(id){
   const session=chrome.storage.session;
-  const offered=session?(await session.get('offeredHistory')).offeredHistory:offeredHistory;
-  if(offered===commandId||offeredHistory===commandId||!current()||!chrome.tabs.create)return false;
-  const state=await chrome.storage.local.get(['enabled','collectorCommandId']);
-  if(!current()||state.enabled!==true||state.collectorCommandId!==commandId)return false;
-  const created=await chrome.tabs.create({url:predictHistoryUrl,active:false});
-  offeredHistory=commandId;
-  if(session)await session.set({offeredHistory:commandId,...(Number.isInteger(created?.id)?
-    {dedicatedHistoryId:created.id,...(due!==null?{predictHistoryReload:{due,tabId:created.id,documentId:null}}:{})}:{})});
-  return true;
+  if(session)void session.get('dedicatedHistoryId').then(state=>{
+    if(state.dedicatedHistoryId===id)return session.set({dedicatedHistoryId:null,dedicatedHistoryDocument:null});
+  }).catch(()=>{});
+}
+function historyPage(tab){
+  return [tab.url,tab.pendingUrl].some(url=>/^https:\/\/robinhood\.com\/account\/history\/?(?:[?#]|$)/.test(url));
+}
+function historyTabReady(tab,windowId){
+  return Number.isInteger(tab.id)&&tab.id>=0&&tab.windowId===windowId&&tab.incognito===false
+    &&tab.url===predictHistoryUrl&&tab.status==='complete'&&!tab.pendingUrl&&!tab.discarded&&!tab.frozen;
+}
+async function renewHistoryTab(tab,authority,commandId,eventTabId,current){
+  const {id,windowId}=tab,{documentId}=authority.dedicatedHistoryDocument;
+  const requestId=crypto.randomUUID(),start=Date.now(),navigation=tabNavigationVersions.get(id);
+  const pending=new Promise((resolve,reject)=>{
+    predictHistoryRequests.set(requestId,{tabId:id,url:predictHistoryUrl,resolve});
+    chrome.tabs.sendMessage(id,{type:'predictHistoryRead',requestId,orderIds:[],checkRefresh:true},
+      {frameId:0,documentId}).catch(reject);
+  });
+  try{
+    const proof=await messageDeadline(pending,2000),result=proof.result;
+    if(proof.documentId!==documentId||result?.requestId!==requestId||result.readSafe!==true||result.refreshSafe!==true
+      ||!Number.isSafeInteger(result.observedAt)||!Number.isSafeInteger(proof.receivedAt)
+      ||result.observedAt<start||proof.receivedAt<result.observedAt||proof.receivedAt>Date.now()||Date.now()-start>=5000)return false;
+    const session=chrome.storage.session;
+    const [latest,state,owner]=await Promise.all([chrome.tabs.get(id),chrome.storage.local.get(['enabled','collectorCommandId','eventTabId']),
+      session.get(['dedicatedHistoryId','dedicatedHistoryDocument','offeredHistory'])]);
+    if(!current()||state.enabled!==true||state.collectorCommandId!==commandId||state.eventTabId!==eventTabId
+      ||latest.id!==id||latest.active!==false||!historyTabReady(latest,windowId)||tabNavigationVersions.get(id)!==navigation
+      ||owner.offeredHistory!==authority.offeredHistory||owner.dedicatedHistoryId!==id
+      ||owner.dedicatedHistoryDocument?.documentId!==documentId)return false;
+    await session.set({offeredHistory:commandId});
+    return true;
+  }catch{return false;}
+  finally{predictHistoryRequests.delete(requestId);}
+}
+async function resolveHistoryTab(commandId,current,due){
+  const {eventTabId}=await chrome.storage.local.get(['eventTabId']);
+  if(!Number.isInteger(eventTabId)||!current())return null;
+  const event=await chrome.tabs.get(eventTabId),windowId=event.windowId;
+  if(event.id!==eventTabId||event.incognito!==false||!Number.isInteger(windowId)||windowId<0)return null;
+  const session=chrome.storage.session;
+  // Pending navigations may still have a different committed URL. A different
+  // History filter blocks creation but never authorizes a receipt read.
+  const matches=(await chrome.tabs.query({windowId})).filter(historyPage);
+  const authority=await session?.get(['offeredHistory','dedicatedHistoryId','dedicatedHistoryDocument','predictHistoryReload']);
+  if(!current()||historyOpening)return null;
+  if(matches.length){
+    const [tab]=matches;
+    if(matches.length!==1||!historyTabReady(tab,windowId))return null;
+    const binding=authority?.dedicatedHistoryDocument,previous=authority?.predictHistoryReload;
+    const pinned=binding?.id===tab.id&&binding.windowId===windowId&&typeof binding.documentId==='string'&&binding.documentId.length>0;
+    const dedicated=commandId!==null&&authority?.dedicatedHistoryId===tab.id&&tab.active===false
+      &&(authority.offeredHistory===commandId||pinned&&Number.isSafeInteger(authority.offeredHistory)
+        &&authority.offeredHistory>0&&authority.offeredHistory<commandId&&await renewHistoryTab(tab,authority,commandId,eventTabId,current));
+    return {tab,dedicated,previous,documentId:dedicated&&pinned&&previous?.tabId!==tab.id?binding.documentId:null};
+  }
+  if(commandId===null||authority?.offeredHistory===commandId||offeredHistory===commandId||!chrome.tabs.create)return null;
+  historyOpening=true;
+  try{
+    const state=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId']);
+    if(!current()||state.enabled!==true||state.collectorCommandId!==commandId||state.eventTabId!==eventTabId)return null;
+    const existing=await chrome.tabs.query({url:'https://robinhood.com/account/history*'});
+    if(!current()||existing.some(tab=>!tab.url&&!tab.pendingUrl||historyPage(tab)))return null;
+    const tab=await chrome.tabs.create({url:predictHistoryUrl,active:false,windowId});
+    offeredHistory=commandId;
+    const dedicated=!!session&&Number.isInteger(tab?.id)&&tab.id>=0&&tab.windowId===windowId&&tab.incognito===false&&tab.active===false;
+    if(session)await session.set({offeredHistory:commandId,dedicatedHistoryId:dedicated?tab.id:null,dedicatedHistoryDocument:null,
+      ...(dedicated&&due!==null?{predictHistoryReload:{due,tabId:tab.id,documentId:null}}:{})});
+    return {tab,dedicated,created:true};
+  }finally{historyOpening=false;}
 }
 let historyRetry=null;
 function retryHistory(attempt,epoch,version){
@@ -2922,27 +2989,14 @@ async function collectPredictHistory(automatic,check){
   const candidates=targets.flatMap(row=>PredictHistory.confirmationHints([row]).map(hint=>({attemptId:row.attemptId,hint})));
   const confirmations=candidates.map(item=>item.hint);
   if(!orderIds.length&&!confirmations.length&&!settlementIds.length)return {status:unresolved.length||comparisons.some(row=>!row.matched)?'history_terms_unverified':'no_known_receipts'};
-  const previous=session?(await session.get('predictHistoryReload')).predictHistoryReload:null;
-  let tabs=(await chrome.tabs.query({url:'https://robinhood.com/account/history*'}))
-    .filter(tab=>Number.isInteger(tab.id)&&(PredictHistory.isHistoryUrl(tab.url)||PredictHistory.isHistoryUrl(tab.pendingUrl)));
-  if(tabs.length>1&&session){
-    const {dedicatedHistoryId}=await session.get('dedicatedHistoryId');
-    tabs=tabs.filter(t=>t.id===dedicatedHistoryId);
-    if(!tabs.length&&!needsRefresh)return {status:'history_tab_required'};
-  }
-  if(automatic&&!tabs.length&&await offerHistory(owner.collectorCommandId,quiet,refreshAt))return {status:'history_opening'};
-  if(tabs.length!==1||tabs[0].discarded||tabs[0].frozen||tabs[0].pendingUrl||tabs[0].status==='loading'
-    ||!PredictHistory.isHistoryUrl(tabs[0].url))return {status:'history_tab_required'};
-  const [tab]=tabs,navigation=tabNavigationVersions.get(tab.id)||0;
+  const target=await resolveHistoryTab(automatic?owner.collectorCommandId:null,quiet,refreshAt);
+  if(!target)return {status:'history_tab_required'};
+  if(target.created)return {status:'history_opening'};
+  const {tab,dedicated,previous}=target,navigation=tabNavigationVersions.get(tab.id)||0;
   const sameTab=()=>navigation===(tabNavigationVersions.get(tab.id)||0);
-  // A user-visible tab must retain its content. Prefer a separate worker-owned
-  // document for the scheduled read, and leave refresh due until verified.
-  if(needsRefresh&&tab.active&&session){
-    if(await offerHistory(owner.collectorCommandId,quiet,refreshAt))return {status:'history_opening'};
-    return {status:'history_refresh_deferred'};
-  }
-  const canRefresh=needsRefresh&&tab.active===false&&tab.url===predictHistoryUrl&&tab.status==='complete'
-    &&!!chrome.storage.session&&!!chrome.tabs.reload;
+  const canExpand=dedicated&&tab.active===false;
+  const canRefresh=needsRefresh&&canExpand&&!!chrome.tabs.reload;
+  if(needsRefresh&&!canRefresh)return {status:'history_refresh_deferred'};
   let refreshed=false;
   let document=null,updated=0,corroborated=0;
   // The bridge accepts at most 256 exact, already-owned IDs per read. Each batch
@@ -2952,9 +3006,13 @@ async function collectPredictHistory(automatic,check){
   if(!batches.length&&confirmations.length)batches.push([]);
   if(settlementIds.length)batches.push(settlementIds);
   for(const [offset,batch] of batches.entries()){
-    if(!quiet()||!sameTab())return {status:'history_unverified',updated};
+    const [before,authority]=await Promise.all([chrome.tabs.get(tab.id),
+      canExpand?session.get(['dedicatedHistoryId','offeredHistory']):null]);
+    if(!quiet()||!sameTab()||before.id!==tab.id||!historyTabReady(before,tab.windowId)
+      ||canExpand&&(before.active!==false||authority.dedicatedHistoryId!==tab.id||authority.offeredHistory!==owner.collectorCommandId))
+      return {status:'history_unverified',updated};
     const requestId=crypto.randomUUID(),requestStartedAt=Date.now();
-    const knownHints=automatic&&tab.active===false?batch.flatMap(id=>{
+    const knownHints=canExpand?batch.flatMap(id=>{
       const target=known.get(id);
       return target?.marketWindow&&(needsRefresh||['UNKNOWN','PENDING','PARTIALLY_FILLED'].includes(target.state))
         ?PredictHistory.confirmationHints([target]):[];
@@ -2966,21 +3024,17 @@ async function collectPredictHistory(automatic,check){
         ...(canRefresh&&offset===0?{checkRefresh:true}:{}),
         ...(offset===0&&confirmations.length?{confirmations}:{}),
         ...(knownHints.length?{knownHints}:{}),
-        ...(automatic&&tab.active===false&&(knownHints.length||offset===0&&confirmations.length)
+        ...(canExpand&&(knownHints.length||offset===0&&confirmations.length)
           &&(!canRefresh||previous?.tabId===tab.id&&previous.due===refreshAt)?{expandMatching:true}:{})},
-        {frameId:0}).catch(reject);
+        {frameId:0,...(target.documentId?{documentId:target.documentId}:{})}).catch(reject);
     });
     try{receipt=await messageDeadline(pending,2000);}
-    catch(error){
-      // A missing receiver cannot attest that a hidden page is untouched.
-      if(automatic&&session&&missingReceiver(error)&&tab.active===false&&tab.url===predictHistoryUrl
-        &&previous?.tabId!==tab.id&&await offerHistory(owner.collectorCommandId,()=>quiet()&&sameTab(),refreshAt))
-        return {status:'history_opening'};
-      return {status:'history_unverified',updated};
-    }finally{predictHistoryRequests.delete(requestId);}
+    catch{return {status:'history_unverified',updated};}
+    finally{predictHistoryRequests.delete(requestId);}
     const {result,documentId,receivedAt}=receipt,after=await chrome.tabs.get(tab.id);
-    const isCurrent=()=>quiet()&&sameTab()&&after.url===tab.url&&!after.discarded&&!after.frozen&&!after.pendingUrl&&after.status!=='loading';
-    if(!isCurrent()||document!==null&&document!==documentId||result?.requestId!==requestId||!Number.isSafeInteger(result.observedAt)
+    const isCurrent=()=>quiet()&&sameTab()&&after.id===tab.id&&historyTabReady(after,tab.windowId);
+    if(!isCurrent()||target.documentId&&documentId!==target.documentId||document!==null&&document!==documentId
+      ||result?.requestId!==requestId||!Number.isSafeInteger(result.observedAt)
       ||!Array.isArray(result.rows)||result.rows.length>batch.length||!result.rows.every(row=>batch.includes(row?.brokerOrderId)))
       return {status:'history_unverified',updated};
     document=documentId;
@@ -2990,24 +3044,20 @@ async function collectPredictHistory(automatic,check){
     // Only a later scheduled read may re-enter the guarded navigation below.
     if(previous?.tabId===tab.id&&document===previous.documentId
       &&!(offset===0&&needsRefresh&&refreshAt>previous.due))return {status:'history_refresh_pending'};
-    if(offset===0&&needsRefresh&&session){
+    if(offset===0&&canRefresh){
       const waiting=previous?.tabId===tab.id&&previous.due===refreshAt;
       const readable=waiting&&document!==previous.documentId&&result.readSafe===true;
-      if(!canRefresh||!readable&&result.refreshSafe!==true||after.active!==false||after.status!=='complete'){
-        if(immediate&&!waiting&&await offerHistory(owner.collectorCommandId,isCurrent,refreshAt))return {status:'history_opening'};
-        return {status:'history_refresh_deferred'};
-      }
+      if(!readable&&result.refreshSafe!==true||after.active!==false)return {status:'history_refresh_deferred'};
       if(waiting&&document!==previous.documentId){
         refreshed=true;
       }else{
         const latest=await chrome.tabs.get(tab.id);
-        if(!isCurrent()||latest.active!==false||latest.pendingUrl||latest.status!=='complete'
-          ||latest.url!==predictHistoryUrl||latest.frozen||latest.discarded)return {status:'history_refresh_deferred'};
+        if(!isCurrent()||latest.id!==tab.id||latest.active!==false||!historyTabReady(latest,tab.windowId))return {status:'history_refresh_deferred'};
         await chrome.storage.session.set({predictHistoryReload:{due:refreshAt,tabId:tab.id,documentId:document}});
         try{
-          const final=await chrome.tabs.get(tab.id);
-          if(!isCurrent()||final.active!==false||final.pendingUrl||final.status!=='complete'
-            ||final.url!==predictHistoryUrl||final.frozen||final.discarded){
+          const [final,authority]=await Promise.all([chrome.tabs.get(tab.id),session.get(['dedicatedHistoryId','offeredHistory'])]);
+          if(!isCurrent()||authority.dedicatedHistoryId!==tab.id||authority.offeredHistory!==owner.collectorCommandId
+            ||final.id!==tab.id||final.active!==false||!historyTabReady(final,tab.windowId)){
             await chrome.storage.session.set({predictHistoryReload:null});
             return {status:'history_refresh_deferred'};
           }
@@ -3018,6 +3068,10 @@ async function collectPredictHistory(automatic,check){
         }
         return {status:'history_refresh_pending'};
       }
+    }
+    if(offset===0&&canExpand&&!target.documentId){
+      await session.set({dedicatedHistoryDocument:{id:tab.id,windowId:tab.windowId,documentId}});
+      if(!isCurrent())return {status:'history_unverified',updated};
     }
     check.readAt=result.observedAt;
     if(offset===0&&Number.isSafeInteger(result.corroborated)&&result.corroborated>0&&result.corroborated<=confirmations.length)

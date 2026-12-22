@@ -5,15 +5,15 @@ const start=code.indexOf('const predictHistoryRequests='),end=code.indexOf('chro
 const origin='https://robinhood.com/account/history?type=eventContracts';
 const marker={schema:'app-owned-enrollment/v1',ledgerId:'local',profileScope:'scope'};
 function fixture(persisted={}){
-  const now=Date.parse('2026-12-20T23:00Z'),events=[],memory={enabled:true,collectorCommandId:8,appOwnedEntryEnrollment:marker};
-  const dedicated={id:4,status:'complete',active:false,url:origin};
+  const now=Date.parse('2026-12-20T23:00Z'),events=[],memory={enabled:true,eventTabId:1,collectorCommandId:8,appOwnedEntryEnrollment:marker};
+  const dedicated={id:4,windowId:7,incognito:false,status:'complete',active:false,url:origin};
   const ctx={memory,events,dedicated,now,document:'doc',online:true};
   const storage={get:async()=>structuredClone(memory),set:async val=>{
     assert.deepEqual(Object.keys(val),['verifiedPredictActivity']);
     if(ctx.fail)throw Error('disk');
     Object.assign(memory,structuredClone(val));
   }};
-  const tabs={get:async()=>({...dedicated}),sendMessage:async(id,msg,scope)=>{
+  const tabs=ctx.tabs={query:async()=>[dedicated],get:async id=>id===1?{id,windowId:7,incognito:false}:{...dedicated},sendMessage:async(id,msg,scope)=>{
     assert.equal(id,4);assert.equal(scope.frameId,0);assert.equal(msg.type,'predictHistoryRead');
     assert.equal(msg.readHistoricalFills,true);assert.equal(msg.expandHistorical,true);assert.deepEqual([...msg.orderIds],[]);
     events.push(msg.historyCursor);
@@ -24,7 +24,7 @@ function fixture(persisted={}){
     if(ctx.corrupt)ctx.corrupt(result);
     ctx.api.pending.get(msg.requestId).resolve({result,documentId:ctx.document,receivedAt:ctx.now});
   }};
-  const session={get:async()=>({...structuredClone(persisted),dedicatedHistoryId:ctx.online?4:null,offeredHistory:8}),
+  const session={get:async()=>({dedicatedHistoryId:ctx.online?4:null,offeredHistory:8,...structuredClone(persisted)}),
     set:async patch=>Object.assign(persisted,structuredClone(patch))};
   const chrome={storage:{local:storage,session},tabs};
   const sandbox={chrome,ownEnrollmentKey:'appOwnedEntryEnrollment',privateRequests:new Set(),autoSession:{status:()=>({state:ctx.busy?'submitting':'off'})},
@@ -37,6 +37,45 @@ function fixture(persisted={}){
   ctx.api=vm.runInNewContext(code.slice(start,end)+'\n({run:backfillPredictActivity,read:predictActivityStatus,pending:predictHistoryRequests,tick:maybeReadAccountHistory,engine:v=>{globalThis.OwnExecution=v;}})',sandbox);
   return ctx;
 }
+test('manual and automatic Activity scans never adopt, expand or duplicate a user History tab',async()=>{
+  for(const url of [origin,'https://robinhood.com/account/history',origin+'&page=2']){
+    const state={dedicatedHistoryId:3,offeredHistory:7},f=fixture(state),opened=[];
+    f.dedicated.url=url;f.memory.collectorReadyCommandId=8;
+    f.tabs.create=async options=>{opened.push(options);throw Error('unexpected creation');};
+    assert.equal((await f.api.run()).status,'history_tab_required');
+    assert.equal((await f.api.tick({status:'no_known_receipts'})).status,'history_tab_required');
+    assert.deepEqual(state,{dedicatedHistoryId:3,offeredHistory:7});assert.deepEqual(opened,[]);assert.deepEqual(f.events,[]);
+    assert.equal(f.memory.verifiedPredictActivity,undefined);
+  }
+});
+test('Activity can renew only its original inactive document after another Start',async()=>{
+  for(const change of ['none','replacement','touched','no proof']){
+    const session={},first=fixture(session);
+    assert.equal((await first.api.run()).status,'history_range_read');
+    const next=fixture(session),send=next.tabs.sendMessage,probes=[];
+    next.memory.collectorCommandId=9;
+    if(change==='no proof')delete session.dedicatedHistoryDocument;
+    if(change==='replacement')next.document='other';
+    next.tabs.sendMessage=async(id,msg,scope)=>{
+      if(msg.checkRefresh){
+        probes.push({id,document:scope.documentId,ids:[...msg.orderIds],expand:!!msg.expandHistorical||!!msg.expandMatching});
+        const result={requestId:msg.requestId,observedAt:next.now,rows:[],readSafe:true,refreshSafe:change!=='touched'};
+        next.api.pending.get(msg.requestId).resolve({result,documentId:next.document,receivedAt:next.now});
+        return;
+      }
+      assert.equal(scope.documentId,'doc');
+      return send(id,msg,scope);
+    };
+    const result=await next.api.run();
+    assert.deepEqual(probes,change==='no proof'?[]:[{id:4,document:'doc',ids:[],expand:false}]);
+    if(change==='none'){
+      assert.equal(result.status,'history_range_read');assert.deepEqual(next.events,[0,1]);assert.equal(session.offeredHistory,9);
+    }else{
+      assert.equal(result.status,'history_tab_required');assert.deepEqual(next.events,[]);
+      assert.equal(session.offeredHistory,undefined);assert.equal(next.memory.verifiedPredictActivity,undefined);
+    }
+  }
+});
 test('a dedicated read scans older cards, saves only reporting evidence, reads it back and coalesces',async()=>{
   const f=fixture();
   const [a,b]=await Promise.all([f.api.run(),f.api.run()]);

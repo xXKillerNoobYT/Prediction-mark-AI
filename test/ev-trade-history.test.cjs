@@ -202,10 +202,10 @@ for(const scheduled of [true,false])test('worker revalidates a settled payout vi
     core:Core,receipts:require('../extension/own-order-receipt.js'),now:()=>f.now,noKnownLegacyOwnUnresolved:()=>true,settlements:()=>f.results});
   const source=require('node:fs').readFileSync(require.resolve('../extension/background.js'),'utf8');
   const begin=source.indexOf('async function readPredictHistory()'),end=source.indexOf('chrome.runtime.onMessage.addListener',begin);
-  const memory={enabled:true,collectorCommandId:1},requests=new Map(),calls=[];
-  const tab={id:5,url:'https://robinhood.com/account/history?type=eventContracts',active:false,status:'complete'};
+  const memory={enabled:true,eventTabId:1,collectorCommandId:1,offeredHistory:1,dedicatedHistoryId:5},requests=new Map(),calls=[];
+  const tab={id:5,windowId:7,incognito:false,url:'https://robinhood.com/account/history?type=eventContracts',active:false,status:'complete'};
   const store={get:async()=>structuredClone(memory),set:async v=>Object.assign(memory,structuredClone(v))};
-  const chrome={storage:{local:store,session:store},tabs:{query:async()=>[tab],get:async()=>tab,
+  const chrome={storage:{local:store,session:store},tabs:{query:async()=>[tab],get:async id=>id===1?{id,windowId:7,incognito:false}:tab,
     reload:async()=>{documentId+='x';},sendMessage:async(id,message)=>{
       assert.equal(message.type,'predictHistoryRead');
       const {orderIds,requestId}=message;calls.push([...orderIds]);

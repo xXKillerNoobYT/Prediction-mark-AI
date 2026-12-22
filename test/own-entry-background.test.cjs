@@ -55,7 +55,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const chrome={storage:{local:{async get(keys){const names=typeof keys==='string'?[keys]:keys;if(names.includes('appOwnedEntryJournal')&&beforeJournalRead)await beforeJournalRead();return structuredClone(Object.fromEntries(names.filter(key=>state[key]!==undefined).map(key=>[key,state[key]])));},
     async set(value){if(value.appOwnedEntryJournal){writeCount++;if(beforeWrite)await beforeWrite(writeCount,()=>call({type:'WORKFLOW_STOP'}));if(writeFault&&writeCount>2)throw Error('synthetic persistence failure');writes.push(structuredClone(value.appOwnedEntryJournal));}Object.assign(state,structuredClone(value));}},onChanged:{addListener(fn){changeListener=fn;}}},
     ...(historyRead?{alarms:{onAlarm:{addListener(fn){historyRead.tick=()=>fn({name:'observer-reconnect'});}}}}:{}),
-    tabs:{...(historyRead?{async query(){return [{id:3,url:historyUrl,active:historyRead.active}];}}:{}),async get(id){return {id,active:historyRead?.active,url:id===3?historyUrl:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
+    tabs:{...(historyRead?{async query(){return [await this.get(3)];}}:{}),async get(id){return {id,windowId:7,incognito:false,status:'complete',active:historyRead?.active,url:id===3?historyUrl:id===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl};},async sendMessage(tab,message){
       if(tab===3&&message.type==='predictHistoryRead'){
         const rows=historyRead(message.orderIds,message.confirmations,message.expandMatching);
         const response={type:'PREDICT_HISTORY_RESULT',requestId:message.requestId,observedAt:now,...(Array.isArray(rows)?{rows}:rows)};
@@ -146,6 +146,10 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
         return new Response(JSON.stringify(provider));}
       throw Error('Unexpected synthetic route '+url);
     }});
+  if(historyRead){
+    chrome.tabs.onActivated={addListener(fn){this.fire=fn;}};
+    chrome.tabs.onUpdated={addListener(fn){this.fire=fn;}};
+  }
   vm.runInContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),context);
   const call=(message,sender={id:'fixture',url:'chrome-extension://fixture/sidepanel.html'})=>new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('synthetic handler timeout')),message.type==='WORKFLOW_START'?7000:3000);const used=listener(message,sender,value=>{clearTimeout(timer);resolve(value);});if(used===false){clearTimeout(timer);reject(Error('synthetic unsupported handler'));}});
   async function ready(runMode='manual'){
@@ -2477,7 +2481,7 @@ for(const active of [true,false])test('observer alarm compares a delayed fill on
   historyRead.active=active;
   const reopened=fixture({initialState:saved,historyRead});
   for(let i=1;i<=4;i++){
-    reopened.advance(900000);historyRead.tick();historyRead.tick();
+    reopened.advance(30000);historyRead.tick();historyRead.tick();
     for(let j=0;j<8;j++)await new Promise(setImmediate);
     const status=await reopened.call({type:'OWN_POOL_STATUS'});
     assert.equal(status.historyFills?.length||0,i<3?0:1);
@@ -2485,10 +2489,10 @@ for(const active of [true,false])test('observer alarm compares a delayed fill on
   }
   assert.equal(calls.length,3);
   for(const call of calls){
-    assert.equal(call.expand===true,!active);
+    assert.equal(call.expand,undefined);
     assert.equal(call.hints[0].attemptId,undefined);
   }
-  const again=fixture({initialState:structuredClone(reopened.state),offset:4*900000});
+  const again=fixture({initialState:structuredClone(reopened.state),offset:4*30000});
   assert.equal((await again.call({type:'OWN_POOL_STATUS'})).historyFills[0].completionSeen,true);
   assert.equal(reopened.clicks()+again.clicks(),0);
 });
@@ -3328,6 +3332,45 @@ test('Auto final UNKNOWN preserves both earlier recoveries through Countdown 3',
   assert.equal(f.state.appOwnedEntryEnrollment.observations.length,3);
 });
 
+test('concurrent and repeated Observer starts preserve existing Account History and its filter',async()=>{
+  const f=fixture({completionObserved:true});await f.ready();
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
+  const calls=[],created=[],historyRead=(ids,hints,expand)=>{calls.push(expand);return [];};
+  const g=fixture({initialState:journalState(f),historyRead}),tabs=g.context.chrome.tabs;
+  const history=await tabs.get(3);
+  tabs.query=async()=>[{...history}];
+  tabs.create=async options=>{created.push({...options});return {id:9};};
+  const start=()=>g.call({type:'OBSERVER_START'});
+  for(const url of ['https://robinhood.com/account/history',historyUrl+'&page=2',historyUrl]){
+    history.url=url;
+    const result=await Promise.all([start(),start()]);
+    assert.deepEqual(result.map(r=>r.status),['started','started']);
+    await vm.runInContext('historyTask',g.context);
+    assert.deepEqual(created,[]);
+    assert.equal(history.url,url);
+    if(url!==historyUrl)assert.equal(calls.length,0);
+  }
+  assert.deepEqual(calls,[undefined]);assert.equal(g.clicks(),0);
+});
+test('activating or repurposing a dedicated tab releases it even if the same ID returns to History',async()=>{
+  const f=fixture({completionObserved:true});await f.ready();
+  await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
+  for(const change of ['activate','navigate']){
+    const g=fixture({initialState:journalState(f),historyRead:()=>[]});
+    const {tabs,storage}=g.context.chrome,state={dedicatedHistoryId:3,offeredHistory:1},actions=[];
+    storage.session={get:async()=>({...state}),set:async values=>Object.assign(state,values)};
+    tabs.create=async options=>actions.push(options);tabs.reload=async id=>actions.push(id);
+    tabs.onActivated.fire({tabId:1});tabs.onUpdated.fire(3,{url:historyUrl});
+    await new Promise(setImmediate);
+    assert.equal(state.dedicatedHistoryId,3);
+    if(change==='activate')tabs.onActivated.fire({tabId:3});
+    else tabs.onUpdated.fire(3,{url:'https://robinhood.com/account/history?type=stocks'});
+    await new Promise(setImmediate);
+    assert.equal(state.dedicatedHistoryId,null);assert.equal(state.offeredHistory,1);
+    assert.equal((await vm.runInContext('checkPredictHistory(true)',g.context)).status,'history_refresh_deferred');
+    assert.deepEqual(actions,[]);assert.equal(g.clicks(),0);
+  }
+});
 test('Start Observer opens only needed Predict history in the background, without collecting while stopped',async()=>{
   const f=fixture({completionObserved:true});await f.ready();
   await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare()});
@@ -3335,7 +3378,7 @@ test('Start Observer opens only needed Predict history in the background, withou
   const g=fixture({initialState:saved,historyRead}),tabs=g.context.chrome.tabs,created=[];
   const url='https://robinhood.com/account/history?type=eventContracts';
   const ready=async()=>{for(let i=0;i<12;i++)await new Promise(setImmediate);};
-  tabs.query=async()=>[{id:4,url:'https://robinhood.com/account/history?type=stocks'}];
+  tabs.query=async()=>[{id:4,url:'https://robinhood.com/account/history-other'}];
   tabs.create=async opts=>{created.push({...opts});return {id:3,...opts};};
   g.state.enabled=false;
   historyRead.tick();await ready();assert.equal(created.length,0);
@@ -3343,7 +3386,7 @@ test('Start Observer opens only needed Predict history in the background, withou
   const journal=structuredClone(g.state.appOwnedEntryJournal);
   const status=await g.call({type:'OBSERVER_START'});await ready();
   assert.equal(status.status,'started');
-  assert.deepEqual(created,[{url,active:false}]);
+  assert.deepEqual(created,[{url,active:false,windowId:7}]);
   historyRead.tick();historyRead.tick();await ready();assert.equal(created.length,1);
   g.state.collectorCommandId++;
   tabs.query=async()=>[{id:3,pendingUrl:url,status:'loading'}];
