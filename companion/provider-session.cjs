@@ -38,7 +38,7 @@ function candidateFacts(packet) {
     })),settlementProbability:'unverified',fillProbability:'unknown',profitabilityVerified:false};
 }
 
-function createProviderSession({getContext, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,ratingsPublishReady=requestReady,getSafety=()=>null,getObserverConnection=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false,scopePriorOrderStart=()=>false}) {
+function createProviderSession({getContext, getMatchedPayouts, appendForecast, onAcceptedForecast=()=>{},onUsage=()=>{},getRunningCost=()=>null, getEligibility = () => ({state:'unknown', hold:true}), fetchImpl, usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null, schedule = setTimeout, cancelSchedule = clearTimeout,requireLive=false,requestReady=()=>true,ratingsPublishReady=requestReady,getSafety=()=>null,getObserverConnection=()=>null,resumeSafety=()=>true,recoverSafetyData=()=>false,scopePriorOrderStart=()=>false}) {
   function runningCostEstimate(){
     try{const value=getRunningCost(now());return ['assumed','calculated'].includes(value?.status)&&Number.isFinite(value.value)&&value.value>=0&&value.value<=1000000?structuredClone(value):null;}catch{return null;}
   }
@@ -882,7 +882,8 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
     const timeout = setTimeout(() => active.abort(), 5000);
     const usageId=crypto.randomUUID();let costReceived=false;usage('request',usageId);
     try {
-      const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage,now);
+      const matchedPayouts=getMatchedPayouts?.(capture);
+      const result = await requestForecast(packet, key, active.signal, fetchImpl, attachedImage,now,matchedPayouts);
       costReceived=true;usage('complete',usageId,result.cost);
       cost += result.cost;
       enforceSafety();
@@ -897,7 +898,7 @@ function createProviderSession({getContext, appendForecast, onAcceptedForecast=(
         discarded++; return {status:'discarded'};
       }
       const at = new Date(now()).toISOString();
-      const inputHash = crypto.createHash('sha256').update(JSON.stringify(forecastState(packet))).digest('hex');
+      const inputHash = crypto.createHash('sha256').update(JSON.stringify(forecastState(packet,matchedPayouts))).digest('hex');
       const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
         modelAction:result.choice,actionConfidence:result.confidence, strength:result.strength, model:result.model,
         strengthEvidence:result.strengthEvidence,

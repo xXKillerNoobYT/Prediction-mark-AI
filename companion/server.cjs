@@ -12,6 +12,7 @@ const {createHistory} = require('./market-context.cjs');
 const {createBtcCycles,currentStats} = require('./btc-cycles.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
+const {sanitizeMatchedPayouts}=require('./forecast.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
 const {attachObserver} = require('./observer-transport.cjs');
@@ -130,6 +131,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const seen = new Set();
   const signals = new Set();
   let latest = null;
+  let latestPayouts=null;
   let latestSpot = null;
   let collectorStopped = false;
   let collectorPhase = 'waiting';
@@ -208,6 +210,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     getSafety:safetyStatus,getObserverConnection:()=>observerTransport?.status(),
     resumeSafety:(id,proof)=>safety.resume(id,proof),recoverSafetyData:value=>safety.recoverData(value),scopePriorOrderStart,
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
+    getMatchedPayouts(capture){
+      const current=latest?.acquisition;
+      return current&&capture?.generation===current.generation&&capture.cycleId===current.cycleId
+        &&capture.capturedAt===current.capturedAt?latestPayouts:null;
+    },
     // Issuing a capture does not invalidate the previous fresh paired capture for display.
     ratingsPublishReady:packet=>packet.current?.liveUsable===true&&observerTransport.acceptsRecord(packet.current?.observation?.acquisition),
     getEligibility:entryForRound, appendForecast(record) {
@@ -518,6 +525,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
           record.observation=mergeObservations(latest,record.observation);
           latest = record.observation;
+          // Keep the summary out of public observations, archives and exports.
+          latestPayouts=acquisition&&observerTransport.accepts(acquisition)
+            ?sanitizeMatchedPayouts(incoming.matchedPayouts,now()):null;
         }
         if (spot&&!olderCycle && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
           latestSpot = spot;

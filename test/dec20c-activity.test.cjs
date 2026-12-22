@@ -23,6 +23,90 @@ const empty={buys:0,sells:0,wins:0,losses:0,pending:0,conflicts:0,oldestAt:null,
   pairedPayouts:0,pairedSells:0,netCents:null,ambiguous:0};
 const contractId='ad460336-81f8-4e53-858e-d4f2a52acdf9';
 
+function timedBuy(n,elapsed,side='YES'){
+  return {...buy(n,side),filledAt:base+n*quarter+elapsed,...(elapsed%60000===0?{exactMinute:true}:{})};
+}
+function intervals(saved,at=now){
+  return report(saved,at,at,{complete:true}).intervals;
+}
+test('half-minute boundaries include exact open and last millisecond but exclude imprecise or out-of-window times',()=>{
+  const fills=[timedBuy(0,0),timedBuy(1,29999),timedBuy(2,30000),timedBuy(3,60000),timedBuy(4,899999),buy(5)];
+  const saved=merge(null,packet(fills));
+  const result=intervals(saved);
+  assert.equal(result.rows.length,30);
+  assert.equal(result.unassigned,1);
+  assert.deepEqual(result.rows.filter(row=>row.entries).map(row=>[row.index,row.entries]),[[0,2],[1,1],[2,1],[29,1]]);
+  assert.equal(result.rows[0].pending,2);
+  assert.equal(result.rows[0].netCents,null);
+  assert.equal(result.rows[0].payoutAverageNetCents,null);
+  assert.equal(merge(null,packet([timedBuy(0,quarter)])),null);
+  const precise=merge(saved,packet([timedBuy(5,95000)]));
+  assert.equal(intervals(precise).rows[3].entries,1);
+  assert.equal(intervals(precise).unassigned,0);
+});
+test('an exact :00 fill cannot drift across buckets and can precede a same-minute sale',()=>{
+  const initial={...timedBuy(0,0),brokerOrderId:'exact-zero'};
+  const changed={...timedBuy(0,40000),brokerOrderId:'exact-zero'};
+  for(const [first,next] of [[initial,changed],[changed,initial]]){
+    const prior=merge(null,packet([first],[payout()]));
+    const conflict=merge(prior,packet([next]));
+    assert.deepEqual(conflict.conflicts,[{start:base,kind:'fill'}]);
+    assert.equal(report(conflict,now).latest.settled,0);
+    assert.equal(intervals(conflict).rows.some(row=>row.sample),false);
+  }
+  const closed=merge(null,packet([initial,{...sale(),filledAt:base+40000}]));
+  assert.equal(intervals(closed).rows[0].sales,1);
+  assert.equal(intervals(closed).rows[0].netCents,-4);
+  assert.equal(report(closed,now).latest.settled,0);
+});
+test('each interval rolls at 100 filled entries before filtering unknown outcomes, including after restart',()=>{
+  const at=base+104*quarter;
+  const entries=Array.from({length:101},(_,i)=>timedBuy(i,1000));
+  const paid=entries.map((_,i)=>i?payout(i):payout(i,'YES',0,0));
+  for(const n of [0,29,30,90,99,100,101]){
+    const batch=packet([...entries.slice(0,n),timedBuy(101,899999)],[...paid.slice(0,n),payout(101)],at);
+    const saved=merge(null,batch);
+    const {rows}=intervals(merge(JSON.parse(JSON.stringify(saved)),batch),at);
+    const first=rows[0],verified=Math.min(100,n);
+    assert.equal(first.entries,verified);
+    assert.equal(first.sample,verified);
+    assert.equal(first.losses,n&&n<=100?1:0);
+    assert.equal(first.netCents,n===0?null:n===101?5900:n*59-100);
+    assert.deepEqual(first.preview,{verified,simulated:100-verified,
+      estimateNetCents:({0:1,29:16.82,30:17.4,90:52.2,99:57.42,100:58,101:59})[n]});
+    assert.equal(rows[29].entries,1);
+    assert.equal(rows[29].wins,1);
+    assert.equal(rows[29].netCents,59);
+    assert.equal(JSON.stringify(saved).includes('simulated'),false);
+  }
+  const pending=merge(null,packet(entries,paid.slice(0,100),at));
+  const row=intervals(pending,at).rows[0];
+  assert.equal(row.pending,1);assert.equal(row.sample,99);assert.equal(row.losses,0);
+  const resolved=merge(pending,packet([],[paid[100]],at));
+  assert.equal(intervals(resolved,at).rows[0].wins,100);
+  const corrected=intervals(merge(resolved,packet([],[payout(100,'YES',0,0)],at)),at).rows[0];
+  assert.equal(corrected.sample,99);assert.equal(corrected.ambiguous,1);
+  assert.equal(corrected.preview.simulated,1);assert.equal(corrected.losses,0);
+});
+test('interval totals count one final order with combined fills, net actual costs and separate sales and side/price groups',()=>{
+  const combined={...timedBuy(0,1000),brokerOrderId:'combined',quantity:2,filledQuantity:2,priceCents:38.5,feeCents:3,debitCents:80};
+  const paid={...payout(),quantity:2,payoutCents:200};
+  const no=timedBuy(1,2000,'NO'),sold=timedBuy(2,3000),pending=timedBuy(3,4000);
+  const batch=packet([combined,no,sold,sale(2),pending],[paid,payout(1,'NO',0,0)]);
+  const saved=merge(null,batch);
+  const row=intervals(merge(saved,packet([combined]))).rows[0];
+  assert.equal(row.entries,4);
+  assert.deepEqual([row.wins,row.losses,row.sales,row.pending,row.ambiguous],[1,1,1,1,0]);
+  assert.equal(row.netCents,75);
+  assert.equal(row.contracts,4);
+  assert.equal(row.averageNetCents,18.75);
+  assert.equal(row.payoutAverageNetCents,79/3);
+  assert.deepEqual(row.groups.map(g=>[g.side,g.priceCents,g.entries,g.netCents]),
+    [['YES',39,2,-4],['NO',39,1,-41],['YES',38.5,1,120]]);
+  assert.equal(merge(null,packet([{...combined,filledQuantity:1,status:'PARTIALLY_FILLED'}])),null);
+  assert.equal(merge(null,packet([{...combined,feeCents:null}])),null);
+});
+
 test('per-contract settlements use the payout amount on either side and validate signed gross before fees',()=>{
   for(const side of ['YES','NO'])for(const win of [true,false]){
     const entry={...buy(0,side),contractId,quantity:3,filledQuantity:3,priceCents:39.29,feeCents:2.13,debitCents:120};

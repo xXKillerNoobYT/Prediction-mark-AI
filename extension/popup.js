@@ -2049,7 +2049,7 @@ if (globalThis.chrome?.storage) {
     }finally{budgetReadPending=false;renderWorkingBudget();}
   }
   let accountReading=false,accountVersion=0,accountRefreshAt=0;
-  function renderIntervals(report){
+  function renderIntervals(report,unread){
     const period=byId('entryPeriod'),results=byId('entryResults');
     if(!period||!results)return;
     const rows=report?.rows;
@@ -2061,6 +2061,7 @@ if (globalThis.chrome?.storage) {
     period.disabled=true;
     period.onchange=null;
     if(!Array.isArray(rows)||rows.length!==30||!count(report.unassigned)
+      ||unread&&rows.some(row=>row?.entries!==0||row.preview?.estimateNetCents!==1||row.groups?.length!==0)
       ||!rows.every((row,index)=>valid(row)&&row.index===index&&Array.isArray(row.groups)
         &&row.groups.every(g=>valid(g)&&['YES','NO'].includes(g.side)&&Number.isFinite(g.priceCents)))){
       period.replaceChildren?.();
@@ -2097,7 +2098,7 @@ if (globalThis.chrome?.storage) {
       const row=rows[period.selectedIndex],preview=row.preview;
       setText('entryStatus',(row.sample<30?row.sample+' of 30 verified payouts':'30-payout milestone reached')
         +(report.unassigned?' · '+tally(report.unassigned,'entry','entries')+' excluded for uncertain fill times':''));
-      byId('entryActual').replaceChildren(actual(row,'Actual results'));
+      byId('entryActual').replaceChildren(unread?'Actual results unavailable until history is read.':actual(row,'Actual results'));
       const usable=preview?.verified===row.sample&&preview.simulated===100-row.sample&&Number.isFinite(preview.estimateNetCents);
       setText('entryEstimate',usable?amount(preview.estimateNetCents)+' per contract':'Unavailable');
       setText('entryWeights',usable?row.sample+' verified · '+preview.simulated+' simulated':'');
@@ -2127,7 +2128,8 @@ if (globalThis.chrome?.storage) {
       data.unverified?data.unverified+' unverified cards excluded':null
     ].filter(Boolean).join('. '):'No verified account history read yet.';
     setText('accountCoverage',info);
-    renderIntervals(checked?data.intervals:null);
+    const unread=data?.status==='history_not_read';
+    renderIntervals(checked||unread?data.intervals:null,unread);
   }
   async function readAccountHistory(scan=false){
     const button=byId('readPredictActivity');

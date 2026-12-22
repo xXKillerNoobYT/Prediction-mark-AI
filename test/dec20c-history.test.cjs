@@ -73,6 +73,8 @@ test('the minute on an expanded native card has local time and no invented broke
     .replace('Order ID\nsynthetic-order','Futures and event contracts disclosure');
   const native=()=>card({title:header.replace('Dec 8','17h'),body});
   assert.deepEqual(read([native()]),[{...expected,brokerOrderId:null,filledAt:Date.parse('2026-12-09T01:05Z')}]);
+  assert.deepEqual(read([card({body:details.replace('6:05:23','6:05:00')})]),
+    [{...expected,exactMinute:true,filledAt:Date.parse('2026-12-09T01:05Z')}]);
   const duplicate=await bridge([native(),native()]).request();
   assert.deepEqual(duplicate.historicalFills,[]);
   assert.equal(duplicate.historyPage.unverified,2);

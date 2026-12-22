@@ -402,6 +402,69 @@ test('account payout sample reaches EV without app ownership or changes to commi
   assert.equal(f.clicks(),0);
 });
 
+test('paired observations send only matched payout counts from both Activity windows and retain the EV cap',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  await f.capture();
+  const first=JSON.parse(f.publicRequests.find(r=>r.url.endsWith('/records')).body);
+  assert.deepEqual(first.matchedPayouts,{checkedAt:T,interval:{index:8,estimateNetCents:1}});
+  assert.equal(f.state.verifiedPredictActivity,undefined);
+  await f.ready();
+  const {ledgerId,profileScope}=f.state.appOwnedEntryEnrollment;
+  const historicalFills=[],historicalPayouts=[];
+  for(let i=0;i<101;i++){
+    const start=Math.floor(T/900000)*900000-(i<3?i+2:1440+i)*900000;
+    const contract={sourceUrl:'https://robinhood.com/events/private-history-'+i,side:'YES',targetCents:10000,quantity:1,
+      marketWindow:{start:iso(start),end:iso(start+900000)}};
+    historicalFills.push({...contract,brokerOrderId:null,filledAt:start+60000,action:'BUY',filledQuantity:1,
+      limitCents:40,priceCents:39,feeCents:2,debitCents:41,creditCents:null,status:'FILLED',netPayoutCents:null});
+    const won=i!==2&&i<81;
+    historicalPayouts.push({...contract,settledAt:start+901000,settlementPriceCents:won?100:0,payoutCents:won?100:0});
+  }
+  const activity=OwnExecution.mergePredictActivity(null,{ledgerId,profileScope,observedAt:T,historicalFills,historicalPayouts});
+  const saved={activity,checkedAt:T,reachedCutoff:true,unverified:0,latestCovered:true};
+  async function capture(change){
+    f.state.verifiedPredictActivity={...saved,...change};
+    f.changes({verifiedPredictActivity:{newValue:f.state.verifiedPredictActivity}});
+    const offset=f.publicRequests.length;
+    await f.capture();
+    const records=f.publicRequests.slice(offset).filter(r=>r.url.endsWith('/records'));
+    assert.equal(records.length,1);
+    assert.doesNotMatch(records[0].body,/private-history|ledgerId|profileScope|brokerOrderId|netCents|evRate/);
+    assert.equal(f.state.observation.matchedPayouts,undefined);
+    return JSON.parse(records[0].body).matchedPayouts;
+  }
+  const last14Days={wins:2,losses:1,coverage:'complete'},latest100={wins:80,losses:20,coverage:'complete'};
+  const interval={index:8,estimateNetCents:1};
+  assert.deepEqual(await capture({}),{checkedAt:T,last14Days,latest100,interval});
+  const book=await f.call({type:'OWN_POOL_STATUS'});
+  assert.equal(book.evHistory.actualRate,.8);
+  assert.equal(book.evHistory.evRate,.5);
+  assert.deepEqual(await capture({latestCovered:false}),{checkedAt:T,last14Days,latest100:{...latest100,coverage:'partial'},interval});
+  assert.deepEqual(await capture({omitted:[Date.parse(historicalFills[0].marketWindow.start)]}),
+    {checkedAt:T,last14Days:{wins:1,losses:1,coverage:'partial'},latest100:{wins:79,losses:21,coverage:'partial'},interval});
+  const timed=count=>({...activity,fills:activity.fills.map((row,i)=>({...row,
+    filledAt:Date.parse(row.marketWindow.start)+(i<count?241000:271000)}))});
+  assert.deepEqual(await capture({activity:timed(29)}),{checkedAt:T,last14Days,latest100,
+    interval:{index:8,estimateNetCents:-2.18}});
+  const thirty=timed(30);
+  assert.deepEqual(await capture({activity:thirty}),{checkedAt:T,last14Days,latest100,
+    interval:{index:8,estimateNetCents:-1.6}});
+  const {intervals}=await f.call({type:'PREDICT_ACTIVITY_STATUS'});
+  assert.equal(intervals.rows[8].sample,30);
+  assert.equal(intervals.rows[9].sample,71);
+  assert.doesNotMatch(JSON.stringify(intervals),/private-history|ledgerId|profileScope|brokerOrderId|marketWindow|filledAt/);
+  const correction={activity:thirty,missingPayouts:[Date.parse(thirty.fills[0].marketWindow.start)]};
+  assert.deepEqual((await capture(correction)).interval,{index:8,estimateNetCents:-1.18});
+  const corrected=(await f.call({type:'PREDICT_ACTIVITY_STATUS'})).intervals.rows[8];
+  assert.equal(corrected.sample,29);
+  assert.equal(corrected.entries,30);
+  assert.equal(corrected.ambiguous,1);
+  for(const change of [{checkedAt:T-900000},{checkedAt:T+1},{activity:{...activity,profileScope:'unrelated'}},{activity:null}]){
+    assert.equal(await capture(change),undefined);
+  }
+  assert.equal(f.clicks(),0);
+});
+
 test('late public result joins only a verified private fill and updates app history without another click or ledger write',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
   await f.capture();await f.ready();

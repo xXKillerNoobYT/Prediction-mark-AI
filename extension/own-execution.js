@@ -640,6 +640,10 @@
   function activityRow(input,fields,at){
     if(!activityShape(input?.marketWindow,['start','end']))return null;
     const keys=[...fields];
+    if(fields===fillFields&&Object.hasOwn(input,'exactMinute')){
+      if(input.exactMinute!==true||input.filledAt%60000!==0)return null;
+      keys.push('exactMinute');
+    }
     if(Object.hasOwn(input,'contractId')){
       if(typeof input.contractId!=='string'||!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(input.contractId))return null;
       keys.push('contractId');
@@ -677,6 +681,7 @@
       &&(netPayoutCents===null||buy&&status==='SETTLED'&&integer(netPayoutCents)&&netPayoutCents<=quantity*100)?row:null;
   }
   const contractKey=row=>row.contractId??row.sourceUrl;
+  const minuteOnly=row=>row.filledAt%60000===0&&!row.exactMinute;
   const sameActivityContract=(a,b)=>contractKey(a)===contractKey(b)&&a.marketWindow.start===b.marketWindow.start
     &&a.side===b.side&&a.targetCents===b.targetCents&&a.quantity===b.quantity;
   function reportedGrossMatches(buy,payout){
@@ -717,7 +722,8 @@
     }
     // Separate scans can rediscover a card. Two cards in one scan need distinct evidence.
     const minuteKey=row=>[contractKey(row),row.action,row.side,Math.floor(row.filledAt/60000)].join('|');
-    const overlaps=(a,b)=>a.filledAt===b.filledAt||a.filledAt%60000===0||b.filledAt%60000===0;
+    const overlaps=(a,b)=>a.filledAt===b.filledAt||Math.floor(a.filledAt/60000)===Math.floor(b.filledAt/60000)
+      &&(minuteOnly(a)||minuteOnly(b));
     for(const scan of [previous?.fills??[],historicalFills]){
       const seen=new Map();
       for(const entry of scan){
@@ -764,12 +770,14 @@
         slot.push(row);minutes.set(key,slot);continue;
       }
       if(matches.length>1||!sameActivityContract(prior,row)||prior.action!==action
-        ||prior.filledAt!==filledAt&&(Math.min(prior.filledAt,filledAt)%60000!==0||Math.abs(prior.filledAt-filledAt)>=60000)
+        ||!overlaps(prior,row)
         ||['limitCents','priceCents','feeCents'].some(key=>prior[key]!==row[key])
         ||prior.netPayoutCents!==null&&row.netPayoutCents!==null&&prior.netPayoutCents!==row.netPayoutCents){
         hold(startOf(prior),'fill');hold(startOf(row),'fill');continue;
       }
       prior.filledAt=Math.max(prior.filledAt,filledAt);
+      if(prior.filledAt%60000)delete prior.exactMinute;
+      else if(row.exactMinute)prior.exactMinute=true;
       if(row.status==='SETTLED')prior.status='SETTLED';
       prior.netPayoutCents??=row.netPayoutCents;
     }
@@ -786,7 +794,54 @@
       payouts:[...payouts.values()].filter(row=>!conflicts.has(startOf(row))).sort((a,b)=>startOf(a)-startOf(b)),
       conflicts:[...conflicts].sort(([a],[b])=>a-b).map(([start,kind])=>({start,kind}))};
   }
-  function predictActivityReport(activity,now,checkedAt=now){
+  function intervalReport(entries,complete){
+    const buckets=Array.from({length:30},()=>[]);
+    let unassigned=0;
+    for(const entry of entries){
+      const {buy}=entry;
+      // Older cards with no seconds are indistinguishable from an exact :00.
+      if(minuteOnly(buy)){unassigned++;continue;}
+      const index=Math.floor((buy.filledAt-Date.parse(buy.marketWindow.start))/30000);
+      buckets[index].push(entry);
+    }
+    function summarize(items){
+      let wins=0,losses=0,pending=0,ambiguous=0,sales=0,net=0,contracts=0,payoutNet=0,payoutContracts=0;
+      for(const {buy,exit,excluded} of items){
+        if(excluded){ambiguous++;continue;}
+        if(!exit){pending++;continue;}
+        const realized=(exit.creditCents??exit.payoutCents)-buy.debitCents;
+        net+=realized;
+        contracts+=buy.quantity;
+        if(exit.action==='SELL'){sales++;continue;}
+        payoutNet+=realized;
+        payoutContracts+=buy.quantity;
+        if(exit.payoutCents>0)wins++;else losses++;
+      }
+      return {entries:items.length,wins,losses,sample:wins+losses,pending,ambiguous,sales,
+        netCents:contracts?net:null,contracts,averageNetCents:contracts?net/contracts:null,
+        payoutAverageNetCents:payoutContracts?payoutNet/payoutContracts:null,
+        coverage:complete&&!unassigned&&!ambiguous&&!pending?'complete':'partial'};
+    }
+    const rows=buckets.map((bucket,index)=>{
+      const latest=bucket.sort((a,b)=>b.buy.filledAt-a.buy.filledAt).slice(0,100);
+      const groups=new Map();
+      for(const entry of latest){
+        const key=entry.buy.side+'|'+entry.buy.priceCents;
+        if(!groups.has(key))groups.set(key,[]);
+        groups.get(key).push(entry);
+      }
+      const metrics=summarize(latest);
+      const verified=metrics.sample,simulated=100-verified;
+      // The provisional +1 cent prior is an estimate only. It never enters realized results.
+      const estimateNetCents=Math.round(verified*(metrics.payoutAverageNetCents??0)+simulated)/100;
+      return {index,...metrics,preview:{verified,simulated,estimateNetCents},groups:Array.from(groups.values(),items=>{
+        const {side,priceCents}=items[0].buy;
+        return {side,priceCents,...summarize(items)};
+      })};
+    });
+    return {unassigned,rows};
+  }
+  function predictActivityReport(activity,now,checkedAt=now,intervals=null){
     if(!activityTime(now)||checkedAt>now)return null;
     const saved=mergePredictActivity(activity,{ledgerId:activity?.ledgerId,profileScope:activity?.profileScope,
       observedAt:checkedAt,historicalFills:[]});
@@ -807,13 +862,15 @@
       recent.oldestAt??=row.filledAt;
       if(row.action==='BUY')recent.buys++;else recent.sells++;
     }
+    const entries=[];
     // Resolve the entire quarter before filtering. Aging out a buy cannot make a second one unique.
     for(const {start,buys,sales,payout,conflict} of quarters.values()){
       const [buy]=buys,[sale]=sales,inRange=start+900000>cutoff;
       const exit=sale||payout;
-      const earliestSale=buy&&buy.filledAt+(buy.filledAt%60000===0?60000:1);
+      const earliestSale=buy&&buy.filledAt+(minuteOnly(buy)?60000:1);
       const ambiguous=conflict||buys.length>1||sales.length>1||sale&&payout
         ||buy&&exit&&(!sameActivityContract(buy,exit)||sale&&(sale.filledAt<earliestSale||buy.netPayoutCents!==null));
+      if(intervals)for(const row of buys)entries.push({buy:row,exit,excluded:ambiguous||intervals.excluded?.has(start)});
       if(ambiguous)latest.ambiguous++;
       else if(!buy){
         if(payout)latest.unmatchedPayouts++;
@@ -834,11 +891,14 @@
     recent.actualRate=recent.pairedPayouts?recent.wins/recent.pairedPayouts:null;
     const sample=outcomes.sort((a,b)=>b.settledAt-a.settledAt||b.start-a.start).slice(0,100);
     const settled=sample.length,wins=sample.filter(row=>row.won).length,actualRate=settled?wins/settled:null;
-    return {recent,latest:{...latest,wins,losses:settled-wins,settled,actualRate,evRate:settled?Math.min(actualRate,.5):null,
+    return {recent,...(intervals?{intervals:intervalReport(entries,intervals.complete&&!saved.conflicts.length)}:{}),
+      latest:{...latest,wins,losses:settled-wins,settled,actualRate,evRate:settled?Math.min(actualRate,.5):null,
       older:outcomes.length-settled,oldestStart:settled===100?Math.min(...sample.map(row=>row.start)):null}};
   }
   function predictActivitySummary(activity,now){
     return predictActivityReport(activity,now)?.recent??null;
   }
-  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary,predictActivityReport};if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
+  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary,predictActivityReport,
+    emptyIntervals:()=>intervalReport([],false)};
+  if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

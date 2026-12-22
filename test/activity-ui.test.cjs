@@ -15,6 +15,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       await page.route(/^https?:/,route=>{requests.push(route.request().url());return route.abort();});
       await page.addInitScript(()=>{
         window.messages=[];
+        window.listeners=[];
         window.intervals={unassigned:1,rows:Array.from({length:30},(_,index)=>{
           const sample=[0,15,29,30,90,99,100][index]??0;
           const metrics={entries:sample,wins:0,losses:sample,sample,pending:0,ambiguous:0,sales:0,coverage:'partial',
@@ -23,13 +24,14 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
             groups:sample?[{...metrics,side:'NO',priceCents:2}]:[]};
         })};
         window.chrome??={};
-        window.chrome.storage={local:{get:async()=>({enabled:false}),set:async()=>{}},onChanged:{addListener(){}}};
+        window.chrome.storage={local:{get:async()=>({enabled:false}),set:async()=>{}},onChanged:{addListener(fn){listeners.push(fn);}}};
         window.chrome.runtime={sendMessage:async({type})=>{
           messages.push(type);
           const now=Date.now();
           if(type==='OWN_POOL_STATUS')return {schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
             state:'ready',validatedAt:now,evHistory:{wins:60,losses:40,settled:100,pending:0,actualRate:.6,evRate:.5,checkedAt:now,complete:true}};
           if(type==='PREDICT_ACTIVITY_READ'||type==='PREDICT_ACTIVITY_STATUS'){
+            if(window.tempStatus)return window.tempStatus;
             const wins=type==='PREDICT_ACTIVITY_READ'?3:2;
             return {intervals:structuredClone(intervals),checkedAt:now,status:'history_range_read',wins,losses:4-wins,actualRate:wins/4,
               pairedPayouts:4,pairedSells:0,buys:4,sells:0,netCents:42};
@@ -104,6 +106,17 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       await page.locator('#refreshSettings').click();
       assert.equal(await page.locator('#cyclePlot').isVisible(),false);
       assert.equal(await text('cycleStatus'),'Observer chart unavailable.');
+      const update=async value=>page.evaluate(data=>{
+        window.tempStatus=data;
+        for(const fn of listeners)fn({verifiedPredictActivity:{newValue:{}}},'local');
+      },value);
+      await update({status:'history_not_read',intervals:require('../extension/own-execution.js').emptyIntervals()});
+      await page.waitForFunction(()=>document.getElementById('entryWeights').textContent==='0 verified · 100 simulated');
+      assert.equal(await text('entryEstimate'),'+1¢ per contract');
+      assert.match(await text('entryActual'),/unavailable/);
+      assert.equal(await text('accountRate'),'—');
+      await update({status:'history_unverified'});
+      assert.equal(await page.locator('#entryResults').isVisible(),false);
       assert.deepEqual(requests,[]);
       assert.deepEqual(errors,[]);
     }finally{await browser.close();}

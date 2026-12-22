@@ -154,7 +154,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     settledCostSnapshot=saved[settledCostKey];
     accountSample=undefined;
     if(saved[activityKey]!==undefined){
-      const view=activityView(saved[activityKey],marker);
+      const view=activityView(saved[activityKey],marker,false);
       accountSample=view.latest??{status:'unavailable'};
     }
     if(marker!==undefined){
@@ -1299,6 +1299,10 @@ const workflow=globalThis.WorkflowSession?.create({now:Date.now,readProvider:wor
     ownedRolloverHold:()=>autoSession?.ownedRolloverHold?.(),resumeOwnedRollover:(hold,successor)=>autoSession?.resumeOwnedRollover?.(hold,successor)}});
 chrome.storage.onChanged?.addListener((changes,area)=>{
   if(area!=='local')return;
+  if(changes[activityKey]||changes[ownEnrollmentKey]){
+    activityRevision++;
+    payoutProjection=null;
+  }
   if(changes.observation&&changes.observation.oldValue?.roundKey!==changes.observation.newValue?.roundKey)marketVersion++;
   if(changes.enabled||changes.eventTabId||changes.spotTabId||changes.collectorCommandId)collectorBindingVersion++;
   if(changes.enabled?.newValue===false||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
@@ -1447,7 +1451,12 @@ async function drainRecords(){
   recordDrain=true;
   try{
     while(pendingRecords.length){
-      const saved=await writeRecord(pendingRecords.shift());
+      const record=pendingRecords.shift();
+      if(record.type==='observation'&&record.observation?.acquisition){
+        const summary=await messageDeadline(forecastPayouts(record.observation.window),150).catch(()=>null);
+        if(summary)record.matchedPayouts=summary;
+      }
+      const saved=await writeRecord(record);
       await chrome.storage.local.set({logStatus:saved?'Recording':'Log unavailable'}).catch(()=>{});
     }
   }finally{recordDrain=false;}
@@ -2438,6 +2447,8 @@ const predictHistoryRequests=new Map();
 // Account history is private reporting evidence. Never write these rows to the
 // order ledger, send them to the companion or treat them as a permit to trade.
 const activityKey='verifiedPredictActivity';
+const activityFreshMs=900000;
+let activityRevision=0,payoutProjection=null;
 let activityRead=null,activityRetryAt=0;
 // Let order-specific checks and post-close reloads run first. Only use an
 // inactive observer-owned document. Never claim the user's account page.
@@ -2448,7 +2459,7 @@ async function maybeReadAccountHistory(result){
   const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorReadyCommandId',activityKey]);
   if(!state.enabled||!state.collectorCommandId||state.collectorReadyCommandId!==state.collectorCommandId)return;
   const last=state[activityKey],age=Date.now()-last?.checkedAt;
-  if(age>=0&&age<(last.reachedCutoff&&last.latestCovered&&!last.unverified?900000:120000))return;
+  if(age>=0&&age<(last.reachedCutoff&&last.latestCovered&&!last.unverified?activityFreshMs:120000))return;
   activityRetryAt=Date.now()+120000;
   return backfillPredictActivity();
 }
@@ -2490,7 +2501,8 @@ function omittedHistoryMarkets(saved,activity,batch,coveredFrom){
   }
   return {missingFills:[...unseenFills],missingPayouts:[...unseenPayouts]};
 }
-function activityView(saved,owner){
+function activityView(saved,owner,includeIntervals=true){
+  if(saved===undefined&&includeIntervals)return {status:'history_not_read',intervals:globalThis.OwnExecution?.emptyIntervals?.()};
   if(!saved?.activity||owner?.schema!=='app-owned-enrollment/v1'
     ||saved.activity.ledgerId!==owner.ledgerId||saved.activity.profileScope!==owner.profileScope)
     return {status:'history_not_read'};
@@ -2505,9 +2517,12 @@ function activityView(saved,owner){
   const skip=new Set(omitted),eligible=row=>!skip.has(Date.parse(row?.marketWindow?.start));
   const activity=saved.activity;
   if(skip.size&&(!Array.isArray(activity.fills)||!Array.isArray(activity.payouts)))return {status:'history_unverified'};
+  const options=includeIntervals?{complete:exhausted&&!unverified&&!skip.size,excluded:skip}:null;
   const report=OwnExecution.predictActivityReport(skip.size?{...activity,
-    fills:activity.fills.filter(eligible),payouts:activity.payouts.filter(eligible)}:activity,now,checkedAt);
+    fills:activity.fills.filter(eligible),payouts:activity.payouts.filter(eligible)}:activity,now,checkedAt,skip.size?null:options);
   if(!report)return {status:'history_unverified'};
+  // A disputed exit must not free a place for the 101st entry in that interval.
+  const intervals=skip.size&&options?OwnExecution.predictActivityReport(activity,now,checkedAt,options)?.intervals:report.intervals;
   const {recent,latest}=report;
   const recentOmitted=omitted.filter(start=>start+900000>now-14*86400000).length;
   const relevant=new Set(omitted.filter(start=>exhausted||latest.settled<100||start>=latest.oldestStart));
@@ -2518,13 +2533,34 @@ function activityView(saved,owner){
   const missing=relevant.size;
   const complete=!missing&&(exhausted||latestCovered&&reachedCutoff&&latest.settled===100)
     &&!unverified&&!latest.conflicts&&!latest.ambiguous&&!latest.unmatchedPayouts&&!latest.unmatchedSells;
-  return {...recent,checkedAt,reachedCutoff,unverified,exhausted,omitted:recentOmitted,
+  return {...recent,checkedAt,reachedCutoff,unverified,exhausted,omitted:recentOmitted,...(intervals?{intervals}:{}),
     latest:{...latest,checkedAt,unverified,complete,omitted:missing},
     status:reachedCutoff&&!recentOmitted&&!unverified&&!recent.conflicts&&!recent.ambiguous?'history_range_read':'history_partial'};
 }
 async function predictActivityStatus(){
   const saved=await chrome.storage.local.get([activityKey,ownEnrollmentKey]);
   return activityView(saved[activityKey],saved[ownEnrollmentKey]);
+}
+async function forecastPayouts(window){
+  const revision=activityRevision;
+  let now=Date.now();
+  // Keep only aggregates between captures. The 14-day cutoff can move without a storage change.
+  if(!payoutProjection||now<payoutProjection.at||now>=payoutProjection.until){
+    const view=await predictActivityStatus();
+    now=Date.now();
+    if(revision!==activityRevision||!view.intervals||view.latest&&(now<view.checkedAt||now-view.checkedAt>=activityFreshMs))return null;
+    const counts=({wins,losses},complete)=>({wins,losses,coverage:complete?'complete':'partial'});
+    const checkedAt=view.checkedAt??now;
+    const until=Math.min(checkedAt+activityFreshMs,view.oldestAt?view.oldestAt+14*86400000+1:Infinity,now+30000);
+    const summary=view.latest?{checkedAt,last14Days:counts(view,view.status==='history_range_read'),
+      latest100:counts(view.latest,view.latest.complete)}:{checkedAt};
+    payoutProjection={at:now,until,summary,estimates:view.intervals.rows.map(row=>row.preview.estimateNetCents)};
+  }
+  const start=Date.parse(window?.start),end=Date.parse(window?.end);
+  const index=Math.floor((now-start)/30000);
+  const {summary,estimates}=payoutProjection;
+  if(end-start!==900000||now<start||now>=end)return summary.last14Days?summary:null;
+  return {...summary,interval:{index,estimateNetCents:estimates[index]}};
 }
 function backfillPredictActivity(){
   if(activityRead)return activityRead;

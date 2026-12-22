@@ -80,6 +80,17 @@ test('Observer rolls over with Jev off and shares the same checkpoint and offici
     assert.equal(stats.winCount,100);
     assert.doesNotMatch(JSON.stringify(Object.keys(stats)),/real|mock|seed|verified|simulated/i);
     assert.equal(stats.side,'YES');
+    const interval={index:15,estimateNetCents:1};
+    const together=forecastRequest(context,null,{checkedAt:now,interval}).state;
+    assert.deepEqual(together.btcCycleStats,stats);
+    assert.deepEqual(together.entryIntervalEstimate,interval);
+    assert.equal(together.matchedPayouts.latest100.sample,null);
+    const real={wins:2,losses:1,coverage:'partial'};
+    const next=forecastRequest(context,null,{checkedAt:now,interval:{...interval,estimateNetCents:1.23},
+      latest100:real,last14Days:real}).state;
+    assert.deepEqual(next.btcCycleStats,stats);
+    assert.deepEqual(next.entryIntervalEstimate,{index:15,estimateNetCents:1.23});
+    assert.equal(next.matchedPayouts.last14Days.sample,3);
     for(const field of ['crossPercent','winPercent','secondsLeft'])assert.equal(stats[field],point[field]);
   }
 

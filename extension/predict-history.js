@@ -321,7 +321,8 @@
       &&(!buy||status!=='SETTLED'||netPayoutCents===null||netPayoutCents>100*quantity))return null;
     return {brokerOrderId:id??null,...source,action,side,targetCents:target,
       marketWindow:{start:new Date(start).toISOString(),end:new Date(end).toISOString()},
-      filledAt,quantity,filledQuantity:quantity,priceCents:price,limitCents,feeCents:feeUnits/100,
+      filledAt,...(stamp[4]==='00'?{exactMinute:true}:{}),
+      quantity,filledQuantity:quantity,priceCents:price,limitCents,feeCents:feeUnits/100,
       debitCents:buy?cost:null,creditCents:buy?null:cost,status,netPayoutCents};
   }
   function historyCards(document){

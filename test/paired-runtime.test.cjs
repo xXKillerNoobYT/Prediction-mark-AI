@@ -167,11 +167,23 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   await h.post('/provider/settings',{intervalSeconds:1,screenshotEnabled:false,missingScanThreshold:2,roundLimit:0});
   const client=h.connect(),first=await client.next();assert.equal(h.calls(),0);
   const initial=record(first);
+  initial.matchedPayouts={checkedAt:BASE,ledgerId:'PRIVATE_MARKER',fills:[{private:'PRIVATE_MARKER'}],
+    interval:{index:8,estimateNetCents:-1.6,verified:30,simulated:70,groups:['PRIVATE_MARKER']},
+    last14Days:{wins:2,losses:1,coverage:'complete',netCents:12345678},
+    latest100:{wins:80,losses:20,coverage:'partial',profileScope:'PRIVATE_MARKER',evRate:.5}};
   assert.equal((await h.post('/records',initial)).status,201);
   assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
   assert.equal((await h.post('/provider/tick',{})).body.status,'forecast_recorded');
   await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===first.cycleId&&!status.requestInFlight);
   assert.equal(h.calls(),1);
+  assert.deepEqual(h.requests[0].state.entryIntervalEstimate,{index:8,estimateNetCents:-1.6});
+  assert.deepEqual(h.requests[0].state.matchedPayouts,{
+    last14Days:{wins:2,losses:1,sample:3,actualRate:2/3,coverage:'complete'},
+    latest100:{wins:80,losses:20,sample:100,actualRate:.8,coverage:'partial'}});
+  assert.doesNotMatch(JSON.stringify(h.requests),/PRIVATE_MARKER|ledgerId|profileScope|12345678|evRate/);
+  for(const result of [h.records(),await h.get('/snapshot'),await h.get('/context'),await h.get('/provider/status')]){
+    assert.doesNotMatch(JSON.stringify(result),/matchedPayouts|PRIVATE_MARKER|12345678/);
+  }
   h.advance(1000);
   const nextPromise=client.next();client.ack(first);const next=await nextPromise;
   assert.equal(h.now()-Date.parse(initial.observation.observedAt),1000,'previous pair is still fresh by age');
@@ -187,6 +199,9 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===next.cycleId&&!status.requestInFlight);
   assert.equal(h.calls(),2);
   const packet=h.requests[1].state;
+  const unknown={wins:null,losses:null,sample:null,actualRate:null,coverage:'unknown'};
+  assert.deepEqual(packet.matchedPayouts,{last14Days:unknown,latest100:unknown});
+  assert.equal(packet.entryIntervalEstimate,undefined);
   assert.equal(packet.asOf,iso(h.now()));assert.equal(packet.current.spotContext.price,'$63,811.00');
   assert.deepEqual(packet.current.observation.pairs.map(({side,bid,ask})=>({side,bid,ask})),
     [{side:'YES',bid:61,ask:62},{side:'NO',bid:37,ask:38}]);
