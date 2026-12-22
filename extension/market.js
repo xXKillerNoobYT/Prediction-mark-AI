@@ -41,7 +41,9 @@
       if(normalizeThreshold(stored[1])!==threshold||text!==prefix+question[0]+' '+rule[0])return null;
     }else{
       if(prefix!==''&&prefix!=='About ')return null;
-      const source=between.replace('[Real Time Index (RTI)](https://www.cfbenchmarks.com/data/indices/BRTI)','Real Time Index (RTI)');
+      // Chromium can insert whitespace between the inline RTI link and its period.
+      const source=between.replace('Real Time Index (RTI) .','Real Time Index (RTI).')
+        .replace('[Real Time Index (RTI)](https://www.cfbenchmarks.com/data/indices/BRTI)','Real Time Index (RTI)');
       if(source!=="The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI).")return null;
       const tail=text.slice(rule.index+rule[0].length);
       const notice=' Get $1 for every contract you own if your prediction is correct. Or close your position before the event resolves. Additional fees apply. Read the full ';

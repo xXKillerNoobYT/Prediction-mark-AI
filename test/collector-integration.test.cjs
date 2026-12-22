@@ -342,6 +342,23 @@ test('closing BRTI target requires the exact comparison, source, date, window an
   assert.equal(mismatched.terms,null);
 });
 
+test('rendered RTI link permits a gap before the period only, preserving contract identity',()=>{
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const baseline=Market.parseAbout(targetAbout,title,null);
+  assert.equal(baseline?.threshold,'63,713.28');
+  const rendered='About '+targetAbout.replace('(RTI).','(RTI) .');
+  assert.deepEqual(Market.parseAbout(rendered,title,null),baseline);
+  for(const replacement of ['(RTI)','(RTI) !','(RTI) extra .','(BRTI) .','(RTI) ..']){
+    assert.equal(Market.parseAbout(rendered.replace('(RTI) .',replacement),title,null),null);
+  }
+  for(const [from,to] of [['at or above','above'],['sixty','thirty'],['6:45 PM EST on','6:30 PM EST on'],
+    ['Bitcoin Real-Time Index','other index'],['63,713.28','TBD']]){
+    assert.equal(Market.parseAbout(rendered.replace(from,to),title,null),null);
+  }
+  assert.equal(Market.parseAbout(rendered+' '+targetQuestion.replace('63,713.28','63,713.29'),title,null),null);
+  assert.equal(Market.parseAbout(rendered+' Exception: equality resolves to No.',title,null),null);
+});
+
 for(const description of [about,targetAbout])
 test((description===about?'background supplied':'closing BRTI target')+' public book binds fresh About identity without requiring ticket prices and never renews source age',async()=>{
   const Feed=require('../extension/public-quote-feed.js'),now=Date.parse('2026-11-14T23:34:00Z');
@@ -362,7 +379,8 @@ test((description===about?'background supplied':'closing BRTI target')+' public 
     ['https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+id,book]]){
     records.push(...Feed.sanitizeResponse(Feed.classifyRequest(url),body,new Date(now-500).toISOString()));
   }
-  const publicBook={status:'fresh',reason:null,records},f=await fixture({networkFeed:Feed,about:description});
+  const rendered=description.replace('(RTI).','(RTI) .');
+  const publicBook={status:'fresh',reason:null,records},f=await fixture({networkFeed:Feed,about:rendered});
   f.quote.value='Unavailable';f.quote.children=[];
   if(description===about)Object.defineProperty(f.label,'innerText',{configurable:true,get(){throw Error('ticket quote traversal must be skipped for verified network identity');}});
   const value=await f.capturePair(1,{publicBook}),o=value.observation;
@@ -372,6 +390,13 @@ test((description===about?'background supplied':'closing BRTI target')+' public 
   assert.deepEqual([fresh.YES.bid,fresh.YES.ask,fresh.NO.bid,fresh.NO.ask],[32,33,74,75]);
   assert.deepEqual([fresh.YES.status,fresh.NO.status,stale.YES.status,stale.NO.status],['fresh','fresh','stale','stale']);
   if(closing){
+    assert.equal(f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).publicFeedStatus,'verified');
+    for(const different of [rendered.replace('63,713.28','63,713.29'),rendered.replace('at or above','above')]){
+      const mismatch=await fixture({networkFeed:Feed,about:different});
+      const rejected=await mismatch.capturePair(1,{publicBook});
+      assert.ok(!rejected.observation?.pairs?.some(p=>p.provenance==='companion-public-book'));
+      assert.notEqual(mismatch.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).publicFeedStatus,'verified');
+    }
     assert.equal(saved.pairs[1].quoteEvidence.symbol,'BTC15M-26NOV141845-45');
     for(const change of [
       ([event])=>{event.value.eventContracts[0].exchange='other';},
@@ -394,7 +419,7 @@ test((description===about?'background supplied':'closing BRTI target')+' public 
   assert.equal(repeated.observation.pairs[0].observedAt,o.pairs[0].observedAt);
   if(description===about)delete f.label.innerText;
   f.setNow(now+4000);const expired=await f.capturePair(3,{publicBook});assert.equal(expired.observation.pairs.length,0);
-  const conflict=await fixture({networkFeed:Feed,about:description,dates:['November 15, 2026']});
+  const conflict=await fixture({networkFeed:Feed,about:rendered,dates:['November 15, 2026']});
   assert.notEqual((await conflict.capturePair(4,{publicBook})).observation?.pairs?.[0]?.provenance,'companion-public-book');
 });
 
