@@ -86,6 +86,36 @@ test('creation checks for a new History match again, and coalesces creation acro
   assert.deepEqual(created,[{url:f.tab.url,active:false,windowId:7}]);assert.equal(f.memory.dedicatedHistoryId,8);
   assert.deepEqual(f.calls,[]);
 });
+for(const step of ['passive','manual','due','renew','create','reply','reload']){
+  test('moving the event tab out of the History window blocks '+step,async()=>{
+    const f=fixture(),{tabs,storage}=f.chrome,created=[];
+    const get=tabs.get,send=tabs.sendMessage,set=storage.session.set;
+    let moved=false;
+    if(['passive','manual','reply','create'].includes(step))delete f.memory.dedicatedHistoryId;
+    if(step==='create')delete f.memory.offeredHistory;
+    if(['due','reload'].includes(step))f.at=due;
+    if(step==='renew'){
+      f.memory.collectorCommandId=2;f.reply={readSafe:true};
+      f.memory.dedicatedHistoryDocument={id:2,windowId:7,documentId:'old'};
+    }
+    tabs.query=async query=>{
+      if(step==='create'){if(query.url)moved=true;return [];}
+      if(!['reply','reload'].includes(step))moved=true;
+      return [f.tab];
+    };
+    tabs.get=async id=>id===1&&moved?{id,windowId:12,incognito:false}:get(id);
+    tabs.sendMessage=async(...args)=>{if(step==='reply')moved=true;return send(...args);};
+    storage.session.set=async patch=>{if(step==='reload'&&patch.predictHistoryReload)moved=true;return set(patch);};
+    tabs.create=async options=>{created.push(options);return {...options,id:4,incognito:false};};
+    const result=await f.wake()(step!=='manual');
+    assert.equal(moved,true);
+    assert.deepEqual(created,[]);assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+    assert.equal(f.calls.length,['reply','reload'].includes(step)?1:0);
+    assert.equal(result.status,step==='create'?'history_tab_required':step==='reload'?'history_refresh_deferred':'history_unverified');
+    assert.equal(f.memory.predictHistoryProgress,undefined);
+    if(step==='renew')assert.equal(f.memory.offeredHistory,1);
+  });
+}
 test('a moved tab or revoked dedication stops dispatch and revocation during reload leaves refresh due',async()=>{
   for(const change of ['moved','released','during reload']){
     const f=recent(),{tabs,storage}=f.chrome;

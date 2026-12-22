@@ -29,14 +29,48 @@ function fixture(persisted={}){
   const chrome={storage:{local:storage,session},tabs};
   const sandbox={chrome,ownEnrollmentKey:'appOwnedEntryEnrollment',privateRequests:new Set(),autoSession:{status:()=>({state:ctx.busy?'submitting':'off'})},
     observerStartEpoch:0,collectorBindingVersion:1,tabNavigationVersions:new Map(),crypto:{randomUUID:()=>String(events.length)},
-    messageDeadline:p=>p,Date:class extends Date{static now(){return ctx.now;}},
+    messageDeadline:p=>p,setTimeout:fn=>queueMicrotask(fn),Date:class extends Date{static now(){return ctx.now;}},
     OwnExecution:{mergePredictActivity:(old,input)=>({...marker,fills:input.historicalFills,payouts:input.historicalPayouts}),
       predictActivitySummary:a=>({buys:a.fills.length,sells:0}),
       predictActivityReport:a=>({recent:{buys:a.fills.length,sells:0},
         latest:{settled:0,oldestStart:null,ambiguous:0,conflicts:0}})}};
-  ctx.api=vm.runInNewContext(code.slice(start,end)+'\n({run:backfillPredictActivity,read:predictActivityStatus,pending:predictHistoryRequests,tick:maybeReadAccountHistory,engine:v=>{globalThis.OwnExecution=v;}})',sandbox);
+  ctx.api=vm.runInNewContext(code.slice(start,end)+'\n({run:backfillPredictActivity,release:releaseHistoryTab,read:predictActivityStatus,pending:predictHistoryRequests,tick:maybeReadAccountHistory,engine:v=>{globalThis.OwnExecution=v;}})',sandbox);
   return ctx;
 }
+test('Activity on a newly created tab preserves a released tab’s pending reload without blocking',async()=>{
+  const reload={tabId:3,documentId:'old',due:123};
+  const state={dedicatedHistoryId:3,offeredHistory:7,predictHistoryReload:reload},f=fixture(state),created=[];
+  f.api.release(3);await new Promise(setImmediate);
+  assert.equal(state.dedicatedHistoryId,null);
+  f.tabs.query=async()=>created.length?[f.dedicated]:[];
+  f.tabs.create=async options=>{created.push({...options});return f.dedicated;};
+  const result=await f.api.run();
+  assert.deepEqual(created,[{url:origin,active:false,windowId:7}]);
+  assert.equal(state.dedicatedHistoryId,4);assert.equal(state.offeredHistory,8);
+  assert.equal(result.status,'history_range_read');assert.deepEqual(f.events,[0,1]);
+  assert.deepEqual(state.predictHistoryReload,reload);
+});
+test('Activity blocks a pending reload on the same tab across documents and during a scan',async()=>{
+  for(const tabId of [4,undefined,'4',-1]){
+    const f=fixture({predictHistoryReload:{tabId,documentId:'old',due:123}});
+    assert.equal((await f.api.run()).status,'history_unverified');assert.deepEqual(f.events,[]);
+  }
+  const state={predictHistoryReload:{tabId:3,documentId:'old',due:123}},f=fixture(state);
+  f.interrupt=()=>{state.predictHistoryReload={tabId:4,documentId:'doc',due:456};};
+  assert.equal((await f.api.run()).status,'history_unverified');assert.deepEqual(f.events,[0]);
+  assert.equal(f.memory.verifiedPredictActivity,undefined);
+});
+test('Activity stops when the event tab moves after discovery or during a read',async()=>{
+  for(const during of [false,true]){
+    const f=fixture(),get=f.tabs.get;
+    let moved=false;
+    f.tabs.query=async()=>{moved=!during;return [f.dedicated];};
+    f.tabs.get=async id=>id===1&&moved?{id,windowId:12,incognito:false}:get(id);
+    f.interrupt=()=>{moved=true;};
+    assert.equal((await f.api.run()).status,'history_unverified');
+    assert.deepEqual(f.events,during?[0]:[]);assert.equal(f.memory.verifiedPredictActivity,undefined);
+  }
+});
 test('manual and automatic Activity scans never adopt, expand or duplicate a user History tab',async()=>{
   for(const url of [origin,'https://robinhood.com/account/history',origin+'&page=2']){
     const state={dedicatedHistoryId:3,offeredHistory:7},f=fixture(state),opened=[];
