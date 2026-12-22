@@ -13,13 +13,19 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
   const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'America/New_York'});
   const start=clock.format(quarter),end=clock.format(quarter+900000),title='BTC 15 min · '+start.replace(/ (EST|EDT)$/,'')+'–'+end;
-  const terms=M.parseAbout(`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${end} on ${date.format(quarter+900000)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${start} on ${date.format(quarter)}, then the market resolves to Yes.`,title,null);
+  const target=feed==='target';
+  if(target)feed=true;
+  const terms=M.parseAbout(target?`Will BTC be at or above the $100.00 target price at the end of the 15-minute window (${start.slice(0,-4)} - ${end})? `
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +`Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before ${end} on Thursday, December 31, 2026.`
+    :`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${end} on ${date.format(quarter+900000)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${start} on ${date.format(quarter)}, then the market resolves to Yes.`,title,null);
   assert.ok(terms);
   const health={sourceStatus:'fresh',lastReadAt:iso(now),lastSourceUpdateAt:iso(now)};
   let spot={price:'$101.00',observedAt:iso(now),...health};
   let sourceUrl=feed?'https://robinhood.com/events/owned-btc-'+quarter:'https://robinhood.com/events/owned-synthetic';
   const evidence={kind:'companion-public-book',sourceUrl,roundKey:M.roundKey(terms.window,'100.00',sourceUrl),eventId:'11111111-1111-4111-8111-111111111111',
-    instrumentId:'22222222-2222-4222-8222-'+quarter.toString(16).padStart(12,'0'),symbol:'KXBTC15M-'+quarter,
+    instrumentId:'22222222-2222-4222-8222-'+quarter.toString(16).padStart(12,'0'),
+    symbol:target?['BTC15M-26DEC311915-15','BTC15M-26DEC311930-30','BTC15M-26DEC311945-45'][(quarter-targetStart)/900000]:'KXBTC15M-'+quarter,
     receivedAt:iso(now),sourceUpdatedAt:iso(now),validatedAt:iso(now),identityVerifiedAt:iso(now),metadataReceivedAt:iso(now)};
   let observation=P.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(now),sourceHealth:health,
     acquisition:{generation:'fixture',cycleId:1,capturedAt:iso(now),eventReadAt:iso(now),spotReadAt:iso(now),pairSkewMs:0,status:'paired'},
@@ -885,6 +891,124 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
+const targetStart=Date.parse('2027-01-01T00:00:00Z');
+const targetRequest={type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true};
+async function targetWorker(state,{sameWindow=false,...options}={}){
+  const saved=await pastUnknown(sameWindow?targetStart+1000:targetStart-60000);
+  if(state==='ready'){
+    const empty=fixture({marketAt:targetStart-960000});
+    await empty.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    saved.initialState=journalState(empty);
+  }else saved.initialState.appOwnedEntryJournal.ledger.attempts[0].state=state;
+  const f=fixture({...saved,realWorkflow:true,feed:'target',marketAt:targetStart+60000,workflowDelay:async()=>{},...options});
+  stoppedPriorRun(f);
+  Object.assign(f.provider,{lastForecast:null,estimateValidity:{forecastCurrent:false}});
+  Object.assign(f.provider.safety,{observerInstanceId:'owned-worker',persistence:'durable',resumeAvailable:false,
+    priorExecutionWindowStart:saved.priorMarket.start,boundPriorExecution:true,ratingsOnlyMarket:ratingsMarket(f)});
+  await f.capture();
+  const send=f.context.fetch;
+  f.context.fetch=(url,options)=>{
+    if(!url.endsWith('/safety/prior-order-start'))return send(url,options);
+    f.publicRequests.push({url,body:options.body});
+    return new Response(JSON.stringify({entryRefusal:'promotion_scope_market'}),{status:409});
+  };
+  return f;
+}
+for(const state of ['DISPATCHED','UNKNOWN','ready'])test('target Manual 3 without a prior EV or Buy keeps the old hold through expiry / '+state,async()=>{
+  const f=await targetWorker(state),original=structuredClone(f.state.appOwnedEntryJournal);
+  const started=await f.call(targetRequest);
+  assert.equal(started.state,'running',JSON.stringify(started));
+  assert.equal(started.purpose,'ratings_only');assert.equal(started.mode,'manual');
+  assert.equal(started.deadline,iso(targetStart+3*900000));assert.equal(started.remainingCycles,3);
+  assert.equal(f.provider.lastForecast,null);assert.equal(f.state.manualRatingsOrderHold,true);
+  for(let cycle=0;cycle<3;cycle++){
+    if(cycle){
+      f.moveTo(fixture({feed:'target',marketAt:targetStart+cycle*900000+60000}));
+      f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);await f.capture();
+    }
+    const status=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(status.state,'running');assert.equal(status.purpose,'ratings_only');
+    assert.equal(status.remainingCycles,3-cycle);assert.equal(status.automatic.state,'disarmed');
+    assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+    for(const event of ['ARM','PREPARE','COMMIT'])
+      assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  }
+  f.advance(840000);
+  const expired=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(expired.remainingCycles,0);assert.notEqual(expired.state,'running');
+  await new Promise(setImmediate);
+  assert.equal(f.provider.running,false);assert.equal(f.provider.safety.incidentId,'held-original');
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>{
+    const {commandId,...control}=JSON.parse(r.body);assert.ok(Number.isSafeInteger(commandId));return control;
+  }),
+    [{action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'held-original',observerGeneration:'fixture'},{action:'stop'}]);
+});
+test('target Manual after a completed Stop starts ratings once and honors the next Stop',async()=>{
+  const f=await targetWorker('DISPATCHED');
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  const started=await f.call(targetRequest);
+  assert.equal(started.purpose,'ratings_only');assert.equal(started.state,'running');
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+  assert.equal(f.provider.running,false);assert.equal(f.clicks(),0);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
+});
+test('target Auto retains the earlier DISPATCHED refusal and never arms',async()=>{
+  const f=await targetWorker('DISPATCHED');
+  const result=await f.call({...targetRequest,mode:'auto'});
+  assert.equal(result.reason,'execution_uncertain');
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).automatic.state,'disarmed');
+  assert.equal(f.provider.running,false);assert.equal(f.clicks(),0);
+});
+test('target guard requires a verified earlier incident, fresh paired market, durable journal and quiet execution',async()=>{
+  for(const fault of ['same window','live permit','reserved','missing journal','unknown contract','missing market','stale','instrument',
+    'wrong generation','unbound','missing prior','same incident window','memory','invalid reason','provider busy','private command','hold write']){
+    const f=await targetWorker(fault==='reserved'?'RESERVED':fault==='unbound'?'ready':'DISPATCHED',{sameWindow:fault==='same window'});
+    const safety=f.provider.safety,journal=f.state.appOwnedEntryJournal;
+    if(fault==='live permit')journal.contexts[0].attempt.expiresAt=targetStart+90000;
+    if(fault==='missing journal')delete f.state.appOwnedEntryJournal;
+    if(fault==='unknown contract')journal.ledger.attempts[0].contractFingerprint=journal.contexts[0].attempt.contractFingerprint='unknown';
+    if(fault==='missing market')delete safety.ratingsOnlyMarket;
+    if(fault==='stale')safety.ratingsOnlyMarket.capturedAt=iso(targetStart+55000);
+    if(fault==='instrument')safety.ratingsOnlyMarket.exchangeContractId='different';
+    if(fault==='wrong generation')safety.observerGeneration='different';
+    if(fault==='unbound')delete safety.boundPriorExecution;
+    if(fault==='missing prior')delete safety.priorExecutionWindowStart;
+    if(fault==='same incident window')safety.priorExecutionWindowStart=iso(targetStart);
+    if(fault==='memory')safety.persistence='memory';
+    if(fault==='invalid reason')safety.reasons.push('unknown_hold');
+    if(fault==='provider busy')f.provider.requestInFlight=true;
+    if(fault==='private command')vm.runInContext("privateRequests.add({event:'COMMIT'})",f.context);
+    if(fault==='hold write'){
+      const store=f.context.chrome.storage.local,set=store.set;
+      store.set=value=>value.manualRatingsOrderHold?Promise.reject(Error('unavailable')):set(value);
+    }
+    const result=await f.call(targetRequest);
+    assert.notEqual(result.state,'running',fault);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false,fault);
+    assert.equal(f.provider.running,false,fault);assert.equal(f.writes.length,0,fault);assert.equal(f.clicks(),0,fault);
+  }
+});
+test('target guard rechecks the hold after native Pause and yields to Stop during admission',async()=>{
+  for(const fault of ['incident','instance','revision','fence','Stop']){
+    let f,stopped=false;
+    f=await targetWorker('DISPATCHED',{beforeProviderStatus:async()=>{
+      if(fault==='Stop'&&!stopped){stopped=true;await f.call({type:'WORKFLOW_STOP'});}
+    },pauseHook(){
+      if(fault==='incident')f.provider.safety.incidentId='replacement';
+      if(fault==='instance')f.provider.safety.observerInstanceId='replacement';
+      if(fault==='revision')f.state.appOwnedEntryJournal.ledger.revision++;
+      if(fault==='fence')delete f.state.manualRatingsOrderHold;
+    }});
+    const result=await f.call(targetRequest);
+    assert.notEqual(result.state,'running',fault);
+    if(fault==='Stop')assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false,fault);
+    assert.equal(f.provider.running,false,fault);assert.equal(f.clicks(),0,fault);
+  }
+});
 test('Manual refusal after losing an enrolled journal replaces the old Stop without creating a new run',async()=>{
   const f=fixture({realWorkflow:true});
   const enrolled=await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});

@@ -708,6 +708,35 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
   assert.equal(capped.elements.get('yesSelectBUY').disabled,true);
 });
 
+test('Manual 3 starts without an EV and reports the earlier order lock',async()=>{
+  const fixture=qualifyingCandidate('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
+  const o=fixture.state.observation;
+  o.terms=Market.parseAbout("Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? "
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.",o.title,o.window);
+  const current=fixture.state.observation=PublicRecords.sanitizeObservation(o),spot=fixture.state.spot;
+  const deadline=new Date(Date.parse(current.window.start)+3*900000).toISOString();
+  const lastForecast={...fixture.providerStatus.lastForecast,inputObservation:{...current,spotContext:spot},
+    contractFingerprint:PublicRecords.contractFingerprint(current),inputFingerprint:PublicRecords.marketFingerprint(current,spot)};
+  fixture.state.workflowPreferences={mode:'manual',cycleLimit:3,countdownCycles:3};
+  Object.assign(fixture.providerStatus,{running:false,lastForecast:null,recommendation:null,safety:{state:'paused',ready:false,
+    ratingsOnlyMarket:{roundKey:current.roundKey,...current.window,boundary:false},
+    ratingsOnlyReady:true,reasons:['execution_uncertain'],incidentId:'old-submit',observerGeneration:'fixture'}});
+  const view=await harness({...fixture,panel:true,proposals:true,workflowStatus:{mode:'manual',state:'stopped',reason:'user_stopped'},
+    workflowStartResult:{purpose:'ratings_only',ratingsBinding,deadline},automaticStatus:{state:'disarmed',recoveryPending:false}});
+  await view.click('workflowStart');
+  assert.deepEqual(view.panelMessages.filter(m=>m.type==='WORKFLOW_START').map(m=>[m.mode,m.cycleLimit,m.requireStopped]),[['manual',3,true]]);
+  assert.match(view.elements.get('workflowControlResult').textContent,/Manual started for ratings only\. Buying is locked/);
+  assert.equal(view.elements.get('yesActionStrength').textContent,'—');
+  view.updateProvider({purpose:'ratings_only',analysisSession:{phase:'active',limit:3,deadline},lastForecast});
+  view.render();await view.flush();view.render();await view.flush();
+  assert.equal(view.elements.get('workflowRemaining').textContent,'3 cycles left');
+  assert.match(view.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
+  assert.match(view.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
+  for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+  assert.equal(view.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
+});
+
 test('explicit Auto confirmation retains the preset EV trigger and reports a disarmed ratings session',async()=>{
   const fixture=candidateFixture('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
   fixture.state.workflowPreferences={mode:'auto',cycleLimit:5,countdownCycles:5,autoMinRating:8};
