@@ -17,12 +17,16 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
         window.messages=[];
         window.listeners=[];
         window.intervals={unassigned:1,rows:Array.from({length:30},(_,index)=>{
-          const sample=[0,15,29,30,90,99,100][index]??0;
+          const sample=[0,1,29,30,70,71,90,99,100][index]??0;
+          const simulated=Math.min(30,100-sample);
           const metrics={entries:sample,wins:0,losses:sample,sample,pending:0,ambiguous:0,sales:0,coverage:'partial',
             netCents:sample?-3*sample:null,contracts:sample,averageNetCents:sample?-3:null};
-          return {index,...metrics,preview:{verified:sample,simulated:100-sample,estimateNetCents:(100-4*sample)/100},
+          return {index,...metrics,preview:{verified:sample,simulated,payoutProbability:simulated/2/(sample+simulated)},
             groups:sample?[{...metrics,side:'NO',priceCents:2}]:[]};
         })};
+        const pendingRow=intervals.rows[9];
+        Object.assign(pendingRow,{entries:100,pending:100,preview:{verified:30,simulated:30,payoutProbability:.75}});
+        intervals.rows[10].preview.payoutProbability=1.2;
         window.chrome??={};
         window.chrome.storage={local:{get:async()=>({enabled:false}),set:async()=>{}},onChanged:{addListener(fn){listeners.push(fn);}}};
         window.chrome.runtime={sendMessage:async({type})=>{
@@ -68,12 +72,23 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       const interval=page.locator('#entryPeriod');
       assert.equal(await interval.locator('option').count(),30);
       assert.match(await interval.locator('option').last().textContent(),/14:30 – 15:00/);
-      for (const [index,sample,estimate] of [[0,0,'+1'],[1,15,'+0.4'],[2,29,'−0.16'],[3,30,'−0.2'],[4,90,'−2.6'],[5,99,'−2.96'],[6,100,'−3']]){
+      const estimates=[[0,30,'50%'],[1,30,'48.39%'],[29,30,'25.42%'],[30,30,'25%'],[70,30,'15%'],
+        [71,29,'14.5%'],[90,10,'5%'],[99,1,'0.5%'],[100,0,'0%']];
+      for (const [index,[sample,simulated,estimate]] of estimates.entries()){
         await interval.selectOption(String(index));
-        assert.equal(await text('entryWeights'),sample+' verified · '+(100-sample)+' simulated');
-        assert.equal(await text('entryEstimate'),estimate.replace('−','-')+'¢ per contract');
+        assert.equal(await text('entryWeights'),sample+' verified · '+simulated+' simulated');
+        assert.equal(await text('entryEstimate'),estimate);
         assert.match(await text('entryStatus'),sample<30?/of 30 verified/:/milestone reached/);
+        assert.match(await text('entryStatus'),/1 entry excluded across all intervals.*seconds/);
       }
+      await interval.selectOption('9');
+      assert.match(await text('entryActual'),/100 pending/);
+      assert.equal(await text('entryEstimate'),'75%');
+      assert.equal(await text('entryWeights'),'30 verified · 30 simulated');
+      assert.match(await text('entryStatus'),/milestone reached/);
+      await interval.selectOption('10');
+      assert.equal(await text('entryEstimate'),'Unavailable');
+      assert.equal(await text('entryWeights'),'');
       await interval.selectOption('3');
       assert.match(await text('entryBreakdown'),/NO · 2¢ paid/);
       assert.match(await text('entryActual'),/Realized net after fees -90¢/);
@@ -83,8 +98,8 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       }
       await page.evaluate(()=>{intervals.rows[3]={...intervals.rows[2],index:3};});
       await page.locator('#readPredictActivity').click();
-      assert.equal(await text('entryWeights'),'29 verified · 71 simulated');
-      assert.equal(await text('entryEstimate'),'-0.16¢ per contract');
+      assert.equal(await text('entryWeights'),'29 verified · 30 simulated');
+      assert.equal(await text('entryEstimate'),'25.42%');
       assert.equal(await text('accountRate'),'75%');
       assert.equal(await text('winPercent'),'75%');
       assert.deepEqual(await page.evaluate(()=>messages.filter(t=>t==='PREDICT_ACTIVITY_READ'||t==='WORKFLOW_START'||t==='AUTO_ARM')),['PREDICT_ACTIVITY_READ']);
@@ -111,8 +126,8 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
         for(const fn of listeners)fn({verifiedPredictActivity:{newValue:{}}},'local');
       },value);
       await update({status:'history_not_read',intervals:require('../extension/own-execution.js').emptyIntervals()});
-      await page.waitForFunction(()=>document.getElementById('entryWeights').textContent==='0 verified · 100 simulated');
-      assert.equal(await text('entryEstimate'),'+1¢ per contract');
+      await page.waitForFunction(()=>document.getElementById('entryWeights').textContent==='0 verified · 30 simulated');
+      assert.equal(await text('entryEstimate'),'50%');
       assert.match(await text('entryActual'),/unavailable/);
       assert.equal(await text('accountRate'),'—');
       await update({status:'history_unverified'});

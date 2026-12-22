@@ -141,10 +141,15 @@ test('Jev pause stops model requests while background paired cycles and observat
   await h.post('/provider/key',{key:'fake-paired-runtime-key',commandId:1});
   const client=h.connect(),first=await client.next();assert.equal(first.jevRunning,false);
   assert.equal(h.calls(),0);
-  assert.equal((await h.post('/records',record(first))).status,201);
+  const empty={checkedAt:BASE,interval:{index:8,payoutProbability:.5}};
+  assert.equal((await h.post('/records',{...record(first),matchedPayouts:empty})).status,201);
   assert.equal((await h.post('/provider/control',{action:'start',commandId:2})).body.running,true);
   assert.equal((await h.post('/provider/tick',{})).body.status,'forecast_recorded');
-  await h.until(status=>!!status.lastForecast&&!status.requestInFlight);assert.equal(h.calls(),1);
+  const status=await h.until(status=>!!status.lastForecast&&!status.requestInFlight);assert.equal(h.calls(),1);
+  assert.deepEqual(h.requests[0].state.entryIntervalEstimate,{index:8,payoutProbability:.5});
+  assert.equal(h.requests[0].state.matchedPayouts.latest100.sample,null);
+  assert.equal(status.lastForecast.probabilityYes,.806);
+  assert.doesNotMatch(JSON.stringify(h.records()),/entryIntervalEstimate|payoutProbability|matchedPayouts/);
   assert.equal((await h.post('/provider/control',{action:'stop',commandId:3})).body.running,false);
   const nextPromise=client.next();client.ack(first);const next=await nextPromise;
   assert.equal(next.generation,first.generation);assert.equal(next.cycleId,first.cycleId+1);assert.equal(next.jevRunning,false);
@@ -168,7 +173,7 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   const client=h.connect(),first=await client.next();assert.equal(h.calls(),0);
   const initial=record(first);
   initial.matchedPayouts={checkedAt:BASE,ledgerId:'PRIVATE_MARKER',fills:[{private:'PRIVATE_MARKER'}],
-    interval:{index:8,estimateNetCents:-1.6,verified:30,simulated:70,groups:['PRIVATE_MARKER']},
+    interval:{index:8,payoutProbability:25/60,verified:30,simulated:30,groups:['PRIVATE_MARKER']},
     last14Days:{wins:2,losses:1,coverage:'complete',netCents:12345678},
     latest100:{wins:80,losses:20,coverage:'partial',profileScope:'PRIVATE_MARKER',evRate:.5}};
   assert.equal((await h.post('/records',initial)).status,201);
@@ -176,7 +181,7 @@ test('every Jev request uses the completed newest cycle, never the preceding fre
   assert.equal((await h.post('/provider/tick',{})).body.status,'forecast_recorded');
   await h.until(status=>status.lastForecast?.inputObservation.acquisition.cycleId===first.cycleId&&!status.requestInFlight);
   assert.equal(h.calls(),1);
-  assert.deepEqual(h.requests[0].state.entryIntervalEstimate,{index:8,estimateNetCents:-1.6});
+  assert.deepEqual(h.requests[0].state.entryIntervalEstimate,{index:8,payoutProbability:25/60});
   assert.deepEqual(h.requests[0].state.matchedPayouts,{
     last14Days:{wins:2,losses:1,sample:3,actualRate:2/3,coverage:'complete'},
     latest100:{wins:80,losses:20,sample:100,actualRate:.8,coverage:'partial'}});

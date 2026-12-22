@@ -59,11 +59,29 @@ test('an exact :00 fill cannot drift across buckets and can precede a same-minut
   assert.equal(intervals(closed).rows[0].netCents,-4);
   assert.equal(report(closed,now).latest.settled,0);
 });
-test('each interval rolls at 100 filled entries before filtering unknown outcomes, including after restart',()=>{
+test('minute precision excludes 13 fills from every half-minute without removing their matched payouts',()=>{
+  const fills=Array.from({length:13},(_,i)=>buy(i));
+  const saved=merge(null,packet(fills,fills.map((_,i)=>payout(i))));
+  const view=report(saved,now,now,{complete:true});
+  assert.equal(view.intervals.unassigned,13);
+  assert.equal(view.recent.pairedPayouts,13);
+  assert.equal(view.latest.wins,13);
+  assert.equal(view.intervals.rows.every(row=>row.entries===0&&row.preview.verified===0),true);
+  const confirmed=merge(saved,packet([timedBuy(0,60000),timedBuy(1,90000)]));
+  const restored=intervals(JSON.parse(JSON.stringify(confirmed)));
+  assert.equal(restored.unassigned,11);
+  assert.equal(restored.rows[2].preview.verified,1);
+  assert.equal(restored.rows[3].preview.verified,1);
+  assert.equal(report(confirmed,now).latest.settled,13);
+});
+test('interval estimate rolls at 100 verified payouts independently of latest entries and survives restart',()=>{
   const at=base+104*quarter;
   const entries=Array.from({length:101},(_,i)=>timedBuy(i,1000));
   const paid=entries.map((_,i)=>i?payout(i):payout(i,'YES',0,0));
-  for(const n of [0,29,30,90,99,100,101]){
+  for(const [n,simulated,payoutProbability] of [
+    [0,30,.5],[1,30,15/31],[29,30,43/59],[30,30,44/60],[69,30,83/99],[70,30,.84],
+    [71,29,.845],[90,10,.94],[99,1,.985],[100,0,.99],[101,0,1]
+  ]){
     const batch=packet([...entries.slice(0,n),timedBuy(101,899999)],[...paid.slice(0,n),payout(101)],at);
     const saved=merge(null,batch);
     const {rows}=intervals(merge(JSON.parse(JSON.stringify(saved)),batch),at);
@@ -72,8 +90,9 @@ test('each interval rolls at 100 filled entries before filtering unknown outcome
     assert.equal(first.sample,verified);
     assert.equal(first.losses,n&&n<=100?1:0);
     assert.equal(first.netCents,n===0?null:n===101?5900:n*59-100);
-    assert.deepEqual(first.preview,{verified,simulated:100-verified,
-      estimateNetCents:({0:1,29:16.82,30:17.4,90:52.2,99:57.42,100:58,101:59})[n]});
+    assert.deepEqual(first.preview,{verified,simulated,payoutProbability});
+    assert.equal(saved.fills.length,n+1);
+    assert.equal(saved.payouts.length,n+1);
     assert.equal(rows[29].entries,1);
     assert.equal(rows[29].wins,1);
     assert.equal(rows[29].netCents,59);
@@ -82,11 +101,13 @@ test('each interval rolls at 100 filled entries before filtering unknown outcome
   const pending=merge(null,packet(entries,paid.slice(0,100),at));
   const row=intervals(pending,at).rows[0];
   assert.equal(row.pending,1);assert.equal(row.sample,99);assert.equal(row.losses,0);
+  assert.deepEqual(row.preview,{verified:100,simulated:0,payoutProbability:.99});
   const resolved=merge(pending,packet([],[paid[100]],at));
   assert.equal(intervals(resolved,at).rows[0].wins,100);
   const corrected=intervals(merge(resolved,packet([],[payout(100,'YES',0,0)],at)),at).rows[0];
   assert.equal(corrected.sample,99);assert.equal(corrected.ambiguous,1);
-  assert.equal(corrected.preview.simulated,1);assert.equal(corrected.losses,0);
+  assert.deepEqual(corrected.preview,{verified:100,simulated:0,payoutProbability:.99});
+  assert.equal(corrected.losses,0);
 });
 test('interval totals count one final order with combined fills, net actual costs and separate sales and side/price groups',()=>{
   const combined={...timedBuy(0,1000),brokerOrderId:'combined',quantity:2,filledQuantity:2,priceCents:38.5,feeCents:3,debitCents:80};
@@ -101,6 +122,7 @@ test('interval totals count one final order with combined fills, net actual cost
   assert.equal(row.contracts,4);
   assert.equal(row.averageNetCents,18.75);
   assert.equal(row.payoutAverageNetCents,79/3);
+  assert.deepEqual(row.preview,{verified:2,simulated:30,payoutProbability:.5});
   assert.deepEqual(row.groups.map(g=>[g.side,g.priceCents,g.entries,g.netCents]),
     [['YES',39,2,-4],['NO',39,1,-41],['YES',38.5,1,120]]);
   assert.equal(merge(null,packet([{...combined,filledQuantity:1,status:'PARTIALLY_FILLED'}])),null);

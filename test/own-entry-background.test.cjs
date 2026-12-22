@@ -410,9 +410,17 @@ test('paired observations send only matched payout counts from both Activity win
   const f=fixture({feed:true,realWorkflow:true});
   await f.capture();
   const first=JSON.parse(f.publicRequests.find(r=>r.url.endsWith('/records')).body);
-  assert.deepEqual(first.matchedPayouts,{checkedAt:T,interval:{index:8,estimateNetCents:1}});
+  assert.deepEqual(first.matchedPayouts,{checkedAt:T,interval:{index:8,payoutProbability:.5}});
   assert.equal(f.state.verifiedPredictActivity,undefined);
   await f.ready();
+  const zero=await f.call({type:'OWN_POOL_STATUS'});
+  const afterStart=JSON.parse(f.publicRequests.filter(r=>r.url.endsWith('/records')).at(-1).body);
+  assert.deepEqual(afterStart.matchedPayouts.interval,{index:8,payoutProbability:.5});
+  assert.equal(f.provider.running,true);
+  assert.equal(zero.evHistory.settled,0);
+  assert.equal(zero.evHistory.actualRate,null);
+  assert.equal(zero.evHistory.evRate,null);
+  assert.equal(f.clicks(),0);
   const {ledgerId,profileScope}=f.state.appOwnedEntryEnrollment;
   const historicalFills=[],historicalPayouts=[];
   for(let i=0;i<101;i++){
@@ -438,7 +446,7 @@ test('paired observations send only matched payout counts from both Activity win
     return JSON.parse(records[0].body).matchedPayouts;
   }
   const last14Days={wins:2,losses:1,coverage:'complete'},latest100={wins:80,losses:20,coverage:'complete'};
-  const interval={index:8,estimateNetCents:1};
+  const interval={index:8,payoutProbability:.5};
   assert.deepEqual(await capture({}),{checkedAt:T,last14Days,latest100,interval});
   const book=await f.call({type:'OWN_POOL_STATUS'});
   assert.equal(book.evHistory.actualRate,.8);
@@ -449,16 +457,16 @@ test('paired observations send only matched payout counts from both Activity win
   const timed=count=>({...activity,fills:activity.fills.map((row,i)=>({...row,
     filledAt:Date.parse(row.marketWindow.start)+(i<count?241000:271000)}))});
   assert.deepEqual(await capture({activity:timed(29)}),{checkedAt:T,last14Days,latest100,
-    interval:{index:8,estimateNetCents:-2.18}});
+    interval:{index:8,payoutProbability:24/59}});
   const thirty=timed(30);
   assert.deepEqual(await capture({activity:thirty}),{checkedAt:T,last14Days,latest100,
-    interval:{index:8,estimateNetCents:-1.6}});
+    interval:{index:8,payoutProbability:25/60}});
   const {intervals}=await f.call({type:'PREDICT_ACTIVITY_STATUS'});
   assert.equal(intervals.rows[8].sample,30);
   assert.equal(intervals.rows[9].sample,71);
   assert.doesNotMatch(JSON.stringify(intervals),/private-history|ledgerId|profileScope|brokerOrderId|marketWindow|filledAt/);
   const correction={activity:thirty,missingPayouts:[Date.parse(thirty.fills[0].marketWindow.start)]};
-  assert.deepEqual((await capture(correction)).interval,{index:8,estimateNetCents:-1.18});
+  assert.deepEqual((await capture(correction)).interval,{index:8,payoutProbability:25/59});
   const corrected=(await f.call({type:'PREDICT_ACTIVITY_STATUS'})).intervals.rows[8];
   assert.equal(corrected.sample,29);
   assert.equal(corrected.entries,30);
