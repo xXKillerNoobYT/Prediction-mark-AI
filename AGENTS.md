@@ -1,5 +1,13 @@
 # Prediction market assistant workflow
 
+## Project memory for coding agents
+
+- Before coding, diagnosis, review or installation, read [Observer facts](docs/observer-facts.md) and apply the relevant checks. Include that path and the issue scope in each subagent handoff. This instruction applies throughout the repository.
+- Check relevant saved project memory when available. Verify changeable facts against the current code, logs and installed build. Report conflicts to the coordinator.
+- When a repair establishes a reusable fact, update the relevant section with its verification method in the same review. Keep personal details, logs, live state and credentials out of this file and the facts file. Save private memory notes only when requested.
+
+## Observer workflow
+
 Isaac's workflow corrections, November 14, 2026. These instructions preserve platform safeguards, usage pacing, and active review holds.
 
 - Use the Edge browser integration. Keep the Robinhood event tab open for Isaac throughout the workflow and after each turn. Mark it as a handoff before ending a browser turn so automatic cleanup does not close it. Never close it as routine cleanup.
