@@ -295,12 +295,15 @@ test('public book rejects redirects, non-JSON and oversized bodies without arbit
 });
 test('reader outcomes expose only completed status, time and bounded reason without triggering refresh',async t=>{
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-reader-summary-')),origin='chrome-extension://'+'a'.repeat(32);
-  let calls=0;
-  const server=createServer({extensionId:'a'.repeat(32),logFile:path.join(folder,'records.jsonl'),now:()=>T,
+  let calls=0,now=T;
+  const server=createServer({extensionId:'a'.repeat(32),logFile:path.join(folder,'records.jsonl'),now:()=>now,
     fetchImpl:async()=>{throw Error('Model calls are forbidden');},publicFetchImpl:async url=>{
       calls++;
       if(url.includes('/prediction-markets/'))return json(metadata());
       if(url.includes('/marketdata/event/'))return json(book(T-5000));
+      if(now===T+2000)return json({results:[{id:require('../companion/public-btc.cjs').PAIR_ID,symbol:'BTCUSD',
+        mark_price:'90000',updated_at:iso(now)}]});
+      if(now>T+2000)return new Response('synthetic-private-canary',{status:502});
       throw Error('synthetic-private-canary');
     }});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
@@ -313,6 +316,11 @@ test('reader outcomes expose only completed status, time and bounded reason with
   assert.deepEqual(await summary(),{event:{at:iso(T),status:'unavailable',reason:'quote_stale'},
     spot:{at:iso(T),status:'unavailable',reason:'request_failed'}});
   assert.equal(calls,3);
+  now=T+2000;await fetch(base+'/public-btc',{headers});
+  assert.deepEqual((await summary()).spot,{at:iso(now),status:'fresh',reason:null});
+  now+=10000;await fetch(base+'/public-btc',{headers});
+  assert.deepEqual((await summary()).spot,{at:iso(now),status:'unavailable',reason:'response_invalid'});
+  now+=1000;await fetch(base+'/public-btc',{headers});assert.equal(calls,5);
 });
 
 test('public book HTTP route enforces origin/header/body scope and never calls a model',async t=>{

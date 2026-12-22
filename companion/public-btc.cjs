@@ -22,10 +22,14 @@ async function readBody(response,assertLive,retainReader){
 
 function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
   let cached=null,pending=null,nextAttemptAt=0,failures=0,lastError='not_read';
+  function cacheFresh(at){
+    const stamp=Date.parse(cached?.updatedAt),received=Date.parse(cached?.receivedAt);
+    return stamp<=at&&at-stamp<5000&&received<=at&&at-received<5000;
+  }
   function result(){
-    const at=now(),stamp=Date.parse(cached?.updatedAt),received=Date.parse(cached?.receivedAt);
-    if(!cached||at<stamp||at-stamp>=5000||at<received||at-received>=5000){
-      return {status:'unavailable',reason:cached?'source_stale':lastError,spot:null};
+    const at=now();
+    if(!cacheFresh(at)){
+      return {status:'unavailable',reason:lastError??'source_stale',spot:null};
     }
     const readAt=new Date(at).toISOString();
     return {status:'fresh',reason:null,spot:{price:cached.price,observedAt:readAt,lastReadAt:readAt,
@@ -51,14 +55,17 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
         ||typeof quote.mark_price!=='string'||!/^\d{1,10}(?:\.\d{1,18})?$/.test(quote.mark_price))throw Error('identity_invalid');
       const price=Number(quote.mark_price),updated=Date.parse(quote.updated_at),received=now();
       if(!Number.isFinite(price)||price<=0||price>1e9||!Number.isFinite(updated)||updated>received)throw Error('source_stale');
+      // Compare source decimals before rounding for display, including sub-cent differences.
+      const [whole,fraction='']=quote.mark_price.split('.');
+      const priceKey=whole.replace(/^0+(?=\d)/,'')+'.'+fraction.replace(/0+$/,'');
+      const previous=Date.parse(cached?.updatedAt);
+      if(updated<previous)throw Error('source_regressed');
       if(received-updated>=5000){
-        // Keep polling a valid expired source at the normal cadence. Never
-        // renew its timestamps or treat a regressing source as a heartbeat.
-        expiredOnly=!cached||updated>=Date.parse(cached.updatedAt);
+        if(updated===previous&&priceKey!==cached.priceKey)throw Error('conflicting_quote');
+        expiredOnly=true;
         throw Error('source_stale');
       }
-      if(cached&&updated<Date.parse(cached.updatedAt))throw Error('source_regressed');
-      return {price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
+      return {priceKey,price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
         updatedAt:new Date(updated).toISOString(),receivedAt:new Date(received).toISOString()};
     })();
     try{
@@ -68,8 +75,10 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
       assertLive();cached=quote;
       failures=0;lastError=null;nextAttemptAt=now()+1000;
     }catch(error){
-      failures=expiredOnly?0:Math.min(failures+1,5);nextAttemptAt=now()+Math.min(30000,1000*2**failures);
-      lastError=['response_invalid','identity_invalid','source_stale','source_regressed','body_too_large','body_unavailable','request_timeout'].includes(error?.message)
+      const failedAt=now();
+      failures=expiredOnly?0:Math.min(failures+1,5);nextAttemptAt=failedAt+Math.min(30000,1000*2**failures);
+      // If a usable cache survived this failure, its later expiry is a separate event.
+      lastError=cacheFresh(failedAt)?null:['response_invalid','identity_invalid','source_stale','source_regressed','conflicting_quote','body_too_large','body_unavailable','request_timeout'].includes(error?.message)
         ?error.message:'request_failed';
     }finally{live=false;clearTimeout(timer);controller.abort();cancelBody(activeReader||responseBody);}
   }
