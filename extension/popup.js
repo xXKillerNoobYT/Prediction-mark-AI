@@ -2077,7 +2077,7 @@ if (globalThis.chrome?.storage) {
     period.disabled=true;
     period.onchange=null;
     if(!Array.isArray(rows)||rows.length!==30||!count(report.unassigned)
-      ||unread&&rows.some(row=>row?.entries!==0||row.preview?.estimateNetCents!==1||row.groups?.length!==0)
+      ||unread&&rows.some(row=>row?.entries!==0||row.preview?.verified!==0||row.preview.payoutProbability!==.5||row.groups?.length!==0)
       ||!rows.every((row,index)=>valid(row)&&row.index===index&&Array.isArray(row.groups)
         &&row.groups.every(g=>valid(g)&&['YES','NO'].includes(g.side)&&Number.isFinite(g.priceCents)))){
       period.replaceChildren?.();
@@ -2112,12 +2112,15 @@ if (globalThis.chrome?.storage) {
     }
     function show(){
       const row=rows[period.selectedIndex],preview=row.preview;
-      setText('entryStatus',(row.sample<30?row.sample+' of 30 verified payouts':'30-payout milestone reached')
-        +(report.unassigned?' · '+tally(report.unassigned,'entry','entries')+' excluded for uncertain fill times':''));
+      const usable=count(preview?.verified)&&preview.verified>=row.sample&&preview.verified<=100
+        &&preview.simulated===Math.min(30,100-preview.verified)&&Number.isFinite(preview.payoutProbability)
+        &&preview.payoutProbability>=0&&preview.payoutProbability<=1;
+      const verified=usable?preview.verified:row.sample;
+      setText('entryStatus',(verified<30?verified+' of 30 verified payouts':'30-payout milestone reached')
+        +(report.unassigned?' · '+tally(report.unassigned,'entry','entries')+' excluded across all intervals because fill times lack verified seconds.':''));
       byId('entryActual').replaceChildren(unread?'Actual results unavailable until history is read.':actual(row,'Actual results'));
-      const usable=preview?.verified===row.sample&&preview.simulated===100-row.sample&&Number.isFinite(preview.estimateNetCents);
-      setText('entryEstimate',usable?amount(preview.estimateNetCents)+' per contract':'Unavailable');
-      setText('entryWeights',usable?row.sample+' verified · '+preview.simulated+' simulated':'');
+      setText('entryEstimate',usable?Number((100*preview.payoutProbability).toFixed(2))+'%':'Unavailable');
+      setText('entryWeights',usable?preview.verified+' verified · '+preview.simulated+' simulated':'');
       byId('entryGroups').hidden=!row.groups.length;
       byId('entryBreakdown').replaceChildren(...row.groups.map(g=>actual(g,g.side+' · '+g.priceCents+'¢ paid')));
       results.hidden=false;

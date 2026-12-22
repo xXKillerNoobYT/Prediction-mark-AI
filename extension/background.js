@@ -2609,13 +2609,13 @@ async function forecastPayouts(window){
     const until=Math.min(checkedAt+activityFreshMs,view.oldestAt?view.oldestAt+14*86400000+1:Infinity,now+30000);
     const summary=view.latest?{checkedAt,last14Days:counts(view,view.status==='history_range_read'),
       latest100:counts(view.latest,view.latest.complete)}:{checkedAt};
-    payoutProjection={at:now,until,summary,estimates:view.intervals.rows.map(row=>row.preview.estimateNetCents)};
+    payoutProjection={at:now,until,summary,estimates:view.intervals.rows.map(row=>row.preview.payoutProbability)};
   }
   const start=Date.parse(window?.start),end=Date.parse(window?.end);
   const index=Math.floor((now-start)/30000);
   const {summary,estimates}=payoutProjection;
   if(end-start!==900000||now<start||now>=end)return summary.last14Days?summary:null;
-  return {...summary,interval:{index,estimateNetCents:estimates[index]}};
+  return {...summary,interval:{index,payoutProbability:estimates[index]}};
 }
 function backfillPredictActivity(){
   if(activityRead)return activityRead;

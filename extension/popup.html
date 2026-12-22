@@ -203,10 +203,10 @@
       <div id="entryResults" hidden>
         <div id="entryActual"></div>
         <div class="interval-estimate">
-          <h3>Rolling estimate</h3>
+          <h3>Estimated payout probability</h3>
           <strong id="entryEstimate"></strong>
           <p class="mini" id="entryWeights"></p>
-          <p class="mini">Each simulated payout assumes +1¢ net per contract. Only verified outcomes count toward realized net.</p>
+          <p class="mini">The estimate uses the latest 100 verified payouts in this interval. It starts with 30 simulated outcomes at 50% and replaces one per payout after 70 verified outcomes. Simulations never affect realized net.</p>
         </div>
         <details id="entryGroups"><summary>By side and price paid</summary><div id="entryBreakdown"></div></details>
       </div>

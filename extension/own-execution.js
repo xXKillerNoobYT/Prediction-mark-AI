@@ -823,7 +823,8 @@
         coverage:complete&&!unassigned&&!ambiguous&&!pending?'complete':'partial'};
     }
     const rows=buckets.map((bucket,index)=>{
-      const latest=bucket.sort((a,b)=>b.buy.filledAt-a.buy.filledAt).slice(0,100);
+      bucket.sort((a,b)=>b.buy.filledAt-a.buy.filledAt);
+      const latest=bucket.slice(0,100);
       const groups=new Map();
       for(const entry of latest){
         const key=entry.buy.side+'|'+entry.buy.priceCents;
@@ -831,10 +832,17 @@
         groups.get(key).push(entry);
       }
       const metrics=summarize(latest);
-      const verified=metrics.sample,simulated=100-verified;
-      // The provisional +1 cent prior is an estimate only. It never enters realized results.
-      const estimateNetCents=Math.round(verified*(metrics.payoutAverageNetCents??0)+simulated)/100;
-      return {index,...metrics,preview:{verified,simulated,estimateNetCents},groups:Array.from(groups.values(),items=>{
+      // Pending entries and sales occupy Activity slots but cannot displace verified payouts.
+      let verified=0,wins=0;
+      for(const {exit,excluded} of bucket){
+        if(excluded||!exit||exit.action==='SELL')continue;
+        if(exit.payoutCents>0)wins++;
+        verified++;
+        if(verified===100)break;
+      }
+      const simulated=Math.min(30,100-verified);
+      const payoutProbability=(wins+simulated/2)/(verified+simulated);
+      return {index,...metrics,preview:{verified,simulated,payoutProbability},groups:Array.from(groups.values(),items=>{
         const {side,priceCents}=items[0].buy;
         return {side,priceCents,...summarize(items)};
       })};
