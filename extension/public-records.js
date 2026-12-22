@@ -72,7 +72,7 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair){
   const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
   const network=value?.kind==='companion-public-book';
   if(!value||!['public-marketdata','companion-public-book'].includes(value.kind)||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
-    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol||'')||!network&&!['YES','NO'].includes(value.domCorroboratedSide)
+    ||!Market.matchesQuoteSymbol(value.symbol,terms)||!network&&!['YES','NO'].includes(value.domCorroboratedSide)
     ||!terms||value.sourceUrl!==observation.sourceUrl||value.roundKey!==Market.roundKey(window,terms.threshold,observation.sourceUrl)
     ||observation.exchangeContractId&&observation.exchangeContractId!==value.instrumentId)return null;
   try{

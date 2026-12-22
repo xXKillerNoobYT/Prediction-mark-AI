@@ -19,13 +19,13 @@
     if(!exact(value,IDENTITY_KEYS,withFingerprint?['fingerprint']:[])||withFingerprint&&!HEX.test(value.fingerprint||'')
       ||typeof value.sourceUrl!=='string'||!/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]{1,200}$/.test(value.sourceUrl)
       ||typeof value.eventId!=='string'||!UUID.test(value.eventId)||typeof value.instrumentId!=='string'||!UUID.test(value.instrumentId)
-      ||typeof value.symbol!=='string'||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol)
+      ||typeof value.symbol!=='string'
       ||typeof value.title!=='string'||typeof value.threshold!=='string'||Market.normalizeThreshold(value.threshold)!==value.threshold
       ||typeof value.condition!=='string'||value.condition.length>=1500||!exact(value.window,['start','end']))return null;
     const start=time(value.window.start),end=time(value.window.end);
     if(!Number.isFinite(start)||start%900000!==0||end-start!==900000)return null;
     const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $${value.threshold} target price? `+value.condition,value.title,value.window);
-    if(!terms||terms.condition!==value.condition)return null;
+    if(!terms||terms.condition!==value.condition||!Market.matchesQuoteSymbol(value.symbol,terms))return null;
     // Keep this order identical to companion/public-settlement.cjs's hashed identity.
     return {sourceUrl:value.sourceUrl,eventId:value.eventId,instrumentId:value.instrumentId,symbol:value.symbol,title:value.title,
       window:{start:value.window.start,end:value.window.end},threshold:value.threshold,condition:value.condition};

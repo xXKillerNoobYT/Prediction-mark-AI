@@ -2897,6 +2897,29 @@ test('five verified quarters reset the market clock independently of stale colle
   assert.equal(f.modelTicks(),0);
 });
 
+test('closing BRTI target shows both actual quotes, ages them and clears the expired round',async()=>{
+  const o=observation(),now=Date.parse(o.observedAt),at=new Date(now).toISOString();
+  const about="Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? "
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.";
+  o.terms=Market.parseAbout(about,o.title,null);
+  const evidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',
+    instrumentId:'22222222-2222-4222-8222-222222222222',symbol:'BTC15M-26NOV141845-45',
+    sourceUrl:o.sourceUrl,roundKey:Market.roundKey(o.window,'63,713.28',o.sourceUrl),sourceUpdatedAt:at,
+    receivedAt:at,validatedAt:at,metadataReceivedAt:at,identityVerifiedAt:at,quoteState:'inactive',
+    eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'};
+  o.pairs=['YES','NO'].map((side,i)=>({...o.pairs[0],side,bid:i?54:42,ask:i?55:43,
+    observedAt:at,provenance:'companion-public-book',quoteEvidence:{...evidence}}));
+  const f=await harness({now,panel:true,state:{enabled:true,observation:o,spot:spotObservation(at)}});
+  const cells=()=>['yesBid','yesAsk','noBid','noAsk'].map(id=>f.elements.get(id).textContent);
+  assert.deepEqual(cells(),['42¢','43¢','54¢','55¢']);
+  for(const side of ['yes','no'])assert.match(f.elements.get(side+'QuoteStatus').textContent,/Quote capture fresh/);
+  f.setNow(now+5000);f.render();await f.flush();
+  for(const side of ['yes','no'])assert.match(f.elements.get(side+'QuoteStatus').textContent,/Quote capture stale/);
+  f.setNow(Date.parse(o.window.end));f.render();await f.flush();
+  assert.deepEqual(cells(),['—','—','—','—']);
+});
+
 test('both companion book quotes display their verified source and retain observed estimate values',async()=>{
   const fixture=estimateFixture(),o=fixture.state.observation,at=o.observedAt;
   const evidence={kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',

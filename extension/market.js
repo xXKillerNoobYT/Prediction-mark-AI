@@ -27,8 +27,46 @@
     if (parts.month !== d[1] || Number(parts.day) !== Number(d[2]) || Number(parts.year) !== Number(d[3]) || Number(parts.hour) !== Number(t[1]) || Number(parts.minute) !== Number(t[2]) || parts.timeZoneName !== t[7]) return null;
     return {start: new Date(start).toISOString(), end: new Date(end).toISOString()};
   }
+  function parseClosingTarget(about, title, window) {
+    const text=about.trim().replace(/\s+/g,' ');
+    const question=/Will BTC be at or above the \$([\d,]+(?:\.\d{1,2})?) target price at the end of the 15-minute window \((\d{1,2}:\d{2} [AP]M) - (\d{1,2}:\d{2} [AP]M) (EST|EDT)\)\?/.exec(text);
+    const rule=/Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index \(BRTI\) before (\d{1,2}:\d{2} [AP]M) (EST|EDT) on ([A-Za-z]+), ([A-Za-z]+ \d{1,2}, \d{4})\./.exec(text);
+    if(!question||!rule||question[3]!==rule[1]||question[4]!==rule[2])return null;
+    const threshold=normalizeThreshold(question[1]);
+    if(!threshold)return null;
+    const prefix=text.slice(0,question.index),between=text.slice(question.index+question[0].length,rule.index).trim();
+    // Stored records recheck the condition with a separately supplied target.
+    const stored=/^Will the price of Bitcoin be at or above the \$([\d,.]+) target price\? $/.exec(prefix);
+    if(stored){
+      if(normalizeThreshold(stored[1])!==threshold||text!==prefix+question[0]+' '+rule[0])return null;
+    }else{
+      if(prefix!==''&&prefix!=='About ')return null;
+      const source=between.replace('[Real Time Index (RTI)](https://www.cfbenchmarks.com/data/indices/BRTI)','Real Time Index (RTI)');
+      if(source!=="The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI).")return null;
+      const tail=text.slice(rule.index+rule[0].length);
+      const notice=' Get $1 for every contract you own if your prediction is correct. Or close your position before the event resolves. Additional fees apply. Read the full ';
+      if(tail&&tail!==notice+'contract terms and conditions'
+        &&tail!==notice+'[contract terms and conditions](https://publicfiles.rotheramarkets.com/contract_terms/BTC-T&C.pdf)')return null;
+    }
+    const endDate=Date.parse(rule[4]+' 00:00:00 UTC');
+    if(!Number.isFinite(endDate))return null;
+    const date={year:'numeric',month:'long',day:'numeric'};
+    const startDate=new Intl.DateTimeFormat('en-US',{...date,timeZone:'UTC'}).format(endDate-(rule[1]==='12:00 AM'?86400000:0));
+    const parsed=windowUtc(startDate,'BTC 15 min · '+question[2]+'–'+question[3]+' '+question[4]);
+    const displayed=windowUtc(startDate,title);
+    if(!parsed||displayed?.start!==parsed.start||displayed.end!==parsed.end
+      ||window&&(window.start!==parsed.start||window.end!==parsed.end))return null;
+    const end=new Intl.DateTimeFormat('en-US',{...date,weekday:'long',timeZone:'America/New_York',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'});
+    const parts=Object.fromEntries(end.formatToParts(Date.parse(parsed.end)).map(part=>[part.type,part.value]));
+    if(parts.weekday!==rule[3]||parts.month+' '+parts.day+', '+parts.year!==rule[4]
+      ||parts.hour+':'+parts.minute+' '+parts.dayPeriod!==rule[1]||parts.timeZoneName!==rule[2])return null;
+    return {window:parsed,threshold,...(question[1]!==threshold?{displayThreshold:question[1]}:{}),
+      source:"CF Benchmarks' BRTI",condition:question[0]+' '+rule[0],averaging:'simple average of the sixty seconds',
+      cutoff:rule[1]+' '+rule[2]+' on '+rule[3]+', '+rule[4],provenance:'About'};
+  }
   function parseAbout(about, title, window) {
     if (typeof about !== 'string' || about.length > 5000) return null;
+    if(about.includes('Will BTC')||about.includes('Contracts resolve based on'))return parseClosingTarget(about,title,window);
     const target = /Will the price of Bitcoin be at or above the \$([\d,]+(?:\.\d{1,2})?) target price/.exec(about);
     const rule = /If the simple average of the sixty seconds of CF Benchmarks' BRTI before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on ([A-Za-z]+ \d{1,2}, \d{4}) is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on ([A-Za-z]+ \d{1,2}, \d{4}), then the market resolves to Yes\./.exec(about);
     if (!target || !rule || !normalizeThreshold(target[1])) return null;
@@ -46,6 +84,32 @@
     if (window && (parsed.start !== window.start || parsed.end !== window.end)) return null;
     const threshold=normalizeThreshold(target[1]);
     return {window:parsed,threshold,...(target[1]!==threshold?{displayThreshold:target[1]}:{}),source:"CF Benchmarks' BRTI",condition:rule[0],averaging:'simple average of the sixty seconds',cutoff:rule[1]+' on '+rule[2],provenance:'About'};
+  }
+  function settlementFamily(snapshot) {
+    const terms=snapshot?.terms;
+    if(typeof terms?.threshold!=='string'||typeof terms.condition!=='string'||terms.condition.length>=1500
+      ||snapshot.thresholdProvenance!=='About'||snapshot.threshold!==terms.threshold)return null;
+    const times=[...terms.condition.matchAll(/before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on /g)].map(match=>match[1]);
+    const target=/^Will BTC be at or above .+? window \((\d{1,2}:\d{2} [AP]M) - /.exec(terms.condition);
+    if(times.length!==(target?1:2))return null;
+    const opening=target?target[1]:times[1].replace(/ (EST|EDT)$/,'');
+    const title='BTC 15 min · '+opening+'–'+times[0];
+    const parsed=parseAbout('Will the price of Bitcoin be at or above the $'+terms.threshold+' target price? '+terms.condition,title,snapshot.window);
+    if(!parsed||['threshold','source','condition','averaging','cutoff','provenance'].some(key=>terms[key]!==parsed[key])
+      ||[snapshot.window,terms.window].some(w=>w?.start!==parsed.window.start||w?.end!==parsed.window.end)
+      ||!snapshot.roundKey||snapshot.roundKey!==roundKey(parsed.window,parsed.threshold,snapshot.eventUrl))return null;
+    return target?'closing_brti_at_least_target':'closing_brti_at_least_opening_brti';
+  }
+  function matchesQuoteSymbol(symbol, terms) {
+    if(typeof symbol!=='string')return false;
+    if(terms&&typeof terms.condition!=='string')return false;
+    if(!terms?.condition.startsWith('Will BTC be at or above '))return /^KXBTC15M-[A-Z0-9-]{1,64}$/.test(symbol);
+    const end=Date.parse(terms.window?.end);
+    if(!Number.isFinite(end))return false;
+    const format=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'2-digit',month:'short',
+      day:'2-digit',hour:'2-digit',hourCycle:'h23',minute:'2-digit'});
+    const p=Object.fromEntries(format.formatToParts(end).map(part=>[part.type,part.value]));
+    return symbol==='BTC15M-'+p.year+p.month.toUpperCase()+p.day+p.hour+p.minute+'-'+p.minute;
   }
   function publicEventUrl(href) {
     try {
@@ -130,7 +194,7 @@
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 60
       ? value : fallback;
   }
-  const api = {normalizeThreshold,windowUtc, parseAbout, publicEventUrl, discoveryCandidate, validDestination, quotePair, quoteValues, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
+  const api = {normalizeThreshold,windowUtc, parseAbout, settlementFamily, matchesQuoteSymbol, publicEventUrl, discoveryCandidate, validDestination, quotePair, quoteValues, roundKey, recommend, wait, hypotheticalNet, intervalSeconds};
   if (typeof module !== 'undefined') module.exports = api;
   root.Market = api;
 })(globalThis);
