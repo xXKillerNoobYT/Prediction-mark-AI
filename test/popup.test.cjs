@@ -4625,6 +4625,15 @@ test('typed app-entry preflight rejection gives an actionable reason without acc
     await f.click('startJev');assert.match(f.elements.get('workflowControlResult').textContent,new RegExp(phrase,'i'));
     assert.doesNotMatch(f.elements.get('workflowControlResult').textContent,/PRIVATE_CANARY|started:/);assert.equal(f.state.workflowPreferences.mode,'auto');
     assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'||m.event==='PREPARE'||m.event==='COMMIT'),false);assert.equal(f.providerRequests.length,0);
+    if(code==='PRIVATE_CANARY')continue;
+    const setupStatus={state:'stopped',mode:'manual',setupBlocked:true,cycleLimit:3,remainingCycles:3,deadline:null,
+      reason:code,stopPending:false,recoveryPending:false,automatic:{state:'disarmed'}};
+    const panel=await harness({panel:true,state:{enabled:true,workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}},
+      workflowStatus:{state:'stopped',reason:'user_stopped'},workflowStartPreflight:{status:'app_entry_blocked',reason:code,setupStatus}});
+    await panel.click('workflowStart');
+    assert.equal(panel.elements.get('workflowStatus').textContent,'Manual Start blocked · '+code);
+    assert.match(panel.elements.get('workflowHelp').textContent,new RegExp(phrase,'i'));
+    assert.equal(panel.elements.get('workflowRemaining').textContent,'3 cycles selected');
   }
 });
 

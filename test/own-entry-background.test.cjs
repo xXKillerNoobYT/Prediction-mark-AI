@@ -877,6 +877,26 @@ function stoppedPriorRun(f){
   Object.assign(f.provider,{running:false,requestInFlight:false,forecastRefreshPending:false,analysisResumePending:false,estimateValidity:{forecastCurrent:true},
     safety:{state:'paused',ready:false,incidentId:'held-original',observerGeneration:'fixture',ratingsOnlyReady:true,reasons:['execution_uncertain']}});
 }
+test('Manual refusal after losing an enrolled journal replaces the old Stop without creating a new run',async()=>{
+  const f=fixture({realWorkflow:true});
+  const enrolled=await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  assert.equal(enrolled.state,'ready');
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  await new Promise(setImmediate);
+  delete f.state.appOwnedEntryJournal;
+  const result=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
+  assert.equal(result.status,'app_entry_blocked');assert.equal(result.reason,'own_ledger_unavailable');
+  const heartbeat=require('../companion/observer-transport.cjs').workflowHealth(vm.runInContext('observerWorkflowStatus()',f.context));
+  for(const status of [await f.call({type:'WORKFLOW_STATUS'}),heartbeat,result.setupStatus]){
+    assert.equal(status.reason,'own_ledger_unavailable');assert.equal(status.state,'stopped');
+    assert.equal(status.remainingCycles,3);assert.equal(status.deadline,null);assert.equal(status.diagnostic,undefined);
+    assert.equal(status.entry,undefined);
+  }
+  assert.equal(f.state.appOwnedEntryJournal,undefined);assert.equal(f.clicks(),0);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['stop']);
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).diagnostic.sequence,2);
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+});
 test('Manual refusal carries only a verified reason and a real Stop wins while the earlier-order check is outstanding',async()=>{
   const saved=await pastUnknown(T);
   saved.initialState.appOwnedEntryJournal.ledger.attempts[0].state='DISPATCHED';

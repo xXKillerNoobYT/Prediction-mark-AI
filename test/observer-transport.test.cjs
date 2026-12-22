@@ -14,6 +14,16 @@ test('workflow receipts preserve bounded Auto failure codes and redact unexpecte
   assert.equal(workflowHealth({mode:'auto',state:'paused',reason:'jev_or_safety_paused PRIVATE_CANARY'}).reason,'blocked');
 });
 
+test('only stopped Manual preflight exposes approved app-entry refusal codes',()=>{
+  const {workflowHealth}=require('../companion/observer-transport.cjs');
+  const stopped={mode:'manual',state:'stopped',stopPending:false,recoveryPending:false,deadline:null};
+  for(const reason of ['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict',
+    'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']){
+    assert.equal(workflowHealth({...stopped,reason}).reason,reason);
+    for(const changed of [{mode:'auto'},{state:'running'},{stopPending:true},{recoveryPending:true},{reason:reason+' PRIVATE_CANARY'}])
+      assert.equal(workflowHealth({...stopped,reason,...changed}).reason,'blocked');
+  }
+});
 test('workflow diagnostics public receipt retains only typed enums and original elapsed values',()=>{
   const {workflowHealth}=require('../companion/observer-transport.cjs');
   const diagnostic={operation:'start',sequence:7,stage:'native_pause',code:'owned_event_tab_unavailable',elapsedMs:31,

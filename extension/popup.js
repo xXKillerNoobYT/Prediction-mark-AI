@@ -1601,11 +1601,13 @@ if (globalThis.chrome?.storage) {
     setupFailure=message;
     setText('workflowControlResult',message);
   }
+  const appStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict',
+    'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','execution_uncertain']);
   function manualSetupMessage(value){
     if(!value?.setupBlocked||value.mode!=='manual'||value.state!=='stopped'||value.stopPending!==false
       ||value.recoveryPending!==false||value.deadline!==null)return null;
     if(value.reason==='startup_data_unavailable')return 'Manual did not start. Check the BTC event and price before starting again.';
-    if(value.reason!=='execution_uncertain')return null;
+    if(value.reason!=='execution_uncertain')return appStartReasons.has(value.reason)?startupMessages[value.reason]:null;
     const detail=value.entryDiagnosticReason==='promotion_scope_market'
       ?'The current market did not pass the earlier-order check. Ratings alone cannot clear this hold'
       :manualRatingsHold(value.entryDiagnosticReason)??'The app cannot verify an earlier order';
@@ -1830,8 +1832,7 @@ if (globalThis.chrome?.storage) {
         setText('workflowControlResult','Public observation is enabled. The prior Stop completed during setup. Press Start again to begin a new run.');return;
       }
       if(value?.status==='app_entry_blocked'){
-        const allowed=['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','execution_uncertain'];
-        const code=allowed.includes(value.reason)?value.reason:'unknown_startup_blocker';
+        const code=appStartReasons.has(value.reason)?value.reason:'unknown_startup_blocker';
         const observer=value.observations==='active'?'Public observation is enabled. ':'';
         showSetupFailure(`${observer}${mode==='auto'?'Auto':'Manual'} Start blocked · ${code}. ${refusal||startupMessages[code]}`);return;
       }

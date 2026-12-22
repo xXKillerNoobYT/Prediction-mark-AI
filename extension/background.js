@@ -438,15 +438,15 @@ function startPanelWorkflow(message){
   };
   attempt.task=start().then(result=>{
     if(!valid()||message.mode!=='manual'||message.requireStopped!==true)return result;
-    const execution=result.status==='app_entry_blocked'&&result.reason==='execution_uncertain';
-    if(!execution&&result.status!=='observations_not_ready')return result;
+    const entryBlocked=result.status==='app_entry_blocked'&&(result.reason==='execution_uncertain'||ownStartReasons.has(result.reason));
+    if(!entryBlocked&&result.status!=='observations_not_ready')return result;
     const status=workflow.status();
     if(!canShowRefusal(status))return result;
     // Setup precedes workflow.start. Keep this refusal out of the session that owns Stop and its proof.
     const {cycleLimit,limits}=message;
-    const summary={state:'stopped',mode:'manual',reason:execution?'execution_uncertain':'startup_data_unavailable',
+    const summary={state:'stopped',mode:'manual',reason:entryBlocked?result.reason:'startup_data_unavailable',
       cycleLimit,remainingCycles:cycleLimit||null,deadline:null,stopPending:false,recoveryPending:false};
-    if(execution)summary.entry={phase:'held',reason:attempt.entryDiagnosticReason??'own_submission_unresolved'};
+    if(summary.reason==='execution_uncertain')summary.entry={phase:'held',reason:attempt.entryDiagnosticReason??'own_submission_unresolved'};
     refusedManualSetup={summary,limits};
     return {...result,setupStatus:refusedSetupStatus(status)};
   }).finally(()=>{
