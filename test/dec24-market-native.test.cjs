@@ -45,6 +45,7 @@ test('split market pairs four independent public prices in Edge without granting
     await page.evaluate(()=>{
       window.interactions=0;
       for(const type of ['click','input','submit'])document.addEventListener(type,()=>window.interactions++,true);
+      globalThis.chrome??={};
       chrome.storage={local:{get:async()=>({enabled:false})},onChanged:{addListener(){}}};
       chrome.runtime={onMessage:{addListener(){}},sendMessage:async()=>true};
     });
