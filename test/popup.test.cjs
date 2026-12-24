@@ -1153,6 +1153,30 @@ test('waiting for a fresh matching pair is diagnostic and clears without another
   assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);
 });
 
+test('market title diagnostics explain missing event quotes without changing controls or repeating stale failures',async()=>{
+  const {now,state:{observation:o,spot}}=estimateFixture();
+  const f=await harness({panel:true,state:{enabled:true},now});
+  const update=(titleCheck,age=0)=>f.setStorage({collectorDiagnostics:{
+    at:new Date(now-age).toISOString(),phase:'title_guard',titleCheck,titleRecognized:false}});
+  for(const [check,label] of [['heading_missing',/market heading/i],['heading_conflict',/heading.*match/i],
+    ['heading_ambiguous',/multiple/i],['about_unverified',/settlement/i],['book_unverified',/market quotes/i]]){
+    await update(check);
+    assert.match(f.elements.get('quote').textContent,label);
+    assert.equal(f.elements.get('yesAsk').textContent,'—');
+    assert.equal(f.elements.get('noAsk').textContent,'—');
+  }
+  for(const [value,age] of [['raw text',0],['constructor',0],['heading_missing',5000],['heading_missing',-1]]){
+    await update(value,age);
+    assert.equal(f.elements.get('quote').textContent,'Refreshing current market.');
+  }
+  await update('heading_conflict');
+  await f.setStorage({observation:o,spot,collectorReadyCommandId:f.state.collectorCommandId,
+    observationBinding:{collectorCommandId:f.state.collectorCommandId,eventTabId:f.state.eventTabId,sourceUrl:o.sourceUrl,roundKey:o.roundKey}});
+  assert.doesNotMatch(f.elements.get('quote').textContent,/heading/i);
+  assert.equal(f.elements.get('yesAsk').textContent,'90¢');
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.event==='PREPARE'||m.event==='COMMIT'),false);
+});
+
 test('Manual and confirmed Auto leave all page setup to the workflow and label a missing pair',async()=>{
   for(const mode of ['manual','auto']){
     const f=await harness({panel:true,state:{enabled:false,workflowPreferences:{mode,cycleLimit:3,countdownCycles:3}},

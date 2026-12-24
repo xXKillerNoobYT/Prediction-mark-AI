@@ -17,6 +17,17 @@ test('collector diagnostics preserve bounded recovery facts and discard unrelate
   assert.equal(bad.sourceUrl,null);assert.equal(bad.publicFeedReason,null);assert.equal(bad.windowEnd,null);assert.equal(bad.discoveryCandidateCount,null);
 });
 
+test('market title diagnostics accept only fixed layout and failure codes',()=>{
+  const base={at:iso(T),phase:'title_guard',plannedAction:'WAIT',attemptedAction:'NONE'};
+  for(const titleCheck of ['heading','split_heading','tab_title','heading_missing','heading_conflict',
+    'heading_ambiguous','about_unverified','book_unverified']){
+    assert.equal(sanitizeCollectorDiagnostics({...base,titleCheck}).titleCheck,titleCheck);
+  }
+  for(const titleCheck of [null,'raw page title','constructor',['heading'],{body:'raw text'}]){
+    assert.deepEqual(sanitizeCollectorDiagnostics({...base,titleCheck}),sanitizeCollectorDiagnostics(base));
+  }
+});
+
 test('public BTC evidence retains original source timestamps and rejects stale or mismatched bindings',()=>{
   const spot={price:'$60,000.00',observedAt:iso(T),lastReadAt:iso(T),lastSourceUpdateAt:iso(T-1000),sourceStatus:'fresh',
     sourceEvidence:{kind:'robinhood-public-btc',pairId:'3d961844-d360-45fc-989b-f6fca761d511',symbol:'BTCUSD',

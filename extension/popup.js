@@ -1087,6 +1087,18 @@ if (globalThis.chrome?.storage) {
     if(byId('ownPoolSaveStatus'))byId('ownPoolSaveStatus').hidden=!feedback;
   }
   const marketDate=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',year:'numeric'});
+  function marketCheckLabel(check){
+    switch(check){
+      case 'heading_missing':return 'Waiting for the BTC market heading.';
+      case 'heading_conflict':return 'The market heading does not match the BTC event.';
+      case 'heading_ambiguous':return 'Multiple market headings found.';
+      case 'about_unverified':return 'Waiting for verified settlement terms.';
+      case 'book_unverified':return 'Waiting for fresh market quotes for this contract.';
+      case 'split_heading':return 'Market name and time shown separately.';
+      case 'tab_title':return 'Market time read from the tab title.';
+      default:return '';
+    }
+  }
   function render() {
     renderWorkingBudget();
     renderAutomation();
@@ -1320,7 +1332,13 @@ if (globalThis.chrome?.storage) {
         : `No actual ${side} quote captured for this market.`);
     }
     const liveSelected=selected&&displayQuotes[selected.side]?.status==='fresh'?selected:null;
-    setText('quote', !quoteDisplayBound?'Refreshing current market.':liveSelected
+    const diagnostics=state.collectorDiagnostics || companion?.collectorDiagnostics;
+    const checkAge=renderAt-Date.parse(diagnostics?.at);
+    const titleCheck=marketCheckLabel(diagnostics?.titleCheck);
+    const captureIssue=findingMarket&&checkAge>=0&&checkAge<5000&&['event','title_guard'].includes(diagnostics?.phase)
+      &&['heading_missing','heading_conflict','heading_ambiguous','about_unverified','book_unverified'].includes(diagnostics.titleCheck)
+      ?titleCheck:'';
+    setText('quote', !quoteDisplayBound?captureIssue||'Refreshing current market.':liveSelected
       ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
       : displayQuotes.YES?.status==='fresh'&&displayQuotes.NO?.status==='fresh'
         ? 'Both YES and NO quotes observed; no single selected side.'
@@ -1332,8 +1350,7 @@ if (globalThis.chrome?.storage) {
     const bridge=state.panelBridgeDiagnostics;
     const bridgeLabel=value=>`${value?.result || 'unknown'} (frozen ${typeof value?.frozen==='boolean'?value.frozen:'unknown'}, discarded ${typeof value?.discarded==='boolean'?value.discarded:'unknown'})`;
     setText('bridgeStatus',panelBridgeWarning || (bridge ? `Last tab check ${bridge.at}: event ${bridgeLabel(bridge.event)}, BTC ${bridgeLabel(bridge.spot)}. Sleeping tabs may require waking.` : 'Owned-tab response status unavailable.'));
-    const diagnostics=state.collectorDiagnostics || companion?.collectorDiagnostics;
-    setText('collectorDiagnostics',diagnostics ? `Extraction ${diagnostics.phase} at ${diagnostics.at}: title ${diagnostics.titleRecognized}, window ${diagnostics.windowVerified}, terms ${diagnostics.termsVerified}; sides ${diagnostics.observedSideCount}, quotes ${diagnostics.pairedQuoteCount}, current-event controls ${diagnostics.currentControlCount}; action ${diagnostics.plannedAction}, attempted ${diagnostics.attemptedAction}; reloads ${diagnostics.recoveryAttemptCount}/3.` : 'Extraction diagnostics unavailable.');
+    setText('collectorDiagnostics',diagnostics ? `Extraction ${diagnostics.phase} at ${diagnostics.at}. ${titleCheck?titleCheck+' ':''}Title ${diagnostics.titleRecognized}, window ${diagnostics.windowVerified}, terms ${diagnostics.termsVerified}. Sides ${diagnostics.observedSideCount}, quotes ${diagnostics.pairedQuoteCount}, current-event controls ${diagnostics.currentControlCount}. Action ${diagnostics.plannedAction}, attempted ${diagnostics.attemptedAction}. Reloads ${diagnostics.recoveryAttemptCount}/3.` : 'Extraction diagnostics unavailable.');
     setText('observed', observation
       ? `Event captured ${observation.observedAt} · ${ageLabel(observation.observedAt)}. Source ${eventSource.status} · last update ${eventSource.update}.`
       : 'Observation unavailable');

@@ -353,7 +353,10 @@ function sanitizeCollectorDiagnostics(value) {
       &&/^\/(?:events\/[A-Za-z0-9-]{1,200}|prediction-markets\/?|crypto\/BTC)$/.test(url.pathname))sourceUrl=url.origin+url.pathname;
   }catch{}
   const time=name=>{try{return value[name]?timestamp(value[name]):null;}catch{return null;}};
+  const titleChecks=['heading','split_heading','tab_title','heading_missing','heading_conflict',
+    'heading_ambiguous','about_unverified','book_unverified'];
   return {at:timestamp(value.at),phase:value.phase,titleRecognized:flag('titleRecognized'),
+    ...(titleChecks.includes(value.titleCheck)?{titleCheck:value.titleCheck}:{}),
     windowVerified:flag('windowVerified'),termsVerified:flag('termsVerified'),observedSideCount:count('observedSideCount',2),
     pairedQuoteCount:count('pairedQuoteCount',2),currentControlCount:count('currentControlCount',1000),
     selectedSide:['YES','NO'].includes(value.selectedSide)?value.selectedSide:null,
