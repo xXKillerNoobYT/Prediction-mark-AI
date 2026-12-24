@@ -4,10 +4,12 @@ Use this file to choose the next check. Recheck the active revision and live sta
 
 ## Choose the smallest update
 
+For each completed runtime fix, install the reviewed build locally before announcing reload readiness. Edge loads changed extension code when Isaac reloads or re-enables the extension. Use one installer for the combined build. Check the current stop state and prepare rollback before replacing files. Preserve local settings, history and unresolved order evidence.
+
 | Change | Action |
 | --- | --- |
 | Project instructions, docs or tests only | No companion restart or Edge reload needed for those files. |
-| Unpacked extension assets outside both source lists, such as a CSS-only change | If the installed binding still matches and the change is safe for the current session, reload the extension. Reopen the affected view. |
+| Unpacked extension assets outside both source lists, such as a CSS-only change | Install and verify the changed files in the unpacked directory. If the binding still matches and the session is safe, tell Isaac to reload the extension and reopen the affected view. |
 | A listed file such as `extension/market.js` | The launcher verifies the file bytes. Use the reviewed stopped update path to refresh the binding and verify the companion before reloading the extension. A reload alone leaves a source mismatch. |
 | Launcher code, source list, permissions or installation path changed | Review the native and extension installation requirements separately. Verify the destination and ownership before any change. |
 
@@ -21,7 +23,8 @@ Compare the installed files with the reviewed candidate, the host configuration 
 
 - **Connected update.** When supported by the reviewed installer, use a fresh, confirmed Stop for this session with native pause acknowledged, Auto disarmed, Jev idle and no pending work. The initial `stopped / not_started` state and zero cycles alone do not prove Stop. The header Stop and Stop Observer are different controls.
 - **Offline update.** If using the disabled-extension installer, verify the current switch-off and matching disconnect, check for idle work again, and preserve rollback files and history. A dropped connection alone cannot establish that the extension is disabled. Never reuse an earlier Stop or switch-off record.
-- **After installation.** Keep modes off. Tell Isaac when to reload or re-enable BTC Market Observer in Edge. Recheck the live content scripts on the existing tabs. If a tab still has an old script, verify it is safe to refresh that tab first. Preserve tabs, orders and unresolved receipts. Record on-disk verification separately from live acceptance.
+- **Before announcing readiness.** Check the installed extension files and the running companion's source hash, ownership and readiness. Verify Jev is idle and Auto is disarmed. If checks fail, report the blocker and keep the reload pending. Once they pass, tell Isaac which build is installed and when to reload or re-enable BTC Market Observer in Edge.
+- **After Isaac reloads.** Recheck the live content scripts on the existing tabs. If a tab still has an old script, verify it is safe to refresh that tab first. Preserve tabs, orders and unresolved receipts. Verify live behavior separately from the installation. Leave Start and order controls alone.
 
 ## Start analysis before checking entry
 

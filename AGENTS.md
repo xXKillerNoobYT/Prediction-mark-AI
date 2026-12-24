@@ -6,6 +6,15 @@
 - Check relevant saved project memory when available. Verify changeable facts against the current code, logs and installed build. Report conflicts to the coordinator.
 - When a repair establishes a reusable fact, update the relevant section with its verification method in the same review. Keep personal details, logs, live state and credentials out of this file and the facts file. Save private memory notes only when requested.
 
+## Install fixes before the next Edge reload
+
+Isaac's standing instruction for this project is to install completed runtime fixes locally and tell him when the next reload is ready. Follow this through verification without waiting for a separate install request. Respect an explicit staging-only, review-only or stop instruction.
+
+- Specialists send tested changes to the coordinator. One installer handles the combined build after its checks and independent review pass. Follow the update procedure in `docs/observer-facts.md`.
+- Verify the installed files against the reviewed build and check the running companion. Only then tell Isaac to reload or re-enable BTC Market Observer in Edge. Leave that step to him unless he asks otherwise.
+- If the install is blocked, say what failed and that the reload is pending. Preserve the tested build and continue when the blocker clears. A staged patch, passing tests or a package alone cannot establish reload readiness.
+- Keep orders, unresolved receipts and history intact. Installation grants no permission to start Jev, Manual or Auto, place orders, or publish changes.
+
 ## Route errors to the responsible project chat
 
 This applies to the coordinator, every specialist chat and every subagent working on Prediction-mark-AI.
