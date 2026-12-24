@@ -96,12 +96,28 @@
         return copy.textContent;
       }).join(' '));
     }
-    function field(scope,pattern){const found=all(scope,'input').filter(input=>pattern.test(label(input))&&!input.disabled&&!input.readOnly);return found.length===1?found[0]:null;}
+    const enabledControl=node=>!!node&&!node.matches(':disabled')&&!node.closest('[disabled],[inert],[aria-disabled="true"]');
+    function field(scope,pattern){
+      const found=all(scope,'input').filter(input=>pattern.test(label(input)));
+      const input=found.length===1?found[0]:null;
+      if(!enabledControl(input)||input.readOnly||input.getAttribute('aria-readonly')==='true')return null;
+      if(/^Contracts\b/i.test(label(input))){
+        const refs=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean).map(id=>document.getElementById(id));
+        const money=/\b(?:Dollars?|Amount|USD)\b|\$/i;
+        if(money.test(input.placeholder)||money.test(input.value)||[...(input.labels||[]),...refs].some(node=>!node||money.test(text(node))))return null;
+      }
+      return input;
+    }
+    function selectorControl(scope,name){
+      const matches=all(scope,'select,[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
+      return matches.length===1&&enabledControl(matches[0])?matches[0]:null;
+    }
     function selected(scope,name){
-      const found=all(scope,'select').filter(input=>label(input).toLowerCase()===name.toLowerCase());
-      if(found.length===1)return text(found[0].selectedOptions?.[0]);
-      const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
-      return combos.length===1?normalized(combos[0].getAttribute('aria-valuetext')||text(combos[0])):null;
+      const control=selectorControl(scope,name);
+      if(!control)return null;
+      if(control.tagName==='SELECT')return control.selectedOptions.length===1&&enabledControl(control.selectedOptions[0])?text(control.selectedOptions[0]):null;
+      const shown=text(control),aria=normalized(control.getAttribute('aria-valuetext'));
+      return aria&&shown&&aria!==shown?null:aria||shown;
     }
     function ticketHeadings(scope){
       const found=all(scope,'*').map(node=>({node,match:/^(Yes|No) · \$([\d,.]+|TBD) (or above|or below)$/.exec(text(node))})).filter(item=>item.match);
@@ -118,7 +134,7 @@
     function buyOnlyPresentation(scope){
       const buttons=all(scope,'button, [role="button"]');
       if(buttons.some(node=>/^(?:Close|Sell)(?:\b|$)|^Buy more$/i.test(text(node))))return false;
-      const enabled=buttons.filter(node=>!node.disabled&&node.getAttribute('aria-disabled')!=='true');
+      const enabled=buttons.filter(enabledControl);
       return ['Buy Yes','Buy No'].every(name=>enabled.filter(node=>text(node)===name).length===1)
         &&selected(scope,'Buy in')==='Contracts'&&!!reviewButton(scope,false);
     }
@@ -253,9 +269,13 @@
         return !status.startsWith('-')||!!age&&!!quantity&&cents(status.slice(1))>=Number(price)*Number(quantity);
       });
     }
+    function matchingTitle(o){
+      const titles=document.querySelectorAll('h1');
+      return titles.length===1&&visible(titles[0])&&text(titles[0])===o.title;
+    }
     function readAccount(tabId){
       const env=readPublic(),o=env.observation,time=now(),url=location.origin+location.pathname;
-      const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&text(document.querySelector('h1'))===o.title
+      const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&matchingTitle(o)
         &&Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end);
       const history=()=>Array.from(accountHistory.values()).filter(item=>item.roundKey!==o?.roundKey)
         .map(item=>({...item,verification:'unobserved',state:'UNKNOWN'}));
@@ -293,7 +313,7 @@
       if(guardedReview?.scope&&reviewOwnership?.scope===guardedReview.scope&&tabId===guardedReview.tabId)
         empty.preparedEntryQuote={proposalId:guardedReview.proposalId,proof:guardedReview.proof};
       const url=location.origin+location.pathname;
-      if(!env.enabled||!o?.terms||url!==o.sourceUrl||text(document.querySelector('h1'))!==o.title
+      if(!env.enabled||!o?.terms||url!==o.sourceUrl||!matchingTitle(o)
         ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
       const candidates=[];let mappingReason='contracts_or_limit_price_label',reviewVisible=false;
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
@@ -313,7 +333,7 @@
         if(!quantity||!price)continue;
         mappingReason='ticket_contract_identity';
         if(!identity)continue;
-        const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(text);
+        const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(node=>enabledControl(node)?text(node):null);
         const side=identity[1].toUpperCase();
         const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
           :modes.length===0&&buyOnlyPresentation(scope)?'BUY':null;
@@ -324,10 +344,12 @@
           ...(label(price).includes('$')||[priceText,placeholder].some(value=>/^\$\d+(?:\.\d+)?$/.test(value))||/^Limit [Pp]rice\s*\$$/.test(adornment)?['dollars']:[]),
         ]);
         const unit=unitEvidence.size===1?[...unitEvidence][0]:null;
-        const quantityMode=selected(scope,'Buy in');
+        const units=all(scope,'select,[role="combobox"]').map(label).filter(name=>/^(?:Buy|Sell|Close) in$/i.test(name));
+        const countMode=units.length===0?mode==='CLOSE':units.length===1&&selected(scope,units[0])==='Contracts'
+          &&(mode==='CLOSE'||/^Buy in$/i.test(units[0]));
         const tif=selected(scope,'Time in force');
         const stage=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Order submitted|Confirm order)$/i.test(text(node)))?'REVIEW':'ENTRY';
-        const reason=!mode?'selected_side_or_action':!unit?'limit_price_unit':mode==='BUY'&&quantityMode!=='Contracts'?'buy_in_contracts':tif!=='Good till date'?'time_in_force':null;
+        const reason=!mode?'selected_side_or_action':!unit?'limit_price_unit':!countMode?'buy_in_contracts':tif!=='Good till date'?'time_in_force':null;
         const availableMatch=/\b(\d+) available\b/.exec(text(quantity.closest('label')||quantity.parentElement));
         candidates.push({scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null});
       }
@@ -354,7 +376,12 @@
       const price=f.unit==='dollars'?(decorated?'$':'')+(values.limitCents/100).toFixed(2):String(values.limitCents)+(decorated?'¢':'');
       for(const [input,value] of [[f.quantity,String(values.quantity)],[f.price,price]]){
         if(only&&input!==only)continue;
-        if(!canContinue()||!input.isConnected)return false;
+        if(!canContinue()||!input.isConnected||!enabledControl(input)||input.readOnly)return false;
+        if(!only&&input===f.price){
+          const current=read(before.binding.tabId);
+          if(!current.ticket.verified||current.ticket.stage!=='ENTRY'||fields?.scope!==f.scope
+            ||JSON.stringify(current.binding)!==JSON.stringify(before.binding))return false;
+        }
         const number=Number(value.replace(/[¢$]/g,''));
         if(input.min!==''&&Number.isFinite(Number(input.min))&&number<Number(input.min)
           ||input.max!==''&&Number.isFinite(Number(input.max))&&number>Number(input.max))return false;
@@ -400,7 +427,7 @@
       const found=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]');
       return found.filter(scope=>!found.some(other=>other!==scope&&scope.contains(other)));
     }
-    function uniqueButton(scope,pattern){const buttons=all(scope,'button').filter(node=>pattern.test(text(node))&&!node.disabled);return buttons.length===1?buttons[0]:null;}
+    function uniqueButton(scope,pattern){const buttons=all(scope,'button').filter(node=>pattern.test(text(node)));return buttons.length===1&&enabledControl(buttons[0])?buttons[0]:null;}
     function reviewButton(scope,forClick){
       const buttons=all(scope,'button').filter(node=>text(node)==='Review order');
       if(buttons.length!==1)return null;
@@ -424,18 +451,18 @@
       }
       return null;
     }
-    function click(node,check){if(!node?.isConnected||!check())return false;writing=true;try{node.click();}finally{writing=false;}return true;}
+    function click(node,check){if(!node?.isConnected||!enabledControl(node)||!check())return false;writing=true;try{node.click();}finally{writing=false;}return true;}
     async function choose(scope,name,option,check){
       if(selected(scope,name)===option)return true;
-      const selects=all(scope,'select').filter(input=>label(input).toLowerCase()===name.toLowerCase()&&!input.disabled);
-      if(selects.length===1){
-        const options=Array.from(selects[0].options).filter(node=>text(node)===option&&!node.disabled);
+      const control=selectorControl(scope,name);
+      if(!control)return false;
+      if(control.tagName==='SELECT'){
+        const options=Array.from(control.options).filter(node=>text(node)===option&&enabledControl(node));
         if(options.length!==1||!check())return false;
-        writing=true;try{selects[0].value=options[0].value;selects[0].dispatchEvent(new Event('input',{bubbles:true}));selects[0].dispatchEvent(new Event('change',{bubbles:true}));}finally{writing=false;}
+        writing=true;try{control.value=options[0].value;control.dispatchEvent(new Event('input',{bubbles:true}));control.dispatchEvent(new Event('change',{bubbles:true}));}finally{writing=false;}
         return selected(scope,name)===option;
       }
-      const combos=all(scope,'[role="combobox"]').filter(input=>label(input).toLowerCase()===name.toLowerCase());
-      if(combos.length!==1||!click(combos[0],check))return false;
+      if(!click(control,check))return false;
       const choice=await waitFor(()=>{const options=all(document,'[role="option"]').filter(node=>text(node)===option&&node.getAttribute('aria-disabled')!=='true');return options.length===1?options[0]:null;},check);
       if(!click(choice,check))return false;
       return !!await waitFor(()=>selected(scope,name)===option,check);
@@ -667,14 +694,17 @@
         }
         if(!entryQuoteMatches(proposal,snapshot,proof,quote))return denied;
       }
-      if(!snapshot.ticket?.verified||snapshot.ticket.stage!=='ENTRY')return {verified:false,reason:'ticket_write_unverified'};
+      if(!snapshot.ticket?.verified||snapshot.ticket.stage!=='ENTRY'||snapshot.binding.side!==proposal.side
+        ||snapshot.binding.mode!==proposal.mode)return {verified:false,reason:'ticket_write_unverified'};
       if(proposal.action==='BUY'){
         const problem=await prepareBuyFields(proposal,tabId,snapshot,proof,check);
         if(problem)return {verified:false,reason:problem};
       }else if(!write({quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents},snapshot,check))return {verified:false,reason:'ticket_write_unverified'};
       const after=read(tabId);
       if(proof&&(!entryQuoteMatches(proposal,after,proof)||JSON.stringify(after.binding)!==JSON.stringify(snapshot.binding)))return {verified:false,reason:'native_entry_quote_unverified'};
-      if(after.ticket.quantity!==proposal.quantity||after.ticket.limitCents!==proposal.limits.recommendedCents)return {verified:false,reason:'ticket_write_unverified'};
+      if(!after.ticket.verified||after.ticket.stage!=='ENTRY'||after.binding?.side!==proposal.side||after.binding.mode!==proposal.mode
+        ||JSON.stringify(after.binding)!==JSON.stringify(snapshot.binding)||after.ticket.quantity!==proposal.quantity
+        ||after.ticket.limitCents!==proposal.limits.recommendedCents)return {verified:false,reason:'ticket_write_unverified'};
       const review=reviewButton(fields.scope,true);
       if(proposal.action==='BUY')summaryOrigin={form:fields.scope,binding:account.binding,scope:null,final:null};
       if(proof)guardedReview={proof,proposalId:proposal.id,tabId,quantity:proposal.quantity,limit:proposal.limits.recommendedCents,
