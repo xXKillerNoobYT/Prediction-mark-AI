@@ -57,6 +57,14 @@ Read current logs before asking Isaac for anything. On the verified local compan
 5. If logs leave a material question open, use authorized read-only Edge or Computer Use inspection. Ask only for a specific, accessible detail that changes the diagnosis. Avoid repeated instructions and unchanged status updates.
 6. Follow the error routing instructions in the repository's `AGENTS.md`. A Stop acknowledgment alone cannot identify who initiated it. Check the diagnostic sequence, the latest Start result and any previous Stop before attributing the label to a new action.
 
+## Recognize the split BTC market layout
+
+- On the current signed-in event page, the Eastern time range and a countdown can appear above a separate `BTC 15 min` heading. The tab can still have the old combined title. The public preview may still show the old ticket. Compare the actual Edge page with the heartbeat and the collector result. A fresh public quote response alone cannot verify the tab.
+- Keep the time range, target, BRTI source, at-or-above contract and About settlement text consistent. The About heading may include the Event contracts FAQ button. A tab identity check can locate a market without providing any quote. The split layout requires a matching public event and fresh bid and ask on each side. Check the UUID link and the published alias. A button price never supplies a missing bid.
+- Check `collectorDiagnostics.titleCheck` in the live snapshot. `split_heading`, `heading` and `tab_title` describe which title was recognized. A missing or conflicting heading, an unverified About section and an unverified book are separate reasons for waiting. This field never contains page text. Run `test/collector-integration.test.cjs`, `test/dec24-market-native.test.cjs` and `test/public-source-diagnostics.test.cjs` after a markup change.
+- Public observations cannot authorize trading. Keep the Up/Down ticket locked until its side, action, units and Review can be verified independently. Never infer the side from color, an arrow, a price match or button order. A working public feed or an EV rating does not verify Buy or Sell. The supported ticket requires one visible matching H1 and explicit Yes/No identity.
+- Check one and eight whole contracts on each side in the offline ticket fixtures. Distinguish Contracts from a dollar budget and the separate limit price unit. Test disabled or conflicting fields and changes before Review. Use `test/dec24-ticket.test.cjs` and `test/dec24-direction-ticket.test.cjs` with no live orders.
+
 ## Keep evidence separate
 
 - Check both YES and NO bids and asks independently. Test recovery across market boundaries, including incompatible settlement rules, stale responses, explicit Stop and delayed fills. An unconfirmed dispatch keeps its reservation. Never repeat it to test recovery.

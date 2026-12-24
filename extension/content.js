@@ -174,7 +174,45 @@ function captureVerifiedBook(observation,feed,at){
   return sanitizeBook(observation,feed,observation.selectedSide);
 }
 
-async function inspect(recovery=null,emitDiagnostics=true,network=null) {
+// The range and the market heading are separated by a changing countdown.
+// Validate the public summary independently of all direction buttons and prices.
+function splitSummary(nodes,heading,title,terms){
+  const publicNode=node=>!node.closest('form, [hidden], [inert], [aria-hidden="true"]');
+  const visibleText=nodes.filter(node=>!node.children.length&&text(node)&&publicNode(node));
+  const labels=visibleText.map(text);
+  const ranges=labels.filter(value=>/^\d{1,2}:\d{2}(?: [AP]M)?[–-]\d{1,2}:\d{2} [AP]M (?:EST|EDT)$/.test(value));
+  if(ranges.length!==1||title!=='BTC 15 min · '+ranges[0]||nodes.indexOf(visibleText[labels.indexOf(ranges[0])])>=nodes.indexOf(heading))return false;
+  const summary=labels.join(' ');
+  const targets=[...summary.matchAll(/\bTarget price:?\s+\$([\d,.]+)/g)];
+  const sources=[...summary.matchAll(/\bSource:\s*(\S+)/g)];
+  // A raw text label beside a link isn't represented among element leaves.
+  const linked=nodes.filter(node=>node.children.length&&Array.from(node.childNodes||[])
+    .some(child=>child.nodeType===3&&/^\s*Source:/.test(child.textContent))&&publicNode(node));
+  if(sources.length+linked.length!==1)return false;
+  if(linked.length){
+    const [parent]=linked,[link]=parent.children;
+    if(parent.children.length!==1||link.tagName!=='A'||!/^Source:\s*BRTI$/.test(text(parent))
+      ||text(link)!=='BRTI'||!visible(link)||!publicNode(link)
+      ||link.checkVisibility&&!link.checkVisibility({visibilityProperty:true,opacityProperty:true}))return false;
+  }
+  const cards=[...summary.matchAll(/\$([\d,.]+) or (above|below)\b/g)];
+  return targets.length>=1&&targets.every(match=>Market.normalizeThreshold(match[1])===terms.threshold)
+    &&sources.every(match=>match[1]==='BRTI')
+    &&cards.length===1&&cards[0][2]==='above'&&Market.normalizeThreshold(cards[0][1])===terms.threshold;
+}
+
+// Cold tab probes have no network response. Check the Eastern closing date
+// including midnight. Warm observations still require exact published metadata.
+function closingSlug(window){
+  const format=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',
+    year:'numeric',hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'});
+  const parts=at=>Object.fromEntries(format.formatToParts(Date.parse(at)).map(p=>[p.type,p.value]));
+  const start=parts(window.start),end=parts(window.end);
+  return ['btc-15-min',start.hour,start.minute,start.dayPeriod,end.hour,end.minute,end.dayPeriod,
+    end.timeZoneName,end.month,end.day,end.year].join('-').toLowerCase();
+}
+
+async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=false) {
   const diagnostics={sourceUrl:location.origin+location.pathname,windowStart:null,windowEnd:null,
     titleRecognized:false,windowVerified:false,termsVerified:false,observedSideCount:null,
     pairedQuoteCount:null,currentControlCount:null,selectedSide:null,discoveryCandidateCount:null,
@@ -218,51 +256,118 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
   }
 
   if (!Market.publicEventUrl(location.href)) return null;
-  const title = text(document.querySelector('h1'));
-  if (!/^BTC 15 min · /.test(title)) {
+  const heading = text(document.querySelector('h1'));
+  const alternate=!/^BTC 15 min · /.test(heading);
+  const title=alternate?document.title?.trim().replace(/ \| Robinhood$/,''):heading;
+  const guard=(titleCheck,reason=null)=>{
     diagnostics.phase='title_guard';
+    diagnostics.titleCheck=titleCheck;
+    if(reason)Object.assign(diagnostics,{publicFeedStatus:'unavailable',publicFeedReason:reason});
     if(emitDiagnostics)reportDiagnostics(diagnostics);
     return {progress:false,diagnostics};
+  };
+  const headings=[...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')];
+  const splitTitles=alternate?[...new Set([...headings,...document.querySelectorAll('h2, h3, [role="heading"]')])]
+    .filter(node=>visible(node)&&text(node)==='BTC 15 min'):[];
+  const split=splitTitles.length===1;
+  if(splitTitles.length>1)return guard('heading_ambiguous');
+  if(headings.length>1)return guard('heading_ambiguous');
+  if(!/^BTC 15 min · /.test(title))return guard(heading||title?'heading_conflict':'heading_missing');
+  if(!alternate)diagnostics.titleCheck='heading';
+  // A direction label carries no side or price information. This path still
+  // requires the exact event UUID or published slug, rendered terms and a current book.
+  const eventKey=location.pathname.slice(8);
+  const uuid=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(eventKey);
+  if(alternate){
+    const label=text(headings[0]);
+    if(heading&&heading!==label
+      ||label&&label!==title&&!(split&&label==='BTC 15 min')&&!/^(?:(?:BTC|Bitcoin) )?Up(?:\s*\/\s*| or )Down$/i.test(label)
+      ||!uuid&&!/^btc-15-min-\d{1,2}-\d{2}-(am|pm)-\d{1,2}-\d{2}-(am|pm)-(est|edt)-[a-z]{3}-\d{1,2}-\d{4}$/.test(eventKey)
+      ||location.search&&!['?source=expired_settled_banner','?source=prediction_hub_card'].includes(location.search))return guard('heading_conflict');
+    if(!split&&!network?.publicBook)return guard('book_unverified','reader_unavailable');
   }
   const nodes = [...document.querySelectorAll('body *')].filter(visible);
   const leaves = nodes.filter(element => element.children.length === 0).map(text).filter(Boolean);
   const datePattern = /^(January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}$/;
   const dates = [...new Set(leaves.filter(value => datePattern.test(value)))];
   const dateWindow = dates.length === 1 ? Market.windowUtc(dates[0], title) : null;
-  const headers = [...document.querySelectorAll('h2')]
-    .filter(element => visible(element) && element.textContent.trim() === 'About');
-  const sections = headers.map(element => element.closest('section')).filter(Boolean);
+  const headers = [...document.querySelectorAll(alternate?'h2, h3, [role="heading"]':'h2')]
+    .filter(element => visible(element) && (alternate?/^About(?:\s*(?:Event contracts FAQ|ⓘ))?$/.test(text(element)):element.textContent.trim()==='About'));
+  if(alternate&&headers.length===1){
+    const header=headers[0],buttons=header.querySelectorAll?.('button, [role="button"]')||[];
+    if(buttons.length||text(header).includes('ⓘ')){
+      const button=buttons[0];
+      if(buttons.length!==1||button.getAttribute('aria-label')!=='Event contracts FAQ'
+        ||!visible(button)||button.closest('[hidden], [inert], [aria-hidden="true"]')
+        ||!['','ⓘ','Event contracts FAQ'].includes(text(button))
+        ||text(header).slice(5).trim()!==text(button))return guard('about_unverified','dom_binding_missing');
+    }
+  }
+  const sections = headers.map(element => {
+    const section=element.closest('section');
+    if(section||!split)return section;
+    // A non-semantic wrapper must contain the whole question and rule.
+    let parent=element.parentElement;
+    for(let depth=0;parent&&depth<4&&parent.tagName!=='BODY';depth++,parent=parent.parentElement){
+      const block=text(parent);
+      if(!block.startsWith('About'))break;
+      if(block.includes('Contracts resolve based on'))return parent;
+    }
+    return null;
+  }).filter(Boolean);
+  const sectionText=sections.length===1?text(sections[0]):'';
+  const about=alternate&&headers.length===1&&sectionText.startsWith(text(headers[0])+' ')
+    ?'About'+sectionText.slice(text(headers[0]).length):sectionText;
+  if(alternate&&(headers.length!==1||sections.length!==1||!visible(sections[0])
+    ||headers[0].closest('[hidden], [inert], [aria-hidden="true"]')
+    ||[headers[0],sections[0]].some(node=>node.checkVisibility&&!node.checkVisibility({visibilityProperty:true,opacityProperty:true}))
+    ||!about.startsWith('About Will BTC be at or above ')))return guard('about_unverified','dom_binding_missing');
   const aboutTerms = sections.length === 1
-    ? Market.parseAbout(text(sections[0]), title, null) : null;
+    ? Market.parseAbout(about, title, null) : null;
   const boundaryDates=aboutTerms ? [...new Set([aboutTerms.window.start,aboutTerms.window.end].map(value=>
     new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric'}).format(Date.parse(value))))] : [];
   const dateConflict = aboutTerms ? dates.some(value=>!boundaryDates.includes(value))
     : dates.length > 1 || (dates.length === 1 && !dateWindow);
   const window = dateConflict ? null : aboutTerms?.window || dateWindow || null;
   const terms = dateConflict ? null : aboutTerms;
+  if(alternate&&!terms)return guard('about_unverified','dom_binding_missing');
+  if(split){
+    if(!splitSummary(nodes,splitTitles[0],title,terms)||!uuid&&eventKey!==closingSlug(window))return guard('heading_conflict');
+    diagnostics.titleCheck='split_heading';
+  }
+  if(alternate&&(Date.now()<Date.parse(window.start)||!split&&Date.now()>=Date.parse(window.end)))return guard('about_unverified','round_not_current');
   Object.assign(diagnostics,{windowStart:window?.start||null,windowEnd:window?.end||null,
     titleRecognized:true,windowVerified:!!window,termsVerified:!!terms});
   const identityAt=new Date().toISOString();
   const identityObservation=window&&terms?{sourceUrl:location.origin+location.pathname,title,window,terms,observedAt:identityAt,
     roundKey:Market.roundKey(window,terms.threshold,location.origin+location.pathname),pairs:[],selectedSide:null,
     sourceHealth:{lastReadAt:identityAt,lastSourceUpdateAt:null,sourceStatus:'missing'}}:null;
+  if(split&&probe)return {window,identityObservation,usableQuote:false,diagnostics};
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || Market.publicEventUrl(element.href));
-  if (window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
+  if ((!alternate||split) && window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
     return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{...diagnostics,phase:'closed_window',
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
       pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};
   }
+  if(split&&!network?.publicBook)return guard('book_unverified','reader_unavailable');
 
   // A credential-free book already carries all four prices. Rebind it to the
   // current About identity before traversing the ticket's repeated quote text.
   if(identityObservation&&network?.publicBook&&globalThis.PublicQuoteFeed?.readNetwork&&globalThis.PublicRecords){
     try{
       const readAt=Date.now(),feed=PublicQuoteFeed.readNetwork(identityObservation,network.publicBook,readAt,Market);
+      if(alternate&&feed?.status!=='verified')
+        return guard('book_unverified',['quote_stale','quote_identity_or_state'].includes(feed?.reason)?feed.reason:'metadata_not_matched');
       if(feed?.status==='verified'&&feed.evidence?.kind==='companion-public-book'){
-        const candidate=captureVerifiedBook(identityObservation,feed,readAt);
+        // readNetwork matches the exact published alias. UUID routes additionally
+        // require the actual event ID even if a UUID appears among the aliases.
+        if(alternate&&(uuid&&feed.evidence.eventId!==eventKey||feed.evidence.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
+          ||feed.evidence.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'))return guard('book_unverified','quote_identity_or_state');
+        if(alternate&&!feed.pairs.every(pair=>Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)))return guard('book_unverified','quote_missing');
+        const candidate=alternate?sanitizeBook(identityObservation,feed,null):captureVerifiedBook(identityObservation,feed,readAt);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['companion-public-book','page-public-feed'].includes(pair.provenance))){
-          return {window,identityObservation,observation:candidate,usableQuote:true,diagnostics:{...diagnostics,phase:'event',
+          return {window,identityObservation,observation:candidate,usableQuote:true,diagnostics:{...diagnostics,phase:'event',titleCheck:split?'split_heading':alternate?'tab_title':'heading',
             observedSideCount:candidate.selectedSide?1:0,pairedQuoteCount:2,currentControlCount:buttons.length,selectedSide:candidate.selectedSide,
             publicFeedStatus:'verified',publicFeedReason:null}};
         }
@@ -270,6 +375,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null) {
     }catch{}
   }
 
+  if(alternate)return guard('book_unverified','validation_failed');
   const labelPattern = /^(Yes|No) · \$(?:[\d,.]+|TBD) (?:or above|or below)$/;
   const quotePattern = /^Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/;
   const labels = [...new Set(nodes.map(text).filter(value => labelPattern.test(value)))];
@@ -369,7 +475,7 @@ async function identifyObserverRole(request){
   if(state.enabled!==true)return {status:'inactive'};
   if(location.origin!=='https://robinhood.com'||location.href!==route)return {status:'unavailable'};
   if(marketPageSettling(state.collectorRecovery))return {status:'unavailable'};
-  const info=await inspect(null,false);
+  const info=await inspect(null,false,null,true);
   const current=await chrome.storage.local.get(['enabled','collectorCommandId']);
   if(current.enabled!==true||current.collectorCommandId!==state.collectorCommandId)return {status:'inactive'};
   if(!contextAlive||location.href!==route)return {status:'unavailable'};

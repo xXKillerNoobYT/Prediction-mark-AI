@@ -36,15 +36,32 @@ async function fixture(options = {}) {
   let now = options.now || Date.parse('2026-11-14T23:34:00Z');
   const label = new Element('div', '', [new Element('span', 'Yes'), new Element('span', '·'), new Element('span', '$TBD or above')]);
   const quote = new Element('div', '', [new Element('span', 'Bid 32¢'), new Element('span', '·'), new Element('span', 'Ask 33¢')]);
-  const h1 = new Element('h1', options.title || 'BTC 15 min · 6:30–6:45 PM EST');
-  const h2 = new Element('h2', 'About');
+  const h1 = new Element('h1', options.title ?? 'BTC 15 min · 6:30–6:45 PM EST');
+  const h2 = new Element('h2',options.split?'About Event contracts FAQ':'About');
+  if(options.faqIcon!==undefined){
+    const button=new Element('button',options.faqIcon);
+    button.getAttribute=name=>name==='aria-label'?(options.faqLabel??'Event contracts FAQ'):null;
+    h2.value='About'+options.faqIcon;
+    h2.querySelectorAll=()=>options.noButton?[]:[button];
+  }
+  const pieces=options.split?[new Element('span',options.range||'6:30–6:45 PM EST'),new Element('span','3:45')]:[];
+  const details=options.split?['Target price',options.strike||'$63,713.28','Source:',options.index||'BRTI',
+    options.card||'$63,713.28 or above'].map(t=>new Element('span',t)):[];
+  if(options.sourceLink){
+    const link=new Element('a',options.index||'BRTI');
+    const parent=new Element('div','Source: '+link.innerText,[link]);
+    parent.childNodes=[{nodeType:3,textContent:'Source: '},link];
+    if(options.hiddenLink)link.checkVisibility=()=>false;
+    details.splice(2,options.duplicateSource?0:2,parent);
+  }
   let clicks = 0;
   const navigations=[];
   const control = new Element('button','View current event'); control.click=()=>{clicks++;};
   const spotQuote=new Element('span');spotQuote.getAttribute=name=>name==='aria-label'?options.spotPrice:null;
   const paragraph = new Element('p',options.about || about);
-  const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
-    new Element('section', '', [new Element('header', '', [h2]), paragraph]),...(options.dates||[]).map(value=>new Element('span',value)),...(options.currentControl?[control]:[])]);
+  if(options.hiddenAbout)h2.checkVisibility=()=>false;
+  const body = new Element('body', '', [...pieces,h1,...details,new Element('section', '', [label, quote]),
+    new Element(options.wrapper||'section', '', [new Element('header', '', [h2]), paragraph]),...(options.dates||[]).map(value=>new Element('span',value)),...(options.currentControl?[control]:[])]);
   const nodes = [];
   function walk(node) { for (const child of node.children) { nodes.push(child); walk(child); } }
   walk(body);
@@ -106,6 +123,7 @@ async function fixture(options = {}) {
       LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
     } : {}),
     document:{
+      title:options.documentTitle,
       addEventListener(){},
       querySelector(selector) {
         if(options.readFault)throw Error('synthetic public read failed');
@@ -117,7 +135,8 @@ async function fixture(options = {}) {
         if (selector === 'a[href]') return options.hubLinks||[];
         if (selector === '[role="tab"]') return options.hubTabs||[];
         if (selector === 'body *') return nodes;
-        if (selector === 'h2') return [h2];
+        if (selector === 'h1, [role="heading"][aria-level="1"]') return options.duplicateTitle?[h1,h1]:options.title===''?[]:[h1];
+        if (selector === 'h2'||selector==='h2, h3, [role="heading"]') return options.duplicateAbout?[h2,new Element('h2','About')]:[h2];
         if (selector === 'button, a') return options.currentControl ? [control] : [];
         return [];
       },
@@ -357,6 +376,129 @@ test('rendered RTI link permits a gap before the period only, preserving contrac
   }
   assert.equal(Market.parseAbout(rendered+' '+targetQuestion.replace('63,713.28','63,713.29'),title,null),null);
   assert.equal(Market.parseAbout(rendered+' Exception: equality resolves to No.',title,null),null);
+});
+
+test('UUID and slug events without a heading require exact title, visible About and current paired public evidence',async()=>{
+  const Feed=require('../extension/public-quote-feed.js'),now=Date.parse('2026-11-14T23:34:00Z');
+  const eventId='11111111-1111-4111-8111-111111111111',id='22222222-2222-4222-8222-222222222222';
+  const name='BTC 15 min · 6:30–6:45 PM EST',symbol='BTC15M-26NOV141845-45',url='https://robinhood.com/events/'+eventId;
+  const slug='btc-15-min-6-30-pm-6-45-pm-est-nov-14-2026';
+  const metadata={event:{id:eventId,name,state:'ARSENAL_EVENT_STATE_ACTIVE',urlSlugs:[slug],
+    longDescription:targetAbout,eventContracts:{'0':{id,eventId,symbol,displayShortName:'$63,713.28 or above',
+      floorStrikeValue:'63713.28',openDate:'2026-11-14T23:30:00Z',exchange:'EXCHANGE_SOURCE_ROTHERA',tradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'}}}};
+  const book={status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:'inactive',
+    yes_bid_price:'0.32',yes_ask_price:'0.33',no_bid_price:'0.74',no_ask_price:'0.75',updated_at:'2026-11-14T23:33:59Z'}}]};
+  const records=[];
+  for(const [path,body] of [['prediction-markets/v1/events/'+eventId,metadata],['marketdata/event/contract/quotes/v1/?ids='+id,book]]){
+    records.push(...Feed.sanitizeResponse(Feed.classifyRequest('https://api.robinhood.com/'+path),body,new Date(now-500).toISOString()));
+  }
+  const options={networkFeed:Feed,url:url+'?source=expired_settled_banner',documentTitle:name+' | Robinhood',title:'',about:targetAbout.replace('(RTI).','(RTI) .')};
+  const publicBook={status:'fresh',records};
+  const page=await fixture(options);
+  const check=f=>f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).titleCheck;
+  const result=await page.capturePair(1,{publicBook});
+  assert.equal(result.status,'captured');
+  assert.equal(check(page),'tab_title');
+  for(const [expected,overrides] of [
+    ['heading_missing',{documentTitle:''}],['heading_conflict',{title:'Ethereum'}],
+    ['heading_ambiguous',{duplicateTitle:true}],['about_unverified',{hiddenAbout:true}],
+    ['heading',{title:name}]
+  ]){
+    const f=await fixture({...options,...overrides});
+    const reply=await f.capturePair(1,{publicBook});
+    assert.equal(check(f),expected);
+    assert.equal(reply.status,expected==='heading'?'captured':'incomplete');
+  }
+  const saved=PublicRecords.sanitizeObservation(result.observation);
+  assert.equal(saved.selectedSide,null);assert.equal(saved.exchangeContractId,id);
+  assert.equal(saved.terms.condition,targetQuestion+' '+closingRule);
+  assert.deepEqual(saved.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+  assert.ok(saved.pairs.every(p=>p.provenance==='companion-public-book'&&!p.quoteEvidence.nativeTicketQuote
+    &&p.observedAt==='2026-11-14T23:33:59.000Z'));
+  assert.equal(page.clicks(),0);assert.deepEqual(page.navigations,[]);
+  const canonical=url.replace(eventId,slug);
+  const split={...options,title:'BTC 15 min',split:true,url:canonical+'?source=prediction_hub_card'};
+  for(const route of [split.url,options.url]){
+    const current=await fixture({...split,url:route,wrapper:route===split.url?'div':'section'});
+    const probe=await current.identifyRole();
+    assert.equal(probe.status,'identified');assert.equal(probe.recoveryOnly,undefined);
+    assert.equal(probe.observation.pairs.length,0);assert.equal(probe.observation.title,name);
+    const warm=await current.capturePair(1,{publicBook});
+    assert.equal(warm.status,'captured');assert.equal(check(current),'split_heading');
+    assert.equal(warm.observation.selectedSide,null);
+    assert.deepEqual(Array.from(warm.observation.pairs,p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+    assert.equal((await current.capturePair(2)).status,'incomplete');assert.equal(current.clicks(),0);
+    current.setNow(Date.parse('2026-11-14T23:45:01Z'));
+    assert.equal((await current.identifyRole()).recoveryOnly,true);
+  }
+  for(const faqIcon of ['ⓘ','']){
+    const page=await fixture({...split,faqIcon,sourceLink:true});
+    assert.equal((await page.identifyRole()).status,'identified');
+    const warm=await page.capturePair(1,{publicBook});
+    assert.equal(check(page),'split_heading');
+    assert.deepEqual(Array.from(warm.observation.pairs,p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+    assert.equal(warm.observation.selectedSide,null);assert.equal(page.clicks(),0);
+  }
+  const cutoff=Date.parse('2026-11-14T23:45:00Z');
+  const closed=await fixture({...split,now:cutoff,currentControl:true});
+  closed.setNow(cutoff+4999);await closed.capturePair();assert.equal(closed.clicks(),0);
+  closed.setNow(cutoff+5000);await closed.capturePair(2);assert.equal(closed.clicks(),1);
+  await closed.capturePair(3);assert.equal(closed.clicks(),1);
+  const stopped=await fixture({...split,now:cutoff,currentControl:true,state:{enabled:false}});
+  stopped.setNow(cutoff+5000);await stopped.capturePair();assert.equal(stopped.clicks(),0);
+  for(const changes of [{strike:'$63,713.29'},{card:'$63,713.29 or above'},{index:'Other'},
+    {sourceLink:true,index:'Other'},{sourceLink:true,duplicateSource:true},{sourceLink:true,hiddenLink:true},
+    {faqIcon:'ⓘ',noButton:true},{faqIcon:'ⓘ',faqLabel:'Wrong contract'},{faqIcon:'',faqLabel:'Wrong contract'},
+    {title:'ETH 15 min'},{range:'6:15–6:30 PM EST'},{documentTitle:'BTC 15 min · 6:15–6:30 PM EST | Robinhood'},
+    {duplicateAbout:true},{hiddenAbout:true},{duplicateTitle:true},{url:canonical.replace('nov-14','nov-13')}]){
+    const bad=await fixture({...split,...changes});
+    assert.equal((await bad.identifyRole()).status,'unavailable',JSON.stringify(changes));
+    assert.equal((await bad.capturePair(1,{publicBook})).status,'incomplete');
+  }
+  const slugPage=await fixture({...options,url:canonical,title:'BTC Up or Down'});
+  const bySlug=await slugPage.capturePair(1,{publicBook});
+  assert.equal(bySlug.status,'captured');
+  assert.equal(bySlug.observation.sourceUrl,canonical);
+  assert.equal(bySlug.observation.exchangeContractId,id);
+  assert.equal(bySlug.observation.selectedSide,null);
+  const wrongSlug=await fixture({...options,url:canonical.replace('nov-14','nov-13')});
+  assert.equal((await wrongSlug.capturePair(1,{publicBook})).status,'incomplete');
+  assert.equal(check(wrongSlug),'book_unverified');
+  const direction=await fixture({...options,title:'Up / Down',url});
+  const observed=await direction.capturePair(1,{publicBook});
+  assert.equal(observed.status,'captured');assert.equal(observed.observation.selectedSide,null);
+  assert.equal((await direction.capturePair(2)).status,'incomplete');
+  assert.equal(check(direction),'book_unverified');
+  assert.equal((await direction.identifyRole()).status,'unavailable');
+  const excluded=await fixture({...options,url:url+'?source=event_contract_position'});
+  assert.equal(await excluded.capturePair(1,{publicBook}),undefined);
+  for(const overrides of [{documentTitle:'Something went wrong'},{documentTitle:name+' | Fake'},{title:'Ethereum'},
+    {documentTitle:name.replace('6:30','6:15')},{title:'Something went wrong'},{title:'Up/Down',duplicateTitle:true},
+    {about:' '},{duplicateAbout:true},{hiddenAbout:true},
+    {url:url.replace('11111111','22222222')},{dates:['November 15, 2026']},
+    ...[['at or above','above'],['63,713.28','63,713.29'],['sixty','thirty'],['BRTI','other'],['Saturday','Sunday'],
+      ['before 6:45','before 6:30']].map(([a,b])=>({about:targetAbout.replace(a,b)}))]){
+    const bad=await fixture({...options,...overrides});
+    assert.equal((await bad.capturePair(1,{publicBook})).status,'incomplete',JSON.stringify(overrides));
+  }
+  for(const change of [p=>p.records.pop(),p=>p.records[0].receivedAt=new Date(now-5000).toISOString(),
+    p=>p.records[1].value.symbol='BTC15M-26NOV141900-00',p=>p.records[1].value.instrumentId=eventId,
+    p=>p.records[1].value.book.NO.ask=null,p=>p.records[1].value.book.YES.bid=null,
+    p=>p.records[0].value.eventContracts[0].tradability='EVENT_CONTRACT_TRADABILITY_UNTRADABLE']){
+    const bad=structuredClone(publicBook);change(bad);
+    assert.equal((await page.capturePair(2,{publicBook:bad})).status,'incomplete');
+  }
+  page.setNow(now+4000);
+  assert.equal((await page.capturePair(3,{publicBook})).status,'incomplete');
+  const diagnostic=page.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+  assert.equal(PublicRecords.sanitizeCollectorDiagnostics(diagnostic).publicFeedReason,'quote_stale');
+  const expired=await fixture({...options,currentControl:true,now:Date.parse('2026-11-14T23:45:01Z')});
+  assert.equal((await expired.capturePair(1,{publicBook})).status,'incomplete');
+  assert.equal(expired.clicks(),0);
+  const direct=await fixture({...options,title:name,now:Date.parse('2026-11-14T23:45:01Z')});
+  const recovery=await direct.identifyRole();
+  assert.equal(recovery.status,'identified');assert.equal(recovery.recoveryOnly,true);
+  assert.deepEqual([...recovery.observation.pairs],[]);assert.equal(direct.clicks(),0);
 });
 
 for(const description of [about,targetAbout])

@@ -1,0 +1,96 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
+const Feed=require('../extension/public-quote-feed.js');
+const Records=require('../extension/public-records.js');
+const Proof=require('../extension/public-settlement-proof.js');
+const Proposals=require('../extension/proposals.js');
+
+// No live navigation, orders or user data. Exercise innerText and element visibility
+// in a real browser, including a countdown between the range and the market name.
+test('split market pairs four independent public prices in Edge without granting a ticket',async()=>{
+  const browser=await chromium.launch({headless:true,...(process.env.PMAI_TEST_EDGE==='1'?{channel:'msedge'}:{})});
+  try{
+    const page=await browser.newPage({offline:true});
+    const now=Date.parse('2026-12-24T23:10:00Z');
+    await page.clock.setFixedTime(now);
+    const eventId='11111111-1111-4111-8111-111111111111',id='22222222-2222-4222-8222-222222222222';
+    const name='BTC 15 min · 6:00–6:15 PM EST',symbol='BTC15M-26DEC241815-15';
+    const slug='btc-15-min-6-00-pm-6-15-pm-est-dec-24-2026';
+    const url='https://robinhood.com/events/'+slug+'?source=prediction_hub_card';
+    const question='Will BTC be at or above the $49,032.55 target price at the end of the 15-minute window (6:00 PM - 6:15 PM EST)?';
+    const index="The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI).";
+    const rule="Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:15 PM EST on Thursday, December 24, 2026.";
+    const metadata={event:{id:eventId,name,state:'ARSENAL_EVENT_STATE_ACTIVE',urlSlugs:[slug],
+      longDescription:[question,index,rule].join(' '),eventContracts:{'0':{id,eventId,symbol,displayShortName:'$49,032.55 or above',
+        floorStrikeValue:'49032.55',openDate:'2026-12-24T23:00:00Z',exchange:'EXCHANGE_SOURCE_ROTHERA',tradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'}}}};
+    const book={status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:'inactive',
+      yes_bid_price:'0.93',yes_ask_price:'0.94',no_bid_price:'0.06',no_ask_price:'0.07',updated_at:new Date(now-750).toISOString()}}]};
+    const publicBook={status:'fresh',records:[]};
+    for(const [path,body] of [['prediction-markets/v1/events/'+slug,metadata],['marketdata/event/contract/quotes/v1/?ids='+id,book]]){
+      publicBook.records.push(...Feed.sanitizeResponse(Feed.classifyRequest('https://api.robinhood.com/'+path),body,new Date(now-500).toISOString()));
+    }
+    const html=`<meta charset="utf-8"><title>${name} | Robinhood</title>
+      <main><header><span>6:00–6:15 PM EST</span><time>5:00</time><h1>BTC 15 min</h1></header>
+      <div><span>Target price</span> <span>$49,032.55</span></div>
+      <div id="source"><span>Source:</span> <a>BRTI</a></div>
+      <section><h2>Select a contract</h2><div role="tab"><span>$49,032.55 or above</span> <span>94¢</span></div></section>
+      <section><header><h2>About<button aria-label="Event contracts FAQ">ⓘ</button></h2></header>
+      <p>${question} ${index.replace('Real Time Index (RTI).','<a>Real Time Index (RTI)</a> .')}</p><p>${rule}</p></section></main>
+      <form><p>Target price: $49,032.55</p><button>Up · 94¢</button><button>Down · 7¢</button>
+      <label>Buy In<select><option>Contracts</option></select></label><label>Contracts<input value="0"></label>
+      <label>Limit Price Bid 93¢ · Ask 94¢<input value="94¢"></label><button>Review order</button></form>`;
+    await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html',body:html}):route.abort());
+    await page.goto(url);
+    await page.evaluate(()=>{
+      window.interactions=0;
+      for(const type of ['click','input','submit'])document.addEventListener(type,()=>window.interactions++,true);
+      chrome.storage={local:{get:async()=>({enabled:false})},onChanged:{addListener(){}}};
+      chrome.runtime={onMessage:{addListener(){}},sendMessage:async()=>true};
+    });
+    for(const file of ['market','public-records','public-quote-feed','order-sizing','auto-policy','ticket','content']){
+      await page.addScriptTag({path:require.resolve('../extension/'+file+'.js')});
+    }
+    const read=()=>page.evaluate(book=>inspect(null,false,{publicBook:book}),publicBook);
+    const check=async()=>{
+      const result=await read();
+      assert.equal(result.diagnostics.titleCheck,'split_heading');
+      assert.deepEqual(result.observation.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',93,94],['NO',6,7]]);
+      assert.equal(result.observation.selectedSide,null);
+      assert.equal(result.observation.pairs.some(p=>p.quoteEvidence.nativeTicketQuote),false);
+      const verified=await page.evaluate(observation=>Ticket.create({document,location,documentId:'fixture',
+        readPublic:()=>({enabled:true,observation})}).read(1).ticket.verified,result.observation);
+      assert.equal(verified,false);
+      return result.observation;
+    };
+    await check();
+    publicBook.records.find(row=>row.type==='quote').value.state='active';
+    const o=await check(),at=o.observedAt;
+    const binding={roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint:Records.contractFingerprint(o)};
+    assert.equal(Proof.captureIdentity(o,binding,now)?.eventId,eventId);
+    const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+    const observation=Records.sanitizeObservation({...o,acquisition:{status:'paired',generation:'fixture',cycleId:1,
+      capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}});
+    assert.equal(Records.snapshot(observation,spot,false,'recording',now).liveUsable,true);
+    const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'WAIT',
+      strength:7,probabilityYes:.64,roundKey:o.roundKey,contractFingerprint:binding.contractFingerprint,
+      inputAsOf:at,inputObservation:{...observation,spotContext:spot},expiresAt:new Date(now+30000).toISOString()};
+    const args={forecast,observation,spot,running:true,threshold:7};
+    const ratings=Proposals.ratings(args,now),expired=Proposals.ratings(args,now+5000);
+    for(const side of ['YES','NO']){
+      const [card]=ratings.sides[side];
+      assert.ok(Number.isInteger(card.strength),side+' advisory EV');
+      assert.equal(card.eligible,false);
+      assert.equal(card.syncEligible,false);
+      assert.equal(expired.sides[side][0].strength,null);
+    }
+    await page.evaluate(()=>{
+      document.getElementById('source').innerHTML='Source: <a>BRTI</a>';
+      document.querySelector('time').textContent='4:59';
+    });
+    await check();
+    await page.evaluate(()=>document.querySelector('main h2 button').setAttribute('aria-label','Wrong contract'));
+    assert.equal((await read()).observation,undefined);
+    assert.equal(await page.evaluate(()=>window.interactions),0);
+  }finally{await browser.close();}
+});
