@@ -829,7 +829,8 @@ if (globalThis.chrome?.storage) {
         :p.inactiveAdvisory?'Advisory EV · inactive quote'
         :advisory?'Advisory entry EV'
         :`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
-      if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
+      const prices=model?.purpose==='ratings_only'?p?.advisoryPrices:p?.limits;
+      if(model)for(const [field,value]of Object.entries({Minimum:prices?.minimumCents,Recommended:prices?.recommendedCents,Maximum:prices?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
       const block=manualActionBlock(p);
       const forecastHold=action==='BUY'&&block==='forecast_unavailable_or_changed'?forecastMessage:null;
@@ -845,6 +846,18 @@ if (globalThis.chrome?.storage) {
       else if(advisoryValue)setText(prefix+'FillState',advisoryValue+' Buying is locked until the earlier order is verified.');
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
+      if(model?.purpose==='ratings_only'){
+        const note={
+          fresh_inputs:'Prices need a current forecast and fresh direct quotes.',
+          fees:'Prices unavailable until fees are verified.',
+          history:'Prices unavailable until entry history is verified.',
+          no_positive_limit:'No whole-cent price meets the margin after fees.'
+        }[p?.advisoryPriceReason];
+        const status=byId(prefix+'FillState');
+        if(status&&note)status.textContent+=' '+note;
+        if(status&&p?.advisoryPrices&&prices.recommendedCents<p.askCents)
+          status.textContent+=' Estimate only. The recommended price is below the current ask.';
+      }
       if(p?.action==='BUY'&&p.reasons?.includes('declared_cap_exceeded')){
         const gate=Proposals.entryDecision(p,actionThreshold(),renderAt),status=byId(prefix+'FillState');
         if(status&&gate.shortfallCents>0)status.textContent+=

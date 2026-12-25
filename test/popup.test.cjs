@@ -656,6 +656,63 @@ async function compactMirror(side='YES'){
   return {fixture,snapshot,book,provider,workflow,controls,initialControls,attempts,reads,views,sidebar,compact,open,tick,setPauseReady(value){pauseReady=value;}};
 }
 
+const displayedPrices=(view,side)=>['Minimum','Recommended','Maximum'].map(field=>view.elements.get(side+field).textContent);
+
+test('Manual EV cards show direct inactive prices on both sides without authorizing Buy',async()=>{
+  const fixture=candidateFixture('NO',{bid:61,ask:63}),o=bindCandidateBook(fixture);
+  for(const pair of o.pairs)Object.assign(pair.quoteEvidence,{quoteState:'inactive',eventState:'ARSENAL_EVENT_STATE_ACTIVE',
+    contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'});
+  const current=PublicRecords.sanitizeObservation(o),deadline=new Date(Date.parse(current.window.start)+5*900000).toISOString();
+  const ratingsBinding={ratingsIncidentId:'prior',observerGeneration:'fixture'};
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:5,remainingCycles:5,
+    deadline,stopPending:false,recoveryPending:false};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:5,deadline},
+    safety:{state:'paused',ready:false,ratingsOnlyReady:true,ratingsOnlyMarket:{roundKey:current.roundKey,...current.window,boundary:false},
+      incidentId:'prior',observerGeneration:'fixture'}};
+  for(const panel of [true,false]){
+    const f=await harness({...fixture,panel,proposals:true,providerStatus,workflowStatus,executionBook:tradeHistoryBook(fixture.now,60,40),
+      automaticStatus:{state:'disarmed',recoveryPending:false}});
+    for(let i=0;i<3;i++){f.render();await f.flush();}
+    assert.equal(f.elements.get('noActionStrength').textContent,'8');
+    assert.match(f.elements.get('noActionName').textContent,/Advisory EV .*inactive quote/);
+    assert.deepEqual(displayedPrices(f,'no'),['37¢','39¢','43¢']);
+    assert.deepEqual(displayedPrices(f,'yes'),['1¢','2¢','3¢']);
+    assert.match(f.elements.get('yesFillState').textContent,/below the current ask/);
+    for(const side of ['yes','no']){
+      assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+      await f.click(side+'SelectBUY');
+    }
+    assertPassivePanel(f);
+    f.setNow(fixture.now+5000);f.render();await f.flush();
+    for(const side of ['yes','no']){
+      assert.deepEqual(displayedPrices(f,side),['—','—','—']);
+      assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+      assert.match(f.elements.get(side+'FillState').textContent,/fresh|stale/i);
+    }
+  }
+});
+
+test('Manual EV 9 shows current prices and requires a verified ticket on each side',async()=>{
+  for(const side of ['YES','NO']){
+    const fixture=candidateFixture(side,side==='YES'?{bid:34,ask:36}:{bid:64,ask:66});
+    const snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot),prefix=side.toLowerCase();
+    snapshot.binding.side=side;
+    const f=await harness({...fixture,proposals:true,panel:true,privateSnapshot:snapshot,executionBook:book});
+    for(let i=0;i<3;i++){f.render();await f.flush();}
+    assert.equal(f.elements.get(prefix+'ActionStrength').textContent,'9');
+    assert.deepEqual(displayedPrices(f,prefix),['34¢','36¢','43¢']);
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+    snapshot.ticket={verified:false,reason:'ticket_contract_identity'};
+    for(let i=0;i<3;i++){f.render();await f.flush();}
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+    snapshot.ticket={verified:true,stage:'ENTRY'};
+    f.setNow(fixture.now+5000);f.render();await f.flush();
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+    assert.deepEqual(displayedPrices(f,prefix),['—','—','—']);
+    assertPassivePanel(f);
+  }
+});
+
 for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public entry values with buying locked in the sidebar and compact view`,async()=>{
   const fixture=qualifyingCandidate('YES'),ratingsBinding={ratingsIncidentId:'old-submit',observerGeneration:'fixture'};
   const current=PublicRecords.sanitizeObservation(fixture.state.observation);

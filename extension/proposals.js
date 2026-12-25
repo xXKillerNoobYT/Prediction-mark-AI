@@ -111,6 +111,12 @@
       limitCents:p?.limits?.recommendedCents??null,quantity:p?.quantity??null,expiresAt:p?.expiresAt??null,
       availableDeclaredCents:p?.availableDeclaredCents??null,requiredCents,shortfallCents,baseEligible,eligible:!reasons.length,blocker:reasons[0]??null,reasons};
   }
+  function advisoryPrices(value){
+    const {minimumCents,recommendedCents,maximumCents}=value.limits;
+    const midpoint=Math.floor((value.bidCents+value.askCents)/2);
+    const passive=Math.max(minimumCents,Math.min(midpoint,maximumCents-1));
+    return {minimumCents,recommendedCents:recommendedCents??passive,maximumCents};
+  }
   function ratings(args,now=Date.now()){
     const model=A.buildScenarios({...args,position:{state:'unknown'}},now);
     const quotes=P.quoteStatuses(args.observation,now,5000),sides={};
@@ -127,9 +133,13 @@
       const value=model.sides[side].find(option=>option.action==='BUY');
       const ready=value?.publicInputsReady===true&&(value.quoteStateVerified||inactiveBook)&&value.quoteKind==='observed'
         &&quotes[side]?.askStatus==='fresh'&&!args.forecast?.researchOnly;
+      const advisoryPriceReason=!ready||quotes[side].bidStatus!=='fresh'||!Number.isFinite(value.bidCents)?'fresh_inputs'
+        :!Number.isFinite(value.exitFeeReserveCents)?'fees':value.reasons.includes('entry_history_unverified')?'history'
+        :!value.limits?'no_positive_limit':null;
       sides[side]=[{side,action:'BUY',threshold:args.threshold,eligible:false,syncEligible:false,
         reasons:['own_submission_unresolved'],ratingLabel:'Advisory entry EV',publicInputsReady:ready,
         strength:ready?value.strength:null,limits:ready&&!inactiveBook?value.limits:null,quantity:value?.quantity,
+        advisoryPriceReason,advisoryPrices:advisoryPriceReason?null:advisoryPrices(value),
         ...(inactiveBook?{quoteStateVerified:false,inactiveAdvisory:true}:{}),
         valuationLimitCents:ready?value.valuationLimitCents:null,askCents:ready?value.askCents:null,quoteKind:value?.quoteKind,quoteObservedAt:ready?value.currentQuoteObservedAt:null,
         expiresAt:value?.expiresAt,entryTradingNetCents:ready?value.entryTradingNetCents:null,exitFeeReserveCents:value?.exitFeeReserveCents}];
