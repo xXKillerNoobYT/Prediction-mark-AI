@@ -5627,3 +5627,36 @@ for(const mode of ['manual','auto'])for(const side of ['YES','NO'])for(const kin
     await f.call({type:'WORKFLOW_STOP'});
   });
 }
+
+for(const side of ['YES','NO'])test('REVIEW SAFETY armed Auto waits without consuming an initial BUY / '+side,async()=>{
+  const f=await manualBuyCycle(side,0,null,'auto');
+  f.broker.ticket={verified:true,stage:'ENTRY',reviewOnlyUnverified:true};
+  const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:8}});
+  assert.equal(started.automatic.state,'armed');
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  for(let i=0;i<2;i++){
+    const waiting=await tick();
+    assert.equal(waiting.state,'armed');
+    assert.equal(waiting.reason,'review_control_unavailable');
+    assert.equal(waiting.entryEvaluation.sides[side].blocker,'review_control_unavailable');
+    assert.equal(waiting.cycle.entryAttempted,false);
+    assert.equal(waiting.progress.submittedOrders,0);
+    assert.equal(f.events.some(event=>['PREPARE','COMMIT'].includes(event.event)),false);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,0);
+    assert.equal(f.clicks(),0);
+  }
+
+  delete f.broker.ticket.reviewOnlyUnverified;
+  await tick();await tick();
+  const restored=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(restored.automatic.state,'armed');
+  assert.equal(restored.deadline,started.deadline);
+  assert.equal(restored.automatic.limits.minRating,8);
+  assert.equal(f.events.filter(event=>event.event==='PREPARE').length,1);
+  assert.equal(f.events.filter(event=>event.event==='COMMIT').length,1);
+  assert.equal(f.clicks(),1);
+  const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+  assert.equal(attempts.length,1);
+  assert.equal(attempts[0].side,side);
+  assert.equal(attempts[0].state,'FILLED');
+});

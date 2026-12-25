@@ -270,6 +270,7 @@
       if(!p)return 'proposal_unavailable';
       if(!actionAllowed(p))return 'automatic_action_not_allowed';
       if(p.roundKey!==c.roundKey)return 'contract_changed';
+      if(p.action==='BUY'&&c.privateReply?.snapshot?.ticket?.reviewOnlyUnverified===true)return 'review_control_unavailable';
       if(p.quoteStateVerified===false)return 'quote_state_unverified';
       if(p.action==='BUY'){
         const gate=P.entryDecision(p,limits.minRating,at);
@@ -515,7 +516,8 @@
         const p=decisions.filter(item=>item.blocker===null).map(item=>item.proposal)
           .sort((a,b)=>b.scenarioEdgeCents*b.quantity-a.scenarioEdgeCents*a.quantity)[0]||null;
         entryEvaluation=evaluatedEntry(c,decisions,p,evaluatedAt);
-        if(!p){reason=proposals.some(value=>A.publicEligible(value,limits,now())&&coolingDown(value,c.roundKey,now()))?'retry_cooldown'
+        if(!p){reason=decisions.some(item=>item.blocker==='review_control_unavailable')?'review_control_unavailable'
+          :proposals.some(value=>A.publicEligible(value,limits,now())&&coolingDown(value,c.roundKey,now()))?'retry_cooldown'
           :proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
           :(cycle(c.roundKey).entryAttempted||c.workflowCycle?.entryAttempted)&&privateView(c).position.state==='none'?'pending_next_cycle'
           :proposals.some(value=>A.publicEligible(value,limits,now())&&entryExceedsBudget(value,c))?'spending_limit_reached'

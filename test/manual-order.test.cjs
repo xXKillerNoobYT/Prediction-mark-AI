@@ -215,3 +215,24 @@ test('native close remains independent of unresolved opposite order evidence',as
     {id:'other-fill',action:'BUY',side:'NO',roundKey:'round',quantity:1,filledQuantity:1,status:'FILLED'}];
   assert.equal((await r.controller.prepare(r.proposal,1)).kind,'REVIEW_READY');assert.equal(r.clicks(),0);
 });
+
+for(const side of ['YES','NO'])test('REVIEW SAFETY direct initial BUY waits for a verified Review control / '+side,async()=>{
+  const r=rig();
+  r.proposal.side=side;
+  r.review.side=side;
+  r.account.quotes[side]={status:'fresh',bid:40,ask:42};
+  r.account.ticket={verified:true,stage:'ENTRY',reviewOnlyUnverified:true};
+
+  const blocked=await r.controller.prepare(r.proposal,1);
+  assert.equal(blocked.kind,'PAUSED');
+  assert.equal(blocked.reason,'review_control_unavailable');
+  assert.equal(r.prepares(),0);
+  assert.equal(r.clicks(),0);
+
+  delete r.account.ticket.reviewOnlyUnverified;
+  const ready=await r.controller.prepare(r.proposal,1);
+  assert.equal(ready.kind,'REVIEW_READY');
+  assert.equal(ready.review.side,side);
+  assert.equal(r.prepares(),1);
+  assert.equal(r.clicks(),0);
+});

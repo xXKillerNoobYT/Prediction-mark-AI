@@ -258,7 +258,15 @@ test('split inactive book requires a current independent native quote throughout
   assert.equal(result.syntheticSubmits,8);
 }));
 
-async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=false,inactive=false}){
+for(const inactive of [false,true]){
+  test('split submit-type Review is passive for either mode with '+(inactive?'inactive':'active')+' quotes',()=>withSplitPage(async(page,feed)=>{
+    await page.addScriptTag({path:require.resolve('../extension/proposals.js')});
+    const result=await page.evaluate(splitChecks,{feed,adjacent:true,inactive,passive:true});
+    assert.deepEqual(result.rejected,[]);
+  }));
+}
+
+async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=false,inactive=false,passive=false}){
     const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
     document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
     const names={YES:'Up',NO:'Down'};
@@ -299,7 +307,7 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
           row('unit','Buy In',combo('unit','Contracts'))+row('qty','Contracts',input('qty','1'))+
           row('pr','<span></span> <button type="button" aria-label="bid and ask limit price detail" aria-describedby="hint"></button>',input('pr','50¢'))+
           row('tif','Time in force',combo('tif','Good till date'))+'</div>'+
-          '<span id="hint" hidden>Details</span><div><span id="payout"></span></div><button type="submit" id="review">Review order</button></div>';
+          '<span id="hint" hidden>Details</span><div><span id="payout"></span></div><button type="'+(passive?'submit':'button')+'" id="review">Review order</button></div>';
         if(lists)for(const key of ['unit','tif']){
           const control=form.querySelector('[aria-labelledby="'+key+'"]');
           control.id='button-'+key;
@@ -358,6 +366,44 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
       return {form,env,adapter,controller,proposal,review,book,diagnostics};
     }
     const rejected=[];
+    if(passive){
+      for(const side of ['YES','NO'])for(const armed of [false,true]){
+        const initial=side==='YES'?'NO':'YES';
+        const {form,env,adapter,controller,proposal}=await setup(side,initial,false,armed,{lists:'collapsed'});
+        const submit=form.querySelector('#review');
+        let before=window.interactions;
+        let handlerCalls=0;
+        // A page click handler could dispatch without a browser submit event.
+        submit.onclick=()=>handlerCalls++;
+        form.onsubmit=e=>{e.preventDefault();handlerCalls++;};
+        chrome.storage.local.get=async keys=>structuredClone(Object.fromEntries(keys.map(k=>[k,env[k]])));
+        const request={type:'privateTicket',event:'READ',tabId:1,commandId:1,expiresAt:now+1500};
+        const {snapshot:s}=await new Promise(resolve=>window.receive(request,{id:chrome.runtime.id},resolve));
+        if(!s.ticket.verified||s.ticket.reviewOnlyUnverified!==true||s.binding?.side!==initial||!s.liveUsable
+          ||inactive&&(!proposal.initialBuyQuoteProof||!env.observation.pairs.some(row=>row.quoteEvidence?.nativeTicketQuote)))
+          rejected.push([inactive,side,armed,'passive evidence',s.ticket]);
+        const local=adapter.read(1);
+        delete local.ticket.reviewOnlyUnverified;
+        if(adapter.write({quantity:1,limitCents:39},local,()=>true))rejected.push([inactive,side,armed,'direct write']);
+        const direct=await adapter.prepare(proposal,1);
+        const through=await controller.prepare(proposal,1);
+        if(direct.verified||direct.reason!=='review_control_unavailable'||through.kind==='REVIEW_READY'||handlerCalls
+          ||window.interactions!==before||submit.type!=='submit'||[...form.querySelectorAll('input')].some(input=>input.value))
+          rejected.push([inactive,side,armed,'mutation',direct.reason,through.reason,handlerCalls,window.interactions-before]);
+        before=window.interactions;
+        submit.type='button';
+        const beforeChange=adapter.read(1);
+        if(!beforeChange.ticket.verified||beforeChange.ticket.reviewOnlyUnverified!==undefined)
+          rejected.push([inactive,side,armed,'non-submit reclassification']);
+        submit.type='submit';
+        if(adapter.write({quantity:1,limitCents:39},beforeChange,()=>true)||window.interactions!==before)
+          rejected.push([inactive,side,armed,'write with old non-submit snapshot']);
+        env.jevRunning=false;
+        await adapter.prepare(proposal,1);
+        if(window.interactions!==before)rejected.push([inactive,side,armed,'Stop']);
+      }
+      return {rejected};
+    }
     if(inactive){
       let syntheticSubmits=0;
       for(const side of ['YES','NO'])for(const armed of [false,true])for(const fault of [
@@ -395,7 +441,8 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
             form.querySelector('#pr span').textContent='Limit Price Bid 37¢ · Ask 39¢';
           };
         }
-        form.onsubmit=e=>{if(!e.defaultPrevented)rejected.push('browser default');e.preventDefault();review();};
+        form.onsubmit=e=>{e.preventDefault();rejected.push('browser submit');};
+        form.querySelector('#review').onclick=review;
         const p=fault==='noProof'?{...proposal,initialBuyQuoteProof:null}:proposal;
         const state=await controller.prepare(p,1);
         if(!['ready','direct','stop','staleReview','changedReviewQuote'].includes(fault)){
@@ -443,14 +490,14 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
         const message={type:'privateTicket',event:'READ',tabId:1,commandId:1,expiresAt:now+1500};
         const before=window.interactions;
         const {snapshot:s}=await new Promise(resolve=>window.receive(message,{id:chrome.runtime.id},resolve));
-        if(!s.ticket.verified||s.binding?.side!==initial||s.ticket.quantity!==null||s.ticket.limitCents!==null
+        if(!s.ticket.verified||s.ticket.reviewOnlyUnverified!==undefined||s.binding?.side!==initial||s.ticket.quantity!==null||s.ticket.limitCents!==null
           ||window.interactions!==before||diagnostics.titleCheck!=='split_heading'){
           rejected.push([side,armed,initial,'read',s.ticket.identityReason]);continue;
         }
         let events=0;
-        form.onsubmit=e=>{
-          if(!e.defaultPrevented||e.submitter!==form.querySelector('#review'))rejected.push('native submit not guarded');
-          e.preventDefault();events++;
+        form.onsubmit=e=>{e.preventDefault();rejected.push('browser submit');};
+        form.querySelector('#review').onclick=()=>{
+          events++;
           if([...form.querySelectorAll('input')].map(i=>i.value).join()!=='1,39')rejected.push('field mismatch');
           review();form.querySelector('button').onclick=()=>final++;
         };
@@ -529,7 +576,7 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
         change(form);
         if(adapter.read(1).ticket.verified)rejected.push(fault);
       }
-      for(const fault of ['price','payout','owner','stop','list']){
+      for(const fault of ['price','payout','owner','stop','list','reviewType']){
         const {controller,form,env,proposal}=await setup('NO','YES',false,false,{lists:fault==='list'});
         const button=form.querySelector('#NO'),choose=button.onclick;
         button.onclick=()=>{
@@ -539,25 +586,28 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
           if(fault==='owner')form.querySelector('#review').setAttribute('form','unrelated');
           if(fault==='list')document.querySelector('#list-tif').hidden=false;
           if(fault==='stop')env.enabled=false;
+          if(fault==='reviewType')form.querySelector('#review').type='submit';
         };
         const before=clicked.length,result=await controller.prepare(proposal,1);
         if(result.kind==='REVIEW_READY'||clicked.length!==before+1||[...form.querySelectorAll('input')].some(i=>i.value))
           rejected.push(['after switch',fault,result.reason]);
       }
-      for(const fault of ['no transition','foreign','changed before submit','other form']){
+      for(const fault of ['no transition','foreign','changed before Review','other form']){
         const {controller,form,proposal,review}=await setup('YES');
         const button=form.querySelector('#review'),before=clicked.length;
         let events=0;
         if(fault==='foreign')form.querySelector('input').oninput=()=>button.setAttribute('form','unrelated');
-        if(fault==='changed before submit')button.onclick=()=>button.textContent='Submit order';
-        form.onsubmit=e=>{
-          if(!e.defaultPrevented)rejected.push('native submit permitted');
-          e.preventDefault();events++;
+        if(fault==='changed before Review')form.querySelector('input').oninput=()=>button.type='submit';
+        form.onsubmit=e=>{e.preventDefault();rejected.push('browser submit');};
+        button.onclick=()=>{
+          events++;
           if(fault==='other form'){review();form.replaceWith(form.cloneNode(true));}
         };
         const state=await controller.prepare(proposal,1);
         if(state.kind==='REVIEW_READY'||events!==Number(['no transition','other form'].includes(fault))
-          ||clicked.length!==before+Number(fault!=='foreign'))rejected.push([fault,state.kind,events,clicked.slice(before)]);
+          ||clicked.length!==before+Number(['no transition','other form'].includes(fault))
+          ||fault==='changed before Review'&&form.querySelector('input[placeholder$="¢"]').value!=='')
+          rejected.push([fault,state.kind,events,clicked.slice(before)]);
       }
       return {rejected,final};
     }

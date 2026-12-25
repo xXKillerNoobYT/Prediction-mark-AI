@@ -435,7 +435,7 @@
         ||/\b(?:submit|confirm|place order|buy now|execute|cancel)\b/i.test(form.textContent)
         ||directions.some(b=>b.matches('[role],[aria-label],[aria-labelledby],[title]'))
         ||payout?.tagName!=='SPAN'||payout.parentElement.tagName!=='DIV'
-        ||!review.matches('button[type="submit"]')||review.form!==form||!enabledControl(review)
+        ||!review.matches('button[type="button"],button[type="submit"]')||review.form!==form||!enabledControl(review)
         ||review.matches('[role],[aria-label],[aria-labelledby],[aria-description],[aria-describedby],[title],[name],[value],[form],[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate]')
         ||normalized(review.textContent)!=='Review order')return null;
       const controls=Array.from(form.querySelectorAll('input,[role="combobox"]'));
@@ -803,7 +803,8 @@
       const c=unique[0],q=normalized(c.quantity.value),priceValue=normalized(c.price.value);
       const ticket={verified:!c.reason,reason:c.reason,stage:c.stage,quantity:q===''?null:count(q),
         limitCents:priceValue===''?null:cents(priceValue,c.unit),available:c.available,
-        feesCents:cents(value(c.scope,['Fees','Estimated fees']))};
+        feesCents:cents(value(c.scope,['Fees','Estimated fees'])),
+        ...(c.direction?.adjacent?.review?.type==='submit'?{reviewOnlyUnverified:true}:{})};
       const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
         side:c.side,mode:c.mode,threshold:env.strengthThreshold||7,contractFingerprint:empty.contractFingerprint,mappingId:[id(c.quantity),id(c.price),c.unit,selected(c.scope,'Buy in'),selected(c.scope,'Time in force')].join('|')};
       const parsed=privateState(o,ticket);fields={...c,split:splitHeading()};
@@ -814,13 +815,22 @@
     function write(values,before,canContinue) {
       return writeFields(values,before,canContinue,null);
     }
+    function splitEntryReviewReady(form,adjacent){
+      if(!form?.isConnected)return false;
+      const button=reviewButton(form,true);
+      if(!splitButton(button,form)||!splitTextMatches(form,button,'Review order'))return false;
+      if(!adjacent)return true;
+      const o=readPublic().observation;
+      return !!o&&splitDirection(form,o)?.adjacent?.review===button;
+    }
     function stillOwned(f){
-      return !f.split||splitOwned(f.scope,f.quantity)&&splitOwned(f.scope,f.price)
+      return !f.split||splitEntryReviewReady(f.scope,!!f.direction?.adjacent)
+        &&splitOwned(f.scope,f.quantity)&&splitOwned(f.scope,f.price)
         &&(f.mode!=='BUY'||splitOwned(f.scope,selectorControl(f.scope,'Buy in')))
         &&splitOwned(f.scope,selectorControl(f.scope,'Time in force'));
     }
     function writeFields(values,before,canContinue,only) {
-      const f=fields;if(!f||!before.ticket.verified||!canContinue())return false;
+      const f=fields;if(!f||!before.ticket.verified||before.ticket.reviewOnlyUnverified===true||!canContinue())return false;
       const decorated=/[¢$]/.test(String(f.price.value));
       const price=f.unit==='dollars'?(decorated?'$':'')+(values.limitCents/100).toFixed(2):String(values.limitCents)+(decorated?'¢':'');
       for(const [input,value] of [[f.quantity,String(values.quantity)],[f.price,price]]){
@@ -903,32 +913,6 @@
       return null;
     }
     function click(node,check){if(!node?.isConnected||!enabledControl(node)||!check())return false;writing=true;try{node.click();}finally{writing=false;}return true;}
-    // The adjacent-label ticket uses a submit-type button for its first
-    // Review. Cancel browser submission synchronously. Only the independently
-    // verified same-form Review below can complete preparation.
-    function openAdjacentReview(form,button,proposal,check){
-      const view=document.defaultView;
-      let seen=false,conflict=false;
-      const current=()=>{
-        if(!check())return false;
-        const o=readPublic().observation,d=splitDirection(form,o),a=d?.adjacent;
-        return a?.review===button&&d.side===proposal.side&&a.quantity===fields?.quantity&&a.price===fields.price
-          &&count(a.quantity.value)===proposal.quantity&&cents(a.price.value,'cents')===proposal.limits.recommendedCents
-          &&splitTicketProblem(o)===null;
-      };
-      function cancel(event){
-        if(event.target!==form&&event.submitter!==button)return;
-        event.preventDefault();
-        if(seen||event.target!==form||event.submitter!==button||!event.defaultPrevented||!current()){
-          conflict=true;
-          event.stopImmediatePropagation();
-        }
-        seen=true;
-      }
-      view.addEventListener('submit',cancel,true);
-      try{return click(button,current)&&!conflict;}
-      finally{view.removeEventListener('submit',cancel,true);}
-    }
     async function choose(scope,name,option,check){
       if(selected(scope,name)===option)return true;
       const control=selectorControl(scope,name);
@@ -1117,7 +1101,10 @@
       const conflictingTarget=snapshot=>proposal.action==='BUY'
         &&['ticket_target_pending','ticket_contract_identity','ambiguous_ticket'].includes(snapshot.ticket?.reason);
       let snapshot=read(tabId);
+      const splitBuy=proposal.action==='BUY'&&splitHeading();
       if(conflictingTarget(snapshot))return snapshot.ticket;
+      if(splitBuy&&(!snapshot.ticket.verified||!splitEntryReviewReady(fields?.scope,!!fields?.direction?.adjacent)))
+        return {verified:false,reason:snapshot.ticket.reason||'review_control_unavailable'};
       const reviews=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Confirm order)$/.test(text(node))));
       if(reviews.length){
         const edit=reviews.length===1?uniqueButton(reviews[0],/^Edit order$/):null;
@@ -1126,9 +1113,10 @@
         if(conflictingTarget(snapshot))return snapshot.ticket;
       }
       let scope=fields?.scope;
-      const splitBuy=proposal.action==='BUY'&&splitHeading();
+      let reviewOpened=false;
       if(fields?.direction&&!splitBuy)return {verified:false,reason:'selected_action_unverified'};
       if(splitBuy){
+        const adjacent=!!fields?.direction?.adjacent;
         const consent=check,book=readExecutionBook(),ledgerId=book?.ledgerId,runId=book?.activeRun?.runId;
         const mode=book?.activeRun?.mode,minRating=splitMinimum(book);
         const instrumentId=o.exchangeContractId,eventId=o.pairs[0].quoteEvidence.eventId;
@@ -1138,7 +1126,8 @@
           return currentSplitBuy(proposal,env,tabId,now(),live,retained)&&live.ledgerId===ledgerId
             &&live.activeRun.mode===mode&&splitMinimum(live)===minRating
             &&live?.activeRun?.runId===runId&&env.observation.exchangeContractId===instrumentId
-            &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&splitHeading()&&consent();
+            &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&splitHeading()&&consent()
+            &&(reviewOpened||splitEntryReviewReady(scope,adjacent));
         };
         if(!check())return {verified:false,reason:'selected_action_unverified'};
       }
@@ -1231,10 +1220,8 @@
       if(proposal.action==='BUY')summaryOrigin={form:fields.scope,binding:account.binding,scope:null,final:null};
       if(proof)guardedReview={proof,proposalId:proposal.id,tabId,quantity:proposal.quantity,limit:proposal.limits.recommendedCents,
         form:fields.scope,binding:JSON.stringify(account.binding),scope:null,final:null};
-      const opened=split&&fields.direction?.adjacent
-        ?openAdjacentReview(scope,review,proposal,check)
-        :click(review,()=>check()&&(!split||splitButton(review,scope)));
-      if(!opened)return {verified:false,reason:'review_control_unavailable'};
+      if(!click(review,()=>check()&&(!split||splitButton(review,scope))))return {verified:false,reason:'review_control_unavailable'};
+      reviewOpened=true;
       if(split)summaryOrigin.split=split;
       let reason='review_fields_unverified',result;
       try{

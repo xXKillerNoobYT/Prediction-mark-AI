@@ -86,6 +86,7 @@
         ||p.tabId!==s.binding.tabId||p.collectorCommandId!==s.binding.collectorCommandId
         ||p.contractFingerprint!==s.contractFingerprint)return 'contract_changed';
       if(!Number.isFinite(Date.parse(s.observedAt))||now()-Date.parse(s.observedAt)<0||now()-Date.parse(s.observedAt)>=5000)return 'account_observation_stale';
+      if(p.action==='BUY'&&s.ticket?.reviewOnlyUnverified===true)return 'review_control_unavailable';
       const app=p.action==='BUY'&&p.eligibilityScope==='app-owned-entry';
       if(app){
         const problem=appEntryProblem(readExecutionBook(),s,p,now(),permit);if(problem)return problem;

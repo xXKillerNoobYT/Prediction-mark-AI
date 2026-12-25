@@ -971,6 +971,36 @@ test('explicit Auto confirmation retains the preset EV trigger and reports a dis
   assert.equal(view.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
 });
 
+for(const panel of [true,false])for(const side of ['YES','NO'])
+test('Manual Buy waits for a verified Review control '+side+' '+panel,async()=>{
+  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),prefix=side.toLowerCase();
+  snapshot.binding.side=side;
+  const book=ownedBookFixture(fixture,snapshot),blocked={...snapshot,ticket:{...snapshot.ticket,reviewOnlyUnverified:true}};
+  const prepareReply={snapshot,executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason:'fixture_review_not_opened'}};
+  const f=await harness({...fixture,panel,proposals:true,diagnostics:true,privateSnapshot:blocked,executionBook:book,privateReplies:{PREPARE:prepareReply}});
+  const text=id=>f.elements.get(id).textContent,button=f.elements.get(prefix+'SelectBUY');
+  const wording=/Robinhood Review could send the order before fees are checked/;
+  await f.click('checkTicket');
+  assert.equal(button.disabled,true);
+  assert.match(text(prefix+'FillState'),wording);assert.match(text(prefix+'ActionReason'),wording);
+  assert.match(text('ticketDiagnostic'),wording);
+  assert.equal(text(prefix+'Recommended'),'34¢');assert.equal(text(prefix+'ActionStrength'),'6');
+  f.render();await f.flush();f.render();await f.flush();
+  assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side].blocker,'review_control_unavailable');
+  const actionCount=()=>f.panelMessages.filter(m=>['PAUSE','PREPARE','COMMIT','UPDATE'].includes(m.event)).length;
+  const before=actionCount();await f.click(prefix+'SelectBUY');assert.equal(actionCount(),before);
+  f.updatePrivate(snapshot);await f.click('checkTicket');
+  assert.equal(button.disabled,false);assert.doesNotMatch(text(prefix+'FillState'),wording);
+  f.updatePrivate(blocked);await f.click(prefix+'SelectBUY');
+  assert.match(text(prefix+'FillState'),wording);
+  assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,0,'fresh read vetoes a click made before the flag was visible');
+  f.updatePrivate(snapshot);await f.click('checkTicket');
+  assert.equal(button.disabled,false);
+  await f.click(prefix+'SelectBUY');
+  assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
+  assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'||m.type==='AUTO_ARM'),false);
+});
+
 test('Auto cards report the worker score, trigger and blocker for the exact live market',async()=>{
   const fixture=qualifyingCandidate('YES'),observation=PublicRecords.sanitizeObservation(bindCandidateBook(fixture));
   fixture.state.workflowPreferences={mode:'auto',cycleLimit:5,countdownCycles:5,autoMinRating:9};
@@ -1003,6 +1033,13 @@ test('Auto cards report the worker score, trigger and blocker for the exact live
     assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · loss budget unverified.');
     assert.equal(no(),'Auto worker EV 9/10 · trigger 7/10 · loss limit reached.');
     for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+    view.updateAutomatic({entryEvaluation:{...entryEvaluation,selectedSide:null,
+      sides:{YES:{score:6,blocker:'review_control_unavailable'},NO:{score:9,blocker:'review_control_unavailable'}}}});
+    await view.click('refreshAutomatic');view.render();await view.flush();
+    for(const side of ['yes','no']){
+      assert.match(view.elements.get(side+'FillState').textContent,/Robinhood Review could send the order before fees are checked/);
+      assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
+    }
     view.updateAutomatic({entryEvaluation:{...entryEvaluation,sides:{...entryEvaluation.sides,YES:{score:6,blocker:'private_canary'}}}});
     await view.click('refreshAutomatic');view.render();await view.flush();
     assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · blocker unverified.');
