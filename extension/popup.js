@@ -86,7 +86,7 @@ if (globalThis.chrome?.storage) {
     &&value.analysisResumePending===false&&value.forecastRefreshPending===false;
   let panelBridgeWarning = '';
   let keyBusy = false;
-  let privateSnapshot=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
+  let privateSnapshot=null,privateSnapshotContext=null,executionBook=null,ownPoolBusy=false,privateStatus={kind:'OFF',reason:'Select a proposal to arm Live Sync'},selectedIntent=null,privateRead=null,privateMutation=null,privateUiGeneration=0,privateSequence=0;
   let manualStatus={kind:'IDLE'};
   let receiptBookReadAt=null;
   let lastOwnPoolBudget=null,ownPoolSaveResult='',shownOwnPoolCap=null,unverifiedBudgetCap=null;
@@ -480,13 +480,13 @@ if (globalThis.chrome?.storage) {
     if(reason==='ticket_contract_identity')return 'Could not match the Robinhood ticket to this market';
     return null;
   }
-  function ticketCheckText(){
-    const ticket=privateSnapshot?.ticket;
+  function ticketCheckText(ticket=privateSnapshot?.ticket){
     if(ticket?.verified!==false)return null;
     if(ticket.reason!=='current_market_not_verified')return ticketIdentityMessage(ticket.reason)||'Check the Robinhood Buy form for this market';
     const messages={
       market_disabled:'Start Observer before checking the order form',
       market_window:'Waiting for the current 15-minute market',
+      market_heading:'The Robinhood market heading could not be verified',
       split_direction_only:'Robinhood’s Up or Down selection could not be verified',
       split_action:'Check the selected Buy side on Robinhood',
       split_quote:'The ticket quote does not match the current market',
@@ -532,6 +532,11 @@ if (globalThis.chrome?.storage) {
     :reason==='entry_history_changed'?'Trade results changed. Waiting for a new entry estimate'
     :reason==='fresh_entry_evidence_required'?'Waiting for a fresh matching ticket and order check'
     :reason==='current_entry_already_attempted'?'An entry was observed in this market. Another buy is blocked'
+    :reason==='ratings_only'?'Buying is locked while entry checks are pending'
+    :reason==='ticket_unverified'?'Waiting for a verified Robinhood Buy ticket'
+    :reason==='current_market_not_verified'?'The current Robinhood market and order form could not be matched'
+    :reason==='coverage_unverified'?'Could not verify current order and position coverage'
+    :reason==='spending_limit_reached'?'Spending limit reached'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':ticketIdentityMessage(reason)||String(reason).replaceAll('_',' ');}
   function newBuyBlock(){
@@ -553,7 +558,7 @@ if (globalThis.chrome?.storage) {
     if(!reviewing&&proposal?.action==='BUY'){
       const blocker=newBuyBlock();if(blocker)return blocker;
     }
-    if(workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only')return 'own_submission_unresolved';
+    if(workflowStatus.purpose==='ratings_only'||providerStatus?.purpose==='ratings_only')return ratingsBuyHold().blocker;
     if(sourceRecoveryWaiting())return 'waiting_for_fresh_data';
     if(providerStatus?.safety?.state==='paused')return 'safety_paused';
     if(!freshPosition)return 'position_needs_verification';
@@ -640,16 +645,17 @@ if (globalThis.chrome?.storage) {
     setText('mathTenRounds',`Ten-window conditional net: ${totals.join(' · ')}. One contract per entered window at identical price/probability; not realized results. Running cost ${cash(running?.value)} per window (${running?.status||'unknown'}), charged in all ten windows including skips; settlement fee ${cash(settlement?.value)} per contract (${settlement?.status||'unknown'}). Ten skipped windows: ${cash(math.skippedWindowProjection?.netAfterAllCostsCents)}.`);
   }
   function netEdgeText(p){
+    // A $1 contract pays 100 cents, so net cents per contract equal percent of possible payouts.
     const edge=p.entryTradingNetCents/p.quantity;
-    if(edge!==0&&Math.abs(edge)<.01)return edge>0?'between 0 and +0.01¢':'between -0.01¢ and 0';
-    if(edge>0&&Number(edge.toFixed(2))>edge&&Number(edge.toFixed(2))%10===0)return 'just under +'+edge.toFixed(2)+'¢';
-    return (edge>0?'+':'')+edge.toFixed(2)+'¢';
+    if(edge!==0&&Math.abs(edge)<.01)return edge>0?'between 0% and +0.01%':'between -0.01% and 0%';
+    if(edge>0&&Number(edge.toFixed(2))>edge&&Number(edge.toFixed(2))%10===0)return 'just under +'+edge.toFixed(2)+'%';
+    return (edge>0?'+':'')+edge.toFixed(2)+'%';
   }
   function entryValueText(p){
     const limit=p?.valuationLimitCents??p?.limits?.recommendedCents;
     const price=Number.isFinite(limit)&&limit!==p?.askCents?`proposed limit ${limit}¢ (observed ask ${p?.askCents}¢)`:`current ask ${p?.askCents}¢`;
     return p?.publicInputsReady===true&&p.quoteKind==='observed'&&Number.isSafeInteger(p.quantity)&&p.quantity>0&&Number.isFinite(p.entryTradingNetCents)
-      ?`${netEdgeText(p)} per contract at ${price} after assumed trading fees (2¢ opening + ${p.exitFeeReserveCents}¢ exit). Operating expense excluded.`
+      ?`${netEdgeText(p)} of possible payouts at ${price} after assumed trading fees (2¢ opening + ${p.exitFeeReserveCents}¢ exit). Operating expense excluded.`
       :'Planning net at current ask unavailable.';
   }
   function renderStrengthGauge(prefix,strength,ratingLabel,historical=false){
@@ -795,6 +801,35 @@ if (globalThis.chrome?.storage) {
       default:return null;
     }
   }
+  function ratingsBuyHold(status=workflowStatus){
+    const reason=status.entryDiagnosticReason??status.entryHoldReason;
+    const explicit=manualRatingsHold(reason);
+    if(explicit){
+      const earlierOrder=PublicRecords.sanitizePromotionRefusal(reason)
+        ||['prior_order_proof_refused','proof_expired','checking_order_proof'].includes(reason);
+      return {blocker:earlierOrder?'own_submission_unresolved':reason,text:explicit};
+    }
+    if(reason==='own_submission_unresolved'||isOwnSubmissionUnknown(manualStatus))
+      return {blocker:'own_submission_unresolved',text:actionBlockText('own_submission_unresolved')};
+    if(['coverage_unverified','spending_limit_reached','own_ledger_unavailable'].includes(reason))
+      return {blocker:reason,text:actionBlockText(reason)};
+
+    const ticket=privateSnapshot?.ticket,binding=privateSnapshot?.binding;
+    const observation=state.observation,now=Date.now(),observedAt=Date.parse(privateSnapshot?.observedAt);
+    if(ticket?.verified===false&&ticket.reason==='current_market_not_verified'
+      &&privateSnapshotContext===privateContextKey()&&currentMarketReady(now)&&currentObservationBound(observation,now)
+      &&observedAt>=Date.parse(observation.window.start)&&now>=observedAt&&now-observedAt<5000){
+      const matched=binding?.roundKey===observation.roundKey&&binding.sourceUrl===observation.sourceUrl
+        &&binding.contractFingerprint===PublicRecords.contractFingerprint(observation)
+        &&binding.tabId===state.eventTabId&&binding.collectorCommandId===state.collectorCommandId&&binding.documentId;
+      // A failed native heading check can return an empty binding. The passive read
+      // still belongs to the same panel context and must be fresh.
+      if(matched||(binding&&typeof binding==='object'&&!Array.isArray(binding)&&Object.keys(binding).length===0))
+        return {blocker:ticket.reason,text:ticketCheckText(ticket)};
+    }
+    const blocker=reason==='ticket_unverified'||reason==='current_market_not_verified'?reason:'ratings_only';
+    return {blocker,text:actionBlockText(blocker)};
+  }
   function autoEntryStatus(observation,fingerprint,side,at,waitingFirst){
     if(!workflowOwnsRun()||workflowStatus.mode!=='auto'||workflowStatus.stopPending||workflowStopUnconfirmed||stopRequested||pendingJevAction)return null;
     const automatic=workflowStatus.automatic,evaluation=automatic?.entryEvaluation;
@@ -854,7 +889,8 @@ if (globalThis.chrome?.storage) {
     const waitingFirst=workflowOwnsRun()&&!workflowStopUnconfirmed&&!stopRequested&&!pendingJevAction&&observation&&currentObservationBound(observation)
       &&!hasForecast&&!entryRatingDisplay?.sawForecast;
     setText('liveSyncStatus',`${privateStatus.kind}${privateStatus.reason?' · '+privateStatus.reason.replaceAll('_',' '):''}. In Manual, choosing an eligible card fills and submits its verified limit order.`);
-    setText('ticketDiagnostic',privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${actionBlockText(privateSnapshot?.ticket?.reason||'not checked')}.`);
+    const ratingsTicketHold=model?.purpose==='ratings_only'?ratingsBuyHold():null;
+    setText('ticketDiagnostic',ratingsTicketHold?.blocker==='current_market_not_verified'?('Form check: '+ratingsTicketHold.text+'.'):privateSnapshot?.ticket?.verified?'Matching ticket verified locally.':`Form check: ${actionBlockText(privateSnapshot?.ticket?.reason||'not checked')}.`);
     const position=model?.position;
     setText('positionStatus',model?.positionScope==='app-owned-entry'?(position?.state==='held'?`This app: ${position.side} · ${position.quantity} confirmed contracts. External positions remain unknown.`
       :position?.state==='none'?'This app has no confirmed position for this market. External positions remain unknown.':'This app’s order state is unconfirmed; entries are held.')
@@ -879,7 +915,7 @@ if (globalThis.chrome?.storage) {
       const showValue=['BUY','BUY_MORE'].includes(p?.action)&&p.publicInputsReady===true&&p.quoteKind==='observed'
         &&Number.isFinite(p.probability)&&Number.isFinite(p.entryTradingNetCents)&&Number.isSafeInteger(p.quantity)&&p.quantity>0;
       setText(prefix+'EntryValue',showValue
-        ?`Expected wins per 100 · ${Number((100*p.probability).toFixed(4))} · Net edge ${netEdgeText(p)} per contract`:'');
+        ?`Expected wins per 100 · ${Number((100*p.probability).toFixed(4))} · Net edge ${netEdgeText(p)} of possible payouts`:'');
       const prices=model?.purpose==='ratings_only'?p?.advisoryPrices:p?.limits;
       if(model)for(const [field,value]of Object.entries({Minimum:prices?.minimumCents,Recommended:prices?.recommendedCents,Maximum:prices?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
@@ -890,17 +926,19 @@ if (globalThis.chrome?.storage) {
       const priceHold=['ask_above_maximum','entry_edge_not_positive'].includes(block)&&Number.isFinite(p?.askCents)&&Number.isFinite(prices?.maximumCents)
         ?'Ask '+p.askCents+'¢ exceeds the '+prices.maximumCents+'¢ maximum for a positive edge after fees':null;
       const forecastHold=action==='BUY'&&block==='forecast_unavailable_or_changed'?forecastMessage:null;
-      const extraChecks=[workflowStatus.diagnostic?.transitionReason,privateSnapshot?.ticket?.verified===false?privateSnapshot.ticket.reason:null,
-        ...(p?.reasons||[])].filter((code,i,all)=>typeof code==='string'&&/^[a-z_]{1,80}$/.test(code)&&code!==block&&all.indexOf(code)===i);
+      const ratingsHold=model?.purpose==='ratings_only'?ratingsBuyHold():null;
+      const extraChecks=[workflowStatus.diagnostic?.transitionReason,...(ratingsHold?[]:[
+        privateSnapshot?.ticket?.verified===false?privateSnapshot.ticket.reason:null,...(p?.reasons||[])])].filter((code,i,all)=>typeof code==='string'&&/^[a-z_]{1,80}$/.test(code)&&code!==block&&all.indexOf(code)===i);
       setText(prefix+'FillState',forecastHold?`Buy blocked · ${forecastHold}.`:p?.action==='HOLD'?`Hold is not a form action.${block?' '+actionBlockText(block)+'.':''}`
         :`${block?'Fill blocked · '+(ticketHold||priceHold||actionBlockText(block)):'Fill eligible'} · ${actionRatingText(p)}.`);
-      const manualHold=block==='own_submission_unresolved'&&workflowStatus.mode==='manual'&&workflowStatus.entryRecoveryPending===true
-        ?manualRatingsHold(workflowStatus.entryDiagnosticReason??workflowStatus.entryHoldReason):null;
-      const advisoryValue=model?.purpose==='ratings_only'&&p?.strength!=null
-        ?`${entryValueText(p)} Quote ${p.quoteObservedAt}. Forecast expires ${p.expiresAt}.`:null;
-      if(manualHold)setText(prefix+'FillState',`Buying locked · ${manualHold}.${advisoryValue?' '+advisoryValue:''}`);
-      else if(advisoryValue)setText(prefix+'FillState',advisoryValue+' '+(manualCheckAvailable()
-        ?(ticketCheckText()||'Waiting for automatic ticket verification')+'.':'Buying is locked until the earlier order is verified.'));
+      const manualHold=ratingsHold&&block===ratingsHold.blocker?ratingsHold.text:null;
+      const advisoryValue=ratingsHold&&p?.strength!=null
+        ?entryValueText(p)+' Quote '+p.quoteObservedAt+'. Forecast expires '+p.expiresAt+'.':null;
+      const holdText=manualHold||(block==='auto_mode_active'?ratingsHold?.text:null);
+      if(holdText){
+        const message=holdText.startsWith('Buying is locked')?holdText:'Buying is locked · '+holdText;
+        setText(prefix+'FillState',message+'.'+(advisoryValue?' '+advisoryValue:''));
+      }
       const workerStatus=autoEntryStatus(observation,fingerprint,side,renderAt,waitingFirst);
       if(workerStatus)setText(prefix+'FillState',workerStatus);
       if(model?.purpose==='ratings_only'){
@@ -1320,8 +1358,7 @@ if (globalThis.chrome?.storage) {
       if(id!=='toggleJev')setText(id,recovering?'Recovering Jev…':latched?'Resume Jev after repair':'Start Jev');
       if(byId(id))byId(id).disabled=keyBusy||recovering||pendingJevAction==='stop'||pendingJevAction==='disconnect'||latched&&!safety.resumeAvailable&&!manualRepair&&!(id==='toggleJev'&&ratings);
     }
-    setText('safetyStatus',manualCheckAvailable()?'Manual ratings are running. The market and ticket are rechecked automatically.'
-      :workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?`${ratingsMode} ratings are running. Buying is locked while an earlier app order is unverified.`:recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${manualRepair?'Current inputs are ready. Resume rechecks order eligibility for Manual.':safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
+    setText('safetyStatus',workflowStatus.purpose==='ratings_only'&&workflowStatus.state==='running'?ratingsMode+' ratings are running. '+ratingsBuyHold().text+'.':recovering?'Paused — recovering data; this run resumes automatically when fresh inputs are verified.':latched?`Jev auto-paused: ${(safety.reasons||[]).join(', ').replaceAll('_',' ')}. ${manualRepair?'Current inputs are ready. Resume rechecks order eligibility for Manual.':safety.resumeAvailable?'Inputs recovered. Review the status, then Resume when ready.':'Waiting for healthy inputs; no automatic restart.'} Repair handoff: ${safety.incidentDelivery?.state||'not configured'}.`
       :safety?.state==='syncing'?'Waiting for verified current market inputs.':'');
     if(byId('safetyStatus'))byId('safetyStatus').hidden=!recovering&&!latched&&safety?.state!=='syncing';
     setText('toggleObservations',state.enabled===true?'Stop Observer':'Start Observer');
@@ -1407,7 +1444,7 @@ if (globalThis.chrome?.storage) {
       : stopped ? 'Stopped — waiting for Jev'
       : stopRequested ? 'Stop not confirmed; new requests are blocked in this panel.'
       : findingMarket ? 'Finding current market; Jev is waiting for a verified current BTC window.'
-      : ratings?`${ratingsMode} research is running. Buying is locked until the earlier app order is verified.`
+      : ratings?`${ratingsMode} research is running. ${ratingsBuyHold().text}.`
       : belowWarning?`${entryCandidate} · ${entryProposal.strength}/10 · Not recommended. Check the Buy conditions.`
       : entryCandidate
       ? `BUY ${entryCandidate} · recommended target ${cents(recommendedTarget)} · ${entryProposal?entryProposal.strength+'/10 entry EV heuristic':'Jev advisory only'}`
@@ -1886,8 +1923,8 @@ if (globalThis.chrome?.storage) {
     setText('workflowHelp',blocker?recovering?'This run is recovering automatically; entry actions remain blocked.':workflowStatus.stopPending?'Stop confirmation is pending. Entry actions remain blocked.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.':mode==='auto'?'Auto selects, fills and submits eligible limit orders within your limits.':'Manual waits for your card choice, then fills and submits that limit order.');
     if(entryHeld)setText('workflowHelp','Auto can resume only if entry checks pass within this confirmed run. Stop or replacing the run ends that permission.');
     else if(known&&workflowStatus.state==='running'&&workflowStatus.purpose==='ratings_only')setText('workflowHelp',autoRatings
-      ?'Jev rates YES and NO. Auto orders are disarmed while the earlier app order is unverified.'
-      :'Jev rates YES and NO for this Manual session. The earlier app order still needs verification before buying can resume.');
+      ?'Jev rates YES and NO. Auto orders are disarmed. '+ratingsBuyHold().text+'.'
+      :'Jev rates YES and NO for this Manual session. '+ratingsBuyHold().text+'.');
     const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic,workflowStatus.stopPending):'';
     if(diagnostic)setText('workflowHelp',diagnostic);
     if(refusal)setText('workflowHelp',refusal);
@@ -1896,7 +1933,7 @@ if (globalThis.chrome?.storage) {
     if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||companionRetrying||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
     if(manualCheckAvailable()&&!diagnostic&&!refusal)
-      setText('workflowHelp',(ticketCheckText()||'Waiting for current Buy checks')+'. Manual rechecks automatically. Buying requires a new click.');
+      setText('workflowHelp',ratingsBuyHold().text+'. Manual rechecks automatically. Buying requires a new click.');
     for(const id of [...LIMIT_INPUTS,'saveWorkflowLimits'])if(byId(id))byId(id).disabled=workflowBusy||active;
   }
   async function chooseCountdown(enabled){
@@ -2024,10 +2061,10 @@ if (globalThis.chrome?.storage) {
       const autoRatings=value.state==='running'&&mode==='auto'&&value.purpose==='ratings_only';
       const entryHeld=mode==='auto'&&value.entryRecoveryPending===true;
       setText('workflowControlResult',entryHeld?'Auto started with entries on hold. Eligible entries may resume within this confirmed run after verification.'
-        :autoRatings?'Auto started for ratings only. Auto orders are disarmed while the earlier app order is unverified.'
+        :autoRatings?'Auto started for ratings only. Auto orders are disarmed. '+ratingsBuyHold(value).text+'.'
         :value.state==='running'&&mode==='manual'&&value.purpose==='ratings_only'?(value.manualEntryCheckId
           ?'Manual started for ratings only. Buy checks run automatically during the countdown.'
-          :'Manual started for ratings only. Buying is locked while the earlier app order is unverified.')
+          :'Manual started for ratings only. '+ratingsBuyHold(value).text+'.')
         :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
     finally{if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}}
@@ -2178,7 +2215,7 @@ if (globalThis.chrome?.storage) {
       privateStatus=value.status;
       return;
     }
-    if(value?.snapshot){privateSnapshot=value.snapshot;acceptExecutionBook(value.executionBook||null);}
+    if(value?.snapshot){privateSnapshot=value.snapshot;privateSnapshotContext=privateContextKey();acceptExecutionBook(value.executionBook||null);}
     const p=privateSnapshot?.position,b=privateSnapshot?.binding,o=state.observation;
     const age=Date.now()-Date.parse(privateSnapshot?.observedAt);
     const matched=b?.roundKey===o?.roundKey&&b?.sourceUrl===o?.sourceUrl&&b?.collectorCommandId===state.collectorCommandId

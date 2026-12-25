@@ -51,6 +51,10 @@ test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves fini
     {buy:{...good.buy,YES:{...good.buy.YES,disabled:true}}},{buy:{...good.buy,MAYBE:null}},
   ].map(delta=>({...good,...delta}))])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
   const absent={...good,buy:{YES:null,NO:null}};assert.deepEqual(P.sanitizeManualUiDiagnostic(absent),absent);
+  for(const reason of ['ratings_only','ticket_unverified','coverage_unverified','current_market_unverified','current_market_not_verified','provider_busy','private_identity_unverified','private_data_stale'])
+    assert.equal(P.manualUiBlocker(reason),reason);
+  for(const reason of ['ticket_unverified','coverage_unverified','spending_limit_reached','PRIVATE_STRING'])
+    assert.deepEqual(P.sanitizeEntryDiagnostics({phase:'held',reason}),{phase:'held',reason:reason==='PRIVATE_STRING'?'other_gate':reason});
   assert.equal(P.manualUiBlocker('own_run_unavailable'),'own_run_unavailable');assert.equal(P.manualUiBlocker('PRIVATE_STRING'),'unrecognized_blocker');
   for(const reason of ['entry_edge_not_positive','no_eligible_opportunity','entry_quantity_invalid','opposite_entry_fill_unresolved'])assert.equal(P.manualUiBlocker(reason),reason);
   for(const reason of ['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid','own_quarter_identity_changed','current_entry_already_attempted'])assert.equal(P.manualUiBlocker(reason),reason);

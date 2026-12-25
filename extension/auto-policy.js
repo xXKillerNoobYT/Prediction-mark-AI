@@ -183,7 +183,7 @@
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
         const entryTradingNetCents=entryNet===null?null:quantity*entryNet;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const ratingLabel=entry?'Entry EV heuristic. Break-even scores 5. Every 10¢ of net edge adds one point, up to 10.'
+        const ratingLabel=entry?'Entry EV heuristic. Break-even scores 5. Each full 10% of possible payouts in net edge adds one point, up to 10.'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
         const proposal={...common,threshold:minimum,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
           ...(entry?{probability:current?entryProbability:null}:{}),...(entry&&entryHistoryKey?{entryHistoryKey}:{}),

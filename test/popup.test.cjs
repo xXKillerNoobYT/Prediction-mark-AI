@@ -537,7 +537,7 @@ test('Manual ratings-only diagnostics compare fresh public and native identity w
       assert.equal(d.buy[side].blocker,blocker,name);
       for(const field of ['FillState','ActionReason'])assert.match(view.elements.get(prefix+field).textContent,message,name+' '+field);
     }
-    if(name==='matched public observation')assert.match(view.elements.get('yesFillState').textContent,/per contract/);
+    if(name==='matched public observation')assert.match(view.elements.get('yesFillState').textContent,/[+]1[.]00% of possible payouts.*current ask 45¢/);
     assertPassivePanel(view);
   }
 });
@@ -716,8 +716,8 @@ test('Manual EV cards show direct inactive prices on both sides without authoriz
     assert.match(f.elements.get('noActionName').textContent,/Advisory EV .*inactive quote/);
     assert.deepEqual(displayedPrices(f,'no'),['37¢','39¢','45¢']);
     assert.deepEqual(displayedPrices(f,'yes'),['3¢','4¢','5¢']);
-    assert.equal(f.elements.get('noEntryValue').textContent,'Expected wins per 100 · 50 · Net edge +7.00¢ per contract');
-    assert.equal(f.elements.get('yesEntryValue').textContent,'Expected wins per 100 · 10 · Net edge -57.00¢ per contract');
+    assert.equal(f.elements.get('noEntryValue').textContent,'Expected wins per 100 · 50 · Net edge +7.00% of possible payouts');
+    assert.equal(f.elements.get('yesEntryValue').textContent,'Expected wins per 100 · 10 · Net edge -57.00% of possible payouts');
     assert.match(f.elements.get('yesFillState').textContent,/below the current ask/);
     for(const side of ['yes','no']){
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
@@ -797,8 +797,8 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
       assert.match(f.elements.get('workflowHelp').textContent,/Auto orders are disarmed/);
       assert.match(f.elements.get('automaticStatus').textContent,/DISARMED/);
     }
-    assert.match(f.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
-    assert.match(f.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
+    assert.match(f.elements.get('yesFillState').textContent,/\+12\.00% of possible payouts/);
+    assert.match(f.elements.get('noFillState').textContent,/-36\.00% of possible payouts/);
     for(const side of ['yes','no']){
       assert.match(f.elements.get(side+'FillState').textContent,/Buying is locked/);
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
@@ -822,9 +822,59 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
   const capped=await harness({...options,panel:true,executionBook:tradeHistoryBook(fixture.now,60,40)});
   capped.render();await capped.flush();capped.render();await capped.flush();
   assert.equal(capped.elements.get('evSample').textContent,'60 wins · 40 losses');
-  assert.match(capped.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
-  assert.match(capped.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
+  assert.match(capped.elements.get('yesFillState').textContent,/\+12\.00% of possible payouts/);
+  assert.match(capped.elements.get('noFillState').textContent,/-36\.00% of possible payouts/);
   assert.equal(capped.elements.get('yesSelectBUY').disabled,true);
+});
+
+for(const panel of [true,false])test('Ratings-only Buy diagnostics reflect the current check in '+(panel?'sidebar':'popup'),async()=>{
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),current=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const deadline=new Date(Date.parse(current.window.start)+3*900000).toISOString();
+  const ratingsBinding={ratingsIncidentId:'fixture-incident',observerGeneration:'fixture'};
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:3,remainingCycles:3,deadline,
+    stopPending:false,recoveryPending:false,entryRecoveryPending:false};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:3,deadline},
+    safety:{state:'paused',ready:false,ratingsOnlyReady:true,incidentId:'fixture-incident',observerGeneration:'fixture',
+      ratingsOnlyMarket:{roundKey:current.roundKey,...current.window,boundary:false}}};
+  const options={...fixture,panel,proposals:true,diagnostics:true,providerStatus,workflowStatus,privateSnapshot:snapshot,
+    automaticStatus:{state:'disarmed',recoveryPending:false}};
+  for(const [reason,ticketState,blocker,text] of [
+    [null,'verified','ratings_only',/Buying is locked/],
+    ['ticket_unverified','current','current_market_not_verified',/Robinhood market heading could not be verified/],
+    [null,'unbound','current_market_not_verified',/Robinhood market heading could not be verified/],
+    ['ticket_unverified','foreign','ticket_unverified',/Waiting for a verified Robinhood Buy ticket/],
+    ['ticket_unverified','stale','ticket_unverified',/Waiting for a verified Robinhood Buy ticket/],
+    ['current_market_unverified','verified','current_market_unverified',/Waiting for a verified current market/],
+    ['coverage_unverified','verified','coverage_unverified',/Could not verify current order and position coverage/],
+    ['spending_limit_reached','verified','spending_limit_reached',/Spending limit reached/],
+    ['own_ledger_unavailable','verified','own_ledger_unavailable',/App order history needs repair/],
+    ['own_submission_unresolved','verified','own_submission_unresolved',/App submission unresolved/],
+    ['PRIVATE_CANARY','verified','ratings_only',/Buying is locked/],
+  ]){
+    const modified=structuredClone(options);
+    modified.workflowStatus.entryDiagnosticReason=reason;
+    if(ticketState!=='verified')modified.privateSnapshot.ticket={verified:false,reason:'current_market_not_verified',identityReason:'market_heading'};
+    if(ticketState==='foreign')modified.privateSnapshot.binding.roundKey='other-market';
+    if(ticketState==='stale')modified.privateSnapshot.observedAt=new Date(fixture.now-5000).toISOString();
+    if(ticketState==='unbound')modified.privateSnapshot.binding={};
+    const f=await harness(modified);
+    await f.click('checkTicket');f.render();await f.flush();
+    for(const side of ['yes','no']){
+      assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+      assert.match(f.elements.get(side+'FillState').textContent,text);
+      assert.match(f.elements.get(side+'ActionReason').textContent,reason==null&&ticketState==='verified'?/Buying is locked/:text);
+      assert.doesNotMatch(f.elements.get(side+'ActionReason').textContent,/earlier order|PRIVATE_CANARY/i);
+      assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.buy[side.toUpperCase()].blocker,blocker);
+    }
+    if(blocker==='current_market_not_verified'){
+      assert.equal(f.diagnosticRequests.at(-1).manualUiDiagnostic.ticket.identityReason,'market_heading');
+      assert.match(f.elements.get('ticketDiagnostic').textContent,text);
+    }
+    assert.match(f.elements.get('workflowHelp').textContent,text);
+    assert.match(f.elements.get('signal').textContent,text);
+    assert.doesNotMatch(f.elements.get('safetyStatus').textContent,/earlier order|PRIVATE_CANARY/i);
+    assertPassivePanel(f);
+  }
 });
 
 test('Manual 3 starts without an EV and reports the earlier order lock',async()=>{
@@ -850,8 +900,8 @@ test('Manual 3 starts without an EV and reports the earlier order lock',async()=
   view.updateProvider({purpose:'ratings_only',analysisSession:{phase:'active',limit:3,deadline},lastForecast});
   view.render();await view.flush();view.render();await view.flush();
   assert.equal(view.elements.get('workflowRemaining').textContent,'3 cycles left');
-  assert.match(view.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
-  assert.match(view.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
+  assert.match(view.elements.get('yesFillState').textContent,/\+12\.00% of possible payouts/);
+  assert.match(view.elements.get('noFillState').textContent,/-36\.00% of possible payouts/);
   for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
   assert.equal(view.panelMessages.some(m=>m.type==='AUTO_ARM'||['ARM','UPDATE','PREPARE','COMMIT'].includes(m.event)),false);
 });
@@ -990,7 +1040,7 @@ test('B2 both views receive backend-only forecasts and a valid current forecast 
   await s.tick(sidebar,compact);
   for(const view of [sidebar,compact]){
     assert.match(view.elements.get('forecastDetails').textContent,/advisory strength 3\/10/);
-    assert.match(view.elements.get('yesSignalMath').textContent,/\+12\.00¢ per contract/);
+    assert.match(view.elements.get('yesSignalMath').textContent,/\+12\.00% of possible payouts/);
     assert.equal(view.elements.get('yesSelectBUY').disabled,false);
   }
   s.provider.requestInFlight=true;await s.tick(sidebar,compact);
@@ -2549,7 +2599,11 @@ for(const side of ['YES','NO'])for(const minimum of [7,8]){
       assert.equal(f.elements.get(name+'ActionStrength').textContent,String(score));
       assert.equal(f.elements.get(name+'Candidate').textContent,score<minimum?'Not recommended':'Recommended');
       assert.equal(f.elements.get(name+'SelectBUY').disabled,false);
-      assert.equal(f.elements.get(name+'EntryValue').textContent,'Expected wins per 100 · 50 · Net edge +'+10*(score-5)+'.00¢ per contract');
+      assert.equal(f.elements.get(name+'EntryValue').textContent,'Expected wins per 100 · 50 · Net edge +'+10*(score-5)+'.00% of possible payouts');
+      if(score===6){
+        assert.equal(f.elements.get(name+'Recommended').textContent,'36¢');
+        assert.match(f.elements.get(name+'SignalMath').textContent,/[+]10[.]00% of possible payouts.*36¢.*2¢ opening [+] 2¢ exit/);
+      }
       assert.equal(f.elements.get((side==='YES'?'no':'yes')+'SelectBUY').disabled,true);
       assert.equal(f.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_ARM'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
     }
@@ -2600,7 +2654,7 @@ for(const side of ['YES','NO'])test('Manual '+side+' separates expected wins fro
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:ownedBookFixture(fixture,snapshot)});
     await f.click('checkTicket');
     assert.equal(f.elements.get(prefix+'ActionStrength').textContent,String(score));
-    assert.equal(f.elements.get(prefix+'EntryValue').textContent,'Expected wins per 100 · '+Number((100*yes).toFixed(2))+' · Net edge '+edge+'¢ per contract');
+    assert.equal(f.elements.get(prefix+'EntryValue').textContent,'Expected wins per 100 · '+Number((100*yes).toFixed(2))+' · Net edge '+edge+'% of possible payouts');
     assert.equal(f.elements.get(prefix+'SelectBUY').disabled,blocked);
     assert.equal(f.elements.get(prefix+'Maximum').textContent,blocked?'35¢':'36¢');
     assertPassivePanel(f);
@@ -3304,7 +3358,7 @@ for(const side of ['YES','NO'])test('account entry keeps a 52¢ '+side+' ask blo
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus:{limits:{minRating:1}}});
     await f.click('checkTicket');
     const prefix=side.toLowerCase();
-    assert.match(f.elements.get(prefix+'SignalMath').textContent,/-6\.00¢ per contract/);
+    assert.match(f.elements.get(prefix+'SignalMath').textContent,/-6\.00% of possible payouts/);
     assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
     assert.equal(f.elements.get('recommendationTitle').textContent,'WAIT');
     await f.click(prefix+'SelectBUY');
@@ -4816,8 +4870,8 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   bindCandidateBook(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});await f.click('checkTicket');
   assert.equal(f.elements.get('yesActionStrength').textContent,'6');assert.equal(f.elements.get('noActionStrength').textContent,'3');
-  assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00¢ per contract.*current ask.*assumed trading fees/);
-  assert.match(f.elements.get('noSignalMath').textContent,/-14\.00¢ per contract/);
+  assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00% of possible payouts.*current ask.*assumed trading fees/);
+  assert.match(f.elements.get('noSignalMath').textContent,/-14\.00% of possible payouts/);
   assert.match(f.elements.get('yesActionName').textContent,/entry EV heuristic/);assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('strengthLabel').textContent,/Accuracy confidence: not established/);
   assert.match(f.elements.get('forecastDetails').textContent,/Jev advisory strength 1\/10.*informational only/);
@@ -4960,8 +5014,8 @@ test('all settings views label both entry EV scores for their mode',async()=>{
     const f=await harness(surface);
     assert.match(f.html,/<label for="manualSessionRating">Manual EV warning level<\/label>/);
     assert.match(f.html,/<label for="autoSessionRating">Auto minimum entry EV score<\/label>/);
-    assert.match(f.html,/7 requires at least 20¢/);
-    assert.match(f.html,/10 requires a 50¢ edge, unreachable after fees with the 50% history cap/);
+    assert.match(f.html,/7 requires at least 20% of possible payouts/);
+    assert.match(f.html,/10 requires a net edge of 50% of possible payouts, unreachable after fees with the 50% history cap/);
     assert.match(f.html,/Jev strength is informational/);
   }
 });
@@ -5013,7 +5067,7 @@ test('P1 acknowledged explicit header Start supersedes an earlier Jev Stop for M
     assert.match(f.elements.get('workflowStatus').textContent,new RegExp(mode==='auto'?'Auto running':'Manual running'));
     assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');
     assert.equal(f.elements.get('yesActionStrength').textContent,'7');assert.equal(f.elements.get('noActionStrength').textContent,'3');
-    assert.match(f.elements.get('yesSignalMath').textContent,/\+20\.00¢ per contract.*Jev advisory strength 1\/10/);
+    assert.match(f.elements.get('yesSignalMath').textContent,/\+20\.00% of possible payouts.*Jev advisory strength 1\/10/);
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
     assert.equal(f.elements.get('yesSelectBUY').disabled,mode==='auto');
     assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);

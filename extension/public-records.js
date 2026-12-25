@@ -258,7 +258,7 @@ const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
   'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
   'native_pause_unconfirmed','prior_order_proof_refused','proof_expired','forecast_unavailable_or_changed',
-  'automatic_not_ready','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
+  'automatic_not_ready','ticket_unverified','coverage_unverified','spending_limit_reached','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
 const entryChecks=new Set(['eligible','below_threshold','fresh_quote_required','other_gate']);
 const entrySubmissionStages=new Set(['commit_requested','not_clicked','pending_receipt','partial_receipt','filled_receipt',
   'terminal_receipt','execution_uncertain']);
@@ -284,7 +284,7 @@ function sanitizeRolloverMarkers(value) {
     ?Object.fromEntries(keys.map(key=>[key,value[key]])):null;
 }
 
-const manualUiBlockers=new Set(['ticket_target_pending','ticket_contract_identity','ambiguous_ticket','current_market_not_verified',
+const manualUiBlockers=new Set(['ratings_only','ticket_unverified','coverage_unverified','provider_busy','private_identity_unverified','private_data_stale','ticket_target_pending','ticket_contract_identity','ambiguous_ticket','current_market_not_verified',
   'review_pending','awaiting_receipt','review_fields_unverified','review_mapping_unavailable','review_not_verified','review_changed','quote_changed',
   'proposal_changed','proposal_expired','review_expired','reviewed_edge_unverified','review_control_unavailable','native_entry_quote_unverified',
   'ticket_quantity_unverified','ticket_write_unverified','side_control_unavailable','selected_action_unverified',
