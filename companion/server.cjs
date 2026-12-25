@@ -9,7 +9,7 @@ const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitiz
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
-const {createBtcCycles,currentStats} = require('./btc-cycles.cjs');
+const {createBtcComparison,createBtcCycles,currentStats} = require('./btc-cycles.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
 const {sanitizeMatchedPayouts}=require('./forecast.cjs');
@@ -171,6 +171,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   }
   const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const cycles=createBtcCycles(logFile+'.btc-cycles.sqlite');
+  const comparison=createBtcComparison();
   const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader,
     onSettlement:result=>{if(!collectorStopped)cycles.settle(result,now());}}));
   const runningCosts=createRunningCostEstimator({now});
@@ -359,6 +360,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       const snapshotAt=now();
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, snapshotAt),
         btcCycleStats:cycles.snapshot(snapshotAt,collectorStopped),
+        btcComparison:comparison.snapshot(snapshotAt,collectorStopped?null:observerTransport.status().generation,lastCommandId),
         publicReaderDiagnostics,
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
@@ -534,7 +536,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if (record.type === 'user_reported_outcome' && !signals.has(record.reference)) {
           throw Error('signal required');
         }
-        const acquisition=record.observation?.acquisition;
+        const direct=record.observation;
+        const acquisition=direct?.acquisition;
         const olderCycle=acquisition&&acquisition.generation===latest?.acquisition?.generation
           &&acquisition.cycleId<latest.acquisition.cycleId;
         if (record.type === 'observation'&&!olderCycle
@@ -557,6 +560,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           return reply(507, {error:'log unavailable'});
         }
         if(!collectorStopped&&!olderCycle&&(record.type==='observation'||record.type==='spot')){
+          // Use only this accepted pair. Merged observations may retain an old side.
+          if(acquisition&&record.observation===latest&&req.url==='/records'){
+            comparison.observe(latest.conflicts.length?latest:direct,incoming.eventIndex,Date.parse(record.evidenceReceivedAt),lastCommandId);
+          }
           cycles.observe(latest,latestSpot,Date.parse(record.evidenceReceivedAt));
         }
         rememberResearchMark(record);

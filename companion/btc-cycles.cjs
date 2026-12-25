@@ -188,4 +188,116 @@ function createBtcCycles(file) {
   return {observe:guard(observe),advance:guard(advance),settle:guard(settle),snapshot:guard(snapshot),
     stop(){live = null;},close};
 }
-module.exports = {createBtcCycles, currentStats, forecastStats, summarize, curve};
+function correlation(samples) {
+  const count=samples.length;
+  if(count<3||samples.every(([x])=>x===samples[0][0])||samples.every(([,y])=>y===samples[0][1])){
+    return {count,correlation:null};
+  }
+  const xMean=samples.reduce((sum,[x])=>sum+x,0)/count;
+  const yMean=samples.reduce((sum,[,y])=>sum+y,0)/count;
+  let xx=0,yy=0,xy=0;
+  for(const [x,y] of samples){
+    xx+=(x-xMean)**2;
+    yy+=(y-yMean)**2;
+    xy+=(x-xMean)*(y-yMean);
+  }
+  const r=xy/Math.sqrt(xx*yy);
+  return {count,correlation:Number.isFinite(r)?Math.max(-1,Math.min(1,r)):null};
+}
+
+// Prices are sampled by local read time. Neither clock proves when the chart's
+// upstream index moved. Keep this separate from forecasts and cycle payouts.
+function createBtcComparison(){
+  const minutes=new Map(),horizonMinutes=1440;
+  let prior=null,latest=null,reason='missing',generation=null,cycle=0,command=null,lastMinute;
+  function trim(minute){
+    if(minutes.size&&minute<lastMinute){
+      minutes.clear();prior=null;latest=null;reason='stale';
+    }
+    lastMinute=minute;
+    for(const key of minutes.keys()){
+      if(key>minute-horizonMinutes)break;
+      minutes.delete(key);
+    }
+  }
+  function observe(event,index,now,commandId=0){
+    const a=event.acquisition,spot=event.spotContext;
+    const minute=Math.floor(now/60000);
+    trim(minute);
+    if(!minutes.has(minute))minutes.set(minute,{missing:0,ambiguous:0,stale:0,crossWindow:0});
+    const bucket=minutes.get(minute);
+    latest=null;
+    function exclude(key){
+      reason=key;
+      bucket[key]++;
+      if(key!=='stale')prior=null;
+    }
+    if(!a)return exclude('missing');
+    if(generation!==a.generation||command!==commandId){
+      generation=a.generation;command=commandId;cycle=0;prior=null;
+    }
+    if(a.cycleId<=cycle)return exclude('stale');
+    cycle=a.cycleId;
+    if(!index||index.status==='missing'||!spot||!event.terms||!event.roundKey||!event.exchangeContractId)return exclude('missing');
+    if(index.status!=='observed'||typeof index.usd!=='number'||index.usd<=0||index.usd>=1e9
+      ||Math.round(index.usd*100)/100!==index.usd||typeof spot.price!=='string'
+      ||!/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})(?:\.\d{2})?$/.test(spot.price)
+      ||event.conflicts.length||event.pairs.length!==2||!event.pairs[0].quoteEvidence?.eventId
+      ||event.pairs.some(p=>p.provenance!=='companion-public-book'
+        ||p.quoteEvidence?.instrumentId!==event.exchangeContractId||p.quoteEvidence?.eventId!==event.pairs[0].quoteEvidence?.eventId
+        ||p.quoteEvidence?.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
+        ||p.quoteEvidence?.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'
+        ||!Number.isFinite(p.bid)||!Number.isFinite(p.ask)))return exclude('ambiguous');
+    const start=Date.parse(event.window.start),end=Date.parse(event.window.end);
+    const read=Date.parse(a.eventReadAt),spotRead=Date.parse(a.spotReadAt);
+    const times=[read,spotRead,Date.parse(event.sourceHealth?.lastSourceUpdateAt),Date.parse(spot.lastSourceUpdateAt),
+      ...event.pairs.map(p=>Date.parse(p.observedAt))];
+    if(now>=end||times.some(t=>t<start||t>=end))return exclude('crossWindow');
+    if(a.status!=='paired'||Math.abs(read-spotRead)>2000||event.observedAt!==a.eventReadAt
+      ||event.sourceHealth?.lastReadAt!==a.eventReadAt||spot.observedAt!==a.spotReadAt||spot.lastReadAt!==a.spotReadAt
+      ||!sourceFresh(event.sourceHealth,read)||!sourceFresh(spot,spotRead)
+      ||!times.every(t=>now>=t&&now-t<FRESH)||prior&&(read<=prior.read||spotRead<=prior.spotRead))return exclude('stale');
+    const key=JSON.stringify([generation,command,event.roundKey,event.exchangeContractId,event.pairs[0].quoteEvidence.eventId,event.terms.condition]);
+    const continuous=prior?.key===key&&read-prior.read<FRESH;
+    const changed=continuous?(prior.usd===index.usd?prior.changed:read):null;
+    prior={key,read,spotRead,usd:index.usd,changed};
+    if(changed===null||now-changed>=FRESH)return exclude('stale');
+    const sample={eventUsd:index.usd,spotUsd:cents(spot.price)/100,eventObservedAt:a.eventReadAt,spotObservedAt:a.spotReadAt};
+    latest={sample,until:Math.min(end,Math.min(changed,...times)+FRESH)};
+    const slot=Math.floor(read/60000),offset=slot*60000;
+    // Ignore late arrivals and never carry a value through a gap.
+    if(read-offset<FRESH&&spotRead>=offset&&spotRead-offset<FRESH&&slot===minute&&!bucket.sample){
+      bucket.sample=sample;
+      bucket.key=key;
+    }
+  }
+  function snapshot(now,activeGeneration,commandId=0){
+    trim(Math.floor(now/60000));
+    const excluded={missing:0,ambiguous:0,stale:0,crossWindow:0};
+    const returns=new Map();
+    for(const [minute,bucket] of minutes){
+      for(const key of Object.keys(excluded))excluded[key]+=bucket[key];
+      const before=minutes.get(minute-1);
+      if(!bucket.sample||bucket.key!==before?.key)continue;
+      returns.set(minute,{key:bucket.key,event:bucket.sample.eventUsd/before.sample.eventUsd-1,
+        spot:bucket.sample.spotUsd/before.sample.spotUsd-1});
+    }
+    const lags=[0,1,3,5].map(minutes=>{
+      const event=[],spot=[];
+      for(const [time,current] of returns){
+        const earlier=returns.get(time-minutes);
+        if(earlier?.key!==current.key)continue;
+        event.push([earlier.event,current.spot]);
+        spot.push([earlier.spot,current.event]);
+      }
+      return {minutes,eventLeads:correlation(event),spotLeads:correlation(spot)};
+    });
+    const inactive=!activeGeneration||generation!==activeGeneration||command!==commandId;
+    const live=!inactive&&latest&&now>=Math.max(prior.read,prior.spotRead)&&now<latest.until;
+    return {status:live?'observing':'pending',reason:live?null:inactive?'inactive':latest?'stale':reason,
+      asOf:new Date(now).toISOString(),returnMinutes:1,horizonMinutes,latest:live?latest.sample:null,lags,excluded};
+  }
+  return {observe,snapshot};
+}
+
+module.exports = {createBtcComparison, createBtcCycles, currentStats, forecastStats, summarize, curve};

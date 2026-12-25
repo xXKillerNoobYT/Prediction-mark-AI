@@ -1639,7 +1639,11 @@ async function saveObservation(message, sender) {
     if(message.pairedSpot){
       // The embedded spot and event must reach the companion in one commit.
       // A separate spot write temporarily invalidates the preceding pair.
-      queueRecord({type:'observation',at:direct.observedAt,observation:direct});
+      const index=message.eventIndex;
+      const eventIndex=index?.status==='observed'&&Number.isFinite(index.usd)&&index.usd>0&&index.usd<1e9
+        &&Math.round(index.usd*100)/100===index.usd?{status:'observed',usd:index.usd}
+        :{status:!index||index.status==='missing'?'missing':'ambiguous'};
+      queueRecord({type:'observation',at:direct.observedAt,observation:direct,eventIndex});
       return {status:'received'};
     }
     const observationSaved = await writeRecord({
@@ -2164,7 +2168,7 @@ async function collectPairedTask(request,epoch){
     diagnostics.status=captured.status;
     if(captured.status==='paired'){
       const saved=await saveObservation({observation:captured.observation,pairedSpot:captured.spot,collectorCommandId:state.collectorCommandId,epoch,captureOwner:request.captureOwner,
-        expiresAt,
+        expiresAt,eventIndex:results[0].eventIndex,
         navigationVersion:results[0].tabNavigationVersion,spotTabId:state.spotTabId,spotNavigationVersion:results[1].tabNavigationVersion},{tab:{id:state.eventTabId}});
       if(saved.status!=='finding_current_market')return finish(saved);
       diagnostics.status=saved.status;

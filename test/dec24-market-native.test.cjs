@@ -90,7 +90,36 @@ test('split market pairs four independent public prices in Edge without granting
       document.querySelector('time').textContent='4:59';
     });
     await check();
+    assert.deepEqual((await read()).eventIndex,{status:'missing'});
+    const chart=async markup=>{
+      await page.evaluate(html=>{
+        document.querySelectorAll('main .sample').forEach(node=>node.remove());
+        document.querySelector('main header').insertAdjacentHTML('afterend',html);
+      },markup);
+      return read();
+    };
+    const current='<div class="sample"><span>Current price</span> <span>$49,100.23</span></div>';
+    for(const label of ['Current price','Current BTC price','Current BRTI price']){
+      const result=await chart(current.replace('Current price',label));
+      assert.deepEqual(result.eventIndex,{status:'observed',usd:49100.23});
+      assert.equal(result.observation.selectedSide,null);
+      assert.equal('eventIndex' in result.observation,false);
+    }
+    for(const [markup,status] of [
+      [current+current,'ambiguous'],[current.replace('49,100','49,10'),'ambiguous'],
+      [current.replace('Current price','Up · 94¢'),'missing'],[current.replace('Current price','Dotted line'),'missing'],
+      [current.replace('<div','<div hidden'),'missing'],[current.replace('<div','<div style="opacity:0"'),'missing'],
+      [current.replace(' <span>$',' <span style="visibility:hidden">$'),'ambiguous'],
+      [current.replace('$49,100.23','94¢'),'ambiguous'],[current+'<div class="sample">Unrelated</div>','ambiguous'],
+      [current.replace('<div','<div role="button"'),'missing']
+    ]){
+      const result=await chart(markup);
+      assert.deepEqual(result.eventIndex,{status},markup);
+      assert.equal(result.observation.pairs.length,2);
+    }
+    await chart(current);
     await page.evaluate(()=>document.querySelector('main h2 button').setAttribute('aria-label','Wrong contract'));
+    assert.equal((await read()).eventIndex,undefined);
     assert.equal((await read()).observation,undefined);
     assert.equal(await page.evaluate(()=>window.interactions),0);
   }finally{await browser.close();}

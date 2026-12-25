@@ -201,6 +201,33 @@ function splitSummary(nodes,heading,title,terms){
     &&cards.length===1&&cards[0][2]==='above'&&Market.normalizeThreshold(cards[0][1])===terms.threshold;
 }
 
+// Only the explicitly labelled public chart row can supply this measurement.
+// Neither a standalone dollar amount nor the chart's target line identifies it.
+function displayedIndex(heading,terms){
+  const missing={status:'missing'},ambiguous={status:'ambiguous'};
+  const main=heading.closest('main');
+  if(!main)return missing;
+  const shown=node=>node&&visible(node)&&!node.closest('form, button, [role="button"], [role="tooltip"], [hidden], [inert], [aria-hidden="true"]')
+    &&node.checkVisibility?.({visibilityProperty:true,opacityProperty:true});
+  const labels=[...main.querySelectorAll('span,div,p,dt,strong')].filter(node=>!node.children.length
+    &&/^Current (?:(?:BTC|BRTI) )?price:?$/.test(text(node))&&shown(node));
+  if(!labels.length)return missing;
+  if(labels.length!==1)return ambiguous;
+  const label=labels[0],row=label.parentElement,amount=label.nextElementSibling;
+  const target=row.nextElementSibling,source=target?.nextElementSibling;
+  if(!shown(row)||!shown(amount)||!shown(target)||!shown(source)
+    ||!(heading.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING)
+    ||row.children.length!==2||amount.children.length||row.querySelector('input,button,a,select')
+    ||text(row).replace(/\s/g,'')!==(text(label)+text(amount)).replace(/\s/g,'')
+    ||!/^Source:\s*BRTI$/.test(text(source)))return ambiguous;
+  const strike=/^Target price:?\s*\$([\d,.]+)$/.exec(text(target));
+  if(!strike||Market.normalizeThreshold(strike[1])!==terms.threshold)return ambiguous;
+  const value=text(amount);
+  if(!/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})\.\d{2}$/.test(value)
+    ||[row,label,amount].some(node=>node.hasAttribute('aria-label')||node.hasAttribute('aria-labelledby')))return ambiguous;
+  return {status:'observed',usd:Number(value.slice(1).replaceAll(',',''))};
+}
+
 // Cold tab probes have no network response. Check the Eastern closing date
 // including midnight. Warm observations still require exact published metadata.
 function closingSlug(window){
@@ -367,7 +394,12 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
         if(alternate&&!feed.pairs.every(pair=>Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)))return guard('book_unverified','quote_missing');
         const candidate=alternate?sanitizeBook(identityObservation,feed,null):captureVerifiedBook(identityObservation,feed,readAt);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['companion-public-book','page-public-feed'].includes(pair.provenance))){
-          return {window,identityObservation,observation:candidate,usableQuote:true,diagnostics:{...diagnostics,phase:'event',titleCheck:split?'split_heading':alternate?'tab_title':'heading',
+          let eventIndex=null;
+          if(split){
+            try{eventIndex=displayedIndex(splitTitles[0],terms);}
+            catch{eventIndex={status:'ambiguous'};}
+          }
+          return {window,identityObservation,observation:candidate,usableQuote:true,eventIndex,diagnostics:{...diagnostics,phase:'event',titleCheck:split?'split_heading':alternate?'tab_title':'heading',
             observedSideCount:candidate.selectedSide?1:0,pairedQuoteCount:2,currentControlCount:buttons.length,selectedSide:candidate.selectedSide,
             publicFeedStatus:'verified',publicFeedReason:null}};
         }
@@ -547,7 +579,7 @@ async function tick(request=null) {
       phase:location.pathname==='/prediction-markets'?'hub':'title_guard'}}:await read(inspect(state.collectorRecovery,false,request));
     const capture=(kind,value)=>{current();return {status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
       documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
-      ...(kind==='event'?{observation:value}:{spot:value})};};
+      ...(kind==='event'?{observation:value,...(value&&info?.eventIndex?{eventIndex:info.eventIndex}:{})}:{spot:value})};};
     if(collectorRoute()!==inspectedRoute)return capture(location.pathname==='/crypto/BTC'?'spot':'event',null);
     if (location.pathname === '/crypto/BTC'){
       if(await read(chrome.runtime.sendMessage({type:'checkTab'}))!==true)return {status:'inactive'};

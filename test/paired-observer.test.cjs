@@ -39,7 +39,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
@@ -61,7 +61,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
       if(reply)return reply(id,message);
       const kind=tabMap.get(id)?.url?.includes('/events/')?'event':'spot',sourceUrl=tabMap.get(id)?.url?.split('?')[0],at=new Date(time).toISOString();
       return {...capture(kind,time-now),sourceUrl,generation:message.generation,cycleId:message.cycleId,
-        ...(kind==='event'?{observation:{...observation,sourceUrl,observedAt:at,sourceHealth:{lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}}}
+        ...(kind==='event'?{eventIndex,observation:{...observation,sourceUrl,observedAt:at,sourceHealth:{lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}}}
           :{spot:{price:'$64,123.45',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}})};}},
     runtime:{id:'owned',getURL:path=>'chrome-extension://owned/'+path,onMessage:{addListener(fn){listener=fn;}}},
     alarms:{create(name,settings){alarms.push({name,settings});},onAlarm:{addListener(fn){this.fire=fn;}}}};
@@ -91,6 +91,21 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
     private(message){return new Promise(resolve=>listener({type:'privateTicket',...message},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     setNow(value){time=value;},panel(){return new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));}};
 }
+
+test('only the paired record transports the allowlisted displayed price outside market evidence',async()=>{
+  for(const [eventIndex,expected] of [
+    [{status:'observed',usd:49100.23,other:'discard'},{status:'observed',usd:49100.23}],
+    [{status:'observed',usd:'private'},{status:'ambiguous'}],
+    [{status:'missing',usd:50000},{status:'missing'}],
+  ]){
+    const f=worker({eventIndex});
+    f.tick();await f.flush();
+    assert.deepEqual(f.writes[0].eventIndex,expected);
+    assert.equal(f.writes[0].observation.acquisition.status,'paired');
+    assert.equal('eventIndex' in f.writes[0].observation,false);
+    assert.equal('eventIndex' in f.state.observation,false);
+  }
+});
 
 test('a reconnect reuses only the current worker RAM tag and pauses its existing Auto intent',async()=>{
   let state='armed',recoveryPending=false,pauses=0,disarms=0;
