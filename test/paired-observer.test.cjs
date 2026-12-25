@@ -113,7 +113,7 @@ test('only the paired record transports the allowlisted displayed price outside 
 async function reconnectWorker(fault='ready'){
   const Startup=require('../extension/companion-startup.js');
   const session={observerInitialized:true},checks=[],timers=new Set(),actions=[];
-  const automatic={status:()=>({state:'disarmed'}),arm(){actions.push('arm');},tick(){actions.push('tick');}};
+  const automatic={status:()=>({state:'disarmed'}),arm(){actions.push('arm');},tick(){actions.push('tick');},disarm(){}};
   const f=worker({automatic,onFetch(url,options){
     if(options?.method==='POST'&&!['/records','/public-book'].includes(new URL(url).pathname))actions.push(url);
   },startup(chrome,clock){
@@ -209,6 +209,39 @@ for(const failure of ['PORT_OWNER_UNVERIFIED','HOST_RESPONSE_UNVERIFIED','stoppe
     assert.equal(f.state.companionStartup.code,failure.includes('_')?failure:'STARTUP_TIMEOUT');f.passive();
   });
 }
+
+test('DEC25 reconnect: silence alone cannot reverify a stopped, changed, pending or unused command',async()=>{
+  for(const reason of ['stop','changed','pending','never collected','during read']){
+    const f=await reconnectWorker();
+    if(reason!=='never collected')await f.pair(f.old,'before');
+    const change=()=>{
+      f.state.enabled=reason==='changed';f.state.collectorCommandId++;
+      f.chrome.storage.onChanged.fire({enabled:{newValue:f.state.enabled},collectorCommandId:{newValue:6}},'local');
+    };
+    if(reason==='stop'||reason==='changed')change();
+    if(reason==='pending')f.state.collectorActivationPending=5;
+    if(reason==='during read'){
+      const read=f.chrome.storage.local.get;
+      f.chrome.storage.local.get=async keys=>{
+        const value=await read(keys);
+        if(value.collectorCommandId===5&&Array.isArray(keys)&&keys.includes('collectorActivationPending'))change();
+        return value;
+      };
+    }
+    for(let i=0;i<4;i++)await f.alarm(35000);
+    assert.equal(f.checks.length,1,reason);assert.equal(f.sockets.length,1,reason);f.passive();
+  }
+});
+
+test('DEC25 reconnect: a deliberate launcher retry can replace a never-used stalled connection once',async()=>{
+  const f=await reconnectWorker();
+  await f.alarm(35000);assert.equal(f.sockets.length,1);
+  const status=await f.private({type:'COMPANION_ENSURE',retry:true});await f.flush();
+  assert.equal(status.state,'ready_preserved');
+  assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
+  await f.pair(f.sockets.at(-1),'verified');f.old.onclose();await f.flush();
+  assert.equal(f.checks.length,2);f.passive();
+});
 
 test('DEC25 reconnect: a closing handle is retired and reverified before its delayed close event',async()=>{
   const f=await reconnectWorker();

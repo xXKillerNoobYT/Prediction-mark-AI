@@ -42,7 +42,7 @@ let collectorNeedsActivation=false;
 const companionStartup=globalThis.CompanionStartup?.create({chrome,onChange:()=>publishCompanionStartup(),onReady:value=>{
   if(value.state==='ready_started')collectorNeedsActivation=true;
   void confirmColdStop().catch(()=>{});
-  connectObserver();
+  connectObserver(true);
 },onUnavailable:()=>{void ensureCompanion({refresh:true});}});
 function publishCompanionStartup(){if(companionStartup)void chrome.storage.local.set({companionStartup:companionStartup.status()}).catch(()=>{});}
 async function ensureCompanion(options={}){if(!companionStartup)return null;const task=companionStartup.ensure(options);publishCompanionStartup();const value=await task;publishCompanionStartup();return value;}
@@ -2342,26 +2342,36 @@ async function collectPairedTask(request,epoch){
     if(captureAlive(request.captureOwner))void chrome.storage.local.set({acquisitionDiagnostics:diagnostics}).catch(()=>{});
   }
 }
+function socketStalled(watch){
+  return watch&&(watch.socket.readyState>=2||Date.now()-watch.lastCollect>=15000);
+}
+function discardStalledSocket(watch){
+  watch.retire();
+  try{watch.socket.close();}catch{}
+}
 async function checkObserverConnection(){
   // The companion issues collect requests every second even while Jev is idle.
   // A browser can retain a dead OPEN or CONNECTING handle without firing close.
   const watch=observerWatch;
-  if(watch&&(watch.socket.readyState>=2||Date.now()-watch.lastCollect>=15000)){
-    watch.retire();
-    try{watch.socket.close();}catch{}
-    return;
-  }
-  if(companionReady()){connectObserver();return;}
+  if(!socketStalled(watch)&&companionReady()){connectObserver();return;}
   if(observerBoot&&!await observerBoot)return;
   const version=collectorBindingVersion,epoch=connectionEpoch;
   const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorActivationPending']);
-  const stillCurrent=()=>version===collectorBindingVersion&&epoch===connectionEpoch&&!observerSocket;
-  if(!stillCurrent())return;
+  if(version!==collectorBindingVersion||epoch!==connectionEpoch||watch!==observerWatch)return;
   const observerCommand=state.enabled===true&&state.collectorActivationPending==null?state.collectorCommandId:null;
-  await ensureCompanion({observerCommand,stillCurrent});
+  if(watch){
+    if(!socketStalled(watch)||!companionStartup?.canRecover?.(observerCommand))return;
+    discardStalledSocket(watch);
+  }
+  const currentEpoch=connectionEpoch;
+  const stillCurrent=()=>version===collectorBindingVersion&&currentEpoch===connectionEpoch&&!observerSocket;
+  await ensureCompanion({refresh:!!watch,observerCommand,stillCurrent});
 }
-function connectObserver(){
+function connectObserver(verifiedNow=false){
   if(!companionReady()){void ensureCompanion();return;}
+  // A fresh explicit verification can replace a stale socket even before
+  // the first collection. It never needs a second native readiness request.
+  if(observerWatch?.socket.readyState>=2||verifiedNow&&socketStalled(observerWatch))discardStalledSocket(observerWatch);
   if(typeof WebSocket==='undefined'||!observerInstanceId||observerSocket)return;
   const socket=new WebSocket('ws://127.0.0.1:8765/observer',['pmai-observer-v1','instance-'+observerInstanceId]);observerSocket=socket;
   const epoch=++connectionEpoch;connectionGeneration=null;lastSocketCycle=-1;
@@ -2402,7 +2412,7 @@ function connectObserver(){
         &&(autoSession?.status().state==='armed'||autoSession?.status().recoveryPending))void autoSession.tick();
     });
   };
-  socket.onclose=watch.retire=()=>{
+  watch.retire=()=>{
     if(epoch!==connectionEpoch)return;
     connectionEpoch++;observerSocket=null;observerWatch=null;connectionGeneration=null;
     if(pairOwner)releaseCapture(pairOwner);
@@ -2410,8 +2420,9 @@ function connectObserver(){
       if(observerRunCanRecover)autoSession.pauseRecovery();else autoSession.disarm('observer_disconnected');
     }
     void chrome.storage.local.set({collectorReadyCommandId:null,jevRunning:false,observerConnection:{status:'disconnected',at:new Date().toISOString()}}).catch(()=>{});
-    void ensureCompanion({refresh:true});
+    return true;
   };
+  socket.onclose=()=>{if(watch.retire())void ensureCompanion({refresh:true});};
   socket.onerror=()=>socket.close();
 }
 // Change the build label with each reviewed local package. A verified marker

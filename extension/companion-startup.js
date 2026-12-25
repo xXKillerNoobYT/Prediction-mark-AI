@@ -64,8 +64,8 @@
       }
       if(keys.some(k=>!allowed.includes(k))||value?.v!==1||value.requestId!==pending.id||now()>=pending.deadline
         ||!['starting','blocked',...READY].includes(value.state)||!CODES.has(value.code)
-        ||value.state==='starting'&&value.code!=='STARTUP_BUSY'||value.state==='blocked'&&value.code==='COMPANION_READY'
-        ||value.code==='HOST_REQUEST_EXPIRED'&&keys.length!==4
+        ||!ready&&keys.length!==4||value.state==='starting'&&value.code!=='STARTUP_BUSY'
+        ||value.state==='blocked'&&['COMPANION_READY','STARTUP_BUSY'].includes(value.code)
         ||ready&&(value.code!=='COMPANION_READY'||!uuid(value.instanceId)||!/^[a-f0-9]{64}$/.test(value.sourceHash||''))){
         const item=pending;pending=null;clearTimer(item.timer);item.reject(failure('HOST_RESPONSE_UNVERIFIED'));return;
       }
@@ -112,7 +112,8 @@
         const gap=record?.reconnect;
         // Worker suspension can interrupt the reservation, the request or a
         // transient retry. The normal boot probe has no active command proof.
-        const resuming=!retry&&gap?.step>0&&(record.state==='starting'||record.state==='blocked'&&TRANSIENT.has(record.code));
+        const watchdog=refresh&&command(observerCommand);
+        const resuming=!retry&&gap&&(record.state==='starting'||record.state==='blocked'&&TRANSIENT.has(record.code));
         if(resuming&&(gap.command!==observerCommand||!stillCurrent()))return publish('blocked',record.code,true);
         const recover=gap&&gap.command===observerCommand&&record.state==='blocked'&&RECOVERABLE.has(record.code)
           &&at-record.openedAt>=RECONNECT_DELAYS[gap.step]&&stillCurrent();
@@ -141,8 +142,11 @@
           }
           record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();publish('starting',record.code);
           // A Stop or a new command may have won while reserving the attempt.
-          if((recover||resuming)&&!stillCurrent()){
-            record=stored;await persist();return publish('blocked',record.code,true);
+          if((watchdog||recover||resuming)&&!stillCurrent()){
+            // The automatic request expired before dispatch. Preserve a prior
+            // refusal, and never convert a retired socket into a ready signal.
+            record=stored?.state==='blocked'?stored:{...record,state:'blocked',code:'HOST_REQUEST_EXPIRED'};
+            await persist();return publish('blocked',record.code,true);
           }
           const deadline=Math.min(record.deadlineAt,now()+REQUEST_MS);
           let reply,recheckExpiry=false;
@@ -192,7 +196,8 @@
       task.finally(()=>{if(inFlight===active)inFlight=null;});return task;
     }
     function dispose(){closed=true;if(pending){const item=pending;pending=null;clearTimer(item.timer);item.reject(failure('HOST_DISCONNECTED'));}detach();}
-    return {ensure,status,dispose,collected};
+    const canRecover=id=>command(id)&&record?.reconnect?.command===id;
+    return {ensure,status,dispose,collected,canRecover};
   }
   const api={create,HOST,KEY,BUDGET_MS,REQUEST_MS,MAX_ATTEMPTS};
   if(typeof module!=='undefined'&&module.exports)module.exports=api;root.CompanionStartup=api;

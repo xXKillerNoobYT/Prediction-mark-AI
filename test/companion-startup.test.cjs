@@ -209,6 +209,29 @@ test('DEC25 reconnect handles an exact deadline expiry before the timeout callba
   }
 });
 
+test('DEC25 reconnect refuses malformed native failures without spending another budget',async t=>{
+  for(const code of ['HOST_DISCONNECTED','STARTUP_TIMEOUT','STARTUP_BUDGET_EXHAUSTED','STARTUP_BUSY']){
+    const f=fixture((m,p)=>p.onMessage.emit(f.sent.length===1?reply(m):
+      {v:1,requestId:m.requestId,state:'blocked',code,...(code==='STARTUP_BUSY'?{}:{instanceId:ID})}));
+    t.after(()=>f.client.dispose());
+    await f.client.ensure();f.client.collected(7);f.advance(60000);
+    assert.equal((await f.client.ensure({refresh:true})).code,'HOST_RESPONSE_UNVERIFIED',code);
+    f.advance(300000);await f.client.ensure({observerCommand:7});
+    assert.equal(f.sent.length,2,code);
+  }
+});
+
+test('DEC25 reconnect rechecks Stop after reserving the silent socket verification',async()=>{
+  const f=fixture((m,p)=>p.onMessage.emit(reply(m)));
+  await f.client.ensure();f.client.collected(7);f.advance(35000);
+  let enabled=true;
+  const session=f.chrome.storage.session,save=session.set;
+  session.set=async value=>{await save(value);enabled=false;};
+  assert.equal((await f.client.ensure({refresh:true,observerCommand:7,stillCurrent:()=>enabled})).state,'blocked');
+  f.advance(60000);await f.client.ensure();
+  assert.equal(f.sent.length,1);
+});
+
 test('a second native expiry stays blocked across worker wakes',async t=>{
   const f=fixture((m,p)=>p.onMessage.emit(expired(m)));
   t.after(()=>f.client.dispose());
