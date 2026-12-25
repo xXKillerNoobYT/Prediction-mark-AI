@@ -2,6 +2,7 @@
 if (typeof importScripts === 'function') importScripts('market.js','public-records.js','public-settlement-proof.js','capture-background.js','settings.js','acquisition.js','estimate.js','order-sizing.js','own-orders.js','own-order-receipt.js','own-execution.js','predict-history.js','auto-policy.js','proposals.js','auto-session.js','workflow-session.js','companion-startup.js');
 // storage.session survives worker suspension, but ends with the extension lifetime.
 // local storage holds tab hints and evidence, never permission to restart on reload.
+let updateEpoch=0;
 let coldStopCommand=null,observerStartTask=null,observerStartEpoch=0;
 async function initializeObserver(){
   const session=chrome.storage.session;
@@ -33,6 +34,7 @@ async function confirmColdStop(){
   if((await workflowPost('/collector',{active:false,commandId}))?.status==='stopped')coldStopCommand=null;
 }
 function cancelObserverStart(){
+  updateEpoch++;
   observerStartEpoch++;
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
 }
@@ -49,7 +51,8 @@ chrome.runtime.onStartup?.addListener(()=>{
   if(!chrome.storage.session)observerBoot=bootObserver();
   void ensureCompanion();
 });
-chrome.runtime.onInstalled?.addListener(()=>{
+chrome.runtime.onInstalled?.addListener(details=>{
+  void resumeUpdatedObserver(details).catch(()=>{});
   if(!chrome.storage.session)observerBoot=bootObserver();
   void chrome.storage.local.get(['intervalSeconds','liveSyncEnabled','strengthThreshold']).then(current=>{
     const patch=ObserverSettings.missing(current);if(Object.keys(patch).length)return chrome.storage.local.set(patch);
@@ -171,6 +174,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
   }}});
 function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
+  updateEpoch++;
   refusedManualSetup=null;
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   const heldRun=manualContinuationRun||autoContinuationRun||autoSession?.ownedRolloverHold?.()?.runId;
@@ -456,6 +460,7 @@ function observerWorkflowStatus(){
   return pendingSetupStatus(status)??(refusedManualSetup&&canShowRefusal(status)?refusedManualSetup.summary:status);
 }
 function startPanelWorkflow(message){
+  updateEpoch++;
   const initial=workflow.status();
   if(!['manual','auto'].includes(message.mode)||!Number.isInteger(message.cycleLimit)||message.cycleLimit<0||message.cycleLimit>20
     ||!AutoSession.validLimits(message.limits))return Promise.resolve({...initial,reason:'invalid_workflow_limits'});
@@ -2276,9 +2281,89 @@ function connectObserver(){
   };
   socket.onerror=()=>socket.close();
 }
+// Change the build label with each reviewed local package. A verified marker
+// must name this exact worker as its predecessor. An ordinary wake has no grant.
+const observerWorkerBuild='pmai-20261225-1';
+let updateChecking=false;
+function cycleLabel(o,at){
+  const start=Date.parse(o?.window?.start),end=Date.parse(o?.window?.end);
+  if(!Number.isFinite(start)||start%900000!==0||end!==start+900000||start>at||at>=end+60000
+    ||!o?.terms||o.conflicts?.length||!o.roundKey||!o.exchangeContractId||!Market.publicEventUrl(o.sourceUrl)
+    ||Market.roundKey(o.window,o.threshold,o.sourceUrl)!==o.roundKey)return null;
+  const day=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'long',day:'numeric',year:'numeric'}).format(start);
+  const parsed=Market.windowUtc(day,o.title);
+  return parsed?.start===o.window.start&&parsed.end===o.window.end
+    ?{day,title:o.title,start:o.window.start,end:o.window.end,roundKey:o.roundKey,instrument:o.exchangeContractId}:null;
+}
+function updateIdle(){
+  const w=workflow?.status();
+  return !!w&&['stopped','completed','paused'].includes(w.state)&&!w.stopPending&&!w.recoveryPending
+    &&!pendingWorkflowStart&&!observerStartTask&&!automaticArmPending&&!workingBudgetSavePending
+    &&automaticStatus().state==='disarmed'&&!entryEvidenceRun&&!manualContinuationRun&&!autoContinuationRun
+    &&![...privateRequests].some(r=>financialCommand(r.event));
+}
+async function reloadReceipt(){
+  const response=await fetch('http://127.0.0.1:8765/extension-update',
+    {cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+  if(!response.ok)return null;
+  const r=(await response.json())?.update;
+  return r&&typeof r.nonce==='string'&&r.nonce.length===36&&r.instanceId&&Date.parse(r.verifiedAt)<=Date.now()
+    &&Date.now()<Date.parse(r.expiresAt)&&Date.parse(r.expiresAt)-Date.parse(r.verifiedAt)===3600000?r:null;
+}
+async function checkCycleUpdate(){
+  const at=Date.now(),epoch=updateEpoch,mutation=lastTicketMutation;
+  if(updateChecking||!chrome.runtime.reload||!chrome.storage.session||at%900000>=60000||!updateIdle())return;
+  updateChecking=true;
+  const valid=()=>epoch===updateEpoch&&mutation===lastTicketMutation&&at<=Date.now()
+    &&Date.now()-at<5000&&Date.now()%900000<60000&&updateIdle();
+  try{
+    const r=await reloadReceipt();
+    if(!r||r.fromBuild!==observerWorkerBuild||r.toBuild===observerWorkerBuild||!valid())return;
+    const keys=['enabled','collectorCommandId','eventTabId','spotTabId','observation','cycleReloadNonce'];
+    const state=await chrome.storage.local.get(keys);
+    if(state.cycleReloadNonce===r.nonce||!valid())return;
+    const cycle=state.enabled===true?cycleLabel(state.observation,at):null;
+    if(typeof state.enabled!=='boolean'||state.enabled&&(!cycle||!Number.isSafeInteger(state.collectorCommandId)
+      ||!Number.isInteger(state.eventTabId)||!Number.isInteger(state.spotTabId)||state.eventTabId===state.spotTabId))return;
+    const confirm=await reloadReceipt();
+    if(!valid()||confirm?.nonce!==r.nonce||confirm.fromBuild!==r.fromBuild||confirm.instanceId!==r.instanceId||confirm.toBuild!==r.toBuild)return;
+    // Persist one-shot public observation intent only. Never restore Jev or an order from storage.
+    const handoff=cycle?{at,cycle,nonce:r.nonce,instanceId:r.instanceId,toBuild:r.toBuild,
+      eventTabId:state.eventTabId,spotTabId:state.spotTabId,commandId:state.collectorCommandId}:null;
+    await chrome.storage.local.set({cycleReloadNonce:r.nonce,cycleReloadHandoff:handoff});
+    const fresh=await chrome.storage.local.get(keys);
+    if(!valid()||fresh.cycleReloadNonce!==r.nonce||keys.slice(0,4).some(k=>fresh[k]!==state[k])
+      ||cycle&&JSON.stringify(cycleLabel(fresh.observation,at))!==JSON.stringify(cycle)){
+      await chrome.storage.local.set({cycleReloadHandoff:null});return;
+    }
+    chrome.runtime.reload();
+  }finally{updateChecking=false;}
+}
+async function resumeUpdatedObserver(details){
+  const epoch=updateEpoch;
+  if(details?.reason!=='update'||!observerBoot||!await observerBoot)return;
+  const state=await chrome.storage.local.get(['cycleReloadHandoff','cycleReloadNonce','enabled','eventTabId','spotTabId','observation','collectorCommandId']);
+  const h=state.cycleReloadHandoff;
+  if(!h)return;
+  await chrome.storage.local.set({cycleReloadHandoff:null});
+  const valid=()=>epoch===updateEpoch&&Date.now()>=h.at&&Date.now()-h.at<90000;
+  if(!valid()||!h.cycle||state.enabled!==false||state.cycleReloadNonce!==h.nonce||h.toBuild!==observerWorkerBuild
+    ||h.eventTabId!==state.eventTabId||h.spotTabId!==state.spotTabId||!(h.commandId<state.collectorCommandId)
+    ||JSON.stringify(cycleLabel(state.observation,h.at))!==JSON.stringify(h.cycle))return;
+  const r=await reloadReceipt();
+  if(!valid()||!updateIdle()||r?.nonce!==h.nonce||r.instanceId!==h.instanceId||r.toBuild!==observerWorkerBuild)return;
+  const [event,spot]=await Promise.all([collectorTab(h.eventTabId),collectorTab(h.spotTabId)]);
+  if(!valid()||!updateIdle()||event?.pendingUrl||spot?.pendingUrl||!roleUrl('spot',spot?.url)
+    ||!Market.publicEventUrl(event?.url)||event.url.split('?')[0]!==state.observation.sourceUrl
+    ||![h.cycle.title,h.cycle.title+' | Robinhood'].includes(event.title))return;
+  // Public startup requires a new pair with current terms. Saved prices never satisfy it.
+  await startObserver(valid);
+}
+
 chrome.alarms?.onAlarm?.addListener(alarm=>{
   if(alarm.name==='predict-history-due'){void checkPredictHistory(true).catch(()=>{});return;}
   if(alarm.name!=='observer-reconnect')return;
+  void checkCycleUpdate().catch(()=>{});
   connectObserver();void workflow?.refresh();
   if(!activityRead)void checkPredictHistory(true).then(maybeReadAccountHistory).catch(()=>{});
 });
@@ -3212,6 +3297,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
     &&Object.keys(message).length===1){
     if(message.type==='OBSERVER_CANCEL_START'){cancelObserverStart();reply({status:'received'});return false;}
     if(message.type==='OBSERVER_START'){
+      updateEpoch++;
       startObserver().then(value=>reply(value.status==='started'?{status:'started'}:value),
         ()=>reply({status:'observations_not_ready',reason:'observations_unavailable'}));
       return true;

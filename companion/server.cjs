@@ -121,6 +121,35 @@ function remember(set, value) {
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
+// Installer-only evidence. Never expose paths, account state or arbitrary file contents.
+function readyExtensionUpdate(folder,root,extensionId,instanceId,at){
+  if(!folder)return null;
+  try{
+    const file=path.join(folder,'verified-extension-update.json');
+    const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!stat?.isFile()||stat.nlink!==1||stat.size>2048)return null;
+    const r=JSON.parse(fs.readFileSync(file,'utf8'));
+    const from=Date.parse(r.verifiedAt),to=Date.parse(r.expiresAt);
+    const validBuild=v=>typeof v==='string'&&/^pmai-\d{8}-[1-9]\d{0,5}$/.test(v);
+    if(r.version!==1||r.sourceHash!==BOOTSTRAP_SOURCE_HASH||r.instanceId!==instanceId||r.extensionId!==extensionId
+      ||!validBuild(r.fromBuild)||!validBuild(r.toBuild)||r.fromBuild===r.toBuild
+      ||typeof r.nonce!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.nonce)
+      ||!(from<=at&&at<to&&to-from===3600000)||new Date(from).toISOString()!==r.verifiedAt||new Date(to).toISOString()!==r.expiresAt)return null;
+    const dir=path.join(root,'extension'),files=[];
+    for(const item of fs.readdirSync(dir,{recursive:true,withFileTypes:true})){
+      if(item.isDirectory())continue;
+      if(!item.isFile())return null;
+      files.push(path.relative(root,path.join(item.parentPath,item.name)).replaceAll('\\','/'));
+    }
+    if(files.length!==37)return null;
+    const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
+    const digest=hash(files.sort().map(f=>f+' '+hash(fs.readFileSync(path.join(root,f)))+'\n').join(''));
+    if(digest!==r.inventoryHash||!fs.readFileSync(path.join(dir,'background.js'),'utf8')
+      .includes("const observerWorkerBuild='"+r.toBuild+"';"))return null;
+    return {nonce:r.nonce,fromBuild:r.fromBuild,toBuild:r.toBuild,verifiedAt:r.verifiedAt,expiresAt:r.expiresAt,instanceId};
+  }catch{return null;}
+}
+
 function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl,usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null,
   incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
   shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader,startupTiming=null}) {
@@ -326,6 +355,17 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       res.end(JSON.stringify(body));
     };
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.url==='/extension-update'){
+      if(req.method!=='GET'||req.headers.origin!==origin||req.headers['transfer-encoding']
+        ||req.headers['content-length']&&req.headers['content-length']!=='0')return reply(403,{error:'forbidden'});
+      const update=readyExtensionUpdate(repairControlStore?.folder,repoRoot,extensionId,bootstrapInstanceId,now());
+      if(!update)return reply(200,{update:null});
+      const status=provider.status();
+      const idle=['configured_stopped','not_connected'].includes(status.state)
+        &&['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(k=>status[k]===false);
+      return reply(200,{update:idle?update:null});
+    }
+
     if(req.url==='/diagnostics/startup-timing'){
       if(req.method!=='GET'||req.headers.origin&&req.headers.origin!==origin||req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')return reply(403,{error:'forbidden'});
       return reply(200,timing.snapshot({pid:process.pid,instanceId:bootstrapInstanceId,sourceHash:BOOTSTRAP_SOURCE_HASH}));
