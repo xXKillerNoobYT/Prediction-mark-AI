@@ -13,11 +13,11 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
   const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'America/New_York'});
   const start=clock.format(quarter),end=clock.format(quarter+900000),title='BTC 15 min · '+start.replace(/ (EST|EDT)$/,'')+'–'+end;
-  const target=feed==='target';
+  const split=feed==='split',target=split||feed==='target';
   if(target)feed=true;
   const terms=M.parseAbout(target?`Will BTC be at or above the $100.00 target price at the end of the 15-minute window (${start.slice(0,-4)} - ${end})? `
     +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
-    +`Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before ${end} on Thursday, December 31, 2026.`
+    +`Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before ${end} on ${split?'Friday, December 25':'Thursday, December 31'}, 2026.`
     :`Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before ${end} on ${date.format(quarter+900000)} is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before ${start} on ${date.format(quarter)}, then the market resolves to Yes.`,title,null);
   assert.ok(terms);
   const health={sourceStatus:'fresh',lastReadAt:iso(now),lastSourceUpdateAt:iso(now)};
@@ -25,7 +25,8 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   let sourceUrl=feed?'https://robinhood.com/events/owned-btc-'+quarter:'https://robinhood.com/events/owned-synthetic';
   const evidence={kind:'companion-public-book',sourceUrl,roundKey:M.roundKey(terms.window,'100.00',sourceUrl),eventId:'11111111-1111-4111-8111-111111111111',
     instrumentId:'22222222-2222-4222-8222-'+quarter.toString(16).padStart(12,'0'),
-    symbol:target?['BTC15M-26DEC311915-15','BTC15M-26DEC311930-30','BTC15M-26DEC311945-45'][(quarter-targetStart)/900000]:'KXBTC15M-'+quarter,
+    symbol:split?['BTC15M-26DEC250000-00','BTC15M-26DEC250015-15','BTC15M-26DEC250030-30'][(quarter-splitStart)/900000]
+      :target?['BTC15M-26DEC311915-15','BTC15M-26DEC311930-30','BTC15M-26DEC311945-45'][(quarter-targetStart)/900000]:'KXBTC15M-'+quarter,
     receivedAt:iso(now),sourceUpdatedAt:iso(now),validatedAt:iso(now),identityVerifiedAt:iso(now),metadataReceivedAt:iso(now)};
   let observation=P.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(now),sourceHealth:health,
     acquisition:{generation:'fixture',cycleId:1,capturedAt:iso(now),eventReadAt:iso(now),spotReadAt:iso(now),pairSkewMs:0,status:'paired'},
@@ -39,7 +40,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const provider={configured:true,running:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,safety:{ready:true,state:'healthy'},
     settings:{decisionCosts:{settlementFeeCents:0}},lastForecast:forecast,
     runningCostEstimate:{status:'assumed',value:2,roundStart:terms.window.start,asOf:terms.window.start},analysisSession:{phase:'active',anchorStart:terms.window.start,deadline:null,limit:0,elapsedWindows:1}};
-  const broker={};
+  const broker=split?{binding:null,ticket:{verified:false,reason:'current_market_not_verified'}}:{};
   const account=()=>({binding,contractFingerprint:binding.contractFingerprint,observedAt:iso(now),liveUsable:true,orderSizing:state.orderSizing,
     quotes:P.quoteStatuses(observation,now,5000),position:{state:'unknown'},orders:{state:'unknown'},ticket:{verified:false},previousRounds:[],...broker});
   const adapter={readAccount:account,readReview:()=>review,async prepare(p,tab,check){review={verified:true,binding,action:'BUY',side:p.side,quantity:p.quantity,
@@ -71,6 +72,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       }
       if(message.type==='observerStartupStatus')return {status:'ready',role:tab===2?'spot':'event',documentId:tab===1?binding.documentId:'doc-'+tab,sourceUrl:tab===2?'https://robinhood.com/crypto/BTC':observation.sourceUrl,collectorCommandId:state.collectorCommandId};
       if(message.type==='capturePair')return {status:'captured',kind:tab===1?'event':'spot',documentId:tab===1?binding.documentId:'doc-'+tab,
+        ...(split&&tab===1?{diagnostics:{titleCheck:'split_heading'}}:{}),
         generation:message.generation,cycleId:message.cycleId,readAt:iso(now),sourceUrl:tab===1?sourceUrl:'https://robinhood.com/crypto/BTC',
         ...(tab===1?{observation}:{spot})};
       events.push(structuredClone(message));
@@ -3686,6 +3688,80 @@ async function manualPanel(f,page='sidepanel'){
   await refresh();
   return {get,refresh,messages};
 }
+
+const splitStart=Date.parse('2026-12-25T04:45:00Z'),splitAt=Date.parse('2026-12-25T04:52:39Z');
+async function splitWorker(state='UNKNOWN'){
+  const firstSeenAt='2026-12-21T05:17:57.042Z',saved=await pastUnknown(Date.parse(firstSeenAt),'YES');
+  const journal=saved.initialState.appOwnedEntryJournal;
+  journal.ledger.attempts[0].state=state;
+  journal.ledger.attempts[0].contractFingerprint=journal.contexts[0].attempt.contractFingerprint='legacy-entry-identity';
+  const f=fixture({...saved,feed:'split',marketAt:splitAt,realWorkflow:true});
+  f.state.workflowPreferences={mode:'manual',cycleLimit:3,countdownCycles:3};
+  stoppedPriorRun(f);
+  const forecast=f.provider.lastForecast;
+  Object.assign(f.provider,{state:'configured_stopped',lastForecast:null,estimateValidity:{forecastCurrent:false}});
+  Object.assign(f.provider.safety,{observerInstanceId:'owned-worker',persistence:'durable',resumeAvailable:false,
+    acknowledged:false,firstSeenAt,priorExecutionWindowStart:saved.priorMarket.start,boundPriorExecution:true,ratingsOnlyMarket:ratingsMarket(f)});
+  await f.capture();
+  return {f,forecast};
+}
+for(const state of ['UNKNOWN','DISPATCHED'])test('DEC25 Manual 3 rates the public split market with no ticket or prior entry identity / '+state,async()=>{
+  const {f,forecast}=await splitWorker(state),original=structuredClone(f.state.appOwnedEntryJournal);
+  assert.equal(f.state.observation.selectedSide,null);
+  assert.equal(P.snapshot(f.state.observation,f.state.spot,false,'recording',splitAt).liveUsable,true);
+  const {get,refresh,messages}=await manualPanel(f);
+  const read=messages.find(r=>r.message.event==='READ').reply;
+  assert.equal(read.snapshot.ticket.verified,false);assert.equal(read.snapshot.ticket.reason,'current_market_not_verified');
+  assert.equal(read.snapshot.binding,null);assert.equal(read.executionBook.state,'blocked');
+  assert.equal(read.executionBook.reason,'own_submission_unresolved');assert.equal(read.executionBook.validatedAt,splitAt);
+  await get('workflowStart').click();
+  const started=messages.find(r=>r.message.type==='WORKFLOW_START')?.reply;
+  assert.equal(started?.state,'running',JSON.stringify(started??get('workflowControlResult').textContent));
+  assert.equal(started.purpose,'ratings_only');assert.equal(started.remainingCycles,3);
+  assert.equal(started.deadline,iso(splitStart+3*900000));assert.equal(f.provider.lastForecast,null);
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  for(const event of ['ARM','PREPARE','COMMIT'])
+    assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  Object.assign(f.provider,{lastForecast:forecast,state:'running',estimateValidity:{forecastCurrent:true}});
+  for(let cycle=0;cycle<3;cycle++){
+    if(cycle)f.moveTo(fixture({feed:'split',marketAt:splitAt+cycle*900000}));
+    f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);
+    await f.capture();await refresh();
+    const status=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(status.remainingCycles,3-cycle);assert.equal(status.purpose,'ratings_only');
+    assert.equal(status.automatic.state,'disarmed');assert.equal(status.entryRecoveryPending,undefined);
+    for(const side of ['yes','no']){
+      assert.match(get(side+'ActionStrength').textContent,/^([1-9]|10)$/);
+      assert.equal(get(side+'SelectBUY').disabled,true);
+    }
+  }
+  f.advance(splitStart+900000-splitAt);
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).remainingCycles,0);await new Promise(setImmediate);
+  assert.equal(f.provider.running,false);assert.equal(f.provider.safety.acknowledged,false);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['start','stop']);
+});
+
+test('DEC25 Manual split analysis refuses missing, stale, conflicting, current or in-flight evidence',async()=>{
+  for(const fault of ['unbound','missing incident time','acknowledged','missing pair','expired','conflict','current','live permit','reserved','Auto']){
+    const {f}=await splitWorker(fault==='reserved'?'RESERVED':'DISPATCHED'),safety=f.provider.safety;
+    if(fault==='unbound')delete safety.boundPriorExecution;
+    if(fault==='missing incident time')delete safety.firstSeenAt;
+    if(fault==='acknowledged')safety.acknowledged=true;
+    if(fault==='missing pair')delete safety.ratingsOnlyMarket;
+    if(fault==='expired')safety.ratingsOnlyMarket.capturedAt=iso(splitAt-5000);
+    if(fault==='conflict')safety.ratingsOnlyMarket.exchangeContractId='another-instrument';
+    if(fault==='current'){safety.firstSeenAt=iso(splitAt);safety.priorExecutionWindowStart=iso(splitStart);}
+    if(fault==='live permit')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
+    const original=structuredClone(f.state.appOwnedEntryJournal);
+    const reply=await f.call({...targetRequest,mode:fault==='Auto'?'auto':'manual'});
+    assert.equal(reply.reason,'execution_uncertain',fault);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false,fault);
+    assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  }
+});
 
 async function manualWorker(minRating=7,cap=500,options={}){
   const f=fixture({feed:true,realWorkflow:true,...options});

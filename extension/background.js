@@ -305,6 +305,11 @@ function manualRatingsProof(proof,book,safety){
   const market=safety.ratingsOnlyMarket,at=Date.now(),prior=Date.parse(safety.priorExecutionWindowStart);
   const captured=Date.parse(market?.capturedAt),start=Date.parse(proof.observation.window.start);
   const history=book.priorOrderMarkets??[];
+  // A durable supervisor binding can date an earlier incident even when its entry fingerprint is unavailable.
+  // Historical orders still require a verified expired permit. This proof never admits an entry.
+  const firstSeen=Date.parse(safety.firstSeenAt);
+  const boundHold=safety.boundPriorExecution===true&&safety.acknowledged===false
+    &&firstSeen>=prior&&firstSeen<prior+900000&&safety.firstSeenAt===new Date(firstSeen).toISOString();
   return safety.state==='paused'&&safety.ready===false&&safety.ratingsOnlyReady===true&&safety.resumeAvailable===false
     &&safety.persistence==='durable'&&Array.isArray(safety.reasons)&&safety.reasons.includes('execution_uncertain')
     &&new Set(safety.reasons).size===safety.reasons.length&&safety.reasons.every(reason=>manualRatingsReasons.has(reason))
@@ -314,9 +319,9 @@ function manualRatingsProof(proof,book,safety){
     &&market.start===proof.observation.window.start&&market.end===proof.observation.window.end
     &&captured>=start&&captured<=at&&at-captured<5000&&market.capturedAt===new Date(captured).toISOString()
     &&Number.isSafeInteger(prior)&&prior%900000===0&&prior<start&&safety.priorExecutionWindowStart===new Date(prior).toISOString()
-    &&(history.some(row=>row.start===safety.priorExecutionWindowStart)||safety.boundPriorExecution===true&&book.coverageStartedAt<=prior)
+    &&(boundHold||history.some(row=>row.start===safety.priorExecutionWindowStart)||safety.boundPriorExecution===true&&book.coverageStartedAt<=prior)
     &&book.priorOwnedRounds.every(order=>order.state!=='RESERVED'&&(!['UNKNOWN','DISPATCHED'].includes(order.state)
-      ||order.historical===true&&history.some(row=>row.roundKey===order.roundKey)));
+      ||order.historical===true&&(boundHold||history.some(row=>row.roundKey===order.roundKey))));
 }
 async function authorizePriorMarketStart(attempt,book,current){
   const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
