@@ -305,9 +305,10 @@
       // Check age independently of entry reconciliation. This is never an order clearance.
       const at=now();
       const ratingsWindow=checkRatingsWindow&&['manual','auto'].includes(market?.mode)&&core.currentEntryMarket(binding,market,at)?.window;
-      const priorOnly=!!ratingsWindow&&unresolved.length>0&&current.length===0
+      const currentWindowUnused=!!ratingsWindow&&current.length===0
         &&!s.runs.some(run=>run.closedAt===null)
         &&value.contexts.every(c=>Date.parse(c.marketWindow.end)<=Date.parse(ratingsWindow.start)&&c.attempt.expiresAt<=at);
+      const priorOnly=currentWindowUnused&&unresolved.length>0;
       const terms=includeHistory||storage.history?.()?.rows?.length?historyIndex(value):new Map();
       const saved=savedFills(value,terms,now()),costs=costIndex(s);
       const historyFills=Array.from(saved?.values()||[],({attemptId,priceCents,feeCents,observedAt})=>{
@@ -366,6 +367,7 @@
         appReceiptsPending:all.filter(a=>uncertain.has(a.state)||pending.has(a.state)).length,
         evHistory:storage.evHistory?.()??{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null,checkedAt:null},
         ...(priorOnly?{earlierAttemptsOnly:true}:{}),
+        ...(currentWindowUnused?{currentWindowUnused:true}:{}),
         ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),

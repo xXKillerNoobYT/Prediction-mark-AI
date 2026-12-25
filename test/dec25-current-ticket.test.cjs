@@ -244,13 +244,20 @@ test('split secondary heading preserves public scan and verified private READ on
   assert.equal(result.interactions,0);
 }));
 
-async function splitChecks({feed,receipts,auto=false,headings=false}){
+test('split adjacent labels, empty controls and explicit payout support only guarded Review',()=>withSplitPage(async(page,feed)=>{
+  await page.addScriptTag({path:require.resolve('../extension/proposals.js')});
+  const result=await page.evaluate(splitChecks,{feed,adjacent:true});
+  assert.deepEqual(result.rejected,[]);
+  assert.equal(result.final,0);
+}));
+
+async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=false}){
     const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
     document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
     const names={YES:'Up',NO:'Down'};
-    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2,heading}={}){
+    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2,heading,lists=false}={}){
       document.body.innerHTML=original;
-      if(heading)document.querySelector('main h1').outerHTML=heading;
+      if(heading||adjacent)document.querySelector('main h1').outerHTML=heading||'<h2>BTC 15 min</h2>';
       const prices=feed.records.find(r=>r.type==='quote').value.book;
       prices[side]={bid:ask-1,ask};prices[side==='YES'?'NO':'YES']={bid:100-ask,ask:101-ask};
       const {observation:o,diagnostics}=await inspect(null,false,{publicBook:feed}),at=o.observedAt;
@@ -270,11 +277,44 @@ async function splitChecks({feed,receipts,auto=false,headings=false}){
         '<p></p><button type="button" id="review">Review order</button>';
       function select(key){
         const quote='Limit Price Bid '+prices[key].bid+'¢ · Ask '+prices[key].ask+'¢';
+        if(adjacent){
+          // The visible label separates the words, raw textContent does not.
+          form.querySelector('#pr span').innerHTML='Limit Price<span style="display:block">'+quote.slice('Limit Price '.length)+'</span>';
+          form.querySelector('#payout').textContent='Payout if '+names[key]+' is correct';
+          return;
+        }
         form.querySelector('label span').textContent=quote;
         form.querySelector('#limit').setAttribute('aria-label',quote+' bid and ask limit price detail');
         if(explicit)return;
         for(const name of ['YES','NO'])form.querySelector('#'+name).setAttribute('aria-pressed',String(key===name));
         form.querySelector('p').innerHTML='<span>Payout if</span> <span>'+names[key]+'</span> <span>is correct</span>';
+      }
+      if(adjacent){
+        const row=(id,caption,control)=>'<div><label id="'+id+'">'+caption+'</label><div>'+control+'</div></div>';
+        const combo=(id,value)=>'<button type="button" role="combobox" aria-expanded="false" aria-labelledby="'+id+'">'+value+'</button>';
+        const input=(id,value)=>'<input type="text" inputmode="numeric" aria-labelledby="'+id+'" aria-describedby="hint" placeholder="'+value+'">';
+        form.innerHTML='<div><div><span>Target price:</span> $49,032.55</div>'+
+          buttons.map(b=>b.replace('</button>','<svg></svg></button>')).join('')+'<div>'+
+          row('unit','Buy In',combo('unit','Contracts'))+row('qty','Contracts',input('qty','1'))+
+          row('pr','<span></span> <button type="button" aria-label="bid and ask limit price detail" aria-describedby="hint"></button>',input('pr','50¢'))+
+          row('tif','Time in force',combo('tif','Good till date'))+'</div>'+
+          '<span id="hint" hidden>Details</span><div><span id="payout"></span></div><button type="submit" id="review">Review order</button></div>';
+        if(lists)for(const key of ['unit','tif']){
+          const control=form.querySelector('[aria-labelledby="'+key+'"]');
+          control.id='button-'+key;
+          control.setAttribute('aria-haspopup','listbox');
+          control.setAttribute('aria-controls','list-'+key);
+          document.body.insertAdjacentHTML('beforeend','<ul hidden id="list-'+key+'" role="listbox" tabindex="-1" aria-labelledby="'+key+'">'+
+            '<li role="option" aria-selected="true">'+control.innerText+'</li><li role="option" aria-selected="false">Other</li></ul>');
+          if(lists==='collapsed'){
+            const list=document.getElementById('list-'+key);
+            list.hidden=false;
+            list.style.display='none';
+            list.firstElementChild.setAttribute('aria-selected','false');
+            if(key==='tif')list.firstElementChild.textContent='Different option label';
+            if(list.hasAttribute('hidden')||list.getClientRects().length)throw Error('expected collapsed list');
+          }
+        }
       }
       select(initial);
       if(!explicit)for(const key of ['YES','NO'])form.querySelector('#'+key).onclick=()=>select(key);
@@ -299,11 +339,140 @@ async function splitChecks({feed,receipts,auto=false,headings=false}){
         form.innerHTML='<h2>Review order</h2><h3>'+name+' · $49,032.55 or above</h3><dl>'+
           Object.entries(values).map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl><button type="button">Submit order</button>';
       }
-      form.querySelector('#review').onclick=review;
+      if(!adjacent)form.querySelector('#review').onclick=review;
       const controller=OrderController.create({adapter,now:()=>env.now,readExecutionBook:()=>book});
       return {form,env,adapter,controller,proposal,review,book,diagnostics};
     }
     const rejected=[];
+    if(adjacent){
+      let final=0;
+      for(const side of ['YES','NO'])for(const armed of [false,true])for(const initial of ['YES','NO']){
+        const {form,env,controller,proposal,review,diagnostics}=await setup(side,initial,false,armed,{lists:'collapsed'});
+        const label=form.querySelector('#pr');
+        if(!label.textContent.startsWith('Limit PriceBid ')||!label.innerText.replace(/\s+/g,' ').startsWith('Limit Price Bid '))
+          rejected.push('incorrect fixture spacing');
+        chrome.storage.local.get=async keys=>structuredClone(Object.fromEntries(keys.map(k=>[k,env[k]])));
+        const message={type:'privateTicket',event:'READ',tabId:1,commandId:1,expiresAt:now+1500};
+        const before=window.interactions;
+        const {snapshot:s}=await new Promise(resolve=>window.receive(message,{id:chrome.runtime.id},resolve));
+        if(!s.ticket.verified||s.binding?.side!==initial||s.ticket.quantity!==null||s.ticket.limitCents!==null
+          ||window.interactions!==before||diagnostics.titleCheck!=='split_heading'){
+          rejected.push([side,armed,initial,'read',s.ticket.identityReason]);continue;
+        }
+        let events=0;
+        form.onsubmit=e=>{
+          if(!e.defaultPrevented||e.submitter!==form.querySelector('#review'))rejected.push('native submit not guarded');
+          e.preventDefault();events++;
+          if([...form.querySelectorAll('input')].map(i=>i.value).join()!=='1,39')rejected.push('field mismatch');
+          review();form.querySelector('button').onclick=()=>final++;
+        };
+        const start=clicked.length,result=await controller.prepare(proposal,1);
+        const expected=initial===side?['Review order']:[names[side]+' · 39¢','Review order'];
+        if(events!==1||result.kind!=='REVIEW_READY'||result.review?.side!==side
+          ||clicked.slice(start).join()!==expected.join())rejected.push([side,armed,initial,result.reason,events,clicked.slice(start)]);
+      }
+      for(const lists of [false,true,'collapsed']){
+        const {adapter,form}=await setup('YES','YES',false,false,{lists});
+        if(!adapter.read(1).ticket.verified)rejected.push(['unmodified',lists]);
+        form.querySelector('[aria-labelledby="tif"]').textContent='Good for day';
+        if(adapter.read(1).ticket.verified)rejected.push(['changed duration',lists]);
+      }
+      for(const [fault,change] of Object.entries({
+        visibleList:(_b,list)=>list.hidden=false,
+        visibleOptions:(_b,list)=>{list.hidden=false;list.style.display='contents';},
+        duplicateList:(_b,list)=>list.after(list.cloneNode(true)),
+        missingList:(_b,list)=>list.remove(),
+        wrongLabel:(_b,list)=>list.setAttribute('aria-labelledby','pr'),
+        multipleLabels:(_b,list)=>list.setAttribute('aria-labelledby','unit tif'),
+        wrongControl:b=>b.setAttribute('aria-controls','list-tif'),
+        otherControl:(_b,list)=>list.insertAdjacentHTML('afterend','<button aria-controls="list-unit"></button>'),
+        duplicateButtonId:(_b,list)=>list.insertAdjacentHTML('afterend','<span id="button-unit"></span>'),
+        multipleControls:b=>b.setAttribute('aria-controls','list-unit list-tif'),
+        sharedOwner:b=>b.after(b.cloneNode(true)),
+        popup:b=>b.setAttribute('aria-haspopup','dialog'),
+        expanded:b=>b.setAttribute('aria-expanded','true'),
+        wrongRole:(_b,list)=>list.setAttribute('role','menu'),
+        wrongTab:(_b,list)=>list.tabIndex=0,
+        inForm:(b,list)=>b.form.append(list),
+        wrongCount:(_b,list)=>list.firstElementChild.remove(),
+        duplicateSelected:(_b,list)=>list.lastElementChild.setAttribute('aria-selected','true'),
+        conflictingSelected:(_b,list)=>list.firstElementChild.textContent='Dollars',
+        nestedButton:(_b,list)=>list.firstElementChild.innerHTML='<button>Buy</button>',
+        extraLabel:(_b,list)=>list.insertAdjacentHTML('afterend','<span hidden aria-labelledby="unit"></span>'),
+        numeric:(_b,list)=>list.insertAdjacentHTML('afterend','<span hidden aria-labelledby="qty"></span>')
+      })){
+        const {adapter}=await setup('NO','NO',false,false,{lists:true});
+        change(document.querySelector('#button-unit'),document.querySelector('#list-unit'));
+        if(adapter.read(1).ticket.verified)rejected.push(fault);
+      }
+      for(const [fault,change] of Object.entries({
+        wrongLabel:f=>f.querySelector('input').setAttribute('aria-labelledby','pr'),
+        duplicateId:f=>f.insertAdjacentHTML('beforeend','<span id="qty">Contracts</span>'),
+        shared:f=>f.querySelector('input').setAttribute('aria-labelledby','qty pr'),
+        moved:f=>f.append(f.querySelector('#pr')),
+        hidden:f=>f.querySelector('#qty').hidden=true,
+        wrongTrigger:f=>f.querySelector('#pr button').type='submit',
+        foreign:f=>f.querySelector('#review').setAttribute('form','unrelated'),
+        overridden:f=>f.querySelector('#review').setAttribute('formaction','/submit'),
+        aria:f=>f.querySelector('#review').setAttribute('aria-label','Submit order'),
+        final:f=>f.querySelector('#review').textContent='Submit order',
+        method:f=>f.setAttribute('method','post'),
+        target:f=>f.setAttribute('target','_blank'),
+        disabled:f=>f.querySelector('#review').disabled=true,
+        action:f=>f.setAttribute('action','/submit'),
+        omitted:f=>f.querySelector('#review').removeAttribute('type'),
+        hiddenField:f=>f.insertAdjacentHTML('beforeend','<input type="hidden">'),
+        secondFinal:f=>f.insertAdjacentHTML('beforeend','<button type="submit">Submit order</button>'),
+        dollar:f=>f.querySelectorAll('input')[1].placeholder='$0.39',
+        opened:f=>f.querySelector('[role=combobox]').setAttribute('aria-expanded','true'),
+        conflict:f=>f.querySelector('#NO').setAttribute('aria-checked','true'),
+        selected:f=>f.querySelector('#NO').setAttribute('aria-pressed','true'),
+        state:f=>f.querySelector('#NO').setAttribute('data-state','active'),
+        duplicate:f=>f.querySelector('#payout').after(f.querySelector('#payout').cloneNode(true)),
+        payout:f=>f.querySelector('#payout').textContent='Payout if Down is correct',
+        noPayout:f=>f.querySelector('#payout').remove(),
+        hiddenPayout:f=>f.querySelector('#payout').style.opacity='0',
+        missingBid:f=>f.querySelector('#pr span').textContent='Limit Price Bid — · Ask 39¢',
+        missingAsk:f=>f.querySelector('#pr span').textContent='Limit Price Bid 38¢ · Ask —',
+        missingDirection:f=>f.querySelector('#NO').textContent='Down · --¢',
+        staleQuote:f=>f.querySelector('#pr span').textContent='Limit Price Bid 37¢ · Ask 39¢'
+      })){
+        const {form,adapter}=await setup('YES');
+        change(form);
+        if(adapter.read(1).ticket.verified)rejected.push(fault);
+      }
+      for(const fault of ['price','payout','owner','stop','list']){
+        const {controller,form,env,proposal}=await setup('NO','YES',false,false,{lists:fault==='list'});
+        const button=form.querySelector('#NO'),choose=button.onclick;
+        button.onclick=()=>{
+          choose();
+          if(fault==='price')form.querySelector('#pr span').textContent='Limit Price Bid 37¢ · Ask 39¢';
+          if(fault==='payout')form.querySelector('#payout').textContent='Payout if Up is correct';
+          if(fault==='owner')form.querySelector('#review').setAttribute('form','unrelated');
+          if(fault==='list')document.querySelector('#list-tif').hidden=false;
+          if(fault==='stop')env.enabled=false;
+        };
+        const before=clicked.length,result=await controller.prepare(proposal,1);
+        if(result.kind==='REVIEW_READY'||clicked.length!==before+1||[...form.querySelectorAll('input')].some(i=>i.value))
+          rejected.push(['after switch',fault,result.reason]);
+      }
+      for(const fault of ['no transition','foreign','changed before submit','other form']){
+        const {controller,form,proposal,review}=await setup('YES');
+        const button=form.querySelector('#review'),before=clicked.length;
+        let events=0;
+        if(fault==='foreign')form.querySelector('input').oninput=()=>button.setAttribute('form','unrelated');
+        if(fault==='changed before submit')button.onclick=()=>button.textContent='Submit order';
+        form.onsubmit=e=>{
+          if(!e.defaultPrevented)rejected.push('native submit permitted');
+          e.preventDefault();events++;
+          if(fault==='other form'){review();form.replaceWith(form.cloneNode(true));}
+        };
+        const state=await controller.prepare(proposal,1);
+        if(state.kind==='REVIEW_READY'||events!==Number(['no transition','other form'].includes(fault))
+          ||clicked.length!==before+Number(fault!=='foreign'))rejected.push([fault,state.kind,events,clicked.slice(before)]);
+      }
+      return {rejected,final};
+    }
     let submits=0;
     document.addEventListener('submit',event=>{event.preventDefault();submits++;},true);
     const secondary='<h2>BTC 15 min</h2>',aria='<div role="heading" aria-level="1">BTC 15 min</div>';

@@ -527,6 +527,7 @@ if (globalThis.chrome?.storage) {
     :reason==='reviewed_edge_not_positive'?'Expected value after reviewed fees is zero or negative'
     :reason==='model_action_unverified'&&!providerStatus?.lastForecast
       ?providerStatus?.lastError?.code==='provider_timeout'?'Jev timed out. Waiting for a fresh forecast':'Waiting for a current Jev forecast'
+    :reason==='user_stopped'?'Run stopped'
     :reason==='current_market_unverified'?'Verifying the current market. Waiting for a fresh paired reading'
     :reason==='entry_history_unverified'?'Waiting for verified trade results to calculate entry EV'
     :reason==='entry_history_changed'?'Trade results changed. Waiting for a new entry estimate'
@@ -1787,15 +1788,16 @@ if (globalThis.chrome?.storage) {
   }
   const appStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict',
     'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded','execution_uncertain']);
-  function manualSetupMessage(value){
-    if(!value?.setupBlocked||value.mode!=='manual'||value.state!=='stopped'||value.stopPending!==false
+  function workflowSetupMessage(value){
+    if(!value?.setupBlocked||!['manual','auto'].includes(value.mode)||value.state!=='stopped'||value.stopPending!==false
       ||value.recoveryPending!==false||value.deadline!==null)return null;
-    if(value.reason==='startup_data_unavailable')return 'Manual did not start. Check the BTC event and price before starting again.';
+    const label=value.mode==='auto'?'Auto':'Manual';
+    if(value.reason==='startup_data_unavailable')return label+' did not start. Check the BTC event and price before starting again.';
     if(value.reason!=='execution_uncertain')return appStartReasons.has(value.reason)?startupMessages[value.reason]:null;
     const detail=value.entryDiagnosticReason==='promotion_scope_market'
       ?'The current market did not pass the earlier-order check. Ratings alone cannot clear this hold'
       :manualRatingsHold(value.entryDiagnosticReason)??'The app cannot verify an earlier order';
-    return `${detail}. Buying stays locked. Reconcile the original order in Robinhood. Do not resubmit it. Start Manual rechecks the evidence.`;
+    return `${detail}. Buying stays locked. Reconcile the original order in Robinhood. Do not resubmit it. Start ${label} rechecks the evidence.`;
   }
   function acceptWorkflow(value){
     if(!value||!['stopped','starting','running','paused','completed'].includes(value.state)||!['manual','auto'].includes(value.mode)
@@ -1909,12 +1911,12 @@ if (globalThis.chrome?.storage) {
     const entryHeld=active&&mode==='auto'&&workflowStatus.entryRecoveryPending===true;
     const autoNote=autoRatings?' · ratings only':autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
     const pending=startingMode||(!workflowBusy&&known&&workflowStatus.state==='starting'&&workflowStatus.mode);
-    const refusal=known&&!pending&&!workflowBusy&&manualSetupMessage(workflowStatus);
+    const refusal=known&&!pending&&!workflowBusy&&workflowSetupMessage(workflowStatus);
     const runStatus=pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
-      :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason?' · '+workflowStatus.reason.replaceAll('_',' '):''}`;
+      :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason&&workflowStatus.reason!=='user_stopped'?' · '+workflowStatus.reason.replaceAll('_',' '):''}`;
     const warning=known&&mode==='auto'&&!pending&&!workflowBusy?autoReviewWarning(workflowStatus.automatic):'';
-    setText('workflowStatus',refusal?`Manual Start blocked · ${workflowStatus.reason}`:runStatus+warning);
+    setText('workflowStatus',refusal?`${workflowStatus.mode==='auto'?'Auto':'Manual'} Start blocked · ${workflowStatus.reason}`:runStatus+warning);
     const preview=workflowStatus.state==='stopped'&&!workflowStatus.stopPending;
     const remaining=preview?preferences.cycleLimit:workflowStatus.remainingCycles;
     const unlimited=(preview?preferences.cycleLimit:workflowStatus.cycleLimit)===0;
@@ -2013,7 +2015,7 @@ if (globalThis.chrome?.storage) {
     try{
       const limits={...workflowLimits(preferences,mode),roundLimit:preferences.cycleLimit};
       const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
-      const refusal=mode==='manual'&&value?.setupStatus?.cycleLimit===preferences.cycleLimit&&manualSetupMessage(value.setupStatus);
+      const refusal=value?.setupStatus?.mode===mode&&value.setupStatus.cycleLimit===preferences.cycleLimit&&workflowSetupMessage(value.setupStatus);
       if(refusal)acceptWorkflow(value.setupStatus);
       if(value?.status==='companion_not_ready'){
         if(value.dependency)state.companionStartup=value.dependency;
@@ -2029,6 +2031,11 @@ if (globalThis.chrome?.storage) {
         const code=appStartReasons.has(value.reason)?value.reason:'unknown_startup_blocker';
         const observer=value.observations==='active'?'Public observation is enabled. ':'';
         showSetupFailure(`${observer}${mode==='auto'?'Auto':'Manual'} Start blocked · ${code}. ${refusal||startupMessages[code]}`);return;
+      }
+      if(mode==='auto'&&value?.state==='stopped'&&value.reason==='user_stopped'&&!value.stopPending){
+        acceptWorkflow(value);
+        showSetupFailure('Auto Start did not complete. The worker reports a stopped run.');
+        return;
       }
       if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
       if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){

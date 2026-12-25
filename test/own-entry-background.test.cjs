@@ -103,6 +103,11 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     async stop(){workflowState='stopped';options.automatic.disarm('user_stopped');await options.pauseActions();return status();},check(){return workflowState==='running'?null:'workflow_not_running';},reserve(){return workflowState==='running'?null:'workflow_not_running';},
     releaseReview(){},async observePrivate(){},waitingForNextCycle(){return false;},cycleStatus(){return null;},publicStatus:status};}};
   let socket,cycleId=0,onCycle;
+  function reconnect(){
+    socket.readyState=3;socket.onclose();
+    vm.runInContext('connectObserver(true)',context);
+    cycleId=0;
+  }
   class PublicSocket {constructor(){socket=this;this.readyState=1;}send(raw){const result=JSON.parse(raw);if(result.type==='cycle')onCycle?.(result);}}
   async function capture(generation='fixture'){
     const reply=new Promise(resolve=>{onCycle=resolve;});
@@ -129,7 +134,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
         assert.deepEqual(currentEntryAudit,{schema:target?auditMode+'-current-entry-audit/v1':'current-entry-audit/v1',roundKey:observation.roundKey,contractFingerprint:binding.contractFingerprint,
           coverageStartedAt:state.appOwnedEntryJournal.ledger.createdAt,validatedAt:now});
         assert.deepEqual(marketProof,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
-          contractFingerprint:binding.contractFingerprint,eventId:currentEvidence.eventId,instrumentId:currentEvidence.instrumentId,symbol:currentEvidence.symbol,priorOrderMarkets:priorMarket?[priorMarket]:[]});
+          contractFingerprint:binding.contractFingerprint,eventId:currentEvidence.eventId,instrumentId:currentEvidence.instrumentId,symbol:currentEvidence.symbol,priorOrderMarkets:state.appOwnedEntryJournal.ledger.attempts.length&&priorMarket?[priorMarket]:[]});
         if(priorAckFailures>0){priorAckFailures--;return new Response('{}',{status:409});}
         const reply={ready:true,state:'healthy',reasons:[],incidentId:null,observerGeneration:priorAckGeneration};
         if(priorAckGeneration===body.observerGeneration)provider.safety=reply;
@@ -193,7 +198,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     Object.assign(forecast,{modelAction:side,probabilityYes,inputObservation:{...observation,spotContext:spot},
       inputFingerprint:P.marketFingerprint(observation,spot)});
   }
-  return {offer,broker,state,provider,events,writes,publicRequests,settlementRows,call,ready,prepare,controller,capture,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
+  return {offer,broker,state,provider,events,writes,publicRequests,settlementRows,call,ready,prepare,controller,capture,reconnect,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 }
 
 for(const mode of ['manual','auto'])for(const signal of ['held','pending','filled'])test(mode+' blocks both initial Buys for observed '+signal+' broker entry until rollover',async()=>{
@@ -2078,6 +2083,36 @@ for(const mode of ['manual','auto'])test(mode+' waits for pairing without turnin
   assert.equal(f.clicks(),0);
 });
 
+test('SIMPLE a refused Auto start displays Auto and the refusal after a previous Manual Stop',async()=>{
+  const f=await manualBuyCycle('NO',1,'unverified','auto');
+  const previous=await f.call({type:'WORKFLOW_STOP'});
+  assert.equal(previous.reason,'user_stopped');
+  stoppedPriorRun(f);
+  Object.assign(f.provider.safety,{observerInstanceId:'owned-worker',persistence:'durable',resumeAvailable:false,
+    acknowledged:false,firstSeenAt:iso(targetStart-840000),priorExecutionWindowStart:iso(targetStart-900000),
+    boundPriorExecution:true,ratingsOnlyMarket:ratingsMarket(f)});
+  const result=await f.call({...targetRequest,mode:'auto'});
+  assert.equal(result.status,'app_entry_blocked');
+  assert.equal(result.setupStatus.mode,'auto');
+  assert.equal(result.setupStatus.reason,'execution_uncertain');
+  assert.equal(result.setupStatus.entryDiagnosticReason,'ticket_unverified');
+  const panel=await f.call({type:'WORKFLOW_STATUS'});
+  const heartbeat=vm.runInContext('observerWorkflowStatus()',f.context);
+  for(const report of [panel,heartbeat]){
+    assert.equal(report.mode,'auto');
+    assert.equal(report.reason,'execution_uncertain');
+    assert.equal(report.entry.reason,'ticket_unverified');
+    assert.equal(report.cycleLimit,3);
+    assert.equal(report.stopPending,false);
+    assert.equal(report.deadline,null);
+  }
+  assert.equal(panel.automatic.state,'disarmed');
+  assert.equal(f.clicks(),0);
+  const explicit=await f.call({type:'WORKFLOW_STOP'});
+  assert.equal(explicit.reason,'user_stopped');
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+});
+
 function targetSuccessor(f,side,start){
   const o=f.state.observation;
   f.broker.binding={tabId:1,documentId:'doc-1',collectorCommandId:1,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
@@ -2128,9 +2163,161 @@ for(const side of ['YES','NO'])for(const cycles of [0,1,8])test('DEC25 Manual Bu
   assert.equal((await f.call({type:'WORKFLOW_STATUS'})).automatic.state,'disarmed');
   await f.call({type:'WORKFLOW_STOP'});
 });
-async function manualRecheck(side='YES',fault='unverified'){
-  const f=await manualBuyCycle(side,8,fault);
-  if(fault==='mid-window')f.broker.ticket={verified:false};
+for(const side of ['YES','NO'])for(const filled of [false,true]){
+  test('SIMPLE fresh Manual Start with full coverage and '+(filled?'prior fill':'no attempts')+' / '+side,async()=>{
+    const f=await coveredManualLedger(side,filled);
+    const original=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    for(let i=0;i<2;i++){
+      const started=await f.call(targetRequest);
+      assert.equal(started.state,'running',JSON.stringify({i,started}));
+      assert.notEqual(started.purpose,'ratings_only');
+      assert.equal(started.automatic.state,'disarmed');
+      const view=await f.call({type:'privateTicket',event:'READ'});
+      assert.equal(view.executionBook.budget.debitedCents,filled?original[0].quantity*original[0].limitCents+original[0].confirmedFeeCents:0);
+      assert.equal(view.executionBook.currentRound.initialBuyBlockedReason,null);
+      assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original);
+      assert.equal(f.clicks(),0);
+      await f.call({type:'WORKFLOW_STOP'});
+    }
+  });
+}
+
+test('SIMPLE a repeated Start cannot clear a current uncertain entry',async()=>{
+  const f=await coveredManualLedger('YES',true);
+  assert.equal((await f.call(targetRequest)).state,'running');
+  const reviewId=await f.prepare({side:'YES',expectedScore:9});
+  assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'UNKNOWN');
+  await f.call({type:'WORKFLOW_STOP'});
+  const before=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  const started=await f.call(targetRequest);
+  const reply=await f.call({type:'privateTicket',event:'READ'});
+  assert.ok(reply.executionBook.reason==='own_submission_unresolved'
+    ||reply.executionBook.currentRound?.initialBuyBlockedReason==='own_submission_unresolved',
+    JSON.stringify({started,bookReason:reply.executionBook.reason}));
+  assert.equal(reply.order.kind,'UNKNOWN');
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,before);
+});
+
+async function coveredManualLedger(side,filled){
+  const old=fixture({marketAt:targetStart-840000});
+  await old.ready();old.offer(side);
+  if(filled){
+    const reviewId=await old.prepare({side});
+    await old.call({type:'privateTicket',event:'COMMIT',reviewId});
+  }
+  await old.call({type:'WORKFLOW_STOP'});await new Promise(setImmediate);
+  const f=await manualBuyCycle(side,1,'mid-window');
+  const saved=journalState(old);
+  saved.appOwnedEntryJournal.ledger.createdAt=targetStart-901000;
+  Object.assign(f.state,saved,{manualRatingsOrderHold:true,safetyState:'paused'});
+  return f;
+}
+
+test('SIMPLE Manual recheck reports the ticket and promotes a previously filled ledger',async()=>{
+  const {f,start,controls,forecast}=await manualRecheck('NO','unverified',await coveredManualLedger('NO',true));
+  assert.equal(start.entryDiagnosticReason,'ticket_unverified');
+  await f.capture();
+  for(let i=0;i<30;i++)await new Promise(setImmediate);
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).entryDiagnosticReason,'ticket_unverified');
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  await f.capture();
+  for(let i=0;i<30&&!controls.length;i++)await new Promise(setImmediate);
+  assert.equal(controls.length,1);
+  assert.equal(controls[0].priorOrderStart.roundKey,f.state.observation.roundKey);
+  Object.assign(f.provider,{forecastRefreshPending:false,lastForecast:forecast,contextStatus:{status:'ready'},estimateValidity:{forecastCurrent:true}});
+  const resumed=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(resumed.state,'running');
+  assert.equal(resumed.deadline,start.deadline);
+  assert.equal(resumed.entryDiagnosticReason,undefined);
+  assert.equal(f.clicks(),0);
+});
+
+test('SIMPLE Manual shows the current proof refusal and clears it at Stop or a market boundary',async()=>{
+  for(const clear of ['stop','boundary']){
+    const {f,start}=await manualRecheck('YES','coverage');
+    assert.equal(start.entryDiagnosticReason,'coverage_unverified');
+    await f.capture();
+    for(let i=0;i<30;i++)await new Promise(setImmediate);
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).entryDiagnosticReason,'coverage_unverified');
+    if(clear==='stop')await f.call({type:'WORKFLOW_STOP'});
+    else f.advance(Date.parse(f.state.observation.window.end)-Date.parse(f.state.observation.acquisition.capturedAt));
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).entryDiagnosticReason,undefined);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+for(const scenario of ['read timeout','late read','socket reconnect','changed collector','unproved generation','worker changed','changed market','provider stopped','Stop','deadline','clock']){
+  test('SIMPLE Manual status recovery / '+scenario,async()=>{
+    const {f,start}=await manualRecheck();
+    let read='offline';const request=f.context.fetch;
+    f.context.fetch=async(url,options)=>{
+      if(url.endsWith('/provider/status')){
+        if(read==='offline')throw Error('synthetic fetch timeout');
+        if(read==='late')f.advance(3000);
+      }
+      return request(url,options);
+    };
+    const status=()=>f.call({type:'WORKFLOW_STATUS'});
+    const wait=await status();
+    assert.equal(wait.state,'paused');assert.equal(wait.recoveryPending,true);
+    assert.equal(wait.deadline,start.deadline);
+    read=scenario==='late read'?'late':'offline';f.advance(6500);
+    const delayed=await status();
+    assert.equal(delayed.recoveryPending,true);
+    assert.equal(delayed.stopPending,false);
+    read='ok';
+    if(scenario==='Stop')await f.call({type:'WORKFLOW_STOP'});
+    if(scenario==='deadline')f.advance(Date.parse(start.deadline)-Date.parse(f.state.observation.observedAt));
+    if(scenario==='clock')f.advance(-12000);
+    if(scenario==='provider stopped')Object.assign(f.provider,{running:false,purpose:null});
+    if(scenario==='worker changed')f.provider.safety.observerInstanceId='other-instance';
+    if(scenario==='unproved generation')f.provider.safety.observerGeneration='unproved';
+    if(['read timeout','late read','socket reconnect','changed collector','changed market'].includes(scenario)){
+      const at=Date.parse(f.state.observation.observedAt)+6500+(scenario==='late read'?3000:0);
+      f.moveTo(fixture({feed:'target',marketAt:at}));
+      const socketReconnect=['socket reconnect','changed collector'].includes(scenario);
+      if(socketReconnect){
+        f.reconnect();
+        f.provider.state='waiting_for_current_data';f.provider.lastForecast=null;f.provider.manualRatingsReconnectPending=true;
+        f.provider.safety.observerGeneration=null;f.provider.safety.ratingsOnlyReady=false;
+        const pending=await status();
+        assert.equal(pending.recoveryPending,true,JSON.stringify(pending));
+        assert.equal(pending.deadline,start.deadline);
+        await f.capture('resumed');
+        if(scenario==='changed collector')f.state.spotTabId=4;
+        delete f.provider.manualRatingsReconnectPending;
+        f.provider.manualRatingsReconnectFromGeneration='fixture';
+        f.provider.safety.observerGeneration='resumed';f.provider.safety.ratingsOnlyReady=true;
+        f.provider.state='running';
+      }else{
+        f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);
+        if(scenario==='changed market')f.provider.safety.ratingsOnlyMarket.exchangeContractId='unrelated-contract';
+        await f.capture();
+      }
+      if(socketReconnect)f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);
+    }
+    const current=await status();
+    if(['read timeout','late read','socket reconnect'].includes(scenario)){
+      assert.equal(current.state,'running',JSON.stringify(current));
+      assert.equal(current.recoveryPending,false);
+      const generation=scenario==='socket reconnect'?'resumed':'fixture';
+      assert.equal(current.ratingsBinding.observerGeneration,generation);
+    }else{
+      assert.notEqual(current.state,'running',JSON.stringify(current));
+      if(['changed market','changed collector'].includes(scenario))assert.equal(current.recoveryPending,true);
+    }
+    assert.equal(current.deadline,start.deadline);
+    assert.equal(current.automatic.state,'disarmed');
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
+    assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+    assert.equal(f.clicks(),0);
+  });
+}
+
+async function manualRecheck(side='YES',fault='unverified',covered=null){
+  const f=covered??await manualBuyCycle(side,8,fault);
+  if(covered||fault==='mid-window')f.broker.ticket={verified:false};
   const start=await f.call(targetRequest),send=f.context.fetch,controls=[];
   assert.equal(start.purpose,'ratings_only');
   assert.match(start.manualEntryCheckId,/^[0-9a-f-]{36}$/);

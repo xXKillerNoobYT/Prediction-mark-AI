@@ -101,7 +101,7 @@ let privateRelaySequence=0;
 const privateRounds=new Map();
 let ownEpoch=0;
 let pendingWorkflowStart=null;
-let refusedManualSetup=null;
+let refusedWorkflowSetup=null;
 let workingBudgetSavePending=false,automaticArmPending=0;
 let entryEvidenceRun=null;
 let manualContinuationRun=null;
@@ -175,7 +175,7 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
 function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
   updateEpoch++;
-  refusedManualSetup=null;
+  refusedWorkflowSetup=null;
   if(pendingWorkflowStart)pendingWorkflowStart.stopped=true;
   const heldRun=manualContinuationRun||autoContinuationRun||autoSession?.ownedRolloverHold?.()?.runId;
   manualContinuationRun=null;autoContinuationRun=null;
@@ -364,9 +364,23 @@ function targetCoverage(book,safety){
     &&Number.isSafeInteger(order.createdAt)&&book.coverageStartedAt<=order.createdAt&&order.createdAt<=firstSeen);
 }
 function targetEntryAudit(proof,book,safety,mode='manual'){
-  const audit=manualTargetLedger(proof,book);
-  if(!audit||!targetCoverage(book,safety)||manualRatingsBlocker(proof,book,safety)!==null)return null;
+  const priorAudit=manualTargetLedger(proof,book);
+  const fullyCovered=book.coverageStartedAt<=Date.parse(safety?.priorExecutionWindowStart);
+  const cleanAudit=mode==='manual'&&fullyCovered&&book.currentWindowUnused===true
+    &&book.earlierAttemptsOnly!==true&&book.priorOwnedRounds.every(order=>order.historical===true)
+    ?currentEntryAudit(proof,book):null;
+  const audit=priorAudit||cleanAudit;
+  if(!audit||audit.validatedAt<Date.parse(proof.observation.window.start)
+    ||!targetCoverage(book,safety)||manualRatingsBlocker(proof,book,safety)!==null)return null;
   return {...audit,schema:mode+'-current-entry-audit/v1'};
+}
+function targetEntryAuditBlocker(book,safety){
+  if(book.reason==='own_ledger_unavailable')return book.reason;
+  if(book.currentWindowUnused!==true)return 'own_submission_unresolved';
+  if(book.budget?.availableDeclaredCents===0)return 'spending_limit_reached';
+  if(!targetCoverage(book,safety)||book.earlierAttemptsOnly!==true
+    &&book.coverageStartedAt>Date.parse(safety?.priorExecutionWindowStart))return 'coverage_unverified';
+  return 'own_submission_unresolved';
 }
 function manualTargetTicket(snapshot,proof,state){
   const binding=snapshot?.binding,age=Date.now()-Date.parse(snapshot?.observedAt);
@@ -427,9 +441,11 @@ async function authorizePriorMarketStart(attempt,book,current){
       ||after.eventTabId!==state.eventTabId||after.collectorCommandId!==state.collectorCommandId
       ||!latest||latest.observation.acquisition.generation!==provider.safety.observerGeneration
       ||latest.binding.contractFingerprint!==proof.binding.contractFingerprint||!samePublicContract(latest.identity,proof.identity)
-      ||!manualTargetTicket(fresh,latest,after)||!manualTargetLedger(latest,verified))return null;
-    if(previous&&(!['documentId','side','mode'].every(key=>fresh.binding[key]===previous.binding[key])
-      ||!targetEntryAudit(latest,verified,provider.safety,mode)))return null;
+      ||!manualTargetTicket(fresh,latest,after))return null;
+    if(previous){
+      if(!['documentId','side','mode'].every(key=>fresh.binding[key]===previous.binding[key])
+        ||!targetEntryAudit(latest,verified,provider.safety,mode))return null;
+    }else if(!manualTargetLedger(latest,verified))return null;
     return {book:verified,proof:{...latest,mode},manualPublicFeedResume};
   }
   // A supervisor may have scoped the previous incident before a Stop or a failed startup.
@@ -447,8 +463,8 @@ async function authorizePriorMarketStart(attempt,book,current){
       attempt.entryDiagnosticReason='promotion_scope_history';
       return null;
     }
-    const ticket=targetEntry&&targetQuiet()&&targetEntryAudit(proof,scoped,provider.safety,mode)
-      ?(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot:null;
+    const readTargetTicket=targetEntry&&targetQuiet()&&!!targetEntryAudit(proof,scoped,provider.safety,mode);
+    const ticket=readTargetTicket?(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot:null;
     const latestState=await chrome.storage.local.get(entryMarketKeys),captured=entryMarketProof(latestState);
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
@@ -458,12 +474,12 @@ async function authorizePriorMarketStart(attempt,book,current){
       ?ticket&&targetQuiet()&&manualTargetTicket(ticket,captured,latestState)
         &&targetEntryAudit(captured,checked,provider.safety,mode)
       :currentEntryAudit(captured,checked);
-    const ratingsFallback=()=>{
+    const ratingsFallback=entryFailure=>{
       const safety=provider.safety;
       if(!attempt.targetEntryHold)return null;
       attempt.entryDiagnosticReason=manualRatingsBlocker(captured,checked,safety);
       if(attempt.entryDiagnosticReason!==null)return null;
-      return {async verifyManualRatings(next){
+      return {entryFailure:entryFailure&&{roundKey:captured.binding.roundKey,reason:entryFailure},async verifyManualRatings(next){
         if(!ratingsHold()||!automaticQuiet()||[...privateRequests].some(record=>financialCommand(record.event))
           ||!['observerGeneration','observerInstanceId','incidentId','priorExecutionWindowStart'].every(key=>next?.[key]===safety[key]))return false;
         const state=await chrome.storage.local.get([...entryMarketKeys,ratingsFenceKey]),latest=entryMarketProof(state);
@@ -475,7 +491,17 @@ async function authorizePriorMarketStart(attempt,book,current){
           &&manualRatingsBlocker(latest,ledger,next)===null;
       }};
     };
-    if(!audit)return manualTarget?ratingsFallback():null;
+    if(!audit){
+      let entryFailure=null;
+      if(targetEntry&&targetQuiet()){
+        const auditNow=targetEntryAudit(captured,checked,provider.safety,mode);
+        entryFailure=auditNow?(readTargetTicket?'ticket_unverified':null)
+          :targetEntryAuditBlocker(checked,provider.safety);
+      }
+      if(manualTarget)return ratingsFallback(entryFailure);
+      if(entryFailure)attempt.entryDiagnosticReason=entryFailure;
+      return null;
+    }
     attempt.entryDiagnosticReason='prior_order_proof_refused';
     let authorized;
     try{
@@ -483,7 +509,7 @@ async function authorizePriorMarketStart(attempt,book,current){
         priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart),
         mode==='manual'?reason=>{attempt.entryDiagnosticReason=reason;}:null);
     }catch(error){
-      if(targetEntry&&error.httpStatus===409)return manualTarget&&quiet()?ratingsFallback():null;
+      if(targetEntry&&error.httpStatus===409)return manualTarget&&quiet()?ratingsFallback(attempt.entryDiagnosticReason):null;
       throw error;
     }
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
@@ -520,8 +546,8 @@ function canShowRefusal(status){
   return status.state==='stopped'&&!status.stopPending&&!status.recoveryPending;
 }
 function refusedSetupStatus(status){
-  if(!refusedManualSetup||!canShowRefusal(status))return null;
-  const {summary,limits}=refusedManualSetup;
+  if(!refusedWorkflowSetup||!canShowRefusal(status))return null;
+  const {summary,limits}=refusedWorkflowSetup;
   const {diagnostic,...session}=status;
   return {...session,...summary,setupBlocked:true,startBlocker:null,entryDiagnosticReason:summary.entry?.reason,limits};
 }
@@ -531,7 +557,7 @@ async function panelWorkflowStatus(){
 }
 function observerWorkflowStatus(){
   const status=workflow.publicStatus();
-  return pendingSetupStatus(status)??(refusedManualSetup&&canShowRefusal(status)?refusedManualSetup.summary:status);
+  return pendingSetupStatus(status)??(refusedWorkflowSetup&&canShowRefusal(status)?refusedWorkflowSetup.summary:status);
 }
 function startPanelWorkflow(message){
   updateEpoch++;
@@ -552,7 +578,7 @@ function startPanelWorkflow(message){
   const confirmOriginal=initial.stopPending&&message.requireStopped===true?workflow.pendingStopForStart():null;
   const attempt={message,confirmingStop:!!confirmOriginal,stopped:false,provisionalRunId:null};
   const valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
-  refusedManualSetup=null;
+  refusedWorkflowSetup=null;
   pendingWorkflowStart=attempt;
   const start=async()=>{
     const observer=await startObserver(valid);
@@ -580,7 +606,8 @@ function startPanelWorkflow(message){
     if(!admissionCurrent())return {...workflow.status(),status:'observations_not_ready',reason:'collector_changed'};
     const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
     const observerProof={current:admissionCurrent,accepts:roundKey=>admissionCurrent()&&roundKey===receivers.roundKey,
-      verifyManualRatings:attempt.verifyManualRatings,
+      verifyManualRatings:attempt.verifyManualRatings,entryFailure:attempt.entryFailure,
+    verifyRatingsMarket:receivers.verifyRatingsMarket,
       verify:()=>messageDeadline(receivers.verifyPair(),1800).catch(()=>false)};
     const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume,observerProof);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
@@ -600,17 +627,17 @@ function startPanelWorkflow(message){
     return valid()?{...result,observations:'active'}:workflow.status();
   };
   attempt.task=start().then(result=>{
-    if(!valid()||message.mode!=='manual'||message.requireStopped!==true)return result;
+    if(!valid()||message.requireStopped!==true)return result;
     const entryBlocked=result.status==='app_entry_blocked'&&(result.reason==='execution_uncertain'||ownStartReasons.has(result.reason));
     if(!entryBlocked&&result.status!=='observations_not_ready')return result;
     const status=workflow.status();
     if(!canShowRefusal(status))return result;
     // Setup precedes workflow.start. Keep this refusal out of the session that owns Stop and its proof.
-    const {cycleLimit,limits}=message;
-    const summary={state:'stopped',mode:'manual',reason:entryBlocked?result.reason:'startup_data_unavailable',
+    const {mode,cycleLimit,limits}=message;
+    const summary={state:'stopped',mode,reason:entryBlocked?result.reason:'startup_data_unavailable',
       cycleLimit,remainingCycles:cycleLimit||null,deadline:null,stopPending:false,recoveryPending:false};
     if(summary.reason==='execution_uncertain')summary.entry={phase:'held',reason:attempt.entryDiagnosticReason??'own_submission_unresolved'};
-    refusedManualSetup={summary,limits};
+    refusedWorkflowSetup={summary,limits};
     return {...result,setupStatus:refusedSetupStatus(status)};
   }).finally(()=>{
     // Queue retirement behind the original journal write and before a subsequent Start can enroll.
@@ -674,6 +701,7 @@ async function prepareOwnedWorkflow(attempt,valid){
       if(!current())return workflow.status();
       attempt.purpose='ratings_only';
       attempt.verifyManualRatings=priorMarket?.verifyManualRatings;
+      attempt.entryFailure=priorMarket?.entryFailure;
       return;
     }
     if(message.mode==='manual'&&!ratingsFence&&book.reason==='declared_pool_required')return;
@@ -1346,13 +1374,8 @@ async function prepareRatingsEntry(intent,valid,incidentStart,recheck){
   };
   const initial=await readBook(market);
   if(!current())return blocked('private_identity_unverified');
-  if(!auditFor(market,initial)){
-    if(recheck&&initial.earlierAttemptsOnly===true){
-      if(initial.budget?.availableDeclaredCents===0)return blocked('spending_limit_reached');
-      if(initial.coverageStartedAt>Date.parse(incidentStart))return blocked('coverage_unverified');
-    }
-    return blocked(initial.reason==='own_ledger_unavailable'?'own_ledger_unavailable':'own_submission_unresolved');
-  }
+  if(!auditFor(market,initial))return blocked(recheck?targetEntryAuditBlocker(initial,recheck.safety)
+    :initial.reason==='own_ledger_unavailable'?'own_ledger_unavailable':'own_submission_unresolved');
   let contained=false,ticket;
   if(recheck){
     ticket=await readTicket();
@@ -1567,8 +1590,17 @@ async function ensureWorkflowObservations(valid,handoff){
               &&(!requirePair||state.observation?.roundKey===latest.observation.roundKey&&observedPair(state,ready[0].href));
           };
           const verifyPair=()=>verify(true);
-          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current,verifyPair,roundKey:observed};
-          return {current,verifyPair,roundKey:observed,verify:()=>verify()};
+          const verifyRatingsMarket=async(market,generation)=>{
+            const epoch=connectionEpoch,collectorVersion=collectorBindingVersion;
+            const state=await chrome.storage.local.get([...entryMarketKeys,'spotTabId']);
+            const proof=entryMarketProof(state);
+            return epoch===connectionEpoch&&collectorVersion===collectorBindingVersion&&bound(state)
+              &&connectionGeneration===generation&&proof?.binding.roundKey===market.roundKey
+              &&proof.observation.window.start===market.start&&proof.observation.window.end===market.end
+              &&proof.identity.instrumentId===market.exchangeContractId;
+          };
+          if(!ready.every(value=>typeof value.documentId==='string'&&value.documentId.length>0))return {current,verifyPair,verifyRatingsMarket,roundKey:observed};
+          return {current,verifyPair,verifyRatingsMarket,roundKey:observed,verify:()=>verify()};
         }
       }
     }else if(Date.now()-openedAt>=5000&&chrome.tabs.reload){

@@ -513,7 +513,7 @@ test('Manual ratings-only diagnostics compare fresh public and native identity w
     ['refusal without details',opts=>{opts.workflowStatus.entryDiagnosticReason='prior_order_proof_refused';},true,
       'own_submission_unresolved',/could not confirm that the earlier order belongs to a different market/],
     ['user Stop overrides retained refusal',opts=>{Object.assign(opts.workflowStatus,{state:'stopped',reason:'user_stopped'});},true,
-      'user_stopped',/user stopped/],
+      'user_stopped',/run stopped/i],
     ['expired forecast with current observation',opts=>{opts.providerStatus.lastForecast.expiresAt=old;},true],
     ['without a forecast',opts=>{opts.providerStatus.lastForecast=null;},true],
     ['other native round',opts=>{opts.privateSnapshot.binding.roundKey='different';},false],
@@ -1098,7 +1098,7 @@ for(const stopView of ['sidebar','compact'])test(`B2 Stop in ${stopView} survive
   actor.render();await actor.flush();
   assert.equal(other.elements.get('yesSelectBUY').disabled,false);
   await actor.click('workflowStop');assert.equal(s.workflow.status().reason,'user_stopped');
-  await s.tick(other);assert.match(other.elements.get('workflowStatus').textContent,/stopped.*user stopped/i);
+  await s.tick(other);assert.match(other.elements.get('workflowStatus').textContent,/^stopped$/);
   assert.equal(other.elements.get('yesSelectBUY').disabled,true);
   const before=s.attempts.length;gate.resolve();oldStatus.resolve();oldProvider.resolve();await other.flush();await actor.flush();
   actor.options.workflowStatusGate=null;actor.options.providerStatusGate=null;await s.tick(actor,other);
@@ -1166,7 +1166,7 @@ test('B2 a click during cross-window propagation is recorded and rejected by sha
   assert.equal(attempted.some(m=>m.event==='COMMIT'),false);
   statusGate.resolve();providerGate.resolve();await s.compact.flush();s.compact.options.workflowStatusGate=null;s.compact.options.providerStatusGate=null;
   await s.tick(s.compact);assert.equal(s.compact.elements.get('yesSelectBUY').disabled,true);
-  assert.match(s.compact.elements.get('workflowStatus').textContent,/stopped.*user stopped/i);
+  assert.match(s.compact.elements.get('workflowStatus').textContent,/^stopped$/);
 });
 
 test('B2 a local Jev Stop latch and prepared-review authority do not copy from another view',async()=>{
@@ -4957,6 +4957,46 @@ test('entry cards keep the last rated YES and NO display through same-market ref
     for(const side of ['yes','no'])assert.equal(f.elements.get(side+'SelectBUY').disabled,true,boundary);
   }
 });
+for(const panel of [true,false])test('Auto preflight refusal does not attribute a previous Stop to this attempt '+panel,async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z');
+  const state={enabled:true,workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3}};
+  const prior={state:'stopped',mode:'manual',reason:'user_stopped',stopPending:false,recoveryPending:false};
+  const refused={...prior,mode:'auto',reason:'startup_data_unavailable',setupBlocked:true,cycleLimit:3,remainingCycles:3,deadline:null};
+  for(const setupStatus of [undefined,refused]){
+    const f=await harness({panel,now,state,workflowStatus:prior,
+      workflowStartPreflight:{status:'observations_not_ready',reason:'collector_changed',setupStatus}});
+    await f.click('workflowStart');
+    await f.click('workflowStart');
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+    f.setNow(now+3000);
+    f.updateWorkflow(setupStatus||prior);
+    f.render();await f.flush();f.render();
+    const text=id=>f.elements.get(id).textContent;
+    assert.match(text('workflowStatus'),setupStatus?/Auto Start blocked.*startup_data_unavailable/:/^stopped$/);
+    assert.match(text('workflowControlResult'),/Auto did not start/);
+    assert.doesNotMatch(text('workflowStatus')+' '+text('workflowControlResult'),/user.stopped/i);
+    assert.equal(f.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_DISARM','AUTO_ARM'].includes(m.type)),false);
+    if(setupStatus)assert.match(text('workflowHelp'),/Check the BTC event and price/);
+    await f.click('workflowStop');
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+    assert.match(text('workflowControlResult'),/Run stopped/);
+  }
+
+  const fallback=await harness({panel,now,state,workflowStatus:prior,workflowStartResult:prior});
+  await fallback.click('workflowStart');
+  await fallback.click('workflowStart');
+  assert.match(fallback.elements.get('workflowControlResult').textContent,/Auto Start did not complete.*stopped run/);
+  assert.equal(fallback.elements.get('workflowStatus').textContent,'stopped');
+  assert.equal(fallback.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_DISARM','AUTO_ARM'].includes(m.type)),false);
+
+  const remote=await harness({panel,now,state,workflowStatus:{...prior,state:'starting',mode:'auto',reason:null,cycleLimit:3,remainingCycles:3}});
+  assert.match(remote.elements.get('workflowStatus').textContent,/Auto starting/);
+  remote.setNow(now+3000);
+  remote.updateWorkflow(refused);remote.render();await remote.flush();remote.render();
+  assert.equal(remote.elements.get('workflowStatus').textContent,'Auto Start blocked · startup_data_unavailable');
+  assert.equal(remote.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_DISARM','AUTO_ARM'].includes(m.type)),false);
+});
+
 test('VR2 startup blockers show safe concrete reasons and never promise automatic recovery for a stopped attempt',async()=>{
   for(const [code,phrase]of [['private_state_unverified','position and orders'],['execution_uncertain','uncertain'],['forecast_unavailable_or_changed','forecast'],['automatic_context_unavailable','transport'],['limits_required','limits'],
     ['declared_pool_required','Settings'],['own_ledger_unavailable','repair'],['own_fees_unknown','fees'],['own_contract_conflict','identity'],['own_opposite_positions','opposing'],['declared_cap_exceeded','working budget'],['run_cap_exceeded','spend limit'],['PRIVATE_CANARY','unknown']]){
@@ -4985,7 +5025,7 @@ test('Manual refusal replaces the previous Stop in the panel and identifies an e
   assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_STOP'),false);
   assert.equal(f.state.workflowPreferences.cycleLimit,3);
   await f.click('workflowStop');
-  assert.equal(status(),'stopped · user stopped');
+  assert.equal(status(),'stopped');
   assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
 });
 test('typed app-entry preflight rejection gives an actionable reason without accepting Start or overwriting mode preferences',async()=>{
@@ -5051,7 +5091,7 @@ test('SM2 Stop wins over an in-flight standalone Manual five start without autom
   const gate=deferred(),f=await harness({panel:true,state:{enabled:true},providerStatus:{configured:true,running:false},workflowStartGate:gate});
   const starting=f.click('toggleJev');await f.flush();assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
   await f.click('workflowStop');gate.resolve();await starting;assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
-  assert.equal(f.elements.get('workflowStatus').textContent,'stopped · user stopped');assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'),false);
+  assert.equal(f.elements.get('workflowStatus').textContent,'stopped');assert.equal(f.panelMessages.some(m=>m.type==='AUTO_ARM'),false);
   assert.equal(f.providerRequests.some(r=>r.body.action==='start'),false);
 });
 

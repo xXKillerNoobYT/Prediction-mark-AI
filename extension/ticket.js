@@ -353,7 +353,7 @@
       return shown(node)&&Array.from(node.querySelectorAll('*')).every(child=>control?.contains(child)||child===detail
         ||!child.matches('[aria-label],[aria-labelledby]')&&(!normalized(child.textContent)||shown(child)));
     }
-    function splitNameMatches(form,node,expected){
+    function splitNameMatches(form,node,expected,adjacentDetail=null){
       const agrees=name=>fieldName(name).toLowerCase()===expected.toLowerCase();
       const detail=splitPriceDetail(node);
       if(node.hasAttribute('aria-label')&&!agrees(detail?.quote||node.getAttribute('aria-label')))return false;
@@ -361,7 +361,7 @@
         const ids=normalized(node.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
         if(!ids.length||new Set(ids).size!==ids.length)return false;
         const refs=ids.map(id=>document.getElementById(id));
-        if(refs.some((ref,i)=>!ref||!form.contains(ref)||!splitCaptionShown(ref)||ref.hasAttribute('aria-labelledby')
+        if(refs.some((ref,i)=>!ref||!form.contains(ref)||!splitCaptionShown(ref,null,adjacentDetail)||ref.hasAttribute('aria-labelledby')
           ||ref.hasAttribute('aria-label')||document.querySelectorAll('#'+CSS.escape(ids[i])).length!==1)
           ||!agrees(refs.map(text).join(' ')))return false;
       }
@@ -393,6 +393,78 @@
     const targetMarket=o=>M.settlementFamily({...o,eventUrl:o.sourceUrl})==='closing_brti_at_least_target';
     const splitButton=(node,form)=>node?.tagName==='BUTTON'&&node.type==='button'&&node.form===form;
     const directionName=side=>side==='YES'?'Up':side==='NO'?'Down':null;
+    // A collapsed combobox and its own off-form listbox may share one label.
+    // Never use a hidden option as the selected value or as an action target.
+    function adjacentLabelOwners(control,key){
+      const refs=Array.from(document.querySelectorAll('[aria-labelledby~='+CSS.escape(key)+']'));
+      if(refs.length===1)return refs[0]===control&&!control.hasAttribute('aria-controls');
+      const id=control.getAttribute('aria-controls');
+      if(refs.length!==2||!control.matches('button[role="combobox"][aria-expanded="false"][aria-haspopup="listbox"]')
+        ||!control.id||document.querySelectorAll('#'+CSS.escape(control.id)).length!==1
+        ||!id||/\s/.test(id)||document.querySelectorAll('#'+CSS.escape(id)).length!==1
+        ||document.querySelectorAll('[aria-controls~='+CSS.escape(id)+']').length!==1)return false;
+      const list=document.getElementById(id);
+      if(!refs.includes(list)||list.getAttribute('aria-labelledby')!==key||list.closest('form')
+        ||!list.matches('ul[role="listbox"][tabindex="-1"]')||list.matches('[aria-label],[aria-multiselectable="true"]')
+        ||visible(list)||Array.from(list.querySelectorAll('*')).some(visible)
+        ||list.querySelector('a,button,input,select,textarea,[contenteditable],[role="button"],[role="combobox"],[role="listbox"]'))return false;
+      const options=Array.from(list.querySelectorAll('[role="option"]'));
+      const selected=options.filter(option=>option.getAttribute('aria-selected')==='true');
+      return options.length===2&&!options.some(option=>option.querySelector('[role="option"]'))
+        &&(selected.length===0||selected.length===1&&text(selected[0])===text(control));
+    }
+    // This presentation has no selected tab. The exact payout caption names
+    // the side. Each field instead references its adjacent label by ID.
+    function adjacentEntry(form,directions,review,payout){
+      if(!form.matches('form')||form.childElementCount!==1||form.firstElementChild.tagName!=='DIV'
+        ||form.matches('[action],[method],[target],[novalidate],[onsubmit]')
+        ||form.querySelector('a,textarea,select,[role="link"],[role="button"],[role="tab"],[role="radio"],[aria-checked],[aria-selected],[aria-pressed],[data-state],[data-selected]')
+        ||form.querySelectorAll('button').length!==6||form.querySelectorAll('label').length!==4
+        ||form.elements.length!==8||Array.from(form.elements).some(n=>!form.contains(n))
+        ||/\b(?:submit|confirm|place order|buy now|execute|cancel)\b/i.test(form.textContent)
+        ||directions.some(b=>b.matches('[role],[aria-label],[aria-labelledby],[title]'))
+        ||payout?.tagName!=='SPAN'||payout.parentElement.tagName!=='DIV'
+        ||!review.matches('button[type="submit"]')||review.form!==form||!enabledControl(review)
+        ||review.matches('[role],[aria-label],[aria-labelledby],[aria-description],[aria-describedby],[title],[name],[value],[form],[formaction],[formmethod],[formtarget],[formenctype],[formnovalidate]')
+        ||normalized(review.textContent)!=='Review order')return null;
+      const controls=Array.from(form.querySelectorAll('input,[role="combobox"]'));
+      const rows=new Set(),fields=new Map();
+      let detail,quote;
+      for(const control of controls){
+        const key=control.getAttribute('aria-labelledby');
+        if(!key||/\s/.test(key)||document.querySelectorAll('#'+CSS.escape(key)).length!==1
+          ||!adjacentLabelOwners(control,key)
+          ||!splitOwned(form,control)||!enabledControl(control)||!shown(control)
+          ||control.matches('[aria-label],[form],[title]')||control.labels?.length)return null;
+        const caption=document.getElementById(key),row=caption?.parentElement;
+        if(caption?.tagName!=='LABEL'||caption.hasAttribute('for')||row.tagName!=='DIV'
+          ||row.childElementCount!==2||row.firstElementChild!==caption||row.lastElementChild.tagName!=='DIV'
+          ||!row.lastElementChild.contains(control)||rows.has(row))return null;
+        rows.add(row);
+        const name=fieldName(text(caption));
+        if(fields.has(name))return null;
+        fields.set(name,control);
+        if(control.tagName==='BUTTON'){
+          if(!splitButton(control,form)||control.getAttribute('aria-expanded')!=='false'
+            ||!['Buy In','Time in force'].includes(name)||caption.control)return null;
+        }else{
+          if(!control.matches('input[type="text"][inputmode="numeric"]')||control.matches('[name],[id],[role]')
+            ||control.readOnly||control.getAttribute('aria-readonly')==='true')return null;
+          if(name==='Contracts'){
+            if(!/^\d+$/.test(control.placeholder)||caption.control)return null;
+          }else if(name==='Limit Price'){
+            detail=caption.querySelector('button');
+            if(!/^\d+¢$/.test(control.placeholder)||!splitButton(detail,form)||!enabledControl(detail)||!shown(detail)
+              ||caption.control&&caption.control!==detail||detail.getAttribute('aria-label')!=='bid and ask limit price detail'
+              ||detail.matches('[aria-labelledby],[role],[title]')||text(detail)
+              ||!/^Limit Price Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(text(caption)))return null;
+            quote=nativeQuote(text(caption));
+          }else return null;
+        }
+      }
+      if(fields.size!==4||!detail||!quote||new Set([...rows].map(r=>r.parentElement)).size!==1)return null;
+      return {review,detail,quote,quantity:fields.get('Contracts'),price:fields.get('Limit Price')};
+    }
     function splitDirection(form,o){
       if(!targetMarket(o)||!splitHeading()||o.title==='BTC 15 min'
         ||ticketHeadings(form).length||!enabledControl(form))return null;
@@ -427,9 +499,12 @@
           selected=side;
         }
       }
+      const payout=leaves.find(n=>n!==targets[0]);
+      const adjacent=!selected&&adjacentEntry(form,directions,reviews[0],payout);
+      if(adjacent)selected=text(payout)==='Payout if Up is correct'?'YES':text(payout)==='Payout if Down is correct'?'NO':null;
       if(!selected||o.selectedSide&&o.selectedSide!==selected
-        ||!splitTextMatches(form,leaves.find(n=>n!==targets[0]),'Payout if '+directionName(selected)+' is correct'))return null;
-      return {side:selected,controls};
+        ||!splitTextMatches(form,payout,'Payout if '+directionName(selected)+' is correct'))return null;
+      return {side:selected,controls,adjacent};
     }
     function splitTicketProblem(o){
       const forms=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]'),form=forms[0];
@@ -446,21 +521,25 @@
         const targets=all(form,'*').filter(node=>text(node)===identity[0]);
         if(!targets.length||!targets.every(node=>splitTextMatches(form,node,identity[0])))return 'split_target';
       }
-      const review=reviewButton(form,false);
-      if(!splitButton(review,form)||!splitTextMatches(form,review,'Review order'))return 'split_action';
+      const review=reviewButton(form,false),adjacent=direction?.adjacent;
+      if(!review||(!splitButton(review,form)&&adjacent?.review!==review)||!splitTextMatches(form,review,'Review order'))return 'split_action';
       const entry=entryFields(form,identity,direction);
       if(!entry||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price)
-        ||![entry.quantity,entry.price].every(node=>splitOwned(form,node)&&splitNameMatches(form,node,label(node))))return 'split_fields';
+        ||adjacent&&(entry.quantity!==adjacent.quantity||entry.price!==adjacent.price)
+        ||![entry.quantity,entry.price].every(node=>splitOwned(form,node)
+          &&splitNameMatches(form,node,label(node),node===adjacent?.price?adjacent.detail:null)))return 'split_fields';
       if(entry.reason)return entry.reason==='selected_side_or_action'?'split_action':'split_units';
       const units=all(form,'select,[role="combobox"]').filter(node=>/^(Buy|Sell|Close) in$/i.test(label(node)));
       if(units.some(node=>!splitSelection(form,node,'Contracts'))
         ||!splitSelection(form,selectorControl(form,'Time in force'),'Good till date'))return 'split_units';
       const pair=o.pairs.find(row=>row.side===entry.side);
-      const quote=entryTicketQuote(entry.price,form);
+      const quote=adjacent?.quote||entryTicketQuote(entry.price,form);
       if(!quote||quote!==awaitingQuote&&(quote.bid!==pair.bid||quote.ask!==pair.ask))return 'split_quote';
       if(direction){
         const limit=cents(entry.price.value,'cents');
-        if(quote===awaitingQuote||entry.unit!=='cents'||!Number.isSafeInteger(count(entry.quantity.value))||limit===null||limit>=100)return 'split_fields';
+        if(quote===awaitingQuote||entry.unit!=='cents'
+          ||!(adjacent&&entry.quantity.value==='')&&!Number.isSafeInteger(count(entry.quantity.value))
+          ||!(adjacent&&entry.price.value==='')&&(limit===null||limit>=100))return 'split_fields';
         return null;
       }
       const selected=all(form,'[role="tab"][aria-selected="true"],button[aria-pressed="true"],[role="button"][aria-pressed="true"]');
@@ -790,6 +869,32 @@
       return null;
     }
     function click(node,check){if(!node?.isConnected||!enabledControl(node)||!check())return false;writing=true;try{node.click();}finally{writing=false;}return true;}
+    // The adjacent-label ticket uses a submit-type button for its first
+    // Review. Cancel browser submission synchronously. Only the independently
+    // verified same-form Review below can complete preparation.
+    function openAdjacentReview(form,button,proposal,check){
+      const view=document.defaultView;
+      let seen=false,conflict=false;
+      const current=()=>{
+        if(!check())return false;
+        const o=readPublic().observation,d=splitDirection(form,o),a=d?.adjacent;
+        return a?.review===button&&d.side===proposal.side&&a.quantity===fields?.quantity&&a.price===fields.price
+          &&count(a.quantity.value)===proposal.quantity&&cents(a.price.value,'cents')===proposal.limits.recommendedCents
+          &&splitTicketProblem(o)===null;
+      };
+      function cancel(event){
+        if(event.target!==form&&event.submitter!==button)return;
+        event.preventDefault();
+        if(seen||event.target!==form||event.submitter!==button||!event.defaultPrevented||!current()){
+          conflict=true;
+          event.stopImmediatePropagation();
+        }
+        seen=true;
+      }
+      view.addEventListener('submit',cancel,true);
+      try{return click(button,current)&&!conflict;}
+      finally{view.removeEventListener('submit',cancel,true);}
+    }
     async function choose(scope,name,option,check){
       if(selected(scope,name)===option)return true;
       const control=selectorControl(scope,name);
@@ -1089,7 +1194,10 @@
       if(proposal.action==='BUY')summaryOrigin={form:fields.scope,binding:account.binding,scope:null,final:null};
       if(proof)guardedReview={proof,proposalId:proposal.id,tabId,quantity:proposal.quantity,limit:proposal.limits.recommendedCents,
         form:fields.scope,binding:JSON.stringify(account.binding),scope:null,final:null};
-      if(!click(review,()=>check()&&(!split||splitButton(review,scope))))return {verified:false,reason:'review_control_unavailable'};
+      const opened=split&&fields.direction?.adjacent
+        ?openAdjacentReview(scope,review,proposal,check)
+        :click(review,()=>check()&&(!split||splitButton(review,scope)));
+      if(!opened)return {verified:false,reason:'review_control_unavailable'};
       if(split)summaryOrigin.split=split;
       let reason='review_fields_unverified',result;
       try{

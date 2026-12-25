@@ -13,6 +13,7 @@ const {priorStartProofShape,ownsTransport}=require('./safety-supervisor.cjs');
 const RATINGS_REFRESH_MS=5000;
 // A held run can wait only for the quarter immediately following its verified market.
 const successorWindowMs=900000;
+const manualRatingsRecoveryMs=120000;
 
 function planningCosts(settings, estimate) {
   const decisionCosts={...settings.decisionCosts};
@@ -221,8 +222,15 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   }
   function ratingsDataState(safety,intent=analysisIntent){
     const market=safety?.ratingsOnlyMarket,prior=intent.market;
-    if((stateStore?.supported && !persistence.available)
-      || !matchesRatingsHold(safety,intent.incidentId,intent.generation) || !ownsAnalysisTransport(safety,intent))return null;
+    if(stateStore?.supported&&!persistence.available)return null;
+    if(intent.manualRatingsTransport){
+      const connection=getObserverConnection(),origin=intent.manualRatingsTransport;
+      if(intent.manualRatingsReconnect||connection?.generation!==origin.generation
+        ||connection?.disconnectSequence!==origin.disconnectSequence||connection?.hardDisconnectSequence!==origin.hardDisconnectSequence
+        ||connection?.instanceId!==origin.instanceId||connection?.connected!==true)
+        return reconcileManualRatingsReconnect(safety,intent,connection);
+    }
+    if(!matchesRatingsHold(safety,intent.incidentId,intent.generation) || !ownsAnalysisTransport(safety,intent))return null;
     if(intent.inherited||intent.manualRatingsCountdown)return heldMarketState(safety,intent);
     const start=Date.parse(prior.start),end=Date.parse(prior.end),time=now(),captured=Date.parse(prior.capturedAt);
     const refreshing=intent.sameMarketRefreshStartedAt;
@@ -283,7 +291,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     const time=now(),prior=intent.market,end=Date.parse(prior.end),ready=safety.ratingsOnlyReady===true;
     // Direct Manual analysis can wait through a missing book, never past
     // the first two minutes of the adjacent market without a new verified pair.
-    const grace=intent.manualRatingsCountdown?120000:successorWindowMs;
+    const grace=intent.manualRatingsCountdown?manualRatingsRecoveryMs:successorWindowMs;
     if(time<intent.checkedAt||time<Date.parse(prior.start)||time>=end+grace||!inheritedHoldAllowed(safety))return null;
     intent.checkedAt=time;
     let market=safety.ratingsOnlyMarket;
@@ -317,8 +325,52 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       ?{instanceId:intent.instanceId,generation:intent.generation,disconnectSequence:connection.disconnectSequence,
         hardDisconnectSequence:connection.hardDisconnectSequence}:null;
   }
+  function reconcileManualRatingsReconnect(safety,intent,connection){
+    const origin=intent.manualRatingsTransport,at=now(),disconnectedAt=Date.parse(connection?.lastDisconnectedAt);
+    if(!connection||!ownsTransport(origin,connection)||connection.hardDisconnectSequence!==origin.hardDisconnectSequence
+      ||!Number.isSafeInteger(connection.disconnectSequence)||connection.disconnectSequence!==origin.disconnectSequence+1
+      ||!connection.lastDisconnectReason||!Number.isFinite(disconnectedAt)||disconnectedAt<intent.startedAt
+      ||at<disconnectedAt||at<intent.checkedAt||analysisSession.phase!=='active'||!settings.roundLimit
+      ||at>=disconnectedAt+manualRatingsRecoveryMs||at>=Date.parse(intent.market.end)+manualRatingsRecoveryMs
+      ||safety?.observerInstanceId!==origin.instanceId||safety.observerGeneration!==connection.generation
+      ||safety.state!=='paused'||safety.ready!==false||safety.incidentId!==intent.incidentId||!inheritedHoldAllowed(safety)
+      ||!(connection.connected===false&&connection.generation===null||connection.connected===true&&typeof connection.generation==='string'
+        &&connection.generation&&connection.generation!==origin.generation&&connection.generation!==intent.manualRatingsReconnectFromGeneration))
+      return null;
+    if(intent.manualRatingsReconnect&&intent.manualRatingsReconnect.disconnectedAt!==disconnectedAt)return null;
+    if(!intent.manualRatingsReconnect){
+      intent.manualRatingsReconnect={disconnectedAt};
+      cancel();
+      lastForecast=null;
+    }
+    intent.checkedAt=at;
+    if(!connection.connected||safety.ratingsOnlyReady!==true)return 'reconnect';
+    const market=safety.ratingsOnlyMarket;
+    if(!freshRatingsMarket(market,at)||!market.exchangeContractId||Date.parse(market.capturedAt)<disconnectedAt)return 'reconnect';
+    let packet;
+    try{packet=readContext(settings);}catch{return 'reconnect';}
+    const o=packet?.current?.observation;
+    if(!packet?.current?.liveUsable||o?.acquisition?.status!=='paired'||o.acquisition.generation!==connection.generation
+      ||o.acquisition.capturedAt!==market.capturedAt||!ratingsPublishReady(packet))return 'reconnect';
+    if(o.roundKey!==market.roundKey||o.window?.start!==market.start||o.window.end!==market.end
+      ||o.exchangeContractId!==market.exchangeContractId)return null;
+    const candidate={...intent};
+    if(heldMarketState(safety,candidate)!=='ready')return null;
+    const rebound=transportRecord({...intent,generation:connection.generation});
+    if(!rebound||rebound.disconnectSequence!==connection.disconnectSequence||rebound.hardDisconnectSequence!==origin.hardDisconnectSequence
+      ||now()>=at+5000||now()>=sessionDeadline()||now()>=disconnectedAt+manualRatingsRecoveryMs)return null;
+    intent.market=candidate.market;
+    intent.successor=null;
+    intent.checkedAt=candidate.checkedAt;
+    intent.manualRatingsReconnectFromGeneration=origin.generation;
+    intent.generation=connection.generation;
+    intent.manualRatingsTransport=rebound;
+    intent.manualRatingsReconnect=null;
+    return 'ready';
+  }
   function bindContinuation(intent){
     if(intent.continuationMode==='manual')intent.transport=transportRecord(intent);
+    if(intent.manualRatingsCountdown)intent.manualRatingsTransport=transportRecord(intent);
     return intent;
   }
   function observeManualRecovery(safety){
@@ -540,8 +592,8 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       if(current==='ready'){
         if(state==='waiting_for_current_data')state='running';
         failureState();
-      }else if(current==='rollover'||current==='refresh'){
-        if(state!=='waiting_for_current_data')cancel();
+      }else if(current==='reconnect'||current==='rollover'||current==='refresh'){
+        if(current!=='reconnect'&&state!=='waiting_for_current_data')cancel();
         lastForecast=null;state='waiting_for_current_data';
       }else{
         const cause=!ownsAnalysisTransport(safety)?'observer_replaced'
@@ -795,7 +847,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     const safety=enforceSafety();
     let current = null;
     try { current = readContext(settings);contextFailure=null; } catch(error) { contextFailure=contextReason(error); }
-    if(ratingsOnly() && safety?.ratingsOnlyReady===true && current?.current?.usable)bindRatingsObservation(current.current.observation);
+    if(ratingsOnly()&&!analysisIntent.manualRatingsReconnect&&safety?.ratingsOnlyReady===true&&current?.current?.usable)bindRatingsObservation(current.current.observation);
     const sessionStatus = reconcileSession(current);
     reconcileManualMarket(current,safety);
     const screenshot = screenshotStatus(current);
@@ -821,6 +873,8 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(ratingsOnly()?['ratings_only']:[]),...(eligibleRecommendation?.reasonCodes || []),
     ];
     return {configured:!!key, running, purpose:ratingsOnly()?'ratings_only':null,
+      ...(analysisIntent?.manualRatingsReconnect?{manualRatingsReconnectPending:true}:{}),
+      ...(analysisIntent?.manualRatingsReconnectFromGeneration?{manualRatingsReconnectFromGeneration:analysisIntent.manualRatingsReconnectFromGeneration}:{}),
       ...(ratingsStopReason&&state==='safety_paused'?{ratingsStopReason}:{}),
       ...(manualRatingsPause?{manualRatingsPause:{...manualRatingsPause.proof}}:{}),
       ...(manualRatingsPause?.transport&&manualRatingsPause.intent.continuationMode==='manual'
@@ -849,7 +903,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   async function tick() {
     const safety=enforceSafety();reconcileSession(null);
     if (!running || !key) return {status:'not_started'};
-    if(safety&&safety.ready!==true&&!(ratingsOnly()&&safety.ratingsOnlyReady===true)){
+    if(analysisIntent?.manualRatingsReconnect||safety&&safety.ready!==true&&!(ratingsOnly()&&safety.ratingsOnlyReady===true)){
       noteWait('safety_wait');return {status:'waiting_for_current_data'};
     }
     if (busy) {noteWait('busy');return {status:'busy'};}
