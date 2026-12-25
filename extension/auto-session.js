@@ -436,6 +436,7 @@
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
         if(passiveReadLost(c)){lastClock=now();reason='source_recovery_wait';return status();}
         if(awaitingForm(c)){
+          if(c.autoForm.consumed&&lossBlock(c)==='loss_limit_reached')return stop('completed','loss_limit_reached');
           session.waitingForForm=true;lastClock=now();reason='private_state_unverified';return status();
         }
         const recoveredForm=recoveryPending&&session.waitingForForm===true;
@@ -615,8 +616,9 @@
           // The native submit was never clicked, so nothing traded: return the reservation and retry after a cooldown.
           lastSubmissionStage=result.order.noClickConfirmed===true?'not_clicked':null;
           release(record,0);if(countdownComplete()||expiredReply(token))return finishCountdown();
+          if(result.order.reason==='loss_budget_unverified')return stop('paused',result.order.reason);
           state='armed';
-          const failure=['loss_limit_reached','loss_budget_unverified'].includes(result.order.reason)?result.order.reason:'submission_not_confirmed';
+          const failure=result.order.reason==='loss_limit_reached'?result.order.reason:'submission_not_confirmed';
           return skip(failure,c,token,frozen);
         }
         lastSubmissionStage=kind==='FILLED'?'filled_receipt':'terminal_receipt';

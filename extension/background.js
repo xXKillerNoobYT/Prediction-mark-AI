@@ -3013,7 +3013,12 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
             ||latest.safetyState!=='healthy'||PublicRecords.contractFingerprint(latest.observation)!==review.binding.contractFingerprint)throw Error('own_execution_revoked');
           executionBook=await ownBook(latest.observation);
           const dispatchMarket=entryMarket?await currentRunEntryMarket(latest.observation):null;
-          if(auto&&!await ownExecution.confirmAutoLossPermit(record.ownPermit))throw Error('own_execution_revoked');
+          if(auto&&!await ownExecution.confirmAutoLossPermit(record.ownPermit)){
+            if(record.dispatched||!await ownExecution.releaseUnclaimedAutoLossPermit(record.ownPermit))throw Error('own_execution_revoked');
+            record.ownPermit=null;
+            workflow?.releaseReview(message.reviewId);
+            return {order:{kind:'PAUSED',reason:'loss_budget_unverified',noClickConfirmed:true}};
+          }
           checkManualRouting();
           if(entryMarket&&(!dispatchMarket||!samePublicContract(dispatchMarket.identity,entryMarket.identity)
             ||dispatchMarket.observation.acquisition.generation!==entryMarket.observation.acquisition.generation

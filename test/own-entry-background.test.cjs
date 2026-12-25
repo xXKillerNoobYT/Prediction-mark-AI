@@ -2226,6 +2226,66 @@ for(const fault of ['unverified ticket','insufficient funds','incomplete coverag
   });
 }
 
+test('LOSS predelivery known no-click releases only the unsent Auto reservation',async()=>{
+  for(const side of ['YES','NO']){
+    const f=await manualBuyCycle(side,0,null,'auto');
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,maxLossCents:8,minRating:8}});
+    assert.equal(started.automatic.state,'armed');
+    vm.runInContext('ownExecution.confirmAutoLossPermit=async()=>false',f.context);
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    await tick();
+    const current=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(current.automatic.reason,'loss_budget_unverified',JSON.stringify(current));
+    const attempt=f.state.appOwnedEntryJournal.ledger.attempts[0];
+    assert.equal(attempt.state,'NO_CLICK');
+    assert.equal(attempt.remainingQuantity,0);
+    assert.equal(attempt.brokerOrderId,null);
+    const book=await f.call({type:'OWN_POOL_STATUS'});
+    assert.equal(book.budget.reservedCents,0);
+    await tick();await tick();
+    assert.equal(f.events.filter(e=>e.event==='COMMIT').length,0);
+    assert.equal(f.events.filter(e=>e.event==='PREPARE').length,1);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+test('LOSS receipt-only form completes at the exact verified Auto cap',async()=>{
+  for(const side of ['YES','NO'])for(const kind of ['FILLED','PENDING']){
+    const f=await manualBuyCycle(side,1,'mid-window','auto',{nativeStatus:kind});
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,maxLossCents:8,minRating:8}});
+    assert.equal(started.automatic.state,'armed');
+    await tick();
+    const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    assert.equal(attempts.at(-1).state,kind);
+    assert.equal((await vm.runInContext('automaticContext()',f.context)).lossBudget.exposureCents,8);
+    f.broker.ticket={verified:false,reason:'current_market_not_verified',identityReason:'split_action'};
+    f.broker.binding={};
+    const auto=await tick();
+    assert.equal(auto.reason,'loss_limit_reached');
+    assert.equal(auto.state,'completed');
+    let current=await f.call({type:'WORKFLOW_STATUS'});
+    for(let i=0;i<20&&current.stopPending;i++){
+      await new Promise(setImmediate);
+      current=await f.call({type:'WORKFLOW_STATUS'});
+    }
+    assert.equal(current.automatic.state,'completed',JSON.stringify(current));
+    assert.equal(current.automatic.reason,'loss_limit_reached');
+    if(current.stopPending){
+      assert.equal(kind,'PENDING');
+      assert.equal(current.reason,'stop_unconfirmed');
+    }else{
+      assert.equal(current.reason,'loss_limit_reached');
+      assert.equal(current.state,'completed');
+    }
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+    await tick();
+    assert.equal(f.clicks(),1);
+    assert.equal(f.events.filter(e=>e.event==='COMMIT').length,1);
+    assert.equal(f.events.some(e=>['CANCEL','PREPARE_CANCEL'].includes(e.event)),false);
+  }
+});
+
 test('LOSS worker enforces the reviewed Auto loss boundary through the actual reservation',async()=>{
   for(const side of ['YES','NO'])for(const allowed of [true,false]){
     const f=await manualBuyCycle(side,0,null,'auto',{ask:6,reviewFees:allowed?2:3});

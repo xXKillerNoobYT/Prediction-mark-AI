@@ -252,7 +252,9 @@
       if(next!=='paused'||!['execution_uncertain','jev_paused','source_or_safety_paused','manual_action'].includes(why))finalEntryHold=null;
       manualContinuation=null;
       entryRecovery=null;manualCheck=null;checkTask=null;
-      ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;automatic.disarm(why);
+      ++generation;state='paused';reason='stop_unconfirmed';recoveryPending=false;readRecovery=false;
+      const auto=automatic.status();
+      if(next!=='completed'||why!=='loss_limit_reached'||auto.state!=='completed'||auto.reason!==why)automatic.disarm(why);
       if(next==='completed'&&why==='countdown_complete')remainingCycles=0;
       const intent=stopIntent={next,why,attempts:0,actionsPaused:false,createdAt:now(),historicalStop:why==='user_stopped',finalHold,
         nativePause:{firstEligibleAt:null,lastAttemptAt:null,lastObservedAt:null,attempts:0,clockInvalid:false}};

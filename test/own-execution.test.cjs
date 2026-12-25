@@ -1191,3 +1191,32 @@ test('LOSS a guarded permit cannot dispatch after Stop or a changed journal revi
     assert.equal(f.data().ledger.attempts[0].state,'DISPATCHED');
   }
 });
+
+test('LOSS only an exact unclaimed Auto loss permit can release an unsent debit',async()=>{
+  for(const scenario of ['release','stop before claim','claimed','uncertain','forged permit']){
+    const f=fixture();await f.init({mode:'auto'});
+    const {review,context}=f.offer();context.maxLossCents=42;
+    const permit=await f.store.reserveForCommit(review,context);
+    if(['claimed','uncertain'].includes(scenario)){
+      assert.equal(await f.store.confirmAutoLossPermit(permit),true);
+      assert.ok(f.store.claimPermit(permit));
+    }
+    if(scenario==='uncertain'){
+      f.advance(1);
+      await f.store.recordNativeOutcome(permit.attemptId,{kind:'unknown'});
+    }
+    if(scenario==='stop before claim')await f.store.stopRun({runId:'run1'});
+    const before=f.data();
+    const released=await f.store.releaseUnclaimedAutoLossPermit(scenario==='forged permit'?{...permit}:permit);
+    assert.equal(released,['release','stop before claim'].includes(scenario));
+    if(released){
+      assert.equal(f.data().ledger.attempts[0].state,'NO_CLICK');
+      assert.equal((await f.store.readBook()).budget.reservedCents,0);
+      assert.equal(f.store.claimPermit(permit),null);
+      assert.equal(await f.store.releaseUnclaimedAutoLossPermit(permit),false);
+    }else{
+      assert.deepEqual(f.data(),before);
+      assert.equal((await f.store.readBook()).budget.reservedCents,42);
+    }
+  }
+});

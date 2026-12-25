@@ -532,6 +532,32 @@
         }catch{return false;}
       });
     }
+    function releaseUnclaimedAutoLossPermit(permit){
+      const grant=permits.get(permit);
+      if(!grant||grant.used||grant.mode!=='auto'||grant.context.maxLossCents===undefined)return Promise.resolve(false);
+      // Invalidate the one-use permit before waiting on storage. Only an unclaimed permit proves no dispatch here.
+      permits.delete(permit);
+      decoders.delete(permit.attemptId);
+      return enqueue(async()=>{
+        try{
+          const previous=await load(),s=previous.ledger;
+          const attempt=s.attempts.find(row=>row.attemptId===permit.attemptId);
+          const context=previous.contexts.find(row=>row.attempt.attemptId===permit.attemptId);
+          if(s.ledgerId!==permit.ledgerId||s.revision<permit.revision||!attempt||!context
+            ||attempt.runId!==grant.context.runId||attempt.state!=='DISPATCHED'||attempt.reviewId!==permit.reviewId
+            ||attempt.reviewFingerprint!==grant.fingerprint||context.receipt!==null||context.completion
+            ||context.attempt.submitRequestId!==permit.submitRequestId
+            ||stable(context.attempt.binding)!==stable(receiptBinding(permit.binding)))return false;
+          const at=now();
+          const ledger=core.applyNoClick(s,{kind:'affirmed-no-click',clicked:false,dispatched:false,
+            expectedRevision:s.revision,attemptId:permit.attemptId,accountScope:s.accountScope,
+            contractFingerprint:attempt.contractFingerprint,reviewFingerprint:attempt.reviewFingerprint,
+            observedAt:at,receivedAt:at,at});
+          await persist(previous,{...previous,ledger});
+          return true;
+        }catch{return false;}
+      });
+    }
     function claimPermit(permit){const grant=permits.get(permit);if(!grant||grant.used)return null;permits.delete(permit);
       if(!current(grant.token,grant.context)||held||grant.context.maxLossCents!==undefined&&grant.lossChecked!==true
         ||grant.outcomes!==null&&grant.outcomes!==outcomeGeneration)return null;
@@ -684,7 +710,7 @@
     }
     const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
-    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,readAutoLoss,receiptStage,reserveForCommit,confirmAutoLossPermit,claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
+    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,readAutoLoss,receiptStage,reserveForCommit,confirmAutoLossPermit,releaseUnclaimedAutoLossPermit,claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
   }
   // History is account-wide. These facts never enter the execution journal or an ownership proof.
   const activitySchema='predict-activity/v1',activityRange=14*86400000;
