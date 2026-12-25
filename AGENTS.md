@@ -10,7 +10,8 @@
 
 Isaac's standing instruction for this project is to install completed runtime fixes locally and tell him when the next reload is ready. Follow this through verification without waiting for a separate install request. Respect an explicit staging-only, review-only or stop instruction.
 
-- Specialists send tested changes to the coordinator. One installer handles the combined build after its checks and independent review pass. Follow the update procedure in `docs/observer-facts.md`.
+- Specialists send tested changes to the coordinator. For completed fixes, run the full Windows checks, obtain independent review of the exact revision, and merge the authorized changes into `main` through a protected PR once required checks pass. Keep a blocked PR in draft and report the blocker. Never bypass checks, push directly to `main`, or mix in unrelated work.
+- Use one installer for the combined build. Follow `docs/observer-facts.md`, prefer a supported connected update, and preserve current settings. Verify that the installed runtime matches the reviewed files. Track merge, local installation, Edge reload and live behavior separately. A local fix explicitly requested while remote checks are pending still needs successful local tests and independent review.
 - Verify the installed files against the reviewed build and check the running companion. Only then tell Isaac to reload or re-enable BTC Market Observer in Edge. Leave that step to him unless he asks otherwise.
 - If the install is blocked, say what failed and that the reload is pending. Preserve the tested build and continue when the blocker clears. A staged patch, passing tests or a package alone cannot establish reload readiness.
 - Keep orders, unresolved receipts and history intact. Installation grants no permission to start Jev, Manual or Auto, place orders, or publish changes.
