@@ -36,6 +36,7 @@ function workflowHealth(value){
     'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
     'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain','blocked'];
+  if(value.mode==='auto')reasons.push('loss_limit_reached');
   if(value.mode==='manual'&&value.state==='stopped'&&value.stopPending===false&&value.recoveryPending===false&&value.deadline===null)
     reasons.push('declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict',
       'own_opposite_positions','declared_cap_exceeded','run_cap_exceeded');

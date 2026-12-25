@@ -14,6 +14,16 @@ test('workflow receipts preserve bounded Auto failure codes and redact unexpecte
   assert.equal(workflowHealth({mode:'auto',state:'paused',reason:'jev_or_safety_paused PRIVATE_CANARY'}).reason,'blocked');
 });
 
+test('workflow receipts preserve the Auto loss stop reason without loss amounts',()=>{
+  const {workflowHealth}=require('../companion/observer-transport.cjs');
+  const stopped={mode:'auto',state:'stopped',reason:'loss_limit_reached',lossCents:73};
+  const result=workflowHealth(stopped);
+  assert.equal(result.reason,'loss_limit_reached');
+  assert.equal(Object.hasOwn(result,'lossCents'),false);
+  assert.equal(workflowHealth({...stopped,mode:'manual'}).reason,'blocked');
+  assert.equal(workflowHealth({...stopped,reason:'loss_limit_reached PRIVATE_CANARY'}).reason,'blocked');
+});
+
 test('only stopped Manual preflight exposes approved app-entry refusal codes',()=>{
   const {workflowHealth}=require('../companion/observer-transport.cjs');
   const stopped={mode:'manual',state:'stopped',stopPending:false,recoveryPending:false,deadline:null};
