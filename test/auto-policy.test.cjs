@@ -212,6 +212,15 @@ test('both entry triggers use one exact side decision and respect marketable who
     const args={...f,privateContext,collectorCommandId:1,tabId:1,entry:{state:'none',hold:false}};
     const make=threshold=>Live.build({...args,threshold},T).sides[side][0];
     const p=make(10),manual=Live.entryDecision(p,7,T),auto=Live.entryDecision(p,9,T);
+    const below=Live.build({...args,entryMode:'manual',threshold:10},T).sides[side][0];
+    assert.equal(below.eligible,true);
+    assert.equal(below.threshold,1);
+    assert.equal(below.syncEligible,false);
+    const syntheticSix={...below,strength:6};
+    assert.equal(Live.manualEntryDecision(syntheticSix,T).eligible,true);
+    assert.equal(Live.entryDecision(syntheticSix,8,T).blocker,'strength_below_entry_threshold');
+    assert.equal(Live.manualEntryDecision({...syntheticSix,strength:null},T).eligible,false);
+    assert.equal(Live.manualEntryDecision({...syntheticSix,reasons:['ticket_contract_identity']},T).blocker,'ticket_contract_identity');
     assert.deepEqual(manual,auto);
     assert.equal(manual.side,side);assert.equal(manual.score,9);assert.equal(manual.limitCents,36);
     assert.equal(manual.baseEligible,true);assert.equal(manual.eligible,true);assert.equal(manual.blocker,null);

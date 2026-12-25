@@ -124,13 +124,16 @@ async function compare(f, side, score, threshold) {
   const {args,proposals,roundKey} = await f.read();
   const manualBook = {...args.executionBook,activeRun:{...args.executionBook.activeRun,mode:'manual'}};
   for (const minimum of [threshold-1,threshold]) {
-    const manual = Proposals.build({...args,executionBook:manualBook,threshold:minimum},f.clock.t);
+    const manual = Proposals.build({...args,entryMode:'manual',executionBook:manualBook,threshold:minimum},f.clock.t);
     for (const name of ['YES','NO']) {
-      const decision = Proposals.entryDecision(manual.sides[name][0],minimum,f.clock.t);
-      assert.deepEqual(Proposals.entryDecision(proposals.find(p=>p.side===name),minimum,f.clock.t),decision);
+      const decision = Proposals.manualEntryDecision(manual.sides[name][0],f.clock.t);
+      const auto = Proposals.entryDecision(proposals.find(p=>p.side===name),minimum,f.clock.t);
+      assert.equal(auto.baseEligible,decision.baseEligible);
       const withinPriceLimit = score>=7;
       assert.equal(decision.baseEligible,name===side && withinPriceLimit,decision.reasons.join(','));
-      assert.equal(decision.eligible,name===side && withinPriceLimit && score>=minimum);
+      assert.equal(decision.eligible,name===side && withinPriceLimit);
+      assert.equal(manual.sides[name][0].eligible,decision.eligible);
+      assert.equal(auto.eligible,decision.eligible && score>=minimum);
       if (name===side) {
         assert.equal(decision.score,score);
         if (!withinPriceLimit) {

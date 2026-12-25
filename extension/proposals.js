@@ -77,7 +77,8 @@
       const validUntil=Math.min(value.initialBuyQuoteProof?.validUntil??Infinity,Date.parse(value.expiresAt),Date.parse(value.currentQuoteObservedAt)+5000,Date.parse(privateContext?.observedAt)+5000,
         appEntry?(app?.book.validatedAt??-Infinity)+5000:Infinity,Date.parse(observation?.window?.end));
       sides[side].push(Object.freeze({...value,tabId,collectorCommandId,availableDeclaredCents,validFrom:now,validUntil:Number.isFinite(validUntil)?validUntil:null,eligibilityScope:appEntry?'app-owned-entry':'verified-private-context',reasons,eligible:reasons.length===0,
-        syncEligible:!value.initialBuyQuoteProof&&reasons.length===0&&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
+        syncEligible:!value.initialBuyQuoteProof&&reasons.length===0&&(action!=='BUY'||args.entryMode!=='manual'||value.strength>=args.threshold)
+          &&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
           &&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY'),feeCents:fee,reviewedTradingNetCents,
         netProfitCents:value.estimatedProceedsCents!==null&&value.entryCostCents!==null&&entryFees!==null&&fee!==null
           ?value.estimatedProceedsCents-value.entryCostCents-entryFees-fee:null}));
@@ -110,6 +111,9 @@
     return {side:p?.side??null,roundKey:p?.roundKey??null,contractFingerprint:p?.contractFingerprint??null,score:p?.strength??null,
       limitCents:p?.limits?.recommendedCents??null,quantity:p?.quantity??null,expiresAt:p?.expiresAt??null,
       availableDeclaredCents:p?.availableDeclaredCents??null,requiredCents,shortfallCents,baseEligible,eligible:!reasons.length,blocker:reasons[0]??null,reasons};
+  }
+  function manualEntryDecision(proposal,now=Date.now()){
+    return entryDecision(proposal,1,now);
   }
   function advisoryPrices(value){
     const {minimumCents,recommendedCents,maximumCents}=value.limits;
@@ -146,6 +150,6 @@
     }
     return {current:model.current,sides,position:{state:'unknown'},orders:{state:'unknown'},purpose:'ratings_only'};
   }
-  const api={build,ratings,appContext,entryDecision,rating:A.rating,POLICY:A.POLICY};
+  const api={build,ratings,appContext,entryDecision,manualEntryDecision,rating:A.rating,POLICY:A.POLICY};
   if(typeof module!=='undefined')module.exports=api;root.Proposals=api;
 })(globalThis);

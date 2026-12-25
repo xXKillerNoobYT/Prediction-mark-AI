@@ -102,7 +102,7 @@
     return rows.length===1||rows.every(row=>['sourceUpdatedAt','bidVenueTimestamp','askVenueTimestamp'].every(key=>row.quoteEvidence[key]===rows[0].quoteEvidence[key])
       &&[row.quoteEvidence.bidVenueTimestamp,row.quoteEvidence.askVenueTimestamp].every(at=>fresh(at,now)&&Date.parse(at)>=Date.parse(o.window.start)));
   }
-  function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents,executionBook},now=Date.now()) {
+  function buildScenarios({forecast,observation,spot,running,jevRunning=running,position,threshold=7,entryMode,sessionDeadline=null,orderSizing,runningCostEstimate,settlementFeeCents,executionBook},now=Date.now()) {
     threshold=Number.isInteger(threshold)&&threshold>=1&&threshold<=10?threshold:7;
     const estimate=E.buildEstimate(forecast),s=P.snapshot(observation,spot,!running,'unknown',now);
     const identity=o=>P.contractFingerprint?P.contractFingerprint(o):JSON.stringify([o?.roundKey,o?.terms]);
@@ -136,7 +136,7 @@
       const common={side,roundKey:observation?.roundKey||null,sourceUrl:observation?.sourceUrl||null,
         inputAsOf:forecast?.inputAsOf||null,inputFingerprint:forecast?.inputFingerprint||null,contractFingerprint,expiresAt:forecast?.expiresAt||null,
         quoteKind:q?q.implied?'implied':'observed':'unavailable',quoteObservedAt:q?.observedAt||null,currentQuoteObservedAt:liveQuotes[side]?.observedAt||null,
-        threshold,sessionDeadline,policy:POLICY,eligibilityScope:'public-scenario',quoteStateVerified,
+        sessionDeadline,policy:POLICY,eligibilityScope:'public-scenario',quoteStateVerified,
         automaticReasons:quoteStateVerified?[]:['quote_state_unverified'],bidCents:actual?q.bid:null,askCents:actual?q.ask:null,ratingLabel:'Price-aware heuristic capped by recommendation strength; not win probability',recommendationStrength:current?estimate?.strength:null,actionConfidence:current&&Number.isFinite(forecast?.actionConfidence)&&forecast.actionConfidence>=0&&forecast.actionConfidence<=1?forecast.actionConfidence:null,probability:current?p:null,forecastAgeMs:forecast?now-Date.parse(forecast.inputAsOf):null,
         feeCents:null,hypotheticalFeeCents:2,netProfitCents:null};
       const actions=held&&position.side===side?['BUY_MORE','HOLD','CLOSE']:['BUY'];
@@ -158,7 +158,8 @@
         if(action!=='CLOSE'&&!current)reasons.push('forecast_unavailable_or_changed');
         if(action==='CLOSE'&&(!running||!s.usable))reasons.push('observation_unavailable');
         if(!quoteReady)reasons.push('fresh_observed_quote_required');
-        if(action!=='CLOSE'&&(strength===null||strength<threshold))reasons.push('strength_below_entry_threshold');
+        const minimum=entryMode==='manual'&&action==='BUY'?1:threshold;
+        if(action!=='CLOSE'&&(strength===null||strength<minimum))reasons.push('strength_below_entry_threshold');
         let available=0,quantity=1,limits=null;
         if(action==='CLOSE') {
           if(!held||position.side!==side)reasons.push('matching_position_required');
@@ -183,7 +184,7 @@
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
         const ratingLabel=entry?'Entry EV heuristic; 5 is estimated break-even after assumed trading fees; not Jev confidence or win probability; not empirically calibrated'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
-        const proposal={...common,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
+        const proposal={...common,threshold:minimum,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
           ...(entry?{probability:current?entryProbability:null}:{}),...(entry&&entryHistoryKey?{entryHistoryKey}:{}),
           valuationLimitCents:entry?entryLimit:null,ratingLabel,publicInputsReady:current&&quoteReady,action,mode:action==='CLOSE'?'CLOSE':action==='HOLD'?'HOLD':'BUY',strength,scenarioEdgeCents:edge,
           quantity,sizing,availableCloseQuantity:action==='CLOSE'?available:null,limits,eligible:reasons.length===0,reasons,

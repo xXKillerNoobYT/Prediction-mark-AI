@@ -113,11 +113,6 @@ async function harness(options = {}) {
             if(epoch===entryEpoch)entryPending=false;return entryView(epoch,structuredClone(options.entryStatus),epoch===entryEpoch);
           });entryQueue=task;return task;
         }
-        if(message.type==='WORKFLOW_RECHECK_BUY'){
-          const response=await options.onRecheck(message);
-          workflowStatus=response.workflow;
-          return response;
-        }
         if(message.type==='WORKFLOW_STATUS'){
           if(options.failedWorkflowStatus)throw Error('fixture workflow unavailable');
           return {...workflowStatus,automatic:automaticStatus};
@@ -664,7 +659,7 @@ async function compactMirror(side='YES'){
 
 const displayedPrices=(view,side)=>['Minimum','Recommended','Maximum'].map(field=>view.elements.get(side+field).textContent);
 
-for(const panel of [true,false])test('Manual recheck sends one explicit request for this market with no Buy or new Start '+panel,async()=>{
+for(const panel of [true,false])test('Manual recovery follows worker status without a Recheck button, Buy or new Start '+panel,async()=>{
   const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const current=fixture.state.observation,deadline=new Date(Date.parse(current.window.start)+3*900000).toISOString();
   const ratingsBinding={ratingsIncidentId:'prior',observerGeneration:'fixture'};
@@ -677,20 +672,12 @@ for(const panel of [true,false])test('Manual recheck sends one explicit request 
       incidentId:'prior',observerGeneration:'fixture'}};
   snapshot.ticket={verified:false,reason:'current_market_not_verified',identityReason:'split_units'};
   snapshot.binding={};
-  const messages=[];
   const f=await harness({...fixture,panel,proposals:true,providerStatus,workflowStatus,executionBook:book,privateSnapshot:snapshot,
-    automaticStatus:{state:'disarmed',recoveryPending:false},diagnostics:true,
-    onRecheck:message=>{
-      messages.push(structuredClone(message));
-      return messages.length===1?{workflow:{...workflowStatus,automatic:{state:'disarmed'},manualEntryCheckId:'second'},reason:'ticket_unverified'}
-        :{workflow:{...workflowStatus,manualEntryCheckId:undefined,purpose:undefined,state:'paused',recoveryPending:true},reason:null};
-    }});
+    automaticStatus:{state:'disarmed',recoveryPending:false},diagnostics:true});
   for(let i=0;i<3;i++){f.render();await f.flush();}
   if(!panel){await f.click('checkTicket');await f.flush();f.render();await f.flush();}
-  const button=f.elements.get('workflowRecheckBuy');
-  assert.equal(button.hidden,false);assert.equal(button.disabled,false);
-  assert.match(f.elements.get('workflowHelp').textContent,/Contracts/);
-  assert.equal(messages.length,0);
+  assert.equal(f.elements.has('workflowRecheckBuy'),false);
+  assert.match(f.elements.get('workflowHelp').textContent,/Contracts.*automatically/);
   const report=f.diagnosticRequests.at(-1).manualUiDiagnostic;
   assert.equal(report.context.nativeBindingPresent,false);
   assert.equal(report.ticket.identityReason,'split_units');
@@ -699,13 +686,12 @@ for(const panel of [true,false])test('Manual recheck sends one explicit request 
   assert.match(f.elements.get('yesActionReason').textContent,/Contracts/);
   assert.equal(JSON.stringify(report).includes('test-once'),false);
   assert.throws(()=>PublicRecords.sanitizeManualUiDiagnostic({...report,ticket:{...report.ticket,identityReason:'unexpected private text'}}));
-  await Promise.all([f.click('workflowRecheckBuy'),f.click('workflowRecheckBuy')]);await f.flush();
-  assert.deepEqual(messages,[{type:'WORKFLOW_RECHECK_BUY',checkId:'test-once',roundKey:current.roundKey}]);
-  assert.match(f.elements.get('workflowControlResult').textContent,/Contracts/);
-  await f.click('workflowRecheckBuy');await f.flush();
-  assert.equal(messages[1].checkId,'second');
-  assert.match(f.elements.get('workflowControlResult').textContent,/fresh forecast/);
-  assert.equal(button.hidden,true);
+  f.updateWorkflow({manualEntryCheckId:undefined,entryRecoveryPending:true});
+  f.render();await f.flush();f.render();await f.flush();
+  assert.match(f.elements.get('workflowHelp').textContent,/automatically/);
+  f.updateWorkflow({purpose:undefined,entryRecoveryPending:false,state:'paused',recoveryPending:true});
+  f.render();await f.flush();f.render();await f.flush();
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_RECHECK_BUY'),false);
   for(const side of ['yes','no'])assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
   assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','WORKFLOW_STOP','AUTO_ARM'].includes(m.type)
     ||['PREPARE','COMMIT','ARM'].includes(m.event)),false);
@@ -742,6 +728,26 @@ test('Manual EV cards show direct inactive prices on both sides without authoriz
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
       assert.match(f.elements.get(side+'FillState').textContent,/fresh|stale/i);
     }
+  }
+});
+
+for(const side of ['YES','NO'])test('Manual EV 9 stays passive on recovery and reopening both views '+side,async()=>{
+  const fixture=candidateFixture(side,side==='YES'?{bid:34,ask:36}:{bid:64,ask:66});
+  const prefix=side.toLowerCase(),snapshot=privateFixture(fixture);
+  snapshot.binding.side=side;
+  fixture.state.liveSyncEnabled=true;
+  for(const panel of [true,false,true,false]){
+    const f=await harness({...fixture,panel,proposals:true,privateSnapshot:snapshot,
+      executionBook:ownedBookFixture(fixture,snapshot),workflowStatus:{mode:'manual',state:'paused',recoveryPending:true}});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+    await f.click(prefix+'SelectBUY');
+    f.updateWorkflow({state:'running',recoveryPending:false});
+    for(let i=0;i<3;i++){f.render();await f.flush();}
+    assert.equal(f.elements.get(prefix+'ActionStrength').textContent,'9');
+    assert.equal(f.elements.get(prefix+'Candidate').textContent,'Recommended');
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+    assertPassivePanel(f);
   }
 });
 
@@ -2538,21 +2544,59 @@ for(const side of ['YES','NO'])for(const minimum of [7,8]){
       await f.click('checkTicket');
       const name=side.toLowerCase();
       assert.equal(f.elements.get(name+'ActionStrength').textContent,String(score));
-      assert.equal(f.elements.get(name+'SelectBUY').disabled,score<minimum);
+      assert.equal(f.elements.get(name+'Candidate').textContent,score<minimum?'Not recommended':'Recommended');
+      assert.equal(f.elements.get(name+'SelectBUY').disabled,score===6);
+      if(score===6)assert.match(f.elements.get(name+'FillState').textContent,/34¢.*32¢/);
       assert.equal(f.elements.get((side==='YES'?'no':'yes')+'SelectBUY').disabled,true);
       assert.equal(f.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_ARM'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
     }
   });
 }
 
-test('Manual action threshold follows the active frozen limit instead of the legacy strength setting',async()=>{
-  for(const [active,saved,disabled]of [[9,9,false],[10,9,true]]){
+for(const side of ['YES','NO'])for(const panel of [true,false])
+test('Manual below-warning EV 7 takes one explicit click through Review '+side+' '+panel,async()=>{
+  const fixture=candidateFixture(side,side==='YES'?{bid:30,ask:34}:{bid:66,ask:70});
+  fixture.providerStatus.lastForecast.probabilityYes=side==='YES'?.41:.59;
+  fixture.state.workflowPreferences={mode:'manual',limits:{minRating:8},autoMinRating:9};
+  fixture.state.liveSyncEnabled=true;
+  const snapshot=privateFixture(fixture),prefix=side.toLowerCase();
+  snapshot.binding.side=side;
+  const options={...fixture,privateSnapshot:snapshot,panel,proposals:true,executionBook:ownedBookFixture(fixture,snapshot),
+    workflowStatus:{mode:'manual',state:'running',limits:{minRating:8}}};
+  const f=await harness(options);
+  await f.click('checkTicket');
+  assert.equal(f.elements.get(prefix+'ActionStrength').textContent,'7');
+  assert.equal(f.elements.get(prefix+'Candidate').textContent,'Not recommended');
+  assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+  assertPassivePanel(f);
+  snapshot.ticket={verified:false,reason:'ticket_contract_identity'};
+  await f.click('checkTicket');
+  assert.equal(f.elements.get(prefix+'SelectBUY').disabled,true);
+  await f.click(prefix+'SelectBUY');
+  snapshot.ticket={verified:true,stage:'ENTRY'};
+  await f.click('checkTicket');
+  assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
+  assertPassivePanel(f);
+  await f.click(prefix+'SelectBUY');
+  const messages=f.panelMessages.filter(m=>['PREPARE','COMMIT','ARM','UPDATE'].includes(m.event));
+  assert.deepEqual(messages.map(m=>m.event),['PREPARE','COMMIT']);
+  assert.equal(messages[0].proposal.threshold,1);
+  assert.equal(messages[0].proposal.syncEligible,false);
+  assert.equal(messages[0].proposal.side,side);
+  assert.equal(messages[1].reviewId,'fixture-review');
+  f.render();await f.flush();await f.click('checkTicket');
+  assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
+});
+
+test('Manual warning follows the active frozen limit without disabling Buy',async()=>{
+  for(const [active,saved,label]of [[9,9,'Recommended'],[10,9,'Not recommended']]){
     const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;fixture.providerStatus.lastForecast.strength=5;
     fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:saved}};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:active}}});
     await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'9');
-    assert.equal(f.elements.get('yesSelectBUY').disabled,disabled);
-    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`9/10.*minimum ${active}/10`));
+    assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+    assert.equal(f.elements.get('yesCandidate').textContent,label);
+    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`9/10.*warning ${active}/10`));
     assert.equal(f.elements.get('manualSessionRating').value,active);
     assert.equal(f.elements.get('autoSessionRating').value,saved);
   }
@@ -2565,7 +2609,7 @@ test('preview strength uses saved run settings while Manual locks still require 
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus});
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     assert.match(f.elements.get('yesFillState').textContent,/Fill blocked/);
-    assert.match(f.elements.get('yesFillState').textContent,/9\/10.*minimum 5\/10/);
+    assert.match(f.elements.get('yesFillState').textContent,/9\/10.*warning 5\/10/);
     assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Fill eligible/);
     await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(value=>value.event==='PREPARE'),false);
   }
@@ -4530,7 +4574,7 @@ test('Live Sync follows the verified run or saved mode without a third threshold
   await f.flush();assert.equal(f.state.strengthThreshold,5,'a stale separate Live Sync threshold is aligned to the run preference');
   assert.equal(f.elements.has('strengthThreshold'),false,'the duplicate threshold input is gone');
   f.edit('manualSessionRating','6');await f.click('saveWorkflowLimits');assert.equal(f.state.strengthThreshold,6);
-  await f.click('saveLiveSync');assert.match(f.elements.get('liveSyncSettingsStatus').textContent,/minimum entry EV score 6\/10/);
+  await f.click('saveLiveSync');assert.match(f.elements.get('liveSyncSettingsStatus').textContent,/Live Sync needs 6\/10/);
   const active=await harness({settings:true,state:{liveSyncEnabled:true,strengthThreshold:9,
     workflowPreferences:{mode:'auto',autoMinRating:10,limits:{minRating:6}}},
     workflowStatus:{state:'running',mode:'manual',limits:{minRating:7}}});
@@ -4538,6 +4582,19 @@ test('Live Sync follows the verified run or saved mode without a third threshold
   assert.equal(active.state.strengthThreshold,7);
   assert.equal(active.elements.get('manualSessionRating').value,7);
   assert.equal(active.elements.get('autoSessionRating').value,10);
+});
+
+for(const saved of [undefined,9])test('Manual warning edit retains the effective Auto trigger on restart '+saved,async()=>{
+  const workflowPreferences={mode:'manual',limits:{minRating:8},...(saved?{autoMinRating:saved}:{})};
+  const f=await harness({settings:true,state:{workflowPreferences}});
+  f.edit('manualSessionRating','7');await f.click('saveWorkflowLimits');
+  const stored=structuredClone(f.state.workflowPreferences);
+  assert.equal(stored.limits.minRating,7);
+  assert.equal(stored.autoMinRating,saved??8);
+  const next=await harness({panel:true,state:{workflowPreferences:stored}});
+  assert.equal(next.elements.get('autoSessionRating').value,saved??8);
+  assert.equal(next.elements.get('manualSessionRating').value,7);
+  assertPassivePanel(next);
 });
 
 test('legacy entry EV persists for both modes until Auto saves its own score',async()=>{
@@ -4867,7 +4924,7 @@ test('typed app-entry preflight rejection gives an actionable reason without acc
 test('all settings views label both entry EV scores for their mode',async()=>{
   for(const surface of [{},{panel:true},{settings:true}]){
     const f=await harness(surface);
-    assert.match(f.html,/<label for="manualSessionRating">Manual minimum entry EV score<\/label>/);
+    assert.match(f.html,/<label for="manualSessionRating">Manual EV warning level<\/label>/);
     assert.match(f.html,/<label for="autoSessionRating">Auto minimum entry EV score<\/label>/);
     assert.match(f.html,/7 means at least 3¢ net per contract/);
     assert.match(f.html,/Jev strength is informational/);
@@ -5113,7 +5170,7 @@ function tradeHistoryBook(now,wins,losses,pending=0){
 
 for(const panel of [true,false])test('trade history separates actual and capped win rates in '+(panel?'Activity sidebar':'popup'),async()=>{
   const now=Date.parse('2026-12-16T08:01:00Z');
-  for(const [wins,losses,actual,used,modeled] of [[60,40,'60%','50%',60],[42,58,'42%','42%',42],[0,4,'0%','48%',48],[1,2,'33.3%','49%',49],[0,0,'—','50%',50]]){
+  for(const [wins,losses,actual,used,modeled] of [[60,40,'60%','50%',60],[42,58,'42%','42%',42],[0,4,'0%','48%',48],[1,2,'33.3%','49%',49],[3,10,'23.1%','46%',46],[0,0,'—','50%',50]]){
     const f=await harness({panel,now,executionBook:tradeHistoryBook(now,wins,losses,3)});
     const text=id=>f.elements.get(id).textContent;
     assert.match(f.html,/id="activity"[^>]*>[\s\S]*id="predictActivity"[\s\S]*id="tradeHistory"/);
@@ -5456,7 +5513,7 @@ function separateBuyReview(fixture, snapshot, side='YES') {
     expiration:'Synthetic cutoff',preparedAt:new Date(fixture.now).toISOString(),binding:{...snapshot.binding,side}};
 }
 for (const fault of ['valid YES','valid NO','no proposal ID','different proposal','stale snapshot','wrong binding','changed limit',
-  'changed fee','cost consumed by fees','changed quantity','changed side','changed threshold','different run','stopped','unknown submit','review expires','read unavailable']) {
+  'changed fee','cost consumed by fees','changed quantity','changed side','changed forecast limits','different run','stopped','unknown submit','review expires','read unavailable']) {
   test('DEC10 secondary Manual Buy reacquires the current review: '+fault, async()=>{
     const side=fault==='valid NO'?'NO':'YES',fixture=candidateFixture(side),snapshot=privateFixture(fixture);
     snapshot.binding.side=side;
@@ -5474,8 +5531,7 @@ for (const fault of ['valid YES','valid NO','no proposal ID','different proposal
     if(fault==='changed fee')next.feesCents++;
     if(fault==='changed quantity')next.quantity++;
     if(fault==='changed side')next.side=side==='YES'?'NO':'YES';
-    if(fault==='changed threshold'){
-      // The same contract and executable ask remain fresh. The user's raised EV floor controls Manual admission.
+    if(fault==='changed forecast limits'){
       const softer={...fixture.providerStatus.lastForecast,probabilityYes:.52};
       f.updateProvider({lastForecast:softer});f.render();await f.flush();
       f.updateWorkflow({limits:{minRating:10}});
