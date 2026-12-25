@@ -297,10 +297,17 @@
       return {historyPendingAt,historyComparisons,
         historyMarketEnds:Array.from(new Set(value.contexts.map(c=>new Date(c.marketWindow.end).toISOString()))).sort()};
     }
-    function book(value,binding,market,{includeHistory=false,runId=null}={}){
+    function book(value,binding,market,{includeHistory=false,runId=null,checkRatingsWindow=false}={}){
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
       const unresolved=all.filter(a=>uncertain.has(a.state));
+      // load() already validated each context against its attempt and 15-minute window.
+      // Check age independently of entry reconciliation. This is never an order clearance.
+      const at=now();
+      const ratingsWindow=checkRatingsWindow&&market?.mode==='manual'&&core.currentEntryMarket(binding,market,at)?.window;
+      const priorOnly=!!ratingsWindow&&unresolved.length>0&&current.length===0
+        &&!s.runs.some(run=>run.closedAt===null)
+        &&value.contexts.every(c=>Date.parse(c.marketWindow.end)<=Date.parse(ratingsWindow.start)&&c.attempt.expiresAt<=at);
       const terms=includeHistory||storage.history?.()?.rows?.length?historyIndex(value):new Map();
       const saved=savedFills(value,terms,now()),costs=costIndex(s);
       const historyFills=Array.from(saved?.values()||[],({attemptId,priceCents,feeCents,observedAt})=>{
@@ -358,6 +365,7 @@
         ...tradeHistory(all,contextById,costs),
         appReceiptsPending:all.filter(a=>uncertain.has(a.state)||pending.has(a.state)).length,
         evHistory:storage.evHistory?.()??{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null,checkedAt:null},
+        ...(priorOnly?{earlierAttemptsOnly:true}:{}),
         ...(market?{coverageStartedAt:s.createdAt}:{}),...(priorOrderMarkets?{priorOrderMarkets}:{}),...(auditConflict?{priorIdentityConflict:true}:{}),
         ...((priorOrderMarkets||historicalAwaitingVerification)&&summary.priorMarketSubmissionHeld?{priorMarketSubmissionHeld:true}:{}),
         ...(historicalIds.size?{historicalAccounting:true,historicalAwaitingVerification}:{}),
@@ -432,9 +440,9 @@
       const ledger=core.stopRun(previous.ledger,{runId,expectedRevision:previous.ledger.revision,at:now()});
       await persist(previous,{...previous,ledger});
     });}
-    function readBook(binding,entryMarket,{includeHistory=false,runId=null}={}){
+    function readBook(binding,entryMarket,{includeHistory=false,runId=null,checkRatingsWindow=false}={}){
       const market=entryMarket?freeze(copy(entryMarket)):null,target=binding?copy(binding):null;
-      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,{includeHistory,runId}):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
+      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,{includeHistory,runId,checkRatingsWindow}):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
     }
     function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent,observe=context.observationCurrent;
       review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,observationCurrent:observe,notBefore:now()});return enqueue(async()=>{

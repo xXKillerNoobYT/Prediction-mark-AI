@@ -3786,6 +3786,7 @@ for(const state of ['UNKNOWN','DISPATCHED'])test('DEC25 moving public pair rates
 test('DEC25 a blocked budget never grants entry, Auto, or analysis with unverified exposure',async()=>{
   for(const fault of ['unbound','current','live permit','reserved','private command','wrong market','Auto']){
     const f=await splitWithHeldBudget(fault==='reserved'?'RESERVED':'DISPATCHED'),safety=f.provider.safety;
+    if(fault==='reserved')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
     if(fault==='unbound')delete safety.boundPriorExecution;
     if(fault==='current'){safety.firstSeenAt=iso(splitAt);safety.priorExecutionWindowStart=iso(splitStart);}
     if(fault==='live permit')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
@@ -3841,9 +3842,65 @@ test('DEC25 Manual reports which prerequisite stopped ratings without exposing a
   }
 });
 
+for(const cap of ['available','held'])test('DEC25 isolated Manual ratings can outlive an expired reservation / '+cap,async()=>{
+  const {f,forecast}=await splitWorker('RESERVED');
+  const journal=f.state.appOwnedEntryJournal;
+  if(cap==='held')journal.ledger.declaredCapCents=journal.ledger.attempts[0].reservedCents-1;
+  const original=structuredClone(journal);
+  const {get,refresh,messages}=await manualPanel(f);
+  await get('workflowStart').click();
+  const started=messages.find(r=>r.message.type==='WORKFLOW_START').reply;
+  assert.equal(started.state,'running',started.setupStatus?.entryDiagnosticReason);
+  assert.equal(started.purpose,'ratings_only');assert.equal(started.remainingCycles,3);
+  Object.assign(f.provider,{lastForecast:forecast,state:'running',estimateValidity:{forecastCurrent:true}});
+  for(let n=0;n<3;n++){
+    if(n)f.moveTo(fixture({feed:'split',marketAt:splitAt+n*900000}));
+    f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);
+    await f.capture();await refresh();
+    const current=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(current.remainingCycles,3-n);assert.equal(current.automatic.state,'disarmed');
+    assert.equal(current.purpose,'ratings_only');assert.equal(current.entryRecoveryPending,undefined);
+    for(const side of ['yes','no']){
+      assert.match(get(side+'ActionStrength').textContent,/^([1-9]|10)$/);
+      assert.equal(get(side+'SelectBUY').disabled,true);
+    }
+    for(const event of ['ARM','PREPARE','COMMIT'])
+      assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  }
+  f.advance(splitStart+900000-splitAt);
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).remainingCycles,0);await new Promise(setImmediate);
+  assert.equal(f.provider.running,false);assert.equal(f.provider.safety.acknowledged,false);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['start','stop']);
+});
+
+test('DEC25 isolated Manual rejects an unbound, active or changed reservation and never arms Auto',async()=>{
+  for(const fault of ['active','changed','unbound','Auto','Stop']){
+    const {f}=await splitWorker('RESERVED');
+    const journal=f.state.appOwnedEntryJournal;
+    if(fault==='active')journal.ledger.runs[0].closedAt=null;
+    if(fault==='unbound')delete f.provider.safety.boundPriorExecution;
+    const send=f.context.fetch;
+    f.context.fetch=async(url,...args)=>{
+      if(url.endsWith('/provider/settings')){
+        if(fault==='changed')journal.contexts[0].attempt.expiresAt=splitAt+1;
+        if(fault==='Stop')await f.call({type:'WORKFLOW_STOP'});
+      }
+      return send(url,...args);
+    };
+    const start=await f.call({...targetRequest,mode:fault==='Auto'?'auto':'manual'});
+    assert.notEqual(start.state,'running',fault);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false,fault);
+    assert.equal(f.provider.safety.acknowledged,false);assert.equal(f.clicks(),0);
+    assert.equal(journal.ledger.attempts[0].state,'RESERVED');
+  }
+});
+
 test('DEC25 Manual split analysis refuses missing, stale, conflicting, current or in-flight evidence',async()=>{
   for(const fault of ['unbound','missing incident time','acknowledged','missing pair','expired','conflict','current','live permit','reserved','Auto']){
     const {f}=await splitWorker(fault==='reserved'?'RESERVED':'DISPATCHED'),safety=f.provider.safety;
+    if(fault==='reserved')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
     if(fault==='unbound')delete safety.boundPriorExecution;
     if(fault==='missing incident time')delete safety.firstSeenAt;
     if(fault==='acknowledged')safety.acknowledged=true;
