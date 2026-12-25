@@ -3719,6 +3719,8 @@ for(const state of ['UNKNOWN','DISPATCHED'])test('DEC25 Manual 3 rates the publi
   assert.equal(started?.state,'running',JSON.stringify(started??get('workflowControlResult').textContent));
   assert.equal(started.purpose,'ratings_only');assert.equal(started.remainingCycles,3);
   assert.equal(started.deadline,iso(splitStart+3*900000));assert.equal(f.provider.lastForecast,null);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body))
+    .find(body=>body.action==='start').manualRatingsCountdown,true);
   assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
   for(const event of ['ARM','PREPARE','COMMIT'])
     assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');

@@ -550,10 +550,11 @@
       finalEntryHold=null;
       ratingsOnly=requestedPurpose==='ratings_only';
       const manualRatings=observerProof?.verifyManualRatings;
+      const manualRatingsCountdown=!!manualRatings&&ratingsOnly&&options.mode==='manual'&&!keepSession&&options.cycleLimit>0;
       const armOnStart=options.mode==='auto'&&!ratingsOnly;
       ratingsBinding=null;ratingsReadLostAt=null;
       manualContinuation=null;
-      inheritedRatings=false;
+      inheritedRatings=manualRatingsCountdown;
       entryRecovery=null;
       rolloverMarkers=null;
       const allowContinuation=!ratingsOnly&&!keepSession&&options.requireStopped===true&&options.cycleLimit>0;
@@ -637,6 +638,7 @@
                   forecastBinding={observerInstanceId:safety.observerInstanceId,observerGeneration:safety.observerGeneration};
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
+                  ...(manualRatingsCountdown?{manualRatingsCountdown:true}:{}),
                   ...(allowContinuation?mode==='auto'?{autoContinuation:true}:{manualContinuation:true}:{}),
                   ...(currentMarketResume===null?{}:{currentMarketResume}),
                   ...(manualPublicFeedResume===null?{}:{manualPublicFeedResume})});
