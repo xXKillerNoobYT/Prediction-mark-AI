@@ -3393,12 +3393,12 @@ for(const mode of ['manual','auto'])test('DEC08 '+mode+' Stop wins during the fi
 });
 
 
-for(const mode of ['manual','auto'])test('DEC08 '+mode+' the admission deadline retains the old reservation',async()=>{
+test('DEC08 manual the admission deadline retains the old reservation',async()=>{
   const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z')),marketAt=Date.parse('2027-01-01T05:31:00Z');
   const f=fixture({...saved,feed:true,realWorkflow:true,marketAt});stoppedPriorRun(f);
   const original=structuredClone(f.state.appOwnedEntryJournal),waits=[],nativeTimer=f.context.setTimeout;
   f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):nativeTimer(callback,ms,...args);
-  const pending=f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+  const pending=f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:5,limits,requireStopped:true});
   for(let n=0;n<30;n++)await new Promise(setImmediate);
   assert.equal(waits.length,1);f.moveTo(fixture({feed:true,marketAt:marketAt+5000}));await f.capture();waits.shift()();
   const result=await pending;assert.equal(result.state,'stopped');
@@ -3407,6 +3407,96 @@ for(const mode of ['manual','auto'])test('DEC08 '+mode+' the admission deadline 
   assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
 });
 
+
+const autoAdmissionAt=Date.parse('2027-01-01T05:31:00Z');
+const autoAdmissionWindow={requestedAt:autoAdmissionAt,anchorStart:'2027-01-01T05:30:00.000Z',
+  deadline:'2027-01-01T06:45:00.000Z',limit:5};
+async function autoFirstPairAt(pairAt){
+  const priorAt=Date.parse('2027-01-01T04:49:00Z');
+  const saved=await pastUnknown(priorAt);
+  const f=fixture({...saved,feed:true,realWorkflow:true,marketAt:priorAt});
+  stoppedPriorRun(f);
+  // The existing socket is known, but its last paired market has already expired.
+  await f.capture();
+  f.advance(autoAdmissionAt-priorAt);
+  const instanceId=vm.runInContext('observerInstanceId',f.context);
+  const original=structuredClone(f.state.appOwnedEntryJournal);
+  const waits=[],timer=f.context.setTimeout,send=f.context.fetch;
+  f.context.setTimeout=(callback,ms,...args)=>ms===500?(waits.push(callback),{}):timer(callback,ms,...args);
+  f.context.fetch=(url,options={})=>{
+    if(url.endsWith('/snapshot'))return new Response(JSON.stringify({observerConnection:{
+      connected:true,generation:'fixture',instanceId,disconnectSequence:0,hardDisconnectSequence:0}}));
+    if(url.endsWith('/provider/control')){
+      const body=JSON.parse(options.body);
+      if(body.action==='start'&&body.autoStartWindow){
+        const {anchorStart,deadline,limit}=body.autoStartWindow;
+        const elapsedWindows=1+Math.floor((pairAt-Date.parse(anchorStart))/900000);
+        Object.assign(f.provider.analysisSession,{anchorStart,deadline,limit,elapsedWindows});
+      }
+    }
+    return send(url,options);
+  };
+  const starts=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control'))
+    .map(r=>JSON.parse(r.body)).filter(body=>body.action==='start');
+  const admissions=()=>f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start'));
+  const pending=f.call({type:'WORKFLOW_START',mode:'auto',cycleLimit:5,limits:{...limits,minRating:10},requireStopped:true});
+  for(let n=0;n<30;n++)await new Promise(setImmediate);
+  assert.equal(waits.length,1);
+  const confirmed=await pending;
+  assert.equal(confirmed.autoStartPending,true);
+  assert.equal(confirmed.deadline,autoAdmissionWindow.deadline);
+  f.advance(5001);
+  const waiting=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(waiting.state,'starting');
+  assert.equal(waiting.autoStartPending,true);
+  assert.equal(waiting.automatic.state,'disarmed');
+  assert.equal(waiting.deadline,autoAdmissionWindow.deadline);
+  assert.equal(starts().length,0);
+  assert.equal(admissions().length,0);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);
+
+  f.moveTo(fixture({feed:true,marketAt:pairAt}));
+  await f.capture();
+  waits.shift()();
+  let status=await f.call({type:'WORKFLOW_STATUS'});
+  for(let n=0;n<30&&status.state==='starting';n++){
+    await new Promise(setImmediate);
+    status=await f.call({type:'WORKFLOW_STATUS'});
+  }
+  assert.equal(f.clicks(),0);
+  assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+  return {status,starts:starts(),admissions:admissions(),original,current:f.state.appOwnedEntryJournal};
+}
+
+for(const [label,pairAt,remaining] of [['after five seconds',autoAdmissionAt+5500,5],
+  ['after a rollover',Date.parse('2027-01-01T05:46:00Z'),4]]){
+  test('DEC08 auto first pair '+label+' uses the original countdown and retains the old reservation',async()=>{
+    const {status,starts,admissions,original,current}=await autoFirstPairAt(pairAt);
+    assert.equal(status.state,'running',JSON.stringify(status));
+    assert.equal(status.automatic.state,'armed');
+    assert.equal(status.deadline,autoAdmissionWindow.deadline);
+    assert.equal(status.remainingCycles,remaining);
+    assert.equal(starts.length,1);
+    assert.deepEqual(starts[0].autoStartWindow,autoAdmissionWindow);
+    assert.equal(admissions.length,1);
+    assert.deepEqual(current.ledger.attempts,original.ledger.attempts);
+    assert.deepEqual(current.contexts,original.contexts);
+    assert.ok(current.ledger.attempts[0].reservedCents>0);
+  });
+}
+
+test('DEC08 auto first pair at the original cutoff cannot admit the run',async()=>{
+  const {status,starts,admissions,original,current}=await autoFirstPairAt(Date.parse(autoAdmissionWindow.deadline));
+  assert.equal(status.state,'completed',JSON.stringify(status));
+  assert.equal(status.mode,'auto');
+  assert.equal(status.reason,'countdown_complete');
+  assert.equal(status.automatic.state,'disarmed');
+  assert.equal(status.remainingCycles,0);
+  assert.equal(status.deadline,autoAdmissionWindow.deadline);
+  assert.equal(starts.length,0);
+  assert.equal(admissions.length,0);
+  assert.deepEqual(current,original);
+});
 
 for(const mode of ['manual','auto'])test('DEC08 '+mode+' a post-proof collector change cannot reacquire an epoch',async()=>{
   const saved=await pastUnknown(Date.parse('2027-01-01T04:49:00Z'));
