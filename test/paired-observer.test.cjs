@@ -39,7 +39,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
@@ -52,7 +52,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automati
   }
   const observation={sourceUrl:'https://robinhood.com/events/example',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
     sourceHealth:{lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'},observedAt:iso(0),roundKey:'test-round'};
-  const chrome={storage:{onChanged:{addListener(fn){this.fire=fn;}},local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
+  const chrome={windows,storage:{onChanged:{addListener(fn){this.fire=fn;}},local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
     tabs:{async get(id){return tabMap.get(id);},async query(options){queries.push(options);return [...tabMap].map(([id,tab])=>({id,...tab}));},
       onActivated:{addListener(fn){this.fire=fn;}},
       onUpdated:{addListener(fn){this.fire=fn;}},onReplaced:{addListener(fn){this.fire=fn;}},
@@ -506,6 +506,135 @@ test('background fetches public inputs once before short document captures and p
   assert.deepEqual(JSON.parse(f.bookRequests[0].options.body),{sourceUrl:'https://robinhood.com/events/example'});
   assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',
     networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:1,spotAttempts:1,automaticState:null});
+});
+
+function windowWorker(options){
+  const changes=[],listeners=[];
+  let focused=true;
+  const windows={WINDOW_ID_NONE:-1,onFocusChanged:{addListener(fn){listeners.push(fn);}},
+    async get(id){return {id,focused};},async update(...args){changes.push(args);}};
+  const f=worker({...options,windows});
+  Object.assign(f.tabMap.get(1),{windowId:7,active:true});
+  f.tabMap.get(2).windowId=7;
+  f.chrome.tabs.update=async(...args)=>changes.push(args);
+  const focus=value=>{focused=value;for(const fn of listeners)fn(value?7:windows.WINDOW_ID_NONE);};
+  return {f,focus,changes};
+}
+
+test('socket captures keep independent event and BTC timestamps across window focus loss and recovery',async()=>{
+  let offset=0,book='complete';
+  const {f,focus,changes}=windowWorker({publicBook:()=>{
+    if(book==='unavailable')return Response.json({status:'unavailable'});
+    const value={updatedAt:iso(offset-400),book:{YES:{bid:59,ask:60},NO:{bid:39,ask:book==='partial'?null:40}}};
+    return Response.json({status:'fresh',records:[{type:'quote',value,receivedAt:iso(offset-300)}]});
+  },publicBtc:()=>{
+    const body=publicBtcBody(),at=iso(offset-200);
+    Object.assign(body.spot,{observedAt:iso(offset),lastReadAt:iso(offset),lastSourceUpdateAt:at});
+    Object.assign(body.spot.sourceEvidence,{sourceUpdatedAt:at,receivedAt:iso(offset-100)});
+    return Response.json(body);
+  },reply:(id,message)=>{
+    if(id===2)return message.publicSpot?freshSpot(message,{readAt:iso(offset),spot:message.publicSpot}):{status:'incomplete'};
+    // Simulate the split event document refusing an absent book or missing NO ask.
+    const quote=message.publicBook?.records.find(r=>r.type==='quote')?.value;
+    if(!Number.isFinite(quote?.book.NO.ask))return incompleteEvent(message);
+    const event=freshEvent(f.observation,message,offset);
+    event.observation.sourceHealth.lastSourceUpdateAt=quote.updatedAt;
+    return event;
+  }});
+  // Drive only the companion socket. No panel ticks or content timers.
+  async function collect(cycle,input){
+    offset=(cycle-1)*1000;book=input;f.setNow(now+offset);
+    f.tick(cycle);await f.flush();
+    const receipt=f.socket.sent.at(-1);
+    assert.equal(receipt.cycleId,cycle);
+    assert.equal(receipt.diagnostics.spotResult,'captured');
+    assert.equal(f.state.spot.lastSourceUpdateAt,iso(offset-200));
+    return receipt.diagnostics.pairStatus;
+  }
+  assert.equal(await collect(1,'complete'),'paired');
+  focus(false);
+  assert.equal(await collect(2,'complete'),'paired');
+  f.tabMap.get(1).active=false;f.chrome.tabs.onActivated.fire({tabId:3,windowId:7});
+  assert.equal(await collect(3,'complete'),'paired');
+  for(let cycle=4;cycle<=9;cycle++){
+    assert.equal(await collect(cycle,cycle%2?'partial':'unavailable'),'incomplete');
+    assert.equal(f.state.observation.acquisition.cycleId,3);
+    assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(1600));
+    assert.equal(f.state.collectorReadyCommandId,null);
+  }
+  assert.equal(PublicRecords.sourceFresh(f.state.observation.sourceHealth,now+8000),false);
+  assert.equal(await collect(10,'complete'),'paired');
+  assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(8600));
+  assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(8800));
+  focus(true);
+  assert.equal(await collect(11,'partial'),'incomplete');
+  assert.equal(await collect(12,'complete'),'paired');
+  assert.deepEqual(f.writes.filter(r=>r.type==='observation').map(r=>r.observation.acquisition.cycleId),[1,2,3,10,12]);
+  assert.deepEqual(changes,[]);assert.deepEqual(f.reloads,[]);
+  assert.equal(f.requests.some(r=>r.message.type!=='capturePair'),false);
+});
+
+test('activating Edge Extensions in the same window keeps socket receipts on the two bound tabs',async()=>{
+  for(const url of ['edge://extensions/','https://example.invalid/']){
+    let offset=0,release;
+    const {f,changes}=windowWorker({reply:(id,message)=>{
+      if(id===2)return freshSpot(message,{readAt:iso(offset)});
+      const event=freshEvent(f.observation,message,offset);
+      return message.cycleId===2?new Promise(resolve=>{release=()=>resolve(event);}):event;
+    }});
+    f.tabMap.set(3,{windowId:7,active:false,url});
+    const activate=id=>{
+      for(const [tabId,tab] of f.tabMap)tab.active=tabId===id;
+      f.chrome.tabs.onActivated.fire({tabId:id,windowId:7});
+    };
+    for(let cycle=1;cycle<=10;cycle++){
+      offset=(cycle-1)*1000;f.setNow(now+offset);
+      if(cycle===10)activate(1);
+      f.tick(cycle);await f.flush();
+      if(cycle===2){
+        activate(3);
+        f.chrome.tabs.onUpdated.fire(3,{status:'loading',url});
+        release();await f.flush();
+      }
+      const receipt=f.socket.sent.at(-1);
+      assert.equal(receipt.cycleId,cycle);assert.equal(receipt.status,'received');
+      assert.equal(receipt.diagnostics.pairStatus,'paired');
+      const acquisition=f.writes.at(-1).observation.acquisition;
+      assert.equal(acquisition.cycleId,cycle);
+      assert.equal(acquisition.eventReadAt,iso(offset));assert.equal(acquisition.spotReadAt,iso(offset));
+      assert.equal(f.state.eventTabId,1);assert.equal(f.state.spotTabId,2);
+    }
+    assert.equal(f.socket.sent.length,10);assert.equal(f.writes.length,10);
+    assert.equal(f.requests.length,20);
+    assert.ok(f.requests.every(r=>[1,2].includes(r.id)&&r.message.type==='capturePair'));
+    assert.deepEqual(changes,[]);assert.deepEqual(f.reloads,[]);
+  }
+});
+
+test('losing window focus during capture preserves Stop, command and navigation checks',async()=>{
+  for(const change of ['focus only','Stop','new command','event navigation','BTC navigation']){
+    let release;
+    const {f,focus,changes}=windowWorker({reply:(id,message)=>id===2?freshSpot(message):
+      new Promise(resolve=>{release=()=>resolve(freshEvent(f.observation,message,700));})});
+    f.tick();await f.flush();
+    focus(false);
+    if(change==='Stop')f.state.enabled=false;
+    if(change==='new command')f.state.collectorCommandId++;
+    if(change==='event navigation')f.chrome.tabs.onUpdated.fire(1,{status:'loading'});
+    if(change==='BTC navigation')f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+    f.setNow(now+700);release();await f.flush();
+    if(change==='focus only'){
+      assert.equal(f.socket.sent[0].status,'received');
+      assert.equal(f.state.observation.acquisition.pairSkewMs,700);
+    }else{
+      const navigated=change.endsWith('navigation');
+      assert.equal(f.socket.sent[0].status,navigated?'incomplete':'superseded',change);
+      assert.equal(f.state.observation,undefined);
+      assert.deepEqual(f.writes.map(r=>r.type),change==='event navigation'?['spot']:[],change);
+    }
+    assert.deepEqual(changes,[]);assert.deepEqual(f.reloads,[]);
+    assert.equal(f.requests.some(r=>r.message.type!=='capturePair'),false);
+  }
 });
 
 test('slow network prefetch never occupies a content task and late replies cannot survive Stop',async()=>{
