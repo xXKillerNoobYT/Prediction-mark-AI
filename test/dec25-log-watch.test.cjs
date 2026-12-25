@@ -59,6 +59,48 @@ test('Manual refusal is debounced, persists once and requires evidence of recove
   assert.doesNotMatch(fs.readFileSync(f.file,'utf8')+JSON.stringify(f.status()),/private-fixture|own_submission|execution_uncertain/);
 });
 
+test('an expired countdown leaves fresh capture diagnostics usable without clearing a Manual refusal',async t=>{
+  const f=fixture(t);
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(f.status().active,['manual_start_mismatch']);
+  Object.assign(f.workflow,{state:'completed',reason:'countdown_complete',remainingCycles:0,deadline:'2026-12-25T04:00:04.000Z'});
+  Object.assign(f.input.connection,{lastReceiptStale:true,receiptCountdownExpired:true});
+  f.input.phase='recovery_failed';
+  f.diagnostics.pairStatus='incomplete';
+  f.input.snapshot.liveUsable=false;
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(f.status().active.sort(),['incomplete_data','manual_start_mismatch','recovery_fault']);
+  f.diagnostics.pairStatus='stale';
+  await f.sample();await f.sample(3000);
+  assert.ok(f.status().active.includes('stale_data'));
+  f.diagnostics.pairStatus='paired';
+  f.input.snapshot.liveUsable=true;
+  f.input.phase='observing';
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(f.status().active,['manual_start_mismatch']);
+  assert.deepEqual(f.status().recent.filter(e=>e.state==='recovered').map(e=>e.code).sort(),
+    ['incomplete_data','recovery_fault','stale_data']);
+});
+
+test('old and future receipts stay invalid even when the countdown expired',async t=>{
+  const f=fixture(t);
+  const connection=f.input.connection;
+  Object.assign(f.workflow,{state:'completed',reason:'countdown_complete',remainingCycles:0,deadline:'2026-12-25T03:59:00.000Z'});
+  Object.assign(connection,{lastReceiptStale:true,receiptCountdownExpired:true});
+  const receipt=connection.lastReceipt;
+  connection.lastReceipt={...receipt,at:'2026-12-25T03:59:56.000Z'};
+  f.diagnostics.pairStatus='incomplete';
+  f.input.phase='recovery_failed';
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(f.status().active,['transport_fault']);
+  connection.lastReceipt.at='2026-12-25T04:01:00.000Z';
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(f.status().active,['transport_fault']);
+  connection.lastReceipt=receipt;
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(f.status().active.sort(),['incomplete_data','recovery_fault']);
+});
+
 test('transient, inactive and startup gaps stay quiet, persistent capture and transport faults recover',async t=>{
   const f=fixture(t);
   f.input.safety.ratingsOnlyReady=false;

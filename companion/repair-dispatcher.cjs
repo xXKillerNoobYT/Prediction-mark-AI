@@ -254,15 +254,16 @@ function watchEvidence({stopped,phase,logStatus,connection,snapshot,safety},time
   }
   if(receipt.status==='inactive')return evidence;
   evidence.transport_fault=false;
-  if(connection.lastReceiptStale!==false)return evidence;
   const d=receipt.diagnostics,w=d?.workflow;
+  // Countdown expiry invalidates workflow evidence even while the worker sends fresh captures.
+  const workflowFresh=connection.lastReceiptStale===false&&connection.receiptCountdownExpired!==true;
+  if(!workflowFresh&&!(connection.receiptCountdownExpired===true&&Date.parse(w?.deadline)<=time))return evidence;
   const paired=snapshot.liveUsable===true&&d?.pairStatus==='paired';
-  if(paired&&w?.mode==='manual'&&w.stopPending===false&&w.recoveryPending===false){
+  if(workflowFresh&&paired&&w?.mode==='manual'&&w.stopPending===false&&w.recoveryPending===false){
     if(w.state==='stopped'&&w.reason==='execution_uncertain'&&w.remainingCycles>0&&w.deadline===null
       &&w.entry?.phase==='held'&&w.entry.reason==='own_submission_unresolved'&&d.automaticState==='disarmed'
       &&safety.ratingsOnlyReady===true)evidence.manual_start_mismatch=true;
-    if(w.state==='running'&&Date.parse(w.deadline)>time||w.state==='completed'&&w.reason==='countdown_complete')
-      evidence.manual_start_mismatch=false;
+    if(w.state==='running'&&Date.parse(w.deadline)>time)evidence.manual_start_mismatch=false;
   }
   if(['recovery_failed','clock_uncertain'].includes(phase)||receipt.status==='recovery_failed')evidence.recovery_fault=true;
   else if(paired&&['observing','burst'].includes(phase))evidence.recovery_fault=false;
