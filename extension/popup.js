@@ -962,7 +962,7 @@ if (globalThis.chrome?.storage) {
 
   function renderFeedWatch(){
     const rows=byId('lagRows');
-    if(!rows)return;
+    if(!rows?.dataset||typeof rows.replaceChildren!=='function')return;
     const report=companion?.btcComparison,latest=report?.latest,at=Date.now();
     const recent=stamp=>{const age=at-Date.parse(stamp);return age>=0&&age<5000;};
     const priced=value=>Number.isFinite(value)&&value>0;
@@ -986,7 +986,7 @@ if (globalThis.chrome?.storage) {
       return (side.count>=3&&Number.isFinite(r)&&Math.abs(r)<=1?r.toFixed(2):'—')+' ('+side.count+')';
     };
     const table=[0,1,3,5].map(minutes=>{
-      const lag=report?.lags?.find?.(row=>row?.minutes===minutes);
+      const lag=Array.isArray(report?.lags)?report.lags.find(row=>row?.minutes===minutes):null;
       return [minutes?minutes+' min':'Same',sample(lag?.eventLeads),sample(lag?.spotLeads)];
     });
     if(rows.dataset.values!==JSON.stringify(table)){
@@ -1003,8 +1003,8 @@ if (globalThis.chrome?.storage) {
     const watch=companion?.logWatch;
     const names={manual_start_mismatch:'Manual startup blocked',stale_data:'Data stale',incomplete_data:'Pair incomplete',
       recovery_fault:'Recovery failed',transport_fault:'Connection lost',log_unavailable:'Log unavailable'};
-    const last=watch?.recent?.at?.(-1);
-    setText('alertsStatus',!watch?'Alert status unavailable.':watch.persistence!=='durable'?'Alert storage unavailable.':
+    const last=Array.isArray(watch?.recent)?watch.recent.at(-1):null;
+    setText('alertsStatus',!Array.isArray(watch?.active)||!Number.isSafeInteger(watch.pending)?'Alert status unavailable.':watch.persistence!=='durable'?'Alert storage unavailable.':
       (watch.webhookEnabled?'Webhook on':'Local log only')+' · '+watch.active.length+' active · '+watch.pending+' queued');
     setText('alertsRecent',last&&Object.hasOwn(names,last.code)?names[last.code]+' · '+last.state+' · '+local(last.at)+' · '+last.delivery:'');
   }
