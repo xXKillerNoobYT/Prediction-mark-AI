@@ -6,6 +6,15 @@
 - Check relevant saved project memory when available. Verify changeable facts against the current code, logs and installed build. Report conflicts to the coordinator.
 - When a repair establishes a reusable fact, update the relevant section with its verification method in the same review. Keep personal details, logs, live state and credentials out of this file and the facts file. Save private memory notes only when requested.
 
+## Standing Buy requirements for planning and review
+
+- Evaluate Buy YES (Up) and Buy NO (Down) separately. Manual and Auto use the same checks for the current dated BTC 15-minute contract. In an already armed Auto run, the configured Auto EV threshold is the only additional entry condition.
+- The Manual EV minimum is a warning only. Show “Recommended” or “Not recommended” beside each valid score. That recommendation must never disable a Buy, reject a click, require an extra confirmation or change the Auto trigger.
+- Only armed Auto may buy automatically. A live refresh, reconnect, rollover or reload during Manual must never submit, replay a click or switch to Auto. Recheck current evidence and require a new click for any new Manual Buy.
+- Start each verified new market with fresh eligibility. No error, unresolved attempt or cooldown from a different cycle may disable either side in either mode, even one cycle later. Preserve receipts and reservations for accounting. Never replay a prior action.
+- During Manual, recheck automatically as current evidence recovers. Unlock each eligible side without another Start or Recheck Buy. Only a fresh user click triggers a Manual Buy. Armed Auto triggers once when the same checks pass and that side's EV meets or exceeds its configured threshold. A recheck never arms Auto.
+- Require the [rollover and trigger tests](docs/observer-facts.md#which-checks-expire-at-rollover) in independent review. These are product requirements. They grant no permission to trade, arm Auto or change live controls.
+
 ## Install fixes before the next Edge reload
 
 Isaac's standing instruction for this project is to install completed runtime fixes locally and tell him when the next reload is ready. Follow this through verification without waiting for a separate install request. Respect an explicit staging-only, review-only or stop instruction.
