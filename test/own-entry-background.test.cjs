@@ -2230,9 +2230,24 @@ for(const side of ['YES','NO']){
       await f.call({type:'WORKFLOW_STOP'});
     });
 }
-for(const side of ['YES','NO'])for(const state of ['before','FILLED','PENDING'])
-test('FORM armed Auto waits without replay / '+side+' / '+state,async()=>{
+function withPassiveSync(f){
+  const sync=require('../extension/live-sync.js').create({read:()=>f.broker,write:()=>assert.fail('unexpected sync write')});
+  const tabs=f.context.chrome.tabs,send=tabs.sendMessage;
+  sync.setEnabled(true);
+  tabs.sendMessage=async(tab,message,...rest)=>{
+    const reply=await send(tab,message,...rest);
+    if(message.type!=='privateTicket')return reply;
+    sync.setEnabled(true);
+    if(message.event==='PAUSE')sync.pause('user_pause');
+    if(['PREPARE','COMMIT'].includes(message.event))sync.pause('manual_order_review');
+    return {...reply,status:sync.status()};
+  };
+  return sync;
+}
+for(const enabled of [false,true])for(const side of ['YES','NO'])for(const state of ['before','FILLED','PENDING'])
+test('FORM armed Auto waits without replay / '+side+' / '+state+(enabled?' / Live Sync':''),async()=>{
   const f=await manualBuyCycle(side,1,'mid-window','auto',{nativeStatus:state==='PENDING'?'PENDING':'FILLED'});
+  const sync=enabled&&withPassiveSync(f);
   const tick=()=>vm.runInContext('autoSession.tick()',f.context);
   const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:8}});
   assert.equal(started.automatic.state,'armed');
@@ -2241,11 +2256,15 @@ test('FORM armed Auto waits without replay / '+side+' / '+state,async()=>{
     await tick();
     assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.at(-1).state,state);
   }
+  if(enabled){
+    assert.equal(sync.status().kind,'PAUSED');
+    assert.equal(sync.status().reason,state==='before'?'user_pause':'manual_order_review');
+  }
   const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
   f.broker.ticket={verified:false,reason:'current_market_not_verified',identityReason:'split_form'};
   f.broker.binding={};
   for(let i=0;i<2;i++){
-    if(i&&state!=='before')f.broker.ticket.identityReason='split_action';
+    if((enabled||i)&&state!=='before')f.broker.ticket.identityReason='split_action';
     const inactive=await tick();
     assert.equal(inactive.state,'armed',inactive.reason);
     assert.equal(inactive.entryEvaluation,undefined);
@@ -2265,20 +2284,28 @@ test('FORM armed Auto waits without replay / '+side+' / '+state,async()=>{
   if(state!=='before')assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
   await f.call({type:'WORKFLOW_STOP'});
 });
-for(const fault of ['Stop','disarm','conflict','partial','manual edit','stale','document','generation','session','unverified'])
-test('FORM missing ticket never grants authority after '+fault,async()=>{
+for(const enabled of [false,true])
+for(const fault of ['Stop','disarm','conflict','partial','manual edit','stale','document','generation','session','unverified',
+  ...(enabled?['SYNCING','ARMED','unknown reason','bad generation']:[])])
+test('FORM missing ticket never grants authority after '+fault+(enabled?' / Live Sync':''),async()=>{
   const f=await manualBuyCycle('YES',1,'mid-window','auto');
+  const sync=enabled&&withPassiveSync(f);
   const tick=()=>vm.runInContext('autoSession.tick()',f.context);
   const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:8}});
   assert.equal(started.automatic.state,'armed');
   const original=structuredClone(f.broker),attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
   f.broker.ticket={verified:false,reason:'current_market_not_verified',identityReason:fault==='conflict'?'split_target':'split_form'};
   f.broker.binding=fault==='partial'?{roundKey:'conflict'}:{};
-  if(fault==='manual edit'){
+  if(sync&&fault==='unknown reason')sync.pause('unknown_reason');
+  if(['manual edit','SYNCING','ARMED','bad generation'].includes(fault)){
     const tabs=f.context.chrome.tabs,send=tabs.sendMessage;
     tabs.sendMessage=async(...args)=>{
       const reply=await send(...args);
-      if(args[1].event==='READ')reply.status.reason='manual_edit';
+      if(args[1].event==='READ'){
+        if(fault==='manual edit')reply.status.reason='manual_edit';
+        else if(fault==='bad generation')delete reply.status.generation;
+        else reply.status.kind=fault;
+      }
       return reply;
     };
   }

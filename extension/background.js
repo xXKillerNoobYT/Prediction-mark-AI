@@ -948,11 +948,14 @@ async function automaticUnavailable(reason,observation=null){
 // ledger identity to distinguish a temporary redraw from a different session.
 function autoFormEvidence(state,provider,reply,snapshot,reason,at){
   const source=reply?.snapshot,book=reply?.executionBook,round=book?.currentRound;
+  // Live Sync stays enabled but inert after the worker pauses or reviews an order.
+  const sync=reply?.status,passive=sync?.kind==='PAUSED'&&Number.isSafeInteger(sync.generation)&&sync.generation>0
+    &&['user_pause','manual_order_review'].includes(sync.reason);
   if(![null,'private_state_unverified'].includes(reason)||!source||book?.state!=='ready'
     ||book.activeRun?.mode!=='auto'||!entryEvidenceRun||book.activeRun.runId!==entryEvidenceRun.runId
     ||book.activeRun.closedAt!==null||provider.safety?.state!=='healthy'||provider.safety.incidentId
     ||provider.safety.observerGeneration!==connectionGeneration||provider.estimateValidity?.forecastCurrent!==true
-    ||reply.status?.kind!=='OFF'||reply.status.reason==='manual_edit'||reply.order?.reason==='manual_edit'
+    ||(!passive&&sync?.kind!=='OFF')||sync?.reason==='manual_edit'||reply.order?.reason==='manual_edit'
     ||!(at-Date.parse(source.observedAt)>=0&&at-Date.parse(source.observedAt)<5000)
     ||Market.settlementFamily(snapshot)!=='closing_brti_at_least_target')return null;
   const proof=entryMarketProof(state);
