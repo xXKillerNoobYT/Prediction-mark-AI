@@ -54,6 +54,13 @@ async function fixture(options = {}) {
     if(options.hiddenLink)link.checkVisibility=()=>false;
     details.splice(2,options.duplicateSource?0:2,parent);
   }
+  if(options.omitRange)pieces.shift();
+  if(options.rangeBelow)details.push(pieces.shift());
+  if(options.duplicateRange)pieces.push(new Element('span',pieces[0].innerText));
+  if(options.noSource)details.splice(2,2);
+  if(options.noTarget)details.splice(0,2);
+  if(options.noCard)details.pop();
+  if(options.extraCard)details.push(new Element('span',options.extraCard));
   let clicks = 0;
   const navigations=[];
   const control = new Element('button','View current event'); control.click=()=>{clicks++;};
@@ -418,6 +425,33 @@ test('UUID and slug events without a heading require exact title, visible About 
   assert.equal(page.clicks(),0);assert.deepEqual(page.navigations,[]);
   const canonical=url.replace(eventId,slug);
   const split={...options,title:'BTC 15 min',split:true,url:canonical+'?source=prediction_hub_card'};
+  for(const [reason,changes] of [
+    ['title_prefix',{documentTitle:'BTC 30 min'}],['label',{title:'Ethereum'}],
+    ['url_path',{url:'https://robinhood.com/events/wrong-market'}],['url_query',{url:canonical+'?source=unexpected'}],
+    ['range_missing',{omitRange:true}],['range_multiple',{duplicateRange:true}],['range_order',{rangeBelow:true}],
+    ['range_mismatch',{range:'6:15–6:30 PM EST'}],['target_missing',{noTarget:true}],['target_mismatch',{strike:'$63,713.29'}],
+    ['source_missing',{noSource:true}],['source_multiple',{sourceLink:true,duplicateSource:true}],
+    ['source_link',{sourceLink:true,hiddenLink:true}],['source_mismatch',{index:'Other'}],
+    ['card_missing',{noCard:true}],['card_multiple',{extraCard:'$63,713.28 or above'}],
+    ['card_multiple',{extraCard:'$65,000.00 or below'}],['card_condition',{card:'$63,713.28 or below'}],
+    ['card_target',{card:'$63,713.29 or above'}],['slug_mismatch',{url:canonical.replace('nov-14','nov-13')}],
+    ['date_conflict',{dates:['November 15, 2026']}]
+  ]){
+    const f=await fixture({...split,...changes});
+    assert.equal((await f.capturePair(1,{publicBook})).status,'incomplete',reason);
+    const msg=f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+    assert.equal(msg.titleCheck,reason==='date_conflict'?'about_unverified':'heading_conflict',reason);
+    assert.equal(PublicRecords.sanitizeCollectorDiagnostics(msg).headingReason,reason);
+    assert.equal(f.clicks(),0);
+  }
+  const midnight=await fixture({...split,now:Date.parse('2026-12-25T05:02:51Z'),range:'12:00–12:15 AM EST',
+    documentTitle:'BTC 15 min · 12:00–12:15 AM EST | Robinhood',
+    url:'https://robinhood.com/events/btc-15-min-12-00-am-12-15-am-est-dec-25-2026',
+    about:targetAbout.replace('6:30 PM','12:00 AM').replaceAll('6:45 PM','12:15 AM')
+      .replace('Saturday, November 14','Friday, December 25')});
+  assert.equal((await midnight.identifyRole()).status,'identified');
+  assert.equal((await midnight.capturePair(1,{publicBook})).status,'incomplete');
+  assert.equal(check(midnight),'book_unverified');
   for(const route of [split.url,options.url]){
     const current=await fixture({...split,url:route,wrapper:route===split.url?'div':'section'});
     const probe=await current.identifyRole();

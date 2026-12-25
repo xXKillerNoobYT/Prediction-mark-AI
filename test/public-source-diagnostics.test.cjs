@@ -26,6 +26,13 @@ test('market title diagnostics accept only fixed layout and failure codes',()=>{
   for(const titleCheck of [null,'raw page title','constructor',['heading'],{body:'raw text'}]){
     assert.deepEqual(sanitizeCollectorDiagnostics({...base,titleCheck}),sanitizeCollectorDiagnostics(base));
   }
+  const conflict={...base,titleCheck:'heading_conflict'};
+  assert.equal(sanitizeCollectorDiagnostics({...conflict,headingReason:'card_multiple'}).headingReason,'card_multiple');
+  for(const headingReason of [null,'arbitrary heading','constructor',['label'],{raw:'private'},false]){
+    assert.deepEqual(sanitizeCollectorDiagnostics({...conflict,headingReason}),sanitizeCollectorDiagnostics(conflict));
+  }
+  const success={...base,phase:'event',titleCheck:'split_heading'};
+  assert.deepEqual(sanitizeCollectorDiagnostics({...success,headingReason:'label'}),sanitizeCollectorDiagnostics(success));
 });
 
 test('public BTC evidence retains original source timestamps and rejects stale or mismatched bindings',()=>{

@@ -118,6 +118,18 @@ test('split market pairs four independent public prices in Edge without granting
       assert.equal(result.observation.pairs.length,2);
     }
     await chart(current);
+    // Simulate a re-render in the same document, with no URL or feed change.
+    await page.evaluate(()=>{
+      const card=document.querySelector('main [role="tab"]');
+      card.after(card.cloneNode(true));
+    });
+    const duplicate=await read();
+    assert.equal(duplicate.diagnostics.titleCheck,'heading_conflict');
+    assert.equal(duplicate.diagnostics.headingReason,'card_multiple');
+    assert.equal(duplicate.observation,undefined);
+    await page.evaluate(()=>document.querySelector('main [role="tab"]').remove());
+    await check();
+    assert.equal((await read()).diagnostics.headingReason,undefined);
     await page.evaluate(()=>document.querySelector('main h2 button').setAttribute('aria-label','Wrong contract'));
     assert.equal((await read()).eventIndex,undefined);
     assert.equal((await read()).observation,undefined);

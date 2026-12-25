@@ -176,29 +176,35 @@ function captureVerifiedBook(observation,feed,at){
 
 // The range and the market heading are separated by a changing countdown.
 // Validate the public summary independently of all direction buttons and prices.
-function splitSummary(nodes,heading,title,terms){
+function splitSummaryConflict(nodes,heading,title,terms){
   const publicNode=node=>!node.closest('form, [hidden], [inert], [aria-hidden="true"]');
   const visibleText=nodes.filter(node=>!node.children.length&&text(node)&&publicNode(node));
   const labels=visibleText.map(text);
   const ranges=labels.filter(value=>/^\d{1,2}:\d{2}(?: [AP]M)?[–-]\d{1,2}:\d{2} [AP]M (?:EST|EDT)$/.test(value));
-  if(ranges.length!==1||title!=='BTC 15 min · '+ranges[0]||nodes.indexOf(visibleText[labels.indexOf(ranges[0])])>=nodes.indexOf(heading))return false;
+  if(ranges.length!==1)return ranges.length?'range_multiple':'range_missing';
+  if(title!=='BTC 15 min · '+ranges[0])return 'range_mismatch';
+  if(nodes.indexOf(visibleText[labels.indexOf(ranges[0])])>=nodes.indexOf(heading))return 'range_order';
   const summary=labels.join(' ');
   const targets=[...summary.matchAll(/\bTarget price:?\s+\$([\d,.]+)/g)];
   const sources=[...summary.matchAll(/\bSource:\s*(\S+)/g)];
   // A raw text label beside a link isn't represented among element leaves.
   const linked=nodes.filter(node=>node.children.length&&Array.from(node.childNodes||[])
     .some(child=>child.nodeType===3&&/^\s*Source:/.test(child.textContent))&&publicNode(node));
-  if(sources.length+linked.length!==1)return false;
+  const sourceCount=sources.length+linked.length;
+  if(sourceCount!==1)return sourceCount?'source_multiple':'source_missing';
   if(linked.length){
     const [parent]=linked,[link]=parent.children;
     if(parent.children.length!==1||link.tagName!=='A'||!/^Source:\s*BRTI$/.test(text(parent))
       ||text(link)!=='BRTI'||!visible(link)||!publicNode(link)
-      ||link.checkVisibility&&!link.checkVisibility({visibilityProperty:true,opacityProperty:true}))return false;
+      ||link.checkVisibility&&!link.checkVisibility({visibilityProperty:true,opacityProperty:true}))return 'source_link';
   }
   const cards=[...summary.matchAll(/\$([\d,.]+) or (above|below)\b/g)];
-  return targets.length>=1&&targets.every(match=>Market.normalizeThreshold(match[1])===terms.threshold)
-    &&sources.every(match=>match[1]==='BRTI')
-    &&cards.length===1&&cards[0][2]==='above'&&Market.normalizeThreshold(cards[0][1])===terms.threshold;
+  if(!targets.length)return 'target_missing';
+  if(targets.some(match=>Market.normalizeThreshold(match[1])!==terms.threshold))return 'target_mismatch';
+  if(sources.some(match=>match[1]!=='BRTI'))return 'source_mismatch';
+  if(cards.length!==1)return cards.length?'card_multiple':'card_missing';
+  if(cards[0][2]!=='above')return 'card_condition';
+  return Market.normalizeThreshold(cards[0][1])===terms.threshold?null:'card_target';
 }
 
 // Only the explicitly labelled public chart row can supply this measurement.
@@ -286,9 +292,10 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
   const heading = text(document.querySelector('h1'));
   const alternate=!/^BTC 15 min · /.test(heading);
   const title=alternate?document.title?.trim().replace(/ \| Robinhood$/,''):heading;
-  const guard=(titleCheck,reason=null)=>{
+  const guard=(titleCheck,reason=null,headingReason=null)=>{
     diagnostics.phase='title_guard';
     diagnostics.titleCheck=titleCheck;
+    if(headingReason)diagnostics.headingReason=headingReason;
     if(reason)Object.assign(diagnostics,{publicFeedStatus:'unavailable',publicFeedReason:reason});
     if(emitDiagnostics)reportDiagnostics(diagnostics);
     return {progress:false,diagnostics};
@@ -297,9 +304,10 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
   const splitTitles=alternate?[...new Set([...headings,...document.querySelectorAll('h2, h3, [role="heading"]')])]
     .filter(node=>visible(node)&&text(node)==='BTC 15 min'):[];
   const split=splitTitles.length===1;
-  if(splitTitles.length>1)return guard('heading_ambiguous');
-  if(headings.length>1)return guard('heading_ambiguous');
-  if(!/^BTC 15 min · /.test(title))return guard(heading||title?'heading_conflict':'heading_missing');
+  const conflict=reason=>guard('heading_conflict',null,reason);
+  if(splitTitles.length>1)return guard('heading_ambiguous',null,'split_count');
+  if(headings.length>1)return guard('heading_ambiguous',null,'heading_count');
+  if(!/^BTC 15 min · /.test(title))return heading||title?conflict(title?'title_prefix':'title_missing'):guard('heading_missing',null,'title_missing');
   if(!alternate)diagnostics.titleCheck='heading';
   // A direction label carries no side or price information. This path still
   // requires the exact event UUID or published slug, rendered terms and a current book.
@@ -308,9 +316,9 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
   if(alternate){
     const label=text(headings[0]);
     if(heading&&heading!==label
-      ||label&&label!==title&&!(split&&label==='BTC 15 min')&&!/^(?:(?:BTC|Bitcoin) )?Up(?:\s*\/\s*| or )Down$/i.test(label)
-      ||!uuid&&!/^btc-15-min-\d{1,2}-\d{2}-(am|pm)-\d{1,2}-\d{2}-(am|pm)-(est|edt)-[a-z]{3}-\d{1,2}-\d{4}$/.test(eventKey)
-      ||location.search&&!['?source=expired_settled_banner','?source=prediction_hub_card'].includes(location.search))return guard('heading_conflict');
+      ||label&&label!==title&&!(split&&label==='BTC 15 min')&&!/^(?:(?:BTC|Bitcoin) )?Up(?:\s*\/\s*| or )Down$/i.test(label))return conflict('label');
+    if(!uuid&&!/^btc-15-min-\d{1,2}-\d{2}-(am|pm)-\d{1,2}-\d{2}-(am|pm)-(est|edt)-[a-z]{3}-\d{1,2}-\d{4}$/.test(eventKey))return conflict('url_path');
+    if(location.search&&!['?source=expired_settled_banner','?source=prediction_hub_card'].includes(location.search))return conflict('url_query');
     if(!split&&!network?.publicBook)return guard('book_unverified','reader_unavailable');
   }
   const nodes = [...document.querySelectorAll('body *')].filter(visible);
@@ -357,9 +365,11 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
     : dates.length > 1 || (dates.length === 1 && !dateWindow);
   const window = dateConflict ? null : aboutTerms?.window || dateWindow || null;
   const terms = dateConflict ? null : aboutTerms;
-  if(alternate&&!terms)return guard('about_unverified','dom_binding_missing');
+  if(alternate&&!terms)return guard('about_unverified','dom_binding_missing',dateConflict?'date_conflict':null);
   if(split){
-    if(!splitSummary(nodes,splitTitles[0],title,terms)||!uuid&&eventKey!==closingSlug(window))return guard('heading_conflict');
+    const failure=splitSummaryConflict(nodes,splitTitles[0],title,terms);
+    if(failure)return conflict(failure);
+    if(!uuid&&eventKey!==closingSlug(window))return conflict('slug_mismatch');
     diagnostics.titleCheck='split_heading';
   }
   if(alternate&&(Date.now()<Date.parse(window.start)||!split&&Date.now()>=Date.parse(window.end)))return guard('about_unverified','round_not_current');

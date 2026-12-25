@@ -355,8 +355,14 @@ function sanitizeCollectorDiagnostics(value) {
   const time=name=>{try{return value[name]?timestamp(value[name]):null;}catch{return null;}};
   const titleChecks=['heading','split_heading','tab_title','heading_missing','heading_conflict',
     'heading_ambiguous','about_unverified','book_unverified'];
+  const headingReasons=['title_missing','title_prefix','heading_count','split_count','label','url_path','url_query',
+    'range_missing','range_multiple','range_mismatch','range_order','source_missing','source_multiple','source_link',
+    'source_mismatch','target_missing','target_mismatch','card_missing','card_multiple','card_condition','card_target',
+    'date_conflict','slug_mismatch'];
   return {at:timestamp(value.at),phase:value.phase,titleRecognized:flag('titleRecognized'),
     ...(titleChecks.includes(value.titleCheck)?{titleCheck:value.titleCheck}:{}),
+    ...(value.phase==='title_guard'&&['heading_missing','heading_conflict','heading_ambiguous','about_unverified'].includes(value.titleCheck)
+      &&headingReasons.includes(value.headingReason)?{headingReason:value.headingReason}:{}),
     windowVerified:flag('windowVerified'),termsVerified:flag('termsVerified'),observedSideCount:count('observedSideCount',2),
     pairedQuoteCount:count('pairedQuoteCount',2),currentControlCount:count('currentControlCount',1000),
     selectedSide:['YES','NO'].includes(value.selectedSide)?value.selectedSide:null,
