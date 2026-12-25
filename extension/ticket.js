@@ -362,8 +362,13 @@
     function splitTextMatches(form,node,expected){
       return splitCaptionShown(node)&&text(node)===expected&&splitNameMatches(form,node,expected);
     }
+    // Native controls can name a different form even inside this ticket.
+    // A non-native combobox only has its containing form as evidence.
+    function splitOwned(form,node){
+      return !!node&&node.closest('form')===form&&('form' in node?node.form===form:!node.hasAttribute('form'));
+    }
     function splitSelection(form,control,expected){
-      if(!shown(control)||!splitNameMatches(form,control,label(control))
+      if(!splitOwned(form,control)||!shown(control)||!splitNameMatches(form,control,label(control))
         ||control.hasAttribute('aria-valuetext')&&normalized(control.getAttribute('aria-valuetext'))!==expected)return false;
       if(control.tagName!=='SELECT')return splitCaptionShown(control)&&text(control)===expected;
       const option=control.selectedOptions[0];
@@ -430,7 +435,7 @@
       if(!splitButton(review,form)||!splitTextMatches(form,review,'Review order'))return 'split_action';
       const entry=entryFields(form,identity,direction);
       if(!entry||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price)
-        ||![entry.quantity,entry.price].every(node=>splitNameMatches(form,node,label(node))))return 'split_fields';
+        ||![entry.quantity,entry.price].every(node=>splitOwned(form,node)&&splitNameMatches(form,node,label(node))))return 'split_fields';
       if(entry.reason)return entry.reason==='selected_side_or_action'?'split_action':'split_units';
       const units=all(form,'select,[role="combobox"]').filter(node=>/^(Buy|Sell|Close) in$/i.test(label(node)));
       if(units.some(node=>!splitSelection(form,node,'Contracts'))
@@ -672,7 +677,7 @@
         feesCents:cents(value(c.scope,['Fees','Estimated fees']))};
       const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
         side:c.side,mode:c.mode,threshold:env.strengthThreshold||7,contractFingerprint:empty.contractFingerprint,mappingId:[id(c.quantity),id(c.price),c.unit,selected(c.scope,'Buy in'),selected(c.scope,'Time in force')].join('|')};
-      const parsed=privateState(o,ticket);fields=c;
+      const parsed=privateState(o,ticket);fields={...c,split:text(document.querySelector('h1'))==='BTC 15 min'};
       const currentPair=o.pairs?.find(pair=>pair.side===c.side);
       return {...empty,binding,threshold:binding.threshold,observedAt:new Date(time).toISOString(),ticket,...parsed,
         currentQuoteObservedAt:currentPair?currentPair.observedAt||o.observedAt:null,inputFingerprint:P.marketFingerprint(o,env.spot)};
@@ -680,13 +685,18 @@
     function write(values,before,canContinue) {
       return writeFields(values,before,canContinue,null);
     }
+    function stillOwned(f){
+      return !f.split||splitOwned(f.scope,f.quantity)&&splitOwned(f.scope,f.price)
+        &&(f.mode!=='BUY'||splitOwned(f.scope,selectorControl(f.scope,'Buy in')))
+        &&splitOwned(f.scope,selectorControl(f.scope,'Time in force'));
+    }
     function writeFields(values,before,canContinue,only) {
       const f=fields;if(!f||!before.ticket.verified||!canContinue())return false;
       const decorated=/[¢$]/.test(String(f.price.value));
       const price=f.unit==='dollars'?(decorated?'$':'')+(values.limitCents/100).toFixed(2):String(values.limitCents)+(decorated?'¢':'');
       for(const [input,value] of [[f.quantity,String(values.quantity)],[f.price,price]]){
         if(only&&input!==only)continue;
-        if(!canContinue()||!input.isConnected||!enabledControl(input)||input.readOnly)return false;
+        if(!canContinue()||!input.isConnected||!enabledControl(input)||input.readOnly||!stillOwned(f))return false;
         if(!only&&input===f.price){
           const current=read(before.binding.tabId);
           if(!current.ticket.verified||current.ticket.stage!=='ENTRY'||fields?.scope!==f.scope
@@ -700,7 +710,9 @@
         try {
           const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input),'value')?.set;
           if(!setter)return false;
-          setter.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));
+          setter.call(input,value);input.dispatchEvent(new Event('input',{bubbles:true}));
+          if(!stillOwned(f))return false;
+          input.dispatchEvent(new Event('change',{bubbles:true}));
         }finally{writing=false;}
       }
       return canContinue();

@@ -142,6 +142,8 @@ test('split market ticket requires independent explicit identity on the current 
         hiddenActionPart:(_o,f)=>f.querySelector('button').innerHTML='Buy <span style="opacity:0">Yes</span>',
         conflictingTarget:(_o,f)=>f.querySelector('h2').setAttribute('aria-label','No · $49,032.55 or above'),
         hiddenBuyIn:(_o,f)=>f.querySelector('select').style.opacity='0',
+        detachedBuyIn:(_o,f)=>f.querySelector('select').setAttribute('form','unrelated'),
+        detachedTif:(_o,f)=>f.querySelectorAll('select')[1].setAttribute('form','unrelated'),
         hiddenUnitLabel:(_o,f)=>f.querySelector('label').innerHTML='<span style="opacity:0">Buy In</span> <select><option>Contracts</option></select>',
         hiddenUnitValue:(_o,f)=>f.querySelector('label').outerHTML='<button role="combobox" aria-label="Buy In"><span style="opacity:0">Contracts</span></button>',
         hiddenDuration:(_o,f)=>f.querySelectorAll('select')[1].style.visibility='hidden',
@@ -209,9 +211,10 @@ test('split market ticket requires independent explicit identity on the current 
       const rejected=Object.entries(failures).map(([name,change])=>[name,read('Yes',change,name)]);
       rejected.push(['noSideMismatch',read('No',(_o,f)=>reference(f,'Buy Yes'))]);
       const combo=read('No',(_o,f)=>f.querySelector('label').outerHTML='<button role="combobox" aria-label="Buy In"><span>Contracts</span></button>');
+      const custom=read('No',(_o,f)=>f.querySelector('label').outerHTML='<div role="combobox" aria-label="Buy In"><span>Contracts</span></div>');
       const quoteLabel=read('Yes',(_o,f)=>f.querySelectorAll('label')[2].firstChild.textContent='Limit Price Bid 93¢ · Ask 94¢ ');
       const uuid=read('No',(o,_f,e)=>route(o,e,o.pairs[0].quoteEvidence.eventId));
-      return {titleCheck:captured.diagnostics.titleCheck,upDown:read(null),yes:read('Yes'),no:read('No'),uuid,names,combo,quoteLabel,rejected,privateReads,reasons,interactions:window.interactions};
+      return {titleCheck:captured.diagnostics.titleCheck,upDown:read(null),yes:read('Yes'),no:read('No'),uuid,names,combo,custom,quoteLabel,rejected,privateReads,reasons,interactions:window.interactions};
     },publicBook);
     assert.equal(result.titleCheck,'split_heading');
     assert.equal(result.interactions,0);
@@ -230,6 +233,7 @@ test('split market ticket requires independent explicit identity on the current 
     assert.deepEqual(result.uuid,result.no);
     assert.deepEqual(result.names,result.no);
     assert.deepEqual(result.combo,result.no);
+    assert.deepEqual(result.custom,result.no);
     assert.deepEqual(result.rejected.filter(([,value])=>JSON.stringify(value)!==JSON.stringify(locked)).map(([name])=>name),[]);
 }));
 
@@ -237,10 +241,10 @@ async function splitChecks({feed,receipts,auto=false}){
     const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
     document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
     const names={YES:'Up',NO:'Down'};
-    async function setup(side,initial=side,explicit=false,armed=auto){
+    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2}={}){
       document.body.innerHTML=original;
       const prices=feed.records.find(r=>r.type==='quote').value.book;
-      prices[side]={bid:38,ask:39};prices[side==='YES'?'NO':'YES']={bid:61,ask:62};
+      prices[side]={bid:ask-1,ask};prices[side==='YES'?'NO':'YES']={bid:100-ask,ask:101-ask};
       const {observation:o}=await inspect(null,false,{publicBook:feed}),at=o.observedAt;
       const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
       const observation=PublicRecords.sanitizeObservation({...o,spotContext:spot,acquisition:{
@@ -253,7 +257,7 @@ async function splitChecks({feed,receipts,auto=false}){
         '<h2>Target price: $49,032.55</h2>'+buttons.join(''))+
         '<button role="combobox" type="button" aria-label="Buy In" aria-valuetext="Contracts">Contracts</button>'+
         '<label>Contracts <input value="0"></label><label for="limit"><span></span> '+
-        '<button type="button" aria-label="bid and ask limit price detail"></button><input id="limit" value="39¢"></label>'+
+        '<button type="button" aria-label="bid and ask limit price detail"></button><input id="limit" value="'+ask+'¢"></label>'+
         '<button role="combobox" type="button" aria-label="Time in force">Good till date</button>'+
         '<p></p><button type="button" id="review">Review order</button>';
       function select(key){
@@ -273,16 +277,17 @@ async function splitChecks({feed,receipts,auto=false}){
           ownPosition:{state:'none'},ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0}}};
       if(armed){
         Object.assign(book.activeRun,{mode:'auto',runId:'auto-1'});
-        book.autoEntry={mode:'auto',runId:book.activeRun.runId,minRating:8};
+        book.autoEntry={mode:'auto',runId:book.activeRun.runId,minRating:minimum};
       }
       const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:side,strength:8,
         probabilityYes:side==='YES'?.6:.4,roundKey:o.roundKey,contractFingerprint:fp,inputAsOf:at,
         inputObservation:observation,expiresAt:new Date(now+4000).toISOString()};
       const proposal=Proposals.build({observation,forecast,spot,running:true,jevRunning:true,entry:{state:'none',hold:false},
-        privateContext:adapter.read(1),executionBook:book,tabId:1,collectorCommandId:1,threshold:armed?1:8},now).sides[side][0];
+        privateContext:adapter.read(1),executionBook:book,tabId:1,collectorCommandId:1,settlementFeeCents:reserve,
+        entryMode:armed?'auto':'manual',threshold:armed?1:9},now).sides[side][0];
       function review(){
         const name=explicit?label:names[side];
-        const values={Contract:o.title,Side:name,Action:'Buy',Contracts:'1','Limit price':'39¢',Fees:'2¢','Time in force':'Good till date',Expiration:'December 24, 2026 6:15 PM EST'};
+        const values={Contract:o.title,Side:name,Action:'Buy',Contracts:'1','Limit price':ask+'¢',Fees:fee+'¢','Time in force':'Good till date',Expiration:'December 24, 2026 6:15 PM EST'};
         form.innerHTML='<h2>Review order</h2><h3>'+name+' · $49,032.55 or above</h3><dl>'+
           Object.entries(values).map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl><button type="button">Submit order</button>';
       }
@@ -301,7 +306,7 @@ async function splitChecks({feed,receipts,auto=false}){
           if(fault==='disarmed')delete book.autoEntry;
           if(fault==='differentRun')book.autoEntry.runId='old';
           if(fault==='unknownMode')book.autoEntry.mode='unknown';
-          if(fault==='below')book.autoEntry.minRating=9;
+          if(fault==='below')book.autoEntry.minRating=6;
           if(fault==='invalid')book.autoEntry.minRating=0;
           if(fault==='stale')env.now+=5000;
           if(fault==='wrongQuote')form.querySelector('#'+side).textContent=names[side]+' · 38¢';
@@ -318,16 +323,29 @@ async function splitChecks({feed,receipts,auto=false}){
           if(fault==='disarm')delete book.autoEntry;
           if(fault==='mode'){book.activeRun.mode='manual';delete book.autoEntry;}
           if(fault==='run')book.autoEntry.runId=book.activeRun.runId='new';
-          if(fault==='rating')book.autoEntry.minRating=7;
+          if(fault==='rating')book.autoEntry.minRating=4;
           if(fault==='stop')env.jevRunning=false;
           if(fault==='window')env.now=Date.parse(env.observation.window.end);
           if(fault==='price')form.querySelectorAll('dd')[4].textContent='40¢';
           if(fault==='document')env.collectorCommandId++;
           if(adapter.readReview(1,'BUY').verified)rejected.push([side,'review',fault]);
         }
-        const manual=await setup(side,side,false,false);
-        const warning={...manual.proposal,threshold:9};
-        if(warning.strength!==8||(await manual.controller.prepare(warning,1)).kind!=='REVIEW_READY')rejected.push([side,'manual warning']);
+        // Both modeled sides are capped at 50¢. Manual's warning is 9.
+        // Auto requires its own minimum, even for a positive net edge.
+        for(const armed of [false,true])for(const [ask,reserve,fee,net,score,minimum] of [
+          [36,2,2,10,6,6],[45,2,2,1,5,5],[45,2.99,2,.01,5,5],[45,2,2,1,5,6],
+          [45,2,3,1,5,5],[46,2,2,0,5,5],[16,2,2,30,8,8],[6,2,2,40,9,9]
+        ]){
+          const {controller,proposal:p}=await setup(side,other,false,armed,{ask,minimum,fee,reserve});
+          const before=window.interactions,state=await controller.prepare(p,1);
+          const expected=net>0&&(!armed||score>=minimum),feeVeto=fee===3;
+          if(p.probability!==.5||p.entryTradingNetCents!==net||p.strength!==score||p.eligible!==(net>0)
+            ||(state.kind==='REVIEW_READY')!==(expected&&!feeVeto)
+            ||!expected&&window.interactions!==before
+            ||feeVeto&&state.reason!=='reviewed_edge_not_positive'
+            ||state.review&&(state.review.limitCents!==ask||state.review.side!==side||state.review.feesCents!==fee))
+            rejected.push([side,armed,ask,reserve,fee,minimum,p.strength,p.entryTradingNetCents,state.kind,state.reason]);
+        }
         const {controller,form,book,proposal}=await setup(side,other);
         const select=form.querySelector('#'+side),choose=select.onclick;
         select.onclick=()=>{choose();delete book.autoEntry;};
@@ -411,7 +429,10 @@ async function splitChecks({feed,receipts,auto=false}){
         if(fault==='prior'&&(book.budget.reservedCents!==41||book.priorOwnedRounds[0].state!=='UNKNOWN'))rejected.push([side,'prior changed']);
         if(!prevented&&(result.kind!=='UNKNOWN'||out?.clicked!==true))rejected.push([side,fault,'lost dispatch']);
         await controller.submit(review.id,1,permit,7);
-        if(calls!==(prevented?0:1)||adapter.readReview(1,'BUY').verified||adapter.read(1).ticket.verified)
+        const fresh=adapter.read(1);
+        if(fault==='filled'&&(fresh.binding?.roundKey||fresh.ticket.reason!=='current_market_not_verified'
+          ||fresh.ticket.identityReason!=='split_action'))rejected.push([side,'post receipt',fresh.ticket.identityReason]);
+        if(calls!==(prevented?0:1)||adapter.readReview(1,'BUY').verified||fresh.ticket.verified)
           rejected.push([side,fault,'replay or authority']);
       }
       return {outcomes,rejected,submits};
@@ -425,6 +446,10 @@ async function splitChecks({feed,receipts,auto=false}){
       wrongSide:f=>f.querySelector('#YES').setAttribute('aria-label','Down · 39¢'),
       disabled:f=>f.querySelector('#NO').disabled=true,
       directionOwner:f=>f.querySelector('#NO').setAttribute('form','unrelated'),
+      quantityOwner:f=>f.querySelector('input').setAttribute('form','unrelated'),
+      priceOwner:f=>f.querySelector('#limit').setAttribute('form','unrelated'),
+      buyInOwner:f=>f.querySelector('[aria-label="Buy In"]').setAttribute('form','unrelated'),
+      tifOwner:f=>f.querySelector('[aria-label="Time in force"]').setAttribute('form','unrelated'),
       reviewDefault:f=>f.querySelector('#review').removeAttribute('type'),
       reviewSubmit:f=>f.querySelector('#review').type='submit',
       reviewOwner:f=>f.querySelector('#review').setAttribute('form','unrelated'),
@@ -449,6 +474,15 @@ async function splitChecks({feed,receipts,auto=false}){
       if(adapter.readReview(1,'BUY').verified)rejected.push('unbound-'+side);
     }
     const reads=window.interactions;
+    for(const side of ['YES','NO'])for(const selector of ['input','#limit','[aria-label="Buy In"]','[aria-label="Time in force"]']){
+      const {controller,proposal,form}=await setup(side);
+      const price=form.querySelector('#limit');
+      price.value='30¢';
+      const before=clicked.length;
+      form.querySelector('input').oninput=()=>form.querySelector(selector).setAttribute('form','unrelated');
+      if((await controller.prepare(proposal,1)).kind==='REVIEW_READY'||price.value!=='30¢'||clicked.length!==before)
+        rejected.push([side,selector,'reassigned before limit write']);
+    }
     for(const side of ['YES','NO'])for(const expiry of ['—','Expired','tomorrow at 6:45 PM','December 24, 2026 6:09 PM EST',
       'December 24, 2026 6:30 PM EST','December 24, 2026 6:15 PM EDT','December 25, 2026 6:15 PM EST']){
       const {form,controller,proposal,review}=await setup(side);
