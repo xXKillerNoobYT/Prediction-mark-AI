@@ -33,7 +33,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
           messages.push(type);
           const now=Date.now();
           if(type==='OWN_POOL_STATUS')return {schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
-            state:'ready',validatedAt:now,evHistory:{wins:60,losses:40,settled:100,pending:0,actualRate:.6,evRate:.5,checkedAt:now,complete:true}};
+            state:'ready',validatedAt:now,evHistory:{wins:3,losses:10,settled:13,pending:0,actualRate:3/13,evRate:3/13,checkedAt:now,complete:false}};
           if(type==='PREDICT_ACTIVITY_READ'||type==='PREDICT_ACTIVITY_STATUS'){
             if(window.tempStatus)return window.tempStatus;
             const wins=type==='PREDICT_ACTIVITY_READ'?3:2;
@@ -72,8 +72,17 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await page.locator('#feedWatch').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       assert.equal(await page.locator('#activity #readPredictActivity').isVisible(),true);
       assert.equal(await page.locator('#activity #tradeHistory').isVisible(),true);
-      assert.equal(await text('actualWinRate'),'60%');
-      assert.equal(await text('evWinRate'),'50%');
+      const rolling=page.locator('#tradeHistory');
+      assert.equal(await text('tradeHistoryTitle'),'Robinhood BTC 15 min · Rolling 100');
+      assert.equal(await text('evSample'),'46 wins · 54 losses');
+      assert.equal(await text('rollingRate'),'Estimated win rate 46%');
+      assert.doesNotMatch(await rolling.innerText(),/actual|partial|matched|verified|23.1%|used for EV/i);
+      const help=rolling.locator('summary');
+      await help.focus();
+      await help.press('Enter');
+      assert.match(await rolling.innerText(),/alternating wins and losses.*replaces the oldest result.*50%/);
+      await help.press('Enter');
+      assert.equal(await rolling.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       assert.equal(await text('accountRate'),'50%');
       assert.match(await text('simulatedIntervals'),/0:30 – 1:00 .*simulated net \$0.57/);
       assert.match(await text('simulatedIntervals'),/14:30 – 15:00 .*1 unknown .*simulated net Unknown/);

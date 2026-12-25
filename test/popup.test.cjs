@@ -821,7 +821,7 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
   }
   const capped=await harness({...options,panel:true,executionBook:tradeHistoryBook(fixture.now,60,40)});
   capped.render();await capped.flush();capped.render();await capped.flush();
-  assert.equal(capped.elements.get('evWinRate').textContent,'50%');
+  assert.equal(capped.elements.get('evSample').textContent,'60 wins · 40 losses');
   assert.match(capped.elements.get('yesFillState').textContent,/\+12\.00¢ per contract/);
   assert.match(capped.elements.get('noFillState').textContent,/-36\.00¢ per contract/);
   assert.equal(capped.elements.get('yesSelectBUY').disabled,true);
@@ -3325,7 +3325,7 @@ test('current candidate clears a raw BUY YES at the no-data ceiling and after a 
     assert.equal(text('proposalStatus'),'WAIT · historical analysis only. No eligible current entry.');
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     assert.match(text('yesFillState'),new RegExp('46¢.*'+(losses?44:45)+'¢.*positive edge'));
-    assert.equal(text('actualWinRate'),losses?'0%':'—');
+    assert.equal(text('evSample'),losses?'49 wins · 51 losses':'50 wins · 50 losses');
   }
 });
 
@@ -5203,64 +5203,60 @@ function tradeHistoryBook(now,wins,losses,pending=0){
     appReceiptsPending:2,evHistory:{wins,losses,settled,pending,actualRate,evRate:settled?Math.min(.5,actualRate):null,checkedAt:now,complete:false}};
 }
 
-for(const panel of [true,false])test('trade history separates actual and capped win rates in '+(panel?'Activity sidebar':'popup'),async()=>{
-  const now=Date.parse('2026-12-16T08:01:00Z');
-  for(const [wins,losses,actual,used,modeled] of [[60,40,'60%','50%',60],[42,58,'42%','42%',42],[0,4,'0%','48%',48],[1,2,'33.3%','49%',49],[3,10,'23.1%','46%',46],[0,0,'—','50%',50]]){
-    const f=await harness({panel,now,executionBook:tradeHistoryBook(now,wins,losses,3)});
-    const text=id=>f.elements.get(id).textContent;
-    assert.match(f.html,/id="activity"[^>]*>[\s\S]*id="predictActivity"[\s\S]*id="tradeHistory"/);
-    assert.equal(text('actualWinRate'),actual);
-    assert.equal(text('evWinRate'),used);
-    assert.equal(text('evSample'),modeled+' wins · '+(100-modeled)+' losses');
-    assert.equal(text('tradeOutcomes'),wins+' '+(wins===1?'win':'wins')+' · '+losses+' losses');
-    assert.match(text('tradeSample'),new RegExp('^'+(wins+losses)+' matched payouts · Partial history'));
-    assert.match(text('tradeSample'),/3 unmatched buys/);
-    assert.match(text('appReceiptStatus'),/2 app orders await receipt verification/);
-    assert.match(f.html,/latest 100 matched payouts/);
-    assert.doesNotMatch(f.html,/settled app trades|does not change EV/);
-    if(!wins&&!losses)assert.match(text('tradeSample'),/No historical rate yet/);
-    assert.equal(f.panelMessages.some(m=>['OWN_POOL_UPDATE','OWN_POOL_ENROLL','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
-  }
-});
-
-test('trade history labels unread accounts and counts exclusions without claiming performance',async()=>{
-  const now=Date.parse('2026-12-16T08:01:00Z'),book=tradeHistoryBook(now,0,0);
-  book.evHistory.checkedAt=null;
-  const first=await harness({panel:true,now,executionBook:book});
-  assert.equal(first.elements.get('tradeOutcomes').textContent,'Account history not read');
-  assert.equal(first.elements.get('actualWinRate').textContent,'—');
-  Object.assign(book.evHistory,{checkedAt:now,unmatchedPayouts:3,unmatchedSells:2,ambiguous:4,unverified:7,pairedSells:6});
-  const next=await harness({panel:true,now,executionBook:book});
-  assert.match(next.elements.get('tradeSample').textContent,/3 unmatched payouts · 2 unmatched sells · 4 ambiguous markets excluded · 7 unverified cards excluded · 6 matched sells excluded/);
-  assert.equal(next.elements.get('evWinRate').textContent,'50%');
-});
-
-test('trade history hides missing, stale, future or inconsistent evidence instead of reporting zero wins',async()=>{
-  const now=Date.parse('2026-12-16T08:01:00Z'),book=tradeHistoryBook(now,60,40);
-  for(const value of [null,{...book,validatedAt:now-60000},{...book,validatedAt:now+1},{...book,schema:'unknown'},
-    {...book,evHistory:{...book.evHistory,evRate:.6}},{...book,evHistory:undefined}]){
-    const f=await harness({panel:true,now,executionBook:value});
-    f.setNow(now+500);f.render();await f.flush();
-    assert.equal(f.elements.get('actualWinRate').textContent,'—');
-    assert.equal(f.elements.get('evWinRate').textContent,'—');
-    assert.match(f.elements.get('tradeOutcomes').textContent,/unavailable|refreshing/);
-  }
-});
-
-test('trade history refreshes delayed results on visible stopped Activity without starting a session',async()=>{
-  let now=Date.parse('2026-12-16T08:01:00Z'),reads=0;
-  const f=await harness({panel:true,now,readBudget:()=>++reads===1?tradeHistoryBook(now,0,0,1):tradeHistoryBook(now,1,0)});
-  const tick=async()=>{f.setNow(now+=1000);f.render();await f.flush();};
-  await f.click('activityTab');
-  for(let i=0;i<29;i++)await tick();
-  assert.equal(reads,1);assert.equal(f.elements.get('actualWinRate').textContent,'—');
-  f.setVisibility('hidden');await tick();assert.equal(reads,1);
-  f.setVisibility('visible');await tick();assert.equal(reads,2);
-  assert.equal(f.elements.get('actualWinRate').textContent,'100%');
-  assert.equal(f.elements.get('evWinRate').textContent,'50%');
-  assert.match(f.elements.get('tradeSample').textContent,/1 matched payout · Partial history/);
-  assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
-});
+for(const panel of [true,false]){
+  const surface=panel?'Activity sidebar':'popup',now=Date.parse('2026-12-16T08:01:00Z');
+  test('Rolling 100 shows one estimate in '+surface,async()=>{
+    for(const [wins,losses,modeled] of [[0,0,50],[0,1,49],[1,1,50],[0,4,48],[1,2,49],[3,10,46],[60,40,60],[42,58,42],[99,1,99],[1,99,1]]){
+      const book=tradeHistoryBook(now,wins,losses,3),original=structuredClone(book);
+      const f=await harness({panel,now,executionBook:book}),text=id=>f.elements.get(id).textContent;
+      const card=f.html.match(/<section id="tradeHistory"[\s\S]*?<\/section>/)[0];
+      assert.match(card,/Robinhood BTC 15 min · Rolling 100/);
+      assert.doesNotMatch(card,/actual|partial|matched|verified|used for EV|tradeSample|tradeOutcomes|evWinRate/i);
+      assert.equal((card.match(/<strong/g)||[]).length,1);
+      assert.equal(text('evSample'),modeled+(modeled===1?' win':' wins')+' · '+(100-modeled)+(modeled===99?' loss':' losses'));
+      assert.equal(text('rollingRate'),'Estimated win rate '+modeled+'%');
+      assert.match(text('appReceiptStatus'),/2 app orders await receipt verification/);
+      assert.deepEqual(book,original);
+      assert.equal(f.panelMessages.some(m=>['OWN_POOL_UPDATE','OWN_POOL_ENROLL','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
+    }
+  });
+  test('Rolling 100 keeps the baseline for unread or excluded outcomes in '+surface,async()=>{
+    const book=tradeHistoryBook(now,0,0);
+    for(const checkedAt of [null,now]){
+      Object.assign(book.evHistory,{checkedAt,unmatchedPayouts:3,unmatchedSells:2,ambiguous:4,unverified:7,pairedSells:6});
+      const f=await harness({panel,now,executionBook:book});
+      assert.equal(f.elements.get('evSample').textContent,'50 wins · 50 losses');
+      assert.equal(f.elements.get('rollingRate').textContent,'Estimated win rate 50%');
+    }
+  });
+  test('Rolling 100 hides missing, stale, future or inconsistent evidence in '+surface,async()=>{
+    const book=tradeHistoryBook(now,60,40);
+    for(const value of [null,{...book,validatedAt:now-60000},{...book,validatedAt:now+1},{...book,schema:'unknown'},
+      {...book,evHistory:{...book.evHistory,evRate:.6}},{...book,evHistory:undefined},tradeHistoryBook(now,61,40)]){
+      const f=await harness({panel,now,executionBook:value});
+      f.setNow(now+500);f.render();await f.flush();
+      assert.equal(f.elements.get('evSample').textContent,'—');
+      assert.match(f.elements.get('rollingRate').textContent,/unavailable|refreshing/);
+    }
+  });
+  test('Rolling 100 replaces the oldest result on a visible stopped refresh in '+surface,async()=>{
+    let at=now,reads=0;
+    const f=await harness({panel,now,readBudget:()=>{
+      const book=++reads===1?tradeHistoryBook(at,60,40):tradeHistoryBook(at,59,41);
+      book.evHistory.older=reads-1;
+      return book;
+    }});
+    const tick=async()=>{f.setNow(at+=1000);f.render();await f.flush();};
+    await f.click('activityTab');
+    for(let i=0;i<29;i++)await tick();
+    assert.equal(reads,1);assert.equal(f.elements.get('evSample').textContent,'60 wins · 40 losses');
+    f.setVisibility('hidden');await tick();assert.equal(reads,1);
+    f.setVisibility('visible');await tick();assert.equal(reads,2);
+    assert.equal(f.elements.get('evSample').textContent,'59 wins · 41 losses');
+    assert.equal(f.elements.get('rollingRate').textContent,'Estimated win rate 59%');
+    assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
+  });
+}
 
 test('working budget settings save reads back the cap and keeps verified values on failure',async()=>{
   const budget={kind:'user-declared',declaredCapCents:500,reservedCents:42,debitedCents:50,availableDeclaredCents:408};
@@ -5645,8 +5641,8 @@ test('verified cycle net uses actual fees independently of capped projection',as
     executionBook.realizedCycles=[{start:'2026-12-16T07:30:00Z',netCents:124}];
     const f=await harness({panel,now,executionBook});
     assert.match(f.elements.get('appReceiptStatus').textContent,/cycle net after fees .*[$]1\.24/);
-    assert.equal(f.elements.get('actualWinRate').textContent,'80%');
-    assert.equal(f.elements.get('evWinRate').textContent,'50%');
+    assert.equal(f.elements.get('evSample').textContent,'80 wins · 20 losses');
+    assert.equal(f.elements.get('rollingRate').textContent,'Estimated win rate 80%');
   }
 });
 

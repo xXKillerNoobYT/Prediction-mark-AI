@@ -205,6 +205,15 @@
         <p id="alertsRecent" class="mini"></p>
       </details>
     </section>
+    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
+      <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · Rolling 100</h2>
+      <strong id="evSample" aria-live="polite" aria-describedby="rollingRate">—</strong>
+      <p id="rollingRate" class="mini">Loading estimate…</p>
+      <details>
+        <summary>How the estimate works</summary>
+        <p class="mini">Start with 100 alternating wins and losses, win first. Each payout replaces the oldest result. EV caps this rate at 50%.</p>
+      </details>
+    </section>
     <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
       <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
       <dl>
@@ -239,18 +248,7 @@
         <details id="entryGroups"><summary>By side and price paid</summary><div id="entryBreakdown"></div></details>
       </div>
     </section>
-    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
-      <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · latest 100 matched payouts</h2>
-      <dl>
-        <div><dt>Actual results</dt><dd><strong id="actualWinRate">—</strong><span id="tradeOutcomes" class="mini">Checking verified results…</span></dd></div>
-        <div><dt>100-result estimate</dt><dd><strong id="evSample">—</strong></dd></div>
-        <div><dt>Used for EV</dt><dd><strong id="evWinRate">—</strong><span class="mini">50% maximum</span></dd></div>
-      </dl>
-      <p id="tradeSample" class="mini"></p>
-      <p id="appReceiptStatus" class="mini"></p>
-      <p class="mini">The estimate starts with 50 wins and 50 losses in alternating order. Each matched payout replaces the oldest result. Direct trades count. Filled sales are excluded. Entry EV uses the lower of the side forecast and the capped rate.</p>
-    </section>
-    <section class="section"><div class="section-head"><h2>Status &amp; diagnostics</h2><button id="refreshSettings">Refresh status</button></div><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
+    <section class="section"><div class="section-head"><h2>Status &amp; diagnostics</h2><button id="refreshSettings">Refresh status</button></div><p id="appReceiptStatus" class="mini"></p><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
     <section class="section"><h2>Session usage</h2><div class="usage"><div><p id="usageCalls" class="number">—</p><p class="label">Jev calls</p></div><div><p id="usageCost" class="number">Unknown</p><p class="label">Reported cost</p></div><div><p id="contextSize" class="number">Unknown</p><p class="label">Context size</p></div></div></section>
     <section class="section"><h2>Local public records</h2><p class="detail-copy">Recorded log preferred. Recent-snapshot fallback is labeled with its coverage.</p><div class="actions"><button id="exportJsonl">Export JSONL</button><button id="exportCsv">Export CSV</button><button id="exportContext">Context JSON</button></div><p id="exportStatus" role="status" class="detail-copy">Local files only.</p></section>
   </div>
