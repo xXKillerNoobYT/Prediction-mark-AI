@@ -21,7 +21,8 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
           const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl),health={sourceStatus:'fresh',lastReadAt:iso(t),lastSourceUpdateAt:iso(t)};
           const observation=PublicRecords.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(t),sourceHealth:health,
             acquisition:{generation:'fixture',cycleId:1,capturedAt:iso(t),eventReadAt:iso(t),spotReadAt:iso(t),pairSkewMs:0,status:'paired'},
-            pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:side==='YES'?32.3:66.9,ask:side==='YES'?33.1:67.7},{side:'NO',threshold:'100.00',condition:'or above',bid:side==='NO'?32.3:66.9,ask:side==='NO'?33.1:67.7}]});
+            // A fractional 5.1c ask rounds up to 6c, leaving 40c after costs at the 50% cap.
+            pairs:[{side:'YES',threshold:'100.00',condition:'or above',bid:side==='YES'?4.3:94.9,ask:side==='YES'?5.1:95.7},{side:'NO',threshold:'100.00',condition:'or above',bid:side==='NO'?4.3:94.9,ask:side==='NO'?5.1:95.7}]});
           observation.exchangeContractId=instrumentId;
           for(const row of observation.pairs){
             row.provenance='companion-public-book';row.quoteEvidence={kind:row.provenance,roundKey,sourceUrl,instrumentId,eventId:'11111111-1111-4111-8111-111111111111',symbol:'KXBTC15M-SYNTHETIC',
@@ -126,7 +127,7 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
           if(mode==='review-quote')form.insertAdjacentHTML('beforeend','<span>'+auditQuote(row().ask-.1)+'</span>');
           if(mode==='foreign-final'){const b=form.querySelector('#final');b.replaceWith(b.cloneNode(true));}
           const normal=build(),resumed=build(review),foreign=build({...review,proposalId:'other'});
-          const safe={p:p.eligible,normal:Proposals.entryDecision(normal,7,t).eligible,foreign:Proposals.entryDecision(foreign,7,t).eligible,
+          const safe={p:p.eligible,score:p.strength,limitCents:review.limitCents,normal:Proposals.entryDecision(normal,7,t).eligible,foreign:Proposals.entryDecision(foreign,7,t).eligible,
             manual:Proposals.entryDecision(resumed,7,t).eligible,auto:Proposals.entryDecision(resumed,9,t).eligible,reviewOnly:resumed.reviewOnlyId===review.id};
           if(mode==='prepare-again'){const retry=await c.prepare(resumed,1);return {...safe,reason:retry.reason,reviewClicks,finalClicks};}
           book={...book,revision:2,state:'blocked',reason:'own_submission_unresolved',currentRound:{...book.currentRound,ownOrders:{...ownOrders,submissionPendingQuantity:1}}};
@@ -149,6 +150,7 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
     }
     for(const mode of ['ready','split','disabled-until-fill'])for(const side of ['YES','NO']){
       const v=await exercise(mode,side);
+      assert.deepEqual([v.score,v.limitCents],[9,6]);
       assert.deepEqual([v.p,v.normal,v.foreign,v.manual,v.auto,v.reviewOnly,v.reviewClicks,v.finalClicks,v.ack],[true,false,false,true,true,true,1,1,'PENDING'],mode+' '+side+' '+JSON.stringify(v));
     }
     for(const mode of ['missing','other-price','buy-more','close','conflicting-label','foreign-label','borrowed-label','ambiguous-id','disabled-always','ambiguous-review','aria-disabled-review']){

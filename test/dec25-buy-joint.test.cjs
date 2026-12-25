@@ -22,7 +22,10 @@ function loadFixture(){
   m._compile(fs.readFileSync(file,'utf8')+'\nmodule.exports={manualBuyCycle,fixture,targetStart,targetRequest};',file);
   return m.exports;
 }
-const {manualBuyCycle,fixture,targetStart,targetRequest}=loadFixture();
+const {manualBuyCycle,fixture,targetStart,targetRequest:baseRequest}=loadFixture();
+// Keep the warning and trigger above the EV 5 positive-net case even when
+// the shared fixture uses a lower threshold for unrelated order tests.
+const targetRequest={...baseRequest,limits:{...baseRequest.limits,minRating:7}};
 
 function fakeForecast(side){
   return new Response(JSON.stringify({model:'typesafe/jev-1.14',usage:{cost:0.001,input_tokens:100},answers:{
@@ -94,10 +97,10 @@ async function joined(side,cycles,initialFault){
     }
     return send(url,options);
   };
-  async function freshPair(){
+  async function freshPair(ask=37){
     now+=1000;
     f.moveTo(fixture({feed:'target',marketAt:now}));
-    f.offer(side,37);
+    f.offer(side,ask);
     sync();
     await f.capture();
   }
@@ -105,14 +108,18 @@ async function joined(side,cycles,initialFault){
 }
 
 for(const [side,cycles] of [['YES',1],['NO',8]]){
-  test('DEC25 joint Manual recovers with a fresh ticket and no click / '+side,async()=>{
+  // With a 50% payout ceiling, 2¢ entry fee and 2¢ exit reserve, these
+  // asks leave +40¢, +1¢ and exactly zero per contract. EV 5 alone cannot
+  // distinguish a profitable Manual entry from break-even.
+  for(const [ask,net,score,eligible] of [[6,40,9,true],[45,1,5,true],[46,0,5,false]])
+  test('DEC25 joint Manual refreshes on a fresh ticket with no click / '+side+' / '+ask+' cents',async()=>{
     const {f,provider,original,scopes,controls,freshPair,supervisor}=await joined(side,cycles,'unverified');
     const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
     const start=await f.call(targetRequest);
     assert.equal(start.purpose,'ratings_only',JSON.stringify(start));
     assert.equal(scopes.length,0);
     f.broker.ticket={verified:true,stage:'ENTRY'};
-    await freshPair();
+    await freshPair(ask);
     await f.call({type:'WORKFLOW_STATUS'});
     const checks=controls.filter(c=>c.action==='recheck_manual_entry');
     assert.equal(checks.length,1);
@@ -124,13 +131,14 @@ for(const [side,cycles] of [['YES',1],['NO',8]]){
     assert.equal(scopes[0].ok,true);
     assert.equal(supervisor.status().state,'healthy');
     assert.equal(provider.status().forecastRefreshPending,true);
-    await freshPair();
+    await freshPair(ask);
     assert.equal((await provider.tick()).status,'forecast_recorded');
     const resumed=await f.call({type:'WORKFLOW_STATUS'});
     assert.equal(resumed.state,'running',JSON.stringify(resumed));
     assert.equal(resumed.purpose,undefined);
     assert.equal(resumed.mode,'manual');
     assert.equal(resumed.remainingCycles,3);
+    assert.equal(resumed.limits.minRating,7);
     assert.equal(resumed.deadline,start.deadline);
     assert.equal(resumed.automatic.state,'disarmed');
     const view=await f.call({type:'privateTicket',event:'READ'});
@@ -139,11 +147,16 @@ for(const [side,cycles] of [['YES',1],['NO',8]]){
     const model=Proposals.build({forecast:status.lastForecast,observation:f.state.observation,spot:f.state.spot,
       running:true,jevRunning:status.running,privateContext:view.snapshot,executionBook:view.executionBook,
       collectorCommandId:1,tabId:1,orderSizing:f.state.orderSizing,entry:{state:'none',hold:false},
-      threshold:resumed.limits.minRating,runningCostEstimate:status.runningCostEstimate,
+      entryMode:resumed.mode,threshold:resumed.limits.minRating,runningCostEstimate:status.runningCostEstimate,
       settlementFeeCents:status.settings.decisionCosts.settlementFeeCents},Date.parse(f.state.observation.observedAt));
     const buy=model.sides[side].find(p=>p.action==='BUY');
-    assert.equal(buy.eligible,true,JSON.stringify(buy.reasons));
-    assert.equal(buy.strength,9);
+    assert.equal(buy.valuationLimitCents,ask);
+    assert.equal(buy.quantity,1);
+    assert.equal(buy.exitFeeReserveCents,2);
+    assert.equal(buy.entryTradingNetCents,net);
+    assert.equal(buy.strength,score);
+    assert.equal(buy.eligible,eligible,JSON.stringify(buy.reasons));
+    if(eligible)assert.equal(buy.limits.recommendedCents,ask);
     assert.equal(scopes.length,1);
     assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
     assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
@@ -161,6 +174,7 @@ for(const [side,cycles] of [['YES',1],['NO',8]]){
     assert.equal(start.state,'running',JSON.stringify(start));
     assert.equal(start.mode,'auto');
     assert.equal(start.automatic.state,'armed');
+    assert.equal(start.automatic.limits.minRating,7);
     assert.equal(f.clicks(),0);
     await f.call({type:'WORKFLOW_STOP'});
   });

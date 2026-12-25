@@ -14,7 +14,7 @@ function fixture(){
  const observation=P.sanitizeObservation({sourceUrl:URL,title:TITLE,terms,window:terms.window,observedAt:iso(T),sourceHealth:health,
  acquisition:{generation:'partial',cycleId:1,capturedAt:iso(T),eventReadAt:iso(T),spotReadAt:iso(T),status:'paired'},
  pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:59,ask:60}))});
- const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.8,strength:8,
+ const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.84,strength:8,
  inputObservation:observation,inputAsOf:iso(T),expiresAt:iso(T+5000),roundKey:observation.roundKey,inputFingerprint:P.marketFingerprint(observation,spot)};
  return {observation,spot,forecast,running:true,jevRunning:true,position:{state:'none'},threshold:7};
 }
@@ -37,12 +37,12 @@ for(const side of ['YES','NO'])test(side+' fresh close bid survives a stale oppo
 });
 
 for(const side of ['YES','NO'])for(const held of [false,true])test(side+' fresh entry ask permits '+(held?'buy more':'buy')+' with a stale opposite quote',()=>{
- const f=fixture(),other=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.8:.2;
+ const f=fixture(),other=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.84:.16;
  f.observation.pairs.find(q=>q.side===other).observedAt=iso(T-6000);
  if(held)f.position={state:'held',side,quantity:1,availableCloseQuantity:1,averageEntryCents:20};
  const action=held?'BUY_MORE':'BUY',before=structuredClone(f.observation);
  const buy=A.buildScenarios(f,T).sides[side].find(p=>p.action===action);
- assert.equal(buy.eligible,true);assert.equal(buy.publicInputsReady,true);assert.equal(A.publicEligible(buy,{minRating:7},T),true);
+ assert.equal(buy.strength,7);assert.equal(buy.entryTradingNetCents,20);assert.equal(buy.eligible,true);assert.equal(buy.publicInputsReady,true);assert.equal(A.publicEligible(buy,{minRating:7},T),true);
  assert.deepEqual(f.observation,before);
  for(const change of [f=>f.observation.pairs.find(q=>q.side===side).observedAt=iso(T-5000),
   f=>f.observation.pairs.find(q=>q.side===side).observedAt=iso(T+1),

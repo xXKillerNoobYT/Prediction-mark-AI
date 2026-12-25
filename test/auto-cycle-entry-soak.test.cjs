@@ -15,39 +15,48 @@ function market(index){
 // The first-cycle and successor decisions use the same projection and Auto order path as the extension.
 function fixture(threshold,entries,rounds){
   const markets=Array.from({length:rounds+1},(_,i)=>market(i)),dispatches=[],pauses=[],prepares=[],ledger=new Map(),baseFunds=500;
+  // At the 50% cap a 6c ask leaves 40c after the fee and reserve (EV 9).
+  // A 26c ask leaves 20c (EV 7). One cent less value lowers either score.
+  const ask=threshold===7?26:6,debit=ask+2;
   const deadline=iso(START+rounds*Q);
   let t=START,done=0,order={kind:'IDLE'},forecastChecks=0,lastContext=null;
   const cycle=()=>Math.floor((t-START)/Q),offset=()=>(t-START)%Q;
   const qualified=()=>entries&&offset()>=60000;
   const read=()=>{
     const i=cycle(),{url,terms,title,target}=markets[i],side=i%2?'NO':'YES',now=iso(t),health={sourceStatus:'fresh',lastReadAt:now,lastSourceUpdateAt:now};
-    const asks=side==='YES'?[34,80]:[80,34],spot={price:'$101.00',observedAt:now,...health};
+    const asks=side==='YES'?[ask,102-ask]:[102-ask,ask],spot={price:'$101.00',observedAt:now,...health};
     const observation=P.sanitizeObservation({sourceUrl:url,title,terms,window:terms.window,observedAt:now,sourceHealth:health,
       acquisition:{generation:'fixture',cycleId:1,capturedAt:now,eventReadAt:now,spotReadAt:now,pairSkewMs:0,status:'paired'},
-      pairs:['YES','NO'].map((side,n)=>({side,threshold:target,condition:'or above',bid:asks[n]-8,ask:asks[n]}))});
+      pairs:['YES','NO'].map((side,n)=>({side,threshold:target,condition:'or above',bid:asks[n]-2,ask:asks[n]}))});
     const roundKey=observation.roundKey,fingerprint=P.contractFingerprint(observation);
-    const q=({7:[39,41],9:[44,47],10:[47,50]})[threshold][Number(qualified())];
+    const breakEven=threshold===7&&offset()===0;
+    const q=breakEven?ask+4:(threshold===10||qualified()?50:49);
     const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'WAIT',probabilityYes:(side==='YES'?q:100-q)/100,strength:5,
       inputAsOf:now,expiresAt:iso(Math.min(t+30000,Date.parse(terms.window.end))),inputObservation:{...observation,spotContext:spot},
       roundKey,inputFingerprint:P.marketFingerprint(observation,spot)};
-    const own=ledger.get(roundKey),position=own?{state:'held',side:own.side,quantity:1,availableCloseQuantity:1,averageEntryCents:34}:{state:'none'};
+    const own=ledger.get(roundKey),position=own?{state:'held',side:own.side,quantity:1,availableCloseQuantity:1,averageEntryCents:ask}:{state:'none'};
     const binding={tabId:1,collectorCommandId:1,documentId:'synthetic-'+i,roundKey,sourceUrl:url,contractFingerprint:fingerprint};
     const privateContext={observedAt:now,binding,position,orders:orders()};
     const history=[...ledger.values()].filter(item=>item.roundKey!==roundKey);
     const book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'ready',reason:null,validatedAt:t,
       activeRun:{mode:'auto',closedAt:null,quantitySettingsFingerprint:Sizing.fingerprint(),maxContractsPerCycle:1,maxPriceCents:70},
-      budget:{availableDeclaredCents:baseFunds-36*ledger.size},currentRound:{roundKey,contractFingerprint:fingerprint,ownPosition:position,ownOrders:privateContext.orders,initialBuyBlockedReason:own?'current_entry_already_attempted':null},
+      budget:{availableDeclaredCents:baseFunds-debit*ledger.size},currentRound:{roundKey,contractFingerprint:fingerprint,ownPosition:position,ownOrders:privateContext.orders,initialBuyBlockedReason:own?'current_entry_already_attempted':null},
       priorOwnedRounds:history};
     const model=Live.build({forecast,observation,spot,running:true,jevRunning:true,threshold:7,sessionDeadline:deadline,
       privateContext,collectorCommandId:1,tabId:1,executionBook:book,entry:{state:'none',hold:false}},t);
     const proposals=Object.values(model.sides).flat(),outage=i===1&&offset()===30000;
     if(!own&&i<rounds) {
-      const p=model.sides[side][0],manual=Live.entryDecision(p,7,t),auto=Live.entryDecision(p,threshold,t);
-      const withinPriceCap=threshold>7||qualified(); // EV 6 also misses the fee-adjusted ask ceiling.
+      const p=model.sides[side][0],manual=Live.manualEntryDecision(p,t),auto=Live.entryDecision(p,threshold,t);
+      const withinPriceCap=!breakEven;
+      const expectedScore=breakEven?5:threshold===10?9:qualified()?threshold:threshold-1;
+      assert.equal(p.entryTradingNetCents,q-ask-4);
+      if(threshold===10)assert.equal(p.probability,.5);
       assert.equal(manual.baseEligible,withinPriceCap,manual.reasons.join(','));assert.equal(manual.eligible,withinPriceCap);
-      assert.equal(manual.score,qualified()?threshold:threshold-1);assert.equal(auto.eligible,qualified());assert.equal(manual.limitCents,withinPriceCap?34:null);
+      assert.equal(manual.score,expectedScore);assert.equal(auto.eligible,qualified());assert.equal(manual.limitCents,withinPriceCap?ask:null);
+      assert.equal(auto.baseEligible,manual.baseEligible);
       if(!withinPriceCap)assert.ok(auto.reasons.includes('ask_above_maximum'));
-      assert.equal(manual.availableDeclaredCents,baseFunds-36*ledger.size);forecastChecks++;
+      else if(!qualified())assert.deepEqual(auto.reasons,['strength_below_entry_threshold']);
+      assert.equal(manual.availableDeclaredCents,baseFunds-debit*ledger.size);forecastChecks++;
     }
     lastContext={sessionId:'original-countdown',sessionDeadline:deadline,sizingFingerprint:Sizing.fingerprint(),ready:!outage,reason:outage?'event_stale':null,
       dataRecoveryPending:outage,roundKey,roundEnd:terms.window.end,roundLimit:rounds,elapsedRounds:i+1,proposals,privateReply:{snapshot:privateContext,executionBook:book,order,status:{kind:'OFF'}}};
@@ -55,21 +64,21 @@ function fixture(threshold,entries,rounds){
   };
   const engine=create({now:()=>t,read,executionPolicy:'buy_hold',onComplete:()=>done++,request:async(event,p,extra)=>{
     if(event==='PAUSE'){pauses.push(extra?.reason);return {order:{kind:'PAUSED'}};}
-    assert.equal(p.action,'BUY');assert.equal(p.quantity,1);assert.equal(p.limits.recommendedCents,34);
+    assert.equal(p.action,'BUY');assert.equal(p.quantity,1);assert.equal(p.limits.recommendedCents,ask);
     if(event==='PREPARE'){
       prepares.push({side:p.side,round:p.roundKey});order={kind:'REVIEW_READY',review:{id:'review-'+cycle(),verified:true,binding:lastContext.privateReply.snapshot.binding,
-        action:'BUY',side:p.side,quantity:1,limitCents:34,feesCents:2,timeInForce:'Good till date',preparedAt:iso(t)}};
+        action:'BUY',side:p.side,quantity:1,limitCents:ask,feesCents:2,timeInForce:'Good till date',preparedAt:iso(t)}};
     }else {
       assert.equal(event,'COMMIT');assert.equal(extra.reviewId,order.review.id);
       assert.ok(!ledger.has(p.roundKey),'a duplicate native dispatch reached the mock broker');const row={roundKey:p.roundKey,brokerOrderId:'synthetic-'+cycle(),state:'FILLED',side:p.side};
-      ledger.set(p.roundKey,row);dispatches.push({i:cycle(),side:p.side,limit:34,t});order={kind:'FILLED',result:{id:row.brokerOrderId,side:p.side,action:'BUY',quantity:1,limitCents:34,filledQuantity:1,status:'FILLED'}};
+      ledger.set(p.roundKey,row);dispatches.push({i:cycle(),side:p.side,limit:ask,t});order={kind:'FILLED',result:{id:row.brokerOrderId,side:p.side,action:'BUY',quantity:1,limitCents:ask,filledQuantity:1,status:'FILLED'}};
     }
     return {...lastContext.privateReply,order:structuredClone(order)};
   }});
   return {engine,dispatches,pauses,prepares,ledger,done:()=>done,forecastChecks:()=>forecastChecks,
     set(now){if(Math.floor((now-START)/Q)!==cycle())order={kind:'IDLE'};t=now;}};
 }
-for(const [threshold,entries,rounds] of [[9,true,3],[10,true,3],[10,false,3],[7,true,5],[7,false,5],[10,true,10],[10,false,10]])
+for(const [threshold,entries,rounds] of [[9,true,3],[9,false,3],[10,false,3],[7,true,5],[7,false,5],[9,true,10],[10,false,10]])
 test(rounds+' complete Auto quarters at EV '+threshold+' '+(entries?'enter once per contract':'roll over with no entries'),async()=>{
   const f=fixture(threshold,entries,rounds),limits={maxSpendCents:rounds===10?500:300,maxContracts:Math.max(5,rounds),maxOrders:Math.max(5,rounds),maxContractsPerCycle:1,maxPriceCents:70,minRating:threshold,roundLimit:rounds,runningCostCentsPerOrder:0};
   assert.equal((await f.engine.arm(limits)).state,'armed');
