@@ -310,16 +310,60 @@
     }
     const shown=node=>visible(node)&&!node.closest('[hidden],[inert],[aria-hidden="true"]')
       &&(!node.checkVisibility||node.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+    // innerText alone still includes transparent text. Inspect each caption
+    // separately from its embedded control, whose value is checked below.
+    function splitCaptionShown(node,control=null){
+      return shown(node)&&Array.from(node.querySelectorAll('*')).every(child=>control?.contains(child)
+        ||!child.matches('[aria-label],[aria-labelledby]')&&(!normalized(child.textContent)||shown(child)));
+    }
+    function splitNameMatches(form,node,expected){
+      const agrees=name=>fieldName(name).toLowerCase()===expected.toLowerCase();
+      if(node.hasAttribute('aria-label')&&!agrees(node.getAttribute('aria-label')))return false;
+      if(node.hasAttribute('aria-labelledby')){
+        const ids=normalized(node.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
+        if(!ids.length||new Set(ids).size!==ids.length)return false;
+        const refs=ids.map(id=>document.getElementById(id));
+        if(refs.some((ref,i)=>!ref||!form.contains(ref)||!splitCaptionShown(ref)||ref.hasAttribute('aria-labelledby')
+          ||ref.hasAttribute('aria-label')||document.querySelectorAll('#'+CSS.escape(ids[i])).length!==1)
+          ||!agrees(refs.map(text).join(' ')))return false;
+      }
+      for(const caption of node.labels||[]){
+        if(!form.contains(caption)||caption.control!==node||!splitCaptionShown(caption,node)
+          ||caption.matches('[aria-label],[aria-labelledby]'))return false;
+        const copy=caption.cloneNode(true);
+        for(const control of copy.querySelectorAll('input,select,textarea,button,[role="combobox"]'))control.remove();
+        if(!agrees(copy.textContent))return false;
+      }
+      return true;
+    }
+    function splitTextMatches(form,node,expected){
+      return splitCaptionShown(node)&&text(node)===expected&&splitNameMatches(form,node,expected);
+    }
+    function splitSelection(form,control,expected){
+      if(!shown(control)||!splitNameMatches(form,control,label(control))
+        ||control.hasAttribute('aria-valuetext')&&normalized(control.getAttribute('aria-valuetext'))!==expected)return false;
+      if(control.tagName!=='SELECT')return splitCaptionShown(control)&&text(control)===expected;
+      const option=control.selectedOptions[0];
+      return !!option&&!option.closest('[hidden],[aria-hidden="true"]')&&text(option)===expected
+        &&normalized(option.label)===expected&&splitNameMatches(form,option,expected);
+    }
     function explicitSplitTicket(o){
       const forms=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]'),form=forms[0];
       if(forms.length!==1||form.tagName!=='FORM'||!shown(form)||all(form,'button,[role="button"],[role="tab"]').some(n=>/^(?:Up|Down)\b/i.test(text(n))))return false;
       const identity=ticketIdentity(form,o),entry=identity&&entryFields(form,identity);
       if(!entry||entry.reason||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price))return false;
+      const targets=all(form,'*').filter(node=>text(node)===identity[0]);
+      if(!targets.length||!targets.every(node=>splitTextMatches(form,node,identity[0])))return false;
+      if(![entry.quantity,entry.price].every(node=>splitNameMatches(form,node,label(node))))return false;
+      const units=all(form,'select,[role="combobox"]').filter(node=>/^(Buy|Sell|Close) in$/i.test(label(node)));
+      if(units.some(node=>!splitSelection(form,node,'Contracts'))
+        ||!splitSelection(form,selectorControl(form,'Time in force'),'Good till date'))return false;
       const pair=o.pairs.find(row=>row.side===entry.side);
       const quote=entryTicketQuote(entry.price,form);
       if(!quote||quote!==awaitingQuote&&(quote.bid!==pair.bid||quote.ask!==pair.ask))return false;
       const selected=all(form,'[role="tab"][aria-selected="true"],button[aria-pressed="true"],[role="button"][aria-pressed="true"]');
-      return selected.length===1&&shown(selected[0])&&text(selected[0])===(entry.mode==='CLOSE'?'Close':'Buy '+identity[1]);
+      return selected.length===1&&!selected[0].matches('[aria-selected]:not([aria-selected="true"]),[aria-pressed]:not([aria-pressed="true"])')
+        &&splitTextMatches(form,selected[0],entry.mode==='CLOSE'?'Close':'Buy '+identity[1]);
     }
     function splitTitle(o,heading,spot,time){
       if(typeof splitSummaryConflict!=='function'||typeof closingSlug!=='function'||text(heading)!=='BTC 15 min'

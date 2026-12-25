@@ -78,6 +78,31 @@ test('split market ticket requires independent explicit identity on the current 
         for(const pair of o.pairs)Object.assign(pair.quoteEvidence,{sourceUrl:o.sourceUrl,roundKey:o.roundKey});
       }
       const failures={
+        sideLabel:(_o,f)=>f.querySelector('button').setAttribute('aria-label','Buy No'),
+        modeLabel:(_o,f)=>f.querySelector('button').setAttribute('aria-label','Close'),
+        sideReference:(_o,f)=>reference(f,'Buy No'),
+        modeReference:(_o,f)=>reference(f,'Close'),
+        twoNames:(_o,f)=>{reference(f,'Close');f.querySelector('button').setAttribute('aria-label','Buy Yes');},
+        duplicateId:(_o,f)=>{reference(f,'Buy Yes');f.insertAdjacentHTML('beforeend','<span id="action-label">Buy Yes</span>');},
+        hiddenReference:(_o,f)=>{reference(f,'Buy Yes');f.querySelector('#action-label').style.opacity='0';},
+        nestedReference:(_o,f)=>reference(f,'Buy <span aria-label="No">Yes</span>'),
+        conflictingSelected:(_o,f)=>f.querySelector('button').setAttribute('aria-pressed','false'),
+        missingReference:(_o,f)=>f.querySelector('button').setAttribute('aria-labelledby','missing'),
+        hiddenTarget:(_o,f)=>f.querySelector('h2').style.opacity='0',
+        hiddenTargetPart:(_o,f)=>f.querySelector('h2').innerHTML='Yes · <span style="opacity:0">$49,032.55</span> or above',
+        hiddenActionPart:(_o,f)=>f.querySelector('button').innerHTML='Buy <span style="opacity:0">Yes</span>',
+        conflictingTarget:(_o,f)=>f.querySelector('h2').setAttribute('aria-label','No · $49,032.55 or above'),
+        hiddenBuyIn:(_o,f)=>f.querySelector('select').style.opacity='0',
+        hiddenUnitLabel:(_o,f)=>f.querySelector('label').innerHTML='<span style="opacity:0">Buy In</span> <select><option>Contracts</option></select>',
+        hiddenUnitValue:(_o,f)=>f.querySelector('label').outerHTML='<button role="combobox" aria-label="Buy In"><span style="opacity:0">Contracts</span></button>',
+        hiddenDuration:(_o,f)=>f.querySelectorAll('select')[1].style.visibility='hidden',
+        ariaHiddenDuration:(_o,f)=>f.querySelectorAll('select')[1].setAttribute('aria-hidden','true'),
+        hiddenContracts:(_o,f)=>f.querySelector('label').style.opacity='0',
+        conflictingValue:(_o,f)=>f.querySelector('select').setAttribute('aria-valuetext','Dollars'),
+        conflictingOption:(_o,f)=>f.querySelector('option').setAttribute('aria-label','Dollars'),
+        conflictingDuration:(_o,f)=>f.querySelectorAll('select')[1].setAttribute('aria-valuetext','Good for day'),
+        conflictingUnitName:(_o,f)=>{f.querySelector('select').setAttribute('aria-label','Buy In');f.querySelector('label').firstChild.textContent='Sell In';},
+        conflictingCountName:(_o,f)=>{const input=f.querySelector('input');input.setAttribute('aria-label','Contracts');input.setAttribute('aria-labelledby','money');f.insertAdjacentHTML('beforeend','<span id="money">Price</span>');},
         stopped:(_o,_f,e)=>e.enabled=false,
         stale:(_o,_f,e)=>e.now+=5000,
         expired:(_o,_f,e)=>e.now=Date.parse(o.window.end),
@@ -127,10 +152,17 @@ test('split market ticket requires independent explicit identity on the current 
         mixed:(_o,f)=>f.insertAdjacentHTML('beforeend','<button>Up · 94¢</button>'),
         duplicateForm:(_o,f)=>f.after(f.cloneNode(true))
       };
+      function reference(form,name){
+        form.insertAdjacentHTML('beforeend','<span id="action-label">'+name+'</span>');
+        form.querySelector('button').setAttribute('aria-labelledby','action-label');
+      }
+      const names=read('No',(_o,f)=>{reference(f,'Buy No');f.querySelector('button').setAttribute('aria-label','Buy No');});
       const rejected=Object.entries(failures).map(([name,change])=>[name,read('Yes',change)]);
+      rejected.push(['noSideMismatch',read('No',(_o,f)=>reference(f,'Buy Yes'))]);
+      const combo=read('No',(_o,f)=>f.querySelector('label').outerHTML='<button role="combobox" aria-label="Buy In"><span>Contracts</span></button>');
       const quoteLabel=read('Yes',(_o,f)=>f.querySelectorAll('label')[2].firstChild.textContent='Limit Price Bid 93¢ · Ask 94¢ ');
       const uuid=read('No',(o,_f,e)=>route(o,e,o.pairs[0].quoteEvidence.eventId));
-      return {titleCheck:captured.diagnostics.titleCheck,upDown:read(null),yes:read('Yes'),no:read('No'),uuid,quoteLabel,rejected,interactions:window.interactions};
+      return {titleCheck:captured.diagnostics.titleCheck,upDown:read(null),yes:read('Yes'),no:read('No'),uuid,names,combo,quoteLabel,rejected,interactions:window.interactions};
     },publicBook);
     assert.equal(result.titleCheck,'split_heading');
     assert.equal(result.interactions,0);
@@ -140,6 +172,8 @@ test('split market ticket requires independent explicit identity on the current 
     assert.deepEqual(result.no,[true,'NO',1,37,true,'unknown','unknown',false]);
     assert.deepEqual(result.quoteLabel,result.yes);
     assert.deepEqual(result.uuid,result.no);
+    assert.deepEqual(result.names,result.no);
+    assert.deepEqual(result.combo,result.no);
     assert.deepEqual(result.rejected.filter(([,value])=>JSON.stringify(value)!==JSON.stringify(locked)).map(([name])=>name),[]);
   }finally{await browser.close();}
 });
