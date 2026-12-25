@@ -146,7 +146,7 @@ if (globalThis.chrome?.storage) {
   const dirtyInputs = new Set();
   const byId = id => document.getElementById(id);
   const on = (id, event, handler) => byId(id)?.addEventListener(event, handler);
-  const LIMIT_INPUTS=['autoSessionBudget','autoSessionContracts','autoMaxPrice','manualSessionRating','autoSessionRating','autoRunningCost'];
+  const LIMIT_INPUTS=['autoSessionBudget','autoRunLoss','autoSessionContracts','autoMaxPrice','manualSessionRating','autoSessionRating','autoRunningCost'];
   const storageError=error=>String(error?.message||'storage unavailable').slice(0,120);
   const cancelCapture = () => {void chrome.runtime.sendMessage({type:'cancelCapture'}).catch(()=>{});};
   function acceptProviderStatus(value) {
@@ -426,6 +426,8 @@ if (globalThis.chrome?.storage) {
     const preferences=workflowPreferences(),activeLimits=workflowOwnsRun()?workflowStatus.limits:null;
     const limits=activeLimits||preferences.limits;
     hydrate('autoSessionBudget',(limits.maxSpendCents/100).toFixed(2));
+    const loss=activeLimits&&workflowStatus.mode==='auto'?activeLimits.maxLossCents??activeLimits.maxSpendCents:preferences.autoMaxLossCents;
+    hydrate('autoRunLoss',validAutoLoss(loss)?formatAutoLoss(loss):loss===undefined?'':'Invalid saved limit');
     hydrate('autoSessionContracts',limits.maxContractsPerCycle);
     hydrate('autoMaxPrice',limits.maxPriceCents);
     hydrate('manualSessionRating',activeLimits&&workflowStatus.mode==='manual'?activeLimits.minRating:preferences.limits.minRating);
@@ -537,6 +539,7 @@ if (globalThis.chrome?.storage) {
     :reason==='ticket_unverified'?'Waiting for a verified Robinhood Buy ticket'
     :reason==='current_market_not_verified'?'The current Robinhood market and order form could not be matched'
     :reason==='coverage_unverified'?'Could not verify current order and position coverage'
+    :reason==='loss_limit_reached'?'Net loss limit reached'
     :reason==='spending_limit_reached'?'Spending limit reached'
     :reason==='own_submission_unresolved'?'App submission unresolved. Buying is locked'
     :reason==='own_ledger_unavailable'?'App order history needs repair':ticketIdentityMessage(reason)||String(reason).replaceAll('_',' ');}
@@ -761,7 +764,7 @@ if (globalThis.chrome?.storage) {
   const autoEntryReasons=new Set(['proposal_unavailable','automatic_action_not_allowed','contract_changed','quote_state_unverified',
     'entry_history_unverified','entry_history_changed',
     'strength_below_entry_threshold','no_eligible_opportunity','entry_already_attempted','current_entry_already_attempted','entry_limit_reached','retry_cooldown',
-    'spending_limit_reached','private_identity_unverified','position_needs_verification','own_submission_unresolved',
+    'spending_limit_reached','loss_limit_reached','private_identity_unverified','position_needs_verification','own_submission_unresolved',
     'execution_uncertain','own_ledger_unavailable','declared_pool_required','own_order_pending','own_run_unavailable',
     'declared_cap_exceeded','own_fees_unknown','position_state_unknown','order_state_unknown','order_submission_pending',
     'order_pending','research_entry_held','previous_round_unresolved','pending_next_cycle','source_recovery_wait','native_pause_pending',
@@ -1751,16 +1754,31 @@ if (globalThis.chrome?.storage) {
     finally {panelBusy=false;}
   }
   function workflowPreferences(raw=state.workflowPreferences){
-    const saved=raw||{},limits=saved.limits||{};
+    const saved=raw||{},{maxLossCents:_autoOnly,...limits}=saved.limits||{};
     return {mode:saved.mode==='auto'?'auto':'manual',cycleLimit:Number.isInteger(saved.cycleLimit)&&saved.cycleLimit>=0&&saved.cycleLimit<=20?saved.cycleLimit:0,
       countdownCycles:Number.isInteger(saved.countdownCycles)&&saved.countdownCycles>0&&saved.countdownCycles<=20?saved.countdownCycles:5,
       ...(Object.hasOwn(saved,'autoMinRating')?{autoMinRating:saved.autoMinRating}:{}),
+      ...(Object.hasOwn(saved,'autoMaxLossCents')?{autoMaxLossCents:saved.autoMaxLossCents}:{}),
       limits:{maxSpendCents:300,maxContracts:100000,maxOrders:200000,minRating:7,roundLimit:0,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1,...limits}};
   }
   function validEntryRating(value){return Number.isInteger(value)&&value>=1&&value<=10;}
+  function validAutoLoss(value){return Number.isSafeInteger(value)&&value>0;}
+  function formatAutoLoss(amount){
+    const digits=String(amount).padStart(3,'0');
+    return digits.slice(0,-2)+'.'+digits.slice(-2);
+  }
+  function parseAutoLoss(input){
+    if(input==='')return undefined;
+    if(!/^\d+(?:\.\d{1,2})?$/.test(input))return null;
+    const [dollars,cents='']=input.split('.');
+    const amount=Number(dollars+cents.padEnd(2,'0'));
+    return validAutoLoss(amount)?amount:null;
+  }
   function workflowLimits(preferences,mode){
-    return mode==='auto'&&Object.hasOwn(preferences,'autoMinRating')
-      ?{...preferences.limits,minRating:preferences.autoMinRating}:preferences.limits;
+    if(mode!=='auto')return preferences.limits;
+    return {...preferences.limits,
+      ...(Object.hasOwn(preferences,'autoMinRating')?{minRating:preferences.autoMinRating}:{}),
+      ...(Object.hasOwn(preferences,'autoMaxLossCents')?{maxLossCents:preferences.autoMaxLossCents}:{})};
   }
   function syncLiveThreshold(){
     if(!stateLoaded||state.liveSyncEnabled!==true||workflowBusy||!workflowFresh())return;
@@ -1778,7 +1796,7 @@ if (globalThis.chrome?.storage) {
   function countdownEditsPending(){return countdownSaving||dirtyInputs.has('workflowCycles');}
   function autoConfirmPending(){return !!autoConfirmation&&!countdownEditsPending()&&Date.now()<autoConfirmation.until
     &&!workflowOwnsRun()&&workflowMode()==='auto'&&autoConfirmation.fingerprint===startFingerprint();}
-  function limitEditsPending(){return LIMIT_INPUTS.some(id=>dirtyInputs.has(id));}
+  function limitEditsPending(){return LIMIT_INPUTS.some(id=>dirtyInputs.has(id)&&(id!=='autoRunLoss'||workflowMode()==='auto'));}
   function manualWorkflowReady(){return workflowFresh()&&workflowStatus.state==='running'&&workflowStatus.mode==='manual'&&!workflowBusy
     &&workflowStatus.purpose!=='ratings_only'&&providerStatus?.purpose!=='ratings_only';}
   let setupFailure=null;
@@ -1913,7 +1931,8 @@ if (globalThis.chrome?.storage) {
     const pending=startingMode||(!workflowBusy&&known&&workflowStatus.state==='starting'&&workflowStatus.mode);
     const refusal=known&&!pending&&!workflowBusy&&workflowSetupMessage(workflowStatus);
     const runStatus=pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
-      ?workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
+      ?workflowStatus.reason==='loss_limit_reached'?'Net loss limit reached. Auto entry stopped'
+      :workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason&&workflowStatus.reason!=='user_stopped'?' · '+workflowStatus.reason.replaceAll('_',' '):''}`;
     const warning=known&&mode==='auto'&&!pending&&!workflowBusy?autoReviewWarning(workflowStatus.automatic):'';
     setText('workflowStatus',refusal?`${workflowStatus.mode==='auto'?'Auto':'Manual'} Start blocked · ${workflowStatus.reason}`:runStatus+warning);
@@ -1965,8 +1984,10 @@ if (globalThis.chrome?.storage) {
     catch(error){setText('workflowControlResult',`Mode not saved: ${storageError(error)}.`);}
     render();
   }
-  function describeLimits(limits,cycleLimit){
-    return `spend up to $${(limits.maxSpendCents/100).toFixed(2)}, ${limits.maxContractsPerCycle} contract${limits.maxContractsPerCycle===1?'':'s'} per round, `
+  function describeLimits(limits,cycleLimit,mode){
+    const loss=limits.maxLossCents??limits.maxSpendCents;
+    const lossLimit=mode==='auto'?', net loss limit '+(validAutoLoss(loss)?'$'+formatAutoLoss(loss):'unverified'):'';
+    return `spend up to $${(limits.maxSpendCents/100).toFixed(2)}${lossLimit}, ${limits.maxContractsPerCycle} contract${limits.maxContractsPerCycle===1?'':'s'} per round, `
       +`entry price at most ${limits.maxPriceCents}¢, minimum entry EV score ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
   }
   async function requestStart(){
@@ -1977,9 +1998,12 @@ if (globalThis.chrome?.storage) {
     const mode=workflowMode(),preferences=workflowPreferences(),limits=workflowLimits(preferences,mode);
     if(!validEntryRating(limits.minRating)){setText('workflowControlResult','Save a valid EV setting from 1 to 10 before starting.');return;}
     if(mode==='manual')return startWorkflow(mode,preferences);
+    if(Object.hasOwn(limits,'maxLossCents')&&!validAutoLoss(limits.maxLossCents)){
+      setText('workflowControlResult','Save a positive Auto net loss limit or leave the field blank to use the spend limit.');return;
+    }
     if(!autoConfirmPending()){
       autoConfirmation={until:Date.now()+10000,fingerprint:startFingerprint(preferences)};
-      setText('workflowControlResult',`Auto may submit eligible orders on its own within these limits: ${describeLimits(limits,preferences.cycleLimit)}. If entries are held, Auto may resume only after checks pass in this same run. Stop or replacing the run ends that permission. Press Confirm Start Auto within 10 seconds.`);
+      setText('workflowControlResult',`Auto may submit eligible orders on its own within these limits: ${describeLimits(limits,preferences.cycleLimit,mode)}. If entries are held, Auto may resume only after checks pass in this same run. Stop or replacing the run ends that permission. Press Confirm Start Auto within 10 seconds.`);
       renderWorkflow();return;
     }
     const confirmation=autoConfirmation,generation=workflowGeneration;
@@ -2063,7 +2087,7 @@ if (globalThis.chrome?.storage) {
       if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
       if(value.state==='running'&&value.stopPending===false&&value.recoveryPending===false
         &&!stopUnconfirmed&&!workflowStopUnconfirmed&&!['stop','disconnect'].includes(pendingJevAction))stopRequested=false;
-      for(const id of LIMIT_INPUTS)dirtyInputs.delete(id);
+      for(const id of LIMIT_INPUTS)if(id!=='autoRunLoss'||mode==='auto')dirtyInputs.delete(id);
       const startup=Object.hasOwn(startupMessages,value.startBlocker)?value.startBlocker:'unknown_startup_blocker';
       const autoRatings=value.state==='running'&&mode==='auto'&&value.purpose==='ratings_only';
       const entryHeld=mode==='auto'&&value.entryRecoveryPending===true;
@@ -2072,7 +2096,7 @@ if (globalThis.chrome?.storage) {
         :value.state==='running'&&mode==='manual'&&value.purpose==='ratings_only'?(value.manualEntryCheckId
           ?'Manual started for ratings only. Buy checks run automatically during the countdown.'
           :'Manual started for ratings only. '+ratingsBuyHold(value).text+'.')
-        :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
+        :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit,mode)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
     }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
     finally{if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}}
   }
@@ -2095,7 +2119,7 @@ if (globalThis.chrome?.storage) {
         return value.status;
       }
       const terminal=value?.state==='stopped'&&value.reason==='user_stopped'
-        ||value?.state==='completed'&&['countdown_complete','spending_limit_reached'].includes(value.reason);
+        ||value?.state==='completed'&&['countdown_complete','spending_limit_reached','loss_limit_reached'].includes(value.reason);
       const confirmed=(terminal||dependency&&value?.state==='paused'&&value.reason==='source_or_safety_paused')
         &&value.stopPending===false&&value.recoveryPending===false;
       if(!confirmed&&(value?.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false))throw Error('workflow_stop_unverified');
@@ -2116,9 +2140,18 @@ if (globalThis.chrome?.storage) {
       ||!Number.isInteger(limits.maxPriceCents)||limits.maxPriceCents<1||limits.maxPriceCents>99
       ||!validEntryRating(limits.minRating)||autoEdited&&!validEntryRating(autoMinRating)
       ||!/^\d+(?:\.\d{1,2})?$/.test(cost)||!Number.isFinite(limits.runningCostCentsPerOrder)||limits.runningCostCentsPerOrder>1000000){setText('automaticControlResult','Enter a positive budget, whole contracts, a 1–99¢ price cap, strength 1–10, and a nonnegative running-cost allowance.');return;}
+    const lossEdited=dirtyInputs.has('autoRunLoss');
+    const maxLossCents=lossEdited?parseAutoLoss(String(byId('autoRunLoss')?.value??'').trim()):preferences.autoMaxLossCents;
+    if(lossEdited&&maxLossCents===null){
+      setText('automaticControlResult','Enter a positive Auto net loss limit in dollars with up to two decimals, or leave it blank.');return;
+    }
     const inherited=workflowLimits(preferences,'auto').minRating;
     const next={...preferences,limits,...(autoEdited?{autoMinRating}
       :limits.minRating!==preferences.limits.minRating?{autoMinRating:inherited}:{})};
+    if(lossEdited){
+      if(maxLossCents===undefined)delete next.autoMaxLossCents;
+      else next.autoMaxLossCents=maxLossCents;
+    }
     const threshold=workflowLimits(next,next.mode).minRating;
     try{await chrome.storage.local.set({workflowPreferences:next,...(validEntryRating(threshold)?{strengthThreshold:threshold}:{})});}
     catch(error){setText('automaticControlResult',`Limits not saved: ${storageError(error)}. Your previous limits still apply.`);return;}
@@ -2129,6 +2162,7 @@ if (globalThis.chrome?.storage) {
     if(!value||!['disarmed','armed','paused','submitting','completed'].includes(value.state))throw Error('automation_status_unverified');
     if(value.recoveryPending!==undefined&&typeof value.recoveryPending!=='boolean')throw Error('automation_status_unverified');
     if(['armed','submitting'].includes(value.state)&&(!value.limits||!['maxSpendCents','maxContracts','maxOrders'].every(key=>Number.isSafeInteger(value.limits[key])&&value.limits[key]>0)
+      ||(Object.hasOwn(value.limits,'maxLossCents')&&!validAutoLoss(value.limits.maxLossCents))
       ||!Number.isInteger(value.limits.minRating)||value.limits.minRating<1||value.limits.minRating>10
       ||!Number.isInteger(value.limits.roundLimit)||value.limits.roundLimit<0||!Number.isFinite(value.limits.runningCostCentsPerOrder)||value.limits.runningCostCentsPerOrder<0))throw Error('armed_limits_unverified');
     automaticStatus={state:value.state,reason:typeof value.reason==='string'?value.reason:null,recoveryPending:value.recoveryPending===true,canArm:value.canArm===true,
@@ -2142,7 +2176,7 @@ if (globalThis.chrome?.storage) {
     const known=fresh&&automaticStatus.state!=='unknown';
     const recovering=known&&automaticStatus.state==='paused'&&automaticStatus.recoveryPending===true;
     const status=recovering?'PAUSED — RECOVERING':known?automaticStatus.state.toUpperCase():'UNVERIFIED';
-    const reason=automaticStatus.reason?automaticStatus.reason.replaceAll('_',' '):'';
+    const reason=automaticStatus.reason==='loss_limit_reached'?'net loss limit reached':automaticStatus.reason?.replaceAll('_',' ')||'';
     const receipts=new Map([['filled_receipt','fill verified'],['partial_receipt','partial fill verified'],
       ['pending_receipt','order pending'],['terminal_receipt','final status recorded in Executions'],
       ['reference_pending','reference verified, awaiting status'],['completion_unlinked','completion observed, ownership unconfirmed'],
@@ -2151,7 +2185,8 @@ if (globalThis.chrome?.storage) {
     setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}${receipt?' Latest Auto receipt · '+receipt+'.':''}`+(known?autoReviewWarning(automaticStatus):''));
     const p=automaticStatus.progress,limits=automaticStatus.limits;
     const money=value=>Number.isFinite(value)?'$'+(value/100).toFixed(2):'unknown';
-    setText('automaticProgress',p?`Run spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Entry contracts ${p.contracts??'unknown'}. Market cycles ${p.elapsedRounds??'unknown'}.`:'No verified run progress.');
+    const lossLimit=validAutoLoss(limits?.maxLossCents)?' Net loss limit $'+formatAutoLoss(limits.maxLossCents)+'.':'';
+    setText('automaticProgress',p?`Run spend ${money(p.spentCents)}; reserved ${money(p.reservedCents)} / ${money(limits?.maxSpendCents)} budget. Entry contracts ${p.contracts??'unknown'}. Market cycles ${p.elapsedRounds??'unknown'}.${lossLimit}`:'No verified run progress.');
     const roundLimit=providerStatus?.settings?.roundLimit;
     setText('automaticRoundLimit',Number.isInteger(roundLimit)?`Current analysis limit: ${roundLimit===0?'unlimited cycles':roundLimit+' market cycles'}. Choose the next run length in the header.`:'Choose Unlimited or Countdown in the header.');
     renderWorkflow();

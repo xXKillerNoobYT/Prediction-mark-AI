@@ -35,6 +35,32 @@
     return ceiling!==null&&(proposal?.entryHistoryKey??null)===key
       &&(ceiling===1||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=ceiling);
   }
+  function entryProbabilityYes(forecast,observation){
+    const raw = forecast.probabilityYes;
+    const stats = forecast.btcCycleStats;
+    const input = forecast.inputObservation;
+    if (!stats || forecast.researchOnly || !['YES','NO'].includes(stats.side)
+      || stats.crossCount!==672 || stats.winCount!==672
+      || ![stats.winPercent,stats.crossPercent].every(rate=>Number.isInteger(rate)&&rate>=0&&rate<=100)
+      || input?.roundKey!==observation.roundKey
+      || P.contractFingerprint(input)!==P.contractFingerprint(observation)) return raw;
+
+    const asOf = Date.parse(forecast.inputAsOf);
+    const remaining = Date.parse(input.window?.end)-asOf;
+    if (!Number.isSafeInteger(remaining) || remaining<30000 || remaining>870000
+      || stats.secondsLeft!==Math.ceil(remaining/30000)*30
+      || !P.snapshot(input,input.spotContext,false,'unknown',asOf).liveUsable) return raw;
+
+    const {numerator,denominator} = E.probabilityRatio(raw);
+    const chartYes = BigInt(stats.side==='YES' ? stats.winPercent : 100-stats.winPercent);
+    const chartWeight = BigInt(remaining), totalWeight = 1740000n;
+    const blendedNumerator = numerator*100n*(totalWeight-chartWeight) + chartYes*denominator*chartWeight;
+    const blendedDenominator = denominator*100n*totalWeight;
+    // Round the blended probability once to 12 decimal places for pricing
+    // and review. Side complements and entry ceilings apply afterward.
+    const rounded = (blendedNumerator*1000000000000n + blendedDenominator/2n)/blendedDenominator;
+    return Number(`${rounded}e-12`);
+  }
   function entryValue(p,ask,reserve){
     const fee=E.probabilityRatio(reserve);
     const denominator=p.denominator*fee.denominator;
@@ -118,11 +144,12 @@
     const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
     const {key:entryHistoryKey,ceiling}=entryHistory(executionBook);
+    const entryYes=current?entryProbabilityYes(forecast,observation):estimate?.probabilityYes;
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
       const q=scenarios[side],raw=E.sideRatio(estimate?.probabilityYes,side);
       const p=raw?decimal(raw.numerator,raw.denominator):null;
-      const entryRatio=E.sideRatio(estimate?.probabilityYes,side,ceiling);
+      const entryRatio=E.sideRatio(entryYes,side,ceiling);
       const entryProbability=entryRatio?decimal(entryRatio.numerator,entryRatio.denominator):null;
       const actual=(liveQuotes[side]?.bidStatus==='fresh'||liveQuotes[side]?.askStatus==='fresh')&&q?.fresh===true&&!q.implied;
       const askReady=actual&&liveQuotes[side].askStatus==='fresh'&&Number.isFinite(q.ask),bidReady=actual&&liveQuotes[side].bidStatus==='fresh'&&Number.isFinite(q.bid)&&Math.floor(q.bid)>=1;
@@ -215,8 +242,9 @@
       &&at>=start&&at<=now?value.value:null;
   }
   function validLimits(v){
-    return v&&Object.keys(v).every(key=>['maxContracts','maxOrders','maxSpendCents','minRating','roundLimit','runningCostCentsPerOrder','maxPriceCents','maxContractsPerCycle'].includes(key))
+    return v&&Object.keys(v).every(key=>['maxContracts','maxOrders','maxSpendCents','maxLossCents','minRating','roundLimit','runningCostCentsPerOrder','maxPriceCents','maxContractsPerCycle'].includes(key))
       &&['maxSpendCents','maxContracts','maxOrders'].every(key=>positive(v[key]))
+      &&(v.maxLossCents===undefined||positive(v.maxLossCents))
       &&Number.isSafeInteger(v.roundLimit)&&v.roundLimit>=0
       &&Number.isInteger(v.minRating)&&v.minRating>=1&&v.minRating<=10
       &&Number.isFinite(v.runningCostCentsPerOrder)&&v.runningCostCentsPerOrder>=0

@@ -31,6 +31,14 @@ for(const side of ['YES','NO'])test('strictly positive edge and exact ten-cent E
     assert.equal(A.publicEligible(p,{minRating:5},T),edge>0);
   }
 });
+test('Auto run limits accept an optional positive safe integer loss cap',()=>{
+  const limits={maxSpendCents:300,maxContracts:1,maxOrders:1,minRating:7,roundLimit:3,runningCostCentsPerOrder:2};
+  assert.equal(A.validLimits(limits),true);
+  for(const maxLossCents of [1,249,300,301,Number.MAX_SAFE_INTEGER])assert.equal(A.validLimits({...limits,maxLossCents}),true);
+  for(const maxLossCents of [0,-1,1.01,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,null,'200'])
+    assert.equal(A.validLimits({...limits,maxLossCents}),false);
+  assert.equal(A.validLimits({...limits,maxLossAmount:300}),false);
+});
 test('public scenarios share live price math without manufacturing private order eligibility',()=>{
   const f=fixture(),publicModel=A.buildScenarios(f,T);
   const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};

@@ -3957,7 +3957,7 @@ test('header modes persist preferences without starting from status or saved Aut
   assert.equal(f.elements.get('workflowStart').textContent,'Start Auto');
   await f.click('workflowStart');assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'),false,'the first Start only asks for confirmation');
   assert.equal(f.elements.get('workflowStart').textContent,'Confirm Start Auto');
-  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, 1 contract per round, entry price at most 99¢, minimum entry EV score 7\/10, 5 cycles/);
+  assert.match(f.elements.get('workflowControlResult').textContent,/spend up to \$3\.00, net loss limit \$3\.00, 1 contract per round, entry price at most 99¢, minimum entry EV score 7\/10, 5 cycles/);
   await f.click('workflowStart');
   const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
   assert.equal(start.mode,'auto');assert.equal(start.cycleLimit,5);assert.equal(start.limits.maxSpendCents,300);assert.equal(start.limits.maxContractsPerCycle,1);
@@ -5048,6 +5048,77 @@ test('typed app-entry preflight rejection gives an actionable reason without acc
   }
 });
 
+
+for(const view of [{panel:true},{panel:false},{settings:true}])test('Auto loss limit persists only on deliberate Save '+JSON.stringify(view),async()=>{
+  const state={enabled:true,workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3,limits:{maxSpendCents:325},autoMaxLossCents:55}};
+  for(const [typed,amount,shown] of [['',undefined,'$3.25'],['1.27',127,'$1.27'],['90071992547409.91',Number.MAX_SAFE_INTEGER,'$90071992547409.91']]){
+    const first=await harness({...view,state:structuredClone(state)});
+    assert.match(first.html,/<label for="autoRunLoss">Auto net loss limit per run/);
+    assert.equal(first.elements.get('autoRunLoss').value,'0.55');
+    first.edit('autoRunLoss',typed);
+    await first.click('workflowStart');
+    assert.equal(first.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    assert.equal(first.state.workflowPreferences.autoMaxLossCents,55);
+    await first.click('saveWorkflowLimits');
+    assert.equal(Object.hasOwn(first.state.workflowPreferences,'autoMaxLossCents'),amount!==undefined);
+    assert.equal(first.state.workflowPreferences.autoMaxLossCents,amount);
+    assert.equal(first.state.workflowPreferences.limits.maxSpendCents,325);
+    assert.equal(first.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    const f=await harness({...view,state:structuredClone(first.state)}),before=structuredClone(first.state.workflowPreferences);
+    assert.equal(f.elements.get('autoRunLoss').value,typed);
+    await f.click('workflowStart');
+    assert.ok(f.elements.get('workflowControlResult').textContent.includes('net loss limit '+shown));
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    await f.click('workflowStart');
+    const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+    assert.equal(starts.length,1);assert.equal(starts[0].mode,'auto');
+    assert.equal(starts[0].limits.maxLossCents,amount);assert.equal(starts[0].limits.maxSpendCents,325);
+    assert.deepEqual(f.state.workflowPreferences,before);
+    assert.equal(f.panelMessages.some(m=>['AUTO_ARM','AUTO_DISARM','WORKFLOW_STOP'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
+  }
+});
+
+test('Editing an Auto loss limit requires confirmation and Manual ignores the field',async()=>{
+  const state={enabled:true,workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3,autoMaxLossCents:125}};
+  const f=await harness({panel:true,state});
+  await f.click('workflowStart');
+  f.edit('autoRunLoss','1.50');await f.click('saveWorkflowLimits');await f.click('workflowStart');
+  assert.match(f.elements.get('workflowControlResult').textContent,/net loss limit [$]1[.]50/);
+  assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+  for(const bad of ['0','-3','1.001','2e1','90071992547409.92','text']){
+    f.edit('autoRunLoss',bad);await f.click('saveWorkflowLimits');
+    assert.match(f.elements.get('automaticControlResult').textContent,/positive Auto net loss limit/);
+    assert.equal(f.state.workflowPreferences.autoMaxLossCents,150);
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+  }
+  await f.click('workflowManual');await f.click('workflowStart');
+  const start=f.panelMessages.find(m=>m.type==='WORKFLOW_START');
+  assert.equal(start.mode,'manual');assert.equal(Object.hasOwn(start.limits,'maxLossCents'),false);
+  assert.equal(f.state.workflowPreferences.autoMaxLossCents,150);
+});
+
+test('Malformed saved Auto loss limit fails closed until explicitly corrected',async()=>{
+  for(const bad of [null,'100',0,Number.MAX_SAFE_INTEGER+1]){
+    const state={enabled:true,workflowPreferences:{mode:'auto',cycleLimit:3,countdownCycles:3,autoMaxLossCents:bad}};
+    const f=await harness({panel:true,state});
+    await f.click('workflowStart');
+    assert.match(f.elements.get('workflowControlResult').textContent,/positive Auto net loss limit/);
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,0);
+    assert.equal(f.state.workflowPreferences.autoMaxLossCents,bad);
+    f.edit('autoRunLoss','');await f.click('saveWorkflowLimits');
+    assert.equal(Object.hasOwn(f.state.workflowPreferences,'autoMaxLossCents'),false);
+  }
+});
+
+test('A completed Auto run reports its net loss limit and keeps explicit Stop available',async()=>{
+  const f=await harness({panel:true,workflowStatus:{mode:'auto',state:'completed',reason:'loss_limit_reached',cycleLimit:3,remainingCycles:2},
+    automaticStatus:{state:'completed',reason:'loss_limit_reached'}});
+  assert.match(f.elements.get('workflowStatus').textContent,/Net loss limit reached/);
+  assert.doesNotMatch(f.elements.get('workflowStatus').textContent,/countdown complete|spend limit/i);
+  assert.match(f.elements.get('automaticStatus').textContent,/net loss limit reached/i);
+  assert.equal(f.elements.get('workflowStop').disabled,false);
+  assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','WORKFLOW_STOP','AUTO_ARM','AUTO_DISARM'].includes(m.type)),false);
+});
 
 test('all settings views label both entry EV scores for their mode',async()=>{
   for(const surface of [{},{panel:true},{settings:true}]){

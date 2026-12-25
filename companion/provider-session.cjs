@@ -986,7 +986,8 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
         discarded++; return {status:'discarded'};
       }
       const at = new Date(now()).toISOString();
-      const inputHash = crypto.createHash('sha256').update(JSON.stringify(forecastState(packet,matchedPayouts))).digest('hex');
+      const inputState = forecastState(packet,matchedPayouts);
+      const inputHash = crypto.createHash('sha256').update(JSON.stringify(inputState)).digest('hex');
       const forecast = {kind:'uncalibrated', method:'jev-noul-v1', probabilityYes:result.probabilityYes,
         modelAction:result.choice,actionConfidence:result.confidence, strength:result.strength, model:result.model,
         strengthEvidence:result.strengthEvidence,
@@ -1010,7 +1011,9 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
         || contractFingerprint(latest.current.observation)!==contractSignature){
         discarded++;return {status:'discarded'};
       }
-      clearFailure();lastForecast = {...record, result,generation:token,commandId}; state = 'running';forecastRefreshPending=false;
+      const entryForecast = !researchOnly && inputState.btcCycleStats
+        ? {...forecast,btcCycleStats:inputState.btcCycleStats} : forecast;
+      clearFailure();lastForecast = {...record, forecast:entryForecast,result,generation:token,commandId}; state = 'running';forecastRefreshPending=false;
       lastSuccessfulForecast = structuredClone(forecast);
       try{onAcceptedForecast(simulationState());}catch{}
       if (attachedImage && image === attachedImage) { image = null; imageReason = 'Image sent; a fresh public crop is required for another request'; }
