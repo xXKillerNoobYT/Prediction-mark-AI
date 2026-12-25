@@ -35,23 +35,27 @@
     return ceiling!==null&&(proposal?.entryHistoryKey??null)===key
       &&(ceiling===1||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=ceiling);
   }
-  function entryProbabilityYes(forecast,observation){
-    const raw = forecast.probabilityYes;
+  function weightedEntry(forecast,observation,now){
     const stats = forecast.btcCycleStats;
     const input = forecast.inputObservation;
     if (!stats || forecast.researchOnly || !['YES','NO'].includes(stats.side)
       || stats.crossCount!==672 || stats.winCount!==672
       || ![stats.winPercent,stats.crossPercent].every(rate=>Number.isInteger(rate)&&rate>=0&&rate<=100)
       || input?.roundKey!==observation.roundKey
-      || P.contractFingerprint(input)!==P.contractFingerprint(observation)) return raw;
+      || input.acquisition?.generation!==observation.acquisition?.generation
+      || P.contractFingerprint(input)!==P.contractFingerprint(observation)) return null;
 
     const asOf = Date.parse(forecast.inputAsOf);
-    const remaining = Date.parse(input.window?.end)-asOf;
+    const end = Date.parse(input.window?.end), remaining = end-asOf;
     if (!Number.isSafeInteger(remaining) || remaining<30000 || remaining>870000
       || stats.secondsLeft!==Math.ceil(remaining/30000)*30
-      || !P.snapshot(input,input.spotContext,false,'unknown',asOf).liveUsable) return raw;
+      || !P.snapshot(input,input.spotContext,false,'unknown',asOf).liveUsable) return null;
+    // The final point is active at exactly 30 seconds left. Every other point
+    // expires when the next checkpoint is reached.
+    const checkpointUntil = stats.secondsLeft===30 ? end-29999 : end-(stats.secondsLeft-30)*1000;
+    if (now<asOf || now>=checkpointUntil) return null;
 
-    const {numerator,denominator} = E.probabilityRatio(raw);
+    const {numerator,denominator} = E.probabilityRatio(forecast.probabilityYes);
     const chartYes = BigInt(stats.side==='YES' ? stats.winPercent : 100-stats.winPercent);
     const chartWeight = BigInt(remaining), totalWeight = 1740000n;
     const blendedNumerator = numerator*100n*(totalWeight-chartWeight) + chartYes*denominator*chartWeight;
@@ -59,7 +63,7 @@
     // Round the blended probability once to 12 decimal places for pricing
     // and review. Side complements and entry ceilings apply afterward.
     const rounded = (blendedNumerator*1000000000000n + blendedDenominator/2n)/blendedDenominator;
-    return Number(`${rounded}e-12`);
+    return {probabilityYes:Number(`${rounded}e-12`),checkpointUntil};
   }
   function entryValue(p,ask,reserve){
     const fee=E.probabilityRatio(reserve);
@@ -144,7 +148,8 @@
     const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
     const {key:entryHistoryKey,ceiling}=entryHistory(executionBook);
-    const entryYes=current?entryProbabilityYes(forecast,observation):estimate?.probabilityYes;
+    const weighted=current?weightedEntry(forecast,observation,now):null;
+    const entryYes=weighted?.probabilityYes??estimate?.probabilityYes;
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
       const q=scenarios[side],raw=E.sideRatio(estimate?.probabilityYes,side);
@@ -225,7 +230,10 @@
           resultingQuantity:action==='BUY'||action==='BUY_MORE'?(held?position.quantity:0)+quantity:held?position.quantity:null,
           settlementValueCents:held&&p!==null?p*100*position.quantity:null};
         if(action==='CLOSE'&&!current&&actual){proposal.inputAsOf=q.observedAt;proposal.expiresAt=new Date(Math.min(Date.parse(q.observedAt)+5000,Date.parse(observation.window.end))).toISOString();}
-        proposal.id=JSON.stringify([proposal.roundKey,side,action,proposal.inputAsOf,proposal.inputFingerprint,limits,...(proposal.entryHistoryKey?[proposal.entryHistoryKey]:[])]);
+        const chartDeadline=entry?weighted?.checkpointUntil:null;
+        if(chartDeadline) proposal.expiresAt=new Date(Math.min(Date.parse(proposal.expiresAt),chartDeadline)).toISOString();
+        proposal.id=JSON.stringify([proposal.roundKey,side,action,proposal.inputAsOf,proposal.inputFingerprint,limits,
+          ...(proposal.entryHistoryKey?[proposal.entryHistoryKey]:[]),...(chartDeadline?[chartDeadline]:[])]);
         sides[side].push(Object.freeze(proposal));
       }
     }

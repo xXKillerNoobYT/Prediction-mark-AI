@@ -137,17 +137,24 @@ function proposalArgs(f,forecast,mode) {
   return {...f,forecast,entryMode:mode,threshold:6,privateContext,entry:{state:'none',hold:false},tabId:1,collectorCommandId:1};
 }
 
-async function runAuto(args,proposal,minRating,fee) {
+async function runAuto(args,proposal,minRating,fee,finishAt) {
   const snapshot=args.privateContext, binding=snapshot.binding;
-  const now=args.now, events=[];
+  let now=args.now;
+  const events=[];
   const context={ready:true,reason:null,sessionId:'fixture',roundKey:binding.roundKey,roundEnd:args.observation.window.end,
     sessionDeadline:args.observation.window.end,elapsedRounds:1,roundLimit:1,sizingFingerprint:proposal.sizing.settingsFingerprint,
     proposals:[proposal],privateReply:{snapshot,order:{kind:'IDLE'},status:{kind:'OFF'}}};
   const engine=Auto.create({now:()=>now,read:async()=>structuredClone(context),request:async(event,p)=>{
     events.push(event);
-    if(event==='PREPARE')context.privateReply.order={kind:'REVIEW_READY',review:{id:'review',verified:true,
-      binding,action:p.action,side:p.side,quantity:p.quantity,limitCents:p.limits.recommendedCents,feesCents:fee,
-      timeInForce:'Good till date',expiration:'End of event',preparedAt:iso(now)}};
+    if(event==='PREPARE'){
+      context.privateReply.order={kind:'REVIEW_READY',review:{id:'review',verified:true,
+        binding,action:p.action,side:p.side,quantity:p.quantity,limitCents:p.limits.recommendedCents,feesCents:fee,
+        timeInForce:'Good till date',expiration:'End of event',preparedAt:iso(now)}};
+      if(finishAt!==undefined){
+        now=finishAt;
+        context.proposals=[buy(Proposals.build(args,now),p.side)];
+      }
+    }
     if(event==='COMMIT')context.privateReply.order={kind:'FILLED'};
     return structuredClone(context.privateReply);
   }});
@@ -155,6 +162,50 @@ async function runAuto(args,proposal,minRating,fee) {
   await engine.tick();
   return events;
 }
+
+test('a retained forecast uses its original weight until the next checkpoint, then raw Jev',()=>{
+  for(const side of ['YES','NO']){
+    const f=market(59000,side);
+    const first=buy(Policy.buildScenarios(f,f.now),side);
+    const before=buy(Policy.buildScenarios(f,f.now+999),side);
+    const after=buy(Policy.buildScenarios(f,f.now+1000),side);
+    assert.equal(first.probability,.494);
+    assert.equal(before.probability,first.probability);
+    assert.equal(before.id,first.id);
+    assert.equal(before.expiresAt,iso(f.now+1000));
+    assert.equal(after.probability,.32);
+    assert.equal(after.expiresAt,f.forecast.expiresAt);
+    assert.notEqual(after.id,before.id);
+    assert.equal(Policy.publicEligible(before,{minRating:5},f.now+1000),false);
+    const newGeneration={...f.observation,acquisition:{...f.observation.acquisition,generation:'other'}};
+    assert.equal(buy(Policy.buildScenarios({...f,observation:newGeneration},f.now),side).probability,.32);
+  }
+});
+
+test('both Manual and Auto stop using a weighted 30-second point at the next millisecond',async()=>{
+  for(const side of ['YES','NO']){
+    const f=market(870000,side);
+    f.forecast.probabilityYes=side==='YES'?.395:.605;
+    f.btcCycleStats.winPercent=100;
+    const next=f.now+1;
+    const manualArgs=proposalArgs(f,f.forecast,'manual');
+    const weighted=buy(Proposals.build(manualArgs,f.now),side);
+    const fallback=buy(Proposals.build(manualArgs,next),side);
+    assert.equal(weighted.probability,.405431034483);
+    assert.equal(weighted.validUntil,next);
+    assert.equal(Proposals.manualEntryDecision(weighted,f.now).eligible,true);
+    assert.equal(Proposals.manualEntryDecision(weighted,next).eligible,false);
+    assert.equal(fallback.probability,.395);
+    assert.equal(fallback.entryTradingNetCents,-.5);
+    assert.equal(Proposals.manualEntryDecision(fallback,next).eligible,false);
+    const autoArgs={...proposalArgs(f,f.forecast,'auto'),threshold:5};
+    const proposal=buy(Proposals.build(autoArgs,f.now),side);
+    assert.deepEqual(await runAuto(autoArgs,proposal,5,2),['PREPARE','COMMIT']);
+    const late=await runAuto(autoArgs,proposal,5,2,next);
+    assert.equal(late[0],'PREPARE');
+    assert.equal(late.includes('COMMIT'),false);
+  }
+});
 
 test('accepted provider status feeds Manual, Auto Review and inactive quote advisory for each side',async t=>{
   for (const side of ['YES','NO']) {
