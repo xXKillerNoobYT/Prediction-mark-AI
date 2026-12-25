@@ -92,6 +92,12 @@
     const blendedDenominator = denominator*100n*totalWeight;
     return {ratio:{numerator:blendedNumerator,denominator:blendedDenominator},checkpointUntil};
   }
+  // Signed percent of a full payout, equal to cents per $1 contract.
+  // Score 1 is the fallback below the floor for score 2.
+  const entryFloors=Object.freeze([null,null,-30,-20,-10,0,10,20,25,30,35]);
+  function entryEdgeFloor(score){
+    return Number.isInteger(score)&&score>=2&&score<=10?entryFloors[score]:null;
+  }
   function entryValue(p,ask,reserve,exact){
     const fee=E.probabilityRatio(reserve);
     const denominator=p.denominator*fee.denominator;
@@ -100,7 +106,7 @@
     // The largest whole-cent limit strictly below the fee-adjusted valuation.
     const maximum=Number((available-1n)/denominator);
     let score=1;
-    for(let band=2;band<=10;band++)if(numerator>=BigInt(10*(band-5))*denominator)score=band;
+    for(let band=2;band<=10;band++)if(numerator>=BigInt(entryEdgeFloor(band))*denominator)score=band;
     return {score,netCents:exact?ratioNumber(numerator,denominator):decimal(numerator,denominator),
       maximum:maximum>=1?Math.min(99,maximum):null};
   }
@@ -245,7 +251,7 @@
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
         const entryTradingNetCents=entryNet===null?null:quantity*entryNet;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const ratingLabel=entry?'Entry EV heuristic. Break-even scores 5. Each full 10% of possible payouts in net edge adds one point, up to 10.'
+        const ratingLabel=entry?'Entry EV heuristic. Break-even scores 5. EV 6 through 10 require net edges of 10%, 20%, 25%, 30% and 35% of possible payouts after trading fees.'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
         const proposal={...common,threshold:minimum,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
           ...(entry?{probability:current?entryProbability:null}:{}),...(entry&&entryHistoryKey?{entryHistoryKey}:{}),
@@ -328,7 +334,7 @@
   function allInValue(input){const trading=marginalValue(input),running=input?.runningCostCents;
     return trading!==null&&Number.isFinite(running)&&running>=0?trading-running:null;
   }
-  const api={buildScenarios,validateEvHistory,estimateEvHistory,matchesEntryHistory,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
+  const api={buildScenarios,entryEdgeFloor,validateEvHistory,estimateEvHistory,matchesEntryHistory,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
   if(typeof module!=='undefined')module.exports=api;
   root.AutoPolicy=api;
 })(globalThis);

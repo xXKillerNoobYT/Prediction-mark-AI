@@ -2213,7 +2213,7 @@ for(const side of ['YES','NO'])for(const cycles of [0,1,8])test('DEC25 Manual Bu
   const view=await f.call({type:'privateTicket',event:'READ'});
   assert.equal(view.executionBook.currentRound.initialBuyBlockedReason,null);
   assert.equal(view.executionBook.budget.reservedCents,prior[0]?.reservedCents??0);
-  assert.ok(await f.prepare({side,expectedScore:9}));
+  assert.ok(await f.prepare({side,expectedScore:10}));
   assert.equal(f.clicks(),0);
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
   assert.equal((await f.call({type:'WORKFLOW_STATUS'})).automatic.state,'disarmed');
@@ -2241,7 +2241,7 @@ for(const side of ['YES','NO'])for(const filled of [false,true]){
 test('SIMPLE a repeated Start cannot clear a current uncertain entry',async()=>{
   const f=await coveredManualLedger('YES',true);
   assert.equal((await f.call(targetRequest)).state,'running');
-  const reviewId=await f.prepare({side:'YES',expectedScore:9});
+  const reviewId=await f.prepare({side:'YES',expectedScore:10});
   assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'UNKNOWN');
   await f.call({type:'WORKFLOW_STOP'});
   const before=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
@@ -2523,7 +2523,7 @@ for(const side of ['YES','NO']){
     await f.capture();
     assert.equal(controls.length,1);
     assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
-    assert.ok(await f.prepare({side,expectedScore:9}));
+    assert.ok(await f.prepare({side,expectedScore:10}));
     assert.equal(f.clicks(),0);
     await f.call({type:'WORKFLOW_STOP'});
   });
@@ -2534,7 +2534,7 @@ for(const side of ['YES','NO']){
     assert.equal(result.automatic?.state,'armed',JSON.stringify(result));
     assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,cycles?1:0);
     const triggered=await vm.runInContext('autoSession.tick()',f.context);
-    assert.equal(triggered.entryEvaluation.sides[side].score,9);
+    assert.equal(triggered.entryEvaluation.sides[side].score,10);
     await vm.runInContext('autoSession.tick()',f.context);
     assert.equal(f.clicks(),1,JSON.stringify(vm.runInContext('autoSession.status()',f.context)));
     if(cycles)assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts[0],prior);
@@ -2579,6 +2579,35 @@ for(const side of ['YES','NO']){
       assert.equal(f.clicks(),expected);
       await f.call({type:'WORKFLOW_STOP'});
     });
+}
+for(const side of ['YES','NO'])for(const reviewFees of [2,3]){
+  test('EV35 verified Manual '+side+' remains eligible with Review fee '+reviewFees,async()=>{
+    const f=await manualBuyCycle(side,1,'mid-window','manual',{ask:11,reviewFees});
+    const started=await f.call({...targetRequest,limits:{...targetRequest.limits,minRating:10}});
+    assert.equal(started.state,'running');
+    assert.equal(started.automatic.state,'disarmed');
+    const reviewId=await f.prepare({side,expectedScore:10});
+    const receipt=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    assert.equal(receipt.order.kind,'FILLED');
+    const attempt=f.state.appOwnedEntryJournal.ledger.attempts.at(-1);
+    assert.equal(attempt.side,side);
+    assert.equal(attempt.confirmedFeeCents,reviewFees);
+    assert.equal(f.clicks(),1);
+    await f.call({type:'WORKFLOW_STOP'});
+  });
+  test('EV35 verified Auto '+side+' enforces EV10 with Review fee '+reviewFees,async()=>{
+    const f=await manualBuyCycle(side,1,'mid-window','auto',{ask:11,reviewFees});
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:10}});
+    assert.equal(started.automatic.state,'armed');
+    const status=await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(status.entryEvaluation.sides[side].score,10);
+    assert.equal(f.events.filter(e=>e.event==='PREPARE').length,1);
+    const expected=reviewFees===2?1:0;
+    if(!expected)assert.equal(status.reason,'strength_below_entry_threshold');
+    assert.equal(f.events.filter(e=>e.event==='COMMIT').length,expected);
+    assert.equal(f.clicks(),expected);
+    await f.call({type:'WORKFLOW_STOP'});
+  });
 }
 function withPassiveSync(f){
   const sync=require('../extension/live-sync.js').create({read:()=>f.broker,write:()=>assert.fail('unexpected sync write')});
@@ -2748,10 +2777,11 @@ test('APPROVED Manual check coalesces incoming pairs and Stop wins over a late r
   assert.equal(f.clicks(),0);
 });
 for(const side of ['YES','NO'])test('APPROVED armed Auto retains threshold in a new target / '+side,async()=>{
-  const f=await manualBuyCycle(side,1,'mid-window','auto');
+  const f=await manualBuyCycle(side,1,'mid-window','auto',{ask:12});
   const result=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:10}});
   assert.equal(result.automatic.state,'armed');
   const status=await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(status.entryEvaluation.sides[side].score,9);
   assert.equal(status.entryEvaluation.sides[side].blocker,'strength_below_entry_threshold');
   assert.equal(status.entryEvaluation.minRating,10);
   assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
@@ -2789,7 +2819,7 @@ for(const side of ['YES','NO'])test('DEC25 explicit Manual recheck consumes one 
   assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior.ledger.attempts);
   assert.equal(f.clicks(),0);assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
-  assert.ok(await f.prepare({side,expectedScore:9}));assert.equal(f.clicks(),0);
+  assert.ok(await f.prepare({side,expectedScore:10}));assert.equal(f.clicks(),0);
 });
 
 test('DEC25 explicit Manual rejects unsolicited messages, busy, stale and incomplete proofs without automatic retries',async()=>{
@@ -2946,7 +2976,7 @@ for(const mode of ['manual','auto'])test('APPROVED '+mode+' worker and companion
     assert.equal(supervisor.status().incidentId,null);
     assert.equal(store.incidents[0].executionRoundKey,old.state.observation.roundKey);
     assert.equal(store.incidents[0].acknowledged,false);
-    if(mode==='manual')assert.ok(await f.prepare({side,expectedScore:9}));
+    if(mode==='manual')assert.ok(await f.prepare({side,expectedScore:10}));
     else assert.equal(run.automatic.state,'armed');
     assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,previous);
     assert.equal(f.clicks(),0);
@@ -3057,7 +3087,7 @@ test('DEC25 Manual Buy clearance cannot be reused by '+mode+' / '+state,async()=
   const verified=await f.call({...targetRequest,mode});
   if(mode==='manual'){
     assert.equal(verified.state,'running',JSON.stringify(verified));
-    assert.ok(await f.prepare({side:'NO',expectedScore:9}));
+    assert.ok(await f.prepare({side:'NO',expectedScore:10}));
   }else assert.equal(verified.automatic.state,'armed',JSON.stringify(verified));
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
   assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);

@@ -560,7 +560,8 @@
         if(!isClose&&limits.minRating>5){
           // Subtract the required edge per contract before converting the exact
           // marginal to a number. The actual Review fee applies to the whole order.
-          const required=(limits.minRating-5)*10;
+          const required=A.entryEdgeFloor(limits.minRating);
+          if(!Number.isInteger(required))return skip('strength_below_entry_threshold',c,token,frozen);
           const excess=A.marginalValue({...reviewed,priceCents:r.limitCents+required});
           if(!Number.isFinite(excess)||excess<0)return skip('strength_below_entry_threshold',c,token,frozen);
         }

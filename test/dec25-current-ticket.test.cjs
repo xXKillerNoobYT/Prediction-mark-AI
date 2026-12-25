@@ -685,7 +685,7 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
         // Auto requires its own minimum, even for a positive net edge.
         for(const armed of [false,true])for(const [ask,reserve,fee,net,score,minimum] of [
           [36,2,2,10,6,6],[45,2,2,1,5,5],[45,2.99,2,.01,5,5],[45,2,2,1,5,6],
-          [45,2,3,1,5,5],[46,2,2,0,5,5],[16,2,2,30,8,8],[6,2,2,40,9,9]
+          [45,2,3,1,5,5],[46,2,2,0,5,5],[16,2,2,30,9,9],[11,2,2,35,10,10],[6,2,2,40,10,10]
         ]){
           const {controller,proposal:p}=await setup(side,other,false,armed,{ask,minimum,fee,reserve});
           const before=window.interactions,state=await controller.prepare(p,1);

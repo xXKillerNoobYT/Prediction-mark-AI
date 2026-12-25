@@ -42,7 +42,7 @@ test('Auto publishes the evaluated entry score and frozen threshold for the same
   assert.equal(f.prepares().length,0);
   f.advance(3000);
   assert.equal(f.engine.status().entryEvaluation,undefined);
-  Object.assign(f.proposal,{strength:10,probability:.94});
+  Object.assign(f.proposal,{strength:10,probability:.78,entryTradingNetCents:70});
   const accepted=await f.engine.tick();
   assert.equal(accepted.entryEvaluation.selectedSide,'YES');
   assert.deepEqual(accepted.entryEvaluation.sides.YES,{score:10,blocker:null});
@@ -711,6 +711,28 @@ test('EDGE '+action+' compares actual fees per contract with the armed Auto thre
     }
   }
 });
+for(const [minRating,edge] of [[8,25],[9,30],[10,35]])
+for(const side of ['YES','NO'])
+for(const quantity of [1,3]){
+  test('EV35 Auto uses the exact reviewed EV'+minRating+' floor for '+side+' x'+quantity,async()=>{
+    for(const feeIncrease of [-1,0,1]){
+      const f=managedFixture();
+      Object.assign(f.proposal,{side,quantity,probability:.5,strength:minRating,
+        limits:{recommendedCents:46-edge},entryTradingNetCents:edge*quantity});
+      f.fees(quantity*2+feeIncrease);
+      await f.engine.arm({...LIMITS,minRating});
+      const status=await f.engine.tick();
+      assert.deepEqual(f.prepares().map(({p})=>[p.side,p.quantity]),[[side,quantity]]);
+      assert.equal(f.commits().length,feeIncrease>0?0:1,'actual Review fee increase '+feeIncrease);
+      if(feeIncrease>0){
+        assert.equal(status.reason,'strength_below_entry_threshold');
+        assert.equal(status.progress.submittedOrders,0);
+        assert.equal(status.progress.spentCents,0);
+        assert.equal(status.progress.reservedCents,0);
+      }
+    }
+  });
+}
 test('a positive after-trading-fees edge may enter when Jev makes its all-in projection negative',async()=>{
   const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryTradingNetCents:1,entryPlanningNetCents:-1});
   await f.engine.arm({...LIMITS,minRating:5,runningCostCentsPerOrder:0});await f.engine.tick();

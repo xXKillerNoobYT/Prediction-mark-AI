@@ -15,9 +15,9 @@ function market(index){
 // The first-cycle and successor decisions use the same projection and Auto order path as the extension.
 function fixture(threshold,entries,rounds){
   const markets=Array.from({length:rounds+1},(_,i)=>market(i)),dispatches=[],pauses=[],prepares=[],ledger=new Map(),baseFunds=500;
-  // At the 50% cap a 6c ask leaves 40c after the fee and reserve (EV 9).
+  // At the 50% cap, asks of 16c and 11c leave 30c (EV 9) and 35c (EV 10) after fees.
   // A 26c ask leaves 20c (EV 7). One cent less value lowers either score.
-  const ask=threshold===7?26:6,debit=ask+2;
+  const ask=threshold===7?26:threshold===9?16:11,debit=ask+2;
   const deadline=iso(START+rounds*Q);
   let t=START,done=0,order={kind:'IDLE'},forecastChecks=0,lastContext=null;
   const cycle=()=>Math.floor((t-START)/Q),offset=()=>(t-START)%Q;
@@ -30,7 +30,7 @@ function fixture(threshold,entries,rounds){
       pairs:['YES','NO'].map((side,n)=>({side,threshold:target,condition:'or above',bid:asks[n]-2,ask:asks[n]}))});
     const roundKey=observation.roundKey,fingerprint=P.contractFingerprint(observation);
     const breakEven=threshold===7&&offset()===0;
-    const q=breakEven?ask+4:(threshold===10||qualified()?50:49);
+    const q=breakEven?ask+4:(qualified()?50:49);
     const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'WAIT',probabilityYes:(side==='YES'?q:100-q)/100,strength:5,
       inputAsOf:now,expiresAt:iso(Math.min(t+30000,Date.parse(terms.window.end))),inputObservation:{...observation,spotContext:spot},
       roundKey,inputFingerprint:P.marketFingerprint(observation,spot)};
@@ -48,9 +48,9 @@ function fixture(threshold,entries,rounds){
     if(!own&&i<rounds) {
       const p=model.sides[side][0],manual=Live.manualEntryDecision(p,t),auto=Live.entryDecision(p,threshold,t);
       const withinPriceCap=!breakEven;
-      const expectedScore=breakEven?5:threshold===10?9:qualified()?threshold:threshold-1;
+      const expectedScore=breakEven?5:qualified()?threshold:threshold-1;
       assert.equal(p.entryTradingNetCents,q-ask-4);
-      if(threshold===10)assert.equal(p.probability,.5);
+      if(threshold===10)assert.equal(p.probability,qualified() ? .5 : .49);
       assert.equal(manual.baseEligible,withinPriceCap,manual.reasons.join(','));assert.equal(manual.eligible,withinPriceCap);
       assert.equal(manual.score,expectedScore);assert.equal(auto.eligible,qualified());assert.equal(manual.limitCents,withinPriceCap?ask:null);
       assert.equal(auto.baseEligible,manual.baseEligible);
@@ -78,7 +78,7 @@ function fixture(threshold,entries,rounds){
   return {engine,dispatches,pauses,prepares,ledger,done:()=>done,forecastChecks:()=>forecastChecks,
     set(now){if(Math.floor((now-START)/Q)!==cycle())order={kind:'IDLE'};t=now;}};
 }
-for(const [threshold,entries,rounds] of [[9,true,3],[9,false,3],[10,false,3],[7,true,5],[7,false,5],[9,true,10],[10,false,10]])
+for(const [threshold,entries,rounds] of [[9,true,3],[9,false,3],[10,false,3],[7,true,5],[7,false,5],[9,true,10],[10,true,10],[10,false,10]])
 test(rounds+' complete Auto quarters at EV '+threshold+' '+(entries?'enter once per contract':'roll over with no entries'),async()=>{
   const f=fixture(threshold,entries,rounds),limits={maxSpendCents:rounds===10?500:300,maxContracts:Math.max(5,rounds),maxOrders:Math.max(5,rounds),maxContractsPerCycle:1,maxPriceCents:70,minRating:threshold,roundLimit:rounds,runningCostCentsPerOrder:0};
   assert.equal((await f.engine.arm(limits)).state,'armed');

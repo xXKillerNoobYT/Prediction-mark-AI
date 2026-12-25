@@ -68,7 +68,17 @@ When a ratings-only Manual run cannot enable Buy, compare its current `entryDiag
 
 **Whole-cent limits.** Use the exact probability ratio for chart weighting, price eligibility, EV bands and Review. Round the probability only for display. The maximum limit is the largest permitted whole cent strictly below the expected payout after fees and reserve. For an adjusted value of 46¢ the highest qualifying price is 45¢. At 46.01¢ it is 46¢. A higher ask can produce `ask_above_maximum`. Advisory prices cannot serve as executable limits. Check `test/dec25-chart-entry-weight.test.cjs` for both sides near break-even and the boundary for EV 6.
 
-**EV bands.** Compute `floor(5 + netCents / 10)` from the exact signed net and clamp to 1 through 10. Break-even and gains under 10¢ both score 5. A 1¢ gain therefore passes the price check at EV 5, while break-even fails it. Even a small loss scores 4. A loss of 10¢ scores 4 and a loss of 10.01¢ scores 3. Gains of 10¢, 20¢, 30¢ and 40¢ score 6, 7, 8 and 9. At the current 50% cap and a positive contract price, net cannot reach 50¢. Auto set to 10 will wait. Preserve the configured threshold.
+**EV bands.** Use the highest qualifying score from the exact net edge after trading fees and reserve. Score 1 applies below −30%. Scores 2, 3, 4 and 5 start at −30%, −20%, −10% and break-even. A positive gain below 10% passes the price check at EV 5. Break-even fails the price check.
+
+| Entry EV | Minimum net edge as a share of possible payouts | Highest qualifying whole-cent ask at 50 expected wins per 100 and 4¢ in combined fees and reserve |
+| --- | --- | --- |
+| 6 | +10% | 36¢ |
+| 7 | +20% | 26¢ |
+| 8 | +25% | 21¢ |
+| 9 | +30% | 16¢ |
+| 10 | +35% | 11¢ |
+
+Use `AutoPolicy.entryEdgeFloor` for both the proposed score and the Auto threshold after actual Review fees. Preserve the configured threshold. Every new cycle can reach 10 if a quote qualifies. Never grant a score based on relative rank or time alone. Check both sides with `test/auto-policy.test.cjs` and check repeated quarters with `test/auto-cycle-entry-soak.test.cjs`. A fee increase that takes the edge below +35% must prevent an Auto buy at threshold 10, even if display rounding shows 35%.
 
 **Pricing check.** Express the expected net as a share of the possible payouts across 100 comparable one-contract entries. With a $1 payout, 50 expected wins and a 40¢ all-in cost per entry, the expected gain is $10 of $100 in possible payouts. Show EV 6, +10% of possible payouts and 50 expected wins per 100. Use the exact expected net for price eligibility and scoring. Verify both sides at, just above and just below break-even and every band boundary. Keep modeled wins separate from verified payouts. Use synthetic fixtures, including a price just below a band boundary that would round up on screen.
 

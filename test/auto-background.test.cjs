@@ -787,12 +787,12 @@ test('holding through official settlement waits without stopping and enters the 
 });
 
 // This legacy verified-private-context fixture uses uncapped probabilities.
-// A 40c review plus 2c fee and 2c reserve needs 94% for the EV 10 boundary.
+// A 40c review plus 2c fee and 2c reserve needs 79% for the EV 10 boundary.
 // Capped app-owned entries at a threshold of 10 are covered in the soak test.
 function recoveryForecast(r,atThreshold){
   Object.assign(r.proposal,atThreshold
-    ?{strength:10,probability:.94,scenarioEdgeCents:52,entryTradingNetCents:50,entryPlanningNetCents:48}
-    :{strength:8,probability:.8,scenarioEdgeCents:38,entryTradingNetCents:36,entryPlanningNetCents:34});
+    ?{strength:10,probability:.79,scenarioEdgeCents:37,entryTradingNetCents:35,entryPlanningNetCents:33}
+    :{strength:9,probability:.78,scenarioEdgeCents:36,entryTradingNetCents:34,entryPlanningNetCents:32});
 }
 async function interruptedSuccessor(){
   const r=autoThree({settlement:true});

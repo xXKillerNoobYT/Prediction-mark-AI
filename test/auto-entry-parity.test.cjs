@@ -15,7 +15,8 @@ const iso = t => new Date(t).toISOString();
 const sizes = Sizing.fingerprint();
 const times = ['6:30','6:45','7:00','7:15','7:30','7:45','8:00','8:15','8:30','8:45','9:00'];
 
-const askFor = score => 46 - 10*(score-5);
+const netByEv = {6:10,7:20,8:25,9:30,10:35};
+const askFor = score => 46 - netByEv[score];
 function inputs(t, side, score, minimum) {
   const ask = askFor(minimum);
   const i = Math.floor((t - start) / quarter), at = iso(t);
@@ -89,7 +90,7 @@ async function fixture(rounds, side, minRating, delayed, replyGate = null) {
   async function request(event, p, extra) {
     events.push(event);
     if (event==='PAUSE') return {order:{kind:'PAUSED'}};
-    const {binding,observation} = inputs(now(),side,clock.score);
+    const {binding,observation} = inputs(now(),side,clock.score,minRating);
     if (event==='PREPARE') {
       review = {id:'review',fingerprint:'fingerprint',verified:true,binding,action:p.action,side:p.side,
         quantity:p.quantity,limitCents:p.limits.recommendedCents,feesCents:2,timeInForce:'Good till date',
@@ -145,7 +146,7 @@ async function compare(f, side, score, threshold) {
   return roundKey;
 }
 
-for (const rounds of [3,5,10]) for (const threshold of rounds===3?[6,7,8,9]:[8,9]) for (const side of ['YES','NO'])
+for (const rounds of [3,5,10]) for (const threshold of rounds===3?[6,7,8,9,10]:[8,9,10]) for (const side of ['YES','NO'])
 for (const delayed of [false,true]) {
   test('Auto '+rounds+' '+side+' EV '+(threshold-1)+' vs '+threshold+(delayed?' pending across outage':' immediate fill'),async()=>{
     const f = await fixture(rounds,side,threshold,delayed);

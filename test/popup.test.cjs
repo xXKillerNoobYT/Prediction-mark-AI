@@ -782,7 +782,7 @@ test('Verified inactive split Manual Buy '+side+' in '+(panel?'sidepanel':'popup
 });
 
 for(const side of ['YES','NO'])test('Manual EV 9 stays passive on recovery and reopening both views '+side,async()=>{
-  const fixture=candidateFixture(side,side==='YES'?{bid:4,ask:6}:{bid:94,ask:96});
+  const fixture=candidateFixture(side,side==='YES'?{bid:14,ask:16}:{bid:84,ask:86});
   const prefix=side.toLowerCase(),snapshot=privateFixture(fixture);
   snapshot.binding.side=side;
   fixture.state.liveSyncEnabled=true;
@@ -803,13 +803,13 @@ for(const side of ['YES','NO'])test('Manual EV 9 stays passive on recovery and r
 
 test('Manual EV 9 shows current prices and requires a verified ticket on each side',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=candidateFixture(side,side==='YES'?{bid:4,ask:6}:{bid:94,ask:96});
+    const fixture=candidateFixture(side,side==='YES'?{bid:14,ask:16}:{bid:84,ask:86});
     const snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot),prefix=side.toLowerCase();
     snapshot.binding.side=side;
     const f=await harness({...fixture,proposals:true,panel:true,privateSnapshot:snapshot,executionBook:book});
     for(let i=0;i<3;i++){f.render();await f.flush();}
     assert.equal(f.elements.get(prefix+'ActionStrength').textContent,'9');
-    assert.deepEqual(displayedPrices(f,prefix),['4¢','6¢','45¢']);
+    assert.deepEqual(displayedPrices(f,prefix),['14¢','16¢','45¢']);
     assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
     snapshot.ticket={verified:false,reason:'ticket_contract_identity'};
     for(let i=0;i<3;i++){f.render();await f.flush();}
@@ -2671,15 +2671,15 @@ test('model WAIT is advisory and entry EV remains separate from action confidenc
   assert.doesNotMatch(f.elements.get('yesSignalMath').textContent,/Model confidence 8/);
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
 });
-for(const side of ['YES','NO'])for(const minimum of [7,8]){
-  test(`Manual 3 can display ${side} EV at minimum ${minimum} without a Buy or prior Stop`,async()=>{
-    for(const score of [6,7,8]){
-      const ask=46-10*(score-5),fixture=candidateFixture(side,side==='YES'?{bid:ask-2,ask}:{bid:100-ask,ask:102-ask});
+for(const panel of [true,false])for(const side of ['YES','NO'])for(const minimum of [7,8]){
+  test(`Manual 3 can display ${side} EV at minimum ${minimum} without a Buy or prior Stop in ${panel?'sidepanel':'popup'}`,async()=>{
+    for(const [score,net] of [[6,10],[7,20],[8,25],[9,30],[10,35]]){
+      const ask=46-net,fixture=candidateFixture(side,side==='YES'?{bid:ask-2,ask}:{bid:100-ask,ask:102-ask});
       const snapshot=privateFixture(fixture);
       snapshot.binding.side=side;
       fixture.providerStatus.lastForecast.probabilityYes=.5;
       fixture.state.workflowPreferences={mode:'manual',cycleLimit:3,limits:{minRating:minimum},autoMinRating:10};
-      const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
+      const f=await harness({...fixture,panel,proposals:true,privateSnapshot:snapshot,
         workflowStatus:{state:'stopped'},executionBook:ownedBookFixture(fixture,snapshot)});
       await f.click('workflowStart');
       const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
@@ -2690,11 +2690,11 @@ for(const side of ['YES','NO'])for(const minimum of [7,8]){
       assert.equal(f.elements.get(name+'ActionStrength').textContent,String(score));
       assert.equal(f.elements.get(name+'Candidate').textContent,score<minimum?'Not recommended':'Recommended');
       assert.equal(f.elements.get(name+'SelectBUY').disabled,false);
-      assert.equal(f.elements.get(name+'EntryValue').textContent,'Expected wins per 100 · 50 · Net edge +'+10*(score-5)+'.00% of possible payouts');
-      if(score===6){
-        assert.equal(f.elements.get(name+'Recommended').textContent,'36¢');
-        assert.match(f.elements.get(name+'SignalMath').textContent,/[+]10[.]00% of possible payouts.*36¢.*2¢ opening [+] 2¢ exit/);
-      }
+      assert.equal(f.elements.get(name+'EntryValue').textContent,'Expected wins per 100 · 50 · Net edge +'+net+'.00% of possible payouts');
+      assert.equal(f.elements.get(name+'Recommended').textContent,ask+'¢');
+      const math=f.elements.get(name+'SignalMath').textContent;
+      assert.ok(math.includes('+'+net+'.00% of possible payouts at current ask '+ask+'¢'));
+      assert.match(math,/2¢ opening [+] 2¢ exit/);
       assert.equal(f.elements.get((side==='YES'?'no':'yes')+'SelectBUY').disabled,true);
       assert.equal(f.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_ARM'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
     }
@@ -4797,7 +4797,7 @@ test('legacy entry EV persists for both modes until Auto saves its own score',as
 test('an EV 8 Manual NO passes its saved 7 while confirmed Auto uses its own 9',async()=>{
   const fixture=candidateFixture('NO',{bid:64,ask:66}),snapshot=privateFixture(fixture);
   snapshot.binding.side='NO';
-  fixture.providerStatus.lastForecast.probabilityYes=.30;
+  fixture.providerStatus.lastForecast.probabilityYes=.35;
   fixture.state.workflowPreferences={mode:'manual',limits:{minRating:7},autoMinRating:9};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{state:'stopped'}});
   await f.click('workflowStart');
@@ -4990,13 +4990,13 @@ test('entry cards keep the last rated YES and NO display through same-market ref
     const f=await harness({...fixture,panel:boundary!=='missing instrument',proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus});
     await f.click('checkTicket');
     const scores=()=>['yes','no'].map(side=>f.elements.get(side+'ActionStrength').textContent);
-    assert.deepEqual(scores(),book?['6','3']:['9','3'],boundary);
+    assert.deepEqual(scores(),book?['6','3']:['10','3'],boundary);
 
     f.setNow(fixture.now+1000);
     if(['age','rollover','missing instrument'].includes(boundary))await f.setStorage({observation:{...original,pairs:original.pairs.map(pair=>({...pair,bid:null,ask:null}))}});
     f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});
     f.render();await f.flush();
-    assert.deepEqual(scores(),book?['6','3']:['9','3'],boundary);
+    assert.deepEqual(scores(),book?['6','3']:['10','3'],boundary);
     for(const side of ['yes','no']){
       assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing.*quote [0-9]+s old/i,boundary);
       if(boundary==='age')assert.match(f.elements.get(side+'FillState').textContent,/executable ask unavailable/i);
@@ -5009,7 +5009,7 @@ test('entry cards keep the last rated YES and NO display through same-market ref
 
     if(boundary==='age'){
       f.setNow(fixture.now+59999);f.render();await f.flush();
-      assert.deepEqual(scores(),book?['6','3']:['9','3'],boundary);
+      assert.deepEqual(scores(),book?['6','3']:['10','3'],boundary);
       f.setNow(fixture.now+60000);f.render();await f.flush();
     }else if(boundary==='missing instrument'||boundary==='changed instrument'){
       const observation=boundary==='missing instrument'?{...original,pairs:[]}:withVerifiedBook(original,'33333333-3333-4333-8333-333333333333');
@@ -5038,10 +5038,10 @@ test('entry cards keep the last rated YES and NO display through same-market ref
       f.setNow(fixture.now+2000);
       f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,probabilityYes:.2},state:'running'});
       f.render();await f.flush();
-      assert.deepEqual(scores(),['3','9']);
+      assert.deepEqual(scores(),['3','10']);
       assert.doesNotMatch(f.elements.get('noActionName').textContent,/last rated/i);
       f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});f.render();await f.flush();
-      assert.deepEqual(scores(),['3','9']);
+      assert.deepEqual(scores(),['3','10']);
       await f.click('workflowStop');
     }
     assert.deepEqual(scores(),['—','—'],boundary);
@@ -5283,8 +5283,8 @@ test('all settings views label both entry EV scores for their mode',async()=>{
     const f=await harness(surface);
     assert.match(f.html,/<label for="manualSessionRating">Manual EV warning level<\/label>/);
     assert.match(f.html,/<label for="autoSessionRating">Auto minimum entry EV score<\/label>/);
-    assert.match(f.html,/7 requires at least 20% of possible payouts/);
-    assert.match(f.html,/10 requires a net edge of 50% of possible payouts, unreachable after fees with the 50% history cap/);
+    assert.match(f.html,/Scores 6, 7, 8, 9 and 10 start at [+]10%, [+]20%, [+]25%, [+]30% and [+]35% of possible payouts after fees/);
+    assert.match(f.html,/Auto checks this minimum again at Review using the displayed fees/);
     assert.match(f.html,/Jev strength is informational/);
   }
 });

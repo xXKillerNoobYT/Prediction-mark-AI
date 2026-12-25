@@ -15,10 +15,11 @@ function fixture(){
     inputObservation:{...observation,spotContext:spot},inputAsOf:iso(T),expiresAt:iso(T+5000),roundKey:observation.roundKey,inputFingerprint:P.marketFingerprint(observation,spot)};
   return {forecast,observation,spot,running:true,jevRunning:true,position:{state:'none'},threshold:6,runningCostEstimate:{status:'assumed',value:2,roundStart:terms.window.start,asOf:terms.window.start}};
 }
-for(const side of ['YES','NO'])test('strictly positive edge and exact ten-cent EV bands for '+side,()=>{
+for(const side of ['YES','NO'])test('strictly positive edge and exact payout EV bands for '+side,()=>{
   for(const [probability,edge,score,max] of [[.3399,-.01,4,29],[.34,0,5,29],[.3401,.01,5,30],
     [.3499,.99,5,30],[.3699,2.99,5,32],[.4399,9.99,5,39],[.44,10,6,39],[.54,20,7,49],
-    [.64,30,8,59],[.74,40,9,69],[.84,50,10,79],[.99,65,10,94],[.04,-30,2,null]]){
+    [.5899,24.99,7,54],[.59,25,8,54],[.6399,29.99,8,59],[.64,30,9,59],
+    [.6899,34.99,9,64],[.69,35,10,64],[.74,40,10,69],[.84,50,10,79],[.99,65,10,94],[.04,-30,2,null]]){
     const f=fixture();
     f.forecast.probabilityYes=side==='YES'?probability:(10000-Math.round(probability*10000))/10000;
     f.observation.pairs=f.observation.pairs.map(row=>row.side===side?{...row,bid:29,ask:30}:row);
@@ -30,6 +31,21 @@ for(const side of ['YES','NO'])test('strictly positive edge and exact ten-cent E
     assert.equal(A.publicEligible(p,{minRating:6},T),edge>=10);
     assert.equal(A.publicEligible(p,{minRating:5},T),edge>0);
   }
+});
+test('EV35 entry floors use exact fee-adjusted percentages on either side at the 50% cap',()=>{
+  for(const side of ['YES','NO'])for(const [threshold,edge] of [[6,10],[7,20],[8,25],[9,30],[10,35]]){
+    assert.equal(A.entryEdgeFloor(threshold),edge);
+    for(const fee of [2,2.000000000000001]){
+      const f=fixture(),ask=46-edge;
+      f.forecast.probabilityYes=.5;
+      f.settlementFeeCents=fee;
+      Object.assign(f.observation.pairs.find(p=>p.side===side),{bid:ask-1,ask});
+      const p=A.buildScenarios(f,T).sides[side][0];
+      assert.equal(p.strength,fee===2?threshold:threshold-1,side+' '+threshold);
+      assert.equal(A.publicEligible(p,{minRating:threshold},T),fee===2);
+    }
+  }
+  for(const invalid of [1,0,-1,11,9.5,'10',null])assert.equal(A.entryEdgeFloor(invalid),null);
 });
 test('Auto run limits accept an optional positive safe integer loss cap',()=>{
   const limits={maxSpendCents:300,maxContracts:1,maxOrders:1,minRating:7,roundLimit:3,runningCostCentsPerOrder:2};
@@ -215,7 +231,7 @@ test('VR2 entry EV thresholds stay conservative and invalid protocol never gains
 
 
 test('VR2 R2 exact decimal EV bands are symmetric and never round a below-boundary quote up',()=>{
-  for(const side of ['YES','NO'])for(const [yesProbability,noProbability,net,score]of [[.65,.35,10,6],[.75,.25,20,7],[.85,.15,30,8],[.95,.05,40,9],[.7499999999999999,.2500000000000001,19.99999999999999,6]]){
+  for(const side of ['YES','NO'])for(const [yesProbability,noProbability,net,score]of [[.65,.35,10,6],[.75,.25,20,7],[.80,.20,25,8],[.85,.15,30,9],[.90,.10,35,10],[.95,.05,40,10],[.7499999999999999,.2500000000000001,19.99999999999999,6]]){
     const f=fixture();f.forecast.probabilityYes=side==='YES'?yesProbability:noProbability;f.forecast.strength=1;f.forecast.modelAction='WAIT';
     Object.assign(f.observation.pairs.find(p=>p.side===side),{bid:50,ask:51});const p=A.buildScenarios(f,T).sides[side][0];
     assert.equal(p.strength,score,side+' '+yesProbability);assert.equal(p.entryTradingNetCents,net);assert.equal(A.publicEligible(p,{minRating:7},T),score>=7);
@@ -229,7 +245,7 @@ test('VR2 R2 exact decimal EV bands are symmetric and never round a below-bounda
 test('both entry triggers use one exact side decision and respect marketable whole-cent limits',()=>{
   for(const side of ['YES','NO']){
     const f=fixture(),q=f.observation.pairs.find(pair=>pair.side===side);
-    Object.assign(q,{bid:3,ask:5.2}); f.forecast.probabilityYes=.50;
+    Object.assign(q,{bid:13,ask:15.2}); f.forecast.probabilityYes=.50;
     const binding={roundKey:f.observation.roundKey,sourceUrl:f.observation.sourceUrl,collectorCommandId:1,contractFingerprint:P.contractFingerprint(f.observation)};
     const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
     const privateContext={observedAt:iso(T),binding,position:{state:'none'},orders};
@@ -246,10 +262,10 @@ test('both entry triggers use one exact side decision and respect marketable who
     assert.equal(Live.manualEntryDecision({...syntheticSix,strength:null},T).eligible,false);
     assert.equal(Live.manualEntryDecision({...syntheticSix,reasons:['ticket_contract_identity']},T).blocker,'ticket_contract_identity');
     assert.deepEqual(manual,auto);
-    assert.equal(manual.side,side);assert.equal(manual.score,9);assert.equal(manual.limitCents,6);
+    assert.equal(manual.side,side);assert.equal(manual.score,9);assert.equal(manual.limitCents,16);
     assert.equal(manual.baseEligible,true);assert.equal(manual.eligible,true);assert.equal(manual.blocker,null);
     assert.equal(manual.quantity,1);assert.equal(manual.roundKey,binding.roundKey);assert.equal(manual.contractFingerprint,binding.contractFingerprint);
-    assert.equal(manual.expiresAt,f.forecast.expiresAt);assert.equal(p.entryTradingNetCents,40);
+    assert.equal(manual.expiresAt,f.forecast.expiresAt);assert.equal(p.entryTradingNetCents,30);
     assert.equal(Live.entryDecision(make(7),10,T).baseEligible,true);assert.equal(Live.entryDecision(make(7),10,T).blocker,'strength_below_entry_threshold');
     assert.equal(Live.entryDecision(p,7,T+5000).eligible,false);
     const late=Live.build({...args,privateContext:{...privateContext,observedAt:iso(T-5000)}},T).sides[side][0];

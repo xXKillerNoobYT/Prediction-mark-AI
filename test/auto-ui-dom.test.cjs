@@ -46,10 +46,11 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
           overview.hidden=false;
           set('headerPriceAge','Captured 2s old · source fresh · 2026-12-03T20:22:50.513Z · BTC 15 min · 3:15–3:30 PM EST');
           set('recommendationTitle','BUY YES');
-          set('signal','BUY YES · recommended target 38¢ · 10/10 entry EV heuristic');
+          set('signal','BUY YES · recommended target 11¢ · 10/10 entry EV heuristic');
           set('yesActionName','BUY · entry EV heuristic');
           set('yesActionStrength','10');
-          set('yesRecommended','38¢');
+          set('yesEntryValue','Expected wins per 100 · 50 · Net edge +35.00% of possible payouts');
+          set('yesRecommended','11¢');
           set('yesEstimateAge','Observed original quote · companion-public-book · 2026-12-03T20:22:50.513Z');
           set('yesFillState','Fill eligible · 10/10 entry EV heuristic; entry minimum 7/10. Jev strength is informational only.');
           buttons[0].disabled=false;
@@ -76,7 +77,7 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
         assert.deepEqual(bounds(waiting),bounds(eligible),`${file} ${width}: new quote or Jev status cannot move a Buy button`);
         assert.deepEqual(waiting.buttons.map(button=>button.description),['yesFillState','noFillState']);
         assert.deepEqual(eligible.scores,['10','—']);assert.deepEqual(waiting.scores,['10','7']);
-        assert.deepEqual(waiting.prices,['38¢','49¢']);
+        assert.deepEqual(waiting.prices,['11¢','49¢']);
         assert.match(waiting.detail[1],/order unverified/);
         assert.ok(frames.every(frame=>frame.inside),`${file} ${width}: no horizontal overflow`);
       }finally{await page.close();}

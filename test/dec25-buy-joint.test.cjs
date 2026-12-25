@@ -111,7 +111,7 @@ for(const [side,cycles] of [['YES',1],['NO',8]]){
   // With a 50% payout ceiling, 2¢ entry fee and 2¢ exit reserve, these
   // asks leave +40¢, +1¢ and exactly zero per contract. EV 5 alone cannot
   // distinguish a profitable Manual entry from break-even.
-  for(const [ask,net,score,eligible] of [[6,40,9,true],[45,1,5,true],[46,0,5,false]])
+  for(const [ask,net,score,eligible] of [[6,40,10,true],[45,1,5,true],[46,0,5,false]])
   test('DEC25 joint Manual refreshes on a fresh ticket with no click / '+side+' / '+ask+' cents',async()=>{
     const {f,provider,original,scopes,controls,freshPair,supervisor}=await joined(side,cycles,'unverified');
     const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
