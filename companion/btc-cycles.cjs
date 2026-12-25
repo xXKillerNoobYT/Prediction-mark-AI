@@ -1,10 +1,9 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const Market = require('../extension/market.js');
 const {sourceFresh} = require('../extension/public-records.js');
 
-const SLOTS = 672, WINDOW = 900000, FRESH = 5000;
+const SLOTS = 1344, WINDOW = 900000, FRESH = 5000;
 const checkpoints = Array.from({length:29}, (_, i) => 870 - 30*i);
 const cents = value => Math.round(Number(value.replace(/[$,]/g,''))*100);
 const sideOf = gap => gap > 0 ? 'YES' : gap < 0 ? 'NO' : null;
@@ -90,14 +89,27 @@ function createBtcCycles(file) {
     }
     const {DatabaseSync} = require('node:sqlite');
     db = new DatabaseSync(file);
-    db.exec('PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS cycles ('+
-      'id TEXT PRIMARY KEY, end INTEGER UNIQUE, target INTEGER, condition TEXT, prices TEXT, points TEXT, winner TEXT, resolved INTEGER)');
-    for (const row of db.prepare('SELECT id,end,target,condition,points,winner,resolved FROM cycles ORDER BY end').all()) {
+    // Never reinterpret the legacy spot series or its official settlement labels.
+    db.exec('PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS event_cycles ('+
+      'id TEXT PRIMARY KEY, end INTEGER UNIQUE, target INTEGER, condition TEXT, prices TEXT, points TEXT, winner TEXT)');
+    for (const row of db.prepare('SELECT id,end,target,condition,points,winner FROM event_cycles ORDER BY end').all()) {
       if (row.points === null) {
-        current = {...row,prices:JSON.parse(db.prepare('SELECT prices FROM cycles WHERE id=?').get(row.id).prices)};
+        current = {...row,prices:JSON.parse(db.prepare('SELECT prices FROM event_cycles WHERE id=?').get(row.id).prices)};
       } else rows.set(row.id,{...row,points:JSON.parse(row.points)});
     }
     if (rows.size > SLOTS) throw Error('cycle limit exceeded');
+  }
+
+  function expire(now) {
+    const cutoff = now - SLOTS*WINDOW;
+    if (rows.values().next().value?.end <= cutoff) {
+      db.prepare('DELETE FROM event_cycles WHERE end<=? AND points IS NOT NULL').run(cutoff);
+      for (const [id,row] of rows) {
+        if (row.end > cutoff) break;
+        rows.delete(id);
+      }
+      curves = null;
+    }
   }
 
   function advance(now) {
@@ -105,60 +117,46 @@ function createBtcCycles(file) {
     const {id,end,condition,target} = current;
     const points = summarize(current);
     db.exec('BEGIN');
-    db.prepare('UPDATE cycles SET points=? WHERE id=?').run(JSON.stringify(points),id);
-    db.exec('DELETE FROM cycles WHERE id IN (SELECT id FROM cycles ORDER BY end DESC LIMIT -1 OFFSET '+SLOTS+'); COMMIT');
-    rows.set(id,{id,end,condition,target,points});
-    if (rows.size > SLOTS) rows.delete(rows.keys().next().value);
+    // Final local display read only. Both read and receipt must precede close.
+    const last = current.prices.at(-1);
+    const winner = last && last[1] >= end-1000 && last[0] < end
+      ? (last[2] >= target ? 'YES' : 'NO') : null;
+    db.prepare('UPDATE event_cycles SET points=?,winner=? WHERE id=?').run(JSON.stringify(points),winner,id);
+    rows.set(id,{id,end,condition,target,points,winner});
+    expire(now);
+    db.exec('COMMIT');
     current = live = curves = null;
   }
 
-  function observe(event, spot, now) {
+  function observe(event, index, now) {
     advance(now);
     const end = Date.parse(event?.window?.end), start = end - WINDOW;
     const id = event?.roundKey;
-    const observed = Date.parse(event?.observedAt);
-    const read = Date.parse(event?.sourceHealth?.lastReadAt ?? event?.observedAt);
+    const read = Date.parse(event?.acquisition?.eventReadAt);
     live = null;
-    if (!id || !event.terms || event.conflicts.length || start > now || end <= now ||
-        !(observed >= start && observed <= now && now-observed < FRESH) ||
+    if (!id || !event.terms || event.conflicts.length || Date.parse(event.window.start) !== start || end <= now ||
+        event.acquisition?.status !== 'paired' || index?.status !== 'observed' || event.observedAt !== event.acquisition.eventReadAt ||
+        !(index.usd > 0 && index.usd < 1e9 && Math.round(index.usd*100)/100 === index.usd) ||
         !(read >= start && read <= now && now-read < FRESH) || rows.has(id)) return;
+    const target = cents(event.threshold), condition = event.terms.condition;
+    if (!Number.isSafeInteger(target) || target <= 0) return;
     if (!current) {
       open();
-      const target = cents(event.threshold), condition = event.terms.condition;
-      db.prepare("INSERT INTO cycles(id,end,target,condition,prices) VALUES(?,?,?,?,'[]')").run(id,end,target,condition);
+      if (rows.size && [...rows.values()].at(-1).end > start) return;
+      db.prepare("INSERT INTO event_cycles(id,end,target,condition,prices) VALUES(?,?,?,?,'[]')").run(id,end,target,condition);
       current = {id,end,target,condition,prices:[]};
     }
-    const pairedBtc = event.acquisition?.status === 'paired' && event.spotContext &&
-      event.spotContext.observedAt === spot?.observedAt && event.spotContext.price === spot?.price &&
-      event.spotContext.lastSourceUpdateAt === spot?.lastSourceUpdateAt;
-    if (id !== current.id || event.terms.condition !== current.condition ||
-        (!pairedBtc && spot?.sourceEvidence?.kind !== 'robinhood-public-btc') || !sourceFresh(spot,now) ||
-        !(Date.parse(spot.observedAt) <= now)) return;
-    const source = Date.parse(spot.lastSourceUpdateAt), price = cents(spot.price);
-    if (source < start || !Number.isSafeInteger(price) || price <= 0) return;
+    if (id !== current.id || end !== current.end || target !== current.target || condition !== current.condition) return;
+    const price = Math.round(index.usd*100);
     const last = current.prices.at(-1);
-    if (last && (source < last[1] || now < last[0])) return;
-    if (!last || source > last[1]) {
-      current.prices.push([now,source,price]);
-      db.prepare('UPDATE cycles SET prices=? WHERE id=?').run(JSON.stringify(current.prices),id);
-    } else if (last[2] !== price) return;
-    live = {at:now,side:sideOf(price-current.target),expires:Math.min(source,read,observed)+FRESH};
-  }
-
-  function settle(result, now) {
-    advance(now);
-    const id = Market.roundKey(result.window,result.threshold,result.sourceUrl);
-    const row = rows.get(id), at = Date.parse(result.observedAt);
-    if (!row || result.condition !== row.condition || !['YES','NO'].includes(result.winner) ||
-        !(at >= row.end && at <= now) || at < row.resolved) return;
-    const winner = at === row.resolved && row.winner !== result.winner ? null : result.winner;
-    if (winner === row.winner && at === row.resolved) return;
-    db.prepare('UPDATE cycles SET winner=?,resolved=? WHERE id=?').run(winner,at,id);
-    Object.assign(row,{winner,resolved:at});
-    curves = null;
+    if (last && (read <= last[1] || now < last[0])) return;
+    current.prices.push([now,read,price]);
+    db.prepare('UPDATE event_cycles SET prices=? WHERE id=?').run(JSON.stringify(current.prices),id);
+    live = {at:now,side:sideOf(price-current.target),expires:read+FRESH};
   }
 
   function snapshot(now, stopped) {
+    expire(now);
     const side = !stopped && live && current && now >= live.at && now < current.end && live.expires > now
       ? live.side : null;
     const remaining = current ? current.end - now : 0;
@@ -185,7 +183,7 @@ function createBtcCycles(file) {
     };
   }
   if (fs.existsSync(file)) guard(open)();
-  return {observe:guard(observe),advance:guard(advance),settle:guard(settle),snapshot:guard(snapshot),
+  return {observe:guard(observe),advance:guard(advance),snapshot:guard(snapshot),
     stop(){live = null;},close};
 }
 function correlation(samples) {
@@ -261,7 +259,12 @@ function createBtcComparison(){
     const continuous=prior?.key===key&&read-prior.read<FRESH;
     const changed=continuous?(prior.usd===index.usd?prior.changed:read):null;
     prior={key,read,spotRead,usd:index.usd,changed};
-    if(changed===null||now-changed>=FRESH)return exclude('stale');
+    // The chart tracks each verified display read. Movement and minute sampling
+    // are additional requirements for the comparison series only.
+    if(changed===null||now-changed>=FRESH){
+      exclude('stale');
+      return index;
+    }
     const sample={eventUsd:index.usd,spotUsd:cents(spot.price)/100,eventObservedAt:a.eventReadAt,spotObservedAt:a.spotReadAt};
     latest={sample,until:Math.min(end,Math.min(changed,...times)+FRESH)};
     const slot=Math.floor(read/60000),offset=slot*60000;
@@ -270,6 +273,7 @@ function createBtcComparison(){
       bucket.sample=sample;
       bucket.key=key;
     }
+    return index;
   }
   function snapshot(now,activeGeneration,commandId=0){
     trim(Math.floor(now/60000));

@@ -108,6 +108,22 @@ test('split market pairs four independent public prices in Edge without granting
       },markup);
       return read();
     };
+    const bare='<div class="sample"><span>$49,743.09</span></div>';
+    for(const markup of [bare,'<div class="sample">$49,743.09</div>']){
+      const result=await chart(markup);
+      assert.deepEqual(result.eventIndex,{status:'observed',usd:49743.09});
+      assert.equal(result.observation.selectedSide,null);
+      assert.equal('eventIndex' in result.observation,false);
+      await check();
+    }
+    for(const markup of [bare+bare,bare.replace('49,743','49,74'),bare.replace('49,743.09','49,743'),
+      bare.replace('<span>','<span aria-label="Account value">'),bare.replace('<span>','<span style="opacity:0">'),
+      bare.replace('<div','<div role="tooltip"'),bare.replace('<span>','<span tabindex="0">'),
+      bare.replace('<span>','<span>Bid '),bare.replace('$49,743.09','Up · 94¢'),bare+'<div class="sample">Other</div>']){
+      const result=await chart(markup);
+      assert.equal(result.eventIndex.usd,undefined,markup);
+      assert.equal(result.observation.pairs.length,2);
+    }
     const current='<div class="sample"><span>Current price</span> <span>$49,100.23</span></div>';
     for(const label of ['Current price','Current BTC price','Current BRTI price']){
       const result=await chart(current.replace('Current price',label));

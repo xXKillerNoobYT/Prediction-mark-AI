@@ -74,11 +74,11 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('evWinRate'),'50%');
       assert.equal(await text('accountRate'),'50%');
       assert.match(await text('cycleStatus'),/^NO side · 7:30 left/);
-      assert.equal(await text('cycleCoverage'),'42 of 672 markets recorded');
+      assert.equal(await text('cycleCoverage'),'42 of 1,344 markets observed · last 14 days');
       assert.equal(await text('crossPercent'),'50%');
       assert.equal(await text('winPercent'),'75%');
-      assert.equal(await text('crossCount'),'30 real · 70 simulated');
-      assert.equal(await text('winCount'),'20 real · 80 simulated');
+      assert.equal(await text('crossCount'),'30 observed · 70 estimated');
+      assert.equal(await text('winCount'),'20 observed · 80 estimated');
       assert.equal(await page.locator('#cycleRows tr').count(),29);
       assert.deepEqual(await page.locator('#cycleRows tr[aria-current] td').allTextContents(),['7:30','50% (30 + 70)','75% (20 + 80)']);
       assert.equal(await page.locator('#crossDot').getAttribute('cx'),'176');
@@ -118,7 +118,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('winPercent'),'75%');
       assert.deepEqual(await page.evaluate(()=>messages.filter(t=>t==='PREDICT_ACTIVITY_READ'||t==='WORKFLOW_START'||t==='AUTO_ARM')),['PREDICT_ACTIVITY_READ']);
       await page.evaluate(()=>{
-        stats.recordedCycles=672;
+        stats.recordedCycles=1344;
         Object.assign(stats.points[14],{crossPercent:null,crossCount:0,winPercent:46,winCount:267});
       });
       await page.locator('#refreshSettings').click();

@@ -24,7 +24,8 @@ function observation(identity,at,price){
   const health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
   const spotContext={...health,observedAt:at,price,sourceEvidence:{kind:'robinhood-public-btc',
     pairId:'3d961844-d360-45fc-989b-f6fca761d511',symbol:'BTCUSD',sourceUpdatedAt:at,receivedAt:at}};
-  const quoteEvidence={kind:'companion-public-book',eventId,instrumentId,symbol,sourceUrl,
+  const quoteEvidence={kind:'companion-public-book',eventId,instrumentId,symbol,sourceUrl,quoteState:'inactive',
+    eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',
     roundKey:roundKey(window,threshold,sourceUrl),sourceUpdatedAt:at,receivedAt:at,validatedAt:at,
     identityVerifiedAt:at,metadataReceivedAt:at};
   const pairs=['YES','NO'].map(side=>({side,threshold,condition:'or above',bid:49,ask:51,observedAt:at,
@@ -33,7 +34,7 @@ function observation(identity,at,price){
     observedAt:at,sourceHealth:health,spotContext}};
 }
 
-test('Observer rolls over with Jev off and shares the same checkpoint and official coverage with the next forecast',async t=>{
+test('Observer rolls over with Jev off and shares the same checkpoint and observed close with the next forecast',async t=>{
   const first=market(15,30,1),second=market(30,45,2);
   let now=Date.parse(first.window.start);
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'btc-cycle-integration-'));
@@ -62,7 +63,17 @@ test('Observer rolls over with Jev off and shares the same checkpoint and offici
   }
   async function sample(identity,seconds,price){
     now=Date.parse(identity.window.start)+seconds*1000;
-    await request('/records',observation(identity,iso(now),price));
+    const {WebSocket}=require('ws');
+    const socket=new WebSocket('ws://127.0.0.1:'+server.address().port+'/observer',{origin:'chrome-extension://'+extensionId});
+    try{
+      const [frame]=await require('node:events').once(socket,'message');
+      const {generation,cycleId}=JSON.parse(frame),at=iso(now);
+      const record=observation(identity,at,'$98.00');
+      record.observation.exchangeContractId=identity.instrumentId;
+      record.observation.acquisition={status:'paired',generation,cycleId,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0};
+      record.eventIndex={status:'observed',usd:Number(price.slice(1))};
+      await request('/records',record);
+    }finally{socket.terminate();}
   }
   async function checkCheckpoint(recordedCycles,crossCount,winCount){
     const chart=(await request('/snapshot')).btcCycleStats;
@@ -71,7 +82,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and offici
     assert.equal(chart.points.length,29);
     assert.equal(chart.side,'YES');
     assert.equal(chart.checkpointSeconds,450);
-    const point={secondsLeft:450,crossPercent:crossCount?51:50,winPercent:75,crossCount,winCount};
+    const point={secondsLeft:450,crossPercent:crossCount?51:50,winPercent:winCount?74:75,crossCount,winCount};
     assert.deepEqual(chart.points[14],point);
     const context=await request('/context');
     assert.deepEqual(context.btcCycleStats,{side:'YES',...point,crossCount:100,winCount:100});
@@ -99,8 +110,9 @@ test('Observer rolls over with Jev off and shares the same checkpoint and offici
   await sample(first,451,'$99.00');
   await sample(first,452,'$101.00');
   await sample(first,453,'$99.00');
+  await sample(first,899.5,'$99.00');
   await sample(second,450,'$101.00');
-  await checkCheckpoint(1,1,0);
+  await checkCheckpoint(1,1,1);
   assert.deepEqual(settlementReads,[]);
   const settled=await request('/public-settlement',{identity:first});
   assert.equal(settled.proof.winner,'YES');

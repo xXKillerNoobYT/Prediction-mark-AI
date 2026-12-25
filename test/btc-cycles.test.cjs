@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const {mkdtempSync,rmSync} = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {createBtcCycles,summarize,curve,currentStats,forecastStats} = require('../companion/btc-cycles.cjs');
+const {createBtcComparison,createBtcCycles,summarize,curve,currentStats,forecastStats} = require('../companion/btc-cycles.cjs');
 const {roundKey} = require('../extension/market.js');
 const iso = ms => new Date(ms).toISOString();
 const Q = 900000;
@@ -12,13 +12,19 @@ const Q = 900000;
 function record(book,n,offset,price,age=0,change=()=>{}) {
   const now = Q*n+offset, window = {start:iso(n*Q),end:iso((n+1)*Q)};
   const sourceUrl = 'https://robinhood.com/events/btc-test-'+n, threshold = '100.00';
-  const sourceHealth = {lastReadAt:iso(now),lastSourceUpdateAt:iso(now-age),sourceStatus:'fresh'};
-  const event = {roundKey:roundKey(window,threshold,sourceUrl),sourceUrl,window,threshold,
-    observedAt:iso(now),terms:{condition:'fixture'},conflicts:[],sourceHealth:{...sourceHealth,lastSourceUpdateAt:iso(now)}};
-  const spot = {price,observedAt:iso(now),...sourceHealth,sourceEvidence:{kind:'robinhood-public-btc'}};
-  change(event,spot);
-  book.observe(event,spot,now);
-  return {sourceUrl,window,threshold,condition:event.terms.condition};
+  const at=iso(now-age);
+  const health={lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+  const pairs=['YES','NO'].map(side=>({side,observedAt:at,bid:49,ask:51,provenance:'companion-public-book',
+    quoteEvidence:{eventId:'a',instrumentId:'b',eventState:'ARSENAL_EVENT_STATE_ACTIVE',
+      contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'}}));
+  const event={roundKey:roundKey(window,threshold,sourceUrl),sourceUrl,window,threshold,
+    observedAt:at,terms:{condition:'fixture'},conflicts:[],sourceHealth:health,pairs,exchangeContractId:'b',
+    acquisition:{eventReadAt:at,spotReadAt:at,status:'paired',generation:1,cycleId:now},
+    spotContext:{...health,price:'$105.00',observedAt:at}};
+  const index={status:'observed',usd:Number(price.slice(1))};
+  change(event,index);
+  book.comparison ??= createBtcComparison();
+  book.observe(event,book.comparison.observe(event,index,now),now);
 }
 
 test('seed anchors, no extrapolation, latest elapsed checkpoint and strict touch',t=>{
@@ -40,16 +46,16 @@ test('seed anchors, no extrapolation, latest elapsed checkpoint and strict touch
   assert.equal(book.snapshot(Q+871000,false).side,null);
 });
 
-test('both directions cross once despite reversals and gaps, independent of the official outcome',()=>{
+test('both directions cross once despite reversals and gaps, independent of the final observed outcome',()=>{
   for(const [side,a,b] of [['YES',101,99],['NO',99,101]]){
     const prices=[[30000,30000,a],[30500,30500,b],[31000,31000,a],[32500,32500,b],[34000,34000,a]];
     const points=summarize({end:Q,target:100,prices});
     assert.deepEqual(points[0],{side,crossed:true});
     assert.equal(points[1],undefined);
-    const rows=Array(672).fill({points,winner:side});
-    assert.deepEqual(curve(rows,side)[0],{secondsLeft:870,crossPercent:100,winPercent:100,crossCount:672,winCount:672});
+    const rows=Array(1344).fill({points,winner:side});
+    assert.deepEqual(curve(rows,side)[0],{secondsLeft:870,crossPercent:100,winPercent:100,crossCount:1344,winCount:1344});
     assert.equal(curve(rows,side==='YES'?'NO':'YES')[0].winCount,0);
-    assert.equal(curve(Array(672).fill({points}),side)[0].winCount,0);
+    assert.equal(curve(Array(1344).fill({points}),side)[0].winCount,0);
   }
 });
 
@@ -64,70 +70,69 @@ test('as-of excludes delayed prices and stale prices, touch never crosses, incom
   assert.deepEqual(last(prices),{side:'NO',crossed:null});
 });
 
-test('fresh BTC reversals count with unchanged contract quotes, including paired Observer reads',t=>{
-  for(const kind of ['public','paired','unsupported','stale']){
+test('only a timely final-second event read resolves the chart, including equality and reversals',t=>{
+  for(const [offset,age,value,change,expected] of [
+    [898999,0,'$101.00',undefined,null],[899000,0,'$100.00',undefined,true],
+    [899999,999,'$99.00',undefined,false],[899999,1000,'$101.00',undefined,null],
+    [900000,1,'$101.00',undefined,null],[899999,0,'$101.00',(e,i)=>i.status='missing',null],
+    [899999,0,'$101.00',(e,i)=>i.status='ambiguous',null],[899999,0,'$101.00',e=>e.conflicts.push('bad'),null],
+    [899999,0,'$101.00',e=>e.acquisition.status='incomplete',null],
+    [899999,0,'$101.00',e=>e.pairs.pop(),null],[899999,0,'$101.00',e=>e.spotContext.sourceStatus='stale',null]
+  ]){
     const book=createBtcCycles(':memory:');
     t.after(()=>book.close());
     record(book,1,870000,'$101.00');
-    record(book,1,871000,'$99.00',0,(event,spot)=>{
-      event.sourceHealth.sourceStatus='stale';
-      event.sourceHealth.lastSourceUpdateAt=iso(Q+862000);
-      if(kind==='stale')event.sourceHealth.lastReadAt=iso(Q+862000);
-      if(kind!=='public')delete spot.sourceEvidence;
-      if(kind==='paired'||kind==='stale'){
-        event.acquisition={status:'paired'};
-        event.spotContext=spot;
-      }
-    });
-    const valid=kind==='public'||kind==='paired';
-    assert.equal(book.snapshot(Q+871000,false).side,valid?'NO':null);
-    for(let ms=872000;ms<Q;ms+=2000)record(book,1,ms,'$101.00');
+    record(book,1,871000,'$99.00');
+    assert.equal(book.snapshot(Q+871000,false).side,'NO');
+    record(book,1,offset,value,age,change);
     book.advance(2*Q);
-    const point=book.snapshot(2*Q,false).points[28];
-    assert.equal(point.crossCount,1);
-    assert.equal(point.crossPercent,valid?1:0);
+    const p=book.snapshot(2*Q,false).points[28];
+    assert.equal(p.crossCount,1);
+    assert.equal(p.crossPercent,1);
+    assert.equal(p.winCount,expected===null?0:1);
+    assert.equal(p.winPercent,expected===false?99:100);
   }
 });
 
-test('restart, duplicate replay, correction and chronological replacement at 1/671/672/673',t=>{
+test('restart retains the latest in-window event and expires sparse history after 14 days',t=>{
   const dir=mkdtempSync(path.join(os.tmpdir(),'btc-cycles-')),file=path.join(dir,'cycles.sqlite');
+  const old=new (require('node:sqlite').DatabaseSync)(file);
+  old.exec("CREATE TABLE cycles(id TEXT); INSERT INTO cycles VALUES('legacy')");
+  old.close();
   let book=createBtcCycles(file);
   t.after(()=>{book.close();rmSync(dir,{recursive:true,force:true});});
-  const first=record(book,1,30000,'$101.00');
   record(book,1,30000,'$101.00');
+  record(book,1,899000,'$99.00');
+  record(book,1,899999,'$101.00');
   book.close();
   book=createBtcCycles(file);
-  record(book,1,31000,'$99.00');
   book.advance(2*Q);
-  assert.equal(book.snapshot(2*Q,false).recordedCycles,1);
-  for(let n=2;n<=672;n++){
-    record(book,n,30000,'$101.00',5000);
-    book.advance((n+1)*Q);
-    if(n===671)assert.equal(book.snapshot(672*Q,false).recordedCycles,671);
-  }
   book.close();
   book=createBtcCycles(file);
-  const at=673*Q;
-  const point=()=>book.snapshot(at,false).points[0];
-  assert.equal(book.snapshot(at,false).recordedCycles,672);
-  assert.deepEqual(point(),{secondsLeft:870,crossPercent:100,crossCount:1,winPercent:50,winCount:0});
-  const settle=(winner,delta)=>book.settle({...first,winner,observedAt:iso(at+delta)},at+5000);
-  settle('NO',1);
-  assert.equal(point().winPercent,50);
-  settle('YES',2);
-  settle('NO',1);
-  settle('YES',2);
-  assert.equal(point().winPercent,51);
-  assert.equal(point().winCount,1);
-  record(book,673,30000,'$100.00');
-  book.advance(674*Q);
-  assert.equal(book.snapshot(674*Q,false).recordedCycles,672);
-  assert.equal(book.snapshot(674*Q,false).points[0].crossCount,0);
-  assert.equal(book.snapshot(674*Q,false).points[0].winCount,0);
+  assert.deepEqual(book.snapshot(1346*Q-1,false).points[0],
+    {secondsLeft:870,crossPercent:100,crossCount:1,winPercent:51,winCount:1});
+  assert.equal(book.snapshot(1346*Q,false).recordedCycles,0);
+});
+
+test('duplicate replay and chronological replacement at 1343/1344/1345',t=>{
+  const book=createBtcCycles(':memory:');
+  t.after(()=>book.close());
+  record(book,1,30000,'$101.00');
+  record(book,1,30000,'$101.00');
+  record(book,1,899000,'$99.00');
+  for(let n=2;n<=1345;n++){
+    record(book,n,30000,'$101.00');
+    book.advance((n+1)*Q);
+    if(n<1343)continue;
+    const snap=book.snapshot((n+1)*Q,false);
+    assert.equal(snap.recordedCycles,Math.min(n,1344));
+    assert.equal(snap.points[0].crossCount,n>1344?0:1);
+    assert.equal(snap.points[0].winCount,n>1344?0:1);
+  }
 });
 
 test('each line replaces 100 mock weights independently, with a stable rolling feed',()=>{
-  for(const n of [0,15,29,30,90,99,100,101,672]){
+  for(const n of [0,15,29,30,90,99,100,101,1344]){
     const rows=Array.from({length:n},()=>({points:[{side:'NO',crossed:false}],winner:'YES'}));
     const points=curve(rows,'NO');
     const p=points[0];
@@ -166,7 +171,7 @@ test('Stop drops current context, no private fields or seed fractions enter fore
   t.after(()=>book.close());
   record(book,1,30000,'$99.00');
   const stats=currentStats(book.snapshot(Q+30000,false));
-  const {btcCycleStats}=forecastStats({...stats,privateData:'excluded',seedCycles:672});
+  const {btcCycleStats}=forecastStats({...stats,privateData:'excluded',seedCycles:1344});
   assert.equal(btcCycleStats.side,'NO');
   assert.equal(btcCycleStats.crossCount,100);
   assert.doesNotMatch(JSON.stringify(btcCycleStats),/excluded|seedCycles/);

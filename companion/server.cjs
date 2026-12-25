@@ -173,8 +173,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const cycles=createBtcCycles(logFile+'.btc-cycles.sqlite');
   const comparison=createBtcComparison();
   let comparisonRun=0,comparisonStartedAt=-Infinity;
-  const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader,
-    onSettlement:result=>{if(!collectorStopped)cycles.settle(result,now());}}));
+  const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader}));
   const runningCosts=createRunningCostEstimator({now});
   let shadowError=false;
   const researchMarks=[];let trimmedMarks=0,researchAt=-Infinity,researchCache=null,researchError=false;
@@ -426,7 +425,6 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           const receipt=await SettlementProof.verifyTerminalProof(canonical,{status:'settled',identity,proof:result},now());
           if(receipt){
             const {reason,...proof}=receipt;
-            if(!collectorStopped)cycles.settle({...identity,winner:proof.winner,observedAt:proof.observedAt},now());
             return reply(200,{status:'settled',identity,proof});
           }
           const allowed=new Set(['closed','identity_or_cutoff_unverified','reader_busy','settlement_unverified','response_invalid','response_too_large','request_timeout','request_failed']);
@@ -566,9 +564,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           // A queued pair can arrive after a Stop and Start on the same socket.
           if(acquisition&&record.observation===latest&&req.url==='/records'
             &&[acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt].every(at=>Date.parse(at)>comparisonStartedAt)){
-            comparison.observe(latest.conflicts.length?latest:direct,incoming.eventIndex,Date.parse(record.evidenceReceivedAt),comparisonRun);
+            const event=latest.conflicts.length?latest:direct,at=Date.parse(record.evidenceReceivedAt);
+            const index=comparison.observe(event,incoming.eventIndex,at,comparisonRun);
+            cycles.observe(event,index,at);
           }
-          cycles.observe(latest,latestSpot,Date.parse(record.evidenceReceivedAt));
         }
         rememberResearchMark(record);
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);

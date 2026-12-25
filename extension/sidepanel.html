@@ -176,9 +176,9 @@
           <circle id="crossDot" class="cross"/><circle id="winDot" class="win"/>
         </svg>
         <p class="mini" id="cycleCoverage"></p>
-        <p class="mini">Crossings use Robinhood BTC prices. Wins use official results. Each verified result replaces one simulated sample until 100.</p>
+        <p class="mini">Crossings use the event chart. A win means the side held at the last reading in the final second. Equality counts as YES. Official settlements can differ.</p>
         <details><summary>All checkpoints and sample sizes</summary>
-          <p class="mini">Counts show real + simulated results.</p>
+          <p class="mini">Each observed result replaces one estimate until 100. Missing closes are excluded.</p>
           <table><thead><tr><th>Time left</th><th>Crosses</th><th>Wins</th></tr></thead><tbody id="cycleRows"></tbody></table>
         </details>
       </div>
