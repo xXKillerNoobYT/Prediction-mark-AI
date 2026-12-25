@@ -64,7 +64,7 @@ test('split market pairs four independent public prices in Edge without granting
       assert.equal(verified,false);
       return result.observation;
     };
-    await check();
+    const inactive=await check();
     publicBook.records.find(row=>row.type==='quote').value.state='active';
     const o=await check(),at=o.observedAt;
     const binding={roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint:Records.contractFingerprint(o)};
@@ -77,6 +77,16 @@ test('split market pairs four independent public prices in Edge without granting
       strength:7,probabilityYes:.64,roundKey:o.roundKey,contractFingerprint:binding.contractFingerprint,
       inputAsOf:at,inputObservation:{...observation,spotContext:spot},expiresAt:new Date(now+30000).toISOString()};
     const args={forecast,observation,spot,running:true,threshold:7};
+    const publicOnly=Records.sanitizeObservation({...inactive,acquisition:observation.acquisition});
+    const review={...args,observation:publicOnly,forecast:{...forecast,inputObservation:{...publicOnly,spotContext:spot}}};
+    for(const side of ['YES','NO']){
+      const [card]=Proposals.ratings(review,now).sides[side];
+      assert.ok(Number.isInteger(card.strength),side+' inactive advisory');
+      assert.equal(card.quoteStateVerified,false);assert.equal(card.eligible,false);
+      assert.equal(card.syncEligible,false);assert.equal(card.limits,null);
+      assert.equal(Proposals.ratings(review,now+5000).sides[side][0].strength,null);
+      assert.equal(Proposals.ratings({...review,running:false},now).sides[side][0].strength,null);
+    }
     const ratings=Proposals.ratings(args,now),expired=Proposals.ratings(args,now+5000);
     for(const side of ['YES','NO']){
       const [card]=ratings.sides[side];

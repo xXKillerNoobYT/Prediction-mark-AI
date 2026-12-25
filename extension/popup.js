@@ -813,6 +813,7 @@ if (globalThis.chrome?.storage) {
       const advisory=workflowMode()==='auto'&&p?.action==='BUY'&&p.strength!=null;
       renderStrengthGauge(prefix,recent?.score??p?.strength,historical?'Historical entry EV. Forecast expired':recent?'Advisory only. Last rated entry EV; refreshing':advisory?'Advisory entry EV':p?.ratingLabel,historical);
       setText(prefix+'ActionName',historical?'Historical · forecast expired · quote '+ageLabel(recent.quoteAt):recent?'Last rated · refreshing entry EV (advisory only) · quote '+ageLabel(recent.quoteAt):p?.strength==null?waitingFirst?'Waiting for first forecast':'Current action estimate unavailable'
+        :p.inactiveAdvisory?'Advisory EV · inactive quote'
         :advisory?'Advisory entry EV'
         :`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
       if(model)for(const [field,value]of Object.entries({Minimum:p?.limits?.minimumCents,Recommended:p?.limits?.recommendedCents,Maximum:p?.limits?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');

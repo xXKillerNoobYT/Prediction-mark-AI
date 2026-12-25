@@ -114,13 +114,23 @@
   function ratings(args,now=Date.now()){
     const model=A.buildScenarios({...args,position:{state:'unknown'}},now);
     const quotes=P.quoteStatuses(args.observation,now,5000),sides={};
+    // A matched, fresh public book can value a hypothetical entry even when
+    // the exchange labels its quotes inactive. Never supply order limits here.
+    const pairs=args.observation?.pairs;
+    const inactiveBook=Array.isArray(pairs)&&pairs.length===2&&['YES','NO'].every(side=>{
+      const pair=pairs.find(p=>p.side===side);
+      return pair?.quoteEvidence?.kind==='companion-public-book'&&pair.quoteEvidence.quoteState==='inactive'
+        &&Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)
+        &&quotes[side]?.bidStatus==='fresh'&&quotes[side]?.askStatus==='fresh';
+    });
     for(const side of ['YES','NO']){
       const value=model.sides[side].find(option=>option.action==='BUY');
-      const ready=value?.publicInputsReady===true&&value.quoteStateVerified&&value.quoteKind==='observed'
+      const ready=value?.publicInputsReady===true&&(value.quoteStateVerified||inactiveBook)&&value.quoteKind==='observed'
         &&quotes[side]?.askStatus==='fresh'&&!args.forecast?.researchOnly;
       sides[side]=[{side,action:'BUY',threshold:args.threshold,eligible:false,syncEligible:false,
         reasons:['own_submission_unresolved'],ratingLabel:'Advisory entry EV',publicInputsReady:ready,
-        strength:ready?value.strength:null,limits:ready?value.limits:null,quantity:value?.quantity,
+        strength:ready?value.strength:null,limits:ready&&!inactiveBook?value.limits:null,quantity:value?.quantity,
+        ...(inactiveBook?{quoteStateVerified:false,inactiveAdvisory:true}:{}),
         valuationLimitCents:ready?value.valuationLimitCents:null,askCents:ready?value.askCents:null,quoteKind:value?.quoteKind,quoteObservedAt:ready?value.currentQuoteObservedAt:null,
         expiresAt:value?.expiresAt,entryTradingNetCents:ready?value.entryTradingNetCents:null,exitFeeReserveCents:value?.exitFeeReserveCents}];
     }
