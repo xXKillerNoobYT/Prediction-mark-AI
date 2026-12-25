@@ -118,6 +118,7 @@ function chartFixture(message,mutate=()=>{}){
   const instrumentId='22222222-2222-4222-8222-222222222222',eventId='11111111-1111-4111-8111-111111111111';
   const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl);
   const evidence={kind:'companion-public-book',sourceUrl,roundKey,instrumentId,eventId,symbol:'BTC15M-26NOV141845-45',
+    quoteState:'active',eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',
     sourceUpdatedAt:iso(-1000),receivedAt:iso(-500),validatedAt:iso(0),identityVerifiedAt:iso(0),metadataReceivedAt:iso(-500)};
   const result={...capture('event'),generation:message.generation,cycleId:message.cycleId,
     eventIndex:{status:'observed',usd:64123.45,irrelevant:'strip me'},
@@ -205,9 +206,11 @@ test('chart-only rejects stale, malformed and superseded event replies',async()=
   const cases={
     stale:(f,r)=>{r.observation.sourceHealth.lastSourceUpdateAt=iso(-5000);},
     partial:(f,r)=>{r.observation.pairs.pop();},
+    noVenueProof:(f,r)=>{delete r.observation.pairs[0].quoteEvidence.quoteState;},
     conflict:(f,r)=>{r.observation.conflicts=['Conflicting quotes for one side'];},
     missingIndex:(f,r)=>{r.eventIndex={status:'missing'};},
     fakeIndex:(f,r)=>{r.eventIndex.usd='64123.45';},
+    tooPrecise:(f,r)=>{r.eventIndex.usd=64123.456;},
     outdatedCycle:(f,r)=>{r.cycleId=0;},
     stopped:f=>{f.state.enabled=false;},
     commandChanged:f=>{f.state.collectorCommandId++;},

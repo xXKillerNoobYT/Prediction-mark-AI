@@ -2439,10 +2439,15 @@ async function collectPairedTask(request,epoch){
     async function sendChartEvent(result,expectedUrl,navigationVersion){
       const socket=observerSocket,index=result.eventIndex;
       if(chartSent||socket?.readyState!==1||!Number.isSafeInteger(state.collectorCommandId)||state.collectorCommandId<1
-        ||index?.status!=='observed'||!Number.isFinite(index.usd)||index.usd<=0||index.usd>=1e9)return;
+        ||index?.status!=='observed'||!Number.isFinite(index.usd)||index.usd<=0||index.usd>=1e9
+        ||Math.round(index.usd*100)/100!==index.usd)return;
       const {sourceUrl,title,window,terms,threshold,roundKey,exchangeContractId,observedAt,sourceHealth,pairs,conflicts}=
         PublicRecords.sanitizeObservation(result.observation);
-      if(!exchangeContractId||pairs?.length!==2||!pairs.every(pair=>pair.quoteEvidence?.instrumentId===exchangeContractId))return;
+      if(observedAt!==result.readAt||!exchangeContractId||pairs?.length!==2||!pairs.every(pair=>
+        pair.provenance==='companion-public-book'&&pair.quoteEvidence?.instrumentId===exchangeContractId
+        &&pair.quoteEvidence.eventId===pairs[0].quoteEvidence?.eventId
+        &&pair.quoteEvidence.eventState==='ARSENAL_EVENT_STATE_ACTIVE'
+        &&pair.quoteEvidence.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE'))return;
       const observation={sourceUrl,title,window,terms,threshold,roundKey,exchangeContractId,observedAt,sourceHealth,conflicts,
         pairs:pairs.map(({quoteEvidence:{nativeTicketQuote,...quoteEvidence},...pair})=>({...pair,quoteEvidence}))};
       const [latest,tab]=await Promise.all([
