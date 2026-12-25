@@ -176,7 +176,7 @@ function captureVerifiedBook(observation,feed,at){
 
 // The range and the market heading are separated by a changing countdown.
 // Validate the public summary independently of all direction buttons and prices.
-function splitSummaryConflict(nodes,heading,title,terms){
+function splitSummaryConflict(nodes,heading,title,terms,book){
   const publicNode=node=>!node.closest('form, [hidden], [inert], [aria-hidden="true"]');
   const visibleText=nodes.filter(node=>!node.children.length&&text(node)&&publicNode(node));
   const labels=visibleText.map(text);
@@ -202,7 +202,32 @@ function splitSummaryConflict(nodes,heading,title,terms){
   if(!targets.length)return 'target_missing';
   if(targets.some(match=>Market.normalizeThreshold(match[1])!==terms.threshold))return 'target_mismatch';
   if(sources.some(match=>match[1]!=='BRTI'))return 'source_mismatch';
-  if(cards.length!==1)return cards.length?'card_multiple':'card_missing';
+  if(!cards.length)return 'card_missing';
+  if(cards.length>1){
+    // Two renderings can describe one instrument. Only defer to readNetwork
+    // when the entire event has one contract and the public selector agrees.
+    const event=book?.status==='fresh'&&Array.isArray(book.records)&&book.records.find(r=>r?.type==='event')?.value;
+    const contract=event?.eventContracts?.length===1&&event.eventContracts[0];
+    if(!contract||cards.length!==2||cards.some(c=>c[0]!==contract.displayShortName||c[2]!=='above'
+      ||Market.normalizeThreshold(c[1])!==terms.threshold))return 'card_multiple';
+    const leaves=visibleText.filter(node=>text(node)===contract.displayShortName);
+    const main=heading.closest('main'),tabs=leaves.map(node=>node.closest('[role="tab"]'));
+    if(!main||leaves.length!==2||tabs.some(tab=>!tab||tab.closest('main')!==main
+      ||!(heading.compareDocumentPosition(tab)&Node.DOCUMENT_POSITION_FOLLOWING)
+      ||tab.parentElement!==tabs[0].parentElement||text(tab)!==text(tabs[0])
+      ||tab.closest('a, form, [role="tooltip"], [role="dialog"]')))return 'card_multiple';
+    for(const leaf of leaves){
+      for(let node=leaf;node&&node!==main;node=node.parentElement){
+        if(node.checkVisibility&&!node.checkVisibility({visibilityProperty:true,opacityProperty:true}))return 'card_multiple';
+        if(node.hasAttribute('aria-labelledby')||node.hasAttribute('aria-label')
+          &&![contract.displayShortName,text(node)].includes(node.getAttribute('aria-label')))return 'card_multiple';
+        for(const key of ['data-contract-id','data-event-contract-id','data-instrument-id','data-event-id']){
+          if(node.hasAttribute(key)&&node.getAttribute(key)!==(key==='data-event-id'?event.id:contract.id))return 'card_multiple';
+        }
+      }
+    }
+    return 'book_required';
+  }
   if(cards[0][2]!=='above')return 'card_condition';
   return Market.normalizeThreshold(cards[0][1])===terms.threshold?null:'card_target';
 }
@@ -385,9 +410,11 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
   const window = dateConflict ? null : aboutTerms?.window || dateWindow || null;
   const terms = dateConflict ? null : aboutTerms;
   if(alternate&&!terms)return guard('about_unverified','dom_binding_missing',dateConflict?'date_conflict':null);
+  let repeatedCard=false;
   if(split){
-    const failure=splitSummaryConflict(nodes,splitTitles[0],title,terms);
-    if(failure)return conflict(failure);
+    const failure=splitSummaryConflict(nodes,splitTitles[0],title,terms,probe?null:network?.publicBook);
+    repeatedCard=failure==='book_required';
+    if(failure&&!repeatedCard)return conflict(failure);
     if(!uuid&&eventKey!==closingSlug(window))return conflict('slug_mismatch');
     diagnostics.titleCheck='split_heading';
   }
@@ -401,7 +428,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
   if(split&&probe)return {window,identityObservation,usableQuote:false,diagnostics};
   const buttons = exact('button, a', 'View current event')
     .filter(element => element.tagName === 'BUTTON' || Market.publicEventUrl(element.href));
-  if ((!alternate||split) && window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
+  if (!repeatedCard && (!alternate||split) && window && Date.now() >= Date.parse(window.end) && buttons.length === 1) {
     return {window,identityObservation,usableQuote:false,currentControl:buttons[0],diagnostics:{...diagnostics,phase:'closed_window',
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
       pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};

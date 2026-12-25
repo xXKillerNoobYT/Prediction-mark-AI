@@ -149,10 +149,44 @@ test('split market pairs four independent public prices in Edge without granting
       const card=document.querySelector('main [role="tab"]');
       card.after(card.cloneNode(true));
     });
-    const duplicate=await read();
-    assert.equal(duplicate.diagnostics.titleCheck,'heading_conflict');
-    assert.equal(duplicate.diagnostics.headingReason,'card_multiple');
-    assert.equal(duplicate.observation,undefined);
+    const cold=await page.evaluate(()=>inspect(null,false,null,true));
+    assert.equal(cold.diagnostics.headingReason,'card_multiple');
+    assert.equal(cold.identityObservation,undefined);
+    const duplicate=await check();
+    assert.equal(duplicate.exchangeContractId,id);
+    for(const change of ['extra','missing','inactive','stale','wrong']){
+      const payload=structuredClone(publicBook);
+      const event=payload.records.find(r=>r.type==='event').value;
+      const quote=payload.records.find(r=>r.type==='quote').value;
+      if(change==='extra')event.eventContracts.push({...event.eventContracts[0],id:eventId,displayShortName:'$50,000.00 or above',floorStrikeValue:'50000.00'});
+      if(change==='missing')quote.book.NO.ask=null;
+      if(change==='inactive')event.state='ARSENAL_EVENT_STATE_INACTIVE';
+      if(change==='stale')quote.updatedAt=new Date(now-5000).toISOString();
+      if(change==='wrong')quote.instrumentId=eventId;
+      const failed=await page.evaluate(book=>inspect(null,false,{publicBook:book}),payload);
+      assert.equal(failed.observation,undefined,change);
+      assert.equal(failed.diagnostics.phase,'title_guard',change);
+    }
+    for(const change of ['target','direction','instrument','label','region','third']){
+      await page.evaluate(({change,eventId})=>{
+        const [first,second]=document.querySelectorAll('main [role="tab"]');
+        const row=first.cloneNode(true);
+        second.replaceWith(row);
+        if(change==='target')row.firstElementChild.textContent='$49,032.56 or above';
+        if(change==='direction')row.firstElementChild.textContent='$49,032.55 or below';
+        if(change==='instrument')row.dataset.instrumentId=eventId;
+        if(change==='label')row.setAttribute('aria-label','$49,032.55 or below');
+        if(change==='region')document.querySelector('main').append(row);
+        if(change==='third')row.after(row.cloneNode(true));
+      },{change,eventId});
+      const failed=await read();
+      assert.equal(failed.diagnostics.headingReason,'card_multiple',change);
+      assert.equal(failed.observation,undefined);
+      await page.evaluate(()=>{
+        const [first,...rest]=document.querySelectorAll('main [role="tab"]');
+        rest.forEach(row=>row.remove());first.after(first.cloneNode(true));
+      });
+    }
     await page.evaluate(()=>document.querySelector('main [role="tab"]').remove());
     await check();
     assert.equal((await read()).diagnostics.headingReason,undefined);
