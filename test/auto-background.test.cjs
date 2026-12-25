@@ -752,12 +752,20 @@ test('holding through official settlement waits without stopping and enters the 
   assert.equal(r.writes.filter(write=>write.body.action==='start').length,1);assert.equal(r.writes.some(write=>write.body.action==='stop'),false);
 });
 
+// This legacy verified-private-context fixture uses uncapped probabilities.
+// A 40c review plus 2c fee and 2c reserve needs 94% for the EV 10 boundary.
+// Capped app-owned entries at a threshold of 10 are covered in the soak test.
+function recoveryForecast(r,atThreshold){
+  Object.assign(r.proposal,atThreshold
+    ?{strength:10,probability:.94,scenarioEdgeCents:52,entryTradingNetCents:50,entryPlanningNetCents:48}
+    :{strength:8,probability:.8,scenarioEdgeCents:38,entryTradingNetCents:36,entryPlanningNetCents:34});
+}
 async function interruptedSuccessor(){
   const r=autoThree({settlement:true});
-  r.limits.minRating=10;r.proposal.strength=10;
+  r.limits.minRating=10;recoveryForecast(r,true);
   assert.equal((await r.invoke(runOptions(r))).state,'running');
   await r.tick();assert.equal(r.account.position.state,'held');
-  r.nextCycle();r.proposal.strength=8;r.provider.lastForecast=null;
+  r.nextCycle();recoveryForecast(r,false);r.provider.lastForecast=null;
   const o=r.state.observation;o.terms={...o.terms,window:{...o.window}};o.roundKey=Market.roundKey(o.window,o.terms.threshold,o.sourceUrl);
   Object.assign(r.account.binding,{roundKey:o.roundKey,contractFingerprint:Public.contractFingerprint(o)});
   r.state.observationBinding.roundKey=o.roundKey;Object.assign(r.proposal,r.account.binding);
@@ -782,13 +790,13 @@ async function interruptedSuccessor(){
 test('Auto recovery waits through lagging collector flags after a purchase and uses only the fresh successor evaluation',async()=>{
   for(const lag of [{jevRunning:false},{safetyState:'paused'},{safetyState:'syncing'}]){
     const r=await interruptedSuccessor();
-    Object.assign(r.state,lag);r.proposal.strength=10;
+    Object.assign(r.state,lag);recoveryForecast(r,true);
     await r.tick();
     const wait=await r.invoke({type:'WORKFLOW_STATUS'});
     assert.equal(wait.reason,'source_recovery_wait');assert.equal(wait.recoveryPending,true);
     assert.equal(wait.automatic.state,'paused');assert.equal(wait.automatic.entryEvaluation,undefined);
     assert.equal(wait.remainingCycles,2);assert.equal(wait.deadline,'2026-11-16T01:45:00.000Z');
-    Object.assign(r.state,{jevRunning:true,safetyState:'healthy'});r.proposal.strength=8;
+    Object.assign(r.state,{jevRunning:true,safetyState:'healthy'});recoveryForecast(r,false);
     await r.tick();
     const resumed=await r.invoke({type:'WORKFLOW_STATUS'});
     assert.equal(resumed.state,'running');assert.equal(resumed.recoveryPending,false);
@@ -815,7 +823,7 @@ test('Auto recovery with lagging collector flags still fails closed on changed a
     assert.equal(r.status().recoveryPending,false,fault);
     await r.invoke({type:'WORKFLOW_STATUS'});await r.invoke({type:'WORKFLOW_STATUS'});
     assert.equal(r.status().state,'disarmed',fault);
-    r.state.jevRunning=true;r.proposal.strength=10;await r.tick();
+    r.state.jevRunning=true;recoveryForecast(r,true);await r.tick();
     assert.equal(r.events.filter(e=>e.event==='COMMIT').length,1,fault);
     assert.equal(r.writes.filter(w=>w.body.action==='start').length,1,fault);
   }
@@ -825,7 +833,7 @@ test('Auto rechecks observer and ticket after lagging collector flags clear',asy
   for(const fault of ['observer','document']){
     const r=await interruptedSuccessor();
     r.state.safetyState='syncing';await r.tick();assert.equal(r.status().recoveryPending,true);
-    r.state.safetyState='healthy';r.proposal.strength=10;
+    r.state.safetyState='healthy';recoveryForecast(r,true);
     if(fault==='observer')r.provider.safety.observerInstanceId='replacement';
     else r.account.binding.documentId='replacement';
     await r.tick();
@@ -838,14 +846,14 @@ test('lagging collector flags keep the original ticket through stale quotes and 
   for(const unavailable of ['quotes','forecast'])for(const replaced of ['during','after','never']){
     const r=await interruptedSuccessor();
     r.state.safetyState='syncing';await r.tick();assert.equal(r.status().recoveryPending,true);
-    r.state.safetyState='healthy';r.proposal.strength=10;
+    r.state.safetyState='healthy';recoveryForecast(r,true);
     if(replaced==='during')r.account.binding.documentId='replacement';
     if(unavailable==='quotes')r.stale();else r.provider.lastForecast=null;
     await r.tick();
     const wait=await r.invoke({type:'WORKFLOW_STATUS'});
     if(replaced==='after')r.account.binding.documentId='replacement';
     r.fresh();r.provider.lastForecast={};
-    if(replaced==='never')r.proposal.strength=8;
+    if(replaced==='never')recoveryForecast(r,false);
     await r.tick();
     const final=await r.invoke({type:'WORKFLOW_STATUS'});
     assert.deepEqual(r.events.filter(e=>['PREPARE','COMMIT'].includes(e.event)).map(e=>e.event),['PREPARE','COMMIT']);
