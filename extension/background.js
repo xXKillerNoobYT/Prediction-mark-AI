@@ -2335,7 +2335,7 @@ function connectObserver(){
 }
 // Change the build label with each reviewed local package. A verified marker
 // must name this exact worker as its predecessor. An ordinary wake has no grant.
-const observerWorkerBuild='pmai-20261225-1';
+const observerWorkerBuild='pmai-20261225-2';
 let updateChecking=false;
 function cycleLabel(o,at){
   const start=Date.parse(o?.window?.start),end=Date.parse(o?.window?.end);
