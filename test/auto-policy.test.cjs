@@ -47,6 +47,18 @@ test('EV35 entry floors use exact fee-adjusted percentages on either side at the
   }
   for(const invalid of [1,0,-1,11,9.5,'10',null])assert.equal(A.entryEdgeFloor(invalid),null);
 });
+test('EV35 whole-order fees and per-contract reserves stay exact at the reviewed threshold',()=>{
+  for(const probabilityRatio of [undefined,{numerator:'1',denominator:'2'}]){
+    const trade={action:'BUY',probability:.5,probabilityRatio,quantity:3,
+      priceCents:5+A.entryEdgeFloor(10),reserveCents:4.11};
+    for(const [feesCents,expected] of [[17.66,.01],[17.67,0],[17.68,-.01]]){
+      assert.equal(A.marginalValue({...trade,feesCents}),expected);
+    }
+    assert.ok(A.marginalValue({...trade,quantity:1,priceCents:11+35,
+      feesCents:2.0000000000000004,reserveCents:2})<0);
+    assert.equal(A.marginalValue({...trade,feesCents:1,reserveCents:Number.MAX_VALUE}),null);
+  }
+});
 test('Auto run limits accept an optional positive safe integer loss cap',()=>{
   const limits={maxSpendCents:300,maxContracts:1,maxOrders:1,minRating:7,roundLimit:3,runningCostCentsPerOrder:2};
   assert.equal(A.validLimits(limits),true);

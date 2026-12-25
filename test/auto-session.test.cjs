@@ -1220,3 +1220,27 @@ test('LOSS rejects stale or foreign accounting and never retries a blocked COMMI
     if(scenario==='Stop')assert.equal(result.state,'disarmed');
   }
 });
+
+for(const side of ['YES','NO']){
+  test('EV35 Auto checks fractional Review costs exactly for '+side,async()=>{
+    const cases=[
+      {quantity:3,ask:5,fees:17.66,reserve:4.11,proposedNet:116.67,commits:1},
+      {quantity:3,ask:5,fees:17.67,reserve:4.11,proposedNet:116.67,commits:1},
+      {quantity:3,ask:5,fees:17.68,reserve:4.11,proposedNet:116.67,commits:0},
+      {quantity:275,ask:8,fees:693,reserve:4.48,proposedNet:9768,commits:1},
+      {quantity:1,ask:10,fees:3,reserve:2.0000000000000004,proposedNet:36,commits:0}
+    ];
+    for(const spec of cases){
+      const f=managedFixture();
+      Object.assign(f.proposal,{side,quantity:spec.quantity,probability:.5,strength:10,
+        limits:{recommendedCents:spec.ask},entryTradingNetCents:spec.proposedNet});
+      f.context.settlementFeeCents=spec.reserve;
+      f.fees(spec.fees);
+      await f.engine.arm({...LIMITS,minRating:10,maxContracts:300,maxSpendCents:10000});
+      const status=await f.engine.tick();
+      assert.equal(f.prepares().length,1,status.reason);
+      assert.equal(f.commits().length,spec.commits,JSON.stringify(spec));
+      if(!spec.commits)assert.equal(status.reason,'strength_below_entry_threshold');
+    }
+  });
+}

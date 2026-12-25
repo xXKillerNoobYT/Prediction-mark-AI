@@ -318,10 +318,10 @@
     const p=proposalRatio(probability,probabilityRatio);
     if(!p)return null;
     const exact=probabilityRatio!==undefined;
-    const initialFees=exact?feesCents:feesCents+reserveCents*quantity;
-    if(!Number.isFinite(initialFees))return null;
-    const limit=E.probabilityRatio(priceCents), fee=E.probabilityRatio(initialFees);
-    if(exact&&reserveCents){
+    // The reviewed fee is per order and the reserve is per contract. Combine
+    // them as decimal ratios so rounding cannot change a threshold decision.
+    const limit=E.probabilityRatio(priceCents), fee=E.probabilityRatio(feesCents);
+    if(reserveCents){
       const reserve=E.probabilityRatio(reserveCents);
       fee.numerator=fee.numerator*reserve.denominator+reserve.numerator*fee.denominator*BigInt(quantity);
       fee.denominator*=reserve.denominator;
@@ -329,7 +329,8 @@
     const denominator=p.denominator*limit.denominator*fee.denominator;
     const gross=BigInt(quantity)*(100n*p.numerator*limit.denominator-limit.numerator*p.denominator)*fee.denominator;
     const numerator=(action==='CLOSE'?-gross:gross)-fee.numerator*p.denominator*limit.denominator;
-    return exact?ratioNumber(numerator,denominator):decimal(numerator,denominator);
+    const value=exact?ratioNumber(numerator,denominator):decimal(numerator,denominator);
+    return Number.isFinite(value)?value:null;
   }
   function allInValue(input){const trading=marginalValue(input),running=input?.runningCostCents;
     return trading!==null&&Number.isFinite(running)&&running>=0?trading-running:null;
