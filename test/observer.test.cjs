@@ -30,6 +30,14 @@ test('B2 context verification boundary preserves v1 and rejects partial or priva
     context:Object.fromEntries(Object.keys(good.context).map(k=>[k,k==='verification'?Object.fromEntries(Object.keys(good.context.verification).map(k=>[k,false])):false])),
     ticket:{state:'unverified',reason:'contracts_or_limit_price_label'}};
   assert.deepEqual(P.sanitizeManualUiDiagnostic(max),max);assert.ok(Buffer.byteLength(JSON.stringify({manualUiDiagnostic:max}))<=1024);
+  const extended={...max,startup:{state:'unavailable',code:'LAUNCH_RECONCILIATION_REQUIRED',checkedAt:Number.MAX_SAFE_INTEGER},
+    lastBuy:{side:'YES',stage:'prepare',reason:'forecast_unavailable_or_changed'},
+    ticket:{state:'unverified',reason:'current_market_not_verified',identityReason:'split_direction_only'}};
+  assert.deepEqual(P.sanitizeManualUiDiagnostic(extended),extended);
+  assert.ok(Buffer.byteLength(JSON.stringify({manualUiDiagnostic:extended}))<=1024);
+  for(const invalid of [{code:'raw data'},{state:'raw data'},{checkedAt:-1},{checkedAt:1.1},{extra:'PRIVATE'}])
+    assert.throws(()=>P.sanitizeManualUiDiagnostic({...extended,startup:{...extended.startup,...invalid}}));
+  assert.throws(()=>P.sanitizeManualUiDiagnostic({...extended,capturedAt:1}));
 });
 
 test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves finite facts only',()=>{

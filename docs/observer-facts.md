@@ -60,6 +60,8 @@ For a future verified local update, change the embedded worker build label. Only
 
 Check `cadence.lastGapMs` and `cadence.lastDueWait` on provider status. The wait describes the last overdue check and may outlast a recovery. Verify with the cadence tests in `test/provider-session.test.cjs`. Duplicate card text is eligible for observation only within the same selector, with matching labels and one independently verified instrument. Check `test/dec24-market-native.test.cjs` before changing this rule.
 
+For a lost worker connection, compare `observerConnection.lastReceipt.at`, `lastDisconnectReason` and `lastDisconnectedAt` with `logWatch`. A visible panel can continue updating while the capture socket is down. Check the recent panel view in `manualUiDiagnostics.views` for optional `startup.state`, `startup.code` and `startup.checkedAt` (UTC milliseconds or null). A missing or stale check leaves current readiness unknown. These fields confer no authority. Test the allowlist and 1,024-byte limit in `test/observer.test.cjs`. For a Google analytics CSP warning at the fetch wrapper, compare the actual failed destination with the quote source and verify an unrelated rejected fetch stays rejected in `test/public-quote-feed.test.cjs`. Keep the page policy intact.
+
 The simulated Activity intervals use a fixed reference threshold of 7, one modeled contract, the first modeled fill per market and the observed close. Only show modeled net with known costs. Keep broker payouts separate. See `test/btc-cycles.test.cjs` and `test/activity-ui.test.cjs`.
 
 ## Cycle identity and history

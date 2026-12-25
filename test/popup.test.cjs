@@ -113,6 +113,11 @@ async function harness(options = {}) {
             if(epoch===entryEpoch)entryPending=false;return entryView(epoch,structuredClone(options.entryStatus),epoch===entryEpoch);
           });entryQueue=task;return task;
         }
+        if(message.type==='WORKFLOW_RECHECK_BUY'){
+          const response=await options.onRecheck(message);
+          workflowStatus=response.workflow;
+          return response;
+        }
         if(message.type==='WORKFLOW_STATUS'){
           if(options.failedWorkflowStatus)throw Error('fixture workflow unavailable');
           return {...workflowStatus,automatic:automaticStatus};
@@ -658,6 +663,53 @@ async function compactMirror(side='YES'){
 }
 
 const displayedPrices=(view,side)=>['Minimum','Recommended','Maximum'].map(field=>view.elements.get(side+field).textContent);
+
+for(const panel of [true,false])test('Manual recheck sends one explicit request for this market with no Buy or new Start '+panel,async()=>{
+  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const current=fixture.state.observation,deadline=new Date(Date.parse(current.window.start)+3*900000).toISOString();
+  const ratingsBinding={ratingsIncidentId:'prior',observerGeneration:'fixture'};
+  fixture.state.companionStartup={state:'ready_preserved',code:'COMPANION_READY',checkedAt:new Date(fixture.now).toISOString(),
+    instanceId:'unpublished'};
+  const workflowStatus={mode:'manual',state:'running',purpose:'ratings_only',ratingsBinding,cycleLimit:3,remainingCycles:3,
+    deadline,stopPending:false,recoveryPending:false,manualEntryCheckId:'test-once'};
+  const providerStatus={...fixture.providerStatus,purpose:'ratings_only',analysisSession:{phase:'active',limit:3,deadline},
+    safety:{state:'paused',ready:false,ratingsOnlyReady:true,ratingsOnlyMarket:{roundKey:current.roundKey,...current.window,boundary:false},
+      incidentId:'prior',observerGeneration:'fixture'}};
+  snapshot.ticket={verified:false,reason:'current_market_not_verified',identityReason:'split_units'};
+  snapshot.binding={};
+  const messages=[];
+  const f=await harness({...fixture,panel,proposals:true,providerStatus,workflowStatus,executionBook:book,privateSnapshot:snapshot,
+    automaticStatus:{state:'disarmed',recoveryPending:false},diagnostics:true,
+    onRecheck:message=>{
+      messages.push(structuredClone(message));
+      return messages.length===1?{workflow:{...workflowStatus,automatic:{state:'disarmed'},manualEntryCheckId:'second'},reason:'ticket_unverified'}
+        :{workflow:{...workflowStatus,manualEntryCheckId:undefined,purpose:undefined,state:'paused',recoveryPending:true},reason:null};
+    }});
+  for(let i=0;i<3;i++){f.render();await f.flush();}
+  if(!panel){await f.click('checkTicket');await f.flush();f.render();await f.flush();}
+  const button=f.elements.get('workflowRecheckBuy');
+  assert.equal(button.hidden,false);assert.equal(button.disabled,false);
+  assert.match(f.elements.get('workflowHelp').textContent,/Contracts/);
+  assert.equal(messages.length,0);
+  const report=f.diagnosticRequests.at(-1).manualUiDiagnostic;
+  assert.equal(report.context.nativeBindingPresent,false);
+  assert.equal(report.ticket.identityReason,'split_units');
+  assert.deepEqual({...report.startup},{state:'ready_preserved',code:'COMPANION_READY',checkedAt:fixture.now});
+  assert.ok(Buffer.byteLength(JSON.stringify({manualUiDiagnostic:report}))<=1024);
+  assert.match(f.elements.get('yesActionReason').textContent,/Contracts/);
+  assert.equal(JSON.stringify(report).includes('test-once'),false);
+  assert.throws(()=>PublicRecords.sanitizeManualUiDiagnostic({...report,ticket:{...report.ticket,identityReason:'unexpected private text'}}));
+  await Promise.all([f.click('workflowRecheckBuy'),f.click('workflowRecheckBuy')]);await f.flush();
+  assert.deepEqual(messages,[{type:'WORKFLOW_RECHECK_BUY',checkId:'test-once',roundKey:current.roundKey}]);
+  assert.match(f.elements.get('workflowControlResult').textContent,/Contracts/);
+  await f.click('workflowRecheckBuy');await f.flush();
+  assert.equal(messages[1].checkId,'second');
+  assert.match(f.elements.get('workflowControlResult').textContent,/fresh forecast/);
+  assert.equal(button.hidden,true);
+  for(const side of ['yes','no'])assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+  assert.equal(f.panelMessages.some(m=>['WORKFLOW_START','WORKFLOW_STOP','AUTO_ARM'].includes(m.type)
+    ||['PREPARE','COMMIT','ARM'].includes(m.event)),false);
+});
 
 test('Manual EV cards show direct inactive prices on both sides without authorizing Buy',async()=>{
   const fixture=candidateFixture('NO',{bid:61,ask:63}),o=bindCandidateBook(fixture);
@@ -3081,13 +3133,28 @@ test('closing BRTI target shows both actual quotes, ages them and clears the exp
     eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'};
   o.pairs=['YES','NO'].map((side,i)=>({...o.pairs[0],side,bid:i?54:42,ask:i?55:43,
     observedAt:at,provenance:'companion-public-book',quoteEvidence:{...evidence}}));
-  const f=await harness({now,panel:true,state:{enabled:true,observation:o,spot:spotObservation(at)}});
+  const fixture={now,state:{enabled:true,observation:o,spot:spotObservation(at)}};
+  const native=privateFixture(fixture);
+  native.binding.side='NO';
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:native,
+    observerConnection:{connected:false,lastDisconnectReason:'capture_ack_timeout'}});
+  for(let i=0;i<2;i++){f.render();await f.flush();}
+  const direction=f.elements.get('buyDirection');
+  assert.equal(direction.hidden,false);
+  assert.match(direction.textContent,/YES = Up · NO = Down · Selected on Robinhood — Down/);
+  assert.match(f.elements.get('companionState').textContent,/Capture timed out/);
+  native.binding.roundKey='previous-window';
+  f.render();await f.flush();f.render();
+  assert.match(direction.textContent,/Up preview by default/);
+  assert.equal(f.panelMessages.some(message=>message.event==='PREPARE'||message.event==='COMMIT'),false);
   const cells=()=>['yesBid','yesAsk','noBid','noAsk'].map(id=>f.elements.get(id).textContent);
   assert.deepEqual(cells(),['42¢','43¢','54¢','55¢']);
   for(const side of ['yes','no'])assert.match(f.elements.get(side+'QuoteStatus').textContent,/Quote capture fresh/);
   f.setNow(now+5000);f.render();await f.flush();
   for(const side of ['yes','no'])assert.match(f.elements.get(side+'QuoteStatus').textContent,/Quote capture stale/);
   f.setNow(Date.parse(o.window.end));f.render();await f.flush();
+  assert.equal(direction.hidden,true);
+  assert.equal(direction.textContent,'');
   assert.deepEqual(cells(),['—','—','—','—']);
 });
 

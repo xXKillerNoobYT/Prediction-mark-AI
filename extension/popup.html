@@ -11,6 +11,8 @@
     <p id="workflowStatus" role="status">Run status unverified</p>
     <p id="workflowHelp" class="detail-copy">Manual waits for your card choice, then fills and submits that limit order.</p>
     <div class="actions"><button id="workflowStart" class="primary" disabled>Start Manual</button><button id="workflowStop">Stop</button></div>
+    <button id="workflowRecheckBuy" aria-describedby="workflowHelp" hidden disabled>Recheck Buy</button>
+    <p class="mini" id="buyDirection" hidden></p>
     <p id="workflowControlResult" class="detail-copy" role="status">One entry and at most one early close per cycle. A partial first cycle counts. At zero, Jev and order actions stop; observations may continue.</p>
   </section>
   <section class="header-prices"><p id="headerTarget">Round target unavailable</p><div id="headerPriceComparison" data-relation="unknown"><strong id="headerSpotPrice">BTC price unavailable</strong><span id="headerRelation">Comparison unavailable</span></div><p id="headerPriceAge" class="mini">Fresh observation required.</p><p class="mini">Relation to this target, not price trend. Crypto context differs from the contract settlement average.</p></section>
