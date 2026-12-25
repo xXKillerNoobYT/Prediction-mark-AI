@@ -2,7 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
 const Feed=require('../extension/public-quote-feed.js');
-async function withSplitPage(run){
+async function withSplitPage(run,{isolated=false}={}){
   const browser=await chromium.launch({headless:true,...(process.env.PMAI_TEST_EDGE==='1'?{channel:'msedge'}:{})});
   try{
     const page=await browser.newPage({offline:true});
@@ -36,14 +36,20 @@ async function withSplitPage(run){
       <label>Limit Price Bid 93¢ · Ask 94¢<input value="94¢"></label><button>Review order</button></form>`;
     await page.route('**/*',route=>route.request().url()===url?route.fulfill({contentType:'text/html',body:html}):route.abort());
     await page.goto(url);
-    await page.evaluate(()=>{
+    function init(){
       window.interactions=0;
       for(const type of ['click','input','change','submit'])document.addEventListener(type,()=>window.interactions++,true);
       globalThis.chrome??={};
       chrome.storage={local:{get:async()=>({enabled:false})},onChanged:{addListener(){}}};
       chrome.runtime={id:'fixture',onMessage:{addListener(fn){window.receive=fn;}},sendMessage:async()=>true};
-    });
+    }
     const scripts=require('../extension/manifest.json').content_scripts.find(s=>s.js.includes('content.js')).js;
+    if(isolated){
+      // Run the actual content scripts outside the page's JS realm. The
+      // disposable offline page receives no run, book, or extension API.
+      return await run(page,publicBook,now,init,scripts);
+    }
+    await page.evaluate(init);
     for(const file of ['public-quote-feed.js',...scripts]){
       await page.addScriptTag({path:require.resolve('../extension/'+file)});
     }
@@ -227,11 +233,11 @@ test('split market ticket requires independent explicit identity on the current 
     assert.deepEqual(result.rejected.filter(([,value])=>JSON.stringify(value)!==JSON.stringify(locked)).map(([name])=>name),[]);
 }));
 
-async function splitChecks({feed,receipts}){
+async function splitChecks({feed,receipts,auto=false}){
     const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
     document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
     const names={YES:'Up',NO:'Down'};
-    async function setup(side,initial=side,explicit=false){
+    async function setup(side,initial=side,explicit=false,armed=auto){
       document.body.innerHTML=original;
       const prices=feed.records.find(r=>r.type==='quote').value.book;
       prices[side]={bid:38,ask:39};prices[side==='YES'?'NO':'YES']={bid:61,ask:62};
@@ -265,11 +271,15 @@ async function splitChecks({feed,receipts}){
         validatedAt:now,ledgerId:'fixture',revision:1,budget:{availableDeclaredCents:500},activeRun:{runId:'manual-1',mode:'manual',closedAt:null,maxContractsPerCycle:1,
           maxPriceCents:99,quantitySettingsFingerprint:OrderSizing.fingerprint()},currentRound:{roundKey:o.roundKey,contractFingerprint:fp,
           ownPosition:{state:'none'},ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0}}};
+      if(armed){
+        Object.assign(book.activeRun,{mode:'auto',runId:'auto-1'});
+        book.autoEntry={mode:'auto',runId:book.activeRun.runId,minRating:8};
+      }
       const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:side,strength:8,
         probabilityYes:side==='YES'?.6:.4,roundKey:o.roundKey,contractFingerprint:fp,inputAsOf:at,
         inputObservation:observation,expiresAt:new Date(now+4000).toISOString()};
       const proposal=Proposals.build({observation,forecast,spot,running:true,jevRunning:true,entry:{state:'none',hold:false},
-        privateContext:adapter.read(1),executionBook:book,tabId:1,collectorCommandId:1,threshold:8},now).sides[side][0];
+        privateContext:adapter.read(1),executionBook:book,tabId:1,collectorCommandId:1,threshold:armed?1:8},now).sides[side][0];
       function review(){
         const name=explicit?label:names[side];
         const values={Contract:o.title,Side:name,Action:'Buy',Contracts:'1','Limit price':'39¢',Fees:'2¢','Time in force':'Good till date',Expiration:'December 24, 2026 6:15 PM EST'};
@@ -283,11 +293,62 @@ async function splitChecks({feed,receipts}){
     const rejected=[];
     let submits=0;
     document.addEventListener('submit',event=>{event.preventDefault();submits++;},true);
+    if(auto&&!receipts){
+      for(const side of ['YES','NO']){
+        const other=side==='YES'?'NO':'YES';
+        for(const fault of ['disarmed','differentRun','unknownMode','below','invalid','stale','wrongQuote','noSelection','stop','currentOrder']){
+          const {form,controller,book,env,proposal}=await setup(side,other);
+          if(fault==='disarmed')delete book.autoEntry;
+          if(fault==='differentRun')book.autoEntry.runId='old';
+          if(fault==='unknownMode')book.autoEntry.mode='unknown';
+          if(fault==='below')book.autoEntry.minRating=9;
+          if(fault==='invalid')book.autoEntry.minRating=0;
+          if(fault==='stale')env.now+=5000;
+          if(fault==='wrongQuote')form.querySelector('#'+side).textContent=names[side]+' · 38¢';
+          if(fault==='noSelection')form.querySelector('#'+other).removeAttribute('aria-pressed');
+          if(fault==='stop')env.enabled=false;
+          if(fault==='currentOrder')book.currentRound.ownOrders.submissionPendingQuantity=1;
+          const before=window.interactions;
+          const state=await controller.prepare(proposal,1);
+          if(state.kind==='REVIEW_READY'||window.interactions!==before)rejected.push([side,fault]);
+        }
+        for(const fault of ['disarm','mode','run','rating','stop','window','price','document']){
+          const {form,controller,adapter,book,proposal,env}=await setup(side,other);
+          if((await controller.prepare(proposal,1)).kind!=='REVIEW_READY'){rejected.push([side,'prepare',fault]);continue;}
+          if(fault==='disarm')delete book.autoEntry;
+          if(fault==='mode'){book.activeRun.mode='manual';delete book.autoEntry;}
+          if(fault==='run')book.autoEntry.runId=book.activeRun.runId='new';
+          if(fault==='rating')book.autoEntry.minRating=7;
+          if(fault==='stop')env.jevRunning=false;
+          if(fault==='window')env.now=Date.parse(env.observation.window.end);
+          if(fault==='price')form.querySelectorAll('dd')[4].textContent='40¢';
+          if(fault==='document')env.collectorCommandId++;
+          if(adapter.readReview(1,'BUY').verified)rejected.push([side,'review',fault]);
+        }
+        const manual=await setup(side,side,false,false);
+        const warning={...manual.proposal,threshold:9};
+        if(warning.strength!==8||(await manual.controller.prepare(warning,1)).kind!=='REVIEW_READY')rejected.push([side,'manual warning']);
+        const {controller,form,book,proposal}=await setup(side,other);
+        const select=form.querySelector('#'+side),choose=select.onclick;
+        select.onclick=()=>{choose();delete book.autoEntry;};
+        if((await controller.prepare(proposal,1)).kind==='REVIEW_READY'||form.querySelector('input')?.value!=='0')rejected.push([side,'disarm on switch']);
+      }
+      return {rejected,submits,submitted:clicked.includes('Submit order')};
+    }
     if(receipts){
       const outcomes=[];
-      for(const side of ['YES','NO'])for(const fault of ['filled','pending','replace','conflict','stop','stale','wrongId','missing','otherTarget',
-        'generation','finalOwner','wrongContract','staleUpdate','unrelated','swappedAction','duplicateForm','oldId','finalDefault','finalSubmit']){
-        const {form,env,adapter,book,controller,proposal}=await setup(side);
+      const faults=auto?['filled','pending','delayed','missing','stop','conflict','stale','lostArm','changedRun','expiredWindow','prior']:
+        ['filled','pending','replace','conflict','stop','stale','wrongId','missing','otherTarget',
+        'generation','finalOwner','wrongContract','staleUpdate','unrelated','swappedAction','duplicateForm','oldId','finalDefault','finalSubmit'];
+      for(const side of ['YES','NO'])for(const fault of faults){
+        const other=side==='YES'?'NO':'YES',explicit=auto&&fault==='prior';
+        const {form,env,adapter,book,controller,proposal}=await setup(side,auto&&!explicit?other:side,explicit);
+        if(fault==='prior'){
+          book.historicalAccounting=true;
+          book.priorOwnedRounds=[{state:'UNKNOWN',roundKey:'previous',historical:true,reviewId:'old',sourceUrl:'https://robinhood.com/events/previous',
+            contractFingerprint:'previous-contract',reviewFingerprint:'previous-review'}];
+          book.budget.reservedCents=41;
+        }
         const prepared=await controller.prepare(proposal,1),review=prepared.review;
         if(prepared.kind!=='REVIEW_READY'){rejected.push([side,fault,prepared.reason]);continue;}
         const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:++book.revision,attemptId:'attempt-1',submitRequestId:'request-1',
@@ -295,11 +356,29 @@ async function splitChecks({feed,receipts}){
           limitCents:39,feesCents:2,issuedAt:now,expiresAt:now+1500};
         book.state='blocked';book.reason='own_submission_unresolved';
         book.currentRound.ownOrders.submissionPendingQuantity=1;
+        if(fault==='prior'){
+          const check=b=>OrderController.appEntryProblem(b,{binding:review.binding,contractFingerprint:proposal.contractFingerprint},
+            proposal,now,permit);
+          const manual={...book,activeRun:{...book.activeRun,mode:'manual'},autoEntry:null};
+          if(check(manual)!==null||check(book)!==null)rejected.push([side,'historical blocked']);
+          for(const b of [manual,book]){
+            for(const patch of [{roundKey:proposal.roundKey},{roundKey:null},{roundKey:''},{historical:false}]){
+              if(!check({...b,priorOwnedRounds:[{...b.priorOwnedRounds[0],...patch}]}))rejected.push([side,'unsafe prior',patch]);
+            }
+          }
+          for(const patch of [{historicalAccounting:false},{autoEntry:null},{autoEntry:{...book.autoEntry,runId:'old'}},
+            {autoEntry:{...book.autoEntry,minRating:0}}]){
+            if(!check({...book,...patch}))rejected.push([side,'unverified historical',patch]);
+          }
+        }
         const button=form.querySelector('button'),label=side==='YES'?'Yes':'No';
         if(fault==='finalOwner')button.setAttribute('form','unrelated');
         if(fault==='finalDefault')button.removeAttribute('type');
         if(fault==='finalSubmit')button.type='submit';
         if(fault==='oldId')document.body.insertAdjacentHTML('beforeend','<dl hidden><dt>Order ID</dt><dd>synthetic-1</dd></dl>');
+        if(fault==='lostArm')delete book.autoEntry;
+        if(fault==='changedRun')book.autoEntry.runId=book.activeRun.runId='other-run';
+        if(fault==='expiredWindow')env.now=Date.parse(env.observation.window.end);
         let calls=0;
         button.onclick=()=>{
           calls++;
@@ -316,17 +395,20 @@ async function splitChecks({feed,receipts}){
           if(fault==='staleUpdate')values['Updated at']=new Date(now-1).toISOString();
           if(fault==='swappedAction')values.Action='Sell';
           const target=fault==='otherTarget'?'$49,032.56':'$49,032.55';
-          form.innerHTML='<h2>Order submitted</h2><h3>'+label+' · '+target+' or above</h3><dl>'+
+          const receipt='<h2>Order submitted</h2><h3>'+label+' · '+target+' or above</h3><dl>'+
             Object.entries(values).map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl>';
+          if(fault==='delayed'){setTimeout(()=>{form.innerHTML=receipt;},55);return;}
+          form.innerHTML=receipt;
           if(fault==='replace')form.replaceWith(form.cloneNode(true));
           if(fault==='duplicateForm')form.after(form.cloneNode(true));
           if(fault==='unrelated')form.querySelector('h2').textContent='Your orders';
         };
         const result=await controller.submit(review.id,1,permit,7),out=result.nativeOutcome;
         const received=out?.receipt;
-        if(fault==='filled'||fault==='pending')outcomes.push([side,fault,received?.status,received?.side,received?.brokerOrderId,received?.filledQuantity]);
+        if(['filled','pending','delayed','prior'].includes(fault))outcomes.push([side,fault,received?.status,received?.side,received?.brokerOrderId,received?.filledQuantity]);
         else if(received||out?.completion)rejected.push([side,fault,'false receipt']);
-        const prevented=fault.startsWith('final');
+        const prevented=fault.startsWith('final')||['lostArm','changedRun','expiredWindow'].includes(fault);
+        if(fault==='prior'&&(book.budget.reservedCents!==41||book.priorOwnedRounds[0].state!=='UNKNOWN'))rejected.push([side,'prior changed']);
         if(!prevented&&(result.kind!=='UNKNOWN'||out?.clicked!==true))rejected.push([side,fault,'lost dispatch']);
         await controller.submit(review.id,1,permit,7);
         if(calls!==(prevented?0:1)||adapter.readReview(1,'BUY').verified||adapter.read(1).ticket.verified)
@@ -468,3 +550,34 @@ test('split Manual reads only the identified receipt of this dispatch and never 
   ]));
   assert.deepEqual(result.rejected,[]);
 }));
+
+async function isolatedAutoChecks(page,feed,now,init,scripts){
+  const session=await page.context().newCDPSession(page);
+  const {frameTree}=await session.send('Page.getFrameTree');
+  const {executionContextId:contextId}=await session.send('Page.createIsolatedWorld',{frameId:frameTree.frame.id,worldName:'ticket-test'});
+  async function evaluate(expression){
+    const {result,exceptionDetails}=await session.send('Runtime.evaluate',{contextId,expression,returnByValue:true,awaitPromise:true});
+    if(exceptionDetails)throw Error(exceptionDetails.exception?.description||exceptionDetails.text);
+    return result.value;
+  }
+  await evaluate(`window.Date=class extends Date {
+    constructor(...args){super(...(args.length?args:[${now}]));}
+    static now(){return ${now};}
+  };(${init})();`);
+  for(const file of ['public-quote-feed.js',...scripts,'proposals.js']){
+    await evaluate(require('node:fs').readFileSync(require.resolve('../extension/'+file),'utf8')+'\n;void 0;');
+  }
+  const initial=await evaluate('document.body.innerHTML');
+  const check=receipts=>evaluate(`(${splitChecks})(${JSON.stringify({feed,auto:true,receipts})})`);
+  assert.deepEqual(await check(false),{rejected:[],submits:0,submitted:false});
+  await evaluate(`document.body.innerHTML=${JSON.stringify(initial)}`);
+  const result=await check(true);
+  assert.equal(await page.evaluate(()=>typeof window.Ticket==='undefined'&&typeof window.OrderController==='undefined'),true);
+  assert.deepEqual(result.rejected,[]);
+  assert.equal(result.submits,0);
+  assert.deepEqual(result.outcomes,['YES','NO'].flatMap(side=>['filled','pending','delayed','prior'].map(fault=>
+    [side,fault,fault==='pending'?'PENDING':'FILLED',side,'synthetic-1',fault==='pending'?0:1])));
+}
+
+test('split armed Auto binds both sides to one run, EV minimum, dispatch and current receipt in isolation',
+  ()=>withSplitPage(isolatedAutoChecks,{isolated:true}));

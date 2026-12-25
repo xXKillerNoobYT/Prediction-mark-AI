@@ -448,12 +448,21 @@
         ||!splitTextMatches(form,selected[0],entry.mode==='CLOSE'?'Close':'Buy '+identity[1]))return 'split_action';
       return null;
     }
-    function currentSplitBuy(p,env,tabId,time){
-      const o=env.observation,pair=o?.pairs?.find(row=>row.side===p.side),book=readExecutionBook();
+    // Only the worker can attest an already armed Auto run. The scenario's
+    // threshold is not that attestation, and the Manual score is advisory.
+    function splitMinimum(book){
+      const run=book?.activeRun,proof=book?.autoEntry;
+      if(run?.mode==='manual'&&proof==null)return 1;
+      if(run?.mode==='auto'&&proof?.mode==='auto'&&proof.runId===run.runId
+        &&Number.isInteger(proof.minRating)&&proof.minRating>=1&&proof.minRating<=10)return proof.minRating;
+      return null;
+    }
+    function currentSplitBuy(p,env,tabId,time,book=readExecutionBook()){
+      const o=env.observation,pair=o?.pairs?.find(row=>row.side===p.side),minRating=splitMinimum(book);
       return env.enabled===true&&env.jevRunning===true&&env.safetyState==='healthy'
-        &&book?.scope==='app-owned-entry'&&book.activeRun?.mode==='manual'&&book.activeRun.closedAt===null
-        &&typeof book.activeRun.runId==='string'&&!!book.activeRun.runId&&book.currentRound?.roundKey===p.roundKey
-        &&book.currentRound?.contractFingerprint===p.contractFingerprint&&A.publicEligible(p,{minRating:p.threshold},time)
+        &&book?.scope==='app-owned-entry'&&minRating!==null&&book.activeRun.closedAt===null
+        &&typeof book.activeRun.runId==='string'&&!!book.activeRun.runId.trim()&&book.currentRound?.roundKey===p.roundKey
+        &&book.currentRound?.contractFingerprint===p.contractFingerprint&&A.publicEligible(p,{minRating},time)
         &&(!p.sessionDeadline||time<Date.parse(p.sessionDeadline))
         &&p.action==='BUY'&&p.mode==='BUY'&&p.eligibilityScope==='app-owned-entry'&&p.eligible===true
         &&p.quoteStateVerified===true&&p.publicInputsReady===true&&!p.initialBuyQuoteProof&&!p.reviewOnlyId
@@ -502,9 +511,10 @@
     // Only a successful Review click on this same, freshly checked app-owned
     // entry can replace its editable fields as evidence of ticket identity.
     function splitReviewProblem(origin,env,tabId,time){
-      const {form,binding,split}=origin,{proposal:p}=split,o=env.observation;
-      if(split.revoked||!currentSplitBuy(p,env,tabId,time)||binding.documentId!==documentId
-        ||readExecutionBook()?.activeRun?.runId!==split.runId||readExecutionBook()?.ledgerId!==split.ledgerId
+      const {form,binding,split}=origin,{proposal:p}=split,o=env.observation,book=readExecutionBook();
+      if(split.revoked||!currentSplitBuy(p,env,tabId,time,book)||binding.documentId!==documentId
+        ||book.activeRun.runId!==split.runId||book.ledgerId!==split.ledgerId
+        ||book.activeRun.mode!==split.mode||splitMinimum(book)!==split.minRating
         ||binding.tabId!==tabId||binding.collectorCommandId!==env.collectorCommandId
         ||binding.contractFingerprint!==p.contractFingerprint||binding.sourceUrl!==p.sourceUrl||binding.roundKey!==p.roundKey
         ||o.exchangeContractId!==split.instrumentId||o.pairs[0].quoteEvidence.eventId!==split.eventId)return 'split_book';
@@ -953,10 +963,12 @@
       if(fields?.direction&&!splitBuy)return {verified:false,reason:'selected_action_unverified'};
       if(splitBuy){
         const consent=check,book=readExecutionBook(),ledgerId=book?.ledgerId,runId=book?.activeRun?.runId;
+        const mode=book?.activeRun?.mode,minRating=splitMinimum(book);
         const instrumentId=o.exchangeContractId,eventId=o.pairs[0].quoteEvidence.eventId;
         check=()=>{
           const env=readPublic(),live=readExecutionBook();
-          return currentSplitBuy(proposal,env,tabId,now())&&live?.ledgerId===ledgerId
+          return currentSplitBuy(proposal,env,tabId,now(),live)&&live.ledgerId===ledgerId
+            &&live.activeRun.mode===mode&&splitMinimum(live)===minRating
             &&live?.activeRun?.runId===runId&&env.observation.exchangeContractId===instrumentId
             &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&text(document.querySelector('h1'))==='BTC 15 min'&&consent();
         };
@@ -1043,7 +1055,7 @@
           ||!Object.keys(account.binding).every(key=>account.binding[key]===after.binding[key]))return {verified:false,reason:'contract_changed'};
         const book=readExecutionBook();
         split={proposal:structuredClone(proposal),direction:!!fields.direction,price:fields.price,quantity:fields.quantity,instrumentId:market.exchangeContractId,
-          runId:book.activeRun.runId,ledgerId:book.ledgerId,
+          runId:book.activeRun.runId,ledgerId:book.ledgerId,mode:book.activeRun.mode,minRating:splitMinimum(book),
           eventId:market.pairs[0].quoteEvidence.eventId};
       }
       if(proposal.action==='BUY')summaryOrigin={form:fields.scope,binding:account.binding,scope:null,final:null};
