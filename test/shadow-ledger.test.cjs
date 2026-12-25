@@ -4,7 +4,7 @@ const {createShadowLedger,roundEconomics}=require('../companion/shadow-ledger.cj
 const P=require('../extension/public-records.js'),M=require('../extension/market.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),Q=900000,iso=n=>new Date(n).toISOString();
 const EVENT='11111111-1111-4111-8111-111111111111',ID='22222222-2222-4222-8222-222222222222';
-function input(at=T,{yesBid=59,yesAsk=60,noBid=29,noAsk=30,p=.8,action='YES',runningCost=2,settlementFee=0}={}){
+function input(at=T,{yesBid=59,yesAsk=60,noBid=29,noAsk=30,p=.84,action='YES',runningCost=2,settlementFee=0}={}){
   const start=Math.floor(at/Q)*Q,end=start+Q;
   const fmt=(time,options)=>new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',...options}).format(time);
   const time=n=>fmt(n,{hour:'numeric',minute:'2-digit',hour12:true}),date=n=>fmt(n,{year:'numeric',month:'long',day:'numeric'});
@@ -41,6 +41,21 @@ function settled(identity,at,winner='YES'){
     settlementTime:iso(Date.parse(identity.window.end)+1000),value:winner==='YES'?'100.00':'99.00',winner,
     source:'robinhood-reported-settlement-value',derivation:'exact-about-at-or-above'};
 }
+for(const side of ['YES','NO'])test('shadow '+side+' requires a full 20¢ net edge for EV 7',t=>{
+  const f=fixture(t),yes=side==='YES';
+  const quotes=yes?{}:{yesBid:29,yesAsk:30,noBid:59,noAsk:60};
+  const below=current(f.ledger.observe(input(T,{...quotes,action:side,p:yes?.8399:.1601})));
+  assert.equal(below.policy.minRating,7);
+  assert.equal(below.entry,null);
+  const next=input(T+1000,{...quotes,action:side,p:yes?.84:.16});
+  const order=current(f.ledger.observe(next,T+1000)).entry;
+  assert.equal(order.strength,7);
+  assert.equal(order.side,side);
+  assert.equal(order.probability,.84);
+  assert.equal(order.limitCents,60);
+  assert.equal(order.fill,null);
+  assert.equal(order.exactLiveSubmission,false);
+});
 test('shadow records a public would-prepare, never a real holding, and resting limit needs a forward quote crossing',t=>{
   const f=fixture(t);let s=f.ledger.observe(input());assert.equal(s.status,'recording');assert.equal(current(s).entry.wouldPrepare,true);
   assert.equal(current(s).entry.exactLiveSubmission,false);assert.equal(current(s).entry.limitCents,60);assert.equal(current(s).entry.fill,null);
@@ -62,7 +77,7 @@ test('no prospective backfill or actions while paused or with stale, missing or 
 });
 
 for(const side of ['YES','NO'])for(const opposite of ['missing','stale'])test('shadow permits a fresh '+side+' ask with '+opposite+' opposite history without inventing execution',t=>{
-  const f=fixture(t),v=input(T,side==='YES'?{}:{action:'NO',p:.2,yesBid:29,yesAsk:30,noBid:59,noAsk:60}),other=side==='YES'?'NO':'YES';
+  const f=fixture(t),v=input(T,side==='YES'?{}:{action:'NO',p:.16,yesBid:29,yesAsk:30,noBid:59,noAsk:60}),other=side==='YES'?'NO':'YES';
   if(opposite==='missing')v.observation.pairs=v.observation.pairs.filter(q=>q.side===side);else quoteAt(v,other,T-6000);
   const original=structuredClone(v.observation),safe=P.sanitizeObservation(v.observation),quotes=P.quoteStatuses(safe,T,5000);
   assert.equal(quotes[side].askStatus,'fresh');assert.equal(quotes[other].askStatus,opposite==='missing'?'unavailable':'stale');
@@ -356,7 +371,7 @@ test('VR2 compatibility reopens immutable v1 records and starts a distinct v3 co
   assert.equal(fs.readFileSync(f.filePath,'utf8'),saved);assert.equal(paused.policy.id,'price-aware-action-v1');
   assert.deepEqual([...new Set(paused.rounds.map(r=>r.policy.id))],['price-aware-action-v1']);
   const nextAt=pausedAt+1000,next=reopened.observe(input(nextAt),nextAt);assert.equal(next.status,'recording');assert.equal(next.policy.id,'ev-entry-action-v3');
-  assert.equal(next.policy.version,1);assert.notEqual(current(next).cohortId,current(before).cohortId);assert.equal(current(next).entry.strength,10);
+  assert.equal(next.policy.version,1);assert.notEqual(current(next).cohortId,current(before).cohortId);assert.equal(current(next).entry.strength,7);
   assert.equal(fs.readFileSync(f.filePath,'utf8').startsWith(saved),true);assert.equal(current(before).policy.id,'price-aware-action-v1');
   f.setNow(nextAt);assert.deepEqual(f.reopen().status(nextAt),next);
   const future=path.join(path.dirname(f.filePath),'future.shadow.jsonl');fs.writeFileSync(future,saved.replaceAll('price-aware-action-v1','unknown-future-policy'));
