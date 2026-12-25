@@ -15,14 +15,25 @@
     const actualRate=settled?wins/settled:null,evRate=settled?Math.min(actualRate,.5):null;
     return history.actualRate===actualRate&&history.evRate===evRate?history:null;
   }
-  // The reservation itself can change pending. Only settled outcomes affect the sample.
-  const historyKey=history=>history?.settled?`${history.wins}/${history.settled}`:null;
+  function estimateEvHistory(history){
+    if(!validateEvHistory(history))return null;
+    // The remaining alternating slots always end in a loss.
+    const wins=history.wins+Math.floor((100-history.settled)/2),estimatedRate=wins/100;
+    return {wins,losses:100-wins,estimatedRate,evRate:Math.min(.5,estimatedRate)};
+  }
+  function entryHistory(book){
+    const history=book?.evHistory;
+    if(history==null)return {key:null,ceiling:book?.scope==='app-owned-entry' ? .5 : 1};
+    const estimate=estimateEvHistory(history);
+    if(!estimate)return {key:null,ceiling:null};
+    // A reservation changes pending. Bind approval to the actual settled sample.
+    const key=history.settled?`${history.wins}/${history.settled}`:null;
+    return {key,ceiling:estimate.evRate};
+  }
   function matchesEntryHistory(proposal,book){
-    const history=validateEvHistory(book?.evHistory);
-    if(book?.evHistory!=null&&!history)return false;
-    return (proposal?.entryHistoryKey??null)===historyKey(history)
-      &&(!history&&book?.scope!=='app-owned-entry'
-        ||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=(history?.evRate??.5));
+    const {key,ceiling}=entryHistory(book);
+    return ceiling!==null&&(proposal?.entryHistoryKey??null)===key
+      &&(ceiling===1||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=ceiling);
   }
   function entryValue(p,ask,reserve){
     const a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);
@@ -106,9 +117,7 @@
     const quoteStateVerified=!observation?.pairs?.some(pair=>pair.quoteEvidence?.quoteState==='inactive');
     const roundCost=roundRunningCost(runningCostEstimate,observation?.window?.start,now);
     const exitFeeReserveCents=planningExitFeeCents(settlementFeeCents);
-    const history=validateEvHistory(executionBook?.evHistory),entryHistoryKey=historyKey(history);
-    const historyInvalid=executionBook?.evHistory!=null&&!history;
-    const ceiling=historyInvalid?null:history?.evRate??(executionBook?.scope==='app-owned-entry' ? .5 : 1);
+    const {key:entryHistoryKey,ceiling}=entryHistory(executionBook);
     const sides={YES:[],NO:[]};
     for(const side of ['YES','NO']) {
       const q=scenarios[side],raw=E.sideRatio(estimate?.probabilityYes,side);
@@ -140,7 +149,7 @@
         const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
         const reasons=[];
         if(!s.liveUsable)reasons.push('live_inputs_unavailable');
-        if(entry&&historyInvalid)reasons.push('entry_history_unverified');
+        if(entry&&ceiling===null)reasons.push('entry_history_unverified');
         const witnessedBuy=action==='BUY'&&initialBuyProof;
         if(entry&&!quoteStateVerified&&!witnessedBuy)reasons.push('quote_state_unverified');
         if(entry&&entryNet!==null&&entryNet<=0)reasons.push('entry_edge_not_positive');
@@ -238,7 +247,7 @@
   function allInValue(input){const trading=marginalValue(input),running=input?.runningCostCents;
     return trading!==null&&Number.isFinite(running)&&running>=0?trading-running:null;
   }
-  const api={buildScenarios,validateEvHistory,matchesEntryHistory,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
+  const api={buildScenarios,validateEvHistory,estimateEvHistory,matchesEntryHistory,initialBuyQuoteProof,matchesEntryQuoteProof,rating,POLICY,validLimits,publicEligible,select,marginalValue,allInValue,roundRunningCost,planningExitFeeCents};
   if(typeof module!=='undefined')module.exports=api;
   root.AutoPolicy=api;
 })(globalThis);

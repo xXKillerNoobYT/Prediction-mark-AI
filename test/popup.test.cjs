@@ -5046,12 +5046,13 @@ function tradeHistoryBook(now,wins,losses,pending=0){
 
 for(const panel of [true,false])test('trade history separates actual and capped win rates in '+(panel?'Activity sidebar':'popup'),async()=>{
   const now=Date.parse('2026-12-16T08:01:00Z');
-  for(const [wins,losses,actual,used] of [[60,40,'60%','50%'],[42,58,'42%','42%'],[0,4,'0%','0%'],[1,2,'33.3%','33.3%'],[0,0,'—','—']]){
+  for(const [wins,losses,actual,used,modeled] of [[60,40,'60%','50%',60],[42,58,'42%','42%',42],[0,4,'0%','48%',48],[1,2,'33.3%','49%',49],[0,0,'—','50%',50]]){
     const f=await harness({panel,now,executionBook:tradeHistoryBook(now,wins,losses,3)});
     const text=id=>f.elements.get(id).textContent;
     assert.match(f.html,/id="activity"[^>]*>[\s\S]*id="predictActivity"[\s\S]*id="tradeHistory"/);
     assert.equal(text('actualWinRate'),actual);
     assert.equal(text('evWinRate'),used);
+    assert.equal(text('evSample'),modeled+' wins · '+(100-modeled)+' losses');
     assert.equal(text('tradeOutcomes'),wins+' '+(wins===1?'win':'wins')+' · '+losses+' losses');
     assert.match(text('tradeSample'),new RegExp('^'+(wins+losses)+' matched payouts · Partial history'));
     assert.match(text('tradeSample'),/3 unmatched buys/);
@@ -5072,7 +5073,7 @@ test('trade history labels unread accounts and counts exclusions without claimin
   Object.assign(book.evHistory,{checkedAt:now,unmatchedPayouts:3,unmatchedSells:2,ambiguous:4,unverified:7,pairedSells:6});
   const next=await harness({panel:true,now,executionBook:book});
   assert.match(next.elements.get('tradeSample').textContent,/3 unmatched payouts · 2 unmatched sells · 4 ambiguous markets excluded · 7 unverified cards excluded · 6 matched sells excluded/);
-  assert.equal(next.elements.get('evWinRate').textContent,'—');
+  assert.equal(next.elements.get('evWinRate').textContent,'50%');
 });
 
 test('trade history hides missing, stale, future or inconsistent evidence instead of reporting zero wins',async()=>{

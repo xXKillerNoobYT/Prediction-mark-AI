@@ -88,6 +88,8 @@ Before enabling the listener, verify the reviewed source, the local port owner a
 
 ## Check the entry estimate
 
+For the overall matched-payout estimate, start with 100 alternating outcomes, win first, and replace one per verified payout. With no results this gives 50 wins and 50 losses. One verified loss gives 49 wins and 51 losses. At 100 payouts the latest 100 supply every result. Pending orders, unmatched evidence and estimates cannot create verified payouts. The entry calculation uses the lower of this estimated rate and 50% as its history ceiling. Preserve the actual settled sample for revalidation. Test `test/dec25-ev100.test.cjs` and `test/ev-history-policy.test.cjs`. The separate fill-time estimate below has its own window.
+
 For each 30-second interval from market open, use up to 100 verified payouts by fill time. Add 30 simulated outcomes at 50% until 70 verified, then reduce the simulated count to fit 100 total. At 30 verified the two groups have equal weight. At 90 verified only 10 simulated remain. At 100 use verified results alone. This estimate covers both entry sides and is separate from the market chart and realized profit.
 
 Check `test/dec20c-activity.test.cjs` and `test/dec20c-history.test.cjs`. Entries without verified seconds can count in overall history but cannot be assigned to either half of a minute. Keep those exclusions separate from losses. A zero-second timestamp needs explicit evidence of seconds.

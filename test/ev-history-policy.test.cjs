@@ -54,6 +54,26 @@ for(const side of ['YES','NO']){
       assert.equal(A.select([p],{minRating:9},T),score>=9?p:null);
     }
   });
+  test(side+' uses the same fixed 100 ceiling for advisory, Manual, Auto and review',()=>{
+    const f=fixture(history(0,1,3),side),p=proposal(f);
+    const advisory=Live.ratings(f,T).sides[side][0];
+    assert.equal(p.probability,.49);
+    assert.equal(p.entryTradingNetCents,15);
+    assert.equal(p.limits.maximumCents,42);
+    assert.equal(p.strength,10);
+    assert.equal(advisory.advisoryPrices.maximumCents,42);
+    assert.equal(advisory.eligible,false);
+    assert.equal(Live.entryDecision(p,10,T).eligible,true);
+    assert.equal(A.select([p],{minRating:10},T),p);
+    assert.equal(A.matchesEntryHistory(p,f.executionBook),true);
+    assert.equal(A.matchesEntryHistory({...p,probability:.5},f.executionBook),false);
+    f.executionBook.evHistory=history(0,2);
+    assert.equal(proposal(f).probability,.49);
+    assert.equal(A.matchesEntryHistory(p,f.executionBook),false);
+    f.executionBook.evHistory=history(0,30);
+    assert.equal(proposal(f).strength,6);
+    assert.equal(Live.entryDecision(proposal(f),7,T).eligible,false);
+  });
   test(side+' preparation and approval bind the settled sample without counting a new reservation',async()=>{
     for(const change of ['pending','rate','count','missing']){
       const f=fixture(history(6,10),side),book=f.executionBook,p=proposal(f);
@@ -89,7 +109,8 @@ test('absent and pending-only account samples use the 50% ceiling, distinct from
   assert.equal(A.matchesEntryHistory(empty,{scope:'app-owned-entry'}),true);
   assert.equal(A.matchesEntryHistory({...empty,probability:.8},{evHistory:history(0,0)}),false);
   assert.equal(A.matchesEntryHistory(empty,{evHistory:history(0,1)}),false);
-  assert.equal(proposal(fixture(history(0,1))).eligible,false);
+  assert.equal(proposal(fixture(history(0,1))).probability,.49);
+  assert.equal(proposal(fixture(history(0,100))).eligible,false);
 });
 test('inconsistent counts or rates cannot authorize an entry or supply a score',()=>{
   for(const invalid of [{status:'unavailable'},history(55,101),history(1.5,5),history(-1),history(1,5,-1),{...history(75),actualRate:.5},

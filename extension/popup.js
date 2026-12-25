@@ -1099,7 +1099,9 @@ if (globalThis.chrome?.storage) {
     const history=verified&&!stale?globalThis.AutoPolicy?.validateEvHistory?.(book.evHistory):null;
     const rate=value=>Number.isFinite(value)?Number((value*100).toFixed(1))+'%':'—';
     setText('actualWinRate',rate(history?.actualRate));
-    setText('evWinRate',rate(history?.evRate));
+    const estimate=globalThis.AutoPolicy?.estimateEvHistory?.(history);
+    setText('evSample',estimate?estimate.wins+' wins · '+estimate.losses+' losses':'—');
+    setText('evWinRate',rate(estimate?.evRate));
     const unread=history?.checkedAt===null;
     setText('tradeOutcomes',history
       ?unread?'Account history not read':`${history.wins} ${history.wins===1?'win':'wins'} · ${history.losses} ${history.losses===1?'loss':'losses'}`
