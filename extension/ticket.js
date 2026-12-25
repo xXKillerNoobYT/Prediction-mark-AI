@@ -1706,7 +1706,7 @@
       if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
       return !!(reviewOwnership?.scope?.isConnected&&reviewOwnership.scope.contains(node));
     }
-    return {read,readPublicQuote,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,observeCompletion,cancelObservation,dismissCompletion,readOwned,isWriting:()=>writing,owns};
+    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,observeCompletion,cancelObservation,dismissCompletion,readOwned,isWriting:()=>writing,owns,readPublicQuote};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.Ticket=api;
 })(globalThis);
