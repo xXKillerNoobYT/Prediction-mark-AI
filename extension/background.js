@@ -534,11 +534,26 @@ function matchesOlderAppReview(book,order){
       &&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(row.state));
 }
 const ownStartReasons=new Set(['declared_pool_required','own_ledger_unavailable','own_fees_unknown','own_contract_conflict','own_opposite_positions','declared_cap_exceeded','run_cap_exceeded']);
+function requestedAutoWindow(message,at){
+  if(message.mode!=='auto'||message.requireStopped!==true)return null;
+  const anchor=Math.floor(at/900000)*900000,limit=message.cycleLimit;
+  return Object.freeze({requestedAt:at,anchorStart:new Date(anchor).toISOString(),
+    deadline:limit?new Date(anchor+limit*900000).toISOString():null,limit});
+}
+function autoSetupCountdown(window,at){
+  return window.limit===0?null:Math.max(0,Math.ceil((Date.parse(window.deadline)-at)/900000));
+}
 function pendingSetupStatus(status){
   const attempt=pendingWorkflowStart;
+  if(attempt?.terminal&&canShowRefusal(status))return attempt.terminal;
   if(!attempt||attempt.stopped||attempt.confirmingStop||status.stopPending||status.recoveryPending
     ||status.state==='running'||status.state==='starting')return null;
   const {mode,cycleLimit}=attempt.message;
+  if(attempt.autoWindow&&!attempt.handedOff){
+    if(!attempt.current())return attempt.terminal??null;
+    return {state:'starting',mode,cycleLimit,remainingCycles:autoSetupCountdown(attempt.autoWindow,Date.now()),
+      deadline:attempt.autoWindow.deadline,reason:'startup_waiting_for_sources',autoStartPending:true,stopPending:false,recoveryPending:false};
+  }
   return {state:'starting',mode,cycleLimit,remainingCycles:cycleLimit||null,deadline:null,reason:null,
     stopPending:false,recoveryPending:false};
 }
@@ -553,7 +568,7 @@ function refusedSetupStatus(status){
 }
 async function panelWorkflowStatus(){
   const status=await workflow.refresh(),setup=pendingSetupStatus(status);
-  return setup?{...status,...setup,setupPending:true,startBlocker:null,limits:pendingWorkflowStart.message.limits}:refusedSetupStatus(status)??status;
+  return setup?{...status,...setup,setupPending:setup.state==='starting',startBlocker:null,limits:pendingWorkflowStart.message.limits}:refusedSetupStatus(status)??status;
 }
 function observerWorkflowStatus(){
   const status=workflow.publicStatus();
@@ -572,19 +587,48 @@ function startPanelWorkflow(message){
       if(pendingWorkflowStart.confirmingStop)pendingWorkflowStart.stopped=true;
       return Promise.resolve({...initial,reason:'run_already_active'});
     }
-    return pendingWorkflowStart.task;
+    return pendingWorkflowStart.reply;
   }
   if(initial.state==='running'||initial.state==='starting'||initial.recoveryPending)return workflow.start(message);
   const confirmOriginal=initial.stopPending&&message.requireStopped===true?workflow.pendingStopForStart():null;
-  const attempt={message,confirmingStop:!!confirmOriginal,stopped:false,provisionalRunId:null};
-  const valid=()=>pendingWorkflowStart===attempt&&!attempt.stopped;
+  const at=Date.now(),autoWindow=requestedAutoWindow(message,at);
+  const attempt={message:{...message,limits:{...message.limits}},confirmingStop:!!confirmOriginal,stopped:false,provisionalRunId:null,autoWindow,lastAt:at,
+    autoOriginEpoch:observerSocket?connectionEpoch:null};
+  const monotonicStart=globalThis.performance?.now?.();
+  const valid=attempt.current=()=>{
+    if(pendingWorkflowStart!==attempt||attempt.stopped)return false;
+    if(!autoWindow||attempt.handedOff)return true;
+    const now=Date.now(),elapsed=globalThis.performance?.now?.()-monotonicStart;
+    const clockInvalid=!Number.isFinite(now)||now<attempt.lastAt||Number.isFinite(elapsed)&&now<at+elapsed-1000;
+    const remaining=autoSetupCountdown(autoWindow,attempt.lastAt);
+    attempt.lastAt=now;
+    if(!clockInvalid&&(autoWindow.deadline===null||now<Date.parse(autoWindow.deadline)))return true;
+    attempt.stopped=true;
+    attempt.terminal={state:clockInvalid?'paused':'completed',mode:'auto',
+      reason:clockInvalid?'clock_changed':'countdown_complete',cycleLimit:autoWindow.limit,
+      remainingCycles:clockInvalid?remaining:0,deadline:autoWindow.deadline,stopPending:false,recoveryPending:false};
+    return false;
+  };
+  let reportWaiting;
+  const waitingReply=new Promise(resolve=>{reportWaiting=resolve;});
+  attempt.reportWaiting=()=>{
+    const status=workflow.status(),setup=pendingSetupStatus(status);
+    if(setup?.autoStartPending){
+      attempt.waitingReported=true;
+      reportWaiting({...status,...setup,setupPending:true,startBlocker:null,limits:attempt.message.limits});
+    }
+  };
   refusedWorkflowSetup=null;
   pendingWorkflowStart=attempt;
   const start=async()=>{
-    const observer=await startObserver(valid);
+    const observer=await startObserver(valid,null,autoWindow&&!confirmOriginal?attempt:null);
     if(!valid())return workflow.status();
     if(observer.status!=='started')return observer;
     const receivers=observer.receivers;
+    if(autoWindow&&(attempt.autoTransport
+      ?!await autoStartTransport(attempt,valid,true)||!receivers?.current()
+      :attempt.autoOriginEpoch!==null&&attempt.autoOriginEpoch!==connectionEpoch))
+      return {...workflow.status(),status:'observations_not_ready',reason:'collector_changed'};
     if(initial.stopPending){
       const current=()=>valid()&&receivers?.current()===true;
       let confirmed=false;
@@ -605,11 +649,16 @@ function startPanelWorkflow(message){
     if(!valid())return workflow.status();
     if(!admissionCurrent())return {...workflow.status(),status:'observations_not_ready',reason:'collector_changed'};
     const recoveredStart=confirmOriginal?{current:admissionCurrent,verify:()=>messageDeadline(receivers.verify(),1800)}:null;
-    const observerProof={current:admissionCurrent,accepts:roundKey=>admissionCurrent()&&roundKey===receivers.roundKey,
+    const observerProof={...(autoWindow?{autoStartWindow:autoWindow}:{}),current:admissionCurrent,accepts:roundKey=>admissionCurrent()&&roundKey===receivers.roundKey,
       verifyManualRatings:attempt.verifyManualRatings,entryFailure:attempt.entryFailure,
     verifyRatingsMarket:receivers.verifyRatingsMarket,
       verify:()=>messageDeadline(receivers.verifyPair(),1800).catch(()=>false)};
-    const result=admission||await workflow.start(message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume,observerProof);
+    if(autoWindow&&attempt.waitingReported&&attempt.purpose==='ratings_only')return {status:'app_entry_blocked',reason:'execution_uncertain'};
+    if(autoWindow&&!admission){
+      if(!valid())return workflow.status();
+      attempt.handedOff=true;
+    }
+    const result=admission||await workflow.start(attempt.message,attempt.purpose,recoveredStart,attempt.manualPublicFeedResume,observerProof);
     if(recoveredStart&&result.state==='running'&&!admissionCurrent()&&workflow.status().state==='running')
       return workflow.stop('paused','source_or_safety_paused');
     // The explicitly requested countdown may own a run while waiting for its
@@ -627,6 +676,10 @@ function startPanelWorkflow(message){
     return valid()?{...result,observations:'active'}:workflow.status();
   };
   attempt.task=start().then(result=>{
+    if(attempt.terminal&&pendingWorkflowStart===attempt&&canShowRefusal(workflow.status())){
+      refusedWorkflowSetup={summary:attempt.terminal,limits:attempt.message.limits};
+      return refusedSetupStatus(workflow.status());
+    }
     if(!valid()||message.requireStopped!==true)return result;
     const entryBlocked=result.status==='app_entry_blocked'&&(result.reason==='execution_uncertain'||ownStartReasons.has(result.reason));
     if(!entryBlocked&&result.status!=='observations_not_ready')return result;
@@ -645,7 +698,8 @@ function startPanelWorkflow(message){
     if(attempt.provisionalRunId)void ownExecution.discardProvisionalRun(attempt.provisionalRunId).catch(()=>{});
     if(pendingWorkflowStart===attempt)pendingWorkflowStart=null;
   });
-  return attempt.task;
+  attempt.reply=autoWindow?Promise.race([attempt.task,waitingReply]):attempt.task;
+  return attempt.reply;
 }
 async function prepareOwnedWorkflow(attempt,valid){
   const message=attempt.message;
@@ -1122,7 +1176,7 @@ const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date
   }});
 function automaticStatus(){
   const status=autoSession?.status(automaticRead)||{state:'disarmed',reason:'automatic_module_unavailable',limits:null,progress:{}};
-  return {...status,canArm:!workflow?.firstForecastPending?.()&&!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
+  return {...status,canArm:!pendingWorkflowStart?.autoWindow&&!workflow?.firstForecastPending?.()&&!manualPriorOrderScope()&&(!ratingsFence||ordinaryRunAdmitted)
     &&status.canArm===true&&automaticRead?.ready===true&&Date.now()>=automaticReadAt&&Date.now()-automaticReadAt<3000};
 }
 let workflowCommandId=0;
@@ -1439,7 +1493,7 @@ async function prepareRatingsEntry(intent,valid,incidentStart,recheck){
 // Standalone observation, Manual and confirmed Auto share one setup operation.
 // Only the workflow caller can proceed to Jev, and only after a fresh pair.
 const observerPairWaitMs=60000;
-function startObserver(requested=()=>true,handoff=null){
+function startObserver(requested=()=>true,handoff=null,autoAttempt=null){
   if(observerStartTask)return observerStartTask;
   const epoch=observerStartEpoch;
   let open=true;
@@ -1456,10 +1510,12 @@ function startObserver(requested=()=>true,handoff=null){
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
     }
     try{
-      const receivers=await messageDeadline(ensureWorkflowObservations(valid,handoff),observerPairWaitMs+10000,
-        Object.assign(Error('observer_setup_timeout'),{workflowCode:'observer_setup_timeout'}));
+      const setup=ensureWorkflowObservations(valid,handoff,autoAttempt);
+      const receivers=await (autoAttempt?setup:messageDeadline(setup,observerPairWaitMs+10000,
+        Object.assign(Error('observer_setup_timeout'),{workflowCode:'observer_setup_timeout'})));
       return valid()&&receivers?{status:'started',receivers}:failed('collector_changed');
-    }catch(error){return failed(error.workflowCode||'observations_unavailable');}
+    }catch(error){return error.workflowCode==='execution_uncertain'
+      ?{status:'app_entry_blocked',reason:'execution_uncertain'}:failed(error.workflowCode||'observations_unavailable');}
   }
   const task=start().finally(()=>{open=false;if(observerStartTask===task)observerStartTask=null;});
   observerStartTask=task;
@@ -1477,7 +1533,49 @@ function observedPair(state,url){
   try{return PublicRecords.snapshot(o,state.spot,false,'unknown',Date.now()).liveUsable===true;}
   catch{return false;}
 }
-async function ensureWorkflowObservations(valid,handoff){
+async function autoStartTransport(attempt,valid,force=false){
+  const epoch=connectionEpoch,generation=connectionGeneration,at=Date.now();
+  const bound=attempt.autoTransport;
+  if(!bound&&attempt.autoOriginEpoch!==null&&attempt.autoOriginEpoch!==epoch){
+    attempt.stopped=true;
+    return false;
+  }
+  if(!observerSocket)return false;
+  attempt.autoOriginEpoch??=epoch;
+  if(!generation||observerSocket.readyState!==1)return false;
+  if(bound?.epoch===epoch&&bound.generation===generation&&!force)return true;
+  if(!force&&at<(attempt.transportReadAt??-Infinity)+1000)return false;
+  attempt.transportReadAt=at;
+  let transport;
+  try{
+    const response=await fetch('http://127.0.0.1:8765/snapshot',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(2000)});
+    if(!response.ok)return false;
+    transport=(await response.json())?.observerConnection;
+  }catch{return false;}
+  if(!valid()||epoch!==connectionEpoch||generation!==connectionGeneration||observerSocket?.readyState!==1)return false;
+  if(bound&&transport?.connected===true&&transport.generation===generation&&transport.instanceId&&transport.instanceId!==observerInstanceId){
+    attempt.stopped=true;
+    return false;
+  }
+  if(!transport||transport.connected!==true||transport.generation!==generation||transport.instanceId!==observerInstanceId
+    ||!Number.isSafeInteger(transport.disconnectSequence)||transport.disconnectSequence<0
+    ||!Number.isSafeInteger(transport.hardDisconnectSequence)||transport.hardDisconnectSequence<0)return false;
+  if(bound){
+    const same=bound.epoch===epoch&&bound.generation===generation;
+    const disconnected=Date.parse(transport.lastDisconnectedAt);
+    if(transport.hardDisconnectSequence!==bound.hardDisconnectSequence
+      ||(same?transport.disconnectSequence!==bound.disconnectSequence
+        :generation===bound.generation||transport.disconnectSequence!==bound.disconnectSequence+1
+        ||!['capture_ack_timeout','socket_closed','socket_error','superseded'].includes(transport.lastDisconnectReason)
+        ||!(disconnected>=bound.at&&disconnected<=Date.now()))){
+      attempt.stopped=true;
+      return false;
+    }
+  }
+  attempt.autoTransport={epoch,generation,at,disconnectSequence:transport.disconnectSequence,hardDisconnectSequence:transport.hardDisconnectSequence};
+  return true;
+}
+async function ensureWorkflowObservations(valid,handoff,autoAttempt=null){
   const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation','observationBinding','cyclePublicOnly']);
   if(!valid())return;
   const changed=()=>Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
@@ -1529,7 +1627,7 @@ async function ensureWorkflowObservations(valid,handoff){
   if(!handoff)void checkPredictHistory(true).catch(()=>{});
   // A reused tab can navigate or still be loading its document-idle receiver.
   const openedAt=Date.now(),refreshed=new Set();
-  const withinWait=()=>Date.now()>=openedAt&&Date.now()-openedAt<observerPairWaitMs;
+  const withinWait=()=>Date.now()>=openedAt&&(!!autoAttempt?.autoTransport||Date.now()-openedAt<observerPairWaitMs);
   // An expired binding may be left over from discovery. A current one belongs
   // to this Start even if the BTC receiver has not answered its first probe.
   function currentMarket(state){
@@ -1539,7 +1637,7 @@ async function ensureWorkflowObservations(valid,handoff){
       &&Date.parse(o.window?.start)<=at&&at<Date.parse(o.window?.end)?b.roundKey:null;
   }
   let pairedWait=false,market=reuse?currentMarket(current):null,nextHubProbe=openedAt;
-  for(let n=0;n<observerPairWaitMs/200&&valid()&&withinWait();n++){
+  for(let n=0;(autoAttempt?.autoTransport||n<observerPairWaitMs/200)&&valid()&&withinWait();n++){
     if(!observerSocket&&companionReady())connectObserver();
     const roles=[{id:eventTabId,kind:'event',url:marketHub},{id:spotTabId,kind:'spot',url:spotUrl}];
     const missingReceivers=new Map();
@@ -1560,9 +1658,9 @@ async function ensureWorkflowObservations(valid,handoff){
     if(latest.enabled!==true||!bound(latest))throw changed();
     if(!withinWait())break;
     const observed=currentMarket(latest);
-    if(observed!==null&&market!==null&&market!==observed)throw changed();
-    market??=observed;
-    if(!handoff&&market===null&&Date.now()>=nextHubProbe&&stalledHub(latest)){
+    if(observed!==null&&market!==null&&market!==observed&&!autoAttempt?.autoTransport)throw changed();
+    if(observed!==null)market=observed;
+    if(!handoff&&!autoAttempt?.autoTransport&&market===null&&Date.now()>=nextHubProbe&&stalledHub(latest)){
       nextHubProbe=Date.now()+5000;
       const version=marketVersion,spotNavigation=tabNavigationVersions.get(spotTabId);
       const unchanged=()=>valid()&&withinWait()&&bindingVersion===collectorBindingVersion&&version===marketVersion
@@ -1578,6 +1676,14 @@ async function ensureWorkflowObservations(valid,handoff){
         continue;
       }
     }
+    const paired=ready.every(Boolean)&&observed!==null&&observedPair(latest,ready[0].href);
+    const hasAutoSocket=autoAttempt&&observerInstanceId&&typeof WebSocket!=='undefined';
+    if(hasAutoSocket&&autoAttempt.autoOriginEpoch===null&&observerSocket)autoAttempt.autoOriginEpoch=connectionEpoch;
+    const unchanged=autoAttempt?.autoOriginEpoch===null||autoAttempt?.autoOriginEpoch===connectionEpoch;
+    const transportReady=!hasAutoSocket||paired&&!autoAttempt.autoTransport&&unchanged
+      ||await autoStartTransport(autoAttempt,valid);
+    if(!valid())return;
+    if(autoAttempt?.autoTransport&&(!transportReady||!ready.every(Boolean)||!observed))autoAttempt.reportWaiting();
     if(ready.every(Boolean)){
       const tabs=await Promise.all(roles.map(role=>collectorTab(role.id)));if(!valid())return;
       if(!withinWait())break;
@@ -1586,7 +1692,43 @@ async function ensureWorkflowObservations(valid,handoff){
         value.version===tabNavigationVersions.get(roles[index].id)&&!replacedTabs.has(roles[index].id));
       if(current()&&ready.every((value,index)=>value.href===tabs[index]?.url)){
         pairedWait=true;
-        if(observed!==null&&observedPair(latest,ready[0].href)){
+        if(transportReady&&observed!==null&&observedPair(latest,ready[0].href)){
+          if(hasAutoSocket){
+            const proof=entryMarketProof(latest),fresh=proof?.observation.acquisition.generation===connectionGeneration;
+            if(!fresh){
+              await autoStartTransport(autoAttempt,valid);
+              if(autoAttempt.autoTransport)autoAttempt.reportWaiting();
+              await new Promise(resolve=>setTimeout(resolve,500));
+              continue;
+            }
+            const snapshot=PublicRecords.snapshot(proof.observation,latest.spot,false,'unknown',Date.now());
+            if(Market.settlementFamily(snapshot)==='closing_brti_at_least_target'){
+              const reply=await requestPrivate({type:'privateTicket',event:'READ'}).catch(()=>null);
+              if(!valid())return;
+              const state=await chrome.storage.local.get([...entryMarketKeys,'spotTabId']);
+              if(!valid())return;
+              if(!bound(state))throw changed();
+              const currentProof=entryMarketProof(state),live=reply?.snapshot;
+              const missing=!live||live.ticket?.verified===false&&live.ticket.identityReason==='split_form';
+              const currentTicket=live?.binding?.roundKey===proof.binding.roundKey;
+              const uncertain=reply?.order?.kind==='SUBMITTING'||unresolvedOrder(reply?.order)&&(!live?.binding?.roundKey||currentTicket);
+              if(current()&&(uncertain&&(autoAttempt.autoTransport||missing)||currentTicket
+                &&(live.position?.state==='held'||live.orders?.state==='known'&&!knownOrdersClear(live.orders))))
+                throw Object.assign(Error('own_submission_unresolved'),{workflowCode:'execution_uncertain'});
+              const matched=current()&&currentProof&&currentProof.binding.contractFingerprint===proof.binding.contractFingerprint;
+              if(!matched||!manualTargetTicket(live,currentProof,state)&&missing){
+                await autoStartTransport(autoAttempt,valid);
+                if(autoAttempt.autoTransport)autoAttempt.reportWaiting();
+                await new Promise(resolve=>setTimeout(resolve,500));
+                continue;
+              }
+            }
+            if(autoAttempt.autoTransport&&(!await autoStartTransport(autoAttempt,valid,true)||!current())){
+              autoAttempt.reportWaiting();
+              await new Promise(resolve=>setTimeout(resolve,500));
+              continue;
+            }
+          }
           // Keep Stop confirmation bound to the original documents. Recheck the
           // live pair separately after journal writes and provider configuration.
           const verify=async(requirePair=false)=>{
@@ -1625,7 +1767,8 @@ async function ensureWorkflowObservations(valid,handoff){
         await chrome.tabs.reload(role.id).catch(()=>{});
       }
     }
-    await new Promise(resolve=>setTimeout(resolve,pairedWait?500:200));
+    if(autoAttempt?.autoTransport)autoAttempt.reportWaiting();
+    await new Promise(resolve=>setTimeout(resolve,pairedWait||autoAttempt?.autoTransport?500:200));
   }
   const reason=pairedWait?'observer_pair_unavailable':'observer_document_unavailable';
   if(valid())throw Object.assign(Error(reason),{workflowCode:reason});
@@ -1641,6 +1784,9 @@ chrome.storage.onChanged?.addListener((changes,area)=>{
     activityRevision++;
     payoutProjection=null;
   }
+  if(pendingWorkflowStart?.autoWindow&&!pendingWorkflowStart.handedOff
+    &&(changes.orderSizing||changes.enabled?.newValue===false||pendingWorkflowStart.autoTransport
+      &&(changes.collectorCommandId||changes.eventTabId||changes.spotTabId)))pendingWorkflowStart.stopped=true;
   if(changes.observation&&changes.observation.oldValue?.roundKey!==changes.observation.newValue?.roundKey)marketVersion++;
   if(changes.enabled||changes.eventTabId||changes.spotTabId||changes.collectorCommandId)collectorBindingVersion++;
   if(changes.enabled?.newValue===false||changes.jevRunning?.newValue===false||changes.safetyState?.newValue==='paused'||changes.orderSizing
@@ -3711,13 +3857,17 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if(message.type==='autoIntervention'&&sender.id===chrome.runtime.id&&sender.frameId===0&&sender.tab
     &&/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+(?:\?|$)/.test(sender.url||sender.tab.url||'')){
     chrome.storage.local.get('eventTabId').then(state=>{
-      if(state.eventTabId===sender.tab.id){revokeSettlementAuthority();autoSession?.disarm('manual_intervention');}reply({status:'received'});
+      if(state.eventTabId===sender.tab.id){
+        if(pendingWorkflowStart?.autoWindow&&!pendingWorkflowStart.handedOff)pendingWorkflowStart.stopped=true;
+        revokeSettlementAuthority();autoSession?.disarm('manual_intervention');
+      }reply({status:'received'});
     });return true;
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['AUTO_STATUS','AUTO_ARM','AUTO_DISARM'].includes(message.type)){
     if(message.type==='AUTO_DISARM'){
       const status=workflow?.status();
+      if(pendingWorkflowStart?.autoWindow&&!pendingWorkflowStart.handedOff)revokeWorkflowStopAuthority();
       if(status?.mode==='auto'&&(['starting','running'].includes(status.state)||status.recoveryPending||autoSession?.ownedRolloverHold?.())){
         revokeWorkflowStopAuthority();
         void workflow.stop('stopped','user_stopped');
@@ -3728,7 +3878,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       if(!autoSession)return automaticStatus();
       if(message.type==='AUTO_ARM'&&!companionReady())return {...automaticStatus(),state:'paused',reason:'companion_not_ready',canArm:false};
       if(message.type==='AUTO_ARM'){
-        if(workflow?.firstForecastPending?.())return automaticStatus();
+        if(pendingWorkflowStart?.autoWindow||workflow?.firstForecastPending?.())return automaticStatus();
         if(workingBudgetSavePending)return {...automaticStatus(),state:'paused',reason:'working_budget_save_pending',canArm:false};
         automaticArmPending++;
         try{

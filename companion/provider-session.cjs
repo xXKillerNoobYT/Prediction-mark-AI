@@ -112,7 +112,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   }
   function canCaptureCostStart(body){return !!key&&body?.action==='start'&&body.newSession===true
     &&Number.isSafeInteger(body.commandId)&&body.commandId>lastCommand&&body.commandId>0&&!ratingsOnly()
-    &&continuationAllowed(body)&&validFeedStart(body,getSafety())
+    &&continuationAllowed(body)&&validAutoStartWindow(body,now())&&validFeedStart(body,getSafety())
     &&(body.purpose===undefined||body.purpose==='ratings_only'&&!busy&&!running&&matchesRatingsStart(getSafety(),body));}
   let settings = {intervalSeconds:15, screenshotEnabled:false, missingScanThreshold:2,roundLimit:0,decisionCosts:{...UNKNOWN_DECISION_COSTS}};
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
@@ -760,8 +760,33 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     catch { savedKey = {...savedKey,reason:'forget_failed'}; throw Error('credential storage unavailable'); }
     return status();
   }
+  function validAutoStartWindow(body,at){
+    if(!Object.hasOwn(body,'autoStartWindow'))return true;
+    const w=body.autoStartWindow,advisory=body.purpose==='ratings_only';
+    if(body.action!=='start'||body.newSession!==true||!advisory&&body.purpose!==undefined||body.manualContinuation!==undefined
+      ||running||busy||!w||Object.keys(w).sort().join(',')!=='anchorStart,deadline,limit,requestedAt'
+      ||!Number.isSafeInteger(w.requestedAt)||w.requestedAt<0||w.requestedAt>at
+      ||!Number.isInteger(w.limit)||w.limit<0||w.limit>20||w.limit!==settings.roundLimit
+      ||(!advisory&&w.limit>0?body.autoContinuation!==true:body.autoContinuation!==undefined))return false;
+    const anchor=Math.floor(w.requestedAt/900000)*900000;
+    return w.anchorStart===new Date(anchor).toISOString()
+      &&(w.limit===0?w.deadline===null:w.deadline===new Date(anchor+w.limit*900000).toISOString()&&at<anchor+w.limit*900000);
+  }
+  function autoStartPairCurrent(body){
+    const safety=getSafety();
+    const ready=body.purpose==='ratings_only'?matchesRatingsStart(safety,body)
+      :safety?.ready===true&&safety.state==='healthy'&&safety.incidentId===null;
+    if(!ready||!safety.observerInstanceId||!safety.observerGeneration)return false;
+    let packet;
+    try{packet=readContext(settings);}catch{return false;}
+    const o=packet?.current?.observation,pair=o?.acquisition,at=now();
+    return validAutoStartWindow(body,at)&&packet.current?.liveUsable===true&&pair?.status==='paired'
+      &&pair.generation===safety.observerGeneration&&ratingsPublishReady(packet)
+      &&freshRatingsMarket({roundKey:o.roundKey,start:o.window?.start,end:o.window?.end,capturedAt:pair.capturedAt,boundary:false},at);
+  }
   function control(body) {
     const promotion=body.action==='promote_ratings_entry'||body.action==='recheck_manual_entry';
+    if(!validAutoStartWindow(body,now()))throw Error('invalid Auto start window');
     if (!promotion&&!['start', 'stop', 'disconnect', 'wait_next_cycle','continue_manual_ratings'].includes(body.action)) throw Error('invalid control');
     if(Object.hasOwn(body,'manualRatingsCountdown')&&(body.manualRatingsCountdown!==true||body.purpose!=='ratings_only'
       ||body.newSession!==true||body.action!=='start'||!(settings.roundLimit>0)))throw Error('invalid Manual ratings countdown');
@@ -792,6 +817,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
         : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId,body.manualPublicFeedResume??body.currentMarketResume))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
+      if(body.autoStartWindow&&!autoStartPairCurrent(body))return status();
       if(key)analysisIntent=bindContinuation({startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
         ...((body.manualContinuation===true||body.autoContinuation===true)&&safety?.observerInstanceId&&safety?.observerGeneration
           ?{continuationMode:body.autoContinuation===true?'auto':'manual'}:{}),
@@ -810,7 +836,10 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     if(body.action==='start'&&key&&running)ratingsStopReason=null;
     if (body.action === 'start' && key && (body.newSession===true||['idle','completed'].includes(analysisSession.phase))) {
       forecastRefreshPending=false;
-      analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
+      const window=body.autoStartWindow;
+      analysisSession=window?{phase:'active',anchorStart:window.anchorStart,firstPartial:window.requestedAt>Date.parse(window.anchorStart)}
+        :{phase:'waiting',anchorStart:null,firstPartial:false};
+      persist();
       lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;lastGapMs=null;lastDueWait=null;
     }
     cancel();waitUntil=null;

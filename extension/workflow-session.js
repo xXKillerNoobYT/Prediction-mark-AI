@@ -633,7 +633,16 @@
       if((options?.requireStopped===true||ratingsOnly)&&active(state))return Promise.resolve({...status(),reason:'run_already_active'});
       if(!['manual','auto'].includes(options?.mode)||!Number.isInteger(options.cycleLimit)||options.cycleLimit<0||options.cycleLimit>20
         ||!root.AutoPolicy?.validLimits(options.limits))return Promise.resolve({...status(),reason:'invalid_workflow_limits'});
-      const keepSession=state==='running',token=++generation;
+      const keepSession=state==='running',autoWindow=observerProof?.autoStartWindow;
+      if(autoWindow){
+        const at=now(),{requestedAt,anchorStart,deadline:expires,limit}=autoWindow;
+        const start=Math.floor(requestedAt/quarterMs)*quarterMs;
+        if(keepSession||options.mode!=='auto'||options.requireStopped!==true||![null,'ratings_only'].includes(requestedPurpose)
+          ||!Number.isSafeInteger(requestedAt)||requestedAt<0||at<requestedAt||limit!==options.cycleLimit||Date.parse(anchorStart)!==start
+          ||(limit===0?expires!==null:Date.parse(expires)!==start+limit*quarterMs||at>=Date.parse(expires)))
+          return Promise.resolve({...status(),reason:'countdown_unverified'});
+      }
+      const token=++generation;
       finalEntryHold=null;
       ratingsOnly=requestedPurpose==='ratings_only';
       const manualRatings=observerProof?.verifyManualRatings;
@@ -650,11 +659,15 @@
       const startStop=(why,code)=>{failDiagnostic(record,stage,code);return stop('paused',why,record);};
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
       state='starting';reason=null;startBlocker=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
-      if(!keepSession){spentCents=0;anchor=null;deadline=null;planningCosts=null;transportProof=null;readRecovery=false;reservations.clear();}
+      if(!keepSession){
+        spentCents=0;anchor=autoWindow?.anchorStart??null;deadline=autoWindow?.deadline?Date.parse(autoWindow.deadline):null;
+        planningCosts=null;transportProof=null;readRecovery=false;reservations.clear();
+      }
       automatic.disarm('mode_changed');
       // A click which recovered an old Stop only owns the documents that confirmed it.
       const sourceChanged=()=>Object.assign(Error('observer_tab_changed'),{workflowCode:'observer_tab_changed'});
       const valid=()=>{
+        if(autoWindow)expire();
         if(token!==generation)return false;
         if(recoveredStart&&!recoveredStart.current())throw sourceChanged();
         return true;
@@ -726,6 +739,7 @@
                 stageAt('provider_start');startSent=true;provider=await controlProvider({action:'start',newSession:!keepSession,
                   ...(ratingsOnly?{purpose:'ratings_only',...ratingsBinding}:safety.incidentId?{acknowledgedIncidentId:safety.incidentId}:{}),
                   ...(manualRatingsCountdown?{manualRatingsCountdown:true}:{}),
+                  ...(autoWindow?{autoStartWindow:autoWindow}:{}),
                   ...(allowContinuation?mode==='auto'?{autoContinuation:true}:{manualContinuation:true}:{}),
                   ...(currentMarketResume===null?{}:{currentMarketResume}),
                   ...(manualPublicFeedResume===null?{}:{manualPublicFeedResume})});
