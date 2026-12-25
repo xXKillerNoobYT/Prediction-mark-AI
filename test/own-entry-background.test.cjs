@@ -2199,7 +2199,34 @@ test('SIMPLE a repeated Start cannot clear a current uncertain entry',async()=>{
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,before);
 });
 
-async function coveredManualLedger(side,filled){
+for(const side of ['YES','NO'])for(const filled of [false,true]){
+  test('LOSS parity Auto explicitly starts with a clean fully covered new market / '+side+' / '+filled,async()=>{
+    const f=await coveredManualLedger(side,filled,'auto');
+    const original=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    const start=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:10}});
+    let ready=start;
+    for(let i=0;i<10&&ready.recoveryPending;i++){await f.capture();ready=await f.call({type:'WORKFLOW_STATUS'});}
+    assert.equal(ready.state,'running',JSON.stringify(ready));
+    assert.equal(ready.automatic.state,'armed');
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original);
+    assert.equal(f.clicks(),0);
+  });
+}
+for(const fault of ['unverified ticket','insufficient funds','incomplete coverage']){
+  test('LOSS parity Auto remains disarmed with '+fault,async()=>{
+    const f=await coveredManualLedger('NO',true,'auto');
+    const {ledger}=f.state.appOwnedEntryJournal;
+    if(fault==='unverified ticket')f.broker.ticket={verified:false,reason:'current_market_not_verified'};
+    if(fault==='incomplete coverage')ledger.createdAt=targetStart-900000+1;
+    if(fault==='insufficient funds')ledger.declaredCapCents=ledger.attempts[0].reservedCents;
+    const start=await f.call({...targetRequest,mode:'auto'});
+    assert.equal(start.status,'app_entry_blocked');
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).automatic.state,'disarmed');
+    assert.equal(f.clicks(),0);
+  });
+}
+
+async function coveredManualLedger(side,filled,mode='manual'){
   const old=fixture({marketAt:targetStart-840000});
   await old.ready();old.offer(side);
   if(filled){
@@ -2207,7 +2234,7 @@ async function coveredManualLedger(side,filled){
     await old.call({type:'privateTicket',event:'COMMIT',reviewId});
   }
   await old.call({type:'WORKFLOW_STOP'});await new Promise(setImmediate);
-  const f=await manualBuyCycle(side,1,'mid-window');
+  const f=await manualBuyCycle(side,1,'mid-window',mode);
   const saved=journalState(old);
   saved.appOwnedEntryJournal.ledger.createdAt=targetStart-901000;
   Object.assign(f.state,saved,{manualRatingsOrderHold:true,safetyState:'paused'});

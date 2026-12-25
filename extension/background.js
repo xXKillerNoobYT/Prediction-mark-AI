@@ -366,7 +366,7 @@ function targetCoverage(book,safety){
 function targetEntryAudit(proof,book,safety,mode='manual'){
   const priorAudit=manualTargetLedger(proof,book);
   const fullyCovered=book.coverageStartedAt<=Date.parse(safety?.priorExecutionWindowStart);
-  const cleanAudit=mode==='manual'&&fullyCovered&&book.currentWindowUnused===true
+  const cleanAudit=fullyCovered&&book.currentWindowUnused===true
     &&book.earlierAttemptsOnly!==true&&book.priorOwnedRounds.every(order=>order.historical===true)
     ?currentEntryAudit(proof,book):null;
   const audit=priorAudit||cleanAudit;
