@@ -15,7 +15,9 @@ test('prior-order Start checks all four provider flags and returns only the curr
   const generation='synthetic-generation';let admitted=false,scopeCalls=0,reportedGeneration=generation;
   const supervisor={observe:()=>({state:admitted?'healthy':'paused',ready:admitted,incidentId:admitted?null:'old',observerGeneration:reportedGeneration}),
     scopePriorOrderStart:()=>{scopeCalls++;admitted=true;return true;}};
+  const chart=load('./btc-cycles.cjs');
   const modules={
+    './btc-cycles.cjs':{...chart,createBtcCycles:()=>chart.createBtcCycles(':memory:')},
     './safety-supervisor.cjs':{createSafetySupervisor:()=>supervisor},
     './provider-session.cjs':{createProviderSession:()=>({status:()=>({...flags})})},
     './observer-transport.cjs':{attachObserver:()=>({status:()=>({}),acceptsRecord:()=>true})},

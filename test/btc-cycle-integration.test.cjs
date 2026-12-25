@@ -75,6 +75,12 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
       await request('/records',record);
     }finally{socket.terminate();}
   }
+  function storedCheckpoint(){
+    const {DatabaseSync}=require('node:sqlite');
+    const db=new DatabaseSync(path.join(directory,'public.jsonl.btc-cycles.sqlite'),{readOnly:true});
+    try{return JSON.parse(db.prepare('SELECT history FROM event_chart WHERE id=1').get().history).YES[14];}
+    finally{db.close();}
+  }
   async function checkCheckpoint(){
     assert.deepEqual((await request('/shadow')).simulatedIntervals,[]);
     const chart=(await request('/snapshot')).btcCycleStats;
@@ -108,16 +114,21 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
 
   await sample(first,450,'$101.00');
   await checkCheckpoint();
+  const before=storedCheckpoint();
   await sample(first,451,'$99.00');
   await sample(first,452,'$101.00');
   await sample(first,453,'$99.00');
   await sample(first,899.5,'$99.00');
   await sample(second,450,'$101.00');
   await checkCheckpoint();
+  // One sample can change the series while both rounded percentages stay the same.
+  const after={cross:before.cross.slice(1)+'1',win:before.win.slice(1)+'0'};
+  assert.deepEqual(storedCheckpoint(),after);
   assert.deepEqual(settlementReads,[]);
   const settled=await request('/public-settlement',{identity:first});
   assert.equal(settled.proof.winner,'YES');
   await checkCheckpoint();
+  assert.deepEqual(storedCheckpoint(),after);
   assert.deepEqual(settlementReads,[first]);
   const provider=await request('/provider/status');
   assert.equal(provider.running,false);
