@@ -46,11 +46,19 @@ For Manual ratings on a target-based contract, a spending hold from expired orde
 
 The status `RESERVED` alone cannot date an attempt. For Manual ratings only, verify every saved attempt against its original window and permit. When all windows ended before or at the new market open, all permits expired, no run is open and the supervisor independently confirms the prior incident, Jev can start without reconstructing old ticket identities. Keep every reservation intact. A current attempt, a live permit or an unknown window must never qualify as historical. Test the DEC25 isolated Manual cases in `test/own-entry-background.test.cjs`.
 
+## Update handoff and diagnostics
+
+For a future verified local update, change the embedded worker build label. Only an installer receipt for the running companion, correct previous and next builds and exact extension inventory can offer an update. The one-hour receipt is optional. With no receipt, use the ordinary reload procedure. Keep the current countdown intact by deferring the reload while a workflow is running. During the first minute of a new market, an idle worker can consume one matching receipt. After reload, only public observation may restart, with the matching dated event and existing tabs. Start Jev separately. Verify the one-shot and Stop behavior in `test/dec25-cycle-reload.test.cjs`. The first build containing the consumer still requires Isaac to reload manually.
+
+Check `cadence.lastGapMs` and `cadence.lastDueWait` on provider status. The wait describes the last overdue check and may outlast a recovery. Verify with the cadence tests in `test/provider-session.test.cjs`. Duplicate card text is eligible for observation only within the same selector, with matching labels and one independently verified instrument. Check `test/dec24-market-native.test.cjs` before changing this rule.
+
+The simulated Activity intervals use a fixed reference threshold of 7, one modeled contract, the first modeled fill per market and the observed close. Only show modeled net with known costs. Keep broker payouts separate. See `test/btc-cycles.test.cjs` and `test/activity-ui.test.cjs`.
+
 ## Cycle identity and history
 
 Match the Robinhood tab title through the Eastern time zone against the event date, year, exact UTC window and market identity. Compare with the current window before resuming. A familiar title on a prior day cannot identify today's event. A future reload handoff must preserve the original deadline and Stop, verify the cycle and never repeat an order. The requested maximum for raw logs is two calendar months. This is separate from chart retention.
 
-Observer computes the Activity chart with Jev off. Use the last 14 days (up to 1,344 closed markets). Each line and checkpoint independently replaces its 100 estimated samples with observations. Jev receives the blended rates. Spot-only records cannot reconstruct missing event prices. Verify with `test/btc-cycle-integration.test.cjs` using distinct spot, observed close and official outcomes.
+Observer computes the Activity chart with Jev off. Keep the latest 672 qualifying results separately for every side, checkpoint and line. A result leaves only when replaced by a newer qualifying result. Time offline, an unscored market and restarting do not remove evidence. A market counts once toward coverage when it contributes any result. The first 100 observations replace the estimated weights one by one. The separate event price store keeps up to 1,344 completed markets by count. Verify inactivity, restart, the 673rd result and sparse coverage past raw rollover in `test/btc-cycles.test.cjs`. Jev receives the blended rates. Spot-only records cannot reconstruct missing event prices. Verify with `test/btc-cycle-integration.test.cjs` using distinct spot, observed close and official outcomes.
 
 ## Verify Manual ratings and alerts
 
@@ -97,7 +105,7 @@ Read current logs before asking Isaac for anything. On the verified local compan
 ## Keep evidence separate
 
 - Check both YES and NO bids and asks independently. Test recovery across market boundaries, including incompatible settlement rules, stale responses, explicit Stop and delayed fills. An unconfirmed dispatch keeps its reservation. Never repeat it to test recovery.
-- Count observed no-buy markets toward market statistics when coverage permits. The chart uses the last verified event-page price read and received in the final second to score the side at each checkpoint. At or above the target counts as YES. A missing closing read stays unknown. Use official evidence for settlement. Entry statistics and realized results require verified trades. Missing rows stay unknown.
+- Count observed no-buy markets toward market statistics when coverage permits. The chart uses the last verified event-page price read in the last five seconds and received before cutoff to score the side at each checkpoint. Prefer the latest read, including the final second when available. At or above the target counts as YES. A missing closing read stays unknown. Use official evidence for settlement. Entry statistics and realized results require verified trades. Missing rows stay unknown.
 - Activity's 14-day and latest 100 payout views use the same verified account history with different selection rules. Check coverage separately. Keep simulated estimates out of actual results. See [history collection](../extension/background.js), [accounting](../extension/own-execution.js) and [market cycles](../companion/btc-cycles.cjs).
 - Use synthetic fixtures for order paths. Run `npm run check` on Windows for runtime changes and report the tested revision. No live order is needed for these checks.
 
