@@ -434,17 +434,21 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     }
     if(hasPriorOrderStart){
       const entry=body.priorOrderStart;
-      if(!priorStartProofShape(entry,now())
+      const checkedAt=now(),token=generation,session=analysisSession;
+      if(!priorStartProofShape(entry,checkedAt,intent.continuationMode)
         ||entry.incidentId!==proof.ratingsIncidentId||entry.observerGeneration!==proof.observerGeneration
         ||entry.roundKey!==successor.roundKey||entry.instrumentId!==successor.exchangeContractId
         ||!Array.isArray(entry.priorOrderMarkets)||!entry.priorOrderMarkets.some(row=>row?.roundKey===proof.roundKey
           &&row.start===proof.windowStart&&row.end===proof.windowEnd))return status();
       if(!pause.feedGap&&scopePriorOrderStart(entry)===true){
+        const scopedSafety=getSafety(),acceptedAt=now();
+        if(manualRatingsPause!==pause||generation!==token||lastCommand!==body.commandId)return status();
         manualRatingsPause=null;
-        const scopedSafety=getSafety();
-        if(scopedSafety?.state!=='healthy'||scopedSafety.ready!==true||scopedSafety.incidentId!==null
+        if(acceptedAt<checkedAt||analysisSession!==session||settings.roundLimit!==proof.limit
+          ||!priorStartProofShape(entry,acceptedAt,intent.continuationMode)
+          ||scopedSafety?.state!=='healthy'||scopedSafety.ready!==true||scopedSafety.incidentId!==null
           ||scopedSafety.observerGeneration!==proof.observerGeneration||scopedSafety.observerInstanceId!==proof.observerInstanceId
-          ||!freshRatingsMarket(market,now())||now()>=Date.parse(proof.deadline))return status();
+          ||!freshRatingsMarket(market,acceptedAt)||acceptedAt>=Date.parse(proof.deadline))return status();
         analysisIntent=bindContinuation({startedAt:intent.startedAt,generation:intent.generation,instanceId:intent.instanceId,continuationMode:intent.continuationMode,market:{...market}});
         running=true;state='running';waitUntil=null;
         return {...status(),[auto?'autoEntryContinuation':'manualEntryContinuation']:{...successor}};
@@ -484,15 +488,16 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     if(!packet?.current?.liveUsable||!ratingsPublishReady(packet)||o?.roundKey!==market.roundKey
       ||o.window?.start!==market.start||o.window.end!==market.end||o.exchangeContractId!==market.exchangeContractId
       ||o.acquisition?.generation!==intent.generation||o.acquisition.status!=='paired'||o.acquisition.capturedAt!==market.capturedAt)return refused('promotion_market_unverified');
-    if(!priorStartProofShape(entry,now(),recheck)
+    if(!priorStartProofShape(entry,now(),recheck?'manual':null)
       ||entry.incidentId!==intent.incidentId||entry.observerGeneration!==intent.generation||entry.roundKey!==market.roundKey
       ||entry.instrumentId!==market.exchangeContractId||entry.contractFingerprint!==contractFingerprint(o))return refused('promotion_proof_mismatch');
     const token=generation;
     let scopeRefusal='promotion_scope_refused';
     if(scopePriorOrderStart(entry,reason=>{scopeRefusal=sanitizePromotionRefusal(reason)||'promotion_scope_refused';})!==true)return refused(scopeRefusal);
     const scoped=getSafety(),acceptedAt=now();
-    if(analysisIntent!==intent||generation!==token||!running||busy||acceptedAt<time||body.deadline!==null&&acceptedAt>=Date.parse(body.deadline)
-      ||session!==analysisSession||scoped?.state!=='healthy'||scoped.ready!==true||scoped.incidentId!==null
+    if(analysisIntent!==intent||generation!==token||lastCommand!==body.commandId||!running||busy||acceptedAt<time||body.deadline!==null&&acceptedAt>=Date.parse(body.deadline)
+      ||session!==analysisSession||settings.roundLimit!==body.limit||!priorStartProofShape(entry,acceptedAt,recheck?'manual':null)
+      ||scoped?.state!=='healthy'||scoped.ready!==true||scoped.incidentId!==null
       ||scoped.observerGeneration!==intent.generation||!ownsAnalysisTransport(scoped,intent)
       ||!freshRatingsMarket(market,acceptedAt))return refused('promotion_confirmation_failed');
     cancel();

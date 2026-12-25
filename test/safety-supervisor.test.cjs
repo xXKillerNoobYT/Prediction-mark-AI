@@ -40,18 +40,19 @@ function workerInput(now,generation='first',instanceId=worker){const p=boundInpu
   p.connection={connected:true,generation,instanceId};p.snapshot.acquisition.generation=generation;return p;}
 
 const firstInstrument='aaaa0000-1000-4001-8002-111111111111',secondInstrument='bbbb0000-1000-4001-8002-111111111111';
-function priorOrderFixture({restore=false,legacy=false,disk=null}={}){
-  let at=start+10000,saved,failSave=false;
+function priorOrderFixture({restore=false,legacy=false,disk=null,cyclesBack=null,incidentOffset=10000}={}){
+  const nextStart=Date.parse('2027-01-01T00:00:00.000Z');
+  const prior=cyclesBack===null?0:(nextStart-start)/900000-cyclesBack;
+  let at=start+prior*900000+incidentOffset,saved,failSave=false;
   const store={supported:true,load:()=>disk?disk.load():structuredClone(saved??{version:1,activeId:null,incidents:[]}),
     save:v=>{if(failSave)throw Error('fixture storage unavailable');assert.ok(validState(v));disk?.save(v);saved=structuredClone(v);}};
   const create=()=>createSafetySupervisor({now:()=>at,store});
   let supervisor=create();
-  const old=verifiedWorkerInput(at,0,'original',firstInstrument);
+  const old=verifiedWorkerInput(at,prior,'original',firstInstrument);
   const issue=supervisor.observe({...old,executionUncertain:true,executionIssueRound:old.snapshot.roundKey});
   assert.equal(saved.incidents[0].executionRoundKey,old.snapshot.roundKey);
   if(legacy){delete saved.incidents[0].executionRoundKey;saved.incidents[0].reasonCodes.push('round_expired','event_missing','capture_unpaired','source_unverified','transport_disconnected');}
   if(restore||legacy)supervisor=create();
-  const nextStart=Date.parse('2027-01-01T00:00:00.000Z');
   at=nextStart+1000;
   const next=verifiedWorkerInput(at,(nextStart-start)/900000,'current',secondInstrument);
   const current={...next,executionUncertain:restore||legacy?null:true,...(restore||legacy?{}:{executionIssueRound:old.snapshot.roundKey})};
@@ -131,8 +132,66 @@ function targetPriorFixture(options={restore:true}){
   const attempt={...proof,symbol,contractFingerprint:Public.contractFingerprint(observation)};
   const audit={schema:'manual-current-entry-audit/v1',contractFingerprint:attempt.contractFingerprint,
     roundKey:attempt.roundKey,coverageStartedAt:start,validatedAt:Date.parse(o.observedAt)};
-  return {supervisor,attempt,observation,audit};
+  return {supervisor,attempt,observation,audit,current:{...current,observation,snapshot}};
 }
+
+for(const mode of ['manual','auto'])test('P0 '+mode+' target scopes only a verified earlier attempt at one and eight cycles',()=>{
+  for(const cyclesBack of [1,8])for(const restore of [false,true]){
+    const {supervisor,attempt,observation,audit}=targetPriorFixture({restore,cyclesBack});
+    const before=supervisor.incidents()[0];
+    assert.equal(Date.parse(observation.window.start)-Date.parse(before.window.start),cyclesBack*900000);
+    const proof={...attempt,priorOrderMarkets:restore?[]:attempt.priorOrderMarkets,currentEntryAudit:{...audit,schema:mode+'-current-entry-audit/v1'}};
+    assert.equal(supervisor.scopePriorOrderStart(proof,observation,true),true);
+    const old=supervisor.incidents()[0];
+    assert.equal(old.executionRoundKey,before.executionRoundKey);
+    assert.deepEqual(old.reasonCodes,before.reasonCodes);
+    assert.equal(old.acknowledged,false);
+    assert.equal(supervisor.status().incidentId,null);
+    assert.equal(supervisor.scopePriorOrderStart(proof,observation,true),false);
+  }
+  for(const fault of ['current','unknown','clock','partial','expired','stale','mixed','missing capture']){
+    const {supervisor,attempt,observation,audit,current}=targetPriorFixture({cyclesBack:1});
+    const proof={...attempt,currentEntryAudit:{...audit,schema:mode+'-current-entry-audit/v1'}};
+    if(fault==='current'||fault==='unknown')supervisor.observe({...current,executionIssueRound:fault==='current'?attempt.roundKey:undefined});
+    if(fault==='clock')proof.currentEntryAudit.validatedAt++;
+    if(fault==='partial')proof.currentEntryAudit.coverageStartedAt=Date.parse(supervisor.incidents()[0].firstSeenAt)+1;
+    if(fault==='expired')proof.currentEntryAudit.validatedAt-=5000;
+    if(fault==='stale')proof.currentEntryAudit.validatedAt-=1001;
+    if(fault==='mixed')proof.currentEntryAudit.mode=mode;
+    const before=supervisor.incidents();
+    assert.equal(supervisor.scopePriorOrderStart(proof,observation,fault!=='missing capture'),false,fault);
+    assert.deepEqual(supervisor.incidents(),before);
+  }
+});
+
+for(const mode of ['manual','auto'])test('P0 '+mode+' mid-window coverage requires the exact historical key, window and incident',()=>{
+  for(const cyclesBack of [1,8])for(const scenario of ['covered','equal','late','no row','other key','other window','acknowledged','unknown','current']){
+    const {supervisor,attempt,observation,audit,current}=targetPriorFixture({cyclesBack,incidentOffset:90000,restore:true});
+    const issue=supervisor.incidents()[0],first=Date.parse(issue.firstSeenAt),row=attempt.priorOrderMarkets[0];
+    const enrolled=Date.parse(row.start)+60000;
+    assert.equal(first-enrolled,30000);
+    audit.schema=mode+'-current-entry-audit/v1';
+    audit.coverageStartedAt=scenario==='equal'?first:scenario==='late'?first+1:enrolled;
+    if(scenario==='no row')attempt.priorOrderMarkets=[];
+    if(scenario==='other key')row.roundKey=row.roundKey.replace(/\|[^|]+$/,'|51.23');
+    if(scenario==='other window'){
+      const older=verifiedWorkerInput(Date.parse(row.start)-1000,(Date.parse(row.start)-start)/900000-1);
+      attempt.priorOrderMarkets=[{roundKey:older.snapshot.roundKey,...older.snapshot.window}];
+    }
+    if(scenario==='acknowledged')assert.equal(supervisor.acknowledge(issue.id),true);
+    if(scenario==='unknown'||scenario==='current')supervisor.observe({...current,executionUncertain:true,
+      executionIssueRound:scenario==='current'?attempt.roundKey:undefined});
+    const before=supervisor.incidents(),expected=scenario==='covered'||scenario==='equal';
+    assert.equal(supervisor.scopePriorOrderStart({...attempt,currentEntryAudit:audit},observation,true),expected,scenario);
+    if(!expected)assert.deepEqual(supervisor.incidents(),before,scenario);
+    else{
+      const saved=supervisor.incidents()[0];
+      assert.equal(saved.executionRoundKey,issue.executionRoundKey);
+      assert.equal(saved.acknowledged,false);
+      assert.equal(supervisor.status().incidentId,null);
+    }
+  }
+});
 
 test('Manual target accepts an audited later market and preserves the old incident and order context',()=>{
   for(const restore of [true,false]){
@@ -153,7 +212,7 @@ test('Manual target accepts an audited later market and preserves the old incide
 test('Manual target requires exact incident coverage, market, contemporaneous capture and current audit',()=>{
   for(const [label,change] of [
     ['legacy schema',a=>a.schema='current-entry-audit/v1'],
-    ['partial coverage',a=>a.coverageStartedAt=start+1],
+    ['partial coverage without history',(a,p)=>{a.coverageStartedAt=start+1;p.priorOrderMarkets=[];}],
     ['expired audit',a=>a.validatedAt-=5000],
     ['prior window',a=>a.validatedAt-=1001],
     ['future',a=>a.validatedAt++],

@@ -638,6 +638,17 @@ test('ordinary forecast cannot publish after the market rolls while its archive 
   }finally{archive.resolve();await pending;s.stop();}
 });
 
+function useTargetMarket(market){
+  const o=market.observation;
+  const about='Will BTC be at or above the $100.00 target price at the end of the 15-minute window (6:45 PM - 7:00 PM EST)? '
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 7:00 PM EST on Saturday, November 14, 2026.";
+  const terms=Market.parseAbout(about,o.title,o.window);
+  assert.ok(terms);
+  market.observation=PublicRecords.sanitizeObservation({...o,terms,pairs:o.pairs.map(row=>({...row,
+    quoteEvidence:{...row.quoteEvidence,symbol:'BTC15M-26NOV141900-00'}}))});
+}
+
 function manualContinuationFixture(options={}){
   const end=Date.parse('2026-11-14T23:45:00Z');
   let now=end-9000,market=continuityMarket(now,0,true),calls=0,heldRound;
@@ -653,11 +664,13 @@ function manualContinuationFixture(options={}){
       options.onScope?.(proof);
       if(!options.scopePriorOrders||!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;
       heldRound=undefined;
+      options.afterScope?.();
       return true;
     },
     appendForecast:options.appendForecast||(()=>{}),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
   function at(time,quarter,source){
     now=time;market=continuityMarket(now,quarter,true);
+    if(source==='target')useTargetMarket(market);
     if(source==='reconnected')market.observation.acquisition.generation=connection.generation;
     if(source==='btc_missing')market.spot=null;
     if(source==='missing')market.observation=null;
@@ -1063,6 +1076,48 @@ test('Manual execution hold continues ratings only in the adjacent quarter on th
     assert.equal(provider.status().analysisSession.deadline,proof.deadline);
     at(Date.parse(proof.deadline),2);assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),3);
   }finally{provider.stop();}
+});
+
+for(const mode of ['manual','auto'])test('P0 '+mode+' target rollover requires the same live pause and a matching mode audit',async()=>{
+  for(const fault of ['none','other audit','other mode','expired','wrong hold','stop','stop during scope','reversed clock','stale confirmation']){
+    let scopes=0;
+    const f=manualContinuationFixture({scopePriorOrders:true,onScope(){scopes++;},afterScope(){
+      if(fault==='stop during scope')f.provider.control({action:'stop',commandId:4});
+      if(fault==='reversed clock')f.at(f.end+999,1,'target');
+      if(fault==='stale confirmation')f.at(f.end+5000,1,'target');
+    }});
+    try{
+      const initial=f.start(true,3,mode);
+      assert.equal((await f.provider.tick()).status,'forecast_recorded');
+      const pause=f.hold().manualRatingsPause;
+      f.at(f.end+1000,1,'target');
+      const entry=f.priorOrderStart(pause),other=mode==='auto'?'manual':'auto';
+      entry.currentEntryAudit={schema:(fault==='other audit'?other:mode)+'-current-entry-audit/v1',
+        roundKey:entry.roundKey,contractFingerprint:entry.contractFingerprint,
+        coverageStartedAt:Date.parse(pause.windowStart)+60000,validatedAt:f.end};
+      if(fault==='expired')entry.currentEntryAudit.validatedAt-=5000;
+      if(fault==='wrong hold')entry.priorOrderMarkets=[];
+      const body={action:'continue_manual_ratings',...pause,commandId:3,successor:f.successor(),priorOrderStart:entry,
+        ...((fault==='other mode'?other:mode)==='auto'?{autoContinuation:true}:{})};
+      if(fault==='stop')f.provider.stop();
+      const result=f.provider.control(body);
+      assert.equal(result.analysisSession.deadline,initial.analysisSession.deadline);
+      assert.equal(result[other+'EntryContinuation'],undefined);
+      if(fault==='none'){
+        assert.deepEqual(result[mode+'EntryContinuation'],body.successor);
+        assert.equal(result.running,true);
+        assert.equal(result.lastForecast,null);
+        assert.equal((await f.provider.tick()).status,'not_due');
+        assert.equal(f.provider.control({...body,commandId:5})[mode+'EntryContinuation'],undefined);
+        assert.equal(scopes,1);
+      }else{
+        assert.equal(result[mode+'EntryContinuation'],undefined,fault);
+        assert.equal(result.running,false,fault);
+        assert.equal(scopes,['stop during scope','reversed clock','stale confirmation'].includes(fault)?1:0,fault);
+      }
+      assert.equal(f.calls(),1);
+    }finally{f.provider.stop();}
+  }
 });
 
 test('Manual continuation scopes an earlier order only for the exact successor and keeps its original cadence',async()=>{
@@ -1957,16 +2012,7 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
   safety();
   if(restoreSupervisor)supervisor=createSupervisor();
   now+=2000+(delayedCycles-1)*900000;market=continuityMarket(now,delayedCycles,withExchangeIdentity);
-  if(target){
-    const o=market.observation;
-    const about='Will BTC be at or above the $100.00 target price at the end of the 15-minute window (6:45 PM - 7:00 PM EST)? '
-      +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
-      +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 7:00 PM EST on Saturday, November 14, 2026.";
-    const terms=Market.parseAbout(about,o.title,o.window);
-    assert.ok(terms);
-    market.observation=PublicRecords.sanitizeObservation({...o,terms,pairs:o.pairs.map(row=>({...row,
-      quoteEvidence:{...row.quoteEvidence,symbol:'BTC15M-26NOV141900-00'}}))});
-  }
+  if(target)useTargetMarket(market);
   const heldSafety=safety();
   if(target)assert.equal(heldSafety.ratingsOnlyReady,true,JSON.stringify(heldSafety.reasons));
   const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>{
@@ -2027,6 +2073,7 @@ test('explicit Manual Buy recheck holds the same countdown and requires a new fo
 test('explicit Manual Buy recheck rejects substituted sessions, actions and incomplete proofs',()=>{
   for(const [name,change] of Object.entries({
     auto:b=>b.mode='auto', implicit:b=>b.action='promote_ratings_entry', stale:b=>b.priorOrderStart.currentEntryAudit.validatedAt-=5000,
+    autoProof:b=>b.priorOrderStart.currentEntryAudit.schema='auto-current-entry-audit/v1',
     missing:b=>delete b.priorOrderStart.currentEntryAudit, ordinary:b=>b.priorOrderStart.currentEntryAudit.schema='current-entry-audit/v1',
     deadline:b=>b.deadline=null, generation:b=>b.observerGeneration='other', incident:b=>b.incidentId='other',
     extra:b=>b.intent='start', instrument:b=>b.priorOrderStart.instrumentId='other'
@@ -2042,9 +2089,44 @@ test('explicit Manual Buy recheck rejects substituted sessions, actions and inco
     const f=ratingsEntryFixture(3,{manualRatingsCountdown:direct,target:true});
     const request=manualCheck(f);
     request.priorOrderStart.currentEntryAudit.coverageStartedAt++;
+    request.priorOrderStart.priorOrderMarkets=[];
     const status=f.provider.control(request);
     assert.equal(status.promotionRefusal,direct?'promotion_scope_history':'promotion_inactive');
     assert.equal(status.purpose,'ratings_only');assert.equal(f.scopes(),direct?1:0);
+  }
+});
+
+test('P0 Manual mid-window recheck requires a matched prior attempt with timely coverage',()=>{
+  for(const scenario of ['covered','late','missing']){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:true,target:true});
+    try{
+      const request=manualCheck(f),proof=request.priorOrderStart,session=f.provider.status().analysisSession;
+      proof.currentEntryAudit.coverageStartedAt=scenario==='late'?Date.parse(f.incidents()[0].firstSeenAt)+1:Date.parse(f.original.start)+60000;
+      if(scenario==='missing')proof.priorOrderMarkets=[];
+      const result=f.provider.control(request);
+      assert.deepEqual(result.analysisSession,session);
+      assert.equal(result.purpose,scenario==='covered'?null:'ratings_only');
+      assert.equal(result.promotionRefusal,scenario==='covered'?undefined:'promotion_scope_history');
+      assert.equal(result.forecastRefreshPending,scenario==='covered');
+      assert.equal(f.calls(),0);
+    }finally{f.provider.stop();}
+  }
+});
+
+test('P0 Auto target proof cannot promote a generic or Manual ratings session',()=>{
+  for(const direct of [true,false]){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:direct,target:true});
+    try{
+      const body=manualCheck(f);
+      body.mode='auto';
+      body.priorOrderStart.currentEntryAudit.schema='auto-current-entry-audit/v1';
+      if(!direct)body.action='promote_ratings_entry';
+      const result=f.provider.control(body);
+      assert.equal(result.promotionRefusal,'promotion_proof_mismatch');
+      assert.equal(result.purpose,'ratings_only');
+      assert.equal(f.scopes(),0);
+      assert.equal(f.calls(),0);
+    }finally{f.provider.stop();}
   }
 });
 

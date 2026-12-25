@@ -8,14 +8,16 @@ const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
 const fresh=(value,now)=>{const n=age(value,now);return n!==null&&n>=0&&n<5000;};
 const MANUAL_AUDIT='manual-current-entry-audit/v1';
-function priorStartProofShape(proof,at,allowManual=false){
+const AUTO_AUDIT='auto-current-entry-audit/v1';
+function priorStartProofShape(proof,at,targetMode=null){
   if(!proof||typeof proof!=='object'||Array.isArray(proof))return false;
   const keys=Object.keys(proof).sort().join(',');
   if(keys==='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol')return true;
   const audit=proof.currentEntryAudit;
   return keys==='contractFingerprint,currentEntryAudit,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
     &&audit&&typeof audit==='object'&&!Array.isArray(audit)&&Object.keys(audit).sort().join(',')==='contractFingerprint,coverageStartedAt,roundKey,schema,validatedAt'
-    &&(audit.schema==='current-entry-audit/v1'||allowManual===true&&audit.schema===MANUAL_AUDIT)
+    &&(audit.schema==='current-entry-audit/v1'||targetMode==='manual'&&audit.schema===MANUAL_AUDIT
+      ||targetMode==='auto'&&audit.schema===AUTO_AUDIT)
     &&audit.roundKey===proof.roundKey&&audit.contractFingerprint===proof.contractFingerprint
     &&Number.isSafeInteger(audit.coverageStartedAt)&&audit.coverageStartedAt>=0&&audit.coverageStartedAt<=audit.validatedAt
     &&Number.isSafeInteger(audit.validatedAt)&&audit.validatedAt<=at&&at-audit.validatedAt<5000;
@@ -357,7 +359,9 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   function scopePriorOrderStart(proof,observation,captureAccepted,reportRefusal=()=>{}){
     const issue=active(),s=lastInput?.snapshot,connection=lastInput?.connection,at=now();
     const refuse=reason=>{reportRefusal(reason);return false;};
-    if(!priorStartProofShape(proof,at,true)
+    const audit=proof?.currentEntryAudit;
+    const targetMode=audit?.schema===AUTO_AUDIT?'auto':audit?.schema===MANUAL_AUDIT?'manual':null;
+    if(!priorStartProofShape(proof,at,targetMode)
       ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')
       ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r)))
       return refuse('promotion_scope_incident');
@@ -367,14 +371,12 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       ||!connection?.instanceId||connection.connected!==true||!connection.generation||proof.observerGeneration!==connection.generation
       ||s.acquisition?.generation!==connection.generation||s.liveUsable!==true||!fresh(s.observedAt,at)
       ||!fresh(s.spotContext?.observedAt,at)||!freshPair(s,at))return refuse('promotion_scope_capture');
-    const audit=proof.currentEntryAudit,manual=audit?.schema===MANUAL_AUDIT;
-    const family=manual?'closing_brti_at_least_target':'closing_brti_at_least_opening_brti';
+    const family=targetMode?'closing_brti_at_least_target':'closing_brti_at_least_opening_brti';
     if(btcSettlementSemantics(s)!==family||proof.roundKey!==s.roundKey)return refuse('promotion_scope_market');
-    // A Manual start can retire an older window's hold only with independent coverage
-    // of that incident. A broker history row alone cannot establish this.
-    if(manual&&!(priorIncidentBound(issue,s,lastInput)&&issue.acknowledged===false
+    // Mid-window enrollment also needs an exact historical row. The rowless fallback below requires full-window coverage.
+    if(targetMode&&!(priorIncidentBound(issue,s,lastInput)&&issue.acknowledged===false
       &&Date.parse(issue.firstSeenAt)>=Date.parse(issue.window.start)&&Date.parse(issue.firstSeenAt)<Date.parse(issue.window.end)
-      &&audit.coverageStartedAt<=Date.parse(issue.window.start)&&audit.validatedAt>=Date.parse(s.window.start)
+      &&audit.coverageStartedAt<=Date.parse(issue.firstSeenAt)&&audit.validatedAt>=Date.parse(s.window.start)
       &&status().ratingsOnlyReady===true))return refuse('promotion_scope_history');
     if(!Array.isArray(proof.priorOrderMarkets)||proof.priorOrderMarkets.length>1000)
       return refuse('promotion_scope_history');

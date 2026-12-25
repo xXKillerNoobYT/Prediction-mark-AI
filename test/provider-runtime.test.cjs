@@ -41,6 +41,9 @@ test('prior-order Start checks all four provider flags and returns only the curr
     for(const name of Object.keys(flags))for(const value of [true,undefined]){
       flags[name]=value;assert.equal((await post()).code,409);flags[name]=false;
     }
+    flags.manualRatingsPause={observerGeneration:generation};
+    assert.equal((await post()).code,409);
+    delete flags.manualRatingsPause;
     assert.equal(scopeCalls,0);
     const authorize=supervisor.scopePriorOrderStart;
     for(const reason of ['promotion_scope_market','promotion_scope_history','PRIVATE_CANARY']){
