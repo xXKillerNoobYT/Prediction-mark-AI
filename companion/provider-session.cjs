@@ -66,6 +66,13 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   let state = 'not_connected';
   let lastError=null,episodeFailures=0,providerNotBefore=null;
   let lastStartedAt = -Infinity;
+  let lastGapMs=null,lastDueWait=null;
+  // Preserve the latest blocked due tick across recovery. Only a request moves the cadence clock.
+  function noteWait(reason){
+    if(!Number.isFinite(lastStartedAt))return;
+    const at=now(),overdueMs=at-(lastStartedAt+settings.intervalSeconds*1000);
+    if(overdueMs>=0)lastDueWait={at:new Date(at).toISOString(),reason,overdueMs};
+  }
   let lastStartedRound = null;
   let savedKey = {supported:!!credentialStore?.supported, saved:false, reason:credentialStore?.supported ? 'not_saved' : 'unsupported'};
   if (credentialStore?.supported) {
@@ -743,7 +750,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     if (body.action === 'start' && key && (body.newSession===true||['idle','completed'].includes(analysisSession.phase))) {
       forecastRefreshPending=false;
       analysisSession={phase:'waiting',anchorStart:null,firstPartial:false}; persist();
-      lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;
+      lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;lastGapMs=null;lastDueWait=null;
     }
     cancel();waitUntil=null;
     if (body.action === 'disconnect') {key='';keyEpoch++;keyCosts.invalidate();}
@@ -816,6 +823,8 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
       lastError:lastError?{...lastError}:null,retryAt:lastError?.retryAt??null,
       decisionMath:current?.decisionMath || null,
+      cadence:{lastStartedAt:Number.isFinite(lastStartedAt)?new Date(lastStartedAt).toISOString():null,
+        lastGapMs,lastDueWait:lastDueWait&&{...lastDueWait}},
       calls, discarded, reportedCost:cost,runningCostEstimate:runningCostEstimate(),costStudy:keyCosts.status(),
       supportsRoundLimitOnly:true,persistence:{...persistence,coverageStartedAt,priorCoverage:'unknown'},analysisSession:sessionStatus,
       recommendation:eligibleRecommendation,
@@ -831,26 +840,30 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   async function tick() {
     const safety=enforceSafety();reconcileSession(null);
     if (!running || !key) return {status:'not_started'};
-    if(safety&&safety.ready!==true&&!(ratingsOnly()&&safety.ratingsOnlyReady===true))return {status:'waiting_for_current_data'};
-    if (busy) return {status:'busy'};
-    if(lastError&&(lastError.recovery==='manual'||now()<Date.parse(lastError.retryAt))){failureState();return {status:state,code:lastError.code,retryAt:lastError.retryAt};}
+    if(safety&&safety.ready!==true&&!(ratingsOnly()&&safety.ratingsOnlyReady===true)){
+      noteWait('safety_wait');return {status:'waiting_for_current_data'};
+    }
+    if (busy) {noteWait('busy');return {status:'busy'};}
+    if(lastError&&(lastError.recovery==='manual'||now()<Date.parse(lastError.retryAt))){noteWait('provider_delay');failureState();return {status:state,code:lastError.code,retryAt:lastError.retryAt};}
     let packet;
     try{packet=readContext(settings);contextFailure=null;}
     catch(error){
       contextFailure=contextReason(error);lastForecast=null;graceForecast=null;forecastRefreshPending=true;state='waiting_for_current_data';
-      return {status:'context_unavailable',reason:contextFailure};
+      noteWait('context_unavailable');return {status:'context_unavailable',reason:contextFailure};
     }
     reconcileSession(packet);
     reconcileManualMarket(packet,safety);
     if (!running) return {status:'not_started'};
-    if (analysisSession.phase !== 'active') return {status:'waiting_for_current_data'};
-    if(waitUntil!==null){state='waiting_for_next_cycle';return {status:state};}
-    if(!requestReady(packet)){state='waiting_for_current_data';return {status:state};}
+    if (analysisSession.phase !== 'active') {noteWait('session_wait');return {status:'waiting_for_current_data'};}
+    if(waitUntil!==null){noteWait('next_cycle');state='waiting_for_next_cycle';return {status:state};}
+    if(!requestReady(packet)){noteWait('request_not_ready');state='waiting_for_current_data';return {status:state};}
     bindRatingsObservation(packet.current?.observation);
     if(!running)return {status:'not_started'};
     const capture=packet.current?.observation?.acquisition;
     const captureId=capture?JSON.stringify([capture.generation,capture.cycleId]):null;
-    if(requireLive&&(!captureId||captureId===lastRequestedCapture)){state='waiting_for_current_data';return {status:state};}
+    if(requireLive&&(!captureId||captureId===lastRequestedCapture)){
+      noteWait(captureId?'duplicate_capture':'capture_missing');state='waiting_for_current_data';return {status:state};
+    }
     const roundChanged = packet.current?.usable && packet.current.observation?.roundKey
       && lastStartedRound && packet.current.observation.roundKey !== lastStartedRound;
     const nextDue=lastStartedAt+settings.intervalSeconds*1000;
@@ -871,7 +884,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     const attachedImage = currentImage(packet);
     const researchOnly = !packet.current.usable && !!attachedImage && eligibleImageContext(packet);
     if ((!packet.current.usable && !researchOnly) || !observation?.roundKey || packet.evidenceAvailability?.archiveStatus === 'unavailable') {
-      state = 'waiting_for_current_data'; return {status:state};
+      noteWait('inputs_unavailable');state = 'waiting_for_current_data'; return {status:state};
     }
     if (attachedImage) {
       const {captureToken:unusedCaptureToken,...imageStatus} = screenshotStatus(packet);
@@ -883,7 +896,10 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     const contractSignature=contractFingerprint(observation);
     const expiry = inputExpiryMs(observation,packet.current.spotContext,Date.parse(packet.asOf),attachedImage?.metadata||null);
     if(lastError?.recovery==='cooldown')episodeFailures=0;
-    busy = true; state = 'requesting'; lastStartedAt = now(); lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
+    const previousStart=lastStartedAt;
+    busy = true; state = 'requesting'; lastStartedAt = now();
+    lastGapMs=Number.isFinite(previousStart)?lastStartedAt-previousStart:null;
+    lastStartedRound = observation.roundKey;lastRequestedCapture=captureId; calls++; persist();
     if(ratingsOnly() && stateStore?.supported && !persistence.available){
       calls--;busy=false;enforceSafety();return {status:'not_started'};
     }

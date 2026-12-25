@@ -358,6 +358,56 @@ test('forecast distinguishes verified empty payouts from missing, stale, future 
   assert.doesNotMatch(JSON.stringify(requests),/PRIVATE_MARKER/);
 });
 
+test('DEC25 cadence observes overdue busy and safety waits without another request',async t=>{
+  const {provider,start,f,safety,calls,respond}=ratingsFixture(3);
+  t.after(()=>provider.stop());
+  provider.updateSettings({...provider.status().settings,intervalSeconds:24});
+  provider.control(start);
+  const pending=provider.tick();
+  f.advance(24001);
+  assert.equal((await provider.tick()).status,'busy');
+  assert.deepEqual(provider.status().cadence.lastDueWait,{at:new Date(f.now()).toISOString(),reason:'busy',overdueMs:1});
+  safety.ratingsOnlyReady=false;safety.ratingsOnlyMarket.boundary=true;
+  assert.equal((await provider.tick()).status,'waiting_for_current_data');
+  assert.equal(provider.status().cadence.lastDueWait.reason,'safety_wait');
+  respond();assert.equal((await pending).status,'discarded');
+  assert.equal(provider.status().lastForecast,null);assert.equal(calls(),1);
+});
+
+test('DEC25 cadence separates late capture eligibility from duplicate calls at 24 seconds',async t=>{
+  const f=fixture(),sent=[];let cycle=1,issued=1;
+  const provider=createProviderSession({now:f.now,requireLive:true,appendForecast:()=>{},
+    getContext(settings){
+      const at=f.current().observedAt,health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
+      return f.history.packet({...f.current(),sourceHealth:health,acquisition:{
+        generation:'fixture',cycleId:cycle,status:'paired',capturedAt:at,eventReadAt:at,spotReadAt:at}},
+      {price:'$63,800.00',observedAt:at,...health},f.now(),settings);
+    },
+    requestReady:packet=>packet.current.usable&&cycle===issued,
+    fetchImpl:async()=>{sent.push(f.now());return new Response(JSON.stringify(response()));}});
+  t.after(()=>provider.stop());
+  provider.updateSettings({...provider.status().settings,intervalSeconds:24});enable(provider);
+  const advance=ms=>{f.advance(ms);f.quoteTime();f.spot('$63,800.00');};
+  assert.equal((await provider.tick()).status,'forecast_recorded');
+  issued++;advance(23999);await provider.tick();
+  assert.equal(provider.status().cadence.lastDueWait,null);
+  advance(1);assert.equal((await provider.tick()).status,'waiting_for_current_data');
+  assert.equal(provider.status().cadence.lastDueWait.reason,'request_not_ready');
+  advance(16082);await provider.tick();
+  const wait={at:new Date(BASE+40082).toISOString(),reason:'request_not_ready',overdueMs:16082};
+  assert.deepEqual(provider.status().cadence.lastDueWait,wait);
+  assert.equal(provider.status().estimateValidity.forecastCurrent,false);
+  cycle=issued;advance(1);
+  const pending=provider.tick();assert.equal((await provider.tick()).status,'busy');
+  assert.equal((await pending).status,'forecast_recorded');
+  assert.deepEqual(provider.status().cadence,{lastStartedAt:new Date(BASE+40083).toISOString(),lastGapMs:40083,lastDueWait:wait});
+  advance(24000);await provider.tick();
+  assert.equal(provider.status().cadence.lastDueWait.reason,'duplicate_capture');
+  assert.deepEqual(sent,[BASE,BASE+40083]);assert.equal(provider.status().reportedCost,.002);
+  provider.control({action:'stop',commandId:3});provider.control({action:'start',newSession:true,commandId:4});
+  assert.deepEqual(provider.status().cadence,{lastStartedAt:null,lastGapMs:null,lastDueWait:null});
+});
+
 test('one-second captures keep an accepted WAIT rating visible until its original expiry on a 30-second Jev cadence',async t=>{
   const f=fixture(),sent=[];let capture=1,issued=1,trusted=true;
   const recorded=packet=>trusted && packet.current.liveUsable && packet.current.observation.acquisition?.generation==='fixture'
