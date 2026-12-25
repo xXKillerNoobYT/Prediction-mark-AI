@@ -237,15 +237,23 @@ test('split market ticket requires independent explicit identity on the current 
     assert.deepEqual(result.rejected.filter(([,value])=>JSON.stringify(value)!==JSON.stringify(locked)).map(([name])=>name),[]);
 }));
 
-async function splitChecks({feed,receipts,auto=false}){
+test('split secondary heading preserves public scan and verified private READ on the same market',()=>withSplitPage(async(page,feed)=>{
+  await page.addScriptTag({path:require.resolve('../extension/proposals.js')});
+  const result=await page.evaluate(splitChecks,{feed,headings:true});
+  assert.deepEqual(result.rejected,[]);
+  assert.equal(result.interactions,0);
+}));
+
+async function splitChecks({feed,receipts,auto=false,headings=false}){
     const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
     document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
     const names={YES:'Up',NO:'Down'};
-    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2}={}){
+    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2,heading}={}){
       document.body.innerHTML=original;
+      if(heading)document.querySelector('main h1').outerHTML=heading;
       const prices=feed.records.find(r=>r.type==='quote').value.book;
       prices[side]={bid:ask-1,ask};prices[side==='YES'?'NO':'YES']={bid:100-ask,ask:101-ask};
-      const {observation:o}=await inspect(null,false,{publicBook:feed}),at=o.observedAt;
+      const {observation:o,diagnostics}=await inspect(null,false,{publicBook:feed}),at=o.observedAt;
       const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
       const observation=PublicRecords.sanitizeObservation({...o,spotContext:spot,acquisition:{
         status:'paired',generation:'fixture',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}});
@@ -293,11 +301,47 @@ async function splitChecks({feed,receipts,auto=false}){
       }
       form.querySelector('#review').onclick=review;
       const controller=OrderController.create({adapter,now:()=>env.now,readExecutionBook:()=>book});
-      return {form,env,adapter,controller,proposal,review,book};
+      return {form,env,adapter,controller,proposal,review,book,diagnostics};
     }
     const rejected=[];
     let submits=0;
     document.addEventListener('submit',event=>{event.preventDefault();submits++;},true);
+    const secondary='<h2>BTC 15 min</h2>',aria='<div role="heading" aria-level="1">BTC 15 min</div>';
+    if(headings){
+      for(const heading of [secondary,'<h3>BTC 15 min</h3>',aria,'<div role="heading">BTC 15 min</div>']){
+        for(const side of ['YES','NO']){
+          const {env,diagnostics}=await setup(side,side,false,false,{heading});
+          chrome.storage.local.get=async keys=>structuredClone(Object.fromEntries(keys.map(k=>[k,env[k]])));
+          const message={type:'privateTicket',event:'READ',tabId:1,commandId:1,expiresAt:now+1500};
+          const reply=await new Promise(resolve=>window.receive(message,{id:chrome.runtime.id},resolve));
+          const {ticket,binding,liveUsable}=reply.snapshot;
+          if(diagnostics.titleCheck!=='split_heading'||!liveUsable||!ticket.verified||binding?.side!==side
+            ||binding.roundKey!==env.observation.roundKey||ticket.limitCents!==39)
+            rejected.push([heading,side,diagnostics.titleCheck,ticket.identityReason]);
+        }
+      }
+      for(const [fault,change] of Object.entries({
+        duplicate:h=>h.after(h.cloneNode(true)),
+        conflicting:h=>h.insertAdjacentHTML('afterend','<h1>Other market</h1>'),
+        hidden:h=>h.style.opacity='0',
+        hiddenParent:h=>h.parentElement.setAttribute('aria-hidden','true'),
+        wrongRole:h=>h.setAttribute('role','button'),
+        wrongName:h=>h.setAttribute('aria-label','Other market'),
+        plain:h=>h.outerHTML='<div>BTC 15 min</div>',
+        inForm:h=>document.querySelector('form').prepend(h),
+        wrongRange:h=>h.parentElement.querySelector('span').textContent='6:15–6:30 PM EST',
+        stale:(_h,e)=>e.now+=5000,
+        differentTarget:(_h,_e,f)=>f.querySelector('h2').textContent='Target price: $49,032.54',
+        price:(_h,_e,f)=>f.querySelector('#NO').textContent='Down · 40¢',
+        noSide:(_h,_e,f)=>f.querySelector('#NO').removeAttribute('aria-pressed')
+      })){
+        const {adapter,form,env}=await setup('NO','NO',false,false,{heading:secondary});
+        change(document.querySelector('main header h2'),env,form);
+        const s=adapter.read(1);
+        if(s.ticket.verified||s.binding?.roundKey)rejected.push([fault,s.ticket.identityReason]);
+      }
+      return {rejected,interactions:window.interactions};
+    }
     if(auto&&!receipts){
       for(const side of ['YES','NO']){
         const other=side==='YES'?'NO':'YES';
@@ -360,7 +404,8 @@ async function splitChecks({feed,receipts,auto=false}){
         'generation','finalOwner','wrongContract','staleUpdate','unrelated','swappedAction','duplicateForm','oldId','finalDefault','finalSubmit'];
       for(const side of ['YES','NO'])for(const fault of faults){
         const other=side==='YES'?'NO':'YES',explicit=auto&&fault==='prior';
-        const {form,env,adapter,book,controller,proposal}=await setup(side,auto&&!explicit?other:side,explicit);
+        const heading=fault==='pending'?secondary:fault==='missing'?aria:null;
+        const {form,env,adapter,book,controller,proposal}=await setup(side,auto&&!explicit?other:side,explicit,auto,{heading});
         if(fault==='prior'){
           book.historicalAccounting=true;
           book.priorOwnedRounds=[{state:'UNKNOWN',roundKey:'previous',historical:true,reviewId:'old',sourceUrl:'https://robinhood.com/events/previous',

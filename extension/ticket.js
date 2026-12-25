@@ -51,8 +51,8 @@
         ||input.labels?.length!==1)return null;
       const caption=input.labels[0],buttons=caption.querySelectorAll('button'),button=buttons[0];
       if(buttons.length!==1||caption.querySelectorAll('input,select,textarea').length!==1)return null;
-      const quote=name?name.slice(0,-suffix.length-1):text(caption),titles=document.querySelectorAll('h1');
-      if(titles.length!==1||text(titles[0])!=='BTC 15 min'||caption.control!==input||!caption.contains(input)
+      const quote=name?name.slice(0,-suffix.length-1):text(caption);
+      if(!splitHeading()||caption.control!==input||!caption.contains(input)
         ||input.id&&document.querySelectorAll('#'+CSS.escape(input.id)).length!==1
         ||button.type!=='button'||!shown(button)||!enabledControl(button)
         ||button.getAttribute('aria-label')!==suffix||button.hasAttribute('aria-labelledby')||text(button)
@@ -332,6 +332,21 @@
     }
     const shown=node=>visible(node)&&!node.closest('[hidden],[inert],[aria-hidden="true"]')
       &&(!node.checkVisibility||node.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+    // Mirror the public scanner's split heading only when there is no h1.
+    // A hidden, duplicate or conflicting primary heading is never a fallback.
+    function marketHeading(){
+      const titles=document.querySelectorAll('h1');
+      if(titles.length)return titles.length===1&&visible(titles[0])?titles[0]:null;
+      const matches=Array.from(document.querySelectorAll('h2,h3,[role="heading"]'))
+        .filter(node=>text(node)==='BTC 15 min');
+      const node=matches[0];
+      if(matches.length!==1||!shown(node)||!node.closest('main')||node.closest('form,button,a,[role="dialog"]')
+        ||node.matches('[role]:not([role="heading"]),[aria-labelledby]')
+        ||node.hasAttribute('aria-label')&&normalized(node.getAttribute('aria-label'))!==text(node)
+        ||node.hasAttribute('aria-level')&&!['1','2','3'].includes(node.getAttribute('aria-level')))return null;
+      return node;
+    }
+    const splitHeading=()=>text(marketHeading())==='BTC 15 min';
     // innerText alone still includes transparent text. Inspect each caption
     // separately from its embedded control, whose value is checked below.
     function splitCaptionShown(node,control=null,detail=null){
@@ -379,7 +394,7 @@
     const splitButton=(node,form)=>node?.tagName==='BUTTON'&&node.type==='button'&&node.form===form;
     const directionName=side=>side==='YES'?'Up':side==='NO'?'Down':null;
     function splitDirection(form,o){
-      if(!targetMarket(o)||text(document.querySelector('h1'))!=='BTC 15 min'||o.title==='BTC 15 min'
+      if(!targetMarket(o)||!splitHeading()||o.title==='BTC 15 min'
         ||ticketHeadings(form).length||!enabledControl(form))return null;
       const buttons=Array.from(form.querySelectorAll('button,[role="button"],[role="tab"]'));
       const directions=buttons.filter(n=>/^(Up|Down)\b/i.test(text(n)));
@@ -563,7 +578,8 @@
     }
     function splitTitleProblem(o,heading,env,time,tabId){
       if(typeof splitSummaryConflict!=='function'||typeof closingSlug!=='function'||text(heading)!=='BTC 15 min'
-        ||![o.title,o.title+' | Robinhood'].includes(document.title)||document.querySelectorAll('h1,[role="heading"][aria-level="1"]').length!==1)return 'split_heading';
+        ||![o.title,o.title+' | Robinhood'].includes(document.title)
+        ||Array.from(document.querySelectorAll('[role="heading"][aria-level="1"]')).some(node=>node!==heading))return 'split_heading';
       if(!Array.isArray(o.pairs)||o.pairs.length!==2||o.pairs.some(pair=>!pair?.quoteEvidence))return 'split_book';
       const problem=summaryOrigin?.split&&!summaryOrigin.split.revoked?splitReviewProblem(summaryOrigin,env,tabId,time):splitTicketProblem(o);
       if(problem!==null)return problem;
@@ -598,9 +614,9 @@
       if(!o?.terms)return 'market_terms';
       if(url!==o.sourceUrl)return 'market_route';
       if(!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return 'market_window';
-      const titles=document.querySelectorAll('h1');
-      if(titles.length!==1||!visible(titles[0]))return 'market_heading';
-      return !summaryOrigin?.split&&text(titles[0])===o.title?null:splitTitleProblem(o,titles[0],env,time,tabId);
+      const heading=marketHeading();
+      if(!heading)return 'market_heading';
+      return !summaryOrigin?.split&&heading.tagName==='H1'&&text(heading)===o.title?null:splitTitleProblem(o,heading,env,time,tabId);
     }
     function readAccount(tabId){
       const env=readPublic(),o=env.observation,time=now(),url=location.origin+location.pathname;
@@ -662,7 +678,7 @@
           &&!all(scope,'input, select, textarea').length&&summaryReview(scope,o))continue;
         const identity=headings.length===1&&ticketIdentity(scope,o,headings[0]);
         if(headings.length&&!identity)return {...empty,ticket:{verified:false,reason:'ticket_contract_identity'}};
-        const direction=!identity&&text(document.querySelector('h1'))==='BTC 15 min'?splitDirection(scope,o):null;
+        const direction=!identity&&splitHeading()?splitDirection(scope,o):null;
         const candidate=entryFields(scope,identity,direction);
         if(!candidate)continue;
         mappingReason='ticket_contract_identity';
@@ -677,7 +693,7 @@
         feesCents:cents(value(c.scope,['Fees','Estimated fees']))};
       const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
         side:c.side,mode:c.mode,threshold:env.strengthThreshold||7,contractFingerprint:empty.contractFingerprint,mappingId:[id(c.quantity),id(c.price),c.unit,selected(c.scope,'Buy in'),selected(c.scope,'Time in force')].join('|')};
-      const parsed=privateState(o,ticket);fields={...c,split:text(document.querySelector('h1'))==='BTC 15 min'};
+      const parsed=privateState(o,ticket);fields={...c,split:splitHeading()};
       const currentPair=o.pairs?.find(pair=>pair.side===c.side);
       return {...empty,binding,threshold:binding.threshold,observedAt:new Date(time).toISOString(),ticket,...parsed,
         currentQuoteObservedAt:currentPair?currentPair.observedAt||o.observedAt:null,inputFingerprint:P.marketFingerprint(o,env.spot)};
@@ -971,7 +987,7 @@
         if(conflictingTarget(snapshot))return snapshot.ticket;
       }
       let scope=fields?.scope;
-      const splitBuy=proposal.action==='BUY'&&text(document.querySelector('h1'))==='BTC 15 min';
+      const splitBuy=proposal.action==='BUY'&&splitHeading();
       if(fields?.direction&&!splitBuy)return {verified:false,reason:'selected_action_unverified'};
       if(splitBuy){
         const consent=check,book=readExecutionBook(),ledgerId=book?.ledgerId,runId=book?.activeRun?.runId;
@@ -982,7 +998,7 @@
           return currentSplitBuy(proposal,env,tabId,now(),live)&&live.ledgerId===ledgerId
             &&live.activeRun.mode===mode&&splitMinimum(live)===minRating
             &&live?.activeRun?.runId===runId&&env.observation.exchangeContractId===instrumentId
-            &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&text(document.querySelector('h1'))==='BTC 15 min'&&consent();
+            &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&splitHeading()&&consent();
         };
         if(!check())return {verified:false,reason:'selected_action_unverified'};
       }
@@ -1063,7 +1079,7 @@
       if(splitBuy){
         const env=readPublic(),market=env.observation;
         if(!currentSplitBuy(proposal,env,tabId,now())||fields.scope!==scope||!firstBuyTicket(scope)
-          ||text(document.querySelector('h1'))!=='BTC 15 min'||!review||!splitTextMatches(scope,review,'Review order')
+          ||!splitHeading()||!review||!splitTextMatches(scope,review,'Review order')
           ||!Object.keys(account.binding).every(key=>account.binding[key]===after.binding[key]))return {verified:false,reason:'contract_changed'};
         const book=readExecutionBook();
         split={proposal:structuredClone(proposal),direction:!!fields.direction,price:fields.price,quantity:fields.quantity,instrumentId:market.exchangeContractId,
