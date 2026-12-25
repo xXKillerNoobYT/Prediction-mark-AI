@@ -9,6 +9,24 @@ const checkpoints = Array.from({length:29}, (_, i) => 870 - 30*i);
 const cents = value => Math.round(Number(value.replace(/[$,]/g,''))*100);
 const sideOf = gap => gap > 0 ? 'YES' : gap < 0 ? 'NO' : null;
 
+function validEventBook(event,index) {
+  const {pairs,terms,roundKey,exchangeContractId,conflicts}=event;
+  return index?.status==='observed' && typeof index.usd==='number' && index.usd>0 && index.usd<1e9
+    && Math.round(index.usd*100)/100===index.usd && terms && roundKey && exchangeContractId && !conflicts.length
+    && pairs.length===2 && ['YES','NO'].every(side=>pairs.some(pair=>pair.side===side))
+    && !!pairs[0].quoteEvidence?.eventId && pairs.every(pair=>pair.provenance==='companion-public-book'
+      && pair.quoteEvidence?.instrumentId===exchangeContractId && pair.quoteEvidence?.eventId===pairs[0].quoteEvidence.eventId
+      && pair.quoteEvidence?.eventState==='ARSENAL_EVENT_STATE_ACTIVE'
+      && pair.quoteEvidence?.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE'
+      && Number.isFinite(pair.bid) && Number.isFinite(pair.ask));
+}
+
+function pairBinding(event) {
+  const acquisition=event?.acquisition;
+  return acquisition?.status==='paired' ? JSON.stringify([event.roundKey,acquisition.generation,acquisition.cycleId,
+    acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt]) : null;
+}
+
 function summarize({end, target, prices}) {
   // A suffix can prove a crossing despite a gap. Only uninterrupted coverage proves no crossing.
   let index = prices.length - 1, next = end, covered = true;
@@ -175,14 +193,12 @@ function createBtcCycles(file) {
     current = live = curves = null;
   }
 
-  function observe(event, index, now) {
+  function writeRead(event, index, read, now, capture, binding) {
     advance(now);
     const end = Date.parse(event?.window?.end), start = end - WINDOW;
     const id = event?.roundKey;
-    const read = Date.parse(event?.acquisition?.eventReadAt);
-    live = null;
     if (!id || !event.terms || event.conflicts.length || Date.parse(event.window.start) !== start || end <= now ||
-        event.acquisition?.status !== 'paired' || index?.status !== 'observed' || event.observedAt !== event.acquisition.eventReadAt ||
+        index?.status !== 'observed' || read !== Date.parse(event.observedAt) ||
         !(index.usd > 0 && index.usd < 1e9 && Math.round(index.usd*100)/100 === index.usd) ||
         !(read >= start && read <= now && now-read < FRESH) || rows.has(id)) return;
     const target = cents(event.threshold), condition = event.terms.condition;
@@ -196,10 +212,35 @@ function createBtcCycles(file) {
     if (id !== current.id || end !== current.end || target !== current.target || condition !== current.condition) return;
     const price = Math.round(index.usd*100);
     const last = current.prices.at(-1);
-    if (last && (read <= last[1] || now < last[0])) return;
-    current.prices.push([now,read,price]);
-    db.prepare('UPDATE event_cycles SET prices=? WHERE id=?').run(JSON.stringify(current.prices),id);
-    live = {at:now,side:sideOf(price-current.target),expires:read+FRESH};
+    if (last && (read < last[1] || now < last[0])) return false;
+    if (last && read===last[1]) {
+      if (!binding || last[2]!==price || live?.read===read && live.capture!==capture) return false;
+    } else {
+      current.prices.push([now,read,price]);
+      db.prepare('UPDATE event_cycles SET prices=? WHERE id=?').run(JSON.stringify(current.prices),id);
+    }
+    live = {at:now,read,side:sideOf(price-current.target),expires:read+FRESH,capture,binding};
+    return true;
+  }
+
+  function observe(event, index, now) {
+    const binding=pairBinding(event);
+    if (!binding || index?.status!=='observed') {
+      advance(now);
+      if (live?.binding) live=null;
+      return false;
+    }
+    const {generation,cycleId,eventReadAt}=event.acquisition;
+    return writeRead(event,index,Date.parse(eventReadAt),now,JSON.stringify([generation,cycleId]),binding);
+  }
+
+  function observeEvent(event, index, read, now, generation, cycleId) {
+    if (!validEventBook(event,index) || Date.parse(event.sourceHealth?.lastReadAt)!==read
+      || !sourceFresh(event.sourceHealth,read)) return false;
+    const start=Date.parse(event.window?.start);
+    const clocks=[Date.parse(event.sourceHealth.lastSourceUpdateAt),...event.pairs.map(pair=>Date.parse(pair.observedAt))];
+    if (!clocks.every(time=>time>=start && time<=read && now-time<FRESH)) return false;
+    return writeRead(event,index,read,now,JSON.stringify([generation,cycleId]),null);
   }
 
   // Replay the first modeled fill per market as a hold, regardless of shadow exits.
@@ -236,8 +277,9 @@ function createBtcCycles(file) {
     return buckets.filter(Boolean);
   }
 
-  function snapshot(now, stopped) {
-    const side = !stopped && live && current && now >= live.at && now < current.end && live.expires > now
+  function snapshot(now, stopped, forecastObservation) {
+    const matching = forecastObservation===undefined || !!live?.binding && live.binding===pairBinding(forecastObservation);
+    const side = matching && !stopped && live && current && now >= live.at && now < current.end && live.expires > now
       ? live.side : null;
     const remaining = current ? current.end - now : 0;
     const checkpointSeconds = stopped ? null : activeCheckpoint(remaining);
@@ -262,7 +304,7 @@ function createBtcCycles(file) {
     };
   }
   if (file === ':memory:' || fs.existsSync(path.dirname(file))) guard(open)();
-  return {observe:guard(observe),advance:guard(advance),snapshot:guard(snapshot),simulatedIntervals,
+  return {observe:guard(observe),observeEvent:guard(observeEvent),advance:guard(advance),snapshot:guard(snapshot),simulatedIntervals,
     stop(){live = null;},close};
 }
 function correlation(samples) {
@@ -316,15 +358,8 @@ function createBtcComparison(){
     if(a.cycleId<=cycle)return exclude('stale');
     cycle=a.cycleId;
     if(!index||index.status==='missing'||!spot||!event.terms||!event.roundKey||!event.exchangeContractId)return exclude('missing');
-    if(index.status!=='observed'||typeof index.usd!=='number'||index.usd<=0||index.usd>=1e9
-      ||Math.round(index.usd*100)/100!==index.usd||typeof spot.price!=='string'
-      ||!/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})(?:\.\d{2})?$/.test(spot.price)
-      ||event.conflicts.length||event.pairs.length!==2||!event.pairs[0].quoteEvidence?.eventId
-      ||event.pairs.some(p=>p.provenance!=='companion-public-book'
-        ||p.quoteEvidence?.instrumentId!==event.exchangeContractId||p.quoteEvidence?.eventId!==event.pairs[0].quoteEvidence?.eventId
-        ||p.quoteEvidence?.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
-        ||p.quoteEvidence?.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'
-        ||!Number.isFinite(p.bid)||!Number.isFinite(p.ask)))return exclude('ambiguous');
+    if(!validEventBook(event,index)||typeof spot.price!=='string'
+      ||!/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})(?:\.\d{2})?$/.test(spot.price))return exclude('ambiguous');
     const start=Date.parse(event.window.start),end=Date.parse(event.window.end);
     const read=Date.parse(a.eventReadAt),spotRead=Date.parse(a.spotReadAt);
     const times=[read,spotRead,Date.parse(event.sourceHealth?.lastSourceUpdateAt),Date.parse(spot.lastSourceUpdateAt),

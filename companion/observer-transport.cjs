@@ -2,6 +2,8 @@
 const {randomUUID} = require('node:crypto');
 const {WebSocketServer, WebSocket} = require('ws');
 const acknowledgementMs=5000;
+const acknowledgementBytes=1536;
+const chartEventBytes=8192;
 const {sanitizePauseRoute,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers}=require('../extension/public-records.js');
 
 function workflowDiagnostic(value){
@@ -63,8 +65,9 @@ function captureDiagnostics(value) {
     workflow:workflowHealth(value.workflow)};
 }
 
-function attachObserver(server, {origin, providerRunning, getSafety=()=>null, now=Date.now, intervalMs=1000}) {
-  const sockets = new WebSocketServer({noServer:true, maxPayload:1536, perMessageDeflate:false});
+function attachObserver(server, {origin, providerRunning, getSafety=()=>null, onChartEvent=null, now=Date.now, intervalMs=1000}) {
+  const sockets = new WebSocketServer({noServer:true, maxPayload:chartEventBytes, perMessageDeflate:false});
+  const canReceiveChart=typeof onChartEvent==='function';
   let client=null, generation=null, instanceId=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
   let lastDisconnectReason=null,lastDisconnectedAt=null,disconnectSequence=0,hardDisconnectSequence=0;
   const issued=new Map(),closeReasons=new WeakMap();
@@ -90,7 +93,8 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
     issued.set(cycleId,pending.at);
     for(const [id,at]of issued)if(issued.size>64||pending.at-at>=30000)issued.delete(id);
     const safety=getSafety();
-    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning(),safety}));
+    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning(),safety,
+      ...(canReceiveChart&&instanceId?{chartEvent:true}:{})}));
   }
   server.on('upgrade', (request, socket, head) => {
     const header=request.headers['sec-websocket-protocol'];
@@ -118,6 +122,22 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, no
       if(pending&&receivedAt-pending.at>=acknowledgementMs)return disconnect(connection,'capture_ack_timeout');
       try {
         const value=JSON.parse(bytes.toString());
+        if (value?.type==='chart_event') {
+          if (!canReceiveChart || !workerInstanceId || !pending || pending.chartAccepted || value.generation!==generation
+            || value.cycleId!==pending.id || issued.get(value.cycleId)!==pending.at) return;
+          if (Object.keys(value).length!==6 ||
+            !['eventReadAt','observation','eventIndex'].every(key=>Object.hasOwn(value,key)) ||
+            typeof value.eventReadAt!=='string') return;
+          const read=Date.parse(value.eventReadAt);
+          if (!(read>=pending.at && read<=receivedAt && receivedAt-read<acknowledgementMs)) return;
+          if (onChartEvent(value,read,receivedAt,pending.at)) pending.chartAccepted=true;
+          return;
+        }
+        if (bytes.length>acknowledgementBytes) {
+          recordDisconnect(connection,'socket_error');
+          connection.close(1009,'Observer message too large');
+          return;
+        }
         if (value.type!=='cycle'||value.generation!==generation||value.cycleId!==pending?.id
           ||typeof value.status!=='string'||! /^[a-z_]{1,40}$/.test(value.status)) return;
         const diagnostics=captureDiagnostics(value.diagnostics);

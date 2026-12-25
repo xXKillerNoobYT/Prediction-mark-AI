@@ -2289,6 +2289,34 @@ async function collectPairedTask(request,epoch){
       return Date.now()<expiresAt&&currentCollectorSession(latest,state,request,epoch)&&request.cycleId===lastSocketCycle
         &&initialNavigation.every((version,index)=>version===(tabNavigationVersions.get(state[index===0?'eventTabId':'spotTabId'])||0));
     };
+    let chartSent=false;
+    async function sendChartEvent(result,expectedUrl,navigationVersion){
+      const socket=observerSocket,index=result.eventIndex;
+      if(chartSent||socket?.readyState!==1||!Number.isSafeInteger(state.collectorCommandId)||state.collectorCommandId<1
+        ||index?.status!=='observed'||!Number.isFinite(index.usd)||index.usd<=0||index.usd>=1e9)return;
+      const {sourceUrl,title,window,terms,threshold,roundKey,exchangeContractId,observedAt,sourceHealth,pairs,conflicts}=
+        PublicRecords.sanitizeObservation(result.observation);
+      if(!exchangeContractId||pairs?.length!==2||!pairs.every(pair=>pair.quoteEvidence?.instrumentId===exchangeContractId))return;
+      const observation={sourceUrl,title,window,terms,threshold,roundKey,exchangeContractId,observedAt,sourceHealth,conflicts,
+        pairs:pairs.map(({quoteEvidence:{nativeTicketQuote,...quoteEvidence},...pair})=>({...pair,quoteEvidence}))};
+      const [latest,tab]=await Promise.all([
+        chrome.storage.local.get(['enabled','collectorCommandId','collectorActivationPending','eventTabId','spotTabId']),
+        collectorTab(state.eventTabId),
+      ]);
+      const now=Date.now();
+      if(chartSent||socket!==observerSocket||socket.readyState!==1||latest.collectorActivationPending!=null
+        ||!currentCollectorSession(latest,state,request,epoch)||request.cycleId!==lastSocketCycle
+        ||request.captureOwner.bindingVersion!==collectorBindingVersion||navigationVersion!==(tabNavigationVersions.get(state.eventTabId)||0)
+        ||tab?.url!==expectedUrl||tab.pendingUrl||tab.status==='loading'||tab.discarded||tab.frozen||replacedTabs.has(state.eventTabId)
+        ||!currentCaptureReply(result,'event',request,now)||!PublicRecords.sourceFresh(sourceHealth,now))return;
+      const quotes=PublicRecords.quoteStatuses(observation,now,5000);
+      if(quotes.YES.status!=='fresh'||quotes.NO.status!=='fresh')return;
+      const payload=JSON.stringify({type:'chart_event',generation:request.generation,cycleId:request.cycleId,
+        eventReadAt:result.readAt,observation,eventIndex:{status:'observed',usd:index.usd}});
+      if(new TextEncoder().encode(payload).byteLength>8192)return;
+      chartSent=true;
+      socket.send(payload);
+    }
     let stalledSpotUrl=null;
     const captureRole=async(kind,attemptDeadline=Math.min(expiresAt,Date.now()+1500))=>{
       const id=state[kind==='event'?'eventTabId':'spotTabId'];
@@ -2337,6 +2365,8 @@ async function collectPairedTask(request,epoch){
         if(!validatedCapture(result,kind,request)){
           diagnostics[kind].result='unavailable';await updateTabRecovery(id,kind,state,request,epoch,expectedUrl);return null;
         }
+        // The chart can use a verified direct index even while the spot capture is pending.
+        if(kind==='event'&&request.chartEvent===true)void sendChartEvent(result,expectedUrl,navigationVersion).catch(()=>{});
         // A stale quote proves reachability but must not refill the reload budget.
         const recovery=kind==='spot'&&!PublicRecords.sourceFresh(result.spot,Date.now())?'reachable':'captured';
         await updateTabRecovery(id,kind,state,request,epoch,expectedUrl,recovery);

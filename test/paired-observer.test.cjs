@@ -39,7 +39,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,sanitizeObservation=value=>value,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
@@ -70,7 +70,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automati
     ...(startup?{CompanionStartup:startup(chrome,()=>time)}:{}),
     ...(automatic?{AutoSession:{create:()=>automatic}}:{}),
     crypto:require('node:crypto').webcrypto,
-    PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
+    PublicRecords:{...PublicRecords,sanitizeObservation,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
       onFetch?.(url,options);
       if(url==='http://127.0.0.1:8765/entry'){
@@ -106,6 +106,125 @@ test('only the paired record transports the allowlisted displayed price outside 
     assert.equal(f.writes[0].observation.acquisition.status,'paired');
     assert.equal('eventIndex' in f.writes[0].observation,false);
     assert.equal('eventIndex' in f.state.observation,false);
+  }
+});
+
+function chartFixture(message,mutate=()=>{}){
+  const sourceUrl='https://robinhood.com/events/example',title='BTC 15 min · 6:30–6:45 PM EST';
+  const about='Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? '
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.";
+  const terms=Market.parseAbout(about,title,null);
+  const instrumentId='22222222-2222-4222-8222-222222222222',eventId='11111111-1111-4111-8111-111111111111';
+  const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl);
+  const evidence={kind:'companion-public-book',sourceUrl,roundKey,instrumentId,eventId,symbol:'BTC15M-26NOV141845-45',
+    sourceUpdatedAt:iso(-1000),receivedAt:iso(-500),validatedAt:iso(0),identityVerifiedAt:iso(0),metadataReceivedAt:iso(-500)};
+  const result={...capture('event'),generation:message.generation,cycleId:message.cycleId,
+    eventIndex:{status:'observed',usd:64123.45,irrelevant:'strip me'},
+    observation:{sourceUrl,title,terms,window:terms.window,exchangeContractId:instrumentId,observedAt:iso(0),
+      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(0),lastSourceUpdateAt:iso(-1000)},
+      pairs:[{side:'YES',bid:32,ask:33},{side:'NO',bid:74,ask:75}].map(pair=>({...pair,threshold:terms.threshold,condition:'or above',
+        provenance:'companion-public-book',observedAt:iso(-1000),quoteEvidence:evidence})),labels:['unrelated text']}};
+  mutate(result);
+  return result;
+}
+
+test('chart-only sends a realistic verified market before stalled spot, without advancing pair or readiness',async()=>{
+  const timers=[],f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,
+    deadlineTimer(fn,ms){const timer=setTimeout(fn,60000);timers.push({fn,ms,timer});return timer;},
+    reply(id,message){return id===1?chartFixture(message):new Promise(()=>{});}});
+  try{
+    f.tick(1,'session-a',{chartEvent:true});await f.flush();
+    assert.equal(f.requests.filter(r=>r.message.type==='capturePair'&&r.id===2).length,1);
+    const [chart]=f.socket.sent;
+    assert.equal(f.socket.sent.length,1);
+    assert.deepEqual(Object.keys(chart).sort(),['cycleId','eventIndex','eventReadAt','generation','observation','type']);
+    assert.deepEqual([chart.type,chart.generation,chart.cycleId,chart.eventReadAt],['chart_event','session-a',1,iso(0)]);
+    assert.deepEqual(chart.eventIndex,{status:'observed',usd:64123.45});
+    assert.deepEqual(chart.observation.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+    assert.equal(chart.observation.exchangeContractId,'22222222-2222-4222-8222-222222222222');
+    const bytes=Buffer.byteLength(JSON.stringify(chart));
+    assert.ok(bytes>1536&&bytes<=8192,bytes);
+    for(const key of ['spotContext','acquisition','labels','quotes','selectedSide'])assert.equal(key in chart.observation,false);
+    assert.equal(f.state.collectorReadyCommandId,undefined);assert.equal(f.state.observation,undefined);assert.deepEqual(f.writes,[]);
+    const settleSpot=()=>timers.filter(t=>t.ms===1500).at(-1).fn();
+    f.setNow(now+1500);settleSpot();await f.flush();
+    f.setNow(now+3000);settleSpot();await f.flush();
+    assert.deepEqual(f.socket.sent.map(m=>m.type),['chart_event','cycle']);
+    assert.equal(f.socket.sent[1].status,'incomplete');
+    assert.equal(f.socket.sent[1].diagnostics.retryRole,'spot');
+    assert.equal(f.state.observation,undefined);assert.deepEqual(f.writes,[]);
+  }finally{for(const timer of timers)clearTimeout(timer.timer);}
+});
+
+test('chart-only leaves a valid paired acknowledgment and record on the normal path',async()=>{
+  const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+    if(id===1)return chartFixture(message);
+    return {...capture('spot'),generation:message.generation,cycleId:message.cycleId,
+      spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}};
+  }});
+  f.tick(1,'session-a',{chartEvent:true});await f.flush();
+  assert.deepEqual(f.socket.sent.map(m=>m.type),['chart_event','cycle']);
+  assert.equal(f.socket.sent[1].status,'received');
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  assert.equal(f.writes.length,1);assert.equal(f.writes[0].type,'observation');
+  assert.equal(f.writes[0].observation.acquisition.status,'paired');
+});
+
+test('chart-only validation cannot delay a paired acknowledgment or send after it',async()=>{
+  const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+    if(id===1)return chartFixture(message);
+    return {...capture('spot'),generation:message.generation,cycleId:message.cycleId,
+      spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}};
+  }});
+  let finishChartCheck;
+  const storage=f.chrome.storage.local,get=storage.get;
+  storage.get=keys=>keys.includes('collectorActivationPending')
+    ?new Promise(resolve=>{finishChartCheck=()=>resolve(get(keys));})
+    :get(keys);
+  f.tick(1,'session-a',{chartEvent:true});await f.flush();
+  assert.equal(typeof finishChartCheck,'function');
+  assert.deepEqual(f.socket.sent.map(m=>[m.type,m.status]),[['cycle','received']]);
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  finishChartCheck();await f.flush();
+  assert.equal(f.socket.sent.length,1);
+});
+
+test('chart-only requires the companion to advertise exact support on the collect frame',async()=>{
+  for(const capability of [undefined,false,'true']){
+    const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+      return id===1?chartFixture(message):{status:'incomplete'};
+    }});
+    f.tick(1,'session-a',{chartEvent:capability});await f.flush();
+    assert.deepEqual(f.socket.sent.map(m=>[m.type,m.status]),[['cycle','incomplete']]);
+    assert.deepEqual(f.writes,[]);
+  }
+});
+
+test('chart-only rejects stale, malformed and superseded event replies',async()=>{
+  const cases={
+    stale:(f,r)=>{r.observation.sourceHealth.lastSourceUpdateAt=iso(-5000);},
+    partial:(f,r)=>{r.observation.pairs.pop();},
+    conflict:(f,r)=>{r.observation.conflicts=['Conflicting quotes for one side'];},
+    missingIndex:(f,r)=>{r.eventIndex={status:'missing'};},
+    fakeIndex:(f,r)=>{r.eventIndex.usd='64123.45';},
+    outdatedCycle:(f,r)=>{r.cycleId=0;},
+    stopped:f=>{f.state.enabled=false;},
+    commandChanged:f=>{f.state.collectorCommandId++;},
+    starting:f=>{f.state.collectorActivationPending=5;},
+    cutoff:f=>{f.setNow(Date.parse('2026-11-14T23:45:00Z'));},
+    navigation:f=>{f.tabMap.get(1).pendingUrl='https://robinhood.com/events/next';},
+    disconnected:f=>{f.socket.close();},
+  };
+  for(const [label,mutate] of Object.entries(cases)){
+    let eventReply;
+    const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+      if(id===1)return new Promise(resolve=>{eventReply=()=>resolve(chartFixture(message,result=>mutate(f,result)));});
+      return {status:'incomplete'};
+    }});
+    f.tick(1,'session-a',{chartEvent:true});await f.flush();eventReply();await f.flush();
+    assert.equal(f.socket.sent.some(m=>m.type==='chart_event'),false,label);
+    assert.equal(f.state.observation,undefined,label);
   }
 });
 

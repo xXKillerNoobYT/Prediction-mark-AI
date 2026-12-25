@@ -5,7 +5,7 @@ const cliStartupTiming=require.main===module?createStartupTiming():null;
 cliStartupTiming?.mark('dependencies','begin','pending');
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizePromotionRefusal} = require('../extension/public-records.js');
+const {sanitize,sanitizeObservation,snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizePromotionRefusal} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
@@ -232,7 +232,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   } catch { logStatus = 'restore_unavailable'; }
   function context(settings = {}) {
     const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
-    const stats=currentStats(cycles.snapshot(Date.parse(packet.asOf),collectorStopped));
+    const stats=currentStats(cycles.snapshot(Date.parse(packet.asOf),collectorStopped,packet.current.observation));
     if(stats)packet.btcCycleStats=stats;
     packet.evidenceAvailability.archiveStatus = logStatus;
     packet.evidenceAvailability.importedArchive = archiveMetadata ? {
@@ -240,6 +240,19 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       duplicateRecords:archiveMetadata.duplicateRecordCount,withheldForAmbiguousReference:archiveMetadata.historyWithheldRecordCount,
     } : {status:'unavailable'};
     return fitContextBudget(packet);
+  }
+  const chartObservationFields=new Set(['sourceUrl','title','observedAt','window','terms','threshold','roundKey',
+    'exchangeContractId','pairs','sourceHealth','conflicts']);
+  function acceptChartEvent(frame,read,receivedAt,issuedAt) {
+    const raw=frame.observation, index=frame.eventIndex;
+    if (collectorStopped || issuedAt<comparisonStartedAt || read<=comparisonStartedAt
+      || !raw || typeof raw!=='object' || Array.isArray(raw) || raw.observedAt!==frame.eventReadAt
+      || Object.keys(raw).some(key=>!chartObservationFields.has(key))
+      || !index || Object.keys(index).length!==2 || index.status!=='observed' || typeof index.usd!=='number') return false;
+    let event;
+    try {event=sanitizeObservation(raw);} catch {return false;}
+    if (!event.title || Date.parse(event.window?.start)%900000!==0) return false;
+    return cycles.observeEvent(event,index,read,receivedAt,frame.generation,frame.cycleId)===true;
   }
   function append(record) {
     try {
@@ -625,7 +638,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       }
     });
   });
-  observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
+  observerTransport=attachObserver(server,{origin,now,onChartEvent:acceptChartEvent,providerRunning:()=>provider.isRunning(),
     getSafety:()=>{provider.reconcileContext();return safety.status();}});
   server.on('listening',()=>{timing.mark('listen','end','returned');healthTimer=setInterval(()=>{
     if(!collectorStopped)cycles.advance(now());
