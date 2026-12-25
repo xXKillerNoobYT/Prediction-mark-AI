@@ -267,3 +267,27 @@ test('server health tick tracks a synthetic worker, GET returns status without d
   assert.equal(snapshot.providerRunning,false);
   assert.equal(calls,0);
 });
+
+test('a blocked Manual start and its recovery reach the real local inbox exactly once',async t=>{
+  const {listener,inbox}=require('../scripts/observer-alerts.cjs');
+  const f=fixture(t),server=listener(f.folder);
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const request=http.request;
+  t.mock.method(http,'request',(options,callback)=>{
+    assert.deepEqual([options.host,options.port,options.path],['127.0.0.1',18765,'/pmai/v1/incident']);
+    return request({...options,port:server.address().port},callback);
+  });
+  f.enable();
+  await f.sample();await f.sample(3000);
+  f.restart();
+  await f.sample();await f.sample(3500);
+  assert.deepEqual(f.status().active,['manual_start_mismatch']);
+  assert.equal(f.status().recent[0].delivery,'sent');
+  assert.deepEqual(inbox(f.folder).map(row=>row.code),['manual_start_mismatch']);
+  Object.assign(f.workflow,{state:'running',reason:'ratings_only',deadline:'2026-12-25T05:00:00.000Z'});
+  await f.sample();await f.sample(3000);
+  assert.deepEqual(inbox(f.folder).map(row=>row.state),['opened','recovered']);
+  assert.equal(f.status().pending,0);
+});
