@@ -237,30 +237,52 @@ function displayedIndex(heading,terms){
   const missing={status:'missing'},ambiguous={status:'ambiguous'};
   const main=heading.closest('main');
   if(!main)return missing;
-  const shown=node=>node&&visible(node)&&!node.closest('form, button, [role="button"], [role="tooltip"], [hidden], [inert], [aria-hidden="true"]')
+  const shown=node=>node&&visible(node)&&!node.closest('form, button, [role="button"], [role="tooltip"], [role="tab"], [role="dialog"], [data-testid="PortfolioValue"], [hidden], [inert], [aria-hidden="true"]')
     &&node.checkVisibility?.({visibilityProperty:true,opacityProperty:true});
   const labels=[...main.querySelectorAll('span,div,p,dt,strong')].filter(node=>!node.children.length
     &&/^Current (?:(?:BTC|BRTI) )?price:?$/.test(text(node))&&shown(node));
   if(labels.length>1)return ambiguous;
   const label=labels[0];
-  let row,amount;
+  let row,amount,target,source;
   if(label){
     row=label.parentElement;
     amount=label.nextElementSibling;
+    target=row.nextElementSibling;
+    source=target?.nextElementSibling;
     if(!shown(amount)||row.children.length!==2||amount.children.length||row.querySelector('input,button,a,select')
       ||text(row).replace(/\s/g,'')!==(text(label)+text(amount)).replace(/\s/g,''))return ambiguous;
   }else{
     const anchor=heading.closest('header')||heading;
     if(!main.contains(anchor)||!shown(heading)||!shown(anchor))return missing;
-    row=anchor.nextElementSibling;
-    if(!shown(row)||!text(row).startsWith('$'))return missing;
-    const plain=node=>shown(node)&&node.matches('div,span,p,strong')
-      &&!node.matches('[role],[tabindex],[contenteditable],[title],[aria-label],[aria-labelledby]')
-      &&node.textContent.trim()===text(node);
+    const first=anchor.nextElementSibling;
+    if(!shown(first)||!text(first).startsWith('$'))return missing;
+    const neutral=node=>shown(node)&&node.matches('div,span,p,strong')
+      &&!node.matches('[role]:not([role="group"]),[tabindex],[contenteditable],[title],[aria-labelledby],[aria-describedby]');
+    // Unwrap only a contiguous chart summary. Never search past a competing row.
+    const rows=[];
+    const collect=(node,depth)=>{
+      const contents=text(node);
+      if(!contents.includes('Target price')||(!contents.startsWith('$')&&!contents.includes('Source:'))){
+        rows.push(node);
+        return rows.length<=3;
+      }
+      if(depth>=4||!neutral(node)||node.hasAttribute('aria-label')||!node.children.length||node.children.length>3
+        ||Array.from(node.childNodes).some(child=>child.nodeType===3&&child.textContent.trim()))return false;
+      return Array.from(node.children).every(child=>collect(child,depth+1));
+    };
+    for(let node=first;node&&rows.length<3;node=node.nextElementSibling){
+      for(let prev=node.previousSibling;prev&&prev.nodeType!==1;prev=prev.previousSibling){
+        if(prev.nodeType===3&&prev.textContent.trim())return ambiguous;
+      }
+      if(!collect(node,0))return ambiguous;
+    }
+    [row,target,source]=rows;
+    const plain=node=>neutral(node)&&node.textContent.trim()===text(node)
+      &&(!node.hasAttribute('aria-label')||(text(node)===text(row)&&node.getAttribute('aria-label').trim()===text(node)));
     if(!plain(row))return ambiguous;
     amount=row;
     // Transparent formatting may wrap one price. Never join numeric fragments.
-    for(let depth=0;depth<2&&amount.children.length===1;depth++){
+    for(let depth=0;depth<6&&amount.children.length===1;depth++){
       amount=amount.firstElementChild;
       if(!plain(amount)||text(amount)!==text(row))return ambiguous;
     }
@@ -270,21 +292,15 @@ function displayedIndex(heading,terms){
         ||!plain(currency)||!plain(value)||text(currency)!=='$'||text(amount)!=='$'+text(value))return ambiguous;
     }
   }
-  const target=row.nextElementSibling,source=target?.nextElementSibling;
-  if(!label&&[row,target,source].some(node=>{
-    for(let prev=node?.previousSibling;prev&&prev.nodeType!==1;prev=prev.previousSibling){
-      if(prev.nodeType===3&&prev.textContent.trim())return true;
-    }
-    return false;
-  }))return ambiguous;
   if(!shown(row)||!shown(target)||!shown(source)
+    ||[target,source].some(node=>Array.from(node.querySelectorAll('*')).some(child=>child.textContent.trim()&&!shown(child)))
     ||!(heading.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING)
     ||!/^Source:\s*BRTI$/.test(text(source)))return ambiguous;
   const strike=/^Target price:?\s*\$([\d,.]+)$/.exec(text(target));
   if(!strike||Market.normalizeThreshold(strike[1])!==terms.threshold)return ambiguous;
   const value=text(amount);
   if(!/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})\.\d{2}$/.test(value)
-    ||[row,label,amount].some(node=>node?.hasAttribute('aria-label')||node?.hasAttribute('aria-labelledby')))return ambiguous;
+    ||label&&[row,label,amount].some(node=>node.hasAttribute('aria-label')||node.hasAttribute('aria-labelledby')))return ambiguous;
   return {status:'observed',usd:Number(value.slice(1).replaceAll(',',''))};
 }
 

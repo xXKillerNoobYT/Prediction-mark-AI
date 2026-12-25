@@ -72,6 +72,8 @@ For each checkpoint, score whether the price crosses again and whether the side 
 
 Use the same rates in Activity and Jev. When the live side or time is unknown, show a labeled preview with values without asserting a live side. Verify first use, 1, 100, 671, 672 and 673 qualifying results, sparse series, restart and migration in `test/btc-cycles.test.cjs`, `test/btc-cycle-integration.test.cjs` and `test/activity-ui.test.cjs`. Use distinct spot, observed close and official outcomes.
 
+For Jev, compare the observation time and side with the live `btcCycleStats` checkpoint. A 7:30 preview with no active checkpoint cannot supply a forecast input. The request includes both the chance of another crossing and the chance that the current side holds through the observed close. Either side can win after multiple crossings. Treat those rates as context for the estimated YES settlement probability. They do not guarantee settlement or a specific numerical adjustment to EV. Test fresh and missing samples, both sides and stale requests in `test/btc-cycles.test.cjs`. Verify visible grouped USD text and matching accessibility labels against the exact adjacent target and BRTI source in `test/dec25-event-index.test.cjs`.
+
 ## Verify Manual ratings and alerts
 
 A verified Manual ratings countdown can wait while a public quote is missing. Keep the same incident, Observer and deadline. Drop the current forecast and make no requests while waiting. Resume only on fresh, matching inputs in the same market or its immediate successor, before two minutes have elapsed in that successor. A stopped run cannot restart this way. Check the DEC25 cases in `test/provider-session.test.cjs` and `test/own-entry-background.test.cjs`.

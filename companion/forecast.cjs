@@ -1,6 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
-const {forecastStats} = require('./btc-cycles.cjs');
+const {activeCheckpoint,forecastStats} = require('./btc-cycles.cjs');
 const {marketFingerprint,quoteStatuses,snapshot,sanitizeObservation,sanitizeSpot,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
@@ -66,6 +66,10 @@ function forecastState(packet, matchedPayouts=packet?.matchedPayouts) {
   const observation=current.observation?sanitizeObservation(current.observation):null;
   const spotContext=sanitizeSpot(current.spotContext);
   const asOf=Date.parse(packet.asOf);
+  const market=snapshot(observation,spotContext,false,'unknown',asOf);
+  const checkpoint=activeCheckpoint(Date.parse(observation?.window?.end)-asOf);
+  const chart=current.liveUsable===true && market.liveUsable && checkpoint!==null
+    && packet.btcCycleStats?.secondsLeft===checkpoint ? packet.btcCycleStats : null;
   const payouts=sanitizeMatchedPayouts(matchedPayouts,asOf);
   const matched={last14Days:payoutSummary(payouts?.last14Days),latest100:payoutSummary(payouts?.latest100)};
   let entryIntervalEstimate;
@@ -78,11 +82,11 @@ function forecastState(packet, matchedPayouts=packet?.matchedPayouts) {
   }
   const state={
     schemaVersion:packet.schemaVersion,asOf:packet.asOf,
-    ...forecastStats(packet.btcCycleStats),
+    ...forecastStats(chart),
     current:{
       ...publicFields(current,['status','usable','liveUsable','liveMissing','missing','liveQuoteFreshnessMs','selectedSide','units']),
       observation,spotContext,
-      quoteStatus:snapshot(observation,spotContext,false,'unknown',asOf).quoteStatus,
+      quoteStatus:market.quoteStatus,
       ...(current.liveQuoteStatus?{liveQuoteStatus:quoteStatuses(observation,asOf,5000)}:{}),
       derivedQuoteEstimates:current.derivedQuoteEstimates?.map(value=>publicFields(value,['side','bidCents','askCents',
         'estimated','executable','liquidity','sourceSide','sourceObservedAt','sourceProvenance','method','meaning'])),
@@ -125,6 +129,10 @@ function forecastRequest(packet, image = null, matchedPayouts) {
     },
   };
   request.questions.settlement_yes.instructions+=' decisionMath gives sampled BTC context movement, target gap and time to cutoff. Its crossing proxy and movement bands are uncalibrated zero-drift scenarios, not the final-sixty-second CF BRTI settlement probability. Respect coverage gaps and basis uncertainty; do not convert them into certainty.';
+  if(state.btcCycleStats) request.questions.settlement_yes.instructions+=
+    ' Use both btcCycleStats rates as context for the current event-price side at the latest elapsed secondsLeft checkpoint. '+
+    'crossPercent estimates a later move across the target, including reversals. winPercent estimates how often that side finishes ahead on the event display. For NO it estimates a NO close. '+
+    'These rates need not sum to 100. Counts are rolling window sizes. Neither rate measures official settlement probability or authorizes entry.';
   request.questions.settlement_yes.instructions+=' Treat matchedPayouts as historical context only. Respect sample size and coverage. entryIntervalEstimate.payoutProbability is a rolling estimate from 0 to 1 of a winning payout across both entry sides in this half-minute since market open, indexed from zero. Neither metric establishes the current YES probability, a fill, realized profit, expected net value or permission to enter.';
   request.questions.action.instructions+=' YES or NO identifies a supported hypothetical entry or additional-exposure scenario. WAIT means this recommendation does not support either scenario. These labels are analytical outputs, not execution permissions. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
   request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Jev development and operating expense does not lower trading strength; trading-fee and settlement uncertainty still matter. Never raise a score to meet an opportunity quota.';

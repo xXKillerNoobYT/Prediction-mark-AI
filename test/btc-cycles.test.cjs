@@ -55,6 +55,79 @@ function record(book,n,offset,price,age=0,change=()=>{}) {
   book.observe(event,book.comparison.observe(event,index,now),now);
 }
 
+test('a missing split index leaves a preview at 56 seconds, never an active forecast point',t=>{
+  const book=createBtcCycles(':memory:');
+  t.after(()=>book.close());
+  record(book,1,56000,'$101.00',0,(_,index)=>{index.status='missing';});
+  const preview=book.snapshot(Q+56000,false);
+  assert.equal(preview.checkpointSeconds,null);
+  assert.equal(preview.points[14].secondsLeft,450);
+  assert.equal(preview.recordedCycles,672);
+  assert.equal(currentStats(preview),null);
+  record(book,1,57000,'$99.00');
+  const fresh=book.snapshot(Q+57000,false);
+  assert.equal(currentStats(fresh).secondsLeft,870);
+  assert.equal(currentStats(fresh).side,'NO');
+  assert.equal(currentStats(book.snapshot(Q+57000,true)),null);
+  assert.equal(currentStats(book.snapshot(Q+62000,false)),null);
+  record(book,1,63000,'$101.00',0,(_,index)=>{index.status='ambiguous';});
+  assert.equal(currentStats(book.snapshot(Q+63000,false)),null);
+});
+
+test('Jev gets both active rates for either side and omits stale or mismatched chart points',async t=>{
+  const {forecastRequest,requestForecast}=require('../companion/forecast.cjs');
+  const {createHistory}=require('../companion/market-context.cjs');
+  const {sideMaximumCents}=require('../extension/estimate.js');
+  const start=Date.parse('2026-11-14T23:15:00Z'),now=start+56000,at=iso(now);
+  const average=minute=>"the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:"+minute+' PM EST on November 14, 2026';
+  for(const side of ['YES','NO']){
+    const book=createBtcCycles(':memory:');
+    t.after(()=>book.close());
+    let observation;
+    record(book,start/Q,56000,side==='YES'?'$101.00':'$99.00',0,event=>{
+      event.title='BTC 15 min · 6:15–6:30 PM EST';
+      event.terms={threshold:event.threshold,condition:'If '+average(30)+' is at least '+average(15)+', then the market resolves to Yes.'};
+      event.acquisition.generation='sample';
+      event.acquisition.capturedAt=at;
+      event.exchangeContractId='22222222-2222-4222-8222-222222222222';
+      for(const pair of event.pairs){
+        pair.threshold=event.threshold;
+        pair.condition='or above';
+        Object.assign(pair.quoteEvidence,{kind:'companion-public-book',eventId:'11111111-1111-4111-8111-111111111111',
+          instrumentId:event.exchangeContractId,symbol:'KXBTC15M-26NOV141830-30',sourceUrl:event.sourceUrl,
+          quoteState:'inactive',roundKey:event.roundKey,sourceUpdatedAt:at,receivedAt:at,validatedAt:at,
+          identityVerifiedAt:at,metadataReceivedAt:at});
+      }
+      observation=event;
+    });
+    const packet=createHistory().packet(observation,observation.spotContext,now);
+    assert.equal(packet.current.liveUsable,true);
+    const snap=book.snapshot(now,false);
+    packet.btcCycleStats=currentStats(snap);
+    const result=await requestForecast(packet,'fixture',new AbortController().signal,async(_url,{body})=>{
+      const {state,questions}=JSON.parse(body);
+      assert.deepEqual(state.btcCycleStats,{side,...snap.points[0],use:state.btcCycleStats.use});
+      assert.equal(state.btcCycleStats.secondsLeft,870);
+      assert.equal(state.btcCycleStats.crossPercent,100);
+      assert.equal(state.btcCycleStats.winPercent,50);
+      assert.match(questions.settlement_yes.instructions,/btcCycleStats.*crossPercent.*winPercent.*NO close/);
+      return Response.json({model:'typesafe/jev-fixture',usage:{cost:0},answers:{
+        action:{type:'choice',choice:'WAIT',confidence:1,probabilities:{WAIT:1,YES:0,NO:0}},
+        settlement_yes:{type:'noul',noul:.61},strength:{type:'score',score:3,confidence:1,
+          probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,Number(i===3)]))}
+      }});
+    });
+    assert.equal(result.probabilityYes,.61);
+    assert.equal(sideMaximumCents(result.probabilityYes,side),side==='YES'?56:34);
+    for(const change of [{asOf:iso(now+5000)},{asOf:iso(now+4000)},{current:{liveUsable:false}},
+      {btcCycleStats:null},{btcCycleStats:{side,...snap.points[14]}},{btcCycleStats:{...packet.btcCycleStats,winCount:0}}]){
+      const request=forecastRequest({...packet,...change});
+      assert.equal(request.state.btcCycleStats,undefined);
+      assert.doesNotMatch(request.questions.settlement_yes.instructions,/btcCycleStats/);
+    }
+  }
+});
+
 test('seed anchors, no extrapolation, latest elapsed checkpoint and strict touch',t=>{
   const book=createBtcCycles(':memory:');
   t.after(()=>book.close());

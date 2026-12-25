@@ -80,6 +80,11 @@ function chartCurve(series) {
   });
 }
 
+// Use the most recently reached checkpoint, never one later in the round.
+function activeCheckpoint(remaining) {
+  return remaining >= 30000 && remaining <= 870000 ? Math.ceil(remaining/30000)*30 : null;
+}
+
 function currentStats(snapshot) {
   if (!snapshot?.side || !snapshot.checkpointSeconds) return null;
   const point = snapshot.points.find(p => p.secondsLeft === snapshot.checkpointSeconds);
@@ -235,8 +240,7 @@ function createBtcCycles(file) {
     const side = !stopped && live && current && now >= live.at && now < current.end && live.expires > now
       ? live.side : null;
     const remaining = current ? current.end - now : 0;
-    const checkpointSeconds = !stopped && remaining >= 30000 && remaining <= 870000
-      ? Math.ceil(remaining/30000)*30 : null;
+    const checkpointSeconds = stopped ? null : activeCheckpoint(remaining);
     const recordedCycles = CHART_LIMIT;
     curves ??= {YES:chartCurve(history.YES),NO:chartCurve(history.NO)};
     return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES']};
@@ -379,4 +383,4 @@ function createBtcComparison(){
   return {observe,snapshot};
 }
 
-module.exports = {createBtcComparison, createBtcCycles, currentStats, forecastStats, summarize, curve};
+module.exports = {createBtcComparison, createBtcCycles, currentStats, forecastStats, activeCheckpoint, summarize, curve};
