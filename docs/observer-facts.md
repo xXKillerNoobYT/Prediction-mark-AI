@@ -56,7 +56,13 @@ Use this sequence as the acceptance test for startup and recovery.
 
 A missing ticket can leave Jev running for ratings only. Keep the same countdown and limits. On fresh evidence, check the current contract again. After the companion replies, verify the tab, document, action, side, market, ledger and session again. Require a fresh matching forecast before enabling entry. A failed or interrupted check grants no new permission. Exercise both sides, a changed ticket and Stop in `test/own-entry-background.test.cjs`, `test/provider-session.test.cjs` and `test/popup.test.cjs`.
 
-**Distinguish a warning from a price limit.** Check the Manual recommendation separately from the actual ask, the allowed price and the available funds. A price above the allowed maximum can still produce `ask_above_maximum` in either mode. Advisory prices cannot serve as executable limits. Check the fee reserve and the margin in `extension/estimate.js` before attributing a refusal to EV.
+**Price eligibility for both modes.** Use each side's capped valuation probability `p`. Its modeled wins per 100 are `100 × p`. Calculate the expected net in cents per contract as `100 × p − entry price − fees − reserve`. Count each cost once. Any strictly positive net passes the Buy price test. Remove the previous 3¢ minimum. Zero and negative net fail in both modes. Retain the other current limits, including available funds. Check `extension/auto-policy.js` and `extension/proposals.js` together.
+
+**Whole-cent limits.** Evaluate the executable price with exact ratios before display rounding. The maximum limit is the largest permitted whole cent strictly below the expected payout after fees and reserve. For an adjusted value of 46¢ the highest qualifying price is 45¢. At 46.01¢ it is 46¢. A higher ask can produce `ask_above_maximum`. Advisory prices cannot serve as executable limits.
+
+**EV bands.** Compute `floor(5 + netCents / 10)` from the exact signed net and clamp to 1 through 10. Break-even and gains under 10¢ both score 5. A 1¢ gain therefore passes the price check at EV 5, while break-even fails it. Even a small loss scores 4. A loss of 10¢ scores 4 and a loss of 10.01¢ scores 3. Gains of 10¢, 20¢, 30¢ and 40¢ score 6, 7, 8 and 9. At the current 50% cap and a positive contract price, net cannot reach 50¢. Auto set to 10 will wait. Preserve the configured threshold.
+
+**Pricing check.** For a side valued at 50% and an all-in cost of 40¢, show 50 expected wins per 100, a 10¢ expected gain per entry and EV 6. Verify both sides at, just above and just below break-even and every band boundary. Keep modeled wins separate from verified payouts. Use synthetic fixtures, including a price just below a band boundary that would round up on screen.
 
 **Compare with earlier builds.** In `57ba3666`, a missing ticket could require another Manual Start. In `d51a4739`, an explicit Recheck Buy could request the check during the countdown. Neither behavior satisfies automatic recovery. Both builds could reject Manual entry below the saved score. If Auto had no separate saved threshold, it inherited the Manual value. Preserve that effective Auto threshold when changing the Manual warning.
 
@@ -64,7 +70,7 @@ A missing ticket can leave Jev running for ratings only. Keep the same countdown
 
 In an isolated eligibility test, set the Manual warning to 7 and the Auto threshold to 8. Supply valid current evidence at EV 6. Manual warns and accepts one deliberate click on either eligible side. At EV 7 the warning clears. Auto waits at both scores and triggers once at EV 8. Repeat with a missing ticket and verify the actual blocker wins. Check both saved and inherited Auto settings across restart.
 
-For a full pricing test, use an ask within the calculated maximum. Set the Manual warning to 8 and test EV 7 with enough margin after fees. Expect a warning and an eligible Manual Buy. Raise the ask above the maximum and check for the price refusal. A valid score alone cannot prove the price is eligible.
+For a full pricing test, use an ask within the calculated maximum. Set the Manual warning to 8 and test EV 7 at a modeled gain of 20¢ after fees and reserve. Expect a warning and an eligible Manual Buy. Raise the ask above the maximum and check for the price refusal. A valid score alone cannot prove the price is eligible.
 
 Repeat at EV 9 with Manual active and no click. Refresh the data, reconnect, reopen both views and simulate a reload. Expect zero automatic orders and no restored click. Test YES and NO separately before and after a rollover. A blocked or interrupted click cannot become a later submission. Check the idle update path separately in `test/dec25-cycle-reload.test.cjs`.
 
