@@ -382,7 +382,7 @@
       scope.attempts++;scope.lastAttemptAt=attemptedAt;
       const successor={roundKey:market.roundKey,start:market.start,end:market.end,exchangeContractId:market.exchangeContractId};
       let prepared;
-      try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold,provider.safety.priorExecutionWindowStart);}
+      try{prepared=await prepareManualContinuation({...pause},successor,valid,mode,autoHold,provider.safety);}
       catch{return null;}
       if(prepared==='awaiting_market'){
         // Neither mode spent a native attempt while the successor page was still binding.
@@ -435,7 +435,7 @@
       const token=generation,{intent}=manualCheck,slot={id:checkId,roundKey};
       const current=()=>{expire();return generation===token&&checkTask===slot&&!stopIntent&&state==='running'
         &&ratingsOnly&&!recoveryPending&&automatic.status().state==='disarmed';};
-      // Drain a previously issued status read before the single user-requested check.
+      // Drain a previously issued status read before checking newly accepted evidence.
       // Refresh must never reissue its held proof or observe a half-finished provider transition.
       checkTask=slot;
       const run=async()=>{

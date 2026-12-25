@@ -7,7 +7,7 @@ const OwnExecution=require('../extension/own-execution.js'),PredictHistory=requi
 const historyUrl='https://robinhood.com/account/history?type=eventContracts';
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:7,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,auditMode='manual',priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000,settlementRows=[];
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -125,7 +125,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       if(url.endsWith('/safety/prior-order-start')){
         const body=JSON.parse(options.body),currentEvidence=observation.pairs[0].quoteEvidence;
         const {currentEntryAudit,...marketProof}=body;
-        assert.deepEqual(currentEntryAudit,{schema:target?'manual-current-entry-audit/v1':'current-entry-audit/v1',roundKey:observation.roundKey,contractFingerprint:binding.contractFingerprint,
+        assert.deepEqual(currentEntryAudit,{schema:target?auditMode+'-current-entry-audit/v1':'current-entry-audit/v1',roundKey:observation.roundKey,contractFingerprint:binding.contractFingerprint,
           coverageStartedAt:state.appOwnedEntryJournal.ledger.createdAt,validatedAt:now});
         assert.deepEqual(marketProof,{incidentId:'held-original',observerGeneration:'fixture',roundKey:observation.roundKey,
           contractFingerprint:binding.contractFingerprint,eventId:currentEvidence.eventId,instrumentId:currentEvidence.instrumentId,symbol:currentEvidence.symbol,priorOrderMarkets:priorMarket?[priorMarket]:[]});
@@ -1337,12 +1337,13 @@ test('Manual rollover reads the same open ledger before enabling entry with an e
   }
 });
 
-for(const scenario of ['late fill','three binding misses','late fill with three binding misses',
+for(const scenario of ['APPROVED target','late fill','three binding misses','late fill with three binding misses',
   'expired DISPATCHED','expired RESERVED','unexpired DISPATCHED','paused market DISPATCHED'])
 test('Manual NO rollover preserves the same run after '+scenario,async()=>{
   const late=scenario.startsWith('late fill'),pauseOrder={kind:'PAUSED',reason:'user_pause'};
   const worker={observerGeneration:'fixture',observerInstanceId:'owned-worker'};
-  const f=fixture({feed:true,realWorkflow:true,lostReply:!late,nativeStatus:'ACKNOWLEDGED',pauseOrder,
+  const target=scenario==='APPROVED target',feed=target?'target':true;
+  const f=fixture({feed,marketAt:target?targetStart+60000:T,realWorkflow:true,lostReply:!late,nativeStatus:'ACKNOWLEDGED',pauseOrder,
     continueManual(control,provider){
       if(!control.priorOrderStart)return Object.assign(provider,{running:true,purpose:'ratings_only'});
       delete provider.manualRatingsPause;
@@ -1393,7 +1394,8 @@ test('Manual NO rollover preserves the same run after '+scenario,async()=>{
   assert.equal(f.controller.status().kind,'UNKNOWN');
   Object.assign(pauseOrder,{kind:'UNKNOWN',paused:true,review:f.controller.status().review});
   const move=offset=>{
-    f.moveTo(fixture({feed:true,marketAt:end+offset}));
+    f.moveTo(fixture({feed,marketAt:end+offset}));
+    if(target)targetSuccessor(f,'YES',old.window.start);
     safety.ratingsOnlyMarket=ratingsMarket(f);
   };
   const commands=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body));
@@ -1415,6 +1417,7 @@ test('Manual NO rollover preserves the same run after '+scenario,async()=>{
     assert.equal(resumed.deadline,start.deadline);assert.equal(resumed.remainingCycles,4);
     assert.deepEqual(commands().map(c=>c.action),['start','continue_manual_ratings']);
     assert.deepEqual(commands()[1].priorOrderStart.priorOrderMarkets,[{roundKey:old.roundKey,...old.window}]);
+    if(target)assert.equal(commands()[1].priorOrderStart.currentEntryAudit?.schema,'manual-current-entry-audit/v1');
     const read=await f.call({type:'privateTicket',event:'READ'});
     assert.equal(read.executionBook.activeRun.runId,run.runId);
     assert.equal(typeof await f.prepare({side:'YES'}),'string');
@@ -1609,7 +1612,7 @@ test('Auto incident PAUSE cannot create or restore authority and unrelated contr
   }
 });
 
-for(const scenario of ['verified successor','panel incident','late market','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm','late ticket','completion without ID'])
+for(const scenario of ['APPROVED target','APPROVED target delayed ticket','APPROVED target lost ticket','verified successor','panel incident','late market','status unavailable','slow status','reconnect','unproved reconnect','foreign native review','late disarm','late ticket','completion without ID'])
   test('Auto carries the original charged run across a verified successor without a second arm: '+scenario,async()=>{
     let disarmed=false,interrupt=false;
     const reconnect=scenario==='reconnect'||scenario==='unproved reconnect';
@@ -1617,12 +1620,14 @@ for(const scenario of ['verified successor','panel incident','late market','stat
     const generation=reconnect?'new-connection':'fixture';
     const pauseOrder={kind:'PAUSED',reason:'user_pause'};
     const completionObserved=scenario==='completion without ID';
-    const f=fixture({feed:true,realWorkflow:true,transportLost:!completionObserved,completionObserved,pauseOrder,beforeProviderStatus(){
+    const target=scenario.startsWith('APPROVED target'),feed=target?'target':true;
+    const f=fixture({feed,marketAt:target?targetStart+60000:T,realWorkflow:true,transportLost:!completionObserved,completionObserved,pauseOrder,beforeProviderStatus(){
       if(!interrupt)return;
       if(scenario==='slow status')f.advance(3500);
       else throw Error('synthetic provider outage');
     },continueManual:async(control,provider)=>{
       assert.equal(control.autoContinuation,true,scenario);
+      if(scenario==='APPROVED target lost ticket')f.broker.ticket={verified:false};
       assert.equal(control.priorOrderStart.priorOrderMarkets[0].roundKey,oldMarket.roundKey,scenario);
       if(scenario==='panel incident'){
         const before=f.events.filter(message=>message.event==='PAUSE').length;
@@ -1702,13 +1707,23 @@ for(const scenario of ['verified successor','panel incident','late market','stat
         assert.equal(f.clicks(),1);
       }
     }
-    f.moveTo(fixture({feed:true,marketAt:Date.parse(oldMarket.end)+(ticketLag?268000:delayed?275000:outage?54000:1000)}),undefined,ticketLag);
+    f.moveTo(fixture({feed,marketAt:Date.parse(oldMarket.end)+(ticketLag?268000:delayed?275000:outage?54000:1000)}),undefined,ticketLag);
     const observation=f.state.observation;
     Object.assign(f.provider,{running:false,manualRatingsPause:{ratingsIncidentId:'old-issue',observerGeneration:'fixture',observerInstanceId:'owned-worker',
       roundKey:oldMarket.roundKey,windowStart:oldMarket.start,windowEnd:oldMarket.end,anchorStart:oldMarket.start,deadline:started.deadline,limit:5},
     safety:{state:'paused',ready:false,incidentId:'old-issue',observerGeneration:'fixture',observerInstanceId:'owned-worker',ratingsOnlyReady:true,
       reasons:['execution_uncertain'],ratingsOnlyMarket:{roundKey:observation.roundKey,start:observation.window.start,end:observation.window.end,
         exchangeContractId:observation.exchangeContractId,capturedAt:observation.acquisition.capturedAt,boundary:false}}});
+    if(target){
+      if(scenario==='APPROVED target delayed ticket'){
+        targetSuccessor(f,'NO',oldMarket.start);
+        f.broker.ticket={verified:false};
+        await f.capture(generation);
+        assert.equal(f.publicRequests.filter(request=>request.url.endsWith('/provider/control')).length,1);
+        f.moveTo(fixture({feed,marketAt:Date.parse(oldMarket.end)+5000}));
+      }
+      targetSuccessor(f,'NO',oldMarket.start);
+    }
     if(reconnect){
       vm.runInContext('observerSocket.onclose();connectObserver()',f.context);
       f.provider.safety.observerGeneration=generation;
@@ -1721,6 +1736,13 @@ for(const scenario of ['verified successor','panel incident','late market','stat
     assert.equal(controls.filter(command=>command.action==='start').length,1);
     const refused=scenario==='foreign native review'||scenario==='unproved reconnect';
     assert.equal(controls.filter(command=>command.action==='continue_manual_ratings').length,refused?0:1,scenario);
+    if(target)assert.equal(controls[1].priorOrderStart.currentEntryAudit?.schema,'auto-current-entry-audit/v1');
+    if(scenario==='APPROVED target lost ticket'){
+      assert.notEqual(result.automatic.state,'armed');
+      assert.equal(f.clicks(),1);
+      assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,original.ledger.attempts);
+      return;
+    }
     assert.equal(result.deadline,started.deadline,scenario);
     assert.equal(result.remainingCycles,4,scenario);
     assert.equal(result.automatic.progress.spentCents,previous.progress.spentCents,scenario);
@@ -2055,21 +2077,29 @@ for(const mode of ['manual','auto'])test(mode+' waits for pairing without turnin
   assert.equal(f.clicks(),0);
 });
 
-async function manualBuyCycle(side,cycles,fault=null){
+function targetSuccessor(f,side,start){
+  const o=f.state.observation;
+  f.broker.binding={tabId:1,documentId:'doc-1',collectorCommandId:1,roundKey:o.roundKey,sourceUrl:o.sourceUrl,
+    contractFingerprint:P.contractFingerprint(o),mode:'BUY',side};
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  Object.assign(f.provider.safety,{priorExecutionWindowStart:start,persistence:'durable',acknowledged:false,
+    firstSeenAt:iso(Date.parse(start)+60000),boundPriorExecution:true,ratingsOnlyMarket:ratingsMarket(f)});
+}
+async function manualBuyCycle(side,cycles,fault=null,auditMode='manual'){
   const at=targetStart+60000,first=at-cycles*900000;
   const saved=cycles?await pastUnknown(first):{};
   if(cycles){
     const {ledger,contexts}=saved.initialState.appOwnedEntryJournal;
-    if(fault!=='coverage')ledger.createdAt=Date.parse(saved.priorMarket.start)-1000;
+    if(!['coverage','mid-window'].includes(fault))ledger.createdAt=Date.parse(saved.priorMarket.start)-1000;
     if(fault==='funds')ledger.declaredCapCents=ledger.attempts[0].reservedCents;
     if(fault==='permit')contexts[0].attempt.expiresAt=at+1000;
   }
-  const f=fixture({...saved,marketAt:at,feed:'target',realWorkflow:true,workflowDelay:async()=>{}});
+  const f=fixture({...saved,marketAt:at,feed:'target',auditMode,realWorkflow:true,workflowDelay:async()=>{}});
   if(!cycles)await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
   stoppedPriorRun(f);
   f.offer(side,37);
   if(cycles)Object.assign(f.provider.safety,{observerInstanceId:'owned-worker',persistence:'durable',resumeAvailable:false,
-    acknowledged:false,firstSeenAt:iso(first),priorExecutionWindowStart:saved.priorMarket.start,boundPriorExecution:true,ratingsOnlyMarket:ratingsMarket(f)});
+    acknowledged:false,firstSeenAt:iso(fault==='coverage'?first-1:first),priorExecutionWindowStart:saved.priorMarket.start,boundPriorExecution:true,ratingsOnlyMarket:ratingsMarket(f)});
   else f.provider.safety={state:'healthy',ready:true,incidentId:null,observerGeneration:'fixture'};
   await f.capture();
   const {snapshot}=await f.call({type:'privateTicket',event:'READ'});
@@ -2083,7 +2113,7 @@ async function manualBuyCycle(side,cycles,fault=null){
   return f;
 }
 for(const side of ['YES','NO'])for(const cycles of [0,1,8])test('DEC25 Manual Buy on verified target / '+side+' / '+cycles,async()=>{
-  const f=await manualBuyCycle(side,cycles),prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  const f=await manualBuyCycle(side,cycles,cycles===1?'mid-window':null),prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
   const start=await f.call(targetRequest);
   assert.equal(start.state,'running',JSON.stringify(start));
   assert.notEqual(start.purpose,'ratings_only');
@@ -2099,6 +2129,7 @@ for(const side of ['YES','NO'])for(const cycles of [0,1,8])test('DEC25 Manual Bu
 });
 async function manualRecheck(side='YES',fault='unverified'){
   const f=await manualBuyCycle(side,8,fault);
+  if(fault==='mid-window')f.broker.ticket={verified:false};
   const start=await f.call(targetRequest),send=f.context.fetch,controls=[];
   assert.equal(start.purpose,'ratings_only');
   assert.match(start.manualEntryCheckId,/^[0-9a-f-]{36}$/);
@@ -2119,6 +2150,85 @@ async function manualRecheck(side='YES',fault='unverified'){
   };
   return {f,start,message,forecast,controls};
 }
+for(const side of ['YES','NO']){
+  test('APPROVED Manual new paired evidence rechecks once without restarting / '+side,async()=>{
+    const {f,start,controls,forecast}=await manualRecheck(side,side==='YES'?'mid-window':'unverified');
+    await f.capture();
+    assert.equal(controls.length,0);
+    f.broker.ticket={verified:true,stage:'ENTRY'};
+    await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(controls.length,0);
+    await f.capture();
+    for(let i=0;i<20&&!controls.length;i++)await new Promise(setImmediate);
+    assert.equal(controls.length,1);
+    assert.equal(controls[0].deadline,start.deadline);
+    assert.equal(controls[0].mode,'manual');
+    assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'paused');
+    Object.assign(f.provider,{forecastRefreshPending:false,lastForecast:forecast,contextStatus:{status:'ready'},estimateValidity:{forecastCurrent:true}});
+    const resumed=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(resumed.state,'running',JSON.stringify(resumed));
+    assert.equal(resumed.deadline,start.deadline);
+    assert.equal(resumed.automatic.state,'disarmed');
+    await f.capture();
+    assert.equal(controls.length,1);
+    assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+    assert.ok(await f.prepare({side,expectedScore:9}));
+    assert.equal(f.clicks(),0);
+    await f.call({type:'WORKFLOW_STOP'});
+  });
+  for(const cycles of [1,8])test('APPROVED Auto independent verified target / '+side+' / '+cycles,async()=>{
+    const f=await manualBuyCycle(side,cycles,cycles===1?'mid-window':null,'auto');
+    const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts[0]);
+    const result=await f.call({...targetRequest,mode:'auto'});
+    assert.equal(result.automatic?.state,'armed',JSON.stringify(result));
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
+    await vm.runInContext('autoSession.tick()',f.context);
+    await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(f.clicks(),1,JSON.stringify(vm.runInContext('autoSession.status()',f.context)));
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts[0],prior);
+    for(const event of ['PREPARE','COMMIT']){
+      const commands=f.events.filter(e=>e.event===event);
+      assert.equal(commands.length,1);
+      const book=commands[0].executionBook;
+      assert.deepEqual({...book.autoEntry},{mode:'auto',runId:book.activeRun.runId,minRating:limits.minRating});
+    }
+    await f.call({type:'WORKFLOW_STOP'});
+  });
+}
+test('APPROVED Manual check coalesces incoming pairs and Stop wins over a late refusal',async()=>{
+  const {f,controls}=await manualRecheck();
+  const wait=Promise.withResolvers(),entered=Promise.withResolvers();
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  f.refusal='promotion_scope_history';
+  f.onCheck=async()=>{entered.resolve();await wait.promise;};
+  const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  await f.capture();
+  await entered.promise;
+  await f.capture();
+  assert.equal(controls.length,1);
+  const stopping=f.call({type:'WORKFLOW_STOP'});
+  wait.resolve();
+  await stopping;
+  await f.capture();
+  const status=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(status.reason,'user_stopped');
+  assert.equal(status.automatic.state,'disarmed');
+  assert.equal(status.manualEntryCheckId,undefined);
+  assert.equal(controls.length,1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
+  assert.equal(f.clicks(),0);
+});
+for(const side of ['YES','NO'])test('APPROVED armed Auto retains threshold in a new target / '+side,async()=>{
+  const f=await manualBuyCycle(side,1,'mid-window','auto');
+  const result=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:10}});
+  assert.equal(result.automatic.state,'armed');
+  const status=await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(status.entryEvaluation.sides[side].blocker,'strength_below_entry_threshold');
+  assert.equal(status.entryEvaluation.minRating,10);
+  assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+  assert.equal(f.clicks(),0);
+  await f.call({type:'WORKFLOW_STOP'});
+});
 for(const side of ['YES','NO'])test('DEC25 explicit Manual recheck consumes one request and preserves the countdown / '+side,async()=>{
   const {f,start,message,forecast,controls}=await manualRecheck(side);
   const prior=structuredClone(f.state.appOwnedEntryJournal);
@@ -2271,11 +2381,11 @@ test('DEC25 explicit Manual remains locked after deadline and cannot arm Auto',a
   assert.equal(controls.length,0);
 });
 
-test('DEC25 Manual worker and companion agree on the same expired incident without changing past orders',async()=>{
+for(const mode of ['manual','auto'])test('APPROVED '+mode+' worker and companion agree on the same expired incident without changing past orders',async()=>{
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
   for(const [side,cycles] of [['YES',1],['NO',8]]){
     const currentAt=targetStart+60000,priorAt=currentAt-cycles*900000;
-    const f=await manualBuyCycle(side,cycles),old=fixture({marketAt:priorAt});
+    const f=await manualBuyCycle(side,cycles,'mid-window',mode),old=fixture({marketAt:priorAt});
     const journal=f.state.appOwnedEntryJournal.ledger;
     const previous=structuredClone(journal.attempts);
     const connection={connected:true,generation:'fixture',instanceId:'owned-worker'};
@@ -2295,29 +2405,40 @@ test('DEC25 Manual worker and companion agree on the same expired incident witho
       posts++;
       const body=JSON.parse(options.body);
       assert.equal(body.incidentId,original.incidentId);
-      assert.equal(body.currentEntryAudit.schema,'manual-current-entry-audit/v1');
+      assert.equal(body.currentEntryAudit.schema,mode+'-current-entry-audit/v1');
       assert.equal(supervisor.scopePriorOrderStart(body,f.state.observation,true),true);
       f.provider.safety=supervisor.observe(current);
       return new Response(JSON.stringify(f.provider.safety));
     };
-    const run=await f.call(targetRequest);
+    const run=await f.call({...targetRequest,mode});
     assert.equal(posts,1);
     assert.equal(run.state,'running');
     assert.notEqual(run.purpose,'ratings_only');
     assert.equal(supervisor.status().incidentId,null);
     assert.equal(store.incidents[0].executionRoundKey,old.state.observation.roundKey);
     assert.equal(store.incidents[0].acknowledged,false);
-    assert.ok(await f.prepare({side,expectedScore:9}));
+    if(mode==='manual')assert.ok(await f.prepare({side,expectedScore:9}));
+    else assert.equal(run.automatic.state,'armed');
     assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,previous);
     assert.equal(f.clicks(),0);
     await f.call({type:'WORKFLOW_STOP'});
   }
 });
 
-test('DEC25 Manual Buy requires a verified ticket, unused market, expired permit, coverage and funds',async()=>{
-  for(const fault of ['ticket','unverified','stale ticket','pending','permit','coverage','funds','unbound']){
-    const f=await manualBuyCycle('YES',8,fault),original=structuredClone(f.state.appOwnedEntryJournal);
-    const start=await f.call(targetRequest);
+for(const mode of ['manual','auto'])test('APPROVED '+mode+' Buy requires a verified ticket, unused market, expired permit, coverage and funds',async()=>{
+  for(const fault of ['ticket','unverified','stale ticket','pending','permit','coverage','funds','unbound','late attempt','missing row']){
+    const f=await manualBuyCycle('YES',8,['late attempt','missing row'].includes(fault)?'mid-window':fault,mode);
+    if(fault==='late attempt'){
+      f.state.appOwnedEntryJournal.ledger.createdAt-=1000;
+      f.provider.safety.firstSeenAt=iso(f.state.appOwnedEntryJournal.ledger.createdAt+500);
+    }
+    if(fault==='missing row'){
+      const {ledger,contexts}=f.state.appOwnedEntryJournal;
+      ledger.attempts[0].contractFingerprint=contexts[0].attempt.contractFingerprint='unattributed-historical';
+    }
+    const original=structuredClone(f.state.appOwnedEntryJournal);
+    const start=await f.call({...targetRequest,mode});
+    if(mode==='auto')assert.equal(start.status,'app_entry_blocked',fault);
     assert.ok(start.purpose==='ratings_only'||start.status==='app_entry_blocked',fault+JSON.stringify(start));
     assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false,fault);
     assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
@@ -2356,8 +2477,8 @@ test('DEC25 Manual Buy checks the scope again after the companion reply',async()
 });
 
 for(const fault of ['unverified','observed','held','side','mode','document','collector','read failure','Stop during read'])
-test('DEC25 Manual Buy revalidates the native ticket after authorization / '+fault,async()=>{
-  const f=await manualBuyCycle('NO',8),send=f.context.fetch,original=structuredClone(f.state.appOwnedEntryJournal);
+for(const mode of ['manual','auto'])test('APPROVED '+mode+' Buy revalidates the native ticket after authorization / '+fault,async()=>{
+  const f=await manualBuyCycle('NO',8,null,mode),send=f.context.fetch,original=structuredClone(f.state.appOwnedEntryJournal);
   let checks=0;
   f.context.fetch=async(url,options)=>{
     const reply=await send(url,options);
@@ -2383,7 +2504,7 @@ test('DEC25 Manual Buy revalidates the native ticket after authorization / '+fau
     }
     return reply;
   };
-  const result=await f.call(targetRequest);
+  const result=await f.call({...targetRequest,mode});
   assert.equal(checks,1);
   assert.notEqual(result.state,'running');
   assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
@@ -2408,7 +2529,7 @@ test('DEC25 Manual Buy clearance cannot be reused by '+mode+' / '+state,async()=
   if(mode==='manual'){
     assert.equal(verified.state,'running',JSON.stringify(verified));
     assert.ok(await f.prepare({side:'NO',expectedScore:9}));
-  }else assert.notEqual(verified.state,'running');
+  }else assert.equal(verified.automatic.state,'armed',JSON.stringify(verified));
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
   assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
   assert.equal(f.clicks(),0);
@@ -4411,8 +4532,9 @@ for(const [minimum,cap] of [[7,500],[8,500],[8,40]]){
       await panel.refresh();
       const key=side.toLowerCase(),reason=panel.get(key+'ActionReason').textContent;
       assert.equal(panel.get(key+'ActionStrength').textContent,String(score));
-      assert.equal(panel.get(key+'SelectBUY').disabled,cap===40||score<minimum);
-      assert.match(reason,cap===40?/declared cap exceeded/:score<minimum?/strength below entry threshold/:/Eligible at your/);
+      assert.equal(panel.get(key+'SelectBUY').disabled,cap===40);
+      assert.match(reason,cap===40?/declared cap exceeded/:/^Eligible/);
+      if(cap!==40)assert.match(panel.get(key+'Candidate').textContent,score<minimum?/Not recommended/:/Recommended/);
       assert.equal(panel.get(side==='YES'?'noSelectBUY':'yesSelectBUY').disabled,true);
     }
     assert.equal(f.clicks(),0);

@@ -352,10 +352,21 @@ function manualTargetLedger(proof,book){
     ||audit.validatedAt<Date.parse(proof.observation.window.start))return null;
   return audit;
 }
-function manualTargetAudit(proof,book,safety){
-  const audit=manualTargetLedger(proof,book),prior=Date.parse(safety.priorExecutionWindowStart);
-  if(!audit||!boundPriorHold(safety,prior)||audit.coverageStartedAt>prior||manualRatingsBlocker(proof,book,safety)!==null)return null;
-  return {...audit,schema:'manual-current-entry-audit/v1'};
+function targetCoverage(book,safety){
+  if(!safety||safety.persistence!=='durable')return false;
+  const prior=Date.parse(safety.priorExecutionWindowStart),firstSeen=Date.parse(safety.firstSeenAt);
+  if(!boundPriorHold(safety,prior))return false;
+  if(book.coverageStartedAt<=prior)return true;
+  // A later enrollment covers only an independently verified attempt in the
+  // incident window. The supervisor matches this row to its private round key.
+  const row=book.priorOrderMarkets?.find(row=>row.start===safety.priorExecutionWindowStart&&Date.parse(row.end)===prior+900000);
+  return !!row&&book.priorOwnedRounds.some(order=>order.historical===true&&order.roundKey===row.roundKey
+    &&Number.isSafeInteger(order.createdAt)&&book.coverageStartedAt<=order.createdAt&&order.createdAt<=firstSeen);
+}
+function targetEntryAudit(proof,book,safety,mode='manual'){
+  const audit=manualTargetLedger(proof,book);
+  if(!audit||!targetCoverage(book,safety)||manualRatingsBlocker(proof,book,safety)!==null)return null;
+  return {...audit,schema:mode+'-current-entry-audit/v1'};
 }
 function manualTargetTicket(snapshot,proof,state){
   const binding=snapshot?.binding,age=Date.now()-Date.parse(snapshot?.observedAt);
@@ -370,17 +381,17 @@ function manualTargetTicket(snapshot,proof,state){
 async function authorizePriorMarketStart(attempt,book,current){
   const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
     &&!['armed','submitting'].includes(autoSession?.status().state);
-  if(!attempt.message.requireStopped||!quiet())return null;
+  if(attempt.message.requireStopped!==true||!quiet())return null;
   const unresolved=book.reason==='own_submission_unresolved',mode=attempt.message.mode;
   attempt.entryDiagnosticReason=null;
   const state=await chrome.storage.local.get(entryMarketKeys),proof=entryMarketProof(state);
   const target=state.observation&&Market.settlementFamily(
     PublicRecords.snapshot(proof?.observation??state.observation,state.spot,false,'unknown',Date.now()))==='closing_brti_at_least_target';
-  const manualTarget=mode==='manual'&&target;
-  if(manualTarget&&unresolved)attempt.targetEntryHold=true;
+  const manualTarget=mode==='manual'&&target,targetEntry=manualTarget||mode==='auto'&&target;
+  if(targetEntry&&unresolved)attempt.targetEntryHold=true;
   if(!proof)attempt.entryDiagnosticReason='current_market_unverified';
   if(!proof||!quiet())return null;
-  const readScoped=market=>ownExecution.readBook(market.binding,{...market,mode},{checkRatingsWindow:manualTarget===true});
+  const readScoped=market=>ownExecution.readBook(market.binding,{...market,mode},{checkRatingsWindow:targetEntry===true});
   const scoped=await readScoped(proof);
   if(manualTarget&&unresolved)attempt.entryDiagnosticReason='own_ledger_unavailable';
   if(!quiet()||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision)return null;
@@ -418,34 +429,34 @@ async function authorizePriorMarketStart(attempt,book,current){
       ||latest.binding.contractFingerprint!==proof.binding.contractFingerprint||!samePublicContract(latest.identity,proof.identity)
       ||!manualTargetTicket(fresh,latest,after)||!manualTargetLedger(latest,verified))return null;
     if(previous&&(!['documentId','side','mode'].every(key=>fresh.binding[key]===previous.binding[key])
-      ||!manualTargetAudit(latest,verified,provider.safety)))return null;
+      ||!targetEntryAudit(latest,verified,provider.safety,mode)))return null;
     return {book:verified,proof:{...latest,mode},manualPublicFeedResume};
   }
   // A supervisor may have scoped the previous incident before a Stop or a failed startup.
   // Its healthy status cannot attest the current ticket or authorize Auto on a later start.
   if(target&&unresolved&&(provider.safety.ready===true||manualPublicFeedResume)){
     attempt.targetEntryHold=true;
-    if(!manualTarget||provider.safety.state!=='healthy'||provider.safety.ready!==true
+    if(!targetEntry||provider.safety.state!=='healthy'||provider.safety.ready!==true
       ||provider.safety.incidentId!==null||!manualTargetLedger(proof,scoped))return null;
     return verifyTargetEntry(null);
   }
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
-    if(manualTarget&&provider.safety.reasons?.includes('execution_uncertain'))attempt.targetEntryHold=true;
+    if(targetEntry&&provider.safety.reasons?.includes('execution_uncertain'))attempt.targetEntryHold=true;
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId)return null;
     if(!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true){
       attempt.entryDiagnosticReason='promotion_scope_history';
       return null;
     }
-    const ticket=manualTarget&&targetQuiet()&&manualTargetAudit(proof,scoped,provider.safety)
+    const ticket=targetEntry&&targetQuiet()&&targetEntryAudit(proof,scoped,provider.safety,mode)
       ?(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot:null;
     const latestState=await chrome.storage.local.get(entryMarketKeys),captured=entryMarketProof(latestState);
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
     const checked=await readScoped(captured);
     if(!quiet()||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
-    const audit=manualTarget
+    const audit=targetEntry
       ?ticket&&targetQuiet()&&manualTargetTicket(ticket,captured,latestState)
-        &&manualTargetAudit(captured,checked,provider.safety)
+        &&targetEntryAudit(captured,checked,provider.safety,mode)
       :currentEntryAudit(captured,checked);
     const ratingsFallback=()=>{
       const safety=provider.safety;
@@ -472,12 +483,12 @@ async function authorizePriorMarketStart(attempt,book,current){
         priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart),
         mode==='manual'?reason=>{attempt.entryDiagnosticReason=reason;}:null);
     }catch(error){
-      if(manualTarget&&error.httpStatus===409)return quiet()?ratingsFallback():null;
+      if(targetEntry&&error.httpStatus===409)return manualTarget&&quiet()?ratingsFallback():null;
       throw error;
     }
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
-    if(manualTarget)return verifyTargetEntry(ticket);
+    if(targetEntry)return verifyTargetEntry(ticket);
   }else if(!unresolved&&!scoped.historicalAccounting)return null;
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!quiet()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
@@ -1191,8 +1202,8 @@ async function pauseWorkflowActions(purpose,valid=()=>false,observeContainment,h
     &&(!!historicalPause||order.kind==='PAUSED'&&order.reason==='user_pause'));
   return true;
 }
-async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold,incidentStart){
-  const manual=mode==='manual';
+async function prepareManualContinuation(pause,successor,valid,mode='manual',autoHold,safety){
+  const manual=mode==='manual',incidentStart=safety?.priorExecutionWindowStart;
   if(!manual&&(mode!=='auto'||!autoHold))return false;
   const originalConnection=connectionEpoch;
   const quiet=()=>valid()&&originalConnection===connectionEpoch&&!pendingWorkflowStart&&automaticQuiet(autoHold)
@@ -1212,6 +1223,11 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
   const readHeldRun=proof=>manual?ownExecution.heldManualRunForMarket(pause,proof):ownExecution.heldAutoRunForMarket(autoHold,proof);
   const heldRun=await readHeldRun(market);
   if(!heldRun||autoHold&&heldRun!==autoHold.runId||!current())return false;
+  const target=Market.settlementFamily(PublicRecords.snapshot(market.observation,before.spot,false,'unknown',Date.now()))==='closing_brti_at_least_target';
+  const readTicket=async()=>(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot;
+  const ticket=target?await readTicket():null;
+  if(!current())return false;
+  if(target&&!manualTargetTicket(ticket,market,before))return 'awaiting_market';
   const successorProof=async()=>{
     const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
     return current()&&matches(proof)&&proof.binding.contractFingerprint===market.binding.contractFingerprint
@@ -1237,18 +1253,31 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
     &&!(manual&&book.priorOwnedRounds?.some(row=>row.roundKey===pause.roundKey&&row.state==='DISPATCHED'))
     &&(book.priorMarketSubmissionHeld===true||book.historicalAccounting===true)&&book.currentRound?.initialBuyBlockedReason===null
     &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
-  const book=await ownExecution.readBook(after.binding,{...after,mode});
+  const mutation=lastTicketMutation;
+  const readBook=proof=>ownExecution.readBook(proof.binding,{...proof,mode},{checkRatingsWindow:target});
+  const auditFor=(proof,book)=>{
+    const audit=currentEntryAudit(proof,book);
+    if(!audit||audit.validatedAt<Date.parse(successor.start)||!targetCoverage(book,safety)
+      ||!book.priorOwnedRounds.every(row=>row.historical===true))return null;
+    return {...audit,schema:mode+'-current-entry-audit/v1'};
+  };
+  const book=await readBook(after);
   if(!current()||epoch!==ownEpoch)return false;
   if(!scopedForRun(book))return manual;
-  if(!(await successorProof())||epoch!==ownEpoch)return false;
+  const audit=target?auditFor(after,book):null;
+  if(!(await successorProof())||epoch!==ownEpoch||target&&(!audit||mutation!==lastTicketMutation
+    ||!manualTargetTicket(ticket,after,before)))return false;
   return {
-    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId,null,incidentStart,pause.windowStart),
+    priorOrderStart:priorOrderStartProof(after,book,pause.ratingsIncidentId,audit,incidentStart,pause.windowStart),
     async accept(){
+      const fresh=target?await readTicket():null;
       const proof=await successorProof();
       if(!proof||epoch!==ownEpoch)return false;
-      const latest=await ownExecution.readBook(proof.binding,{...proof,mode});
+      const latest=await readBook(proof);
       if(!scopedForRun(latest)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision
         ||!(await successorProof())||epoch!==ownEpoch)return false;
+      if(target&&(mutation!==lastTicketMutation||!auditFor(proof,latest)||!manualTargetTicket(fresh,proof,before)
+        ||!['documentId','side','mode'].every(key=>fresh.binding[key]===ticket.binding[key])))return false;
       entryEvidenceRun={runId:heldRun,mode,priorHold:true};
       ordinaryRunAdmitted=true;
       return true;
@@ -1280,7 +1309,7 @@ async function prepareRatingsEntry(intent,valid,incidentStart,recheck){
       &&proof.binding.contractFingerprint===market.binding.contractFingerprint&&samePublicContract(proof.identity,market.identity)?proof:null;
   };
   const readBook=proof=>ownExecution.readBook(proof.binding,{...proof,mode:intent.mode},{checkRatingsWindow:!!recheck});
-  const auditFor=(proof,book)=>recheck?manualTargetAudit(proof,book,recheck.safety):currentEntryAudit(proof,book);
+  const auditFor=(proof,book)=>recheck?targetEntryAudit(proof,book,recheck.safety):currentEntryAudit(proof,book);
   const readTicket=async()=>{
     if(!current())return null;
     const reply=await requestPrivate({type:'privateTicket',event:'READ'});
@@ -2397,12 +2426,22 @@ function connectObserver(verifiedNow=false){
       &&(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending))autoSession.disarm('source_or_safety_paused');
     if(typeof message.jevRunning==='boolean')void chrome.storage.local.set({jevRunning:message.jevRunning,
       safetyState:['stopped','syncing','healthy','paused'].includes(message.safety?.state)?message.safety.state:'paused'}).catch(()=>{});
+    const checkId=message.jevRunning===true&&workflow?.status()?.manualEntryCheckId;
     void collectPaired(message,epoch).catch(()=>({status:'unavailable'})).then(async result=>{
       const automatic=autoSession?.status()?.state;
       const automaticState=['disarmed','armed','submitting','paused','completed'].includes(automatic)?automatic:null;
       if(epoch===connectionEpoch&&socket.readyState===1)socket.send(JSON.stringify({type:'cycle',generation:message.generation,cycleId:message.cycleId,status:result.status,
         diagnostics:{...result.diagnostics,automaticState,...(workflow?{workflow:observerWorkflowStatus()}: {})}}));
       if(epoch===connectionEpoch)await workflow?.refresh();
+      // Only the accepted pair can trigger this check. A status poll must never enqueue
+      // itself behind refresh, or reuse a check from another countdown.
+      if(checkId&&result.status==='received'&&epoch===connectionEpoch&&message.cycleId===lastSocketCycle){
+        const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys).catch(()=>({})));
+        const pair=proof?.observation.acquisition;
+        if(pair?.generation===message.generation&&pair.cycleId===message.cycleId
+          &&message.cycleId===lastSocketCycle&&epoch===connectionEpoch
+          &&workflow.status().manualEntryCheckId===checkId)void workflow.recheckBuy(checkId,proof.binding.roundKey);
+      }
       // During a public rollover no current order can be prepared. Wait for proof before
       // asking the automatic session to interpret the ledger's deliberately unscoped read.
       const priorRun=entryEvidenceRun;
@@ -2748,6 +2787,15 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
       if(message.event==='READ'&&ownExecution){record.ownReadTargets=(executionBook.readTargets||[]).filter(target=>target.roundKey===state.observation?.roundKey
         &&target.contractFingerprint===PublicRecords.contractFingerprint(state.observation)&&target.sourceUrl===state.observation?.sourceUrl);
         record.ownReadRequest='read-'+crypto.randomUUID();record.ownStartedAt=Date.now();}
+      if(executionBook?.activeRun?.mode==='auto'&&executionBook.activeRun.closedAt===null
+        &&(read||!manualUi&&['PREPARE','COMMIT'].includes(message.event))){
+        const auto=autoSession?.status(),run=workflow?.status(),runId=executionBook.activeRun.runId;
+        if(entryEvidenceRun?.mode==='auto'&&entryEvidenceRun.runId===runId&&run?.state==='running'&&run.mode==='auto'
+          &&!run.stopPending&&!run.recoveryPending&&!auto?.recoveryPending&&['armed','submitting'].includes(auto?.state)
+          &&auto.limits?.minRating===run.limits?.minRating&&Number.isSafeInteger(auto.limits?.minRating)){
+          executionBook={...executionBook,autoEntry:{mode:'auto',runId,minRating:auto.limits.minRating}};
+        }
+      }
       pauseStage='delivery';
       const response=chrome.tabs.sendMessage(state.eventTabId,{type:'privateTicket',event:message.event,
         commandId:message.commandId,proposal:message.proposal,reviewId:message.reviewId,orderId:message.orderId,tabId:state.eventTabId,expiresAt:record.expiresAt,

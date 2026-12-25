@@ -968,6 +968,22 @@ test('entry review misses never delay an exit: a close still commits after three
   Object.assign(f.proposal,{id:'exit',action:'CLOSE',probability:.1,scenarioEdgeCents:48,strength:9,limits:{recommendedCents:60},expiresAt:new Date(f.now()+15000).toISOString()});
   await f.engine.tick();assert.equal(f.commits().length,2,'the close is not blocked by the entry lockout');
 });
+test('APPROVED a rejected order cooldown ends at the verified successor',async()=>{
+  const f=withClock(managedFixture()),end=Date.parse(f.context.roundEnd);
+  f.advance(end-f.now()-4000);
+  Object.assign(f.proposal,{inputAsOf:new Date(f.now()).toISOString(),expiresAt:new Date(end).toISOString()});
+  f.commit(()=>{f.context.privateReply.order={kind:'REJECTED',result:{id:'r',status:'REJECTED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.engine.status().reason,'order_rejected');
+  f.context.privateReply.order={kind:'IDLE'};f.proposal.id='retry';await f.engine.tick();
+  assert.equal(f.engine.status().reason,'retry_cooldown');
+  f.advance(5000);
+  Object.assign(f.context,{roundKey:'round-2',roundEnd:new Date(end+900000).toISOString(),elapsedRounds:2,
+    runningCostEstimate:{status:'assumed',value:2,roundStart:new Date(end).toISOString(),asOf:new Date(end).toISOString()}});
+  f.context.privateReply.snapshot.binding.roundKey='round-2';
+  Object.assign(f.proposal,{id:'new-market',roundKey:'round-2',inputAsOf:new Date(f.now()).toISOString(),expiresAt:new Date(f.now()+30000).toISOString()});
+  await f.engine.tick();
+  assert.equal(f.commits().length,2,f.engine.status().reason);
+});
 test('a rejected order waits for the cooldown before its retry',async()=>{
   const f=withClock(managedFixture());
   f.commit(()=>{f.context.privateReply.order={kind:'REJECTED',result:{id:'r',status:'REJECTED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});

@@ -29,8 +29,12 @@
     let expiredGeneration=null;
     let lastReview=null;
     let recoveryPending=false,settlementWaiting=false,ownedHold=null,cancelUnsentCommit=null,entryEvaluation=null,lastSubmissionStage=null;
-    // Retry pacing is per action class so entry misses never delay an exit.
-    const retryAt={entry:0,close:0};
+    // A miss belongs to one action and market. It cannot delay a verified successor.
+    const retryAt={entry:null,close:null};
+    function coolingDown(proposal,roundKey,at){
+      const retry=retryAt[actionClass(proposal)];
+      return retry?.roundKey===roundKey&&at<retry.until;
+    }
     const actionClass=p=>p?.action==='CLOSE'?'close':'entry';
     let progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:0};
     const consumed=new Set();
@@ -218,7 +222,7 @@
       lastContext=c;
       const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
-      limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=0;retryAt.close=0;
+      limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=null;retryAt.close=null;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
       session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
         roundKey:c.roundKey,roundEnd:c.roundEnd,instrumentId:c.instrumentId,binding:binding(privateView(c).binding),
@@ -242,7 +246,7 @@
       if(consumed.has(p.id))return 'entry_already_attempted';
       const current=cycle(c.roundKey);
       if((p.action==='CLOSE'?current.closeRetries:current.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE)return 'entry_limit_reached';
-      if(at<retryAt[actionClass(p)])return 'retry_cooldown';
+      if(coolingDown(p,c.roundKey,at))return 'retry_cooldown';
       const shared=c.workflowCycle,entryUsed=current.entryAttempted||shared?.entryAttempted;
       const entryContracts=Math.max(current.entryContracts,shared?.entryContracts||0);
       if(p.action==='CLOSE'?current.closeAttempted||shared?.closeAttempted
@@ -291,7 +295,7 @@
     // Return reservations for contracts that verifiably did not trade. Unknown fills stay charged.
     function release(record,filled){
       const slot=cycle(record.roundKey);
-      if(filled===null||filled<record.quantity)retryAt[record.isClose?'close':'entry']=now()+RETRY_COOLDOWN_MS;
+      if(filled===null||filled<record.quantity)retryAt[record.isClose?'close':'entry']={roundKey:record.roundKey,until:now()+RETRY_COOLDOWN_MS};
       if(record.isClose){
         if(filled===null||filled<record.quantity){slot.closeAttempted=false;slot.closeRetries++;}
         if(filled===0){progress.spentCents=Math.max(0,progress.spentCents-record.reserved);slot.exitReserveCents+=record.exitCredit;}
@@ -307,7 +311,7 @@
     // A routine miss after preparing a review: discard the review, keep the run armed and retry after a cooldown.
     async function skip(code,c,token,proposal){
       const kind=actionClass(proposal),slot=cycle(c.roundKey),key=kind+'Skips';slot[key]++;
-      retryAt[kind]=slot[key]>=MAX_FAILED_ATTEMPTS_PER_CYCLE?Date.parse(c.roundEnd):now()+RETRY_COOLDOWN_MS;
+      retryAt[kind]={roundKey:c.roundKey,until:slot[key]>=MAX_FAILED_ATTEMPTS_PER_CYCLE?Date.parse(c.roundEnd):now()+RETRY_COOLDOWN_MS};
       try{await requestPrivate('PAUSE',undefined,{reason:code},token,c.roundKey);}catch{}
       if(token===generation&&(state==='armed'||state==='submitting')){if(countdownComplete())return finishCountdown();state='armed';reason=code;}
       return status();
@@ -450,7 +454,7 @@
         const p=decisions.filter(item=>item.blocker===null).map(item=>item.proposal)
           .sort((a,b)=>b.scenarioEdgeCents*b.quantity-a.scenarioEdgeCents*a.quantity)[0]||null;
         entryEvaluation=evaluatedEntry(c,decisions,p,evaluatedAt);
-        if(!p){reason=proposals.some(value=>A.publicEligible(value,limits,now())&&now()<retryAt[actionClass(value)])?'retry_cooldown'
+        if(!p){reason=proposals.some(value=>A.publicEligible(value,limits,now())&&coolingDown(value,c.roundKey,now()))?'retry_cooldown'
           :proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
           :(cycle(c.roundKey).entryAttempted||c.workflowCycle?.entryAttempted)&&privateView(c).position.state==='none'?'pending_next_cycle'
           :proposals.some(value=>A.publicEligible(value,limits,now())&&entryExceedsBudget(value,c))?'spending_limit_reached'

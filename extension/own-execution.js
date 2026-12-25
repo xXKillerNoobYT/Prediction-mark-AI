@@ -304,7 +304,7 @@
       // load() already validated each context against its attempt and 15-minute window.
       // Check age independently of entry reconciliation. This is never an order clearance.
       const at=now();
-      const ratingsWindow=checkRatingsWindow&&market?.mode==='manual'&&core.currentEntryMarket(binding,market,at)?.window;
+      const ratingsWindow=checkRatingsWindow&&['manual','auto'].includes(market?.mode)&&core.currentEntryMarket(binding,market,at)?.window;
       const priorOnly=!!ratingsWindow&&unresolved.length>0&&current.length===0
         &&!s.runs.some(run=>run.closedAt===null)
         &&value.contexts.every(c=>Date.parse(c.marketWindow.end)<=Date.parse(ratingsWindow.start)&&c.attempt.expiresAt<=at);
@@ -381,6 +381,7 @@
           ...(priorIds.has(a.attemptId)||historicalIds.has(a.attemptId)?{contractFingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,
             reviewFingerprint:a.reviewFingerprint}:{}),
           ...(historicalIds.has(a.attemptId)?{historical:true,reviewId:a.reviewId}:{}),
+          ...(ratingsWindow&&(priorIds.has(a.attemptId)||receiptedIds.has(a.attemptId))?{createdAt:a.createdAt}:{}),
           reservedCents:a.reservedCents,filledQuantity:a.filledQuantity,remainingQuantity:a.remainingQuantity,observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt})),
         readTargets:value.contexts.filter(c=>c.receipt!==null).map(c=>{const a=byId.get(c.attempt.attemptId);return {
           attemptId:a.attemptId,reviewId:a.reviewId,brokerOrderId:a.brokerOrderId,accountScope:a.accountScope,contractFingerprint:a.contractFingerprint,reviewFingerprint:a.reviewFingerprint,
