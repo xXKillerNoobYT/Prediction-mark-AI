@@ -734,6 +734,53 @@ test('Manual EV cards show direct inactive prices on both sides without authoriz
   }
 });
 
+for(const panel of [true,false])for(const side of ['YES','NO'])
+test('Verified inactive split Manual Buy '+side+' in '+(panel?'sidepanel':'popup'),async()=>{
+  const policy=require('../extension/auto-policy.js'),prefix=side.toLowerCase(),opposite=side==='YES'?'no':'yes';
+  for(const evidence of ['witnessed','active','absent','unverified','stale','invalid ticket']){
+    const fixture=candidateFixture(side,side==='YES'?{bid:4,ask:6}:{bid:94,ask:96}),o=fixture.state.observation;
+    const at=o.observedAt;
+    o.terms=Market.parseAbout('Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? '
+      +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+      +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.",o.title,o.window);
+    const market=bindCandidateBook(fixture);
+    for(const pair of market.pairs)Object.assign(pair.quoteEvidence,{symbol:'BTC15M-26NOV141845-45',quoteState:evidence==='active'?'active':'inactive',
+      eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',bidVenueTimestamp:at,askVenueTimestamp:at});
+    // Witness only YES. The NO purchase has to verify the complementary leg.
+    const yes=market.pairs[0],proof=yes.quoteEvidence;
+    if(!['active','absent'].includes(evidence))proof.nativeTicketQuote={side:'YES',
+      bid:yes.bid,ask:evidence==='unverified'?yes.ask+.1:yes.ask,roundKey:proof.roundKey,instrumentId:proof.instrumentId,
+      observedAt:evidence==='stale'?new Date(fixture.now-5000).toISOString():at};
+    const current=fixture.state.observation=PublicRecords.sanitizeObservation(market);
+    Object.assign(fixture.providerStatus.lastForecast,{inputObservation:{...current,spotContext:fixture.state.spot},
+      contractFingerprint:PublicRecords.contractFingerprint(current),inputFingerprint:PublicRecords.marketFingerprint(current,fixture.state.spot)});
+    const nativeProof=policy.initialBuyQuoteProof(current,side,fixture.now);
+    assert.equal(!!nativeProof,['witnessed','invalid ticket'].includes(evidence),evidence);
+    if(nativeProof)assert.equal(nativeProof.rows.length,side==='YES'?1:2);
+    const snapshot=privateFixture(fixture);snapshot.binding.side='YES';
+    if(evidence==='invalid ticket')snapshot.ticket={verified:false,reason:'ticket_contract_identity'};
+    const book=ownedBookFixture(fixture,snapshot);book.activeRun.mode='manual';
+    const prepareReply={snapshot,executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason:'fixture_review_not_opened'}};
+    const f=await harness({...fixture,panel,proposals:true,privateSnapshot:snapshot,executionBook:book,privateReplies:{PREPARE:prepareReply}});
+    await f.click('checkTicket');
+    const eligible=evidence==='active'||evidence==='witnessed';
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,!eligible,evidence+' '+f.elements.get(prefix+'FillState').textContent);
+    assert.equal(f.elements.get(opposite+'SelectBUY').disabled,true,evidence);
+    assert.equal(f.elements.get(prefix+'Recommended').textContent,'6¢',evidence);
+    assertPassivePanel(f);
+    await f.click(prefix+'SelectBUY');
+    f.render();await f.flush();
+    const prepares=f.panelMessages.filter(m=>m.event==='PREPARE');
+    assert.equal(prepares.length,eligible?1:0,evidence);
+    if(eligible){
+      assert.equal(prepares[0].proposal.side,side);
+      assert.equal(prepares[0].proposal.limits.recommendedCents,6);
+      assert.equal(!!prepares[0].proposal.initialBuyQuoteProof,evidence==='witnessed');
+    }
+    assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'||m.type==='AUTO_ARM'),false);
+  }
+});
+
 for(const side of ['YES','NO'])test('Manual EV 9 stays passive on recovery and reopening both views '+side,async()=>{
   const fixture=candidateFixture(side,side==='YES'?{bid:4,ask:6}:{bid:94,ask:96});
   const prefix=side.toLowerCase(),snapshot=privateFixture(fixture);

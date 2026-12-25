@@ -2453,8 +2453,13 @@ async function collectPairedTask(request,epoch){
       if(chartSent||socket?.readyState!==1||!Number.isSafeInteger(state.collectorCommandId)||state.collectorCommandId<1
         ||index?.status!=='observed'||!Number.isFinite(index.usd)||index.usd<=0||index.usd>=1e9
         ||Math.round(index.usd*100)/100!==index.usd)return;
+      const partial=result.status==='incomplete';
+      const raw=partial?result.chartObservation:result.observation;
+      if(raw?.sourceUrl!==result.sourceUrl||result.sourceUrl!==expectedUrl.split('?')[0])return;
+      if(partial&&(result.observation!==null||!Array.isArray(raw.pairs)||raw.pairs.length!==2
+        ||!['YES','NO'].every(side=>raw.pairs.some(pair=>pair?.side===side))))return;
       const {sourceUrl,title,window,terms,threshold,roundKey,exchangeContractId,observedAt,sourceHealth,pairs,conflicts}=
-        PublicRecords.sanitizeObservation(result.observation);
+        PublicRecords.sanitizeObservation(raw);
       if(observedAt!==result.readAt||!exchangeContractId||pairs?.length!==2||!pairs.every(pair=>
         pair.provenance==='companion-public-book'&&pair.quoteEvidence?.instrumentId===exchangeContractId
         &&pair.quoteEvidence.eventId===pairs[0].quoteEvidence?.eventId
@@ -2473,7 +2478,13 @@ async function collectPairedTask(request,epoch){
         ||tab?.url!==expectedUrl||tab.pendingUrl||tab.status==='loading'||tab.discarded||tab.frozen||replacedTabs.has(state.eventTabId)
         ||!currentCaptureReply(result,'event',request,now)||!PublicRecords.sourceFresh(sourceHealth,now))return;
       const quotes=PublicRecords.quoteStatuses(observation,now,5000);
-      if(quotes.YES.status!=='fresh'||quotes.NO.status!=='fresh')return;
+      if(partial){
+        const start=Date.parse(window?.start),end=Date.parse(window?.end);
+        if(!title||!terms||!roundKey||start%900000!==0||end-start!==900000||now>=end
+          ||!pairs.every(pair=>Date.parse(pair.observedAt)>=start&&quotes[pair.side].ageMs>=0&&quotes[pair.side].ageMs<5000)
+          ||!pairs.some(pair=>pair.bid===null||pair.ask===null)
+          ||!pairs.some(pair=>Number.isFinite(pair.bid)||Number.isFinite(pair.ask)))return;
+      }else if(quotes.YES.status!=='fresh'||quotes.NO.status!=='fresh')return;
       const payload=JSON.stringify({type:'chart_event',generation:request.generation,cycleId:request.cycleId,
         eventReadAt:result.readAt,observation,eventIndex:{status:'observed',usd:index.usd}});
       if(new TextEncoder().encode(payload).byteLength>8192)return;
@@ -2516,6 +2527,8 @@ async function collectPairedTask(request,epoch){
         if(result?.status!=='captured'){
           const status=['incomplete','coalesced','inactive','context_invalidated','unavailable'].includes(result?.status)?result.status:'unavailable';
           diagnostics[kind].result=status;
+          if(kind==='event'&&status==='incomplete'&&request.chartEvent===true&&result.chartObservation)
+            void sendChartEvent(result,expectedUrl,navigationVersion).catch(()=>{});
           // Defer a bound missing quote until we know whether the event is healthy.
           if(kind==='spot'&&(status==='coalesced'||status==='incomplete'&&result.spot===null
             &&result.sourceUrl===tab.url.split('?')[0]&&currentCaptureReply(result,kind,request))){

@@ -9,7 +9,7 @@ const checkpoints = Array.from({length:29}, (_, i) => 870 - 30*i);
 const cents = value => Math.round(Number(value.replace(/[$,]/g,''))*100);
 const sideOf = gap => gap > 0 ? 'YES' : gap < 0 ? 'NO' : null;
 
-function validEventBook(event,index) {
+function validEventIdentity(event,index) {
   const {pairs,terms,roundKey,exchangeContractId,conflicts}=event;
   return index?.status==='observed' && typeof index.usd==='number' && index.usd>0 && index.usd<1e9
     && Math.round(index.usd*100)/100===index.usd && terms && roundKey && exchangeContractId && !conflicts.length
@@ -17,8 +17,34 @@ function validEventBook(event,index) {
     && !!pairs[0].quoteEvidence?.eventId && pairs.every(pair=>pair.provenance==='companion-public-book'
       && pair.quoteEvidence?.instrumentId===exchangeContractId && pair.quoteEvidence?.eventId===pairs[0].quoteEvidence.eventId
       && pair.quoteEvidence?.eventState==='ARSENAL_EVENT_STATE_ACTIVE'
-      && pair.quoteEvidence?.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE'
-      && Number.isFinite(pair.bid) && Number.isFinite(pair.ask));
+      && pair.quoteEvidence?.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE');
+}
+
+function validEventBook(event,index) {
+  return validEventIdentity(event,index) && event.pairs.every(pair=>Number.isFinite(pair.bid) && Number.isFinite(pair.ask));
+}
+
+function validChartBook(event,index,read,now) {
+  if (validEventBook(event,index)) return true;
+  if (!validEventIdentity(event,index)) return false;
+  const start=Date.parse(event.window?.start), symbol=event.pairs[0].quoteEvidence.symbol;
+  const sourceAt=event.sourceHealth?.lastSourceUpdateAt;
+  const routeId=event.eventId;
+  const uuidRoute=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(routeId||'');
+  if (uuidRoute && routeId.toLowerCase()!==event.pairs[0].quoteEvidence.eventId.toLowerCase()) return false;
+  const quotes=event.pairs.flatMap(({bid,ask})=>[bid,ask]);
+  const present=value=>Number.isFinite(value)&&value>=0&&value<=100;
+  return quotes.every(value=>value===null||present(value)) && quotes.some(present)
+    && event.pairs.every(pair=>{
+      const evidence=pair.quoteEvidence;
+      return evidence.kind==='companion-public-book' && evidence.symbol===symbol && !!symbol
+        && evidence.roundKey===event.roundKey && evidence.sourceUrl===event.sourceUrl
+        && pair.observedAt===sourceAt && evidence.sourceUpdatedAt===sourceAt
+        && ['identityVerifiedAt','metadataReceivedAt','receivedAt','validatedAt'].every(field=>{
+          const clock=Date.parse(evidence[field]);
+          return clock>=start && clock<=read && now-clock<FRESH;
+        });
+    });
 }
 
 function pairBinding(event) {
@@ -235,7 +261,7 @@ function createBtcCycles(file) {
   }
 
   function observeEvent(event, index, read, now, generation, cycleId) {
-    if (!validEventBook(event,index) || Date.parse(event.sourceHealth?.lastReadAt)!==read
+    if (!validChartBook(event,index,read,now) || Date.parse(event.sourceHealth?.lastReadAt)!==read
       || !sourceFresh(event.sourceHealth,read)) return false;
     const start=Date.parse(event.window?.start);
     const clocks=[Date.parse(event.sourceHealth.lastSourceUpdateAt),...event.pairs.map(pair=>Date.parse(pair.observedAt))];

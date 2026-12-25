@@ -249,6 +249,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       || !raw || typeof raw!=='object' || Array.isArray(raw) || raw.observedAt!==frame.eventReadAt
       || Object.keys(raw).some(key=>!chartObservationFields.has(key))
       || !index || Object.keys(index).length!==2 || index.status!=='observed' || typeof index.usd!=='number') return false;
+    // The general observation sanitizer coalesces duplicate rows.
+    const pairs=raw.pairs;
+    if (!Array.isArray(pairs) || pairs.length!==2 || !['YES','NO'].every(side=>pairs.some(pair=>pair?.side===side))
+      || !pairs.every(pair=>[pair.bid,pair.ask].every(price=>price===null||Number.isFinite(price)&&price>=0&&price<=100))
+      || (raw.conflicts!==undefined && (!Array.isArray(raw.conflicts)||raw.conflicts.length))) return false;
     let event;
     try {event=sanitizeObservation(raw);} catch {return false;}
     if (!event.title || Date.parse(event.window?.start)%900000!==0) return false;

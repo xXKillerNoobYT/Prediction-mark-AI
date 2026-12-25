@@ -142,6 +142,49 @@ test('the chart capability retains the original byte limit for ordinary Observer
   assert.deepEqual(f.rows(),[]);
 });
 
+test('only corroborated partial public books feed the chart, with no paired or comparison effects',async t=>{
+  const f=await fixture(t), socket=await f.connect();
+  const valid=f.frame(socket.cycle,99);
+  const [yes,no]=valid.observation.pairs;
+  yes.ask=null;
+  no.bid=null;
+  no.ask=null;
+  for(const change of [
+    sample=>{sample.observation.pairs[0].bid=null;},
+    sample=>{delete sample.observation.pairs[1].bid;},
+    sample=>{sample.observation.pairs[1].side='YES';},
+    sample=>{sample.observation.pairs.push(structuredClone(sample.observation.pairs[0]));},
+    sample=>{sample.observation.conflicts=['upstream quotes conflicted'];},
+    sample=>{const pair=sample.observation.pairs[1];pair.quoteEvidence={...pair.quoteEvidence,eventId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'};},
+    sample=>{
+      const event=sample.observation;
+      event.sourceUrl='https://robinhood.com/events/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      for(const pair of event.pairs)pair.quoteEvidence={...pair.quoteEvidence,sourceUrl:event.sourceUrl,
+        roundKey:roundKey(window,threshold,event.sourceUrl)};
+    },
+    sample=>{sample.observation.pairs[1].quoteEvidence.contractTradability='UNKNOWN';},
+    sample=>{sample.observation.pairs[1].quoteEvidence.metadataReceivedAt=iso(start+445000);},
+    sample=>{sample.observation.sourceHealth.sourceStatus='stale';},
+    sample=>{sample.eventIndex={status:'ambiguous',usd:99};}
+  ]){
+    const invalid=structuredClone(valid);
+    invalid.eventIndex.usd=101;
+    change(invalid);
+    socket.send(invalid);
+  }
+  socket.send(valid);
+  const observed=await f.until(value=>value.btcCycleStats.side==='NO');
+  assert.equal(observed.btcCycleStats.checkpointSeconds,450);
+  assert.equal(observed.liveUsable,false);
+  assert.equal(observed.observerConnection.lastReceipt,null);
+  assert.deepEqual(observed.btcComparison.excluded,{missing:0,ambiguous:0,stale:0,crossWindow:0});
+  assert.deepEqual(f.rows()[0].prices,[[start+450000,start+450000,9900]]);
+  assert.equal((await f.request('/context')).btcCycleStats,undefined);
+  assert.equal(fs.existsSync(f.logFile),false);
+  assert.equal((await f.request('/provider/status')).calls,0);
+  assert.equal(f.outbound(),0);
+});
+
 test('only a timely tagged capture in the current Collector run can score the closing chart',async t=>{
   const f=await fixture(t);
   const untagged=await f.connect(false);
@@ -163,10 +206,14 @@ test('only a timely tagged capture in the current Collector run can score the cl
 
   f.setNow(end-900);
   const good=await f.connect();
-  good.send(f.frame(good.cycle,100));
+  const closing=f.frame(good.cycle,100);
+  closing.observation.pairs[0].bid=null;
+  closing.observation.pairs[1].bid=null;
+  good.send(closing);
   await f.until(value=>value.btcCycleStats.side===null&&f.rows().length===1);
   f.setNow(end-1);
   const tooLate=await f.connect(), late=f.frame(tooLate.cycle,99);
+  late.observation.pairs[0].ask=null;
   f.setNow(end);
   tooLate.send(late);
   tooLate.ack();

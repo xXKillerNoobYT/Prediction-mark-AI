@@ -109,7 +109,7 @@ test('only the paired record transports the allowlisted displayed price outside 
   }
 });
 
-function chartFixture(message,mutate=()=>{}){
+function chartFixture(message,mutate=()=>{},offset=0){
   const sourceUrl='https://robinhood.com/events/example',title='BTC 15 min · 6:30–6:45 PM EST';
   const about='Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? '
     +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
@@ -119,16 +119,84 @@ function chartFixture(message,mutate=()=>{}){
   const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl);
   const evidence={kind:'companion-public-book',sourceUrl,roundKey,instrumentId,eventId,symbol:'BTC15M-26NOV141845-45',
     quoteState:'active',eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',
-    sourceUpdatedAt:iso(-1000),receivedAt:iso(-500),validatedAt:iso(0),identityVerifiedAt:iso(0),metadataReceivedAt:iso(-500)};
-  const result={...capture('event'),generation:message.generation,cycleId:message.cycleId,
+    sourceUpdatedAt:iso(offset-1000),receivedAt:iso(offset-500),validatedAt:iso(offset),identityVerifiedAt:iso(offset),metadataReceivedAt:iso(offset-500)};
+  const result={...capture('event',offset),generation:message.generation,cycleId:message.cycleId,
     eventIndex:{status:'observed',usd:64123.45,irrelevant:'strip me'},
-    observation:{sourceUrl,title,terms,window:terms.window,exchangeContractId:instrumentId,observedAt:iso(0),
-      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(0),lastSourceUpdateAt:iso(-1000)},
+    observation:{sourceUrl,title,terms,window:terms.window,exchangeContractId:instrumentId,observedAt:iso(offset),
+      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset-1000)},
       pairs:[{side:'YES',bid:32,ask:33},{side:'NO',bid:74,ask:75}].map(pair=>({...pair,threshold:terms.threshold,condition:'or above',
-        provenance:'companion-public-book',observedAt:iso(-1000),quoteEvidence:evidence})),labels:['unrelated text']}};
+        provenance:'companion-public-book',observedAt:iso(offset-1000),quoteEvidence:{...evidence}})),labels:['unrelated text']}};
   mutate(result);
   return result;
 }
+
+function partialChartFixture(message,offset,mutate=()=>{}){
+  const result=chartFixture(message,undefined,offset);
+  const observation=result.observation;
+  observation.pairs[0].bid=null;
+  observation.pairs[1].bid=null;
+  observation.pairs[1].ask=null;
+  const partial={...result,status:'incomplete',observation:null,chartObservation:observation};
+  mutate(partial);
+  return partial;
+}
+
+test('partial chart-only sends a last-second verified price, leaving both missing quotes and incomplete ACK intact',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z'),offset=cutoff-now-300;
+  const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+    if(id===1)return partialChartFixture(message,offset);
+    const at=iso(offset);
+    return {...capture('spot',offset),generation:message.generation,cycleId:message.cycleId,
+      spot:{price:'$64,123.45',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}};
+  }});
+  f.setNow(now+offset);
+  f.tick(1,'session-a',{chartEvent:true});await f.flush();
+  assert.deepEqual(f.socket.sent.map(m=>m.type),['chart_event','cycle']);
+  const [chart,ack]=f.socket.sent;
+  assert.equal(chart.eventReadAt,iso(offset));
+  assert.deepEqual(chart.observation.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',null,33],['NO',null,null]]);
+  assert.equal(ack.status,'incomplete');assert.equal(ack.diagnostics.eventResult,'incomplete');
+  assert.equal(f.state.observation,undefined);assert.equal(f.state.collectorReadyCommandId,null);
+  assert.ok(f.writes.every(r=>r.type==='spot'));
+});
+
+test('partial chart-only rejects missing proof, quote ambiguity and stale callback ownership',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z'),offset=cutoff-now-300;
+  const cases={
+    undisclosed:(f,r)=>{delete r.chartObservation;},
+    capturedInstead:(f,r)=>{r.status='captured';},
+    noQuote:(f,r)=>{r.chartObservation.pairs[0].ask=null;},
+    implicitNull:(f,r)=>{delete r.chartObservation.pairs[1].ask;},
+    malformedQuote:(f,r)=>{r.chartObservation.pairs[0].ask='33';},
+    noOppositeRow:(f,r)=>{r.chartObservation.pairs.pop();},
+    duplicateRow:(f,r)=>{r.chartObservation.pairs.push(r.chartObservation.pairs[0]);},
+    duplicateSide:(f,r)=>{r.chartObservation.pairs[1].side='YES';},
+    wrongEvent:(f,r)=>{r.chartObservation.pairs[1].quoteEvidence.eventId='33333333-3333-4333-8333-333333333333';},
+    wrongRoute:(f,r)=>{r.sourceUrl='https://robinhood.com/events/new-round';},
+    inactive:(f,r)=>{r.chartObservation.pairs[1].quoteEvidence.eventState='ARSENAL_EVENT_STATE_CLOSED';},
+    stale:(f,r)=>{r.chartObservation.sourceHealth.lastSourceUpdateAt=iso(offset-5000);},
+    staleEmptyRow:(f,r)=>{
+      const row=r.chartObservation.pairs[1],at=iso(offset-5000);
+      row.observedAt=at;
+      Object.assign(row.quoteEvidence,{sourceUpdatedAt:at,receivedAt:at,validatedAt:at,identityVerifiedAt:at,metadataReceivedAt:at});
+    },
+    ambiguousIndex:(f,r)=>{r.eventIndex={status:'ambiguous'};},
+    changedCommand:f=>{f.state.collectorCommandId++;},
+    stopped:f=>{f.state.enabled=false;},
+    cutoff:f=>{f.setNow(cutoff);},
+  };
+  for(const [label,mutate] of Object.entries(cases)){
+    let sendEvent;
+    const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+      if(id!==1)return {status:'incomplete'};
+      return new Promise(resolve=>{sendEvent=()=>resolve(partialChartFixture(message,offset,result=>mutate(f,result)));});
+    }});
+    f.setNow(now+offset);f.tick(1,'session-a',{chartEvent:true});await f.flush();
+    sendEvent();await f.flush();
+    assert.ok(f.socket.sent.every(m=>m.type!=='chart_event'),label);
+    assert.equal(f.state.observation,undefined,label);
+  }
+});
 
 test('chart-only sends a realistic verified market before stalled spot, without advancing pair or readiness',async()=>{
   const timers=[],f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,

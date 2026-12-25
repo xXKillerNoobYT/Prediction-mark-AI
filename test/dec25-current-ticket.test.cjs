@@ -251,21 +251,22 @@ test('split adjacent labels, empty controls and explicit payout support only gua
   assert.equal(result.final,0);
 }));
 
-async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=false}){
+test('split inactive book requires a current independent native quote throughout Review',()=>withSplitPage(async(page,feed)=>{
+  await page.addScriptTag({path:require.resolve('../extension/proposals.js')});
+  const result=await page.evaluate(splitChecks,{feed,adjacent:true,inactive:true});
+  assert.deepEqual(result.rejected,[]);
+  assert.equal(result.syntheticSubmits,8);
+}));
+
+async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=false,inactive=false}){
     const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
     document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
     const names={YES:'Up',NO:'Down'};
-    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2,heading,lists=false}={}){
+    async function setup(side,initial=side,explicit=false,armed=auto,{ask=39,minimum=5,fee=2,reserve=2,heading,lists=false,mutate}={}){
       document.body.innerHTML=original;
       if(heading||adjacent)document.querySelector('main h1').outerHTML=heading||'<h2>BTC 15 min</h2>';
       const prices=feed.records.find(r=>r.type==='quote').value.book;
       prices[side]={bid:ask-1,ask};prices[side==='YES'?'NO':'YES']={bid:100-ask,ask:101-ask};
-      const {observation:o,diagnostics}=await inspect(null,false,{publicBook:feed}),at=o.observedAt;
-      const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
-      const observation=PublicRecords.sanitizeObservation({...o,spotContext:spot,acquisition:{
-        status:'paired',generation:'fixture',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}});
-      const env={enabled:true,jevRunning:true,safetyState:'healthy',collectorCommandId:1,observation,spot,now};
-      const adapter=Ticket.create({document,location,documentId:'fixture',now:()=>env.now,readPublic:()=>env,readExecutionBook:()=>book});
       const form=document.querySelector('form'),label=side==='YES'?'Yes':'No';
       const buttons=['YES','NO'].map(key=>'<button type="button" id="'+key+'">'+names[key]+' · '+prices[key].ask+'¢</button>');
       form.innerHTML=(explicit?'<h2>'+label+' · $49,032.55 or above</h2><button type="button" role="tab" aria-selected="true">Buy '+label+'</button>':
@@ -318,6 +319,19 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
       }
       select(initial);
       if(!explicit)for(const key of ['YES','NO'])form.querySelector('#'+key).onclick=()=>select(key);
+      if(inactive){
+        const quote=feed.records.find(r=>r.type==='quote').value;
+        Object.assign(quote,{state:'inactive',bidVenueTimestamp:quote.updatedAt,askVenueTimestamp:quote.updatedAt});
+      }
+      mutate?.(form,feed);
+      const {observation:o,diagnostics}=await inspect(null,false,{publicBook:feed});
+      if(!o)return {form,diagnostics};
+      const at=o.observedAt;
+      const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+      const observation=PublicRecords.sanitizeObservation({...o,spotContext:spot,acquisition:{
+        status:'paired',generation:'fixture',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}});
+      const env={enabled:true,jevRunning:true,safetyState:'healthy',collectorCommandId:1,observation,spot,now};
+      const adapter=Ticket.create({document,location,documentId:'fixture',now:()=>env.now,readPublic:()=>env,readExecutionBook:()=>book});
       const fp=PublicRecords.contractFingerprint(observation);
       const book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'ready',reason:null,
         validatedAt:now,ledgerId:'fixture',revision:1,budget:{availableDeclaredCents:500},activeRun:{runId:'manual-1',mode:'manual',closedAt:null,maxContractsPerCycle:1,
@@ -344,6 +358,80 @@ async function splitChecks({feed,receipts,auto=false,headings=false,adjacent=fal
       return {form,env,adapter,controller,proposal,review,book,diagnostics};
     }
     const rejected=[];
+    if(inactive){
+      let syntheticSubmits=0;
+      for(const side of ['YES','NO'])for(const armed of [false,true])for(const fault of [
+        'ready','direct','stop','old','stale','wrong','missing','noProof','staleReview','changedReviewQuote','afterSwitch'
+      ]){
+        const initial=fault==='direct'?side:side==='YES'?'NO':'YES';
+        const mutate=(f,b)=>{
+          if(fault==='wrong')f.querySelector('#pr span').textContent='Limit Price Bid 3¢ · Ask 7¢';
+          if(fault==='missing')f.querySelector('#pr span').textContent='Limit Price Bid — · Ask 7¢';
+          if(fault==='old')b.records.find(r=>r.type==='quote').value.updatedAt=new Date(now-6000).toISOString();
+        };
+        const {form,env,book,adapter,controller,proposal,review}=await setup(side,initial,false,armed,{mutate,lists:'collapsed'});
+        if(fault==='old'){
+          feed.records.find(r=>r.type==='quote').value.updatedAt=new Date(now-750).toISOString();
+          if(env)rejected.push([side,'old network evidence accepted']);
+          continue;
+        }
+        if(!env){rejected.push([side,fault,'observation missing']);continue;}
+        const o=env.observation;
+        const witness=o.pairs.filter(r=>r.quoteEvidence.nativeTicketQuote);
+        const untouched=window.interactions;
+        chrome.storage.local.get=async keys=>structuredClone(Object.fromEntries(keys.map(k=>[k,env[k]])));
+        const request={type:'privateTicket',event:'READ',tabId:1,commandId:1,expiresAt:now+1500};
+        const {snapshot:s}=await new Promise(resolve=>window.receive(request,{id:chrome.runtime.id},resolve));
+        const witnessed=!['wrong','missing'].includes(fault);
+        if(witnessed?(witness.length!==1||witness[0].side!==initial||!s.ticket.verified||s.binding?.side!==initial||!proposal.initialBuyQuoteProof)
+          :(witness.length||s.ticket.verified||proposal.eligible))rejected.push([side,armed,fault,'read',witness.length,s.ticket.identityReason]);
+        if(window.interactions!==untouched)rejected.push([side,fault,'passive interaction']);
+        const before=clicked.length;
+        if(fault==='stale')env.now+=5000;
+        if(fault==='afterSwitch'){
+          const button=form.querySelector('#'+side),choose=button.onclick;
+          button.onclick=()=>{
+            choose();
+            form.querySelector('#pr span').textContent='Limit Price Bid 37¢ · Ask 39¢';
+          };
+        }
+        form.onsubmit=e=>{if(!e.defaultPrevented)rejected.push('browser default');e.preventDefault();review();};
+        const p=fault==='noProof'?{...proposal,initialBuyQuoteProof:null}:proposal;
+        const state=await controller.prepare(p,1);
+        if(!['ready','direct','stop','staleReview','changedReviewQuote'].includes(fault)){
+          if(state.kind==='REVIEW_READY'||clicked.length!==before+Number(fault==='afterSwitch')
+            ||[...form.querySelectorAll('input')].some(i=>i.value))rejected.push([side,armed,fault,state.reason,clicked.slice(before)]);
+          continue;
+        }
+        if(state.kind!=='REVIEW_READY'||state.review?.side!==side){
+          rejected.push([side,armed,fault,state.reason,clicked.slice(before)]);continue;
+        }
+        delete witness[0].quoteEvidence.nativeTicketQuote;
+        const guarded=adapter.read(1).preparedEntryQuote;
+        if(guarded?.proof?.side!==side||!adapter.readReview(1,'BUY').verified)rejected.push([side,armed,fault,'lost prepared proof']);
+        if(fault==='stop'){controller.pause('user_pause');env.jevRunning=false;}
+        if(fault==='staleReview')env.now+=5000;
+        if(fault==='changedReviewQuote')o.pairs.find(r=>r.side===side).ask+=1;
+        book.state='blocked';book.reason='own_submission_unresolved';book.currentRound.ownOrders.submissionPendingQuantity=1;
+        const r=state.review,permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:++book.revision,attemptId:'attempt-1',submitRequestId:'request-1',
+          reviewId:r.id,reviewFingerprint:r.fingerprint,binding:{...r.binding,generation:7},action:'BUY',side,quantity:1,
+          limitCents:39,feesCents:2,issuedAt:now,expiresAt:now+1500};
+        let calls=0;
+        form.querySelector('button').onclick=()=>{
+          calls++;syntheticSubmits++;
+          const label=side==='YES'?'Yes':'No';
+          const facts={'Order ID':'synthetic-1',Action:'Buy',Side:label,Contracts:'1','Limit price':'39¢',Status:'Filled',
+            'Filled contracts':'1','Remaining contracts':'0','Total fees':'2¢','Updated at':new Date(now).toISOString()};
+          form.innerHTML='<h2>Order submitted</h2><h3>'+label+' · $49,032.55 or above</h3><dl>'+
+            Object.entries(facts).map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl>';
+        };
+        const sent=await controller.submit(r.id,1,permit,7);
+        await controller.submit(r.id,1,permit,7);
+        if(['ready','direct'].includes(fault)?(calls!==1||sent.nativeOutcome?.receipt?.side!==side):calls!==0)
+          rejected.push([side,armed,fault,'dispatch',calls,sent.reason,sent.nativeOutcome?.receipt?.side]);
+      }
+      return {rejected,syntheticSubmits};
+    }
     if(adjacent){
       let final=0;
       for(const side of ['YES','NO'])for(const armed of [false,true])for(const initial of ['YES','NO']){

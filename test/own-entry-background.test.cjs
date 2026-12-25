@@ -8,8 +8,8 @@ const historyUrl='https://robinhood.com/account/history?type=eventContracts';
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 // The default 40-cent ask has a positive six-cent edge after both fees (EV 5).
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:5,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,auditMode='manual',priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead}={}){
-  let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null;
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,auditMode='manual',priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead,mockGuardedQuote=false}={}){
+  let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null,preparedEntryQuote=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000,settlementRows=[];
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
   const date=new Intl.DateTimeFormat('en-US',{dateStyle:'long',timeZone:'America/New_York'});
@@ -43,9 +43,16 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     runningCostEstimate:{status:'assumed',value:2,roundStart:terms.window.start,asOf:terms.window.start},analysisSession:{phase:'active',anchorStart:terms.window.start,deadline:null,limit:0,elapsedWindows:1}};
   const broker=split?{binding:null,ticket:{verified:false,reason:'current_market_not_verified'}}:{};
   const account=()=>({binding,contractFingerprint:binding.contractFingerprint,observedAt:iso(now),liveUsable:true,orderSizing:state.orderSizing,
-    quotes:P.quoteStatuses(observation,now,5000),position:{state:'unknown'},orders:{state:'unknown'},ticket:{verified:false},previousRounds:[],...broker});
+    quotes:P.quoteStatuses(observation,now,5000),position:{state:'unknown'},orders:{state:'unknown'},ticket:{verified:false},previousRounds:[],
+    ...(preparedEntryQuote?{preparedEntryQuote}:{}),...broker});
   const adapter={readAccount:account,readReview:()=>review,async prepare(p,tab,check){review={verified:true,binding,action:'BUY',side:p.side,quantity:p.quantity,
-    limitCents:p.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'Synthetic cutoff'};return check()?review:{verified:false};},
+    limitCents:p.limits.recommendedCents,feesCents:reviewFees,timeInForce:'Good till date',expiration:'Synthetic cutoff'};
+    if(mockGuardedQuote&&p.initialBuyQuoteProof&&check()){
+      preparedEntryQuote={proposalId:p.id,proof:structuredClone(p.initialBuyQuoteProof)};
+      for(const row of state.observation.pairs)delete row.quoteEvidence.nativeTicketQuote;
+    }
+    return check()?review:{verified:false};
+  },
     async submitOwned(r,tab,permit,check){assert.equal(check(),true);const attempts=state.appOwnedEntryJournal?.ledger.attempts;
       const attempt=attempts.at(-1);assert.equal(attempt.state,'DISPATCHED');assert.equal(attempt.reviewId,r.id);
       assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='RESERVED'));assert.ok(writes.some(value=>value.ledger.attempts.at(-1)?.state==='DISPATCHED'));
@@ -198,7 +205,19 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     Object.assign(forecast,{modelAction:side,probabilityYes,inputObservation:{...observation,spotContext:spot},
       inputFingerprint:P.marketFingerprint(observation,spot)});
   }
-  return {offer,broker,state,provider,events,writes,publicRequests,settlementRows,call,ready,prepare,controller,capture,reconnect,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
+  function witnessBook(quoteState,witnessSide=null){
+    for(const row of observation.pairs){
+      const q=row.quoteEvidence;
+      Object.assign(q,{quoteState,eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',
+        bidVenueTimestamp:iso(now),askVenueTimestamp:iso(now)});
+      if(row.side===witnessSide)q.nativeTicketQuote={side:row.side,bid:row.bid,ask:row.ask,observedAt:iso(now),
+        roundKey:observation.roundKey,instrumentId:q.instrumentId};
+    }
+    observation.selectedSide=witnessSide;
+    state.observation=structuredClone(observation);
+  }
+  return {offer,witnessBook,broker,state,provider,events,writes,publicRequests,settlementRows,call,ready,prepare,controller,capture,reconnect,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
+
 }
 
 for(const mode of ['manual','auto'])for(const signal of ['held','pending','filled'])test(mode+' blocks both initial Buys for observed '+signal+' broker entry until rollover',async()=>{
@@ -5414,3 +5433,70 @@ test('REVIEW worker and real provider keep one finite ratings session after actu
     assert.equal(provider.status().running,false);
   }finally{provider.stop();}
 });
+
+for(const mode of ['manual','auto'])for(const side of ['YES','NO'])for(const kind of ['active','witnessed','unwitnessed']){
+  test('INACTIVE split worker to journal / '+mode+' / '+side+' / '+kind,async()=>{
+    const at=splitStart+60000;
+    const f=fixture({feed:'split',marketAt:at,realWorkflow:true,workflowDelay:async()=>{},mockGuardedQuote:true});
+    f.offer(side,6);
+    f.witnessBook(kind==='active'?'active':'inactive',kind==='witnessed'?side:null);
+    const observation=f.state.observation,contractFingerprint=P.contractFingerprint(observation);
+    const account={roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,contractFingerprint,
+      tabId:1,documentId:'doc-1',collectorCommandId:1,mode:'BUY',side};
+    f.broker.binding=account;
+    f.broker.ticket={verified:true,stage:'ENTRY'};
+    Object.assign(f.provider,{running:false,estimateValidity:{forecastCurrent:true},safety:{state:'healthy',ready:true,
+      incidentId:null,observerInstanceId:'owned-worker',observerGeneration:'fixture'}});
+    await f.capture();
+    await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    const start=await f.call({...targetRequest,mode,limits:{...targetRequest.limits,minRating:8}});
+    assert.equal(start.state,'running',JSON.stringify(start));
+    assert.equal(start.automatic.state,mode==='auto'?'armed':'disarmed');
+    const panelProposal=async()=>{
+      const {snapshot,executionBook,order}=await f.call({type:'privateTicket',event:'READ'});
+      const model=Proposals.build({observation:f.state.observation,spot:f.state.spot,forecast:f.provider.lastForecast,
+        running:true,jevRunning:true,privateContext:snapshot,executionBook,preparedReview:order.kind==='REVIEW_READY'?order.review:null,
+        tabId:1,collectorCommandId:1,entry:{state:'none',hold:false},entryMode:'manual',threshold:8,orderSizing:f.state.orderSizing,
+        runningCostEstimate:f.provider.runningCostEstimate,settlementFeeCents:0},at);
+      return model.sides[side].find(proposal=>proposal.action==='BUY');
+    };
+    const proposal=await panelProposal();
+    assert.equal(!!proposal.initialBuyQuoteProof,kind==='witnessed');
+    if(kind==='witnessed'){
+      assert.equal(proposal.initialBuyQuoteProof.ask,6);
+      assert.equal(proposal.initialBuyQuoteProof.roundKey,observation.roundKey);
+      assert.equal(proposal.syncEligible,false);
+    }
+    if(mode==='auto'){
+      const outcome=await vm.runInContext('autoSession.tick()',f.context);
+      if(kind==='unwitnessed')assert.equal(outcome.entryEvaluation.sides[side].blocker,'quote_state_unverified');
+      await vm.runInContext('autoSession.tick()',f.context);
+    }else if(kind==='unwitnessed'){
+      assert.equal(Proposals.manualEntryDecision(proposal,at).blocker,'quote_state_unverified');
+    }else{
+      assert.equal(Proposals.manualEntryDecision(proposal,at).eligible,true,JSON.stringify(proposal.reasons));
+      const authority=await f.call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
+      const prepared=await f.call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});
+      assert.equal(prepared.order.kind,'REVIEW_READY',JSON.stringify(prepared.order));
+      const reviewed=await panelProposal();
+      assert.equal(reviewed.id,proposal.id);
+      assert.equal(Proposals.manualEntryDecision(reviewed,at).eligible,true,JSON.stringify(reviewed.reasons));
+      if(kind==='witnessed')assert.equal(reviewed.reviewOnlyId,prepared.order.review.id);
+      await f.call({type:'privateTicket',event:'COMMIT',reviewId:prepared.order.review.id});
+    }
+    const count=kind==='unwitnessed'?0:1;
+    assert.equal(f.clicks(),count);
+    assert.equal(f.events.filter(m=>m.event==='PREPARE').length,count);
+    assert.equal(f.events.filter(m=>m.event==='COMMIT').length,count);
+    const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(attempts.length,count);
+    if(count){
+      if(kind==='witnessed')assert.equal(f.state.observation.pairs.some(row=>row.quoteEvidence.nativeTicketQuote),false);
+      assert.equal(attempts[0].side,side);
+      assert.equal(attempts[0].contractFingerprint,contractFingerprint);
+      assert.equal(attempts[0].state,'FILLED');
+      assert.ok(f.writes.some(value=>value.ledger.attempts[0]?.state==='DISPATCHED'));
+    }
+    await f.call({type:'WORKFLOW_STOP'});
+  });
+}

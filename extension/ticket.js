@@ -63,6 +63,10 @@
     }
     function entryTicketQuote(input,scope=fields?.scope){
       if(!input||!scope?.contains(input))return null;
+      if(fields?.scope===scope&&fields.price===input&&fields.direction?.adjacent){
+        const o=readPublic().observation,entry=o&&splitDirection(scope,o)?.adjacent;
+        return entry?.price===input?entry.quote:null;
+      }
       const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
       const refs=ids.map(key=>document.getElementById(key)),labels=Array.from(input.labels||[]);
       if(new Set(ids).size!==ids.length||ids.some(key=>document.querySelectorAll('#'+CSS.escape(key)).length!==1)
@@ -312,23 +316,30 @@
       const availableMatch=/\b(\d+) available\b/.exec(text(quantity.closest('label')||quantity.parentElement));
       return {scope,quantity,price,side,mode,unit,stage,reason,direction,available:availableMatch?Number(availableMatch[1]):null};
     }
-    function splitBook(o,spot,time){
+    function splitBook(o,spot,time,{passive=false,retained=null}={}){
       // Public snapshots may fall back to an embedded spot. Entry also needs
       // the live storage read for the same acquisition.
-      if(!spot||!o.exchangeContractId||o.conflicts?.length!==0||o.pairs?.length!==2||!M.publicEventUrl(location.href)
+      if((!spot&&!passive)||!o.exchangeContractId||o.conflicts?.length!==0||o.pairs?.length!==2||!M.publicEventUrl(location.href)
         ||location.hash||!['','?source=expired_settled_banner','?source=prediction_hub_card'].includes(location.search))return false;
       let clean;
       try{clean=P.sanitizeObservation(o);}catch{return false;}
       if(!clean.terms||clean.title!==o.title||clean.pairs.length!==2||clean.exchangeContractId!==o.exchangeContractId
         ||clean.roundKey!==o.roundKey||P.contractFingerprint(clean)!==P.contractFingerprint(o)
-        ||!P.snapshot(clean,spot,false,'unknown',time).liveUsable)return false;
+        ||(!passive&&!P.snapshot(clean,spot,false,'unknown',time).liveUsable))return false;
       const key=location.pathname.slice(8),eventId=clean.pairs[0].quoteEvidence?.eventId;
       if(!eventId||o.eventId!==key||key!==eventId&&key!==closingSlug(clean.window))return false;
       const fresh=value=>time>=Date.parse(value)&&time-Date.parse(value)<5000;
+      const state=clean.pairs[0].quoteEvidence?.quoteState;
+      if(!['active','inactive'].includes(state)||passive&&state!=='inactive')return false;
+      if(state==='inactive'&&!passive
+        &&!clean.pairs.some(row=>A.initialBuyQuoteProof(clean,row.side,time))
+        &&!A.matchesEntryQuoteProof(clean,retained,time))return false;
       return clean.pairs.every(({condition,bid,ask,quoteEvidence:q})=>condition==='or above'&&Number.isFinite(bid)&&Number.isFinite(ask)
+        &&(state==='active'||bid>=0&&bid<=ask&&ask>0&&ask<=100)
         &&q?.kind==='companion-public-book'&&q.eventId===eventId&&q.instrumentId===o.exchangeContractId
-        &&q.quoteState==='active'&&q.eventState==='ARSENAL_EVENT_STATE_ACTIVE'&&q.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE'
-        &&[q.sourceUpdatedAt,q.identityVerifiedAt,q.metadataReceivedAt,q.validatedAt].every(fresh));
+        &&q.quoteState===state&&q.eventState==='ARSENAL_EVENT_STATE_ACTIVE'&&q.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE'
+        &&[q.sourceUpdatedAt,q.identityVerifiedAt,q.metadataReceivedAt,q.validatedAt,
+          ...(state==='inactive'?[q.receivedAt]:[])].every(fresh));
     }
     const shown=node=>visible(node)&&!node.closest('[hidden],[inert],[aria-hidden="true"]')
       &&(!node.checkVisibility||node.checkVisibility({visibilityProperty:true,opacityProperty:true}));
@@ -506,7 +517,7 @@
         ||!splitTextMatches(form,payout,'Payout if '+directionName(selected)+' is correct'))return null;
       return {side:selected,controls,adjacent};
     }
-    function splitTicketProblem(o){
+    function splitTicketProblem(o,witness=null){
       const forms=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]'),form=forms[0];
       if(forms.length!==1||form.tagName!=='FORM'||!shown(form))return 'split_form';
       const identity=ticketIdentity(form,o);
@@ -523,6 +534,17 @@
       }
       const review=reviewButton(form,false),adjacent=direction?.adjacent;
       if(!review||(!splitButton(review,form)&&adjacent?.review!==review)||!splitTextMatches(form,review,'Review order'))return 'split_action';
+      if(witness){
+        const pair=o.pairs.find(row=>row.side===direction?.side);
+        const {bid,ask}=adjacent?.quote||{};
+        if(!adjacent||!pair||bid!==pair.bid||ask!==pair.ask
+          ||!splitSelection(form,selectorControl(form,'Buy in'),'Contracts')
+          ||!splitSelection(form,selectorControl(form,'Time in force'),'Good till date')
+          ||!splitNameMatches(form,adjacent.quantity,'Contracts')
+          ||!splitNameMatches(form,adjacent.price,'Limit Price',adjacent.detail))return 'split_quote';
+        witness.quote={side:pair.side,bid,ask};
+        return null;
+      }
       const entry=entryFields(form,identity,direction);
       if(!entry||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price)
         ||adjacent&&(entry.quantity!==adjacent.quantity||entry.price!==adjacent.price)
@@ -556,15 +578,20 @@
         &&Number.isInteger(proof.minRating)&&proof.minRating>=1&&proof.minRating<=10)return proof.minRating;
       return null;
     }
-    function currentSplitBuy(p,env,tabId,time,book=readExecutionBook()){
+    function currentSplitBuy(p,env,tabId,time,book=readExecutionBook(),retained=null){
       const o=env.observation,pair=o?.pairs?.find(row=>row.side===p.side),minRating=splitMinimum(book);
+      const proof=p.initialBuyQuoteProof;
+      const quoteVerified=hasInactiveBook(o)
+        ?proof?.side===p.side&&A.matchesEntryQuoteProof(o,proof,time)
+          &&(retained?.side===p.side&&A.matchesEntryQuoteProof(o,retained,time)||!!A.initialBuyQuoteProof(o,p.side,time))
+        :!proof;
       return env.enabled===true&&env.jevRunning===true&&env.safetyState==='healthy'
         &&book?.scope==='app-owned-entry'&&minRating!==null&&book.activeRun.closedAt===null
         &&typeof book.activeRun.runId==='string'&&!!book.activeRun.runId.trim()&&book.currentRound?.roundKey===p.roundKey
         &&book.currentRound?.contractFingerprint===p.contractFingerprint&&A.publicEligible(p,{minRating},time)
         &&(!p.sessionDeadline||time<Date.parse(p.sessionDeadline))
         &&p.action==='BUY'&&p.mode==='BUY'&&p.eligibilityScope==='app-owned-entry'&&p.eligible===true
-        &&p.quoteStateVerified===true&&p.publicInputsReady===true&&!p.initialBuyQuoteProof&&!p.reviewOnlyId
+        &&p.quoteStateVerified===true&&p.publicInputsReady===true&&quoteVerified&&!p.reviewOnlyId
         &&typeof p.id==='string'&&!!p.id&&directionName(p.side)&&pair&&targetMarket(o)
         &&Number.isSafeInteger(tabId)&&tabId===p.tabId&&typeof documentId==='string'&&!!documentId
         &&Number.isSafeInteger(p.collectorCommandId)&&p.collectorCommandId>0&&p.collectorCommandId===env.collectorCommandId
@@ -611,7 +638,7 @@
     // entry can replace its editable fields as evidence of ticket identity.
     function splitReviewProblem(origin,env,tabId,time){
       const {form,binding,split}=origin,{proposal:p}=split,o=env.observation,book=readExecutionBook();
-      if(split.revoked||!currentSplitBuy(p,env,tabId,time,book)||binding.documentId!==documentId
+      if(split.revoked||!currentSplitBuy(p,env,tabId,time,book,split.proof)||binding.documentId!==documentId
         ||book.activeRun.runId!==split.runId||book.ledgerId!==split.ledgerId
         ||book.activeRun.mode!==split.mode||splitMinimum(book)!==split.minRating
         ||binding.tabId!==tabId||binding.collectorCommandId!==env.collectorCommandId
@@ -655,14 +682,15 @@
       split.button=button;split.facts=facts;split.sideLabel=side;
       return null;
     }
-    function splitTitleProblem(o,heading,env,time,tabId){
+    function splitTitleProblem(o,heading,env,time,tabId,witness=null){
       if(typeof splitSummaryConflict!=='function'||typeof closingSlug!=='function'||text(heading)!=='BTC 15 min'
         ||![o.title,o.title+' | Robinhood'].includes(document.title)
         ||Array.from(document.querySelectorAll('[role="heading"][aria-level="1"]')).some(node=>node!==heading))return 'split_heading';
       if(!Array.isArray(o.pairs)||o.pairs.length!==2||o.pairs.some(pair=>!pair?.quoteEvidence))return 'split_book';
-      const problem=summaryOrigin?.split&&!summaryOrigin.split.revoked?splitReviewProblem(summaryOrigin,env,tabId,time):splitTicketProblem(o);
+      const split=(!witness&&summaryOrigin?.split&&!summaryOrigin.split.revoked)?summaryOrigin.split:null;
+      const problem=split?splitReviewProblem(summaryOrigin,env,tabId,time):splitTicketProblem(o,witness);
       if(problem!==null)return problem;
-      if(!splitBook(o,env.spot,time))return 'split_book';
+      if(!splitBook(o,env?.spot,time,{passive:!!witness,retained:split?.proof}))return 'split_book';
       const nodes=Array.from(document.querySelectorAll('body *')).filter(shown);
       if(!shown(heading)||!heading.closest('main')||heading.closest('form')
         ||nodes.some(node=>node!==heading&&node.matches('h2,h3,[role="heading"]')&&text(node)==='BTC 15 min'))return 'split_heading';
@@ -687,6 +715,12 @@
         }
       }
       return null;
+    }
+    function readPublicQuote(observation){
+      const heading=marketHeading(),time=now(),witness={};
+      if(heading?.tagName!=='H2'||!observation?.terms||observation.sourceUrl!==location.origin+location.pathname
+        ||!(Date.parse(observation.window?.start)<=time&&time<Date.parse(observation.window?.end)))return null;
+      return splitTitleProblem(observation,heading,null,time,null,witness)===null?witness.quote??null:null;
     }
     function marketIdentityProblem(env,o,url,time,tabId){
       if(!env.enabled)return 'market_disabled';
@@ -1100,7 +1134,8 @@
         const instrumentId=o.exchangeContractId,eventId=o.pairs[0].quoteEvidence.eventId;
         check=()=>{
           const env=readPublic(),live=readExecutionBook();
-          return currentSplitBuy(proposal,env,tabId,now(),live)&&live.ledgerId===ledgerId
+          const retained=summaryOrigin?.split?.proof;
+          return currentSplitBuy(proposal,env,tabId,now(),live,retained)&&live.ledgerId===ledgerId
             &&live.activeRun.mode===mode&&splitMinimum(live)===minRating
             &&live?.activeRun?.runId===runId&&env.observation.exchangeContractId===instrumentId
             &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&splitHeading()&&consent();
@@ -1119,6 +1154,8 @@
       if(proof&&!firstBuyTicket(scope))return {verified:false,reason:'native_entry_quote_unverified'};
       if(fields?.direction&&snapshot.binding?.side!==proposal.side){
         const opposite=fields.direction.controls[proposal.side];
+        if(proof&&(proof.rows.length!==2||proof.rows[0].side!==snapshot.binding.side))
+          return {verified:false,reason:'native_entry_quote_unverified'};
         if(!click(opposite,()=>check()&&splitButton(opposite,scope)))return {verified:false,reason:'side_control_unavailable'};
         snapshot=await waitFor(()=>{
           const current=read(tabId);
@@ -1187,7 +1224,7 @@
           ||!splitHeading()||!review||!splitTextMatches(scope,review,'Review order')
           ||!Object.keys(account.binding).every(key=>account.binding[key]===after.binding[key]))return {verified:false,reason:'contract_changed'};
         const book=readExecutionBook();
-        split={proposal:structuredClone(proposal),direction:!!fields.direction,price:fields.price,quantity:fields.quantity,instrumentId:market.exchangeContractId,
+        split={proposal:structuredClone(proposal),proof,direction:!!fields.direction,price:fields.price,quantity:fields.quantity,instrumentId:market.exchangeContractId,
           runId:book.activeRun.runId,ledgerId:book.ledgerId,mode:book.activeRun.mode,minRating:splitMinimum(book),
           eventId:market.pairs[0].quoteEvidence.eventId};
       }
@@ -1669,7 +1706,7 @@
       if(reviewOwnership)readReview(reviewOwnership.tabId,reviewOwnership.action);
       return !!(reviewOwnership?.scope?.isConnected&&reviewOwnership.scope.contains(node));
     }
-    return {read,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,observeCompletion,cancelObservation,dismissCompletion,readOwned,isWriting:()=>writing,owns};
+    return {read,readPublicQuote,readAccount,write,prepare,prepareCancel,readReview,submit,submitOwned,observeCompletion,cancelObservation,dismissCompletion,readOwned,isWriting:()=>writing,owns};
   }
   const api={create};if(typeof module!=='undefined')module.exports=api;root.Ticket=api;
 })(globalThis);

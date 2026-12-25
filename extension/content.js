@@ -139,11 +139,14 @@ function sanitizeBook(observation,feed,selectedSide,witness=null){
     pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:witness&&pair.side===witness.side?{...evidence,nativeTicketQuote:witness}:evidence}))});
 }
 
-function captureVerifiedBook(observation,feed,at){
+function captureVerifiedBook(observation,feed,at,split=false){
   if(feed.evidence.kind!=='companion-public-book'||feed.evidence.quoteState!=='inactive')
     return sanitizeBook(observation,feed,observation.selectedSide);
+  const publicSplit=split?sanitizeBook(observation,feed,null):null;
   try{
-    const direct=nativeEntryQuote(observation,at);
+    const proof=split?ticketAdapter?.readPublicQuote?.(publicSplit):null;
+    const direct=split?(proof&&{...proof,threshold:observation.terms.threshold,condition:'or above',
+      observedAt:new Date(at).toISOString(),provenance:'visible-dom'}):nativeEntryQuote(observation,at);
     const quoted=direct&&feed.pairs.find(pair=>pair.side===direct.side);
     if(quoted&&direct.condition===quoted.condition&&direct.bid===quoted.bid&&direct.ask===quoted.ask){
       const page=globalThis.PublicQuoteBridge?.read({...observation,pairs:[direct]},at,feed);
@@ -158,7 +161,8 @@ function captureVerifiedBook(observation,feed,at){
           &&candidate.domCorroboratedSide===direct.side;
         const nonregressing=['sourceUpdatedAt','bidVenueTimestamp','askVenueTimestamp'].every(key=>
           network[key]==null||Date.parse(candidate[key])>=Date.parse(network[key]));
-        if(agrees&&nonregressing){
+        if(split)agrees=agrees&&nonregressing;
+        else if(agrees&&nonregressing){
           const record=sanitizeBook(observation,page,direct.side);
           if(!record.conflicts.length&&record.pairs.length===2&&record.pairs.every(pair=>pair.provenance==='page-public-feed'))return record;
           agrees=false;
@@ -168,11 +172,11 @@ function captureVerifiedBook(observation,feed,at){
       if(agrees){
         const witness={side:direct.side,bid:direct.bid,ask:direct.ask,observedAt:direct.observedAt,
           roundKey:feed.evidence.roundKey,instrumentId:feed.evidence.instrumentId};
-        return sanitizeBook(observation,feed,direct.side,witness);
+        return sanitizeBook(observation,feed,split?null:direct.side,witness);
       }
     }
   }catch{ /* An unavailable native ticket or page cache still leaves both network quotes observable. */ }
-  return sanitizeBook(observation,feed,observation.selectedSide);
+  return publicSplit||sanitizeBook(observation,feed,observation.selectedSide);
 }
 
 // The range and the market heading are separated by a changing countdown.
@@ -234,7 +238,7 @@ function splitSummaryConflict(nodes,heading,title,terms,book){
 }
 
 // An unlabeled value needs the entire heading, price, target, source sequence.
-function displayedIndex(heading,terms){
+function displayedIndex(heading,terms,animatedOnly=false){
   const missing={status:'missing'},ambiguous={status:'ambiguous'};
   const main=heading.closest('main');
   if(!main)return missing;
@@ -255,6 +259,7 @@ function displayedIndex(heading,terms){
   const label=labels[0];
   let row,amount,target,source;
   if(label){
+    if(animatedOnly)return ambiguous;
     row=label.parentElement;
     amount=label.nextElementSibling;
     target=row.nextElementSibling;
@@ -306,6 +311,7 @@ function displayedIndex(heading,terms){
       }
       return observed(priceLabel);
     }
+    if(animatedOnly)return missing;
     if(!shown(first)||!text(first).startsWith('$'))return missing;
     const neutral=node=>shown(node)&&node.matches('div,span,p,strong')
       &&!node.matches('[role]:not([role="group"]),[tabindex],[contenteditable],[title],[aria-labelledby],[aria-describedby]');
@@ -529,8 +535,26 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
         // require the actual event ID even if a UUID appears among the aliases.
         if(alternate&&(uuid&&feed.evidence.eventId!==eventKey||feed.evidence.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
           ||feed.evidence.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'))return guard('book_unverified','quote_identity_or_state');
-        if(alternate&&!feed.pairs.every(pair=>Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)))return waitForBook('quote_missing');
-        const candidate=alternate?sanitizeBook(identityObservation,feed,null):captureVerifiedBook(identityObservation,feed,readAt);
+        if(alternate&&!feed.pairs.every(pair=>Number.isFinite(pair.bid)&&Number.isFinite(pair.ask))){
+          const waiting=waitForBook('quote_missing');
+          // An incomplete book can still timestamp the chart price. Keep it out
+          // of the standard observation and retain the existing collector action.
+          if(split&&!repeatedCard&&waiting.window&&feed.pairs.length===2
+            &&new Set(feed.pairs.map(pair=>pair.side)).size===2
+            &&feed.pairs.some(pair=>Number.isFinite(pair.bid)||Number.isFinite(pair.ask))){
+            try{
+              const eventIndex=displayedIndex(splitTitles[0],terms,true);
+              if(eventIndex.status==='observed'){
+                const chartObservation=sanitizeBook(identityObservation,feed,null);
+                if(!chartObservation.conflicts.length&&chartObservation.pairs.length===2)
+                  return {...waiting,chartObservation,eventIndex};
+              }
+            }catch{ /* Preserve the incomplete book result if chart evidence is unreadable. */ }
+          }
+          return waiting;
+        }
+        const candidate=alternate&&splitTitles[0]?.tagName!=='H2'?sanitizeBook(identityObservation,feed,null)
+          :captureVerifiedBook(identityObservation,feed,readAt,split);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['companion-public-book','page-public-feed'].includes(pair.provenance))){
           let eventIndex=null;
           if(split){
@@ -715,9 +739,11 @@ async function tick(request=null) {
     const checkedAt=Date.now();
     const info=settling?{diagnostics:{sourceUrl:location.origin+location.pathname,publicFeedStatus:'not_checked',
       phase:location.pathname==='/prediction-markets'?'hub':'title_guard'}}:await read(inspect(state.collectorRecovery,false,request));
-    const capture=(kind,value)=>{current();return {status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
-      documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||new Date().toISOString(),
-      ...(kind==='event'?{observation:value,...(value&&info?.eventIndex?{eventIndex:info.eventIndex}:{})}:{spot:value})};};
+    const capture=(kind,value,chartObservation=null)=>{current();return {status:value?'captured':'incomplete',kind,generation:request?.generation,cycleId:request?.cycleId,
+      documentId:observerDocumentId,sourceUrl:location.origin+location.pathname,
+      readAt:value?.sourceHealth?.lastReadAt||value?.lastReadAt||chartObservation?.sourceHealth.lastReadAt||new Date().toISOString(),
+      ...(kind==='event'?{observation:value,...((value||chartObservation)&&info?.eventIndex?{eventIndex:info.eventIndex}:{}),
+        ...(chartObservation?{chartObservation}:{})}:{spot:value})};};
     if(collectorRoute()!==inspectedRoute)return capture(location.pathname==='/crypto/BTC'?'spot':'event',null);
     if (location.pathname === '/crypto/BTC'){
       if(await read(chrome.runtime.sendMessage({type:'checkTab'}))!==true)return {status:'inactive'};
@@ -770,7 +796,11 @@ async function tick(request=null) {
     recoveryAttemptCount = Math.min(3,Math.max(0,decision.state?.reloads || 0));
     if (attemptedAction!=='NONE') reportDiagnostics(info.diagnostics,plannedAction,attemptedAction);
     void chrome.runtime.sendMessage({type:'collectorStatus', status:decision.status}).catch(()=>{});
-    return capture('event',info.observation||null);
+    const chart=info.chartObservation,chartRead=Date.parse(chart?.sourceHealth?.lastReadAt),now=Date.now();
+    const chartObservation=request&&attemptedAction==='NONE'&&decision.action==='WAIT'
+      &&['waiting','burst'].includes(decision.status)&&now>=chartRead&&now-chartRead<5000
+      &&now<Date.parse(chart.window.end)?chart:null;
+    return capture('event',info.observation||null,chartObservation);
   } catch(error) {
     if(error?.message==='capture_expired')return {status:'expired'};
     throw error;
