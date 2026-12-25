@@ -945,7 +945,7 @@ for(const state of ['DISPATCHED','UNKNOWN','ready'])test('target Manual 3 withou
   assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>{
     const {commandId,...control}=JSON.parse(r.body);assert.ok(Number.isSafeInteger(commandId));return control;
   }),
-    [{action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'held-original',observerGeneration:'fixture'},{action:'stop'}]);
+    [{action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:'held-original',observerGeneration:'fixture',manualRatingsCountdown:true},{action:'stop'}]);
 });
 function reserveEntireCap(f){
   const ledger=f.state.appOwnedEntryJournal.ledger;
