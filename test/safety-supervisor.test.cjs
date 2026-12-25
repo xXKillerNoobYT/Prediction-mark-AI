@@ -116,8 +116,8 @@ test('prior-order Start rejects ambiguous, current, malformed or missing evidenc
   const f=priorOrderFixture();assert.equal(f.supervisor.scopePriorOrderStart(f.proof,f.current.observation,false),false);
 });
 
-test('the closing BRTI target family retains the earlier execution hold even when ratings are ready',()=>{
-  const {supervisor,current,proof}=priorOrderFixture({restore:true});
+function targetPriorFixture(options={restore:true}){
+  const {supervisor,current,proof}=priorOrderFixture(options);
   const o=current.observation,symbol='BTC15M-26DEC311915-15';
   const about=`Will BTC be at or above the $${o.terms.threshold} target price at the end of the 15-minute window (7:00 PM - 7:15 PM EST)? `
     +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
@@ -128,8 +128,53 @@ test('the closing BRTI target family retains the earlier execution hold even whe
   assert.equal(Market.settlementFamily(snapshot),'closing_brti_at_least_target');
   const status=supervisor.observe({...current,observation,snapshot});
   assert.equal(status.ratingsOnlyReady,true);assert.equal(status.resumeAvailable,false);
-  const incident=supervisor.incidents()[0],codes=[];
   const attempt={...proof,symbol,contractFingerprint:Public.contractFingerprint(observation)};
+  const audit={schema:'manual-current-entry-audit/v1',contractFingerprint:attempt.contractFingerprint,
+    roundKey:attempt.roundKey,coverageStartedAt:start,validatedAt:Date.parse(o.observedAt)};
+  return {supervisor,attempt,observation,audit};
+}
+
+test('Manual target accepts an audited later market and preserves the old incident and order context',()=>{
+  for(const restore of [true,false]){
+    const {supervisor,attempt,observation,audit}=targetPriorFixture({restore});
+    const old=supervisor.incidents()[0];
+    const entry={...attempt,currentEntryAudit:audit,priorOrderMarkets:restore?[]:attempt.priorOrderMarkets};
+    assert.equal(require('../companion/safety-supervisor.cjs').priorStartProofShape(entry,audit.validatedAt),false);
+    assert.equal(supervisor.scopePriorOrderStart(entry,observation,true),true);
+    const [archived]=supervisor.incidents();
+    assert.equal(supervisor.status().incidentId,null);
+    assert.ok(archived.resolvedAt);
+    assert.equal(archived.acknowledged,false);
+    for(const field of ['id','window','executionRoundKey','reasonCodes','firstSeenAt'])assert.deepEqual(archived[field],old[field]);
+    assert.equal(supervisor.scopePriorOrderStart(entry,observation,true),false);
+  }
+});
+
+test('Manual target requires exact incident coverage, market, contemporaneous capture and current audit',()=>{
+  for(const [label,change] of [
+    ['legacy schema',a=>a.schema='current-entry-audit/v1'],
+    ['partial coverage',a=>a.coverageStartedAt=start+1],
+    ['expired audit',a=>a.validatedAt-=5000],
+    ['prior window',a=>a.validatedAt-=1001],
+    ['future',a=>a.validatedAt++],
+    ['other contract',a=>a.contractFingerprint+='x'],
+    ['other round',a=>a.roundKey+='x'],
+    ['unexpected field',a=>a.mode='manual'],
+    ['unbound old attempt',()=>{}],
+    ['mismatched generation',(_,p)=>p.observerGeneration='different'],
+    ['missing capture',()=>{}],
+  ]){
+    const {supervisor,attempt,observation,audit}=targetPriorFixture({restore:true,legacy:label==='unbound old attempt'});
+    const before=supervisor.incidents();
+    change(audit,attempt);
+    assert.equal(supervisor.scopePriorOrderStart({...attempt,currentEntryAudit:audit},observation,label!=='missing capture'),false,label);
+    assert.deepEqual(supervisor.incidents(),before);
+  }
+});
+
+test('the closing BRTI target family retains the earlier execution hold without a Manual audit',()=>{
+  const {supervisor,attempt,observation}=targetPriorFixture();
+  const incident=supervisor.incidents()[0],codes=[];
   assert.equal(supervisor.scopePriorOrderStart(attempt,observation,true,reason=>codes.push(reason)),false);
   assert.deepEqual(codes,['promotion_scope_market']);
   assert.deepEqual(supervisor.incidents()[0],incident);

@@ -309,15 +309,18 @@ async function waitForEntryMarket(attempt,current){
 }
 const manualRatingsReasons=new Set(['execution_uncertain','event_missing','event_stale','btc_missing','btc_stale','quotes_missing',
   'quotes_stale','capture_unpaired','source_unverified','round_expired','transport_disconnected','round_unverified']);
+function boundPriorHold(safety,prior){
+  const firstSeen=Date.parse(safety.firstSeenAt);
+  return safety.boundPriorExecution===true&&safety.acknowledged===false
+    &&firstSeen>=prior&&firstSeen<prior+900000&&safety.firstSeenAt===new Date(firstSeen).toISOString();
+}
 function manualRatingsBlocker(proof,book,safety){
   const market=safety.ratingsOnlyMarket,at=Date.now(),prior=Date.parse(safety.priorExecutionWindowStart);
   const captured=Date.parse(market?.capturedAt),start=Date.parse(proof.observation.window.start);
   const history=book.priorOrderMarkets??[];
   // A durable supervisor binding can date an earlier incident even when its entry fingerprint is unavailable.
   // Historical orders still require a verified expired permit. This proof never admits an entry.
-  const firstSeen=Date.parse(safety.firstSeenAt);
-  const boundHold=safety.boundPriorExecution===true&&safety.acknowledged===false
-    &&firstSeen>=prior&&firstSeen<prior+900000&&safety.firstSeenAt===new Date(firstSeen).toISOString();
+  const boundHold=boundPriorHold(safety,prior);
   if(!(safety.state==='paused'&&safety.ready===false&&safety.ratingsOnlyReady===true&&safety.resumeAvailable===false
     &&safety.persistence==='durable'&&Array.isArray(safety.reasons)&&safety.reasons.includes('execution_uncertain')
     &&new Set(safety.reasons).size===safety.reasons.length&&safety.reasons.every(reason=>manualRatingsReasons.has(reason))
@@ -341,6 +344,23 @@ function manualRatingsBlocker(proof,book,safety){
       return 'promotion_scope_history';
   }
   return verifiedCurrentRound(proof,book,priorOnly)?null:'own_ledger_unavailable';
+}
+function manualTargetAudit(proof,book,safety){
+  const audit=currentEntryAudit(proof,book),prior=Date.parse(safety.priorExecutionWindowStart);
+  if(!audit||book.earlierAttemptsOnly!==true||book.activeRun!==null||book.priorMarketSubmissionHeld!==true
+    ||!book.priorOwnedRounds?.length||!book.priorOwnedRounds.every(row=>row.historical===true)
+    ||!boundPriorHold(safety,prior)||audit.coverageStartedAt>prior
+    ||audit.validatedAt<Date.parse(proof.observation.window.start)||manualRatingsBlocker(proof,book,safety)!==null)return null;
+  return {...audit,schema:'manual-current-entry-audit/v1'};
+}
+function manualTargetTicket(snapshot,proof,state){
+  const binding=snapshot?.binding,age=Date.now()-Date.parse(snapshot?.observedAt);
+  return snapshot?.ticket?.verified===true&&snapshot.ticket.stage==='ENTRY'&&snapshot.liveUsable===true
+    &&age>=0&&age<5000&&binding?.mode==='BUY'&&['YES','NO'].includes(binding.side)
+    &&binding.tabId===state.eventTabId&&binding.collectorCommandId===state.collectorCommandId
+    &&['sourceUrl','roundKey','contractFingerprint'].every(key=>binding[key]===proof.binding[key])
+    &&snapshot.contractFingerprint===binding.contractFingerprint&&!OrderSizing.currentEntrySeen(snapshot)
+    &&snapshot.position?.state!=='held'&&!(snapshot.orders?.state==='known'&&!knownOrdersClear(snapshot.orders));
 }
 async function authorizePriorMarketStart(attempt,book,current){
   const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
@@ -384,13 +404,19 @@ async function authorizePriorMarketStart(attempt,book,current){
       attempt.entryDiagnosticReason='promotion_scope_history';
       return null;
     }
-    const captured=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+    const mutation=lastTicketMutation;
+    const ticket=manualTarget&&automaticQuiet()&&manualTargetAudit(proof,scoped,provider.safety)
+      ?(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot:null;
+    const latestState=await chrome.storage.local.get(entryMarketKeys),captured=entryMarketProof(latestState);
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
     const checked=await readScoped(captured);
     if(!quiet()||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
-    if(manualTarget){
-      // A target-based market supports public ratings only under this hold. Never request entry clearance.
+    const audit=manualTarget
+      ?ticket&&mutation===lastTicketMutation&&automaticQuiet()&&manualTargetTicket(ticket,captured,latestState)
+        &&manualTargetAudit(captured,checked,provider.safety)
+      :currentEntryAudit(captured,checked);
+    const ratingsFallback=()=>{
       const safety=provider.safety;
       if(!attempt.manualTargetHold)return null;
       attempt.entryDiagnosticReason=manualRatingsBlocker(captured,checked,safety);
@@ -406,15 +432,29 @@ async function authorizePriorMarketStart(attempt,book,current){
           &&ledger.ledgerId===checked.ledgerId&&ledger.revision===checked.revision
           &&manualRatingsBlocker(latest,ledger,next)===null;
       }};
-    }
-    const audit=currentEntryAudit(captured,checked);
-    if(!audit)return null;
+    };
+    if(!audit)return manualTarget?ratingsFallback():null;
     attempt.entryDiagnosticReason='prior_order_proof_refused';
-    const authorized=await workflowPost('/safety/prior-order-start',
-      priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart),
-      mode==='manual'?reason=>{attempt.entryDiagnosticReason=reason;}:null);
+    let authorized;
+    try{
+      authorized=await workflowPost('/safety/prior-order-start',
+        priorOrderStartProof(captured,checked,provider.safety.incidentId,audit,provider.safety.priorExecutionWindowStart),
+        mode==='manual'?reason=>{attempt.entryDiagnosticReason=reason;}:null);
+    }catch(error){
+      if(manualTarget&&error.httpStatus===409)return quiet()?ratingsFallback():null;
+      throw error;
+    }
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
+    if(manualTarget){
+      if(!quiet())return null;
+      const verified=await readScoped(captured);
+      const after=await chrome.storage.local.get(entryMarketKeys),latest=entryMarketProof(after);
+      if(!quiet()||mutation!==lastTicketMutation||!automaticQuiet()||verified.ledgerId!==checked.ledgerId
+        ||verified.revision!==checked.revision||!latest||!samePublicContract(latest.identity,captured.identity)
+        ||!manualTargetTicket(ticket,latest,after)||!manualTargetAudit(latest,verified,provider.safety))return null;
+      return {book:verified,proof:{...latest,mode},manualPublicFeedResume};
+    }
   }else if(!unresolved&&!scoped.historicalAccounting)return null;
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!quiet()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
