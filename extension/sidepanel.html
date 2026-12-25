@@ -215,6 +215,12 @@
       <button id="readPredictActivity" type="button">Refresh account history</button>
       <p class="mini" role="status" id="accountReadStatus"></p>
     </section>
+    <section class="section trade-history" aria-labelledby="simulationTitle">
+      <h2 id="simulationTitle">Simulated EV fills by time</h2>
+      <p class="mini">Time from open. The reference model uses EV ≥ 7/10 and a later fresh ask within the limit. It assumes one contract at the limit, even without a Buy.</p>
+      <div id="simulatedIntervals" class="research-totals">Simulation unavailable.</div>
+      <p class="research-note">First simulated fill per retained market, held to the last event reading within 5 seconds before close. At or above target counts as YES. Net includes modeled entry and settlement fees when known and excludes Jev costs. These estimates are separate from broker results.</p>
+    </section>
     <section id="entryIntervals" class="section trade-history" aria-labelledby="intervalTitle">
       <h2 id="intervalTitle">Entry results by fill time</h2>
       <p class="mini">Latest 100 entries in each 30-second interval. Time starts at market open.</p>

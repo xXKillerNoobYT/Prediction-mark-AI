@@ -52,7 +52,9 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
         const logWatch={active:['manual_start_mismatch'],pending:0,webhookEnabled:true,persistence:'durable',
           recent:[{code:'manual_start_mismatch',state:'opened',delivery:'sent',at}]};
         window.fetch=async url=>({ok:true,json:async()=>url.endsWith('/snapshot')?
-          {btcCycleStats:structuredClone(stats),btcComparison,logWatch}:{}});
+          {btcCycleStats:structuredClone(stats),btcComparison,logWatch}:url.endsWith('/shadow')?
+          {version:1,mode:'shadow',status:'recording',simulatedIntervals:[
+            {index:1,wins:1,losses:0,unknown:0,netCents:57},{index:29,wins:0,losses:0,unknown:1,netCents:null}]}:{}});
       });
       await page.goto(pathToFileURL(path.resolve(__dirname,'../extension/'+surface+'.html')).href);
       const chart=page.locator('#activity .cycle-chart');
@@ -73,6 +75,8 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('actualWinRate'),'60%');
       assert.equal(await text('evWinRate'),'50%');
       assert.equal(await text('accountRate'),'50%');
+      assert.match(await text('simulatedIntervals'),/0:30 – 1:00 .*simulated net \$0.57/);
+      assert.match(await text('simulatedIntervals'),/14:30 – 15:00 .*1 unknown .*simulated net Unknown/);
       assert.match(await text('cycleStatus'),/^NO side · 7:30 left/);
       assert.equal(await text('cycleCoverage'),'42 of 1,344 markets observed · last 14 days');
       assert.equal(await text('crossPercent'),'50%');

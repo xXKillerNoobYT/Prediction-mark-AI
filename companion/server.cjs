@@ -345,7 +345,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     }
     if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
       &&(!req.headers.origin||req.headers.origin===origin)){
-      try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,
+      try{const at=now(),value=req.url==='/shadow'?shadow.status(at):shadow.export(at);
+        if(req.url==='/shadow'&&!shadowError&&value.status!=='blocked'){
+          try{value.simulatedIntervals=cycles.simulatedIntervals(shadow.entryHistory(),at);}
+          catch{/* An unavailable simulation must not suppress shadow status. */}
+        }
+        return reply(200,{...value,
         ...(req.url==='/shadow/export'?{researchArchive:value.research||null}:{}),research:await researchPanel(),
         ...(shadowError?{status:'unavailable',reason:'shadow_processing_failed'}:{})});}
       catch{return reply(503,{version:1,mode:'shadow',status:'unavailable',reason:'shadow_processing_failed'});}

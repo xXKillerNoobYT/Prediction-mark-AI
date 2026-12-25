@@ -184,6 +184,19 @@ if (globalThis.chrome?.storage) {
       &&Date.now()>=shadowCheckedAt&&Date.now()-shadowCheckedAt<15000;
     const s=fresh?shadowStatus:null,p=s?.policy,m=s?.metrics;
     const money=value=>Number.isFinite(value)?`${value<0?'-':''}$${(Math.abs(value)/100).toFixed(2)}`:'Unknown';
+    const simulations=byId('simulatedIntervals'),rows=s?.simulatedIntervals;
+    if(simulations){
+      const elapsed=seconds=>Math.floor(seconds/60)+':'+String(seconds%60).padStart(2,'0');
+      if(!Array.isArray(rows))simulations.textContent='Simulation unavailable.';
+      else if(!rows.length)simulations.textContent='No matching simulated fills in completed markets.';
+      else simulations.replaceChildren(...rows.map(row=>{
+        const line=document.createElement('p'),start=row.index*30;
+        line.className='detail-copy';
+        line.textContent=elapsed(start)+' – '+elapsed(start+30)+' · '+row.wins+' wins · '+row.losses+' losses · '
+          +row.unknown+' unknown · simulated net '+money(row.netCents);
+        return line;
+      }));
+    }
     const count=value=>Number.isSafeInteger(value)&&value>=0?String(value):'Unknown';
     const cents=value=>Number.isFinite(value)&&value>=0?`${value}¢`:'Unknown';
     setText('shadowStatus',!s?'Shadow status unavailable · no result claim':s.status==='waiting'

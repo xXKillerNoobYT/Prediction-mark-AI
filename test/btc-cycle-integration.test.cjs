@@ -76,6 +76,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     }finally{socket.terminate();}
   }
   async function checkCheckpoint(recordedCycles,crossCount,winCount){
+    assert.deepEqual((await request('/shadow')).simulatedIntervals,[]);
     const chart=(await request('/snapshot')).btcCycleStats;
     assert.equal(chart.recordedCycles,recordedCycles);
     assert.equal('seedCycles' in chart,false);

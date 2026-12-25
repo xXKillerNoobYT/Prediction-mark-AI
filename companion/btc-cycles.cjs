@@ -2,6 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const {sourceFresh} = require('../extension/public-records.js');
+const {roundKey} = require('../extension/market.js');
 
 const SLOTS = 1344, WINDOW = 900000, FRESH = 5000;
 const checkpoints = Array.from({length:29}, (_, i) => 870 - 30*i);
@@ -155,6 +156,40 @@ function createBtcCycles(file) {
     live = {at:now,side:sideOf(price-current.target),expires:read+FRESH};
   }
 
+  // Replay the first modeled fill per market as a hold, regardless of shadow exits.
+  // Only advance() supplies the observed outcome. Broker settlements never enter here.
+  function simulatedIntervals(history,now) {
+    if (unavailable) return null;
+    const buckets = [], seen = new Set();
+    const time = r => Date.parse(r.entry?.fill?.at);
+    for (const round of history.filter(r=>r.entry?.fill).sort((a,b)=>time(a)-time(b))) {
+      const {identity,entry,policy} = round;
+      if (!identity || policy.id!=='ev-entry-action-v3' || policy.minRating!==7 ||
+          entry.action!=='BUY' || !(entry.strength>=7 && entry.strength<=10) ||
+          !['YES','NO'].includes(entry.side) || entry.quantity!==1 || entry.fill.quantity!==1) continue;
+      const id = roundKey(identity.window,identity.threshold,identity.sourceUrl), row = rows.get(id);
+      if (!row || seen.has(id) || row.condition!==identity.condition || row.target!==cents(identity.threshold) ||
+          row.end!==Date.parse(identity.window.end) || row.end>now) continue;
+      const at = time(round), start = row.end-WINDOW, price = entry.fill.priceCents;
+      if (!(at>Date.parse(entry.preparedAt) && at>=start && at<row.end) ||
+          price!==entry.limitCents || !Number.isInteger(price) || price<1 || price>99) continue;
+      seen.add(id);
+      const index = Math.floor((at-start)/30000);
+      const bucket = buckets[index] ??= {index,wins:0,losses:0,unknown:0,netCents:0};
+      if (!['YES','NO'].includes(row.winner)) {
+        bucket.unknown++;
+        bucket.netCents = null;
+        continue;
+      }
+      const win = entry.side===row.winner;
+      bucket[win?'wins':'losses']++;
+      const fees = [policy.entryFeeCents,policy.settlementFeeCents];
+      if (!fees.every(f=>Number.isFinite(f) && f>=0)) bucket.netCents = null;
+      if (bucket.netCents!==null) bucket.netCents += (win?100:0)-price-fees[0]-fees[1];
+    }
+    return buckets.filter(Boolean);
+  }
+
   function snapshot(now, stopped) {
     expire(now);
     const side = !stopped && live && current && now >= live.at && now < current.end && live.expires > now
@@ -183,7 +218,7 @@ function createBtcCycles(file) {
     };
   }
   if (fs.existsSync(file)) guard(open)();
-  return {observe:guard(observe),advance:guard(advance),snapshot:guard(snapshot),
+  return {observe:guard(observe),advance:guard(advance),snapshot:guard(snapshot),simulatedIntervals,
     stop(){live = null;},close};
 }
 function correlation(samples) {

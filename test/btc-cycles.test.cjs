@@ -9,6 +9,34 @@ const {roundKey} = require('../extension/market.js');
 const iso = ms => new Date(ms).toISOString();
 const Q = 900000;
 
+test('EV simulations use fill time, final-second reads and known fees independently of settlement',t=>{
+  const book=createBtcCycles(':memory:');
+  t.after(()=>book.close());
+  const round=(n,offset,side='YES',fee=1)=>({
+    identity:{window:{start:iso(n*Q),end:iso((n+1)*Q)},sourceUrl:'https://robinhood.com/events/btc-test-'+n,
+      threshold:'100.00',condition:'fixture'},
+    policy:{id:'ev-entry-action-v3',minRating:7,entryFeeCents:2,settlementFeeCents:fee},
+    entry:{action:'BUY',quantity:1,strength:7,side,preparedAt:iso(n*Q+100),limitCents:40,
+      fill:{at:iso(n*Q+offset),quantity:1,priceCents:40}},settlement:{winner:'NO'}
+  });
+  for(const n of [1,2,3,4,5,6,7])record(book,n,Q-(n===3?5001:1000),n===2?'$99.00':'$100.00');
+  const at=8*Q;
+  book.advance(at);
+  const history=[round(1,30000,'NO'),round(1,29999),round(2,29999),round(3,30000),round(4,899999,'NO',null),
+    round(5,1000),round(6,2000),round(7,3000)];
+  history[5].entry.strength=6;
+  history[6].entry.fill=null;
+  history[7].identity.condition='other';
+  assert.deepEqual(book.simulatedIntervals(history,at),[
+    {index:0,wins:1,losses:1,unknown:0,netCents:14},
+    {index:1,wins:0,losses:0,unknown:1,netCents:null},
+    {index:29,wins:0,losses:1,unknown:0,netCents:null}
+  ]);
+  assert.deepEqual(book.simulatedIntervals(history,at+1344*Q),book.simulatedIntervals(history,at));
+  assert.deepEqual(book.simulatedIntervals(history,2*Q-1),[]);
+  assert.deepEqual(book.simulatedIntervals([],at),[]);
+});
+
 function record(book,n,offset,price,age=0,change=()=>{}) {
   const now = Q*n+offset, window = {start:iso(n*Q),end:iso((n+1)*Q)};
   const sourceUrl = 'https://robinhood.com/events/btc-test-'+n, threshold = '100.00';

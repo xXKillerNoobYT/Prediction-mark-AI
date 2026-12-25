@@ -341,7 +341,11 @@ function createShadowLedger({filePath,now=Date.now,settlementReader=null,onSettl
     if(type==='research_plan'&&researchReferences.has(clean.forecastReference)&&researchReferences.get(clean.forecastReference)!==clean.id)return false;
     if(old)return isDeepStrictEqual(old,clean);return persist(type,clean);
   }
-  return {observe,status,research,recordResearch,settlementHistory,export(at=now()){return {...status(at),history:[...rounds.values()].map(r=>({...clone(r),...economics(r,at)})),research:research(at)};},resolvePending,
+  function entryHistory(){
+    return [...rounds.values()].filter(r=>r.entry?.fill && r.reason!=='identity_conflict')
+      .map(({identity,entry,policy})=>clone({identity,entry,policy}));
+  }
+  return {observe,status,research,recordResearch,settlementHistory,entryHistory,export(at=now()){return {...status(at),history:[...rounds.values()].map(r=>({...clone(r),...economics(r,at)})),research:research(at)};},resolvePending,
     close(){closed=true;settlementReader?.close?.();}};
 }
 module.exports={createShadowLedger,roundEconomics:economics};
