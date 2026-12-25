@@ -240,6 +240,15 @@ function displayedIndex(heading,terms){
   if(!main)return missing;
   const shown=node=>node&&visible(node)&&!node.closest('form, button, [role="button"], [role="tooltip"], [role="tab"], [role="dialog"], [data-testid="PortfolioValue"], [hidden], [inert], [aria-hidden="true"]')
     &&node.checkVisibility?.({visibilityProperty:true,opacityProperty:true});
+  const usd=/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})\.\d{2}$/;
+  const observed=value=>({status:'observed',usd:Number(value.slice(1).replaceAll(',',''))});
+  const matchingSummary=(target,source)=>{
+    if(!shown(target)||!shown(source)
+      ||[target,source].some(node=>Array.from(node.querySelectorAll('*')).some(child=>child.textContent.trim()&&!shown(child)))
+      ||!/^Source:\s*BRTI$/.test(text(source)))return false;
+    const strike=/^Target price:?\s*\$([\d,.]+)$/.exec(text(target));
+    return !!strike&&Market.normalizeThreshold(strike[1])===terms.threshold;
+  };
   const labels=[...main.querySelectorAll('span,div,p,dt,strong')].filter(node=>!node.children.length
     &&/^Current (?:(?:BTC|BRTI) )?price:?$/.test(text(node))&&shown(node));
   if(labels.length>1)return ambiguous;
@@ -256,6 +265,47 @@ function displayedIndex(heading,terms){
     const anchor=heading.closest('header')||heading;
     if(!main.contains(anchor)||!shown(heading)||!shown(anchor))return missing;
     const first=anchor.nextElementSibling;
+    const animated=first?.firstElementChild;
+    if(animated?.matches('span[aria-atomic],span[aria-live]')){
+      if(anchor!==heading||heading.tagName!=='H2'||!first.matches('span')||first.children.length!==1
+        ||!shown(first)||!shown(animated)||!animated.matches('[aria-atomic="true"][aria-live="off"][aria-label]')
+        ||first.closest('[role],[tabindex],[contenteditable],[title],[aria-labelledby],[aria-describedby],[aria-label]')
+        ||animated.children.length!==1)return ambiguous;
+      const priceLabel=animated.getAttribute('aria-label');
+      const display=animated.firstElementChild;
+      const [layers,roll]=display.children;
+      if(!usd.test(priceLabel)||!display.matches('div[aria-hidden="true"]')||display.children.length!==2
+        ||!layers.matches('div:not([aria-hidden])')||layers.children.length!==2
+        ||!roll.matches('div[aria-hidden="true"]')||roll.children.length!==1
+        ||display.querySelector(':not(div,span),[aria-label],[role],[tabindex],[contenteditable],[title],[aria-labelledby],[aria-describedby],[data-testid="PortfolioValue"]'))return ambiguous;
+      const [front,back]=layers.children;
+      for(const layer of [front,back]){
+        const digits=layer.firstElementChild;
+        if(!layer.matches('div')||layer.children.length!==1||!digits.matches('div')
+          ||digits.children.length!==priceLabel.length||layer.textContent.trim()!==priceLabel
+          ||Array.from(digits.children).some((digit,i)=>!digit.matches('span:not([aria-hidden])')
+            ||digit.children.length||digit.textContent!==priceLabel[i]
+            ||layer===front&&!digit.checkVisibility?.({visibilityProperty:true,opacityProperty:true})))return ambiguous;
+      }
+      // The accessibility label supplies the value. Only the visible copy corroborates it.
+      if(text(front).replace(/\s/g,'')!==priceLabel||text(back)!=='')return ambiguous;
+      const summary=first.nextElementSibling;
+      if(!summary?.matches('div')||summary.children.length!==2||summary.nextElementSibling)return ambiguous;
+      const [target,source]=summary.children;
+      if(!target.matches('div')||target.children.length!==2||!Array.from(target.children).every(node=>node.matches('span'))
+        ||!source.matches('span')||source.children.length!==1
+        ||!source.firstElementChild.matches('a[href="https://www.cfbenchmarks.com/data/indices/BRTI"]')
+        ||!matchingSummary(target,source))return ambiguous;
+      for(const node of [first,animated,display,layers,summary]){
+        if(Array.from(node.childNodes).some(child=>child.nodeType===3&&child.textContent.trim()))return ambiguous;
+      }
+      for(const node of [first,summary]){
+        for(let prev=node.previousSibling;prev&&prev.nodeType!==1;prev=prev.previousSibling){
+          if(prev.nodeType===3&&prev.textContent.trim())return ambiguous;
+        }
+      }
+      return observed(priceLabel);
+    }
     if(!shown(first)||!text(first).startsWith('$'))return missing;
     const neutral=node=>shown(node)&&node.matches('div,span,p,strong')
       &&!node.matches('[role]:not([role="group"]),[tabindex],[contenteditable],[title],[aria-labelledby],[aria-describedby]');
@@ -293,16 +343,12 @@ function displayedIndex(heading,terms){
         ||!plain(currency)||!plain(value)||text(currency)!=='$'||text(amount)!=='$'+text(value))return ambiguous;
     }
   }
-  if(!shown(row)||!shown(target)||!shown(source)
-    ||[target,source].some(node=>Array.from(node.querySelectorAll('*')).some(child=>child.textContent.trim()&&!shown(child)))
-    ||!(heading.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING)
-    ||!/^Source:\s*BRTI$/.test(text(source)))return ambiguous;
-  const strike=/^Target price:?\s*\$([\d,.]+)$/.exec(text(target));
-  if(!strike||Market.normalizeThreshold(strike[1])!==terms.threshold)return ambiguous;
+  if(!shown(row)||!(heading.compareDocumentPosition(row)&Node.DOCUMENT_POSITION_FOLLOWING)
+    ||!matchingSummary(target,source))return ambiguous;
   const value=text(amount);
-  if(!/^\$(?:[1-9]\d{0,8}|[1-9]\d{0,2}(?:,\d{3}){1,2})\.\d{2}$/.test(value)
+  if(!usd.test(value)
     ||label&&[row,label,amount].some(node=>node.hasAttribute('aria-label')||node.hasAttribute('aria-labelledby')))return ambiguous;
-  return {status:'observed',usd:Number(value.slice(1).replaceAll(',',''))};
+  return observed(value);
 }
 
 // Cold tab probes have no network response. Check the Eastern closing date
