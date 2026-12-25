@@ -206,7 +206,9 @@
     }
     function awaitingForm(c){
       const at=now(),form=c.autoForm,order=c.privateReply?.order;
-      if(!form?.missing||policy!=='buy_hold'||state!=='armed'||recoveryPending||settlementWaiting
+      const canWait=state==='armed'&&!recoveryPending
+        ||state==='paused'&&recoveryPending&&!pending&&!form?.consumed;
+      if(!form?.missing||policy!=='buy_hold'||!canWait||settlementWaiting
         ||!session.formScope||form.scope!==session.formScope||c.roundKey!==session.roundKey
         ||c.instrumentId!==session.instrumentId||c.roundEnd!==session.roundEnd||c.elapsedRounds!==progress.elapsedRounds
         ||c.sessionId!==session.id||c.sizingFingerprint!==session.sizing||c.sessionDeadline!==session.providerDeadline
@@ -436,6 +438,7 @@
         if(awaitingForm(c)){
           session.waitingForForm=true;lastClock=now();reason='private_state_unverified';return status();
         }
+        const recoveredForm=recoveryPending&&session.waitingForForm===true;
         if(session.waitingForForm){
           const same=c.roundKey===session.roundKey;
           if(same){
@@ -489,7 +492,11 @@
           if(!SKIPPABLE.has(failure))return stop('paused',failure);
           settlementWaiting=false;reason=failure;return status();
         }
-        if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
+        if(recoveryPending){
+          state='armed';recoveryPending=false;reason=null;
+          // Let the workflow confirm its running state before the next accepted pair can prepare an order.
+          if(recoveredForm)return status();
+        }
         settlementWaiting=false;
         const loss=lossBlock(c);
         if(loss==='loss_limit_reached')return stop('completed',loss);

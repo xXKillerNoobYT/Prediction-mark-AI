@@ -2478,6 +2478,57 @@ function withPassiveSync(f){
   };
   return sync;
 }
+for(const [side,fault] of [['YES','none'],['NO','none'],['YES','Stop'],['YES','disarm'],['YES','socket'],['YES','conflicting form']]){
+  test('FORM authenticated source recovery and redraw / '+side+' / '+fault,async()=>{
+    const f=await manualBuyCycle(side,1,'mid-window','auto');
+    const fetch=f.context.fetch;
+    f.context.fetch=async(url,options)=>{
+      const response=await fetch(url,options);
+      if(!url.endsWith('/safety/prior-order-start')||!response.ok)return response;
+      f.provider.safety.observerInstanceId='owned-worker';
+      return new Response(JSON.stringify({...await response.json(),observerInstanceId:'owned-worker'}));
+    };
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:8}});
+    assert.equal(started.automatic.state,'armed');
+    const healthy=structuredClone(f.provider.safety);
+    const original=structuredClone(f.broker);
+    const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    Object.assign(f.provider.safety,{state:'syncing',ready:false,acquisitionGrace:true,
+      recoveryDeadline:iso(Date.parse(f.state.observation.observedAt)+4000)});
+    await f.capture();
+    const waiting=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(waiting.automatic.recoveryPending,true);
+    assert.equal(waiting.deadline,started.deadline);
+
+    if(fault==='socket')f.reconnect();
+    f.broker.ticket={verified:false,reason:'current_market_not_verified',identityReason:fault==='conflicting form'?'split_target':'split_form'};
+    f.broker.binding={};
+    f.provider.safety=healthy;
+    if(fault==='socket')f.provider.safety.observerGeneration='changed';
+    await f.capture(fault==='socket'?'changed':'fixture');
+    const blank=await tick();
+    assert.equal(f.clicks(),0);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
+    assert.equal(blank.recoveryPending,!['socket','conflicting form'].includes(fault),JSON.stringify(blank));
+    if(fault==='Stop')await f.call({type:'WORKFLOW_STOP'});
+    if(fault==='disarm')await f.call({type:'AUTO_DISARM'});
+
+    Object.assign(f.broker,original);
+    await f.capture(fault==='socket'?'changed':'fixture');
+    await f.call({type:'WORKFLOW_STATUS'});
+    await f.capture(fault==='socket'?'changed':'fixture');
+    const final=await tick();
+    assert.equal(f.clicks(),fault==='none'?1:0,JSON.stringify(final));
+    assert.equal(f.events.filter(m=>m.event==='COMMIT').length,fault==='none'?1:0);
+    if(fault==='none'){
+      const after=await f.call({type:'WORKFLOW_STATUS'});
+      assert.equal(after.deadline,started.deadline);
+      assert.equal(after.automatic.limits.minRating,8);
+    }
+  });
+}
+
 for(const enabled of [false,true])for(const side of ['YES','NO'])for(const state of ['before','FILLED','PENDING'])
 test('FORM armed Auto waits without replay / '+side+' / '+state+(enabled?' / Live Sync':''),async()=>{
   const f=await manualBuyCycle(side,1,'mid-window','auto',{nativeStatus:state==='PENDING'?'PENDING':'FILLED'});
