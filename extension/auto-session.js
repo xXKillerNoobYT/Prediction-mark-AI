@@ -119,6 +119,7 @@
       progress.elapsedRounds=c.elapsedRounds;
       if(now()>=session.deadline||limits.roundLimit>0&&c.elapsedRounds>limits.roundLimit)return 'session_expired';
       session.resumedSuccessor=null;
+      if(session.roundKey!==c.roundKey)session.formScope=c.autoForm?.scope;
       session.lastRoundEnd=Date.parse(c.roundEnd);
       session.roundKey=c.roundKey;session.roundEnd=c.roundEnd;session.instrumentId=c.instrumentId;session.binding=binding(privateView(c).binding);
       return null;
@@ -189,6 +190,18 @@
       if(!recoveryPending){const token=++generation;Promise.resolve().then(()=>requestPrivate('PAUSE',undefined,{reason:'source_recovery_wait'},token,session?.roundKey)).catch(()=>{});}
       state='paused';recoveryPending=true;entryEvaluation=null;reason='source_recovery_wait';return status();
     }
+    function awaitingForm(c){
+      const at=now(),form=c.autoForm,order=c.privateReply?.order;
+      if(!form?.missing||policy!=='buy_hold'||state!=='armed'||recoveryPending||settlementWaiting
+        ||!session.formScope||form.scope!==session.formScope||c.roundKey!==session.roundKey
+        ||c.instrumentId!==session.instrumentId||c.roundEnd!==session.roundEnd||c.elapsedRounds!==progress.elapsedRounds
+        ||c.sessionId!==session.id||c.sizingFingerprint!==session.sizing||c.sessionDeadline!==session.providerDeadline
+        ||c.roundLimit!==session.providerRoundLimit||at<lastClock||at>=session.lastRoundEnd||at>=session.deadline)return false;
+      if(pending)return form.consumed&&pending.roundKey===c.roundKey&&receiptMatches(order,pending)
+        &&['PENDING','PARTIALLY_FILLED','FILLED'].includes(order.kind);
+      return form.consumed?order?.kind==='FILLED'&&cycle(c.roundKey).entryAttempted
+        :['IDLE','PAUSED'].includes(order?.kind)&&!cycle(c.roundKey).entryAttempted;
+    }
     function passiveReadLost(c){
       const reply=c.privateReply,at=now();
       return recoveryPending&&policy==='buy_hold'&&!pending&&!settlementWaiting&&progress.submittedOrders===0
@@ -224,7 +237,7 @@
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
       limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=null;retryAt.close=null;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
-      session={id:c.sessionId,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
+      session={id:c.sessionId,formScope:c.autoForm?.scope,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
         roundKey:c.roundKey,roundEnd:c.roundEnd,instrumentId:c.instrumentId,binding:binding(privateView(c).binding),
         deadline:Math.min(localDeadline,c.sessionDeadline===null?Infinity:Date.parse(c.sessionDeadline))};
       progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:c.elapsedRounds};
@@ -399,6 +412,21 @@
         entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
         if(passiveReadLost(c)){lastClock=now();reason='source_recovery_wait';return status();}
+        if(awaitingForm(c)){
+          session.waitingForForm=true;lastClock=now();reason='private_state_unverified';return status();
+        }
+        if(session.waitingForForm){
+          const same=c.roundKey===session.roundKey;
+          if(same){
+            const consumed=c.autoForm?.consumed&&cycle(c.roundKey).entryAttempted;
+            if(c.autoForm?.scope!==session.formScope||c.elapsedRounds!==progress.elapsedRounds||c.roundEnd!==session.roundEnd
+              ||binding(c.privateReply?.snapshot?.binding)!==session.binding||!c.autoForm.verified&&!consumed)
+              return stop('paused','current_market_unverified');
+          }else if(now()<session.lastRoundEnd||!c.autoForm?.verified&&!c.verifiedSuccessorTicketWait){
+            return stop('paused','current_market_unverified');
+          }
+          session.waitingForForm=false;
+        }
         if(recoveryPending&&c.roundKey===session.roundKey&&(c.ready===true||c.privateReply?.snapshot?.binding)
           &&(binding(c.privateReply?.snapshot?.binding)!==session.binding||session.instrumentId&&c.instrumentId!==session.instrumentId))
           return stop('paused','current_market_unverified');
@@ -488,11 +516,19 @@
         const planningFees=Math.max(r.feesCents,2*frozen.quantity)+exitReserve*frozen.quantity;
         const reviewedTradingFees=r.feesCents+exitReserve*frozen.quantity;
         const expense=planningFees+runningCost;
-        const marginal=A.marginalValue({action:frozen.action,quantity:frozen.quantity,priceCents:r.limitCents,probability:frozen.probability,
-          feesCents:reviewedTradingFees});
+        const reviewed={action:frozen.action,quantity:frozen.quantity,priceCents:r.limitCents,probability:frozen.probability,
+          feesCents:reviewedTradingFees};
+        const marginal=A.marginalValue(reviewed);
         const currentCycle=cycle(c.roundKey),exitCredit=isClose?Math.min(currentCycle.exitReserveCents,planningFees):0;
         const reserved=Math.ceil((isClose?0:gross)+expense-exitCredit);
         if(!Number.isFinite(marginal)||marginal<=0)return skip('reviewed_edge_not_positive',c,token,frozen);
+        if(!isClose&&limits.minRating>5){
+          // Subtract the required edge per contract before converting the exact
+          // marginal to a number. The actual Review fee applies to the whole order.
+          const required=(limits.minRating-5)*10;
+          const excess=A.marginalValue({...reviewed,priceCents:r.limitCents+required});
+          if(!Number.isFinite(excess)||excess<0)return skip('strength_below_entry_threshold',c,token,frozen);
+        }
         if(!Number.isSafeInteger(reserved)||reserved<0)return stop('paused','review_total_unverified');
         if(progress.spentCents+reserved>limits.maxSpendCents){
           await requestPrivate('PAUSE',undefined,{reason:'spending_limit_reached'},token,c.roundKey);if(token!==generation)return status();

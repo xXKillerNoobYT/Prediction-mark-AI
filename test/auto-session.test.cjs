@@ -42,7 +42,7 @@ test('Auto publishes the evaluated entry score and frozen threshold for the same
   assert.equal(f.prepares().length,0);
   f.advance(3000);
   assert.equal(f.engine.status().entryEvaluation,undefined);
-  f.proposal.strength=10;
+  Object.assign(f.proposal,{strength:10,probability:.94});
   const accepted=await f.engine.tick();
   assert.equal(accepted.entryEvaluation.selectedSide,'YES');
   assert.deepEqual(accepted.entryEvaluation.sides.YES,{score:10,blocker:null});
@@ -421,6 +421,7 @@ function ownedRolloverFixture(){
   const successor={roundKey:'round-2',start:marker.windowEnd,end:'2026-11-16T01:30:00.000Z',
     exchangeContractId:'contract-2'};
   Object.assign(f.context,{roundLimit:2,sessionDeadline:successor.end});
+  f.proposal.probability=.84;
   const unknown={order:{kind:'UNKNOWN',reason:'own_submission_unresolved'},ownedRolloverHold:marker,
     executionBook:{state:'blocked',scope:'app-owned-entry',reason:'own_submission_unresolved',currentRound:{roundKey:marker.roundKey}}};
   f.commit(()=>unknown);
@@ -691,16 +692,35 @@ test('unknown, mismatched or changed Jev expense does not veto a profitable trad
     await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
   }
 });
+for(const action of ['BUY','BUY_MORE'])for(const quantity of [1,3])
+test('EDGE '+action+' compares actual fees per contract with the armed Auto threshold x'+quantity,async()=>{
+  for(const change of [-1,0,1]){
+    const f=managedFixture();
+    if(action==='BUY_MORE')f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+    Object.assign(f.proposal,{action,quantity,probability:.5,strength:6,limits:{recommendedCents:36},entryTradingNetCents:10*quantity});
+    f.fees(2*quantity+change);
+    await f.engine.arm({...LIMITS,minRating:6});
+    const status=await f.engine.tick();
+    assert.equal(f.prepares().length,1,status.reason);
+    assert.equal(f.commits().length,change>0?0:1,'fee change '+change);
+    if(change>0){
+      assert.equal(status.reason,'strength_below_entry_threshold');
+      assert.equal(status.progress.submittedOrders,0);
+      assert.equal(status.progress.spentCents,0);
+      assert.equal(status.progress.reservedCents,0);
+    }
+  }
+});
 test('a positive after-trading-fees edge may enter when Jev makes its all-in projection negative',async()=>{
   const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryTradingNetCents:1,entryPlanningNetCents:-1});
-  await f.engine.arm({...LIMITS,runningCostCentsPerOrder:0});await f.engine.tick();
+  await f.engine.arm({...LIMITS,minRating:5,runningCostCentsPerOrder:0});await f.engine.tick();
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,81);
 });
 
 test('native fee changes veto negative trading net and verified zero fees remain zero for profitability',async()=>{
   for(const fees of [0,2,3,4]){
     const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.9,limits:{recommendedCents:85},entryTradingNetCents:1});f.fees(fees);
-    await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,fees>=3?0:1);
+    await f.engine.arm({...LIMITS,minRating:5});await f.engine.tick();assert.equal(f.commits().length,fees>=3?0:1);
     if(fees>=3)assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
   }
 });

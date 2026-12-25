@@ -944,6 +944,29 @@ async function automaticUnavailable(reason,observation=null){
   const executionBook=ownExecution?await ownBook(observation).catch(ownUnavailable):null;
   automaticRead={ready:false,reason,...(executionBook?{privateReply:{executionBook}}:{})};automaticReadAt=Date.now();return automaticRead;
 }
+// An empty split form can never authorize entry. Keep just enough public and
+// ledger identity to distinguish a temporary redraw from a different session.
+function autoFormEvidence(state,provider,reply,snapshot,reason,at){
+  const source=reply?.snapshot,book=reply?.executionBook,round=book?.currentRound;
+  if(![null,'private_state_unverified'].includes(reason)||!source||book?.state!=='ready'
+    ||book.activeRun?.mode!=='auto'||!entryEvidenceRun||book.activeRun.runId!==entryEvidenceRun.runId
+    ||book.activeRun.closedAt!==null||provider.safety?.state!=='healthy'||provider.safety.incidentId
+    ||provider.safety.observerGeneration!==connectionGeneration||provider.estimateValidity?.forecastCurrent!==true
+    ||reply.status?.kind!=='OFF'||reply.status.reason==='manual_edit'||reply.order?.reason==='manual_edit'
+    ||!(at-Date.parse(source.observedAt)>=0&&at-Date.parse(source.observedAt)<5000)
+    ||Market.settlementFamily(snapshot)!=='closing_brti_at_least_target')return null;
+  const proof=entryMarketProof(state);
+  if(!proof||round?.roundKey!==proof.binding.roundKey||round.contractFingerprint!==proof.binding.contractFingerprint
+    ||source.contractFingerprint!=null&&source.contractFingerprint!==round.contractFingerprint)return null;
+  const scope=JSON.stringify([book.ledgerId,book.activeRun.runId,state.eventTabId,state.collectorCommandId,collectorBindingVersion,
+    tabNavigationVersions.get(state.eventTabId),connectionEpoch,connectionGeneration,proof.identity.instrumentId,round.contractFingerprint]);
+  const b=source.binding,t=source.ticket,consumed=['own_cycle_entry_consumed','own_order_pending'].includes(round.initialBuyBlockedReason);
+  const missing=reason==='private_state_unverified'&&b&&typeof b==='object'&&!Array.isArray(b)&&Object.keys(b).length===0
+    &&source.position?.state==='unknown'&&source.orders?.state==='unknown'&&!source.entryObservedFor
+    &&t?.verified===false&&t.reason==='current_market_not_verified'
+    &&(t.identityReason==='split_form'||consumed&&t.identityReason==='split_action');
+  return {scope,missing:!!missing,verified:reason===null&&manualTargetTicket(source,proof,state),consumed};
+}
 async function automaticContext(statusOnly=false){
   const readEpoch=entryEpoch;
   const started=Date.now(),keys=['enabled','eventTabId','observation','observationBinding','spot','collectorCommandId','collectorReadyCommandId','orderSizing','jevRunning','safetyState'];
@@ -1024,7 +1047,8 @@ async function automaticContext(statusOnly=false){
     const priorTicket=nativeBinding&&nativeBinding.roundKey!==o?.roundKey;
     const successorProof=priorTicket&&provider.running===true&&provider.safety?.ready===true&&latest.safetyState==='healthy'
       &&entryMarketProof(latest);
-    const value={ready:!reason,reason,collectorLag,verifiedSuccessorTicketWait:!!successorProof&&successorProof.binding.roundKey===o.roundKey,
+    const value={ready:!reason,reason,collectorLag,autoForm:autoFormEvidence(latest,provider,privateReply,snapshot,reason,at),
+      verifiedSuccessorTicketWait:!!successorProof&&successorProof.binding.roundKey===o.roundKey,
       boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
       acquisitionGrace:provider.running===true&&provider.safety?.state==='syncing'&&provider.safety.acquisitionGrace===true&&!provider.safety.incidentId,
