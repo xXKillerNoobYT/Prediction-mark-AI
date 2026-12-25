@@ -1201,10 +1201,14 @@ for(const mode of ['manual','auto'])test('PARITY '+mode+' Stop acknowledges only
     ['submitting',900000,true,{kind:'SUBMITTING'},false]
   ]){
     const pauseOrder={kind:'UNKNOWN',reason:'user_pause',paused:true,review:saved.priorReview};
-    const f=fixture({...saved,feed,realWorkflow:true,offset,pauseOrder,priorAckFailures:2});stoppedPriorRun(f);await f.capture();
+    const loseAutoBook=mode==='auto'&&name==='unproved market';
+    const f=fixture({...saved,feed:loseAutoBook?true:feed,realWorkflow:true,offset,pauseOrder,priorAckFailures:2});
+    stoppedPriorRun(f);await f.capture();
     const research=await f.call(start);
     assert.equal(research.state,'running',name);assert.equal(research.purpose,'ratings_only',name);
     Object.assign(pauseOrder,patch);
+    // Exercise a lost book at Stop after Auto has admitted its verified start.
+    if(loseAutoBook)f.moveTo(fixture({feed,marketAt:T+offset}));
     await f.capture();
     const stopped=await f.call({type:'WORKFLOW_STOP'});
     assert.equal(stopped.stopPending,!acknowledged,name);
@@ -2014,7 +2018,31 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
     const f=fixture({...seed,feed:scenario==='no-book'?'dom-only':true,realWorkflow:true,marketAt,priorAckGeneration:scenario==='mismatch-ack'?'old-generation':'fixture'});stoppedPriorRun(f);
     if(scenario!=='disconnected')await f.capture();
     else{const timer=f.context.setTimeout;f.context.setTimeout=(callback,ms,...args)=>ms===500?setImmediate(()=>{f.advance(5000);callback(...args);}):timer(callback,ms,...args);}
-    if(scenario==='unfunded'){
+    if(mode==='auto'&&scenario==='no-book'){
+      const fetch=f.context.fetch,instanceId=vm.runInContext('observerInstanceId',f.context);
+      f.context.fetch=(url,options)=>url.endsWith('/snapshot')
+        ?Promise.resolve(new Response(JSON.stringify({observerConnection:{
+          connected:true,generation:'fixture',instanceId,disconnectSequence:0,hardDisconnectSequence:0}})))
+        :fetch(url,options);
+      const waiting=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+      assert.equal(waiting.state,'starting');
+      assert.equal(waiting.autoStartPending,true);
+      assert.equal(waiting.automatic.state,'disarmed');
+      assert.equal(waiting.deadline,iso(Date.parse(f.state.observation.window.start)+5*900000));
+      assert.equal(f.provider.running,false);
+      await f.call({type:'WORKFLOW_STOP'});
+      f.moveTo(fixture({feed:true,marketAt:marketAt+1000}));
+      await f.capture();
+      const stopped=await f.call({type:'WORKFLOW_STATUS'});
+      assert.equal(stopped.state,'stopped');
+      assert.equal(stopped.reason,'user_stopped');
+      assert.equal(stopped.autoStartPending,undefined);
+      assert.equal(stopped.automatic.state,'disarmed');
+      assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false);
+      assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+      assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+      assert.deepEqual(f.state.appOwnedEntryJournal,seed.initialState.appOwnedEntryJournal);
+    }else if(scenario==='unfunded'){
       // Reuse the actual prior reservation and give the new run only one cent.
       const cap=1,started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits:{...limits,maxSpendCents:cap},requireStopped:true});
       assert.equal(started.state,'running',JSON.stringify(started));
@@ -2025,8 +2053,17 @@ test('same-quarter, unproved market and unfunded prior exposure cannot produce a
       }
     }else{
       const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
-      if(scenario==='disconnected')assert.equal(started.state,'stopped');
-      else{assert.equal(started.state,'running');assert.equal(started.purpose,'ratings_only');assert.equal(started.automatic.state,'disarmed');}
+      if(scenario==='disconnected'){
+        if(mode==='manual')assert.equal(started.state,'stopped');
+        else{
+          assert.equal(started.status,'observations_not_ready');
+          assert.equal(started.reason,'observer_pair_unavailable');
+          assert.equal(started.setupStatus.state,'stopped');
+          assert.equal(started.setupStatus.automatic.state,'disarmed');
+          assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false);
+          assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+        }
+      }else{assert.equal(started.state,'running');assert.equal(started.purpose,'ratings_only');assert.equal(started.automatic.state,'disarmed');}
       assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,scenario==='mismatch-ack'?1:0,scenario);
     }
     assert.equal(f.clicks(),0);
