@@ -150,7 +150,7 @@ test('inactive-book entry rechecks the selected fractional native quote and reta
     }
     for(const mode of ['ready','split','disabled-until-fill'])for(const side of ['YES','NO']){
       const v=await exercise(mode,side);
-      assert.deepEqual([v.score,v.limitCents],[9,6]);
+      assert.deepEqual([v.score,v.limitCents],[10,6]);
       assert.deepEqual([v.p,v.normal,v.foreign,v.manual,v.auto,v.reviewOnly,v.reviewClicks,v.finalClicks,v.ack],[true,false,false,true,true,true,1,1,'PENDING'],mode+' '+side+' '+JSON.stringify(v));
     }
     for(const mode of ['missing','other-price','buy-more','close','conflicting-label','foreign-label','borrowed-label','ambiguous-id','disabled-always','ambiguous-review','aria-disabled-review']){

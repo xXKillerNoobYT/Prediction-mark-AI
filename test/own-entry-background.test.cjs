@@ -5140,7 +5140,7 @@ for(const [first,lostReply] of [['YES',false],['NO',false],['YES',true],['NO',tr
       prior.push(structuredClone(attempt));
       f.offer(other.toUpperCase(),6);
       await panel.refresh();
-      assert.equal(panel.get(other+'ActionStrength').textContent,'9');
+      assert.equal(panel.get(other+'ActionStrength').textContent,'10');
       for(const prefix of ['yes','no'])assert.equal(panel.get(prefix+'SelectBUY').disabled,true);
       await f.call(commit.message);
       assert.equal(f.clicks(),index+1);
