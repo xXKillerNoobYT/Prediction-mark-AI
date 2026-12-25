@@ -122,7 +122,9 @@ test('split market pairs four independent public prices in Edge without granting
       return read();
     };
     const bare='<div class="sample"><span>$49,743.09</span></div>';
-    for(const markup of [bare,'<div class="sample">$49,743.09</div>']){
+    const wrapped='<div class="sample"><span><strong>$49,743.09</strong></span></div>';
+    const currency='<div class="sample"><span>$</span><span>49,743.09</span></div>';
+    for(const markup of [bare,'<div class="sample">$49,743.09</div>',wrapped,currency]){
       const result=await chart(markup);
       assert.deepEqual(result.eventIndex,{status:'observed',usd:49743.09});
       assert.equal(result.observation.selectedSide,null);
@@ -130,6 +132,9 @@ test('split market pairs four independent public prices in Edge without granting
       await check();
     }
     for(const markup of [bare+bare,bare.replace('49,743','49,74'),bare.replace('49,743.09','49,743'),
+      wrapped.replace('<strong>','<strong hidden>'),wrapped.replace('<strong>','<strong role="button">'),
+      wrapped.replace('<strong>','<strong aria-label="Other amount">'),currency.replace('$</span><span>49,','$49</span><span>'),
+      currency.replace('<span>49','<span style="opacity:0">49'),currency.replace('49,743.09','$49,743.09'),
       bare.replace('<span>','<span aria-label="Account value">'),bare.replace('<span>','<span style="opacity:0">'),
       bare.replace('<div','<div role="tooltip"'),bare.replace('<span>','<span tabindex="0">'),
       bare.replace('<span>','<span>Bid '),bare.replace('$49,743.09','Up · 94¢'),bare+'<div class="sample">Other</div>']){
@@ -203,6 +208,40 @@ test('split market pairs four independent public prices in Edge without granting
     await page.evaluate(()=>document.querySelector('main [role="tab"]').remove());
     await check();
     assert.equal((await read()).diagnostics.headingReason,undefined);
+    // Simulate document signals without focusing a user window or a ticket.
+    await page.evaluate(()=>{
+      Object.defineProperties(document,{hidden:{value:true},visibilityState:{value:'hidden'},hasFocus:{value:()=>false}});
+      window.focus=()=>{window.interactions++;};
+    });
+    await chart(wrapped);
+    const end=Date.parse('2026-12-24T23:15:00Z');
+    await page.clock.setFixedTime(end-500);
+    const absent=await page.evaluate(()=>inspect(null,false,{}));
+    assert.equal(absent.diagnostics.publicFeedReason,'reader_unavailable');
+    assert.equal(absent.observation,undefined);
+    const late=structuredClone(publicBook);
+    for(const row of late.records)row.receivedAt=new Date(end-700).toISOString();
+    const lateQuote=late.records.find(r=>r.type==='quote').value;
+    lateQuote.updatedAt=new Date(end-900).toISOString();
+    const nearCutoff=()=>page.evaluate(book=>inspect(null,false,{publicBook:book}),late);
+    for(const side of ['YES','NO'])for(const field of ['bid','ask']){
+      const price=lateQuote.book[side][field];
+      lateQuote.book[side][field]=null;
+      const partial=await nearCutoff();
+      assert.equal(partial.diagnostics.publicFeedReason,'quote_missing');
+      assert.equal(partial.observation,undefined);
+      assert.equal(partial.eventIndex,undefined);
+      lateQuote.book[side][field]=price;
+    }
+    const final=await nearCutoff();
+    assert.deepEqual(final.eventIndex,{status:'observed',usd:49743.09});
+    assert.equal(final.observation.selectedSide,null);
+    assert.deepEqual(final.observation.pairs.map(p=>[p.side,p.bid,p.ask,p.observedAt]),[
+      ['YES',93,94,lateQuote.updatedAt],['NO',6,7,lateQuote.updatedAt]]);
+    assert.equal(final.observation.pairs.some(p=>p.quoteEvidence.nativeTicketQuote),false);
+    await page.clock.setFixedTime(end);
+    assert.equal((await nearCutoff()).observation,undefined);
+    await page.clock.setFixedTime(now);
     await page.evaluate(()=>document.querySelector('main h2 button').setAttribute('aria-label','Wrong contract'));
     assert.equal((await read()).eventIndex,undefined);
     assert.equal((await read()).observation,undefined);

@@ -254,11 +254,21 @@ function displayedIndex(heading,terms){
     if(!main.contains(anchor)||!shown(heading)||!shown(anchor))return missing;
     row=anchor.nextElementSibling;
     if(!shown(row)||!text(row).startsWith('$'))return missing;
-    amount=row.children.length?row.firstElementChild:row;
-    if(row.children.length>1||amount.children.length||!shown(amount)||text(row)!==text(amount)
-      ||[row,amount].some(node=>!node.matches('div,span,p,strong')
-        ||node.matches('[role],[tabindex],[contenteditable],[title],[aria-label],[aria-labelledby]')
-        ||node.textContent.trim()!==text(node)))return ambiguous;
+    const plain=node=>shown(node)&&node.matches('div,span,p,strong')
+      &&!node.matches('[role],[tabindex],[contenteditable],[title],[aria-label],[aria-labelledby]')
+      &&node.textContent.trim()===text(node);
+    if(!plain(row))return ambiguous;
+    amount=row;
+    // Transparent formatting may wrap one price. Never join numeric fragments.
+    for(let depth=0;depth<2&&amount.children.length===1;depth++){
+      amount=amount.firstElementChild;
+      if(!plain(amount)||text(amount)!==text(row))return ambiguous;
+    }
+    if(amount.children.length){
+      const [currency,value]=amount.children;
+      if(amount.children.length!==2||currency.children.length||value.children.length
+        ||!plain(currency)||!plain(value)||text(currency)!=='$'||text(amount)!=='$'+text(value))return ambiguous;
+    }
   }
   const target=row.nextElementSibling,source=target?.nextElementSibling;
   if(!label&&[row,target,source].some(node=>{
@@ -433,7 +443,16 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
       titleRecognized:true,windowVerified:true,termsVerified:!!terms,observedSideCount:0,
       pairedQuoteCount:0,currentControlCount:1,selectedSide:null}};
   }
-  if(split&&!network?.publicBook)return guard('book_unverified','reader_unavailable');
+  // Keep the previous cutoff from redirecting a verified successor back to
+  // discovery. A clock alone provides no quote, role identity or control.
+  const waitForBook=reason=>{
+    const result=guard('book_unverified',reason);
+    if(split&&!repeatedCard&&(!uuid||reason==='quote_missing')&&Date.now()<Date.parse(window.end)){
+      result.window=window;
+    }
+    return result;
+  };
+  if(split&&!network?.publicBook)return waitForBook('reader_unavailable');
 
   // A credential-free book already carries all four prices. Rebind it to the
   // current About identity before traversing the ticket's repeated quote text.
@@ -447,7 +466,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
         // require the actual event ID even if a UUID appears among the aliases.
         if(alternate&&(uuid&&feed.evidence.eventId!==eventKey||feed.evidence.eventState!=='ARSENAL_EVENT_STATE_ACTIVE'
           ||feed.evidence.contractTradability!=='EVENT_CONTRACT_TRADABILITY_TRADABLE'))return guard('book_unverified','quote_identity_or_state');
-        if(alternate&&!feed.pairs.every(pair=>Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)))return guard('book_unverified','quote_missing');
+        if(alternate&&!feed.pairs.every(pair=>Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)))return waitForBook('quote_missing');
         const candidate=alternate?sanitizeBook(identityObservation,feed,null):captureVerifiedBook(identityObservation,feed,readAt);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['companion-public-book','page-public-feed'].includes(pair.provenance))){
           let eventIndex=null;

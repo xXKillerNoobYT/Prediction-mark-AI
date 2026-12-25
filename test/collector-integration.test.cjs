@@ -425,6 +425,47 @@ test('UUID and slug events without a heading require exact title, visible About 
   assert.equal(page.clicks(),0);assert.deepEqual(page.navigations,[]);
   const canonical=url.replace(eventId,slug);
   const split={...options,title:'BTC 15 min',split:true,url:canonical+'?source=prediction_hub_card'};
+  // A successor can render its complete dated header before all four prices.
+  const previousEnd=Date.parse('2026-11-14T23:30:00Z');
+  const prior={collectorCommandId:7,windowEnd:previousEnd,cutoff:previousEnd,controlAttempted:true,hubAttempted:false,
+    reloads:0,lastReloadAt:null,lastProgressAt:now-6000,startedAt:previousEnd,lastNow:now-6000};
+  for(const missing of ['YES.bid','YES.ask','NO.bid','NO.ask','reader']){
+    const route=missing.startsWith('NO')?options.url:split.url;
+    const next=await fixture({...split,url:route,now:now-6000,state:{collectorRecovery:{...prior}}});
+    const partial=structuredClone(publicBook);
+    if(missing!=='reader'){
+      const [side,field]=missing.split('.');
+      partial.records.find(record=>record.type==='quote').value.book[side][field]=null;
+    }
+    next.setNow(now);
+    const waiting=await next.capturePair(1,missing==='reader'?{}:{publicBook:partial});
+    const diag=next.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+    assert.equal(waiting.status,'incomplete');
+    assert.equal(waiting.observation,null);
+    assert.equal(waiting.eventIndex,undefined);
+    assert.equal(diag.publicFeedReason,missing==='reader'?'reader_unavailable':'quote_missing');
+    assert.equal(diag.titleCheck,'book_unverified');
+    assert.equal(diag.plannedAction,'WAIT',missing);
+    assert.deepEqual(next.navigations,[]);
+    assert.equal(next.state.collectorReadyCommandId,null);
+    assert.equal(next.state.collectorRecovery.windowEnd,previousEnd+900000);
+    const recovered=await next.capturePair(2,{publicBook});
+    assert.equal(recovered.status,'captured');
+    assert.equal(recovered.observation.selectedSide,null);
+    assert.equal(recovered.observation.pairs.length,2);
+    assert.equal(next.clicks(),0);
+  }
+  // An unbound UUID, wrong dated slug or mismatched book cannot replace the old recovery clock.
+  const mismatch=structuredClone(publicBook);
+  mismatch.records.find(record=>record.type==='quote').value.instrumentId=eventId;
+  for(const [route,input] of [[options.url,{}],[canonical.replace('nov-14','nov-13'),{}],[canonical,{publicBook:mismatch}]]){
+    const bad=await fixture({...split,url:route,now:now-6000,state:{collectorRecovery:{...prior}}});
+    bad.setNow(now);
+    assert.equal((await bad.capturePair(1,input)).status,'incomplete');
+    assert.equal(bad.state.collectorRecovery.windowEnd,previousEnd);
+    assert.equal(bad.state.collectorReadyCommandId,null);
+    assert.equal(bad.navigations.length,1);
+  }
   for(const [reason,changes] of [
     ['title_prefix',{documentTitle:'BTC 30 min'}],['label',{title:'Ethereum'}],
     ['url_path',{url:'https://robinhood.com/events/wrong-market'}],['url_query',{url:canonical+'?source=unexpected'}],
