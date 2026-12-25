@@ -1255,44 +1255,76 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
     }
   };
 }
-async function prepareRatingsEntry(intent,valid,incidentStart){
+async function prepareRatingsEntry(intent,valid,incidentStart,recheck){
   const blocked=blocker=>({blocker});
   const quiet=()=>valid()&&!pendingWorkflowStart&&ratingsFence&&!ordinaryRunAdmitted
     &&automaticQuiet()&&![...privateRequests].some(record=>financialCommand(record.event));
   if(!ownExecution||!quiet())return blocked('own_ledger_unavailable');
   await ratingsFenceBoot;
-  const before=await chrome.storage.local.get(entryMarketKeys),market=entryMarketProof(before);
+  const keys=recheck?[...entryMarketKeys,ratingsFenceKey,'orderSizing']:entryMarketKeys;
+  const before=await chrome.storage.local.get(keys),market=entryMarketProof(before);
   if(!quiet()||!market||market.observation.acquisition.generation!==intent.observerGeneration)return blocked('current_market_unverified');
+  if(recheck&&(intent.mode!=='manual'||recheck.roundKey!==market.binding.roundKey||before[ratingsFenceKey]!==true
+    ||Market.settlementFamily(PublicRecords.snapshot(market.observation,before.spot,false,'unknown',Date.now()))!=='closing_brti_at_least_target'))
+    return blocked('current_market_unverified');
   const version=collectorBindingVersion,nav=tabNavigationVersions.get(before.eventTabId);
-  const current=()=>quiet()&&collectorBindingVersion===version&&tabNavigationVersions.get(before.eventTabId)===nav;
+  const mutation=lastTicketMutation,originalEpoch=ownEpoch,fence=ratingsGeneration;
+  const originalSizing=recheck&&OrderSizing.fingerprint(before.orderSizing);
+  const current=()=>quiet()&&collectorBindingVersion===version&&tabNavigationVersions.get(before.eventTabId)===nav
+    &&(!recheck||!workingBudgetSavePending&&lastTicketMutation===mutation&&ownEpoch===originalEpoch&&ratingsGeneration===fence);
   const freshProof=async()=>{
-    const proof=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
+    const state=await chrome.storage.local.get(keys),proof=entryMarketProof(state);
+    if(recheck&&(state[ratingsFenceKey]!==true||state.eventTabId!==before.eventTabId||state.collectorCommandId!==before.collectorCommandId
+      ||OrderSizing.fingerprint(state.orderSizing)!==originalSizing))return null;
     return current()&&proof&&proof.observation.acquisition.generation===intent.observerGeneration
       &&proof.binding.contractFingerprint===market.binding.contractFingerprint&&samePublicContract(proof.identity,market.identity)?proof:null;
   };
-  const admissible=(book,proof)=>currentEntryAudit(proof,book)!==null;
-  const initial=await ownExecution.readBook(market.binding,{...market,mode:intent.mode});
+  const readBook=proof=>ownExecution.readBook(proof.binding,{...proof,mode:intent.mode},{checkRatingsWindow:!!recheck});
+  const auditFor=(proof,book)=>recheck?manualTargetAudit(proof,book,recheck.safety):currentEntryAudit(proof,book);
+  const readTicket=async()=>{
+    if(!current())return null;
+    const reply=await requestPrivate({type:'privateTicket',event:'READ'});
+    return current()&&['OFF','PAUSED'].includes(reply?.status?.kind)&&manualTargetTicket(reply.snapshot,market,before)?reply.snapshot:null;
+  };
+  const initial=await readBook(market);
   if(!current())return blocked('private_identity_unverified');
-  if(!admissible(initial,market))return blocked(initial.reason==='own_ledger_unavailable'?'own_ledger_unavailable':'own_submission_unresolved');
-  let contained=false;
-  if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;}).catch(()=>false)!==true||!current()||!contained)
+  if(!auditFor(market,initial)){
+    if(recheck&&initial.earlierAttemptsOnly===true){
+      if(initial.budget?.availableDeclaredCents===0)return blocked('spending_limit_reached');
+      if(initial.coverageStartedAt>Date.parse(incidentStart))return blocked('coverage_unverified');
+    }
+    return blocked(initial.reason==='own_ledger_unavailable'?'own_ledger_unavailable':'own_submission_unresolved');
+  }
+  let contained=false,ticket;
+  if(recheck){
+    ticket=await readTicket();
+    if(!ticket)return blocked('ticket_unverified');
+  }else if(await pauseWorkflowActions('ratings_only',current,value=>{contained=value;}).catch(()=>false)!==true||!current()||!contained)
     return blocked('native_pause_unconfirmed');
   const epoch=ownEpoch,proof=await freshProof();
   if(!proof||epoch!==ownEpoch)return blocked('private_identity_unverified');
-  const book=await ownExecution.readBook(proof.binding,{...proof,mode:intent.mode});
-  if(!current()||epoch!==ownEpoch||!admissible(book,proof)||book.ledgerId!==initial.ledgerId||book.revision!==initial.revision)
+  const book=await readBook(proof),audit=auditFor(proof,book);
+  if(!current()||epoch!==ownEpoch||!audit||book.ledgerId!==initial.ledgerId||book.revision!==initial.revision)
     return blocked('own_submission_unresolved');
   const sizing=OrderSizing.fingerprint((await chrome.storage.local.get('orderSizing')).orderSizing);
   if(!(await freshProof())||epoch!==ownEpoch)return blocked('private_identity_unverified');
   let attempted=false,provisionalRunId=null;
+  function admit(){
+    entryEvidenceRun={runId:provisionalRunId,mode:intent.mode,priorHold:true};ordinaryRunAdmitted=true;provisionalRunId=null;
+  }
   return {
-    priorOrderStart:priorOrderStartProof(proof,book,intent.incidentId,currentEntryAudit(proof,book),incidentStart),
+    priorOrderStart:priorOrderStartProof(proof,book,intent.incidentId,audit,incidentStart),
+    admit,
     async accept(){
       if(attempted)return false;attempted=true;
+      if(recheck){
+        const fresh=await readTicket();
+        if(!fresh||!['documentId','side','mode'].every(key=>fresh.binding[key]===ticket.binding[key]))return false;
+      }
       const latestProof=await freshProof();
       if(!latestProof||epoch!==ownEpoch)return false;
-      const latest=await ownExecution.readBook(latestProof.binding,{...latestProof,mode:intent.mode});
-      if(!current()||epoch!==ownEpoch||!admissible(latest,latestProof)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision)return false;
+      const latest=await readBook(latestProof);
+      if(!current()||epoch!==ownEpoch||!auditFor(latestProof,latest)||latest.ledgerId!==book.ledgerId||latest.revision!==book.revision)return false;
       const settings=await chrome.storage.local.get('orderSizing');
       if(!current()||epoch!==ownEpoch||OrderSizing.fingerprint(settings.orderSizing)!==sizing||!(await freshProof()))return false;
       if(latest.activeRun)await ownExecution.stopRun({runId:latest.activeRun.runId});
@@ -1304,9 +1336,10 @@ async function prepareRatingsEntry(intent,valid,incidentStart){
         maxContractsPerCycle:intent.limits.maxContractsPerCycle,maxPriceCents:intent.limits.maxPriceCents,quantitySettingsFingerprint:sizing},{...finalProof,mode:intent.mode});
       if(!current()||epoch!==ownEpoch)return false;
       const readback=await ownExecution.readBook(finalProof.binding,{...finalProof,mode:intent.mode});
-      if(!current()||epoch!==ownEpoch||!admissible(readback,finalProof)||readback.activeRun?.runId!==provisionalRunId
+      if(!current()||epoch!==ownEpoch||!currentEntryAudit(finalProof,readback)||readback.activeRun?.runId!==provisionalRunId
+        ||recheck&&readback.revision!==book.revision+1
         ||readback.activeRun.mode!==intent.mode||readback.ledgerId!==book.ledgerId||!(await freshProof())||epoch!==ownEpoch)return false;
-      entryEvidenceRun={runId:provisionalRunId,mode:intent.mode,priorHold:true};ordinaryRunAdmitted=true;provisionalRunId=null;
+      if(!recheck)admit();
       return true;
     },
     async discard(){
@@ -3444,6 +3477,15 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
       }
       return ownBook(state.observation);
     })().then(reply,()=>reply(ownUnavailable()));return true;
+  }
+  if(message.type==='WORKFLOW_RECHECK_BUY'){
+    if(sender.id!==chrome.runtime.id||!['sidepanel.html','popup.html'].some(page=>sender.url===chrome.runtime.getURL(page)))return false;
+    const refuse=()=>reply({workflow:workflow?.status(),reason:'private_identity_unverified'});
+    if(!workflow?.recheckBuy||Object.keys(message).sort().join(',')!=='checkId,roundKey,type'
+      ||typeof message.checkId!=='string'||typeof message.roundKey!=='string'||!message.roundKey){
+      refuse();return false;
+    }
+    workflow.recheckBuy(message.checkId,message.roundKey).then(reply,refuse);return true;
   }
   if(sender.id===chrome.runtime.id&&['sidepanel.html','popup.html','settings.html'].some(page=>sender.url===chrome.runtime.getURL(page))
     &&['WORKFLOW_STATUS','WORKFLOW_START','WORKFLOW_STOP'].includes(message.type)){

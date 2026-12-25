@@ -2097,6 +2097,180 @@ for(const side of ['YES','NO'])for(const cycles of [0,1,8])test('DEC25 Manual Bu
   assert.equal((await f.call({type:'WORKFLOW_STATUS'})).automatic.state,'disarmed');
   await f.call({type:'WORKFLOW_STOP'});
 });
+async function manualRecheck(side='YES',fault='unverified'){
+  const f=await manualBuyCycle(side,8,fault);
+  const start=await f.call(targetRequest),send=f.context.fetch,controls=[];
+  assert.equal(start.purpose,'ratings_only');
+  assert.match(start.manualEntryCheckId,/^[0-9a-f-]{36}$/);
+  assert.doesNotMatch(JSON.stringify(vm.runInContext('workflow.publicStatus()',f.context)),new RegExp(start.manualEntryCheckId));
+  const message={type:'WORKFLOW_RECHECK_BUY',checkId:start.manualEntryCheckId,roundKey:f.state.observation.roundKey};
+  const forecast=f.provider.lastForecast;
+  f.context.fetch=async(url,options={})=>{
+    if(!url.endsWith('/provider/control'))return send(url,options);
+    const body=JSON.parse(options.body);
+    if(body.action!=='recheck_manual_entry')return send(url,options);
+    controls.push(body);
+    if(f.onCheck)await f.onCheck();
+    if(f.refusal)return new Response(JSON.stringify({...f.provider,promotionRefusal:f.refusal}));
+    Object.assign(f.provider,{purpose:null,forecastRefreshPending:true,lastForecast:null,state:'running',
+      estimateValidity:{forecastCurrent:false},safety:{state:'healthy',ready:true,incidentId:null,reasons:[],
+        observerInstanceId:'owned-worker',observerGeneration:'fixture'}});
+    return new Response(JSON.stringify(f.provider));
+  };
+  return {f,start,message,forecast,controls};
+}
+for(const side of ['YES','NO'])test('DEC25 explicit Manual recheck consumes one request and preserves the countdown / '+side,async()=>{
+  const {f,start,message,forecast,controls}=await manualRecheck(side);
+  const prior=structuredClone(f.state.appOwnedEntryJournal);
+  const denied=await f.call(message);
+  assert.equal(denied.reason,'ticket_unverified');
+  assert.equal(denied.workflow.purpose,'ratings_only');
+  assert.notEqual(denied.workflow.manualEntryCheckId,message.checkId);
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  await f.call(targetRequest);await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal((await f.call(message)).reason,'private_identity_unverified');
+  assert.equal(controls.length,0);assert.deepEqual(f.state.appOwnedEntryJournal,prior);
+  const fresh={...message,checkId:denied.workflow.manualEntryCheckId};
+  const [checked,duplicate]=await Promise.all([f.call(fresh),f.call(fresh)]);
+  assert.equal(checked.reason,null,JSON.stringify(checked));assert.deepEqual(duplicate,checked);
+  assert.equal(controls.length,1);
+  const control=controls[0];
+  assert.equal(control.mode,'manual');assert.equal(control.limit,3);assert.equal(control.deadline,start.deadline);
+  assert.equal(control.anchorStart,iso(targetStart));assert.equal(control.priorOrderStart.currentEntryAudit.schema,'manual-current-entry-audit/v1');
+  assert.equal(checked.workflow.state,'paused');assert.equal(checked.workflow.recoveryPending,true);
+  assert.equal(checked.workflow.manualEntryCheckId,undefined);
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'paused');
+  Object.assign(f.provider,{forecastRefreshPending:false,lastForecast:{...forecast,inputAsOf:iso(targetStart)},contextStatus:{status:'ready'},estimateValidity:{forecastCurrent:true}});
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'paused');
+  f.provider.lastForecast=forecast;
+  const done=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(done.state,'running',JSON.stringify(done));assert.equal(done.purpose,undefined);
+  assert.equal(done.deadline,start.deadline);assert.equal(done.remainingCycles,3);assert.deepEqual(done.limits,start.limits);
+  assert.equal(done.automatic.state,'disarmed');assert.equal(done.manualEntryCheckId,undefined);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior.ledger.attempts);
+  assert.equal(f.clicks(),0);assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+  assert.ok(await f.prepare({side,expectedScore:9}));assert.equal(f.clicks(),0);
+});
+
+test('DEC25 explicit Manual rejects unsolicited messages, busy, stale and incomplete proofs without automatic retries',async()=>{
+  for(const [fault,expected] of [['coverage','coverage_unverified'],['funds','spending_limit_reached'],['busy','provider_busy'],
+    ['round','current_market_unverified'],['generation','private_identity_unverified'],['replay','private_identity_unverified'],
+    ['refusal','promotion_scope_history'],['ticket','ticket_unverified'],['stale','current_market_unverified']]){
+    const {f,message,start,controls}=await manualRecheck('NO',['funds','coverage'].includes(fault)?fault:'unverified');
+    await assert.rejects(f.call(message,{id:'fixture',url:'chrome-extension://fixture/settings.html'}),/unsupported/);
+    const prior=structuredClone(f.state.appOwnedEntryJournal);
+    f.broker.ticket={verified:true,stage:'ENTRY'};
+    if(fault==='busy')f.provider.requestInFlight=true;
+    if(fault==='generation')f.provider.safety.observerGeneration='new';
+    if(fault==='round')message.roundKey='stale';
+    if(fault==='replay')message.checkId='stale';
+    if(fault==='refusal')f.refusal=expected;
+    if(fault==='ticket')f.broker.entryObservedFor=f.broker.binding.contractFingerprint;
+    if(fault==='stale')f.advance(5000);
+    const result=await f.call(message,{id:'fixture',url:'chrome-extension://fixture/popup.html'});
+    assert.equal(result.reason,expected,fault);
+    assert.equal(result.workflow.purpose,'ratings_only');
+    assert.equal(result.workflow.deadline,start.deadline);
+    if(fault!=='replay')assert.notEqual(result.workflow.manualEntryCheckId,message.checkId,fault);
+    if(fault==='refusal'){
+      f.refusal=null;f.advance(2100);await f.call({type:'WORKFLOW_STATUS'});
+      assert.equal((await f.call({type:'WORKFLOW_STATUS'})).purpose,'ratings_only');
+    }
+    assert.equal(controls.length,fault==='refusal'?1:0,fault);
+    assert.deepEqual(f.state.appOwnedEntryJournal,prior);assert.equal(f.clicks(),0);
+  }
+});
+test('DEC25 explicit Manual fences changed evidence and Stop across a provider transition',async()=>{
+  for(const fault of ['ticket','ledger','side','document','Stop','expired','settings','collector','generation']){
+    const {f,message,controls}=await manualRecheck();
+    f.broker.ticket={verified:true,stage:'ENTRY'};
+    const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    f.onCheck=async()=>{
+      const during=await f.call({type:'WORKFLOW_STATUS'});
+      assert.equal(during.manualEntryCheckId,undefined);
+      if(fault==='ticket')f.broker.ticket={verified:false,reason:'current_market_not_verified'};
+      if(fault==='ledger')f.state.appOwnedEntryJournal.ledger.revision++;
+      if(fault==='document')f.broker.binding={...f.broker.binding,documentId:'new'};
+      if(fault==='side')f.broker.binding={...f.broker.binding,side:'NO'};
+      if(fault==='Stop')await f.call({type:'WORKFLOW_STOP'});
+      if(fault==='expired')f.advance(5000);
+      if(fault==='settings')f.changes({orderSizing:{newValue:{}}});
+      if(fault==='collector')f.changes({eventTabId:{newValue:5}});
+      if(fault==='generation')f.state.observation.acquisition.generation='replaced';
+    };
+    const result=await f.call(message).catch(error=>assert.fail(fault+' '+error.message));
+    assert.equal(result.reason,'private_identity_unverified',fault);
+    assert.notEqual(result.workflow.state,'running',fault);
+    assert.equal(controls.length,1,fault);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.runs.some(r=>r.closedAt===null),false,fault);
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
+    assert.equal(f.clicks(),0);
+  }
+});
+for(const fault of ['lost','invalid JSON','empty','false refusal','mixed success','Stop'])
+test('DEC25 explicit Manual stops on uncertain recheck delivery / '+fault,async()=>{
+  const {f,message,controls}=await manualRecheck(fault==='lost'?'YES':'NO');
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  const prior=structuredClone(f.state.appOwnedEntryJournal),send=f.context.fetch;
+  f.context.fetch=async(url,options)=>{
+    const response=await send(url,options);
+    if(!url.endsWith('/provider/control')||JSON.parse(options.body).action!=='recheck_manual_entry')return response;
+    assert.equal(f.provider.purpose,null);assert.equal(f.provider.safety.ready,true);
+    if(fault==='empty')return new Response('null');
+    if(fault==='invalid JSON')return new Response('{');
+    if(fault==='false refusal')return new Response(JSON.stringify({...f.provider,purpose:'ratings_only',promotionRefusal:'promotion_busy'}));
+    if(fault==='mixed success')return new Response(JSON.stringify({...f.provider,promotionRefusal:'promotion_busy'}));
+    if(fault==='Stop')await f.call({type:'WORKFLOW_STOP'});
+    throw Error('synthetic reply lost after provider change');
+  };
+  const result=await f.call(message);
+  assert.equal(f.provider.running,false,'Stop must complete before the worker replies, without polling');
+  assert.equal(result.workflow.manualEntryCheckId,undefined);
+  assert.equal(result.workflow.stopPending,false);
+  assert.equal(result.workflow.diagnostic.providerStop,'off');
+  if(fault==='Stop')assert.equal(result.workflow.reason,'user_stopped');
+  assert.equal((await f.call(message)).reason,'private_identity_unverified');
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='stop').length,1);
+  assert.equal(controls.length,1);assert.deepEqual(f.state.appOwnedEntryJournal,prior);assert.equal(f.clicks(),0);
+});
+
+test('DEC25 explicit Manual drains a prior status poll and never repeats a held proof',async()=>{
+  const {f,message,controls}=await manualRecheck();
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  const send=f.context.fetch;
+  let startRead,finishRead;
+  const began=new Promise(resolve=>{startRead=resolve;});
+  const release=new Promise(resolve=>{finishRead=resolve;});
+  f.context.fetch=async(url,options)=>{
+    const reply=await send(url,options);
+    if(url.endsWith('/provider/status')){startRead();await release;}
+    return reply;
+  };
+  const poll=f.call({type:'WORKFLOW_STATUS'});
+  await began;
+  const check=f.call(message);
+  await new Promise(setImmediate);
+  assert.equal(controls.length,0);
+  finishRead();
+  assert.equal((await poll).manualEntryCheckId,undefined);
+  assert.equal((await check).reason,null);
+  assert.equal(controls.length,1);
+  assert.equal((await f.call(message)).reason,'private_identity_unverified');
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).state,'paused');
+  assert.equal(controls.length,1);
+});
+
+test('DEC25 explicit Manual remains locked after deadline and cannot arm Auto',async()=>{
+  const {f,message,controls}=await manualRecheck();
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  f.advance(3*900000);
+  const result=await f.call(message);
+  assert.equal(result.reason,'private_identity_unverified');assert.equal(result.workflow.manualEntryCheckId,undefined);
+  assert.equal(controls.length,0);
+});
+
 test('DEC25 Manual worker and companion agree on the same expired incident without changing past orders',async()=>{
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
   for(const [side,cycles] of [['YES',1],['NO',8]]){
