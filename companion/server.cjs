@@ -18,7 +18,7 @@ const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
 const {attachObserver} = require('./observer-transport.cjs');
 const {createSafetySupervisor}=require('./safety-supervisor.cjs');
 const {createIncidentStore}=require('./incident-store.cjs');
-const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.cjs');
+const {createRepairDispatcher,createRepairControl,createLogWatch}=require('./repair-dispatcher.cjs');
 const {createPublicBtcReader}=require('./public-btc.cjs');
 const {createPublicBookReader}=require('./public-book.cjs');
 const {createShadowLedger}=require('./shadow-ledger.cjs');
@@ -154,6 +154,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const safety=createSafetySupervisor({now,store:incidentStore,buildVersion:BUILD_VERSION});
   const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
+  const logWatch=createLogWatch({folder:repairControlStore?.folder,now});
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   // Last completed reader calls only. A snapshot must not initiate a refresh
@@ -365,12 +366,12 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           stale:!Number.isFinite(snapshotAt)||[value.capturedAt,value.receivedAt].some(at=>snapshotAt<at||snapshotAt-at>=5000)}))},
         capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
         observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:runtime.state,providerRunning:runtime.running,
-        safety:safetyStatus(),repair:repair.status()});
+        safety:safetyStatus(),repair:repair.status(),logWatch:logWatch.status()});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry','/safety'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
       if (req.url === '/entry') {provider.runtimeState();return reply(200,entryForRound(latest?.roundKey));}
-      if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status()});
+      if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status(),logWatch:logWatch.status()});
       if(req.url==='/context'){
         try{return reply(200,context(provider.status().settings));}
         catch(error){return reply(503,{status:'unavailable',reason:error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable'});}
@@ -576,10 +577,13 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     runningCosts.heartbeat(now());provider.reconcileContext();advanceShadow();
     void shadow.resolvePending().catch(()=>{shadowError=true;});
     void repair.drain().catch(()=>{});
+    void logWatch.tick({stopped:collectorStopped,phase:collectorPhase,logStatus,connection:observerTransport.status(),
+      safety:safety.status(),snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now())}).catch(()=>{});
   },healthIntervalMs);healthTimer.unref?.();});
   // An upgraded Observer socket can delay the close event beyond local storage cleanup.
   const closeServer=server.close.bind(server);
   server.close=(...args)=>{
+    logWatch.close();
     cycles.close();
     return closeServer(...args);
   };
