@@ -232,6 +232,7 @@ async function harness(options = {}) {
       if (options.offlineSnapshot) throw Error('offline');
       return new Response(JSON.stringify({
       roundKey:state.observation?.roundKey,logDestination:'/original/Prediction-mark-AI/runtime/records.jsonl', logStatus:'recording',
+      observerConnection:options.observerConnection,
       capabilities:options.legacyCompanion?{}:{observerStopStopsJev:true},
       }));
     }
@@ -1208,6 +1209,30 @@ test('waiting for a fresh matching pair is diagnostic and clears without another
   assert.equal(f.elements.get('observationStatus').textContent,'Started');
   assert.match(f.elements.get('observationDataStatus').textContent,/Sources fresh/);
   assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);
+});
+
+test('Observer keeps its latest background check visible during a missing market quote without renewing prices',async()=>{
+  const {now,state:{spot}}=estimateFixture();
+  const at=new Date(now).toISOString();
+  const receipt={at,cycleId:3172,diagnostics:{pairStatus:'incomplete',spotResult:'captured',eventResult:'incomplete'}};
+  const connection={connected:true,lastReceipt:receipt};
+  const f=await harness({panel:true,now,observerConnection:connection,state:{enabled:true,spot}});
+  const update=(reason,age=0)=>f.setStorage({collectorDiagnostics:{phase:'title_guard',titleCheck:'book_unverified',
+    at:new Date(now-age).toISOString(),publicFeedReason:reason}});
+  const line=()=>f.elements.get('observationDataStatus').textContent;
+  await update('quote_missing');
+  assert.match(line(),/Check 3172 .*BTC received.*missing a bid or ask/i);
+  for(const id of ['yesAsk','noAsk'])assert.equal(f.elements.get(id).textContent,'—');
+  await update('reader_unavailable');
+  assert.match(line(),/waiting for the market feed/i);
+  for(const [reason,age] of [['quote_missing',5000],['quote_missing',-1],['unknown',0]]){
+    await update(reason,age);
+    assert.equal(line(),'Finding current market');
+  }
+  await update('quote_missing');
+  await f.setStorage({enabled:false});
+  assert.equal(line(),'');
+  assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_START'||m.event==='PREPARE'||m.event==='COMMIT'),false);
 });
 
 test('market title diagnostics explain missing event quotes without changing controls or repeating stale failures',async()=>{

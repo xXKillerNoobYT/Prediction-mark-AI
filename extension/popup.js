@@ -1157,6 +1157,18 @@ if (globalThis.chrome?.storage) {
     if(byId('ownPoolSaveStatus'))byId('ownPoolSaveStatus').hidden=!feedback;
   }
   const marketDate=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',year:'numeric'});
+  function backgroundQuoteWait(now) {
+    const connection=companion?.observerConnection,receipt=connection?.lastReceipt;
+    const check=state.collectorDiagnostics||companion?.collectorDiagnostics;
+    const recent=at=>now-Date.parse(at)>=0&&now-Date.parse(at)<5000;
+    if(!connection?.connected||!Number.isSafeInteger(receipt?.cycleId)||receipt.cycleId<1
+      ||!recent(receipt.at)||receipt.diagnostics?.pairStatus!=='incomplete'
+      ||receipt.diagnostics.spotResult!=='captured'||receipt.diagnostics.eventResult!=='incomplete'
+      ||check?.phase!=='title_guard'||check.titleCheck!=='book_unverified'||!recent(check.at))return '';
+    const issue=check.publicFeedReason==='quote_missing'?'Market is missing a bid or ask.'
+      :check.publicFeedReason==='reader_unavailable'?'Waiting for the market feed.':'';
+    return issue?'Check '+receipt.cycleId+' · BTC received. '+issue:'';
+  }
   function marketCheckLabel(check){
     switch(check){
       case 'heading_missing':return 'Waiting for the BTC market heading.';
@@ -1301,7 +1313,8 @@ if (globalThis.chrome?.storage) {
       : 'Observations can collect history while Jev is stopped.');
     setText('observationStatus',state.enabled===true?'Started':'Stopped');
     if(state.enabled===true&&quoteDisplayBound&&status.liveUsable)observationError='';
-    setText('observationDataStatus',observationError||(state.enabled===true
+    const quoteWait=state.enabled===true&&(findingMarket||!status.liveUsable)?backgroundQuoteWait(renderAt):'';
+    setText('observationDataStatus',observationError||quoteWait||(state.enabled===true
       ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s`
       : ''));
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
