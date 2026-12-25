@@ -1142,3 +1142,59 @@ test('countdown zero cancels only a positively unreserved native request and nev
   assert.equal(f.engine.status().progress.spentCents,0);assert.equal(f.engine.status().lastSubmissionStage,'not_clicked');
   assert.equal(dispatched,0);assert.equal(f.issues.length,0);assert.equal(f.completed(),1);
 });
+
+function verifiedLossFixture(exposureCents=0){
+  const f=engineFixture({executionPolicy:'managed',requireLossEvidence:true});
+  f.context.privateReply.executionBook={ledgerId:'ledger-run',revision:3,activeRun:{mode:'auto',runId:'auto-run',closedAt:null}};
+  f.context.lossBudget={runId:'auto-run',ledgerId:'ledger-run',revision:3,exposureCents,checkedAt:BASE};
+  return f;
+}
+test('LOSS verified run exposure completes at the cap, including the default spend amount',async()=>{
+  for(const configured of [undefined,75]){
+    const f=verifiedLossFixture(configured??LIMITS.maxSpendCents);
+    const settings=configured===undefined?LIMITS:{...LIMITS,maxLossCents:configured};
+    const started=await f.engine.arm(settings);
+    assert.equal(started.state,'armed');
+    assert.equal(started.limits.maxLossCents,configured??LIMITS.maxSpendCents);
+    const complete=await f.engine.tick();
+    assert.equal(complete.state,'completed');
+    assert.equal(complete.reason,'loss_limit_reached');
+    await f.engine.tick();
+    assert.equal(f.prepares().length,0);
+    assert.equal(f.commits().length,0);
+    assert.equal(f.completed(),1);
+  }
+});
+test('LOSS projected and actual Review liability both stay within the same run limit',async()=>{
+  for(const [limit,fee,prepares,commits] of [[83,4,0,0],[84,4,1,1],[84,5,1,0],[85,5,1,1]]){
+    const f=verifiedLossFixture();
+    f.fees(fee);
+    assert.equal((await f.engine.arm({...LIMITS,maxLossCents:limit})).state,'armed');
+    const result=await f.engine.tick();
+    assert.equal(f.prepares().length,prepares);
+    assert.equal(f.commits().length,commits);
+    if(!commits)assert.equal(result.reason,'loss_limit_reached');
+  }
+});
+test('LOSS rejects stale or foreign accounting and never retries a blocked COMMIT',async()=>{
+  for(const scenario of ['foreign','stale','commit refusal','Stop']){
+    const f=verifiedLossFixture();
+    assert.equal((await f.engine.arm({...LIMITS,maxLossCents:90})).state,'armed');
+    if(scenario==='foreign')f.context.lossBudget.runId='other-run';
+    if(scenario==='stale'){
+      f.advance(5000);f.context.privateReply.snapshot.observedAt=new Date(BASE+5000).toISOString();
+    }
+    if(scenario==='commit refusal')f.commit(()=>({order:{kind:'PAUSED',reason:'loss_limit_reached',noClickConfirmed:true}}));
+    if(scenario==='Stop')f.prepare(()=>f.engine.disarm('user_stopped'));
+    const result=await f.engine.tick();
+    assert.equal(f.commits().length,scenario==='commit refusal'?1:0);
+    if(scenario==='commit refusal'){
+      assert.equal(result.reason,'loss_limit_reached');
+      assert.equal(result.progress.reservedCents,0);
+      assert.equal(result.progress.spentCents,2);
+      await f.engine.tick();
+      assert.equal(f.commits().length,1);
+    }
+    if(scenario==='Stop')assert.equal(result.state,'disarmed');
+  }
+});

@@ -221,6 +221,35 @@
       const realizedCycles=[...cycles.values()].filter(Boolean).sort((a,b)=>Date.parse(b.start)-Date.parse(a.start));
       return {realizedCycles,appHistory:{wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null}};
     }
+    function currentAutoLoss(value,runId){
+      const {ledger,contexts}=value;
+      if(!ledger.runs.some(run=>run.runId===runId&&run.mode==='auto'&&run.closedAt===null))return null;
+      const costs=costIndex(ledger),byAttempt=new Map(contexts.map(context=>[context.attempt.attemptId,context]));
+      let results;
+      try{
+        const rows=settlements();
+        if(Array.isArray(rows))results=settlementIndex(rows,now());
+      }catch{results=null;}
+      let exposureCents=0;
+      for(const attempt of ledger.attempts){
+        if(attempt.runId!==runId||attempt.state==='NO_CLICK')continue;
+        const context=byAttempt.get(attempt.attemptId),cost=costs?.get(attempt.attemptId),result=results?.get(attempt.roundKey);
+        if(verifiedCost(attempt,context.receipt,cost)&&matchesSettlement(attempt,context.marketWindow,result)
+          &&(attempt.side===result.winner)===(cost.netPayoutCents>0)){
+          exposureCents+=cost.debitCents-cost.netPayoutCents;
+        }else{
+          const atRisk=uncertain.has(attempt.state)||pending.has(attempt.state);
+          const quantity=atRisk?attempt.quantity:attempt.filledQuantity;
+          const fees=attempt.confirmedFeeCents??attempt.feesCents;
+          exposureCents+=quantity*attempt.limitCents+(atRisk?Math.max(fees,attempt.feesCents):fees);
+        }
+        if(!Number.isSafeInteger(exposureCents))return null;
+      }
+      return {runId,ledgerId:ledger.ledgerId,revision:ledger.revision,exposureCents,checkedAt:now()};
+    }
+    function readAutoLoss(runId){
+      return enqueue(async()=>{try{return currentAutoLoss(await load(),runId);}catch{return null;}});
+    }
     // A filled row without an order reference can corroborate ticket terms, but
     // cannot mint a receipt. Keep it outside both the journal and spending math.
     function historyIndex(value){
@@ -458,6 +487,13 @@
         collectorCommandId:context.binding.collectorCommandId,sourceUrl:context.binding.sourceUrl,action:'BUY',side:review.side,quantity:review.quantity,
         limitCents:review.limitCents,feesCents:review.feesCents,reservedCents:context.reservedCents??review.quantity*review.limitCents+review.feesCents};
       const mode=s.runs.find(r=>r.runId===context.runId)?.mode;
+      if(context.maxLossCents!==undefined){
+        const loss=currentAutoLoss(previous,context.runId);
+        if(mode!=='auto'||!integer(context.maxLossCents)||context.maxLossCents===0||!loss)fail('loss_budget_unverified');
+        const reviewedLoss=loss.exposureCents+event.quantity*event.limitCents+event.feesCents;
+        if(!Number.isSafeInteger(reviewedLoss))fail('loss_budget_unverified');
+        if(loss.exposureCents>=context.maxLossCents||reviewedLoss>context.maxLossCents)fail('loss_limit_reached');
+      }
       const facts=context.entryMarket;
       const evidence=scope(previous,facts,facts?.mode===mode?mode:null),admission=core.entryAdmission(s,event,evidence);
       if(admission.allowed!==true)fail(admission.reason||'owned_entry_blocked');
@@ -479,10 +515,26 @@
       const committed=await persist(saved,dispatched);if(!current(token,context))fail('execution_revoked');checkReview(review,context);
       const permit=freeze({scope:SCOPE,ledgerId:s.ledgerId,revision:committed.ledger.revision,attemptId:event.attemptId,reviewId:review.id,
         submitRequestId:context.submitRequestId,binding:copy(context.binding),expiresAt:context.expiresAt});
-      permits.set(permit,{token,context,mode,fingerprint:review.fingerprint,used:false,outcomes:admission.priorMarketSubmissionHeld||admission.historicalAccounting?initialOutcomes:null});decoders.set(event.attemptId,decoder);return permit;
+      permits.set(permit,{token,context,mode,fingerprint:review.fingerprint,used:false,
+        outcomes:context.maxLossCents!==undefined||admission.priorMarketSubmissionHeld||admission.historicalAccounting?initialOutcomes:null});
+      decoders.set(event.attemptId,decoder);return permit;
     });}
+    function confirmAutoLossPermit(permit){
+      return enqueue(async()=>{
+        const grant=permits.get(permit);
+        if(!grant||grant.used||grant.context.maxLossCents===undefined||!current(grant.token,grant.context))return false;
+        try{
+          const loss=currentAutoLoss(await load(),grant.context.runId);
+          if(!current(grant.token,grant.context)||loss?.ledgerId!==permit.ledgerId||loss.revision!==permit.revision
+            ||loss.exposureCents>grant.context.maxLossCents)return false;
+          grant.lossChecked=true;
+          return true;
+        }catch{return false;}
+      });
+    }
     function claimPermit(permit){const grant=permits.get(permit);if(!grant||grant.used)return null;permits.delete(permit);
-      if(!current(grant.token,grant.context)||held||grant.outcomes!==null&&grant.outcomes!==outcomeGeneration)return null;
+      if(!current(grant.token,grant.context)||held||grant.context.maxLossCents!==undefined&&grant.lossChecked!==true
+        ||grant.outcomes!==null&&grant.outcomes!==outcomeGeneration)return null;
       tracked=grant.mode==='auto'?{ledgerId:permit.ledgerId,attemptId:permit.attemptId,runId:grant.context.runId,
         requestId:permit.submitRequestId,roundKey:permit.binding.roundKey,reviewId:permit.reviewId,fingerprint:grant.fingerprint,stage:null}:null;
       grant.used=true;permits.set(permit,grant);return permit;}
@@ -632,7 +684,7 @@
     }
     const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
-    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,receiptStage,reserveForCommit,claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
+    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,readAutoLoss,receiptStage,reserveForCommit,confirmAutoLossPermit,claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
   }
   // History is account-wide. These facts never enter the execution journal or an ownership proof.
   const activitySchema='predict-activity/v1',activityRange=14*86400000;

@@ -1078,7 +1078,10 @@ async function automaticContext(statusOnly=false){
     const priorTicket=nativeBinding&&nativeBinding.roundKey!==o?.roundKey;
     const successorProof=priorTicket&&provider.running===true&&provider.safety?.ready===true&&latest.safetyState==='healthy'
       &&entryMarketProof(latest);
-    const value={ready:!reason,reason,collectorLag,autoForm:autoFormEvidence(latest,provider,privateReply,snapshot,reason,at),
+    const lossRun=privateReply?.executionBook?.activeRun;
+    const lossBudget=lossRun?.mode==='auto'?await ownExecution?.readAutoLoss(lossRun.runId):null;
+    if(Date.now()<started||Date.now()-started>=3000)reason='context_read_stale';
+    const value={ready:!reason,reason,collectorLag,lossBudget,autoForm:autoFormEvidence(latest,provider,privateReply,snapshot,reason,at),
       verifiedSuccessorTicketWait:!!successorProof&&successorProof.binding.roundKey===o.roundKey,
       boundaryGrace:provider.running===true&&provider.safety?.state==='syncing'
         &&provider.safety.boundaryGrace===true&&!provider.safety.incidentId,recoveryDeadline:provider.safety?.recoveryDeadline,
@@ -1094,10 +1097,15 @@ async function automaticContext(statusOnly=false){
     automaticRead=value;automaticReadAt=at;return value;
   }catch{return automaticUnavailable('automatic_context_unavailable');}
 }
-const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date.now,executionPolicy:'buy_hold',
+const autoSession=globalThis.AutoSession?.create({read:automaticContext,now:Date.now,executionPolicy:'buy_hold',requireLossEvidence:true,
   receiptStage:(id,fingerprint,key)=>ownExecution?.receiptStage?.(id,fingerprint,key),
   request:(event,proposal,extra,registerCommitAbort)=>automaticRequest(event,proposal,extra,undefined,undefined,registerCommitAbort),
   onComplete:async()=>{
+    if(autoSession?.status().reason==='loss_limit_reached'){
+      const run=workflow?.status();
+      if(run?.state==='running'&&run.mode==='auto'&&!run.stopPending)await workflow.stop('completed','loss_limit_reached');
+      return;
+    }
     if(autoSession?.status().reason==='spending_limit_reached'&&workflow?.status().state!=='stopped'){
       if(workflow.status().state!=='completed')await workflow.stop('completed','spending_limit_reached');
       return;
@@ -2784,10 +2792,20 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
           const entryMarket=scopedEntry?await currentRunEntryMarket(publicState.observation):null;
           checkManualRouting();
           if(scopedEntry&&(!entryMarket||executionBook.activeRun.runId!==entryEvidenceRun?.runId))throw Error('own_entry_unverified');
+          const auto=executionBook.activeRun.mode==='auto';
+          const lossLimit=()=>autoSession?.status().limits?.maxLossCents??autoSession?.status().limits?.maxSpendCents;
+          const maxLossCents=auto?lossLimit():undefined;
+          const autoCommitCurrent=()=>!auto||!manualUi&&workflow?.status().mode==='auto'
+            &&autoSession?.status().state==='submitting'&&entryEvidenceRun?.runId===executionBook.activeRun?.runId
+            &&Number.isSafeInteger(maxLossCents)&&maxLossCents>0&&lossLimit()===maxLossCents;
+          if(!autoCommitCurrent()){
+            workflow?.releaseReview(message.reviewId);
+            return {order:{kind:'PAUSED',reason:'loss_budget_unverified',noClickConfirmed:true}};
+          }
           const stillBound=()=>!record.terminal&&epoch===ownEpoch&&(tabNavigationVersions.get(state.eventTabId)||0)===nav&&Date.now()>=issuedAt
             &&entryCurrent(record.entryAuthority,publicState.observation.roundKey)&&workflow?.status().state==='running'
             &&workflow.status().stopPending===false&&workflow.status().recoveryPending===false&&!record.roleInvalidated;
-          const isCurrent=()=>Date.now()<record.expiresAt&&stillBound();
+          const isCurrent=()=>Date.now()<record.expiresAt&&stillBound()&&(record.dispatched||autoCommitCurrent());
           if(manualUi&&executionBook.activeRun.mode==='manual'){
             record.observeUntil=Math.min(issuedAt+60000,Date.parse(publicState.observation.window.end));
             record.observationCurrent=()=>Date.now()<record.observeUntil&&lastTicketMutation===record.commandId
@@ -2797,16 +2815,24 @@ function requestPrivate(message,manualUi=false,onPauseFailure,onPauseDispatch,re
           if(manualUi)record.receiptDiagnosticCurrent=()=>isCurrent()&&workflow.status().mode==='manual';
           const binding={...review.binding,generation:record.commandId};
           record.ownPool=executionBook.profileScope;record.ownReview=review;
-          record.ownPermit=await ownExecution.reserveForCommit(review,{runId:executionBook.activeRun.runId,attemptId:'attempt-'+crypto.randomUUID(),
-            adapterId:'native-ticket-v1',submitRequestId:'submit-'+crypto.randomUUID(),quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing),binding,
-            marketWindow:publicState.observation.window,expiresAt:record.expiresAt,isCurrent,
-            observeUntil:record.observeUntil,observationCurrent:record.observationCurrent,...(entryMarket?{entryMarket}:{})});
+          try{
+            record.ownPermit=await ownExecution.reserveForCommit(review,{runId:executionBook.activeRun.runId,attemptId:'attempt-'+crypto.randomUUID(),
+              adapterId:'native-ticket-v1',submitRequestId:'submit-'+crypto.randomUUID(),quantitySettingsFingerprint:OrderSizing.fingerprint(state.orderSizing),binding,
+              marketWindow:publicState.observation.window,expiresAt:record.expiresAt,isCurrent,
+              observeUntil:record.observeUntil,observationCurrent:record.observationCurrent,
+              ...(auto?{maxLossCents}:{}),...(entryMarket?{entryMarket}:{})});
+          }catch(error){
+            if(!['loss_limit_reached','loss_budget_unverified'].includes(error.message))throw error;
+            workflow?.releaseReview(message.reviewId);
+            return {order:{kind:'PAUSED',reason:error.message,noClickConfirmed:true}};
+          }
           checkManualRouting();
           const latest=await chrome.storage.local.get(['eventTabId','collectorCommandId','observation','enabled','jevRunning','safetyState']);
           if(!isCurrent()||latest.eventTabId!==state.eventTabId||latest.collectorCommandId!==state.collectorCommandId||latest.enabled!==true||latest.jevRunning!==true
             ||latest.safetyState!=='healthy'||PublicRecords.contractFingerprint(latest.observation)!==review.binding.contractFingerprint)throw Error('own_execution_revoked');
           executionBook=await ownBook(latest.observation);
           const dispatchMarket=entryMarket?await currentRunEntryMarket(latest.observation):null;
+          if(auto&&!await ownExecution.confirmAutoLossPermit(record.ownPermit))throw Error('own_execution_revoked');
           checkManualRouting();
           if(entryMarket&&(!dispatchMarket||!samePublicContract(dispatchMarket.identity,entryMarket.identity)
             ||dispatchMarket.observation.acquisition.generation!==entryMarket.observation.acquisition.generation

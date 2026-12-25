@@ -19,7 +19,7 @@
   const LIVE=['PENDING','PARTIALLY_FILLED'],TERMINAL=['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'];
   const filledOf=(order,quantity)=>['FILLED','SETTLED'].includes(order?.kind)?quantity
     :Number.isSafeInteger(order?.result?.filledQuantity)&&order.result.filledQuantity>=0&&order.result.filledQuantity<=quantity?order.result.filledQuantity:null;
-  function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now,executionPolicy='buy_hold',receiptStage=()=>null}){
+  function create({read,request,reportIssue=()=>{},onComplete=()=>{},now=Date.now,executionPolicy='buy_hold',receiptStage=()=>null,requireLossEvidence=false}){
     const policy=['buy_hold','managed'].includes(executionPolicy)?executionPolicy:null;
     const privateView=c=>policy==='buy_hold'&&c?.privateReply?.executionBook
       ?P.appContext(c.privateReply,now())||{scope:'app-owned-entry',position:{state:'unknown'},orders:{state:'unknown'}}:c?.privateReply?.snapshot;
@@ -44,6 +44,20 @@
         entryRetries:0,closeRetries:0,entrySkips:0,closeSkips:0});
         if(cycles.size>32)cycles.delete(cycles.keys().next().value);}
       return cycles.get(key);
+    }
+    function lossEvidence(c,runId){
+      const proof=c?.lossBudget,book=c?.privateReply?.executionBook,at=now();
+      return proof&&typeof proof.runId==='string'&&proof.runId&&proof.runId===(runId??book?.activeRun?.runId)
+        &&proof.runId===book?.activeRun?.runId&&book.activeRun.mode==='auto'&&book.activeRun.closedAt===null
+        &&proof.ledgerId===book.ledgerId&&proof.revision===book.revision&&Number.isSafeInteger(proof.exposureCents)
+        &&Number.isSafeInteger(proof.checkedAt)&&at>=proof.checkedAt&&at-proof.checkedAt<5000?proof:null;
+    }
+    function lossBlock(c,additional=0){
+      if(limits.maxLossCents===undefined)return null;
+      const proof=lossEvidence(c,session.lossRunId);
+      const total=proof?.exposureCents+additional;
+      if(!proof||!Number.isSafeInteger(additional)||additional<0||!Number.isSafeInteger(total))return 'loss_budget_unverified';
+      return proof.exposureCents>=limits.maxLossCents||total>limits.maxLossCents?'loss_limit_reached':null;
     }
     function entryLimit(p){return progress.submittedOrders>=limits.maxOrders||progress.contracts+(p?.quantity||0)>limits.maxContracts
       ||progress.spentCents>=limits.maxSpendCents||p?.quantity>(limits.maxContractsPerCycle??Number.MAX_SAFE_INTEGER)
@@ -226,8 +240,11 @@
     async function arm(value,acceptsRound){
       if(ownedHold||recoveryPending||busy||state==='armed'||state==='submitting')return status();
       if(!policy){state='paused';reason='automatic_policy_invalid';return status();}
-      if(!validLimits(value)){reason='limits_required';return status();}
+      if(!validLimits(value)||value.maxLossCents!==undefined&&!positive(value.maxLossCents)){
+        reason='limits_required';return status();
+      }
       const requested=clone(value);
+      if(requireLossEvidence)requested.maxLossCents??=requested.maxSpendCents;
       const token=++generation;let c;expiredGeneration=null;
       try{c=await readContext(token);}catch{if(token===generation){state='paused';reason='context_unavailable';}return status();}
       if(token!==generation)return status();
@@ -235,9 +252,11 @@
       lastContext=c;
       const wait=settlementWaitAllowed(c),failure=problem(wait?{...c,ready:true}:c);if(failure){state='paused';reason=failure;return status();}
       if(requested.roundLimit>0&&c.elapsedRounds>requested.roundLimit){state='completed';reason='round_limit_reached';return status();}
+      const loss=requested.maxLossCents!==undefined?lossEvidence(c):null;
+      if(requested.maxLossCents!==undefined&&!loss){state='paused';reason='own_ledger_unavailable';return status();}
       limits=requested;lastSubmissionStage=null;consumed.clear();lastClock=now();pending=null;retryAt.entry=null;retryAt.close=null;
       const localDeadline=limits.roundLimit===0?Infinity:Date.parse(c.roundEnd)+(limits.roundLimit-c.elapsedRounds)*900000;
-      session={id:c.sessionId,formScope:c.autoForm?.scope,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
+      session={id:c.sessionId,lossRunId:loss?.runId,formScope:c.autoForm?.scope,sizing:c.sizingFingerprint,providerDeadline:c.sessionDeadline,providerRoundLimit:c.roundLimit,lastRoundEnd:Date.parse(c.roundEnd),
         roundKey:c.roundKey,roundEnd:c.roundEnd,instrumentId:c.instrumentId,binding:binding(privateView(c).binding),
         deadline:Math.min(localDeadline,c.sessionDeadline===null?Infinity:Date.parse(c.sessionDeadline))};
       progress={spentCents:0,reservedCents:0,contracts:0,submittedOrders:0,elapsedRounds:c.elapsedRounds};
@@ -267,6 +286,8 @@
       if(p.action!=='CLOSE'){
         if(entryContracts+p.quantity>(limits.maxContractsPerCycle??Number.MAX_SAFE_INTEGER)||entryLimit(p))return 'entry_limit_reached';
         if(entryExceedsBudget(p,c))return 'spending_limit_reached';
+        const loss=lossBlock(c,p.quantity*(p.limits?.recommendedCents+2));
+        if(loss)return loss;
       }
       if(['tabId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].some(key=>p[key]!==s.binding[key]))return 'private_identity_unverified';
       if(p.action==='CLOSE')return s.position.state==='held'&&s.position.side===p.side&&positive(s.position.availableCloseQuantity)
@@ -455,6 +476,7 @@
             &&item.brokerOrderId===pending.orderId&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.state)))pending=null;
           else if(book.state==='ready'&&pending.roundKey===c.roundKey&&['PENDING','PARTIALLY_FILLED'].includes(c.privateReply.order?.kind)){
             const failure=armedProblem(c,{pendingReceipt:true});if(failure&&!SKIPPABLE.has(failure))return stop('paused',failure);
+            if(!failure&&lossBlock(c)==='loss_limit_reached')return stop('completed','loss_limit_reached');
             reason=failure||'order_pending';return status();
           }
         }
@@ -469,6 +491,8 @@
         }
         if(recoveryPending){state='armed';recoveryPending=false;reason=null;}
         settlementWaiting=false;
+        const loss=lossBlock(c);
+        if(loss==='loss_limit_reached')return stop('completed',loss);
         if(budgetComplete(c))return stop('completed','spending_limit_reached');
         if(holding(privateView(c))){reason='holding_to_settlement';return status();}
         if(c.waitingForNextCycle===true){
@@ -486,7 +510,8 @@
           :proposals.some(value=>value.quoteStateVerified===false)?'quote_state_unverified'
           :(cycle(c.roundKey).entryAttempted||c.workflowCycle?.entryAttempted)&&privateView(c).position.state==='none'?'pending_next_cycle'
           :proposals.some(value=>A.publicEligible(value,limits,now())&&entryExceedsBudget(value,c))?'spending_limit_reached'
-          :proposals.some(value=>value.action!=='CLOSE'&&entryLimit(value))?'entry_limit_reached':'no_eligible_opportunity';return status();}
+          :decisions.find(item=>['loss_limit_reached','loss_budget_unverified'].includes(item.blocker))?.blocker
+            ??(proposals.some(value=>value.action!=='CLOSE'&&entryLimit(value))?'entry_limit_reached':'no_eligible_opportunity');return status();}
         const frozen=clone(p),original=decision(p),prepared=await requestPrivate('PREPARE',frozen,{},token,c.roundKey);
         if(token!==generation)return status();
         if(countdownComplete())return finishCountdown();
@@ -528,6 +553,10 @@
           const required=(limits.minRating-5)*10;
           const excess=A.marginalValue({...reviewed,priceCents:r.limitCents+required});
           if(!Number.isFinite(excess)||excess<0)return skip('strength_below_entry_threshold',c,token,frozen);
+        }
+        if(!isClose){
+          const noHeadroom=lossBlock(fresh,gross+r.feesCents);
+          if(noHeadroom)return skip(noHeadroom,c,token,frozen);
         }
         if(!Number.isSafeInteger(reserved)||reserved<0)return stop('paused','review_total_unverified');
         if(progress.spentCents+reserved>limits.maxSpendCents){
@@ -579,7 +608,9 @@
           // The native submit was never clicked, so nothing traded: return the reservation and retry after a cooldown.
           lastSubmissionStage=result.order.noClickConfirmed===true?'not_clicked':null;
           release(record,0);if(countdownComplete()||expiredReply(token))return finishCountdown();
-          state='armed';return skip('submission_not_confirmed',c,token,frozen);
+          state='armed';
+          const failure=['loss_limit_reached','loss_budget_unverified'].includes(result.order.reason)?result.order.reason:'submission_not_confirmed';
+          return skip(failure,c,token,frozen);
         }
         lastSubmissionStage=kind==='FILLED'?'filled_receipt':'terminal_receipt';
         release(record,filledOf(result.order,record.quantity));

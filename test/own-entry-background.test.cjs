@@ -2226,6 +2226,26 @@ for(const fault of ['unverified ticket','insufficient funds','incomplete coverag
   });
 }
 
+test('LOSS worker enforces the reviewed Auto loss boundary through the actual reservation',async()=>{
+  for(const side of ['YES','NO'])for(const allowed of [true,false]){
+    const f=await manualBuyCycle(side,0,null,'auto',{ask:6,reviewFees:allowed?2:3});
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,maxLossCents:8,minRating:8}});
+    let current=started;
+    for(let i=0;i<10&&current.recoveryPending;i++){await f.capture();current=await f.call({type:'WORKFLOW_STATUS'});}
+    assert.equal(current.automatic.state,'armed',JSON.stringify(current));
+    const result=await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(f.clicks(),Number(allowed),JSON.stringify(result));
+    const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(attempts.length,Number(allowed));
+    if(allowed){
+      assert.equal(attempts[0].limitCents+attempts[0].feesCents,8);
+      const ended=await vm.runInContext('autoSession.tick()',f.context);
+      assert.equal(ended.reason,'loss_limit_reached');
+      assert.equal(f.clicks(),1);
+    }else assert.equal(result.reason,'loss_limit_reached');
+  }
+});
+
 async function coveredManualLedger(side,filled,mode='manual'){
   const old=fixture({marketAt:targetStart-840000});
   await old.ready();old.offer(side);
@@ -5186,4 +5206,100 @@ test('Auto Review diagnostic survives the final-cycle workflow disarm only until
   assert.equal((await f.call({type:'AUTO_STATUS'})).receiptDiagnostic,undefined);
   assert.equal(f.clicks(),1);
   assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'UNKNOWN');
+});
+test('REVIEW worker and real provider keep one finite ratings session after actual transport ACK timeout',async()=>{
+  const {EventEmitter}=require('node:events');
+  const {createProviderSession}=require('../companion/provider-session.cjs');
+  const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs');
+  const {createHistory}=require('../companion/market-context.cjs');
+  const f=await manualBuyCycle('YES',1,'unverified');
+  const now=()=>vm.runInContext('Date.now()',f.context);
+  let serverSocket,onCycle;
+  class SocketServer extends EventEmitter{constructor(){super();serverSocket=this;}close(){}}
+  const transportModule={module:{exports:{}},require:id=>id==='ws'?{WebSocketServer:SocketServer,WebSocket:{OPEN:1}}:require(id),
+    setInterval(fn){onCycle=fn;return {unref(){}};},clearInterval(){}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('../companion/observer-transport.cjs'),'utf8'),transportModule);
+  const server=new EventEmitter(),instance='12345678-1234-4234-8234-123456789012';
+  const transport=transportModule.module.exports.attachObserver(server,{origin:'chrome-extension://fixture',providerRunning:()=>false,now});
+  const connect=()=>{
+    const socket=new EventEmitter();socket.readyState=1;
+    socket.send=raw=>{socket.last=JSON.parse(raw);};
+    socket.terminate=()=>{socket.readyState=3;socket.emit('close');};
+    serverSocket.emit('connection',socket,instance);
+    return socket;
+  };
+  const first=connect(),firstGeneration=first.last.generation;
+  f.reconnect();
+  await f.capture(firstGeneration);
+  const history=createHistory();
+  const records=[];
+  let persisted=require('../companion/incident-store.cjs').emptyState();
+  const store={supported:true,load:()=>structuredClone(persisted),save:value=>{persisted=structuredClone(value);}};
+  const oldWindow=f.state.appOwnedEntryJournal.ledger.attempts[0];
+  const oldAt=Date.parse(f.state.observation.window.start)-60000;
+  let inspectionTime=oldAt;
+  const supervisor=createSafetySupervisor({now:()=>inspectionTime??now(),store});
+  const prior=fixture({marketAt:oldAt});
+  prior.state.observation.acquisition.generation=firstGeneration;
+  supervisor.observe({snapshot:P.snapshot(prior.state.observation,prior.state.spot,false,'recording',oldAt),
+    connection:transport.status(),collectorStopped:false,executionUncertain:true,executionIssueRound:oldWindow.roundKey});
+  inspectionTime=null;
+  const snapshot=()=>P.snapshot(f.state.observation,f.state.spot,false,'recording',now());
+  const safety=()=>supervisor.observe({snapshot:snapshot(),connection:transport.status(),collectorStopped:false,executionUncertain:true,
+    executionIssueRound:oldWindow.roundKey});
+  let requests=0;
+  const provider=createProviderSession({now,getSafety:safety,getObserverConnection:()=>transport.status(),getContext:settings=>
+    history.packet(f.state.observation,f.state.spot,now(),settings),appendForecast:r=>records.push(r),
+    requireLive:true,requestReady:p=>p.current.liveUsable&&transport.accepts(p.current.observation.acquisition),
+    ratingsPublishReady:p=>p.current.liveUsable&&transport.acceptsRecord(p.current.observation.acquisition),
+    fetchImpl:async()=>{requests++;return new Response('{}');}});
+  provider.configure({key:'synthetic-review-key',commandId:1});
+  const originalFetch=f.context.fetch;
+  const controls=[];
+  f.context.fetch=async(url,options)=>{
+    if(url.endsWith('/provider/status'))return Response.json(provider.status());
+    if(url.endsWith('/provider/settings'))return Response.json(provider.updateSettings(JSON.parse(options.body)));
+    if(url.endsWith('/provider/control')){
+      const body=JSON.parse(options.body);controls.push(body);
+      return Response.json(provider.control(body));
+    }
+    return originalFetch(url,options);
+  };
+  try{
+    const started=await f.call(targetRequest);
+    assert.equal(started.purpose,'ratings_only',JSON.stringify(started));
+    assert.equal(started.state,'running');
+    assert.equal(started.ratingsBinding.observerGeneration,firstGeneration);
+    f.advance(6000);
+    onCycle();
+    const disconnected=transport.status();
+    assert.equal(disconnected.lastDisconnectReason,'capture_ack_timeout');
+    assert.equal(disconnected.disconnectSequence,1);
+    assert.equal(disconnected.hardDisconnectSequence,0);
+    const waiting=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(waiting.state,'paused',JSON.stringify(waiting));
+    assert.equal(waiting.recoveryPending,true);
+    assert.equal(waiting.deadline,started.deadline);
+    assert.equal(provider.status().manualRatingsReconnectPending,true);
+    assert.equal((await provider.tick()).status,'waiting_for_current_data');
+    assert.equal(requests,0);
+    const second=connect();
+    assert.notEqual(second.last.generation,firstGeneration);
+    f.reconnect();
+    assert.equal(provider.status().manualRatingsReconnectPending,true);
+    f.moveTo(fixture({feed:'target',marketAt:now()}));
+    await f.capture(second.last.generation);
+    assert.equal(provider.status().manualRatingsReconnectFromGeneration,firstGeneration);
+    const recovered=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(recovered.state,'running',JSON.stringify(recovered));
+    assert.equal(recovered.deadline,started.deadline);
+    assert.equal(recovered.ratingsBinding.observerGeneration,second.last.generation);
+    assert.equal(recovered.automatic.state,'disarmed');
+    assert.equal(controls.filter(r=>r.action==='start').length,1);
+    assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+    assert.equal(f.clicks(),0);
+    const stopped=await f.call({type:'WORKFLOW_STOP'});
+    assert.equal(stopped.state,'stopped',JSON.stringify(stopped));
+    assert.equal(provider.status().running,false);
+  }finally{provider.stop();}
 });

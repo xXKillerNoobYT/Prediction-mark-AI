@@ -4,7 +4,7 @@
   const clone=value=>JSON.parse(JSON.stringify(value));
   const active=state=>state==='running'||state==='starting';
   const publicReasons=new Set(['not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete',
-    'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','source_or_safety_paused',
+    'pending_next_cycle','user_stopped','clock_changed','session_changed','spending_limit_reached','loss_limit_reached','source_or_safety_paused',
     'automatic_paused','jev_paused','jev_not_connected','countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast',
     'startup_data_unavailable','startup_forecast_unavailable','workflow_start_failed','automatic_not_ready','execution_uncertain',
     'jev_or_safety_paused','current_market_unverified','observation_session_changed','observer_tab_changed','observer_disconnected','settings_or_session_changed']);
@@ -870,7 +870,7 @@
         if(entryRecovery)return advanceRatingsEntry(provider,token);
         const auto=automatic.status();
         if(provider.safety?.incidentId&&provider.safety.dataRecoveryEligible!==true)return stop('paused','source_or_safety_paused');
-        if(mode==='auto'&&auto.state==='completed'&&auto.reason==='spending_limit_reached')return stop('completed','spending_limit_reached');
+        if(mode==='auto'&&auto.state==='completed'&&['spending_limit_reached','loss_limit_reached'].includes(auto.reason))return stop('completed',auto.reason);
         if(mode==='auto'&&!['armed','submitting'].includes(auto.state)&&!auto.recoveryPending)return stop('paused',auto.reason||'automatic_paused',null,null,auto.reason);
         if(acquisitionWaiting){state='paused';recoveryPending=true;reason='source_recovery_wait';automatic.pauseRecovery?.();return status();}
         if(mode==='auto'&&auto.recoveryPending){state='paused';recoveryPending=true;reason='source_recovery_wait';return status();}
@@ -907,7 +907,7 @@
     function check(proposal){
       if(ratingsOnly)return 'own_submission_unresolved';
       expire();if(!started)return null;
-      if(state!=='running')return state==='completed'?reason==='spending_limit_reached'?reason:'countdown_complete':'workflow_not_running';
+      if(state!=='running')return state==='completed'?['spending_limit_reached','loss_limit_reached'].includes(reason)?reason:'countdown_complete':'workflow_not_running';
       if(acquisitionWaiting)return 'source_recovery_wait';
       if(!proposal||!['BUY','BUY_MORE','CLOSE'].includes(proposal.action)||typeof proposal.roundKey!=='string'
         ||!Number.isSafeInteger(proposal.quantity)||proposal.quantity<1)return 'workflow_action_unverified';
