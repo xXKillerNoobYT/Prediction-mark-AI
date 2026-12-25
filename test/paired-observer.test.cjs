@@ -39,7 +39,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
@@ -67,10 +67,12 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automati
     alarms:{create(name,settings){alarms.push({name,settings});},onAlarm:{addListener(fn){this.fire=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
     chrome,Date:ClockDate,WebSocket:Socket,Acquisition,AbortSignal,setTimeout:deadlineTimer,clearTimeout,TextEncoder,
+    ...(startup?{CompanionStartup:startup(chrome,()=>time)}:{}),
     ...(automatic?{AutoSession:{create:()=>automatic}}:{}),
     crypto:require('node:crypto').webcrypto,
     PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
+      onFetch?.(url,options);
       if(url==='http://127.0.0.1:8765/entry'){
         assert.equal(options.method,undefined);
         return new Response(JSON.stringify({roundKey:state.observation?.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(time).toISOString()}));
@@ -80,7 +82,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automati
       const record=JSON.parse(options.body);writes.push(record);onWrite?.(record);
       return blockedLogs?new Promise(()=>{}):new Response('{}');},
   });
-  const socket=sockets[0];socket.readyState=1;socket.onopen();
+  const socket=sockets[0];if(!startup){socket.readyState=1;socket.onopen();}
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,bookRequests,
     research(message){return new Promise(resolve=>listener(message,{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
@@ -106,6 +108,139 @@ test('only the paired record transports the allowlisted displayed price outside 
     assert.equal('eventIndex' in f.state.observation,false);
   }
 });
+
+// Run the real startup incident policy. Only the native port, browser and clock are simulated.
+async function reconnectWorker(fault='ready'){
+  const Startup=require('../extension/companion-startup.js');
+  const session={observerInitialized:true},checks=[],timers=new Set(),actions=[];
+  const automatic={status:()=>({state:'disarmed'}),arm(){actions.push('arm');},tick(){actions.push('tick');}};
+  const f=worker({automatic,onFetch(url,options){
+    if(options?.method==='POST'&&!['/records','/public-book'].includes(new URL(url).pathname))actions.push(url);
+  },startup(chrome,clock){
+    chrome.storage.session={async get(key){return {[key]:session[key]};},async set(value){Object.assign(session,value);}};
+    chrome.runtime.connectNative=()=>{
+      let receive;
+      return {onMessage:{addListener(fn){receive=fn;}},onDisconnect:{addListener(){}},disconnect(){},postMessage(request){
+        const reply=value=>receive({v:1,requestId:request.requestId,...value});
+        const ready=()=>reply({state:'ready_preserved',code:'COMPANION_READY',sourceHash:'a'.repeat(64),
+          instanceId:'11111111-1111-4111-8111-111111111111'});
+        checks.push({request,ready});
+        if(checks.length!==2||fault==='ready')queueMicrotask(ready);
+        else if(fault!=='timeout')queueMicrotask(()=>reply({state:'blocked',code:fault}));
+      }};
+    };
+    const setTimer=(fn,ms)=>{const timer={fn,at:clock()+ms};timers.add(timer);return timer;};
+    return {...Startup,create:options=>Startup.create({...options,now:clock,setTimer,clearTimer:t=>timers.delete(t),
+      delay:ms=>new Promise(resolve=>setTimer(resolve,ms))})};
+  }});
+  await f.flush();
+  assert.equal(checks.length,1);assert.equal(f.sockets.length,1);
+  assert.ok(f.alarms.some(a=>a.name==='observer-reconnect'&&a.settings.periodInMinutes===0.5));
+  let elapsed=0;
+  async function advance(ms){
+    const end=elapsed+ms;
+    while(timers.size){
+      const timer=[...timers].sort((a,b)=>a.at-b.at)[0];
+      if(timer.at>now+end)break;
+      timers.delete(timer);elapsed=timer.at-now;f.setNow(timer.at);timer.fn();await f.flush();
+    }
+    elapsed=end;f.setNow(now+elapsed);
+  }
+  async function alarm(ms=30000){
+    await advance(ms);
+    f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});await f.flush();
+  }
+  function open(socket){socket.readyState=1;socket.onopen();}
+  async function collect(socket,generation,cycleId=1){
+    socket.onmessage?.({data:JSON.stringify({type:'collect',generation,cycleId,at:iso(elapsed),jevRunning:false})});
+    await f.flush();
+  }
+  async function pair(socket,generation){
+    open(socket);await collect(socket,generation);
+    const ack=socket.sent.at(-1);
+    assert.deepEqual([ack?.type,ack?.generation,ack?.cycleId,ack?.status,ack?.diagnostics.pairStatus],
+      ['cycle',generation,1,'received','paired']);
+    assert.equal(f.state.observation.acquisition.generation,generation);
+    assert.equal(f.state.collectorReadyCommandId,5);
+  }
+  function passive(){
+    assert.deepEqual(actions,[]);assert.deepEqual(f.reloads,[]);
+    assert.ok(f.requests.every(r=>r.message.type==='capturePair'));
+    assert.ok(f.writes.every(r=>r.type==='observation'));
+    assert.ok(checks.every(c=>c.request.op==='ENSURE_STATUS'));
+    assert.equal(new Set(checks.map(c=>c.request.requestId)).size,checks.length);
+  }
+  return {...f,checks,advance,alarm,collect,pair,passive,old:f.sockets[0]};
+}
+
+test('DEC25 reconnect: a recent accepted cycle preserves the connection and ordinary close refreshes immediately',async()=>{
+  const f=await reconnectWorker();
+  await f.pair(f.old,'before');
+  await f.advance(29000);await f.collect(f.old,'before',2);await f.alarm(1000);
+  assert.equal(f.sockets.length,1);assert.equal(f.checks.length,1);
+  f.old.close();await f.flush();assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
+  await f.pair(f.sockets[1],'after');f.passive();
+});
+
+test('DEC25 reconnect: enabled observer outlives a timed-out native refresh and rejects late replies',async()=>{
+  const f=await reconnectWorker('timeout');
+  await f.advance(135000);await f.pair(f.old,'before');
+  f.old.close();await f.flush();assert.equal(f.checks.length,2);
+  await f.advance(20000);assert.equal(f.state.companionStartup.code,'STARTUP_TIMEOUT');
+  f.checks[1].ready();await f.flush();assert.equal(f.sockets.length,1);
+  for(let i=0;i<6&&f.sockets.length===1;i++)await f.alarm(i?30000:10000);
+  assert.equal(f.checks.length,3,'a new native check must run within six alarm ticks');
+  assert.equal(f.sockets.length,2);assert.equal(f.state.companionStartup.code,'COMPANION_READY');
+  await f.pair(f.sockets[1],'after');
+  await f.collect(f.old,'before',2);f.old.onclose?.();await f.flush();
+  assert.equal(f.state.observation.acquisition.generation,'after');assert.equal(f.state.observerConnection.status,'connected');
+  assert.equal(f.requests.length,4);assert.equal(f.writes.length,2);assert.equal(f.checks.length,3);f.passive();
+});
+
+for(const failure of ['PORT_OWNER_UNVERIFIED','HOST_RESPONSE_UNVERIFIED','stopped','never paired']){
+  test('DEC25 reconnect: no automatic native retry when '+failure,async()=>{
+    const f=await reconnectWorker(failure.includes('_')?failure:'timeout');
+    await f.advance(135000);
+    if(failure!=='never paired')await f.pair(f.old,'before');
+    f.old.close();await f.flush();assert.equal(f.checks.length,2);
+    if(failure==='stopped'){f.state.enabled=false;f.state.collectorCommandId++;}
+    for(let i=0;i<6;i++)await f.alarm();
+    assert.equal(f.checks.length,2);assert.equal(f.sockets.length,1);
+    assert.equal(f.state.companionStartup.code,failure.includes('_')?failure:'STARTUP_TIMEOUT');f.passive();
+  });
+}
+
+test('DEC25 reconnect: a closing handle is retired and reverified before its delayed close event',async()=>{
+  const f=await reconnectWorker();
+  await f.pair(f.old,'before');
+  f.old.readyState=2;f.old.close=()=>{};
+  await f.alarm(1000);
+  assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
+  f.old.onclose();await f.flush();
+  await f.pair(f.sockets[1],'after');
+  assert.equal(f.checks.length,2);f.passive();
+});
+
+for(const state of ['OPEN','CONNECTING']){
+  test('DEC25 reconnect: silence in '+state+' is recovered even without a close event',async()=>{
+    const f=await reconnectWorker();
+    await f.advance(135000);await f.pair(f.old,'before');
+    let silent=f.old;
+    if(state==='CONNECTING'){
+      f.old.close();await f.flush();silent=f.sockets[1];assert.equal(silent.readyState,0);
+    }
+    const count=f.sockets.length;
+    silent.close=()=>{silent.readyState=2;};
+    await f.alarm(14000);assert.equal(f.sockets.length,count);
+    await f.advance(29000);
+    if(state==='OPEN')await f.collect(silent,'before',1); // Duplicate cannot renew liveness.
+    await f.alarm(1000);assert.equal(f.sockets.length,count+1);
+    await f.pair(f.sockets.at(-1),'after');
+    await f.collect(silent,'before',2);silent.onclose?.();await f.flush();
+    assert.equal(f.state.observation.acquisition.generation,'after');assert.equal(f.requests.length,4);
+    assert.equal(f.sockets.length,count+1);f.passive();
+  });
+}
 
 test('a reconnect reuses only the current worker RAM tag and pauses its existing Auto intent',async()=>{
   let state='armed',recoveryPending=false,pauses=0,disarms=0;

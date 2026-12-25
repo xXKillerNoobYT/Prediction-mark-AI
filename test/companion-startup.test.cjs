@@ -17,6 +17,99 @@ function fixture(respond,store={},onDelay=()=>{}){
 const reply=(m,overrides={})=>({v:1,requestId:m.requestId,state:'ready_started',code:'COMPANION_READY',instanceId:ID,sourceHash:SOURCE,...overrides});
 const flush=()=>new Promise(setImmediate);
 
+test('only a previously collecting Observer can retry a timed-out refresh across worker wakes',async()=>{
+  const f=fixture((m,p)=>{if(f.sent.length!==2)p.onMessage.emit(reply(m,{state:'ready_preserved'}));});
+  await f.client.ensure();
+  f.client.collected(7);
+  f.advance(135000);
+  const lost=f.client.ensure({refresh:true});await flush();
+  const old=f.sent[1],oldPort=f.ports.at(-1);
+  f.advance(20000);[...f.timers.values()][0].fn();
+  assert.equal((await lost).code,'STARTUP_TIMEOUT');
+  f.client.dispose();
+  const wake=f.make();
+  const pulse=command=>wake.ensure({observerCommand:command});
+  await pulse(7);
+  f.advance(10000);
+  await wake.ensure();await pulse(8);await pulse(null);
+  assert.equal(f.sent.length,2);
+  const [a,b]=await Promise.all([pulse(7),pulse(7)]);
+  assert.equal(a.state,'ready_preserved');assert.deepEqual(a,b);
+  assert.equal(f.sent.length,3);assert.notEqual(old.requestId,f.sent[2].requestId);
+  assert.equal(Date.parse(f.sent[2].expiresAt)-f.now(),20000);
+  oldPort.onMessage.emit(reply(old));assert.equal(f.ready.length,2);
+  assert.equal(f.sent.every(m=>m.op==='ENSURE_STATUS'),true);
+});
+
+test('DEC25 reconnect survives suspension before close and honors Stop at native dispatch',async()=>{
+  const f=fixture((m,p)=>p.onMessage.emit(f.sent.length===2?
+    {v:1,requestId:m.requestId,state:'blocked',code:'STARTUP_TIMEOUT'}:reply(m)));
+  await f.client.ensure();
+  const writes=f.writes.length;
+  f.client.collected(7);f.client.collected(7);await flush();
+  assert.equal(f.writes.length,writes+1);
+  f.client.dispose();
+  f.advance(90000);
+  const wake=f.make();
+  assert.equal((await wake.ensure()).code,'STARTUP_TIMEOUT');
+  const before=structuredClone(f.store[Startup.KEY]);
+  let enabled=true;
+  const session=f.chrome.storage.session,save=session.set;
+  session.set=async value=>{await save(value);enabled=false;};
+  f.advance(30000);
+  await wake.ensure({observerCommand:7,stillCurrent:()=>enabled});
+  assert.equal(f.sent.length,2);
+  assert.deepEqual(f.store[Startup.KEY],before);
+  assert.equal((await wake.ensure({observerCommand:8})).state,'blocked');
+  assert.equal(f.sent.length,2);
+});
+
+test('DEC25 reconnect cannot resume an interrupted automatic attempt without the same enabled command',async t=>{
+  for(const state of ['starting','blocked']){
+    const record={v:1,incidentId:ID,attempts:1,openedAt:T,deadlineAt:T+30000,state,
+      code:state==='starting'?'STARTUP_BUSY':'HOST_DISCONNECTED',readyAt:null,reconnect:{command:7,step:1}};
+    const f=fixture((m,p)=>p.onMessage.emit(reply(m)),{[Startup.KEY]:record});
+    t.after(()=>f.client.dispose());
+    await f.client.ensure();await f.client.ensure({observerCommand:8});
+    await f.client.ensure({observerCommand:7,stillCurrent:()=>false});
+    assert.equal(f.sent.length,0);assert.deepEqual(f.store[Startup.KEY],record);
+    assert.equal((await f.client.ensure({observerCommand:7})).state,'ready_started');
+    assert.equal(f.sent.length,1);
+  }
+});
+
+test('Observer reconnect backs off and never retries a cold timeout or a hard refusal',async()=>{
+  for(const problem of ['cold','PORT_OWNER_UNVERIFIED','SOURCE_MISMATCH','MAINTENANCE_HOLD','HOST_RESPONSE_UNVERIFIED','STARTUP_TIMEOUT']){
+    const f=fixture((m,p)=>{
+      if(f.sent.length===1&&problem!=='cold')p.onMessage.emit(reply(m));
+      else if(!['cold','STARTUP_TIMEOUT'].includes(problem))p.onMessage.emit({v:1,requestId:m.requestId,state:'blocked',code:problem});
+    });
+    if(problem!=='cold'){await f.client.ensure();f.client.collected(7);f.advance(35000);}
+    const fail=async task=>{
+      await flush();
+      if(f.timers.size){
+        const [id,timer]=f.timers.entries().next().value;
+        f.timers.delete(id);f.advance(timer.ms);timer.fn();
+      }
+      assert.equal((await task).state,'blocked');
+    };
+    await fail(f.client.ensure({refresh:true}));
+    const pulse=()=>fail(f.client.ensure({observerCommand:7}));
+    if(problem==='STARTUP_TIMEOUT'){
+      f.advance(10000);await pulse();assert.equal(f.sent.length,3);
+      f.advance(39999);await pulse();assert.equal(f.sent.length,3);
+      f.advance(1);await pulse();assert.equal(f.sent.length,4);
+      for(const delay of [120000,240000,300000,300000]){
+        const count=f.sent.length;
+        f.advance(delay-20001);await pulse();assert.equal(f.sent.length,count);
+        f.advance(1);await pulse();assert.equal(f.sent.length,count+1);
+      }
+    }else{
+      const count=f.sent.length;f.advance(600000);await pulse();assert.equal(f.sent.length,count,problem);
+    }
+  }
+});
+
 test('a cached port incident retains the verification time and a simultaneous deliberate retry checks once',async t=>{
   const f=fixture((m,p)=>p.onMessage.emit(f.sent.length===1?
     {v:1,requestId:m.requestId,state:'blocked',code:'PORT_OWNER_UNVERIFIED'}:reply(m)));
@@ -77,6 +170,29 @@ test('first native expiry rechecks readiness once inside the original incident',
   assert.equal(f.store[Startup.KEY].attempts,2);
   assert.equal(f.ready.length,1);
   assert.ok(!f.changes.some(value=>value.state==='blocked'));
+});
+
+test('DEC25 reconnect handles an exact deadline expiry before the timeout callback, never late success',async t=>{
+  for(const mode of ['deadline','late','wrong-id','extra','ready']){
+    const f=fixture((m,p)=>{
+      if(f.sent.length!==2)return p.onMessage.emit(reply(m));
+      f.advance(mode==='deadline'?20000:20001);
+      const response=mode==='ready'?reply(m):expired(m);
+      if(mode==='wrong-id')response.requestId=ID;
+      if(mode==='extra')response.instanceId=ID;
+      p.onMessage.emit(response);
+    });
+    t.after(()=>f.client.dispose());
+    await f.client.ensure();f.client.collected(7);f.advance(60000);
+    const recoverable=['deadline','late'].includes(mode);
+    const refusal=await f.client.ensure({refresh:true});
+    assert.equal(refusal.code,recoverable?'STARTUP_TIMEOUT':'HOST_RESPONSE_UNVERIFIED',mode);
+    assert.equal(f.ready.length,1);assert.equal(f.sent.length,2);
+    f.advance(30000);
+    await f.client.ensure({observerCommand:7});
+    assert.equal(f.sent.length,recoverable?3:2,mode);
+    assert.equal(f.ready.length,recoverable?2:1,mode);
+  }
 });
 
 test('a second native expiry stays blocked across worker wakes',async t=>{

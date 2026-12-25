@@ -1677,6 +1677,7 @@ function queueSettlementProof(context,state){
 }
 const observerInstanceId=globalThis.crypto?.randomUUID?.()||null;
 let observerSocket=null,connectionEpoch=0,pairedCollecting=false,pairOwner=null,connectionGeneration=null,lastSocketCycle=-1,observerRunCanRecover=false;
+let observerWatch=null;
 chrome.tabs.onActivated?.addListener(({tabId})=>{
   releaseHistoryTab(tabId);
   if(pairOwner&&tabId===pairOwner.spotTabId)pairOwner.spotActivated=true;
@@ -2134,6 +2135,7 @@ async function collectPairedTask(request,epoch){
   const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics','cyclePublicOnly']);
   if(!captureAlive(request.captureOwner))return {status:'superseded'};
   if(!state.enabled)return {status:'inactive'};
+  companionStartup?.collected?.(state.collectorCommandId);
   request.captureOwner.spotTabId=state.spotTabId;
   const diagnostics={at:new Date().toISOString(),generation:request.generation,cycleId:request.cycleId,event:{result:'missing'},spot:{result:'missing'},
     networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:0,spotAttempts:0};
@@ -2340,18 +2342,41 @@ async function collectPairedTask(request,epoch){
     if(captureAlive(request.captureOwner))void chrome.storage.local.set({acquisitionDiagnostics:diagnostics}).catch(()=>{});
   }
 }
+async function checkObserverConnection(){
+  // The companion issues collect requests every second even while Jev is idle.
+  // A browser can retain a dead OPEN or CONNECTING handle without firing close.
+  const watch=observerWatch;
+  if(watch&&(watch.socket.readyState>=2||Date.now()-watch.lastCollect>=15000)){
+    watch.retire();
+    try{watch.socket.close();}catch{}
+    return;
+  }
+  if(companionReady()){connectObserver();return;}
+  if(observerBoot&&!await observerBoot)return;
+  const version=collectorBindingVersion,epoch=connectionEpoch;
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorActivationPending']);
+  const stillCurrent=()=>version===collectorBindingVersion&&epoch===connectionEpoch&&!observerSocket;
+  if(!stillCurrent())return;
+  const observerCommand=state.enabled===true&&state.collectorActivationPending==null?state.collectorCommandId:null;
+  await ensureCompanion({observerCommand,stillCurrent});
+}
 function connectObserver(){
   if(!companionReady()){void ensureCompanion();return;}
-  if(typeof WebSocket==='undefined'||!observerInstanceId||observerSocket&&observerSocket.readyState<2)return;
+  if(typeof WebSocket==='undefined'||!observerInstanceId||observerSocket)return;
   const socket=new WebSocket('ws://127.0.0.1:8765/observer',['pmai-observer-v1','instance-'+observerInstanceId]);observerSocket=socket;
   const epoch=++connectionEpoch;connectionGeneration=null;lastSocketCycle=-1;
-  socket.onopen=()=>{void chrome.storage.local.set({observerConnection:{status:'connected',at:new Date().toISOString()}}).catch(()=>{});};
+  const watch=observerWatch={socket,lastCollect:Date.now(),retire:null};
+  socket.onopen=()=>{
+    if(epoch!==connectionEpoch)return;
+    void chrome.storage.local.set({observerConnection:{status:'connected',at:new Date().toISOString()}}).catch(()=>{});
+  };
   socket.onmessage=event=>{
     let message;try{message=JSON.parse(event.data);}catch{return;}
     if(epoch!==connectionEpoch||message.type!=='collect'||typeof message.generation!=='string'||message.generation.length>100
       ||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return;
     const age=Date.now()-Date.parse(message.at);
     if(!(age>=0&&age<5000)||connectionGeneration&&message.generation!==connectionGeneration||message.cycleId<=lastSocketCycle)return;
+    watch.lastCollect=Date.now();
     connectionGeneration=message.generation;lastSocketCycle=message.cycleId;
     observerRunCanRecover=message.safety?.observerInstanceId===observerInstanceId
       &&(message.jevRunning===true||message.safety?.dataRecoveryEligible===true);
@@ -2377,9 +2402,9 @@ function connectObserver(){
         &&(autoSession?.status().state==='armed'||autoSession?.status().recoveryPending))void autoSession.tick();
     });
   };
-  socket.onclose=()=>{
+  socket.onclose=watch.retire=()=>{
     if(epoch!==connectionEpoch)return;
-    connectionEpoch++;observerSocket=null;
+    connectionEpoch++;observerSocket=null;observerWatch=null;connectionGeneration=null;
     if(pairOwner)releaseCapture(pairOwner);
     if(['armed','submitting'].includes(autoSession?.status().state)||autoSession?.status().recoveryPending){
       if(observerRunCanRecover)autoSession.pauseRecovery();else autoSession.disarm('observer_disconnected');
@@ -2391,7 +2416,7 @@ function connectObserver(){
 }
 // Change the build label with each reviewed local package. A verified marker
 // must name this exact worker as its predecessor. An ordinary wake has no grant.
-const observerWorkerBuild='pmai-20261225-3';
+const observerWorkerBuild='pmai-20261225-4';
 let updateChecking=false;
 function cycleLabel(o,at){
   const start=Date.parse(o?.window?.start),end=Date.parse(o?.window?.end);
@@ -2472,7 +2497,7 @@ chrome.alarms?.onAlarm?.addListener(alarm=>{
   if(alarm.name==='predict-history-due'){void checkPredictHistory(true).catch(()=>{});return;}
   if(alarm.name!=='observer-reconnect')return;
   void checkCycleUpdate().catch(()=>{});
-  connectObserver();void workflow?.refresh();
+  void checkObserverConnection().catch(()=>{});void workflow?.refresh();
   if(!activityRead)void checkPredictHistory(true).then(maybeReadAccountHistory).catch(()=>{});
 });
 if(chrome.alarms?.create)Promise.resolve(chrome.alarms.create('observer-reconnect',{periodInMinutes:0.5})).catch(()=>{});
