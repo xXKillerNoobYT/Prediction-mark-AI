@@ -4543,7 +4543,7 @@ test('PMAI-12 Manual panel rejects a 60-cent NO ask even with a strong forecast 
   f.offer('NO',60);
   const {get,messages}=await manualPanel(f);
   assert.equal(get('noSelectBUY').disabled,true);
-  assert.match(get('noActionReason').textContent,/entry edge not positive/);
+  assert.match(get('noActionReason').textContent,/^Ask 60¢ exceeds the 45¢ maximum for a positive edge after fees\. 3\/10 entry EV/);
   assert.equal(messages.some(x=>x.message.event==='PREPARE'),false);
   assert.equal(f.clicks(),0);
 });
@@ -4591,7 +4591,9 @@ for(const [first,lostReply] of [['YES',false],['NO',false],['YES',true],['NO',tr
       const button=panel.get(side.toLowerCase()+'SelectBUY'),other=side==='YES'?'no':'yes';
       assert.equal(button.disabled,false);
       assert.equal(panel.get(other+'SelectBUY').disabled,true);
-      assert.match(panel.get(other+'ActionReason').textContent,/entry edge not positive/);
+      const maximum=other==='no'?10:5;
+      assert.ok(panel.get(other+'ActionReason').textContent.startsWith(
+        'Ask 60¢ exceeds the '+maximum+'¢ maximum for a positive edge after fees. 1/10 entry EV'));
       assert.equal(f.clicks(),index);
       const before=panel.messages.length;
       await Promise.all([button.click(),button.click()]);

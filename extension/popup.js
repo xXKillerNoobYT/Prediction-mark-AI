@@ -1411,7 +1411,7 @@ if (globalThis.chrome?.storage) {
     const recommendedTarget = entryProposal?.limits?.recommendedCents??estimate?.targets?.[recommendedSide]?.preferredCents;
     const reasonLabels={ask_above_maximum:'the observed ask exceeds the maximum limit',better_scenario_other_side:'the other observed side has better estimated scenario value',
       missing_quotes:'a fresh observed quote is missing',model_wait:'Jev recommends waiting',no_positive_maximum:'no positive limit remains after the fee and margin scenario',
-      incomplete:'current inputs are incomplete',strength_watch:'watch strength 6/10; entry requires at least 7/10',strength_below_watch:'strength is below the watch threshold',
+      incomplete:'current inputs are incomplete',strength_watch:'Jev watch signal at advisory strength 6/10. See Buy cards for eligibility.',strength_below_watch:'strength is below the watch threshold',
       entry_already:'an entry is already reported for this round',entry_hold:'research entries are paused',entry_unknown:'the entry state is unknown',image_research:'image research does not establish an executable quote'};
     const policyReasons=[...new Set([...(rec?.reasonCodes || []),...(providerStatus?.estimateValidity?.reasonCodes || [])]
       .map(code=>reasonLabels[code]).filter(Boolean))];

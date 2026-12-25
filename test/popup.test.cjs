@@ -2730,6 +2730,20 @@ test('advisory WAIT, stale and held legacy previews keep both side boxes neutral
   }
 });
 
+test('Jev watch strength is advisory when Manual has no eligible entry',async()=>{
+  for(const panel of [true,false]){
+    const fixture=candidateFixture('YES',{bid:44,ask:46}),snapshot=privateFixture(fixture);
+    fixture.providerStatus.lastForecast.strength=6;
+    fixture.providerStatus.recommendation={action:'WAIT',watchSide:'YES',strength:6,reasonCodes:['strength_watch']};
+    const f=await harness({...fixture,panel,proposals:true,privateSnapshot:snapshot,executionBook:ownedBookFixture(fixture,snapshot)});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get('signal').textContent,'WAIT · Jev watch signal at advisory strength 6/10. See Buy cards for eligibility.');
+    assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    assert.match(f.elements.get('yesFillState').textContent,/46¢.*45¢/);
+    assertPassivePanel(f);
+  }
+});
+
 test('WAIT explains existing ask-limit and better-side policy reason codes without calling a running Jev stopped',async()=>{
   for(const [code,expected] of [['ask_above_maximum',/ask exceeds the maximum/],['better_scenario_other_side',/other observed side has better/],['model_wait',/Jev recommends waiting/]]) {
     const fixture=candidateFixture('YES');fixture.providerStatus.recommendation={action:'WAIT',side:null,strength:8,reasonCodes:[code]};
