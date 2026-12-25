@@ -56,10 +56,35 @@ test('only admitted and appended pairs feed /snapshot, never the market record, 
   assert.equal(report.btcComparison.excluded.stale,1);
   assert.doesNotMatch(fs.readFileSync(logFile,'utf8'),/eventIndex|discard-this/);
   assert.doesNotMatch(JSON.stringify(report),/eventIndex|discard-this/);
+  now=Date.parse('2026-11-14T23:34:02Z');
+  const queuedFirst=record(49002);
+  now+=1000;
+  const queuedSecond=record(49003);
+  now+=200;
   await route('/collector',{active:false,commandId:1});
   assert.equal((await read()).btcComparison.latest,null);
+  now+=100;
   await route('/collector',{active:true,commandId:2});
   assert.equal((await read()).btcComparison.latest,null);
+  const atActivation=record(49004);
+  now+=100;
+  for(const queued of [queuedFirst,queuedSecond,atActivation]){
+    assert.equal((await route('/records',queued)).code,201);
+    assert.equal((await read()).btcComparison.latest,null);
+  }
+  const straddled=record(49005);
+  const spot=straddled.observation.spotContext;
+  straddled.observation.acquisition.spotReadAt=spot.lastReadAt=spot.observedAt=iso(now-150);
+  spot.lastSourceUpdateAt=iso(now-200);
+  assert.equal((await route('/records',straddled)).code,201);
+  assert.equal((await read()).btcComparison.latest,null);
+  now+=100;
+  assert.equal((await route('/records',record(49006))).code,201);
+  assert.equal((await read()).btcComparison.latest,null);
+  now+=100;
+  assert.equal((await route('/records',record(49007))).code,201);
+  assert.equal((await read()).btcComparison.latest.eventUsd,49007);
+  assert.equal(fs.readFileSync(logFile,'utf8').trim().split('\n').length,8);
 });
 
 function event(t,spotUsd=51000){
