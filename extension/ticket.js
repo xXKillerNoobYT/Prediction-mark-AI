@@ -41,8 +41,7 @@
       return match?{bid:cents(match[1]),ask:cents(match[2])}:null;
     };
     const awaitingQuote=Symbol('awaiting native price label');
-    function entryTicketQuote(input){
-      const scope=fields?.scope;
+    function entryTicketQuote(input,scope=fields?.scope){
       if(!input||!scope?.contains(input))return null;
       const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
       const refs=ids.map(key=>document.getElementById(key)),labels=Array.from(input.labels||[]);
@@ -269,13 +268,96 @@
         return !status.startsWith('-')||!!age&&!!quantity&&cents(status.slice(1))>=Number(price)*Number(quantity);
       });
     }
-    function matchingTitle(o){
+    function entryFields(scope,identity){
+      const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
+      if(!quantity||!price)return null;
+      if(!identity)return {reason:'ticket_contract_identity'};
+      const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(node=>enabledControl(node)?text(node):null);
+      const side=identity[1].toUpperCase();
+      const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
+        :modes.length===0&&buyOnlyPresentation(scope)?'BUY':null;
+      const priceText=normalized(price.value),adornment=text(price.closest('label')||price.parentElement);
+      const placeholder=normalized(price.getAttribute('placeholder'));
+      const unitEvidence=new Set([
+        ...(label(price).includes('¢')||[priceText,placeholder].some(value=>/^\d+(?:\.\d+)?¢$/.test(value))||/^Limit [Pp]rice\s*¢$/.test(adornment)?['cents']:[]),
+        ...(label(price).includes('$')||[priceText,placeholder].some(value=>/^\$\d+(?:\.\d+)?$/.test(value))||/^Limit [Pp]rice\s*\$$/.test(adornment)?['dollars']:[]),
+      ]);
+      const unit=unitEvidence.size===1?[...unitEvidence][0]:null;
+      const units=all(scope,'select,[role="combobox"]').map(label).filter(name=>/^(?:Buy|Sell|Close) in$/i.test(name));
+      const countMode=units.length===0?mode==='CLOSE':units.length===1&&selected(scope,units[0])==='Contracts'
+        &&(mode==='CLOSE'||/^Buy in$/i.test(units[0]));
+      const tif=selected(scope,'Time in force');
+      const stage=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Order submitted|Confirm order)$/i.test(text(node)))?'REVIEW':'ENTRY';
+      const reason=!mode?'selected_side_or_action':!unit?'limit_price_unit':!countMode?'buy_in_contracts':tif!=='Good till date'?'time_in_force':null;
+      const availableMatch=/\b(\d+) available\b/.exec(text(quantity.closest('label')||quantity.parentElement));
+      return {scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null};
+    }
+    function splitBook(o,spot,time){
+      if(!o.exchangeContractId||o.conflicts?.length!==0||o.pairs?.length!==2||!M.publicEventUrl(location.href)
+        ||location.hash||!['','?source=expired_settled_banner','?source=prediction_hub_card'].includes(location.search))return false;
+      let clean;
+      try{clean=P.sanitizeObservation(o);}catch{return false;}
+      if(!clean.terms||clean.title!==o.title||clean.pairs.length!==2||clean.exchangeContractId!==o.exchangeContractId
+        ||clean.roundKey!==o.roundKey||P.contractFingerprint(clean)!==P.contractFingerprint(o)
+        ||!P.snapshot(clean,spot,false,'unknown',time).liveUsable)return false;
+      const key=location.pathname.slice(8),eventId=clean.pairs[0].quoteEvidence?.eventId;
+      if(!eventId||o.eventId!==key||key!==eventId&&key!==closingSlug(clean.window))return false;
+      const fresh=value=>time>=Date.parse(value)&&time-Date.parse(value)<5000;
+      return clean.pairs.every(({condition,bid,ask,quoteEvidence:q})=>condition==='or above'&&Number.isFinite(bid)&&Number.isFinite(ask)
+        &&q?.kind==='companion-public-book'&&q.eventId===eventId&&q.instrumentId===o.exchangeContractId
+        &&q.quoteState==='active'&&q.eventState==='ARSENAL_EVENT_STATE_ACTIVE'&&q.contractTradability==='EVENT_CONTRACT_TRADABILITY_TRADABLE'
+        &&[q.sourceUpdatedAt,q.identityVerifiedAt,q.metadataReceivedAt,q.validatedAt].every(fresh));
+    }
+    const shown=node=>visible(node)&&!node.closest('[hidden],[inert],[aria-hidden="true"]')
+      &&(!node.checkVisibility||node.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+    function explicitSplitTicket(o){
+      const forms=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]'),form=forms[0];
+      if(forms.length!==1||form.tagName!=='FORM'||!shown(form)||all(form,'button,[role="button"],[role="tab"]').some(n=>/^(?:Up|Down)\b/i.test(text(n))))return false;
+      const identity=ticketIdentity(form,o),entry=identity&&entryFields(form,identity);
+      if(!entry||entry.reason||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price))return false;
+      const pair=o.pairs.find(row=>row.side===entry.side);
+      const quote=entryTicketQuote(entry.price,form);
+      if(!quote||quote!==awaitingQuote&&(quote.bid!==pair.bid||quote.ask!==pair.ask))return false;
+      const selected=all(form,'[role="tab"][aria-selected="true"],button[aria-pressed="true"],[role="button"][aria-pressed="true"]');
+      return selected.length===1&&shown(selected[0])&&text(selected[0])===(entry.mode==='CLOSE'?'Close':'Buy '+identity[1]);
+    }
+    function splitTitle(o,heading,spot,time){
+      if(typeof splitSummaryConflict!=='function'||typeof closingSlug!=='function'||text(heading)!=='BTC 15 min'
+        ||!Array.isArray(o.pairs)||o.pairs.length!==2||o.pairs.some(pair=>!pair?.quoteEvidence)
+        ||![o.title,o.title+' | Robinhood'].includes(document.title)||document.querySelectorAll('h1,[role="heading"][aria-level="1"]').length!==1
+        ||!explicitSplitTicket(o)||!splitBook(o,spot,time))return false;
+      const nodes=Array.from(document.querySelectorAll('body *')).filter(shown);
+      if(!shown(heading)||!heading.closest('main')||heading.closest('form')
+        ||nodes.some(node=>node!==heading&&node.matches('h2,h3,[role="heading"]')&&text(node)==='BTC 15 min')
+        ||splitSummaryConflict(nodes,heading,o.title,o.terms,null)!==null)return false;
+      const headings=nodes.filter(n=>n.matches('h2,h3,[role="heading"]')&&/^About\b/.test(text(n)));
+      const about=headings[0],section=about?.closest('section');
+      if(headings.length!==1||!section||section.closest('form')||section.closest('main')!==heading.closest('main')
+        ||!text(section).startsWith(text(about)+' Will BTC be at or above '))return false;
+      const buttons=about.querySelectorAll('button,[role="button"]');
+      if(buttons.length||text(about)!=='About'){
+        const button=buttons[0];
+        if(buttons.length!==1||!shown(button)||button.getAttribute('aria-label')!=='Event contracts FAQ'
+          ||!['','ⓘ','Event contracts FAQ'].includes(text(button))||text(about).slice(5).trim()!==text(button))return false;
+      }
+      const terms=M.parseAbout('About'+text(section).slice(text(about).length),o.title,o.window);
+      if(!terms||P.contractFingerprint({...o,terms})!==P.contractFingerprint(o))return false;
+      for(const node of nodes){
+        if(!node.matches('[data-instrument-id],[data-event-contract-id],[data-contract-id],[data-event-id]')
+          ||!node.closest('form, main'))continue;
+        for(const key of ['data-instrument-id','data-event-contract-id','data-contract-id','data-event-id']){
+          if(node.hasAttribute(key)&&node.getAttribute(key)!==(key==='data-event-id'?o.pairs[0].quoteEvidence.eventId:o.exchangeContractId))return false;
+        }
+      }
+      return true;
+    }
+    function matchingTitle(o,spot,time){
       const titles=document.querySelectorAll('h1');
-      return titles.length===1&&visible(titles[0])&&text(titles[0])===o.title;
+      return titles.length===1&&visible(titles[0])&&(text(titles[0])===o.title||splitTitle(o,titles[0],spot,time));
     }
     function readAccount(tabId){
       const env=readPublic(),o=env.observation,time=now(),url=location.origin+location.pathname;
-      const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&matchingTitle(o)
+      const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&matchingTitle(o,env.spot,time)
         &&Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end);
       const history=()=>Array.from(accountHistory.values()).filter(item=>item.roundKey!==o?.roundKey)
         .map(item=>({...item,verification:'unobserved',state:'UNKNOWN'}));
@@ -313,7 +395,7 @@
       if(guardedReview?.scope&&reviewOwnership?.scope===guardedReview.scope&&tabId===guardedReview.tabId)
         empty.preparedEntryQuote={proposalId:guardedReview.proposalId,proof:guardedReview.proof};
       const url=location.origin+location.pathname;
-      if(!env.enabled||!o?.terms||url!==o.sourceUrl||!matchingTitle(o)
+      if(!empty.binding||!env.enabled||!o?.terms||url!==o.sourceUrl
         ||!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return empty;
       const candidates=[];let mappingReason='contracts_or_limit_price_label',reviewVisible=false;
       for(const scope of all(document,'form, section[aria-label="Order ticket"], [role="dialog"]')){
@@ -329,29 +411,10 @@
           &&!all(scope,'input, select, textarea').length&&summaryReview(scope,o))continue;
         const identity=headings.length===1&&ticketIdentity(scope,o,headings[0]);
         if(headings.length&&!identity)return {...empty,ticket:{verified:false,reason:'ticket_contract_identity'}};
-        const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
-        if(!quantity||!price)continue;
+        const candidate=entryFields(scope,identity);
+        if(!candidate)continue;
         mappingReason='ticket_contract_identity';
-        if(!identity)continue;
-        const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(node=>enabledControl(node)?text(node):null);
-        const side=identity[1].toUpperCase();
-        const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
-          :modes.length===0&&buyOnlyPresentation(scope)?'BUY':null;
-        const priceText=normalized(price.value),adornment=text(price.closest('label')||price.parentElement);
-        const placeholder=normalized(price.getAttribute('placeholder'));
-        const unitEvidence=new Set([
-          ...(label(price).includes('¢')||[priceText,placeholder].some(value=>/^\d+(?:\.\d+)?¢$/.test(value))||/^Limit [Pp]rice\s*¢$/.test(adornment)?['cents']:[]),
-          ...(label(price).includes('$')||[priceText,placeholder].some(value=>/^\$\d+(?:\.\d+)?$/.test(value))||/^Limit [Pp]rice\s*\$$/.test(adornment)?['dollars']:[]),
-        ]);
-        const unit=unitEvidence.size===1?[...unitEvidence][0]:null;
-        const units=all(scope,'select,[role="combobox"]').map(label).filter(name=>/^(?:Buy|Sell|Close) in$/i.test(name));
-        const countMode=units.length===0?mode==='CLOSE':units.length===1&&selected(scope,units[0])==='Contracts'
-          &&(mode==='CLOSE'||/^Buy in$/i.test(units[0]));
-        const tif=selected(scope,'Time in force');
-        const stage=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Order submitted|Confirm order)$/i.test(text(node)))?'REVIEW':'ENTRY';
-        const reason=!mode?'selected_side_or_action':!unit?'limit_price_unit':!countMode?'buy_in_contracts':tif!=='Good till date'?'time_in_force':null;
-        const availableMatch=/\b(\d+) available\b/.exec(text(quantity.closest('label')||quantity.parentElement));
-        candidates.push({scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null});
+        if(identity)candidates.push(candidate);
       }
       const unique=[...new Map(candidates.map(c=>[id(c.quantity)+'|'+id(c.price),c])).values()];
       if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason,
