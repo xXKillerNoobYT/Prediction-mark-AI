@@ -25,7 +25,7 @@
     const [coefficient,exponent='0']=String(amount).split('e');
     return decimalText(coefficient,Number(exponent))===canonical?amount:null;
   }
-  function create({document,location,documentId,readPublic,now=Date.now}) {
+  function create({document,location,documentId,readPublic,readExecutionBook=()=>null,now=Date.now}) {
     let nodeId=0,writing=false,fields=null,reviewOwnership=null,summaryOrigin=null;const nodes=new WeakMap(),accountHistory=new Map();
     let guardedReview=null,pendingDone=null,pendingObservation=null;
     function cancelObservation(){
@@ -41,6 +41,26 @@
       return match?{bid:cents(match[1]),ask:cents(match[2])}:null;
     };
     const awaitingQuote=Symbol('awaiting native price label');
+    // Edge can include the adjacent info button's name in the price input's
+    // accessible name. Accept it only on a split ticket with the exact same
+    // visible cents quote and one independently visible, non-submit button.
+    function splitPriceDetail(input){
+      const name=normalized(input.getAttribute('aria-label'));
+      const suffix='bid and ask limit price detail';
+      if(input.tagName!=='INPUT'||input.hasAttribute('aria-label')&&!name.endsWith(' '+suffix)||input.hasAttribute('aria-labelledby')
+        ||input.labels?.length!==1)return null;
+      const caption=input.labels[0],buttons=caption.querySelectorAll('button'),button=buttons[0];
+      if(buttons.length!==1||caption.querySelectorAll('input,select,textarea').length!==1)return null;
+      const quote=name?name.slice(0,-suffix.length-1):text(caption),titles=document.querySelectorAll('h1');
+      if(titles.length!==1||text(titles[0])!=='BTC 15 min'||caption.control!==input||!caption.contains(input)
+        ||input.id&&document.querySelectorAll('#'+CSS.escape(input.id)).length!==1
+        ||button.type!=='button'||!shown(button)||!enabledControl(button)
+        ||button.getAttribute('aria-label')!==suffix||button.hasAttribute('aria-labelledby')||text(button)
+        ||button.matches('[role]:not([role="button"]),[aria-pressed],[aria-selected]')
+        ||!/^Limit Price Bid \d+(?:\.\d+)?¢ · Ask \d+(?:\.\d+)?¢$/.test(quote)
+        ||text(caption)!==quote||!splitCaptionShown(caption,input,button))return null;
+      return {quote,button};
+    }
     function entryTicketQuote(input,scope=fields?.scope){
       if(!input||!scope?.contains(input))return null;
       const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
@@ -53,7 +73,7 @@
       const labelQuotes=labels.map(text).filter(hasQuote);
       if(labelQuotes.length>1)return null;
       const names=[...labelQuotes,refs.map(text).join(' ')].filter(hasQuote).map(nativeQuote);
-      const aria=input.getAttribute('aria-label');
+      const aria=splitPriceDetail(input)?.quote||input.getAttribute('aria-label');
       if(!names.length){
         const captions=[...labels.map(text),refs.map(text).join(' '),aria].filter(Boolean);
         return captions.length&&captions.every(name=>/^Limit Price(?: \([¢$]\))?$/i.test(name))?awaitingQuote:null;
@@ -85,7 +105,7 @@
       return quoted?quoted[1]:name;
     }
     function label(input){
-      const aria=input.getAttribute('aria-label');if(aria)return fieldName(aria);
+      const aria=input.getAttribute('aria-label');if(aria)return fieldName(splitPriceDetail(input)?.quote||aria);
       const ids=normalized(input.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
       if(ids.length){const names=ids.map(value=>document.getElementById(value));if(names.every(Boolean))return fieldName(names.map(text).join(' '));}
       const labels=Array.from(input.labels||[]);
@@ -268,13 +288,13 @@
         return !status.startsWith('-')||!!age&&!!quantity&&cents(status.slice(1))>=Number(price)*Number(quantity);
       });
     }
-    function entryFields(scope,identity){
+    function entryFields(scope,identity,direction=null){
       const quantity=field(scope,/^Contracts(?: \d+ available)?$/i),price=field(scope,/^Limit [Pp]rice(?: \([¢$]\))?$/);
       if(!quantity||!price)return null;
-      if(!identity)return {reason:'ticket_contract_identity'};
+      if(!identity&&!direction)return {reason:'ticket_contract_identity'};
       const modes=all(scope,'[role="tab"][aria-selected="true"], button[aria-pressed="true"], [role="button"][aria-pressed="true"]').map(node=>enabledControl(node)?text(node):null);
-      const side=identity[1].toUpperCase();
-      const mode=modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
+      const side=direction?.side||identity[1].toUpperCase();
+      const mode=direction?'BUY':modes.length===1&&modes[0]==='Close'?'CLOSE':modes.length===1&&['Buy '+(side==='YES'?'Yes':'No'),'Buy more'].includes(modes[0])?'BUY'
         :modes.length===0&&buyOnlyPresentation(scope)?'BUY':null;
       const priceText=normalized(price.value),adornment=text(price.closest('label')||price.parentElement);
       const placeholder=normalized(price.getAttribute('placeholder'));
@@ -290,10 +310,12 @@
       const stage=all(scope,'h2, h3, [role="heading"]').some(node=>/^(Review order|Order submitted|Confirm order)$/i.test(text(node)))?'REVIEW':'ENTRY';
       const reason=!mode?'selected_side_or_action':!unit?'limit_price_unit':!countMode?'buy_in_contracts':tif!=='Good till date'?'time_in_force':null;
       const availableMatch=/\b(\d+) available\b/.exec(text(quantity.closest('label')||quantity.parentElement));
-      return {scope,quantity,price,side,mode,unit,stage,reason,available:availableMatch?Number(availableMatch[1]):null};
+      return {scope,quantity,price,side,mode,unit,stage,reason,direction,available:availableMatch?Number(availableMatch[1]):null};
     }
     function splitBook(o,spot,time){
-      if(!o.exchangeContractId||o.conflicts?.length!==0||o.pairs?.length!==2||!M.publicEventUrl(location.href)
+      // Public snapshots may fall back to an embedded spot. Entry also needs
+      // the live storage read for the same acquisition.
+      if(!spot||!o.exchangeContractId||o.conflicts?.length!==0||o.pairs?.length!==2||!M.publicEventUrl(location.href)
         ||location.hash||!['','?source=expired_settled_banner','?source=prediction_hub_card'].includes(location.search))return false;
       let clean;
       try{clean=P.sanitizeObservation(o);}catch{return false;}
@@ -312,13 +334,14 @@
       &&(!node.checkVisibility||node.checkVisibility({visibilityProperty:true,opacityProperty:true}));
     // innerText alone still includes transparent text. Inspect each caption
     // separately from its embedded control, whose value is checked below.
-    function splitCaptionShown(node,control=null){
-      return shown(node)&&Array.from(node.querySelectorAll('*')).every(child=>control?.contains(child)
+    function splitCaptionShown(node,control=null,detail=null){
+      return shown(node)&&Array.from(node.querySelectorAll('*')).every(child=>control?.contains(child)||child===detail
         ||!child.matches('[aria-label],[aria-labelledby]')&&(!normalized(child.textContent)||shown(child)));
     }
     function splitNameMatches(form,node,expected){
       const agrees=name=>fieldName(name).toLowerCase()===expected.toLowerCase();
-      if(node.hasAttribute('aria-label')&&!agrees(node.getAttribute('aria-label')))return false;
+      const detail=splitPriceDetail(node);
+      if(node.hasAttribute('aria-label')&&!agrees(detail?.quote||node.getAttribute('aria-label')))return false;
       if(node.hasAttribute('aria-labelledby')){
         const ids=normalized(node.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
         if(!ids.length||new Set(ids).size!==ids.length)return false;
@@ -328,7 +351,7 @@
           ||!agrees(refs.map(text).join(' ')))return false;
       }
       for(const caption of node.labels||[]){
-        if(!form.contains(caption)||caption.control!==node||!splitCaptionShown(caption,node)
+        if(!form.contains(caption)||caption.control!==node||!splitCaptionShown(caption,node,detail?.button)
           ||caption.matches('[aria-label],[aria-labelledby]'))return false;
         const copy=caption.cloneNode(true);
         for(const control of copy.querySelectorAll('input,select,textarea,button,[role="combobox"]'))control.remove();
@@ -347,67 +370,236 @@
       return !!option&&!option.closest('[hidden],[aria-hidden="true"]')&&text(option)===expected
         &&normalized(option.label)===expected&&splitNameMatches(form,option,expected);
     }
-    function explicitSplitTicket(o){
+    const targetMarket=o=>M.settlementFamily({...o,eventUrl:o.sourceUrl})==='closing_brti_at_least_target';
+    const splitButton=(node,form)=>node?.tagName==='BUTTON'&&node.type==='button'&&node.form===form;
+    const directionName=side=>side==='YES'?'Up':side==='NO'?'Down':null;
+    function splitDirection(form,o){
+      if(!targetMarket(o)||text(document.querySelector('h1'))!=='BTC 15 min'||o.title==='BTC 15 min'
+        ||ticketHeadings(form).length||!enabledControl(form))return null;
+      const buttons=Array.from(form.querySelectorAll('button,[role="button"],[role="tab"]'));
+      const directions=buttons.filter(n=>/^(Up|Down)\b/i.test(text(n)));
+      const reviews=buttons.filter(n=>text(n)==='Review order');
+      if(directions.length!==2||reviews.length!==1||reviews[0].tagName!=='BUTTON'||!splitTextMatches(form,reviews[0],'Review order')
+        ||buttons.some(n=>!directions.includes(n)&&(n.matches('[aria-pressed="true"],[aria-selected="true"]')
+          ||n!==reviews[0]&&!n.matches('[role="combobox"]')&&n.getAttribute('aria-label')!=='bid and ask limit price detail'))
+        ||form.querySelectorAll('input').length!==2||form.querySelectorAll('select,[role="combobox"]').length!==2)return null;
+      if((text(form).match(/\bTarget price\b/gi)||[]).length!==1||(text(form).match(/\bPayout if\b/gi)||[]).length!==1
+        ||/\b(?:Yes|No|Sell|Close|Buy more)\b/i.test(text(form)))return null;
+      const labels=Array.from(form.querySelectorAll('*')).filter(n=>/^(Target price: \$[\d,.]+|Payout if (Up|Down) is correct)$/i.test(text(n)));
+      const leaves=labels.filter(n=>!labels.some(other=>other!==n&&n.contains(other)));
+      const targets=leaves.filter(n=>/^Target price:/i.test(text(n)));
+      const target=/^Target price: \$([\d,.]+)$/.exec(text(targets[0]));
+      if(leaves.length!==2||targets.length!==1||!target||M.normalizeThreshold(target[1])!==o.terms.threshold
+        ||!splitTextMatches(form,targets[0],target[0]))return null;
+      const controls={};
+      let selected=null;
+      for(const button of directions){
+        const label=/^(Up|Down) · (\d+(?:\.\d+)?¢)$/.exec(text(button));
+        if(!label||!splitButton(button,form)||button.matches('[role]:not([role="tab"],[role="button"])')||!enabledControl(button)
+          ||!splitTextMatches(form,button,label[0]))return null;
+        const side=label[1]==='Up'?'YES':'NO';
+        if(controls[side]||cents(label[2])!==o.pairs.find(row=>row.side===side)?.ask)return null;
+        controls[side]=button;
+        const states=['aria-pressed','aria-selected'].filter(key=>button.hasAttribute(key)).map(key=>button.getAttribute(key));
+        if(states.some(s=>s!=='true'&&s!=='false')||new Set(states).size>1)return null;
+        if(states[0]==='true'){
+          if(selected)return null;
+          selected=side;
+        }
+      }
+      if(!selected||o.selectedSide&&o.selectedSide!==selected
+        ||!splitTextMatches(form,leaves.find(n=>n!==targets[0]),'Payout if '+directionName(selected)+' is correct'))return null;
+      return {side:selected,controls};
+    }
+    function splitTicketProblem(o){
       const forms=all(document,'form, section[aria-label="Order ticket"], [role="dialog"]'),form=forms[0];
-      if(forms.length!==1||form.tagName!=='FORM'||!shown(form)||all(form,'button,[role="button"],[role="tab"]').some(n=>/^(?:Up|Down)\b/i.test(text(n))))return false;
-      const identity=ticketIdentity(form,o),entry=identity&&entryFields(form,identity);
-      if(!entry||entry.reason||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price))return false;
-      const targets=all(form,'*').filter(node=>text(node)===identity[0]);
-      if(!targets.length||!targets.every(node=>splitTextMatches(form,node,identity[0])))return false;
-      if(![entry.quantity,entry.price].every(node=>splitNameMatches(form,node,label(node))))return false;
+      if(forms.length!==1||form.tagName!=='FORM'||!shown(form))return 'split_form';
+      const identity=ticketIdentity(form,o);
+      const actions=all(form,'button,[role="button"],[role="tab"]');
+      let direction=null;
+      if(actions.some(n=>/^(?:Up|Down)\b/i.test(text(n)))){
+        if(identity||actions.some(n=>/^(?:Buy (?:Yes|No)|Close)$/i.test(text(n))))return 'split_action';
+        direction=splitDirection(form,o);
+        if(!direction)return 'split_direction_only';
+      }else{
+        if(!identity)return 'split_target';
+        const targets=all(form,'*').filter(node=>text(node)===identity[0]);
+        if(!targets.length||!targets.every(node=>splitTextMatches(form,node,identity[0])))return 'split_target';
+      }
+      const review=reviewButton(form,false);
+      if(!splitButton(review,form)||!splitTextMatches(form,review,'Review order'))return 'split_action';
+      const entry=entryFields(form,identity,direction);
+      if(!entry||entry.stage!=='ENTRY'||!shown(entry.quantity)||!shown(entry.price)
+        ||![entry.quantity,entry.price].every(node=>splitNameMatches(form,node,label(node))))return 'split_fields';
+      if(entry.reason)return entry.reason==='selected_side_or_action'?'split_action':'split_units';
       const units=all(form,'select,[role="combobox"]').filter(node=>/^(Buy|Sell|Close) in$/i.test(label(node)));
       if(units.some(node=>!splitSelection(form,node,'Contracts'))
-        ||!splitSelection(form,selectorControl(form,'Time in force'),'Good till date'))return false;
+        ||!splitSelection(form,selectorControl(form,'Time in force'),'Good till date'))return 'split_units';
       const pair=o.pairs.find(row=>row.side===entry.side);
       const quote=entryTicketQuote(entry.price,form);
-      if(!quote||quote!==awaitingQuote&&(quote.bid!==pair.bid||quote.ask!==pair.ask))return false;
+      if(!quote||quote!==awaitingQuote&&(quote.bid!==pair.bid||quote.ask!==pair.ask))return 'split_quote';
+      if(direction){
+        const limit=cents(entry.price.value,'cents');
+        if(quote===awaitingQuote||entry.unit!=='cents'||!Number.isSafeInteger(count(entry.quantity.value))||limit===null||limit>=100)return 'split_fields';
+        return null;
+      }
       const selected=all(form,'[role="tab"][aria-selected="true"],button[aria-pressed="true"],[role="button"][aria-pressed="true"]');
-      return selected.length===1&&!selected[0].matches('[aria-selected]:not([aria-selected="true"]),[aria-pressed]:not([aria-pressed="true"])')
-        &&splitTextMatches(form,selected[0],entry.mode==='CLOSE'?'Close':'Buy '+identity[1]);
+      if(selected.length!==1||selected[0].matches('[aria-selected]:not([aria-selected="true"]),[aria-pressed]:not([aria-pressed="true"])')
+        ||!splitTextMatches(form,selected[0],entry.mode==='CLOSE'?'Close':'Buy '+identity[1]))return 'split_action';
+      return null;
     }
-    function splitTitle(o,heading,spot,time){
+    function currentSplitBuy(p,env,tabId,time){
+      const o=env.observation,pair=o?.pairs?.find(row=>row.side===p.side),book=readExecutionBook();
+      return env.enabled===true&&env.jevRunning===true&&env.safetyState==='healthy'
+        &&book?.scope==='app-owned-entry'&&book.activeRun?.mode==='manual'&&book.activeRun.closedAt===null
+        &&typeof book.activeRun.runId==='string'&&!!book.activeRun.runId&&book.currentRound?.roundKey===p.roundKey
+        &&book.currentRound?.contractFingerprint===p.contractFingerprint&&A.publicEligible(p,{minRating:p.threshold},time)
+        &&(!p.sessionDeadline||time<Date.parse(p.sessionDeadline))
+        &&p.action==='BUY'&&p.mode==='BUY'&&p.eligibilityScope==='app-owned-entry'&&p.eligible===true
+        &&p.quoteStateVerified===true&&p.publicInputsReady===true&&!p.initialBuyQuoteProof&&!p.reviewOnlyId
+        &&typeof p.id==='string'&&!!p.id&&directionName(p.side)&&pair&&targetMarket(o)
+        &&Number.isSafeInteger(tabId)&&tabId===p.tabId&&typeof documentId==='string'&&!!documentId
+        &&Number.isSafeInteger(p.collectorCommandId)&&p.collectorCommandId>0&&p.collectorCommandId===env.collectorCommandId
+        &&p.roundKey===o.roundKey&&p.sourceUrl===o.sourceUrl&&p.contractFingerprint===P.contractFingerprint(o)
+        &&Number.isFinite(p.validFrom)&&Number.isFinite(p.validUntil)&&p.validFrom<=time&&time<p.validUntil
+        &&p.validUntil<=p.validFrom+5000&&time<Date.parse(p.expiresAt)&&time<Date.parse(o.window.end)
+        &&p.bidCents===pair.bid&&p.askCents===pair.ask&&p.limits?.recommendedCents===Math.ceil(pair.ask)
+        &&Number.isSafeInteger(p.quantity)&&p.quantity>0&&!S.validateProposal(p,env.orderSizing);
+    }
+    function splitExpiration(value,window,time){
+      // Compare the displayed Eastern deadline with the dated market cutoff.
+      // Never ask Date.parse to guess the venue timezone or a relative date.
+      const end=Date.parse(window.end);
+      if(!(Date.parse(window.start)<=time&&time<end))return false;
+      const format=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',year:'numeric',month:'long',day:'numeric',
+        hour:'numeric',minute:'2-digit',hour12:true,timeZoneName:'short'});
+      const p=Object.fromEntries(format.formatToParts(end).map(part=>[part.type,part.value]));
+      return value===p.month+' '+p.day+', '+p.year+' '+p.hour+':'+p.minute+' '+p.dayPeriod+' '+p.timeZoneName;
+    }
+    // This shape can sustain a synchronous post-click account check only.
+    // ownedFacts still has to prove the broker ID, side, status, fill and time.
+    function splitReceiptShape(form,o,side){
+      const [heading,target,list]=form.children;
+      if(form.childElementCount!==3||heading.tagName!=='H2'||text(heading)!=='Order submitted'
+        ||target.tagName!=='H3'||list.tagName!=='DL'||!shown(list)
+        ||form.querySelector('[aria-label],[aria-labelledby],[role],[contenteditable]')
+        ||[form,list].some(n=>Array.from(n.childNodes).some(c=>c.nodeType===3&&normalized(c.textContent)))
+        ||[heading,target,...list.children].some(n=>!shown(n)||n.childElementCount))return false;
+      const match=/^(Yes|No) · \$([\d,.]+) or above$/.exec(text(target));
+      if(!match||match[1].toUpperCase()!==side||M.normalizeThreshold(match[2])!==o.terms.threshold)return false;
+      const allowed=['Contract','Order ID','Order number','Action','Side','Contracts','Quantity','Limit price','Limit Price',
+        'Status','Order status','Filled contracts','Filled quantity','Remaining contracts','Remaining quantity',
+        'Total fees','Fees paid','Commission and fees','Updated at'];
+      const rows=Array.from(list.children),seen=new Set();
+      for(let i=0;i<rows.length;i+=2){
+        const key=text(rows[i]);
+        if(rows[i].tagName!=='DT'||rows[i+1]?.tagName!=='DD'||!text(rows[i+1])||!allowed.includes(key)||seen.has(key)
+          ||key==='Contract'&&text(rows[i+1])!==o.title)return false;
+        seen.add(key);
+      }
+      return true;
+    }
+    // Only a successful Review click on this same, freshly checked app-owned
+    // entry can replace its editable fields as evidence of ticket identity.
+    function splitReviewProblem(origin,env,tabId,time){
+      const {form,binding,split}=origin,{proposal:p}=split,o=env.observation;
+      if(split.revoked||!currentSplitBuy(p,env,tabId,time)||binding.documentId!==documentId
+        ||readExecutionBook()?.activeRun?.runId!==split.runId||readExecutionBook()?.ledgerId!==split.ledgerId
+        ||binding.tabId!==tabId||binding.collectorCommandId!==env.collectorCommandId
+        ||binding.contractFingerprint!==p.contractFingerprint||binding.sourceUrl!==p.sourceUrl||binding.roundKey!==p.roundKey
+        ||o.exchangeContractId!==split.instrumentId||o.pairs[0].quoteEvidence.eventId!==split.eventId)return 'split_book';
+      // A controlled entry can remain on screen for a render after the click.
+      // It may sustain the existing wait, but cannot itself verify Review.
+      if(!split.button&&split.price.isConnected&&form.contains(split.price)){
+        const entry=entryFields(form,ticketIdentity(form,o),split.direction?splitDirection(form,o):null);
+        if(!entry||entry.reason||entry.quantity!==split.quantity||entry.price!==split.price
+          ||entry.side!==p.side||entry.mode!=='BUY'||count(entry.quantity.value)!==p.quantity
+          ||cents(entry.price.value,entry.unit)!==p.limits.recommendedCents)return 'split_fields';
+        return splitTicketProblem(o);
+      }
+      const forms=document.querySelectorAll('form,section[aria-label="Order ticket"],[role="dialog"]');
+      const [heading,target,list,button]=form.children;
+      if(forms.length!==1||forms[0]!==form||!shown(form))return 'split_form';
+      if(split.dispatched){
+        if(!split.receiptRead)return 'split_form';
+        if(text(heading)==='Order submitted')return splitReceiptShape(form,o,p.side)?null:'split_form';
+      }
+      if(form.childElementCount!==4
+        ||heading.tagName!=='H2'||text(heading)!=='Review order'||target.tagName!=='H3'||list.tagName!=='DL'
+        ||!splitButton(button,form)||text(button)!=='Submit order'||!enabledControl(button)
+        ||form.querySelector('[aria-label],[aria-labelledby],[aria-pressed],[aria-selected],[role],[contenteditable]')
+        ||[form,list].some(n=>Array.from(n.childNodes).some(c=>c.nodeType===3&&normalized(c.textContent)))
+        ||[heading,target,button,...list.children].some(n=>!shown(n)||n.childElementCount)||!shown(list))return 'split_form';
+      const fields=['Contract','Side','Action','Contracts','Limit price','Fees','Time in force','Expiration'];
+      const rows=Array.from(list.children);
+      if(rows.length!==fields.length*2||fields.some((key,i)=>rows[i*2].tagName!=='DT'||text(rows[i*2])!==key
+        ||rows[i*2+1].tagName!=='DD'||!text(rows[i*2+1])))return 'split_fields';
+      const [title,side,action,quantity,price,fees,tif,expiration]=fields.map((_,i)=>text(rows[i*2+1]));
+      const label=p.side==='YES'?'Yes':'No';
+      if(title!==o.title||action!=='Buy'||side!==label&&(!split.direction||side!==directionName(p.side)))return 'split_action';
+      const match=/^(Yes|No|Up|Down) · \$([\d,.]+) or above$/.exec(text(target));
+      if(!match||match[1]!==side||M.normalizeThreshold(match[2])!==o.terms.threshold)return 'split_target';
+      if(quantity!==String(p.quantity)||price!==p.limits.recommendedCents+'¢'||tif!=='Good till date'||!splitExpiration(expiration,o.window,time)
+        ||!Number.isSafeInteger(cents(fees))||p.feeCents!=null&&p.feeCents!==cents(fees))return 'split_fields';
+      const facts=JSON.stringify([text(target),...rows.map(text)]);
+      if(split.button&&(split.button!==button||split.facts!==facts))return 'split_form';
+      split.button=button;split.facts=facts;split.sideLabel=side;
+      return null;
+    }
+    function splitTitleProblem(o,heading,env,time,tabId){
       if(typeof splitSummaryConflict!=='function'||typeof closingSlug!=='function'||text(heading)!=='BTC 15 min'
-        ||!Array.isArray(o.pairs)||o.pairs.length!==2||o.pairs.some(pair=>!pair?.quoteEvidence)
-        ||![o.title,o.title+' | Robinhood'].includes(document.title)||document.querySelectorAll('h1,[role="heading"][aria-level="1"]').length!==1
-        ||!explicitSplitTicket(o)||!splitBook(o,spot,time))return false;
+        ||![o.title,o.title+' | Robinhood'].includes(document.title)||document.querySelectorAll('h1,[role="heading"][aria-level="1"]').length!==1)return 'split_heading';
+      if(!Array.isArray(o.pairs)||o.pairs.length!==2||o.pairs.some(pair=>!pair?.quoteEvidence))return 'split_book';
+      const problem=summaryOrigin?.split&&!summaryOrigin.split.revoked?splitReviewProblem(summaryOrigin,env,tabId,time):splitTicketProblem(o);
+      if(problem!==null)return problem;
+      if(!splitBook(o,env.spot,time))return 'split_book';
       const nodes=Array.from(document.querySelectorAll('body *')).filter(shown);
       if(!shown(heading)||!heading.closest('main')||heading.closest('form')
-        ||nodes.some(node=>node!==heading&&node.matches('h2,h3,[role="heading"]')&&text(node)==='BTC 15 min')
-        ||splitSummaryConflict(nodes,heading,o.title,o.terms,null)!==null)return false;
+        ||nodes.some(node=>node!==heading&&node.matches('h2,h3,[role="heading"]')&&text(node)==='BTC 15 min'))return 'split_heading';
+      if(splitSummaryConflict(nodes,heading,o.title,o.terms,null)!==null)return 'split_summary';
       const headings=nodes.filter(n=>n.matches('h2,h3,[role="heading"]')&&/^About\b/.test(text(n)));
       const about=headings[0],section=about?.closest('section');
       if(headings.length!==1||!section||section.closest('form')||section.closest('main')!==heading.closest('main')
-        ||!text(section).startsWith(text(about)+' Will BTC be at or above '))return false;
+        ||!text(section).startsWith(text(about)+' Will BTC be at or above '))return 'split_about';
       const buttons=about.querySelectorAll('button,[role="button"]');
       if(buttons.length||text(about)!=='About'){
         const button=buttons[0];
         if(buttons.length!==1||!shown(button)||button.getAttribute('aria-label')!=='Event contracts FAQ'
-          ||!['','ⓘ','Event contracts FAQ'].includes(text(button))||text(about).slice(5).trim()!==text(button))return false;
+          ||!['','ⓘ','Event contracts FAQ'].includes(text(button))||text(about).slice(5).trim()!==text(button))return 'split_about';
       }
       const terms=M.parseAbout('About'+text(section).slice(text(about).length),o.title,o.window);
-      if(!terms||P.contractFingerprint({...o,terms})!==P.contractFingerprint(o))return false;
+      if(!terms||P.contractFingerprint({...o,terms})!==P.contractFingerprint(o))return 'split_about';
       for(const node of nodes){
         if(!node.matches('[data-instrument-id],[data-event-contract-id],[data-contract-id],[data-event-id]')
           ||!node.closest('form, main'))continue;
         for(const key of ['data-instrument-id','data-event-contract-id','data-contract-id','data-event-id']){
-          if(node.hasAttribute(key)&&node.getAttribute(key)!==(key==='data-event-id'?o.pairs[0].quoteEvidence.eventId:o.exchangeContractId))return false;
+          if(node.hasAttribute(key)&&node.getAttribute(key)!==(key==='data-event-id'?o.pairs[0].quoteEvidence.eventId:o.exchangeContractId))return 'split_venue';
         }
       }
-      return true;
+      return null;
     }
-    function matchingTitle(o,spot,time){
+    function marketIdentityProblem(env,o,url,time,tabId){
+      if(!env.enabled)return 'market_disabled';
+      if(!o?.terms)return 'market_terms';
+      if(url!==o.sourceUrl)return 'market_route';
+      if(!(Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end)))return 'market_window';
       const titles=document.querySelectorAll('h1');
-      return titles.length===1&&visible(titles[0])&&(text(titles[0])===o.title||splitTitle(o,titles[0],spot,time));
+      if(titles.length!==1||!visible(titles[0]))return 'market_heading';
+      return !summaryOrigin?.split&&text(titles[0])===o.title?null:splitTitleProblem(o,titles[0],env,time,tabId);
     }
     function readAccount(tabId){
       const env=readPublic(),o=env.observation,time=now(),url=location.origin+location.pathname;
-      const valid=env.enabled&&o?.terms&&url===o.sourceUrl&&matchingTitle(o,env.spot,time)
-        &&Date.parse(o.window?.start)<=time&&time<Date.parse(o.window?.end);
+      if(summaryOrigin?.split&&summaryOrigin.binding.roundKey!==o?.roundKey)summaryOrigin=null;
+      const identityReason=marketIdentityProblem(env,o,url,time,tabId);
+      if(identityReason!==null&&summaryOrigin?.split)summaryOrigin.split.revoked=true;
       const history=()=>Array.from(accountHistory.values()).filter(item=>item.roundKey!==o?.roundKey)
         .map(item=>({...item,verification:'unobserved',state:'UNKNOWN'}));
       const base={observedAt:new Date(time).toISOString(),position:{state:'unknown'},orders:{state:'unknown'},orderSizing:S.normalize(env.orderSizing),
-        ticket:{verified:false,reason:valid?'ticket_not_open':'current_market_not_verified'},previousRounds:history()};
-      if(!valid)return base;
+        ticket:identityReason===null?{verified:false,reason:'ticket_not_open'}:
+          {verified:false,reason:'current_market_not_verified',identityReason},previousRounds:history()};
+      if(identityReason!==null)return base;
+      const receiptRead=summaryOrigin?.split?.receiptRead;
+      if(receiptRead)receiptRead.verified=true;
       const contractFingerprint=P.contractFingerprint?P.contractFingerprint(o):JSON.stringify([o.roundKey,o.terms]);
       const binding={tabId,documentId,collectorCommandId:env.collectorCommandId,roundKey:o.roundKey,sourceUrl:o.sourceUrl,contractFingerprint};
       const parsed=privateState(o,null);
@@ -455,10 +647,11 @@
           &&!all(scope,'input, select, textarea').length&&summaryReview(scope,o))continue;
         const identity=headings.length===1&&ticketIdentity(scope,o,headings[0]);
         if(headings.length&&!identity)return {...empty,ticket:{verified:false,reason:'ticket_contract_identity'}};
-        const candidate=entryFields(scope,identity);
+        const direction=!identity&&text(document.querySelector('h1'))==='BTC 15 min'?splitDirection(scope,o):null;
+        const candidate=entryFields(scope,identity,direction);
         if(!candidate)continue;
         mappingReason='ticket_contract_identity';
-        if(identity)candidates.push(candidate);
+        if(identity||direction)candidates.push(candidate);
       }
       const unique=[...new Map(candidates.map(c=>[id(c.quantity)+'|'+id(c.price),c])).values()];
       if(unique.length!==1)return {...empty,ticket:{verified:false,reason:unique.length?'ambiguous_ticket':mappingReason,
@@ -661,6 +854,7 @@
       reviewOwnership=null;
       const account=readAccount(tabId),o=readPublic().observation;
       if(!account.binding)return {verified:false,reason:'current_market_not_verified'};
+      if(summaryOrigin?.split&&(summaryOrigin.split.revoked||summaryOrigin.split.dispatched||!summaryOrigin.split.button))return {verified:false,reason:'review_mapping_unavailable'};
       const matching=scopes().filter(scope=>all(scope,'h2, h3, [role="heading"]').some(node=>action==='CANCEL'?/^(Cancel order|Confirm cancellation)$/.test(text(node)):/^(Review order|Confirm order)$/.test(text(node))));
       if(matching.length!==1||action==='BUY'&&summaryOrigin?.scope){
         const origin=summaryOrigin;
@@ -673,6 +867,9 @@
         return {verified:true,reason:null,binding:account.binding,...candidate.facts};
       }
       const scope=matching[0];
+      const split=summaryOrigin?.split;
+      if(split&&(action!=='BUY'||scope!==summaryOrigin.form
+        ||JSON.stringify(account.binding)!==JSON.stringify(summaryOrigin.binding)))return {verified:false,reason:'review_mapping_unavailable'};
       if(action==='CANCEL'){
         const orderId=value(scope,['Order ID','Order number']),item=account.orders.items?.find(item=>item.id===orderId);
         const final=uniqueButton(scope,/^(Cancel order|Confirm cancellation)$/);
@@ -681,16 +878,17 @@
         return {verified:true,binding:account.binding,action:'CANCEL',orderId,side:item.side,quantity:item.remainingQuantity,
           limitCents:item.limitCents,feesCents:0,timeInForce:null,expiration:null};
       }
-      const headings=all(scope,'h2, h3, [role="heading"]').map(text).map(value=>/^(Yes|No) · \$([\d,.]+) (or above|or below)$/.exec(value)).filter(Boolean);
-      const side=normalized(value(scope,['Side'])).toUpperCase()||(headings.length===1?headings[0][1].toUpperCase():null);
-      const target=targetMatches(scope,scope,o);
+      const alias=split?.direction&&split.sideLabel===directionName(split.proposal.side);
+      const headings=all(scope,'h2, h3, [role="heading"]').map(text).map(value=>(alias?/^(Up|Down) · \$([\d,.]+) (or above)$/:/^(Yes|No) · \$([\d,.]+) (or above|or below)$/).exec(value)).filter(Boolean);
+      const side=alias?split.proposal.side:normalized(value(scope,['Side'])).toUpperCase()||(headings.length===1?headings[0][1].toUpperCase():null);
+      const target=alias?headings.length===1&&M.normalizeThreshold(headings[0][2])===o.terms.threshold:targetMatches(scope,scope,o);
       const nativeAction=value(scope,['Action']),actualAction=['Close','Sell'].includes(nativeAction)?'CLOSE':['Buy','Buy more'].includes(nativeAction)?'BUY':null;
       const quantity=count(value(scope,['Contracts','Quantity'])),limit=cents(value(scope,['Limit price','Limit Price']));
       const fees=cents(value(scope,['Fees','Estimated fees'])),tif=value(scope,['Time in force']);
       const expiration=value(scope,['Expiration','Expires','Good until']);
       const final=uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
       const title=value(scope,['Market','Contract']);
-      const verified=target&&['YES','NO'].includes(side)&&headings.length===1&&headings[0][1].toUpperCase()===side
+      const verified=target&&['YES','NO'].includes(side)&&headings.length===1&&(alias?headings[0][1]===directionName(side):headings[0][1].toUpperCase()===side)
         &&o.pairs?.some(pair=>pair.side===side&&pair.condition===headings[0][3])&&(!title||contractTitle(title)===o.title)
         &&actualAction=== (action==='CLOSE'?'CLOSE':'BUY')&&Number.isSafeInteger(quantity)&&quantity>0
         &&Number.isInteger(limit)&&limit>=1&&limit<=99&&Number.isFinite(fees)&&fees>=0&&tif==='Good till date'&&!!expiration&&!!final;
@@ -723,6 +921,7 @@
     }
     async function prepare(proposal,tabId,check=()=>true){
       guardedReview=null;
+      if(summaryOrigin?.split)summaryOrigin=null;
       const account=readAccount(tabId);
       if(!account.binding||account.binding.roundKey!==proposal.roundKey||!check())return {verified:false,reason:'contract_changed'};
       const o=readPublic().observation,conditional=proposal.action==='BUY'&&hasInactiveBook(o)||proposal.initialBuyQuoteProof||proposal.reviewOnlyId;
@@ -750,6 +949,19 @@
         if(conflictingTarget(snapshot))return snapshot.ticket;
       }
       let scope=fields?.scope;
+      const splitBuy=proposal.action==='BUY'&&text(document.querySelector('h1'))==='BTC 15 min';
+      if(fields?.direction&&!splitBuy)return {verified:false,reason:'selected_action_unverified'};
+      if(splitBuy){
+        const consent=check,book=readExecutionBook(),ledgerId=book?.ledgerId,runId=book?.activeRun?.runId;
+        const instrumentId=o.exchangeContractId,eventId=o.pairs[0].quoteEvidence.eventId;
+        check=()=>{
+          const env=readPublic(),live=readExecutionBook();
+          return currentSplitBuy(proposal,env,tabId,now())&&live?.ledgerId===ledgerId
+            &&live?.activeRun?.runId===runId&&env.observation.exchangeContractId===instrumentId
+            &&env.observation.pairs[0]?.quoteEvidence?.eventId===eventId&&text(document.querySelector('h1'))==='BTC 15 min'&&consent();
+        };
+        if(!check())return {verified:false,reason:'selected_action_unverified'};
+      }
       if(proposal.action==='BUY'&&!snapshot.ticket?.verified){
         const summaries=scopes().map(form=>({form,review:summaryReview(form,readPublic().observation)})).filter(item=>item.review);
         if(summaries.length){
@@ -760,19 +972,29 @@
       }
       if(!scope){const found=scopes();if(found.length!==1)return {verified:false,reason:'ticket_mapping_unavailable'};scope=found[0];}
       if(proof&&!firstBuyTicket(scope))return {verified:false,reason:'native_entry_quote_unverified'};
-      if(snapshot.binding?.side!==proposal.side||snapshot.binding?.mode!==proposal.mode){
+      if(fields?.direction&&snapshot.binding?.side!==proposal.side){
+        const opposite=fields.direction.controls[proposal.side];
+        if(!click(opposite,()=>check()&&splitButton(opposite,scope)))return {verified:false,reason:'side_control_unavailable'};
+        snapshot=await waitFor(()=>{
+          const current=read(tabId);
+          return fields?.scope===scope&&fields.direction?.controls[proposal.side]===opposite
+            &&current.ticket?.verified&&current.binding?.side===proposal.side&&current.binding.mode==='BUY'
+            &&currentSplitBuy(proposal,readPublic(),tabId,now())?current:null;
+        },check);
+        if(!snapshot)return {verified:false,reason:'selected_action_unverified'};
+      }else if(snapshot.binding?.side!==proposal.side||snapshot.binding?.mode!==proposal.mode){
         const label=proposal.side==='YES'?'Yes':'No';
         let selectedBuy=false;
         if(snapshot.binding?.side!==proposal.side){
           const sideButton=(proposal.action==='BUY'?entryBuyButton:uniqueButton)(scope,new RegExp(`^(?:Buy )?${label}$`));
           selectedBuy=proposal.action==='BUY'&&text(sideButton)==='Buy '+label;
-          if(!click(sideButton,check))return {verified:false,reason:'side_control_unavailable'};
+          if(!click(sideButton,()=>check()&&(!splitBuy||splitButton(sideButton,scope))))return {verified:false,reason:'side_control_unavailable'};
         }
         if(proof&&!firstBuyTicket(scope))return {verified:false,reason:'native_entry_quote_unverified'};
         const actionButton=(proposal.action==='BUY'?entryBuyButton:uniqueButton)(scope,proposal.mode==='CLOSE'?/^Close$/
           :proof?new RegExp(`^Buy ${label}$`):new RegExp(`^(Buy ${label}|Buy more)$`));
         if(!selectedBuy&&actionButton&&actionButton.getAttribute('aria-selected')!=='true'&&actionButton.getAttribute('aria-pressed')!=='true'){
-          if(!click(actionButton,check))return {verified:false,reason:'action_control_unavailable'};
+          if(!click(actionButton,()=>check()&&(!splitBuy||splitButton(actionButton,scope))))return {verified:false,reason:'action_control_unavailable'};
         }
         snapshot=await waitFor(()=>{const v=read(tabId);return v.binding?.side===proposal.side&&v.binding?.mode===proposal.mode?v:null;},check);
         if(!snapshot)return {verified:false,reason:'selected_action_unverified'};scope=fields.scope;
@@ -813,17 +1035,34 @@
         ||JSON.stringify(after.binding)!==JSON.stringify(snapshot.binding)||after.ticket.quantity!==proposal.quantity
         ||after.ticket.limitCents!==proposal.limits.recommendedCents)return {verified:false,reason:'ticket_write_unverified'};
       const review=reviewButton(fields.scope,true);
+      let split=null;
+      if(splitBuy){
+        const env=readPublic(),market=env.observation;
+        if(!currentSplitBuy(proposal,env,tabId,now())||fields.scope!==scope||!firstBuyTicket(scope)
+          ||text(document.querySelector('h1'))!=='BTC 15 min'||!review||!splitTextMatches(scope,review,'Review order')
+          ||!Object.keys(account.binding).every(key=>account.binding[key]===after.binding[key]))return {verified:false,reason:'contract_changed'};
+        const book=readExecutionBook();
+        split={proposal:structuredClone(proposal),direction:!!fields.direction,price:fields.price,quantity:fields.quantity,instrumentId:market.exchangeContractId,
+          runId:book.activeRun.runId,ledgerId:book.ledgerId,
+          eventId:market.pairs[0].quoteEvidence.eventId};
+      }
       if(proposal.action==='BUY')summaryOrigin={form:fields.scope,binding:account.binding,scope:null,final:null};
       if(proof)guardedReview={proof,proposalId:proposal.id,tabId,quantity:proposal.quantity,limit:proposal.limits.recommendedCents,
         form:fields.scope,binding:JSON.stringify(account.binding),scope:null,final:null};
-      if(!click(review,check))return {verified:false,reason:'review_control_unavailable'};
-      let reason='review_fields_unverified';
-      return await waitFor(()=>{
-        const value=readReview(tabId,proposal.action);
-        if(value.verified)return value;
-        reason=value.reason||'review_fields_unverified';
-        return null;
-      },check)||{verified:false,reason};
+      if(!click(review,()=>check()&&(!split||splitButton(review,scope))))return {verified:false,reason:'review_control_unavailable'};
+      if(split)summaryOrigin.split=split;
+      let reason='review_fields_unverified',result;
+      try{
+        result=await waitFor(()=>{
+          const value=readReview(tabId,proposal.action);
+          if(value.verified)return value;
+          reason=value.reason||'review_fields_unverified';
+          return null;
+        },check);
+        return result||{verified:false,reason};
+      }finally{
+        if(!result&&split)split.revoked=true;
+      }
     }
     async function prepareCancel(orderId,tabId,check=()=>true){
       const account=readAccount(tabId),o=readPublic().observation,orderSection=section('Your orders');
@@ -834,6 +1073,7 @@
       return await waitFor(()=>{const review=readReview(tabId,'CANCEL');return review.verified?review:null;},check)||{verified:false,reason:'cancel_review_unavailable'};
     }
     function submit(review,tabId){
+      if(summaryOrigin?.split)return {clicked:false,reason:'own_permit_unverified'};
       if(review.action==='BUY'&&!guardedReview&&hasInactiveBook(readPublic().observation))return {clicked:false,reason:'native_entry_quote_unverified'};
       const actual=readReview(tabId,review.action),fingerprint=r=>JSON.stringify([r.binding,r.action,r.side,r.quantity,r.limitCents,r.feesCents,r.timeInForce,r.expiration,r.orderId]);
       if(!actual.verified||fingerprint(actual)!==fingerprint(review))return {clicked:false,reason:'review_changed'};
@@ -1176,13 +1416,38 @@
       const existingIds=new Set([...document.querySelectorAll('dt')].filter(node=>['Order ID','Order number'].includes(text(node))).map(node=>text(node.nextElementSibling)).filter(Boolean));
       const button=reviewOwnership.summary?reviewOwnership.final:uniqueButton(scope,/^(Submit|Submit order|Place order|Confirm order)$/);
       const form=scope.closest('form'),parent=scope.parentElement;
+      const origin=summaryOrigin,split=origin?.split;
+      const permitKey=split?JSON.stringify(permit):null;
+      if(split&&(origin.form!==scope||split.button!==button||split.dispatched||split.revoked
+        ||review.proposalId!==split.proposal.id||review.eligibilityScope!=='app-owned-entry'
+        ||permit?.scope!=='app-owned-entry'||permit.ledgerId!==split.ledgerId||permit.revision!==readExecutionBook()?.revision
+        ||typeof permit.attemptId!=='string'||!permit.attemptId||typeof permit.submitRequestId!=='string'||!permit.submitRequestId
+        ||!Number.isSafeInteger(permit.binding?.generation)||permit.binding.generation<1
+        ||permit.reviewId!==review.id||permit.reviewFingerprint!==review.fingerprint
+        ||!['action','side','quantity','limitCents','feesCents'].every(key=>permit[key]===review[key])
+        ||!Object.keys(origin.binding).every(key=>permit.binding[key]===origin.binding[key])
+        ||!Number.isSafeInteger(permit.issuedAt)||!Number.isSafeInteger(permit.expiresAt)
+        ||!(permit.issuedAt<=startedAt&&startedAt<permit.expiresAt)))return noClick('own_permit_unverified');
+      function postClickCurrent(){
+        if(!split)return check()&&now()<permit.expiresAt;
+        if(!split.dispatched||split.revoked||origin!==summaryOrigin||!form.isConnected
+          ||JSON.stringify(permit)!==permitKey||now()<startedAt||now()>=permit.expiresAt)return false;
+        // Only the controller's synchronous generation/permit check may read
+        // the replacement as this dispatch's account context. No Review reuse.
+        const read={verified:false};
+        split.receiptRead=read;
+        try{return check()&&read.verified&&origin===summaryOrigin&&!split.revoked&&now()<permit.expiresAt;}
+        finally{split.receiptRead=null;}
+      }
       const slot=form&&form!==scope&&parent&&form.contains(parent)
         ?{form,parent,left:scope.previousElementSibling,right:scope.nextElementSibling,count:parent.childElementCount}:null;
       if(quantityError(scope))return noClick('ticket_quantity_unverified');
       const watch=summary&&button?watchCompletion(slot,scope,button,review,permit,startedAt,existingIds):null;
       let held=false;
       try{
-        if(!button||!click(button,()=>check()&&readyForFinalClick(review,tabId,button)))return noClick('submission_not_started');
+        if(!button||!click(button,()=>check()&&readyForFinalClick(review,tabId,button)
+          &&(!split||splitButton(button,form))))return noClick('submission_not_started');
+        if(split)split.dispatched=true;
         let receiptDiagnostic,reference=null,conflict=false;
         const outcome=await waitFor(attempt=>{
           if(now()>=permit.expiresAt)return null;
@@ -1220,7 +1485,7 @@
             if(!conflict&&receipt&&reference?.orderId===observed.orderId)return {receipt};
           }
           receiptDiagnostic=conflict?'receipt_id_unverified':facts.diagnostic||'receipt_id_unverified';return null;
-        },()=>check()&&now()<permit.expiresAt);
+        },postClickCurrent);
         if(watch&&!conflict&&!outcome?.completion&&(!outcome||['PENDING','PARTIALLY_FILLED'].includes(outcome.receipt?.status))
           &&receiptDiagnostic!=='review_quantity_error'&&watch.defer(reference)){
           held=true;
@@ -1228,7 +1493,10 @@
         }
         held=watch?.hold(outcome,check)===true;
         return {clicked:true,...(outcome??(receiptDiagnostic?{receiptDiagnostic}:{})),...(held?{donePending:true}:{}),observedAt:now(),receivedAt:now()};
-      }finally{if(!held)watch?.close();}
+      }finally{
+        if(split?.dispatched)split.revoked=true;
+        if(!held)watch?.close();
+      }
     }
     function readOwned(target){
       const o=readPublic().observation;

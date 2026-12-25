@@ -2,7 +2,7 @@
 const test=require('node:test'),assert=require('node:assert/strict');
 const {chromium}=require(process.env.PMAI_PLAYWRIGHT_MODULE||'playwright');
 const Feed=require('../extension/public-quote-feed.js');
-test('split market ticket requires independent explicit identity on the current paired book',async()=>{
+async function withSplitPage(run){
   const browser=await chromium.launch({headless:true,...(process.env.PMAI_TEST_EDGE==='1'?{channel:'msedge'}:{})});
   try{
     const page=await browser.newPage({offline:true});
@@ -41,19 +41,24 @@ test('split market ticket requires independent explicit identity on the current 
       for(const type of ['click','input','change','submit'])document.addEventListener(type,()=>window.interactions++,true);
       globalThis.chrome??={};
       chrome.storage={local:{get:async()=>({enabled:false})},onChanged:{addListener(){}}};
-      chrome.runtime={onMessage:{addListener(){}},sendMessage:async()=>true};
+      chrome.runtime={id:'fixture',onMessage:{addListener(fn){window.receive=fn;}},sendMessage:async()=>true};
     });
-    for(const file of ['market','public-records','public-quote-feed','order-sizing','auto-policy','ticket','content']){
-      await page.addScriptTag({path:require.resolve('../extension/'+file+'.js')});
+    const scripts=require('../extension/manifest.json').content_scripts.find(s=>s.js.includes('content.js')).js;
+    for(const file of ['public-quote-feed.js',...scripts]){
+      await page.addScriptTag({path:require.resolve('../extension/'+file)});
     }
+    await run(page,publicBook);
+  }finally{await browser.close();}
+}
+test('split market ticket requires independent explicit identity on the current paired book',()=>withSplitPage(async(page,publicBook)=>{
     const result=await page.evaluate(async publicBook=>{
       const captured=await inspect(null,false,{publicBook});
       const o=captured.observation,at=o.observedAt;
       const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
-      const observation=PublicRecords.sanitizeObservation({...o,acquisition:{status:'paired',generation:'fixture',cycleId:1,
+      const observation=PublicRecords.mergeObservations(null,{...o,spotContext:spot,acquisition:{status:'paired',generation:'fixture',cycleId:1,
         capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}});
       const original=document.body.innerHTML,originalTitle=document.title,base=Date.now();
-      function read(label,change=()=>{}){
+      function setup(label,change=()=>{}){
         document.body.innerHTML=original;
         document.title=originalTitle;
         const form=document.querySelector('form');
@@ -65,11 +70,38 @@ test('split market ticket requires independent explicit identity on the current 
           '<button type="button">Review order</button>';
         const env={enabled:true,observation:structuredClone(observation),collectorCommandId:1,spot,now:base,location:new URL(location.href)};
         change(env.observation,form,env);
+        return env;
+      }
+      const reasons={};
+      function read(label,change,name){
+        const env=setup(label,change);
         const adapter=Ticket.create({document,location:env.location,documentId:'fixture',now:()=>env.now,readPublic:()=>env});
         const account=adapter.readAccount(1),snapshot=adapter.read(1);
+        if(name)reasons[name]=snapshot.ticket.identityReason;
         return [snapshot.ticket.verified,snapshot.binding?.side??null,snapshot.ticket.quantity??null,snapshot.ticket.limitCents??null,
           !!account.binding,account.position.state,account.orders.state,adapter.readReview(1,'BUY').verified];
       }
+      async function privateRead(label,change){
+        const env=setup(label,change);
+        chrome.storage.local.get=async keys=>JSON.parse(JSON.stringify(Object.fromEntries(keys.map(k=>[k,env[k]]))));
+        const message={type:'privateTicket',event:'READ',tabId:1,commandId:1,expiresAt:base+1500};
+        const reply=await new Promise(resolve=>window.receive(message,{id:chrome.runtime.id},resolve));
+        const {ticket,binding}=reply.snapshot;
+        return [ticket.verified,ticket.reason,ticket.identityReason??null,binding?.side??null,ticket.quantity??null,ticket.limitCents??null];
+      }
+      function detail(side,mutate=()=>{}){
+        return (_o,f)=>{
+          const quote=side==='Yes'?'Limit Price Bid 93¢ · Ask 94¢':'Limit Price Bid 6¢ · Ask 7¢';
+          const caption=f.querySelectorAll('label')[2];
+          caption.htmlFor='limit';
+          caption.innerHTML=quote+' <button type="button" aria-label="bid and ask limit price detail"></button>'+
+            '<input id="limit" aria-label="'+quote+' bid and ask limit price detail" value="37¢">';
+          mutate(caption,caption.querySelector('button'),caption.querySelector('input'));
+        };
+      }
+      const privateReads=[await privateRead('Yes'),await privateRead('No'),await privateRead('Yes',detail('Yes')),
+        await privateRead('No',detail('No')),await privateRead('No',detail('No',(_c,_b,i)=>i.removeAttribute('aria-label'))),
+        await privateRead(null)];
       function route(o,env,key){
         env.location.pathname='/events/'+key;
         o.sourceUrl=env.location.origin+env.location.pathname;
@@ -78,6 +110,17 @@ test('split market ticket requires independent explicit identity on the current 
         for(const pair of o.pairs)Object.assign(pair.quoteEvidence,{sourceUrl:o.sourceUrl,roundKey:o.roundKey});
       }
       const failures={
+        detailUnlinked:detail('Yes',c=>c.removeAttribute('for')),
+        detailMissing:detail('Yes',(_c,b)=>b.remove()),
+        detailHidden:detail('Yes',(_c,b)=>b.style.opacity='0'),
+        detailDisabled:detail('Yes',(_c,b)=>b.disabled=true),
+        detailSubmit:detail('Yes',(_c,b)=>b.type='submit'),
+        detailConflict:detail('Yes',(_c,b)=>b.setAttribute('aria-label','Buy No')),
+        detailAria:detail('Yes',(_c,_b,i)=>i.setAttribute('aria-label',i.getAttribute('aria-label').replace('94¢','95¢'))),
+        detailStale:detail('No'),
+        detailDuplicate:detail('Yes',(_c,b)=>b.after(b.cloneNode(true))),
+        detailUnit:detail('Yes',(_c,_b,i)=>i.value='37'),
+        terms:o=>o.terms=null,
         sideLabel:(_o,f)=>f.querySelector('button').setAttribute('aria-label','Buy No'),
         modeLabel:(_o,f)=>f.querySelector('button').setAttribute('aria-label','Close'),
         sideReference:(_o,f)=>reference(f,'Buy No'),
@@ -157,15 +200,22 @@ test('split market ticket requires independent explicit identity on the current 
         form.querySelector('button').setAttribute('aria-labelledby','action-label');
       }
       const names=read('No',(_o,f)=>{reference(f,'Buy No');f.querySelector('button').setAttribute('aria-label','Buy No');});
-      const rejected=Object.entries(failures).map(([name,change])=>[name,read('Yes',change)]);
+      const rejected=Object.entries(failures).map(([name,change])=>[name,read('Yes',change,name)]);
       rejected.push(['noSideMismatch',read('No',(_o,f)=>reference(f,'Buy Yes'))]);
       const combo=read('No',(_o,f)=>f.querySelector('label').outerHTML='<button role="combobox" aria-label="Buy In"><span>Contracts</span></button>');
       const quoteLabel=read('Yes',(_o,f)=>f.querySelectorAll('label')[2].firstChild.textContent='Limit Price Bid 93¢ · Ask 94¢ ');
       const uuid=read('No',(o,_f,e)=>route(o,e,o.pairs[0].quoteEvidence.eventId));
-      return {titleCheck:captured.diagnostics.titleCheck,upDown:read(null),yes:read('Yes'),no:read('No'),uuid,names,combo,quoteLabel,rejected,interactions:window.interactions};
+      return {titleCheck:captured.diagnostics.titleCheck,upDown:read(null),yes:read('Yes'),no:read('No'),uuid,names,combo,quoteLabel,rejected,privateReads,reasons,interactions:window.interactions};
     },publicBook);
     assert.equal(result.titleCheck,'split_heading');
     assert.equal(result.interactions,0);
+    const yes=[true,null,null,'YES',1,37],no=[true,null,null,'NO',1,37];
+    assert.deepEqual(result.privateReads,[yes,no,yes,no,no,[false,'current_market_not_verified','split_direction_only',null,null,null]]);
+    const expected={stopped:'market_disabled',terms:'market_terms',route:'market_route',expired:'market_window',duplicate:'market_heading',
+      suffix:'split_heading',duplicateForm:'split_form',wrongTarget:'split_target',amount:'split_fields',dollars:'split_units',
+      mixed:'split_action',detailStale:'split_quote',spot:'split_book',source:'split_summary',about:'split_about',wrongTicketId:'split_venue'};
+    for(const [name,reason] of Object.entries(expected))assert.equal(result.reasons[name],reason,name);
+    assert.deepEqual(new Set(Object.values(result.reasons)),new Set(Object.values(expected)));
     const locked=[false,null,null,null,false,'unknown','unknown',false];
     assert.deepEqual(result.upDown,locked);
     assert.deepEqual(result.yes,[true,'YES',1,37,true,'unknown','unknown',false]);
@@ -175,5 +225,246 @@ test('split market ticket requires independent explicit identity on the current 
     assert.deepEqual(result.names,result.no);
     assert.deepEqual(result.combo,result.no);
     assert.deepEqual(result.rejected.filter(([,value])=>JSON.stringify(value)!==JSON.stringify(locked)).map(([name])=>name),[]);
-  }finally{await browser.close();}
-});
+}));
+
+async function splitChecks({feed,receipts}){
+    const original=document.body.innerHTML,now=Date.now(),results=[],clicked=[];
+    document.addEventListener('click',e=>clicked.push(e.target.innerText),true);
+    const names={YES:'Up',NO:'Down'};
+    async function setup(side,initial=side,explicit=false){
+      document.body.innerHTML=original;
+      const prices=feed.records.find(r=>r.type==='quote').value.book;
+      prices[side]={bid:38,ask:39};prices[side==='YES'?'NO':'YES']={bid:61,ask:62};
+      const {observation:o}=await inspect(null,false,{publicBook:feed}),at=o.observedAt;
+      const spot={price:'$49,144.98',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'};
+      const observation=PublicRecords.sanitizeObservation({...o,spotContext:spot,acquisition:{
+        status:'paired',generation:'fixture',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0}});
+      const env={enabled:true,jevRunning:true,safetyState:'healthy',collectorCommandId:1,observation,spot,now};
+      const adapter=Ticket.create({document,location,documentId:'fixture',now:()=>env.now,readPublic:()=>env,readExecutionBook:()=>book});
+      const form=document.querySelector('form'),label=side==='YES'?'Yes':'No';
+      const buttons=['YES','NO'].map(key=>'<button type="button" id="'+key+'">'+names[key]+' · '+prices[key].ask+'¢</button>');
+      form.innerHTML=(explicit?'<h2>'+label+' · $49,032.55 or above</h2><button type="button" role="tab" aria-selected="true">Buy '+label+'</button>':
+        '<h2>Target price: $49,032.55</h2>'+buttons.join(''))+
+        '<button role="combobox" type="button" aria-label="Buy In" aria-valuetext="Contracts">Contracts</button>'+
+        '<label>Contracts <input value="0"></label><label for="limit"><span></span> '+
+        '<button type="button" aria-label="bid and ask limit price detail"></button><input id="limit" value="39¢"></label>'+
+        '<button role="combobox" type="button" aria-label="Time in force">Good till date</button>'+
+        '<p></p><button type="button" id="review">Review order</button>';
+      function select(key){
+        const quote='Limit Price Bid '+prices[key].bid+'¢ · Ask '+prices[key].ask+'¢';
+        form.querySelector('label span').textContent=quote;
+        form.querySelector('#limit').setAttribute('aria-label',quote+' bid and ask limit price detail');
+        if(explicit)return;
+        for(const name of ['YES','NO'])form.querySelector('#'+name).setAttribute('aria-pressed',String(key===name));
+        form.querySelector('p').innerHTML='<span>Payout if</span> <span>'+names[key]+'</span> <span>is correct</span>';
+      }
+      select(initial);
+      if(!explicit)for(const key of ['YES','NO'])form.querySelector('#'+key).onclick=()=>select(key);
+      const fp=PublicRecords.contractFingerprint(observation);
+      const book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',state:'ready',reason:null,
+        validatedAt:now,ledgerId:'fixture',revision:1,budget:{availableDeclaredCents:500},activeRun:{runId:'manual-1',mode:'manual',closedAt:null,maxContractsPerCycle:1,
+          maxPriceCents:99,quantitySettingsFingerprint:OrderSizing.fingerprint()},currentRound:{roundKey:o.roundKey,contractFingerprint:fp,
+          ownPosition:{state:'none'},ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0}}};
+      const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:side,strength:8,
+        probabilityYes:side==='YES'?.6:.4,roundKey:o.roundKey,contractFingerprint:fp,inputAsOf:at,
+        inputObservation:observation,expiresAt:new Date(now+4000).toISOString()};
+      const proposal=Proposals.build({observation,forecast,spot,running:true,jevRunning:true,entry:{state:'none',hold:false},
+        privateContext:adapter.read(1),executionBook:book,tabId:1,collectorCommandId:1,threshold:8},now).sides[side][0];
+      function review(){
+        const name=explicit?label:names[side];
+        const values={Contract:o.title,Side:name,Action:'Buy',Contracts:'1','Limit price':'39¢',Fees:'2¢','Time in force':'Good till date',Expiration:'December 24, 2026 6:15 PM EST'};
+        form.innerHTML='<h2>Review order</h2><h3>'+name+' · $49,032.55 or above</h3><dl>'+
+          Object.entries(values).map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl><button type="button">Submit order</button>';
+      }
+      form.querySelector('#review').onclick=review;
+      const controller=OrderController.create({adapter,now:()=>env.now,readExecutionBook:()=>book});
+      return {form,env,adapter,controller,proposal,review,book};
+    }
+    const rejected=[];
+    let submits=0;
+    document.addEventListener('submit',event=>{event.preventDefault();submits++;},true);
+    if(receipts){
+      const outcomes=[];
+      for(const side of ['YES','NO'])for(const fault of ['filled','pending','replace','conflict','stop','stale','wrongId','missing','otherTarget',
+        'generation','finalOwner','wrongContract','staleUpdate','unrelated','swappedAction','duplicateForm','oldId','finalDefault','finalSubmit']){
+        const {form,env,adapter,book,controller,proposal}=await setup(side);
+        const prepared=await controller.prepare(proposal,1),review=prepared.review;
+        if(prepared.kind!=='REVIEW_READY'){rejected.push([side,fault,prepared.reason]);continue;}
+        const permit={scope:'app-owned-entry',ledgerId:book.ledgerId,revision:++book.revision,attemptId:'attempt-1',submitRequestId:'request-1',
+          reviewId:review.id,reviewFingerprint:review.fingerprint,binding:{...review.binding,generation:7},action:'BUY',side,quantity:1,
+          limitCents:39,feesCents:2,issuedAt:now,expiresAt:now+1500};
+        book.state='blocked';book.reason='own_submission_unresolved';
+        book.currentRound.ownOrders.submissionPendingQuantity=1;
+        const button=form.querySelector('button'),label=side==='YES'?'Yes':'No';
+        if(fault==='finalOwner')button.setAttribute('form','unrelated');
+        if(fault==='finalDefault')button.removeAttribute('type');
+        if(fault==='finalSubmit')button.type='submit';
+        if(fault==='oldId')document.body.insertAdjacentHTML('beforeend','<dl hidden><dt>Order ID</dt><dd>synthetic-1</dd></dl>');
+        let calls=0;
+        button.onclick=()=>{
+          calls++;
+          if(fault==='stop')controller.pause('user_pause');
+          if(fault==='generation')permit.binding.generation++;
+          if(fault==='stale')env.now+=1500;
+          const pending=fault==='pending';
+          const values={'Order ID':'synthetic-1',Action:'Buy',Side:label,Contracts:'1','Limit price':'39¢',Status:pending?'Pending':'Filled',
+            'Filled contracts':pending?'0':'1','Remaining contracts':pending?'1':'0','Total fees':'2¢','Updated at':new Date(now).toISOString()};
+          if(fault==='missing')delete values['Order ID'];
+          if(fault==='conflict')values.Side=side==='YES'?'No':'Yes';
+          if(fault==='wrongId')values['Order number']='different';
+          if(fault==='wrongContract')values.Contract='Other market';
+          if(fault==='staleUpdate')values['Updated at']=new Date(now-1).toISOString();
+          if(fault==='swappedAction')values.Action='Sell';
+          const target=fault==='otherTarget'?'$49,032.56':'$49,032.55';
+          form.innerHTML='<h2>Order submitted</h2><h3>'+label+' · '+target+' or above</h3><dl>'+
+            Object.entries(values).map(([k,v])=>'<dt>'+k+'</dt><dd>'+v+'</dd>').join('')+'</dl>';
+          if(fault==='replace')form.replaceWith(form.cloneNode(true));
+          if(fault==='duplicateForm')form.after(form.cloneNode(true));
+          if(fault==='unrelated')form.querySelector('h2').textContent='Your orders';
+        };
+        const result=await controller.submit(review.id,1,permit,7),out=result.nativeOutcome;
+        const received=out?.receipt;
+        if(fault==='filled'||fault==='pending')outcomes.push([side,fault,received?.status,received?.side,received?.brokerOrderId,received?.filledQuantity]);
+        else if(received||out?.completion)rejected.push([side,fault,'false receipt']);
+        const prevented=fault.startsWith('final');
+        if(!prevented&&(result.kind!=='UNKNOWN'||out?.clicked!==true))rejected.push([side,fault,'lost dispatch']);
+        await controller.submit(review.id,1,permit,7);
+        if(calls!==(prevented?0:1)||adapter.readReview(1,'BUY').verified||adapter.read(1).ticket.verified)
+          rejected.push([side,fault,'replay or authority']);
+      }
+      return {outcomes,rejected,submits};
+    }
+    for(const [name,change] of Object.entries({
+      noSelection:f=>f.querySelector('#YES').removeAttribute('aria-pressed'),
+      both:f=>f.querySelector('#NO').setAttribute('aria-pressed','true'),
+      wrongPayout:f=>f.querySelector('p').textContent='Payout if Down is correct',
+      wrongAsk:f=>f.querySelector('#NO').textContent='Down · 63¢',
+      wrongTarget:f=>f.querySelector('h2').textContent='Target price: $49,000.00',
+      wrongSide:f=>f.querySelector('#YES').setAttribute('aria-label','Down · 39¢'),
+      disabled:f=>f.querySelector('#NO').disabled=true,
+      directionOwner:f=>f.querySelector('#NO').setAttribute('form','unrelated'),
+      reviewDefault:f=>f.querySelector('#review').removeAttribute('type'),
+      reviewSubmit:f=>f.querySelector('#review').type='submit',
+      reviewOwner:f=>f.querySelector('#review').setAttribute('form','unrelated'),
+      duplicate:f=>f.querySelector('#YES').after(f.querySelector('#YES').cloneNode(true)),
+      staleQuote:f=>f.querySelector('label span').textContent='Limit Price Bid 37¢ · Ask 39¢',
+      noQuote:f=>{f.querySelector('label span').textContent='Limit Price';f.querySelector('#limit').removeAttribute('aria-label');},
+      dollar:f=>f.querySelector('[role=combobox]').textContent='Dollars',
+      wrongUnit:f=>f.querySelector('#limit').value='$0.39',
+      action:f=>f.insertAdjacentHTML('beforeend','<button type="button">Close</button>'),
+      stale:(_f,e)=>e.now+=5000,
+      conflictingPublic:(_f,e)=>e.observation.selectedSide='NO'
+    })){
+      const {form,env,adapter}=await setup('YES');
+      change(form,env);
+      if(adapter.read(1).ticket.verified)rejected.push(name);
+    }
+    for(const side of ['YES','NO']){
+      const {adapter,review}=await setup(side);
+      const selected=adapter.read(1).binding?.side;
+      review();
+      if(selected!==side)rejected.push('preselection-'+side);
+      if(adapter.readReview(1,'BUY').verified)rejected.push('unbound-'+side);
+    }
+    const reads=window.interactions;
+    for(const side of ['YES','NO'])for(const expiry of ['—','Expired','tomorrow at 6:45 PM','December 24, 2026 6:09 PM EST',
+      'December 24, 2026 6:30 PM EST','December 24, 2026 6:15 PM EDT','December 25, 2026 6:15 PM EST']){
+      const {form,controller,proposal,review}=await setup(side);
+      form.querySelector('#review').onclick=()=>{review();form.querySelectorAll('dd')[7].textContent=expiry;};
+      if((await controller.prepare(proposal,1)).kind==='REVIEW_READY')rejected.push('expiry-'+side+'-'+expiry);
+    }
+    if(clicked.length!==14||clicked.some(label=>label!=='Review order'))rejected.push('expiry-interaction');
+    clicked.length=0;
+    for(const explicit of [false,true])for(const fault of ['default','submit','owner','onWrite']){
+      const {form,controller,proposal}=await setup('YES','YES',explicit);
+      const button=form.querySelector('#review'),before=clicked.length;
+      if(fault==='default')button.removeAttribute('type');
+      if(fault==='submit')button.type='submit';
+      if(fault==='owner')button.setAttribute('form','unrelated');
+      if(fault==='onWrite')form.querySelector('input').oninput=()=>button.type='submit';
+      if((await controller.prepare(proposal,1)).kind==='REVIEW_READY'||clicked.length!==before||submits)rejected.push('review-'+fault);
+    }
+    const preflightEvents=window.interactions;
+    for(const fault of ['auto','paused','expired','unmapped','ineligible']){
+      const {proposal,controller,book,env}=await setup('NO','YES');
+      const p=structuredClone(proposal);
+      if(fault==='auto')book.activeRun.mode='auto';
+      if(fault==='paused')env.safetyState='paused';
+      if(fault==='expired')env.now+=4000;
+      if(fault==='unmapped')p.side='Down';
+      if(fault==='ineligible')p.eligible=false;
+      const state=await controller.prepare(p,1);
+      if(state.kind==='REVIEW_READY'||window.interactions!==preflightEvents)rejected.push(fault);
+    }
+    for(const fault of ['price','target','stopped','selection']){
+      const {proposal,controller,form,env}=await setup('NO','YES');
+      const choose=form.querySelector('#NO'),select=choose.onclick;
+      choose.onclick=()=>{
+        select();
+        if(fault==='price')form.querySelector('label span').textContent='Limit Price Bid 38¢ · Ask 40¢';
+        if(fault==='target')form.querySelector('h2').textContent='Target price: $49,032.54';
+        if(fault==='stopped')env.enabled=false;
+        if(fault==='selection')choose.removeAttribute('aria-pressed');
+      };
+      const events=window.interactions;
+      const state=await controller.prepare(proposal,1);
+      if(state.kind==='REVIEW_READY'||window.interactions!==events+1||form.querySelector('input')?.value!=='0')rejected.push(fault);
+    }
+    for(const [side,initial,explicit] of [['YES','YES',false],['NO','YES',false],['YES','NO',false],['NO','NO',false],['YES','YES',true],['NO','NO',true]]){
+      const {controller,proposal,adapter,form,env,review}=await setup(side,initial,explicit);
+      if(!explicit&&side==='NO'&&initial==='YES')form.querySelector('#review').onclick=()=>setTimeout(review,55);
+      const state=await controller.prepare(proposal,1);
+      results.push([state.kind,state.review?.side??state.reason,adapter.readReview(1,'BUY').verified]);
+      if(state.kind!=='REVIEW_READY')continue;
+      const pos=results.length;
+      if(pos===1)form.querySelectorAll('dd')[4].textContent='40¢';
+      if(pos===2)form.querySelector('button').replaceWith(form.querySelector('button').cloneNode(true));
+      if(pos===3)env.collectorCommandId++;
+      if(pos===4)env.now+=4000;
+      if(pos===5)form.querySelectorAll('dd')[1].textContent='No';
+      if(pos===6)form.querySelectorAll('dd')[3].textContent='2';
+      if(adapter.readReview(1,'BUY').verified)rejected.push('changed-'+pos);
+      if(pos===1){
+        form.querySelectorAll('dd')[4].textContent='39¢';
+        if(adapter.readReview(1,'BUY').verified)rejected.push('reused-price');
+      }
+    }
+    for(const fault of ['form','fee','expired','target','action','document','run','stop','venue','title','about']){
+      const {controller,proposal,adapter,form,env,book}=await setup('NO');
+      const state=await controller.prepare(proposal,1);
+      if(state.kind!=='REVIEW_READY')rejected.push('setup-'+fault);
+      if(fault==='form')form.replaceWith(form.cloneNode(true));
+      if(fault==='fee')form.querySelectorAll('dd')[5].textContent='3¢';
+      if(fault==='expired')env.now=Date.parse(env.observation.window.end);
+      if(fault==='target')form.querySelector('h3').textContent='Down · $49,035.55 or above';
+      if(fault==='action')form.querySelectorAll('dd')[2].textContent='Close';
+      if(fault==='run')book.activeRun.runId='manual-2';
+      if(fault==='stop')env.jevRunning=false;
+      if(fault==='venue')form.dataset.instrumentId='other';
+      if(fault==='title')document.querySelector('h1').textContent=env.observation.title;
+      if(fault==='about')document.querySelector('main p').textContent='Will BTC be above the target?';
+      const reader=fault==='document'?Ticket.create({document,location,documentId:'other',readPublic:()=>env,readExecutionBook:()=>book}):adapter;
+      if(reader.readReview(1,'BUY').verified)rejected.push('review-'+fault);
+    }
+    return {results,clicked,rejected,reads,submits};
+}
+
+test('split Buy directions require current selected controls and a bound same-form Review',()=>withSplitPage(async(page,feed)=>{
+  await page.addScriptTag({path:require.resolve('../extension/proposals.js')});
+  const result=await page.evaluate(splitChecks,{feed});
+  assert.equal(result.submits,0);
+  assert.deepEqual(result.rejected,[]);
+  assert.equal(result.reads,0);
+  assert.deepEqual(result.results,['YES','NO','YES','NO','YES','NO'].map(side=>['REVIEW_READY',side,true]));
+  assert.deepEqual(result.clicked,[...Array(4).fill('Down · 39¢'),'Review order','Down · 39¢','Review order','Up · 39¢',...Array(15).fill('Review order')]);
+}));
+
+test('split Manual reads only the identified receipt of this dispatch and never replays',()=>withSplitPage(async(page,feed)=>{
+  await page.addScriptTag({path:require.resolve('../extension/proposals.js')});
+  const result=await page.evaluate(splitChecks,{feed,receipts:true});
+  assert.equal(result.submits,0);
+  assert.deepEqual(result.outcomes,['YES','NO'].flatMap(side=>[
+    [side,'filled','FILLED',side,'synthetic-1',1],[side,'pending','PENDING',side,'synthetic-1',0]
+  ]));
+  assert.deepEqual(result.rejected,[]);
+}));

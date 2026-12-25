@@ -29,7 +29,8 @@ function marketPageSettling(recovery){
 const trackSource=globalThis.Acquisition?.createSourceTracker()||((key,value,now)=>({lastReadAt:new Date(now).toISOString(),lastSourceUpdateAt:null,sourceStatus:value==null?'missing':'unknown'}));
 let liveEnvironment={},liveTabId=null,liveSequence=0,liveExecutionBook=null;
 let pendingOrderCommand=null;
-const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),readPublic:()=>liveEnvironment});
+const ticketAdapter=globalThis.Ticket?.create({document,location,documentId:globalThis.crypto?.randomUUID?.()||String(Date.now()),
+  readPublic:()=>liveEnvironment,readExecutionBook:()=>liveExecutionBook});
 const liveSync=ticketAdapter&&globalThis.LiveSync?.create({read:()=>ticketAdapter.read(liveTabId),write:ticketAdapter.write});
 const orderController=ticketAdapter&&globalThis.OrderController?.create({adapter:ticketAdapter,readExecutionBook:()=>liveExecutionBook});
 function privateReply(){
