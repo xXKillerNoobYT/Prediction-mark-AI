@@ -3744,9 +3744,163 @@ for(const state of ['UNKNOWN','DISPATCHED'])test('DEC25 Manual 3 rates the publi
   assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['start','stop']);
 });
 
+async function splitWithHeldBudget(state='UNKNOWN'){
+  const {f}=await splitWorker(state);
+  const ledger=f.state.appOwnedEntryJournal.ledger;
+  ledger.declaredCapCents=ledger.attempts[0].reservedCents-1;
+  f.broker.binding={tabId:1,documentId:'doc-1',collectorCommandId:1,roundKey:ledger.attempts[0].roundKey,
+    sourceUrl:ledger.attempts[0].sourceUrl,contractFingerprint:ledger.attempts[0].contractFingerprint};
+  return f;
+}
+for(const state of ['UNKNOWN','DISPATCHED'])test('DEC25 moving public pair rates with a mismatched native binding and a prior cap hold / '+state,async()=>{
+  const f=await splitWithHeldBudget(state),original=structuredClone(f.state.appOwnedEntryJournal);
+  const {get,messages}=await manualPanel(f),read=messages.find(r=>r.message.event==='READ').reply;
+  assert.equal(read.snapshot.ticket.verified,false);assert.equal(read.executionBook.state,'blocked');
+  assert.equal(read.executionBook.validatedAt,splitAt);assert.equal(read.executionBook.currentRound.roundKey,f.state.observation.roundKey);
+  assert.notEqual(read.snapshot.binding.roundKey,read.executionBook.currentRound.roundKey);
+  const send=f.context.fetch;
+  let advances=0;
+  f.context.fetch=async(url,...args)=>{
+    if(url.endsWith('/provider/status')||url.endsWith('/provider/settings')){
+      f.moveTo(fixture({feed:'split',marketAt:splitAt+250*++advances}));
+      f.provider.lastForecast=null;
+      await f.capture();
+      f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);
+    }
+    return send(url,...args);
+  };
+  await get('workflowStart').click();
+  const start=messages.find(r=>r.message.type==='WORKFLOW_START').reply;
+  assert.equal(start.state,'running',JSON.stringify(start));
+  assert.ok(advances>=2);assert.equal(start.purpose,'ratings_only');assert.equal(start.remainingCycles,3);
+  assert.equal(start.deadline,iso(splitStart+3*900000));assert.equal(start.automatic.state,'disarmed');
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).entryRecoveryPending,undefined);
+  assert.equal((await f.call({type:'AUTO_ARM',limits})).canArm,false);
+  for(const event of ['ARM','PREPARE','COMMIT'])
+    assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['start','stop']);
+});
+test('DEC25 a blocked budget never grants entry, Auto, or analysis with unverified exposure',async()=>{
+  for(const fault of ['unbound','current','live permit','reserved','private command','wrong market','Auto']){
+    const f=await splitWithHeldBudget(fault==='reserved'?'RESERVED':'DISPATCHED'),safety=f.provider.safety;
+    if(fault==='reserved')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
+    if(fault==='unbound')delete safety.boundPriorExecution;
+    if(fault==='current'){safety.firstSeenAt=iso(splitAt);safety.priorExecutionWindowStart=iso(splitStart);}
+    if(fault==='live permit')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
+    if(fault==='private command')vm.runInContext("privateRequests.add({event:'COMMIT'})",f.context);
+    if(fault==='wrong market')safety.ratingsOnlyMarket.exchangeContractId='different';
+    const result=await f.call({...targetRequest,mode:fault==='Auto'?'auto':'manual'});
+    assert.notEqual(result.state,'running',fault);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')||r.url.endsWith('/safety/prior-order-start')),false,fault);
+    assert.equal(f.writes.length,0);assert.equal(f.clicks(),0);
+  }
+});
+
+test('DEC25 cycle boundary separates one Manual Jev countdown from a prior spending hold',async()=>{
+  const f=await splitWithHeldBudget('DISPATCHED'),safety=f.provider.safety;
+  const original=structuredClone(f.state.appOwnedEntryJournal);
+  const controls=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action);
+  Object.assign(safety,{firstSeenAt:iso(splitAt),priorExecutionWindowStart:iso(splitStart)});
+  const refused=await f.call(targetRequest);
+  assert.equal(refused.reason,'execution_uncertain');
+  assert.equal(refused.setupStatus.entryDiagnosticReason,'promotion_scope_history');
+  assert.deepEqual(controls(),[]);
+  const next=fixture({feed:'split',marketAt:splitAt+900000});
+  f.moveTo(next);
+  // No provider session was started in the refused window. A new one anchors on this capture.
+  f.provider.analysisSession=structuredClone(next.provider.analysisSession);
+  f.provider.lastForecast=null;
+  safety.ratingsOnlyMarket=ratingsMarket(f);
+  await f.capture();
+  const [one,two]=await Promise.all([f.call(targetRequest),f.call(targetRequest)]);
+  for(const start of [one,two,await f.call(targetRequest)]){
+    assert.equal(start.state,'running',start.reason);assert.equal(start.purpose,'ratings_only');
+    assert.equal(start.remainingCycles,3);assert.equal(start.deadline,iso(splitStart+4*900000));
+  }
+  assert.deepEqual(controls(),['start']);
+  assert.equal((await f.call({type:'WORKFLOW_STOP'})).reason,'user_stopped');
+  assert.deepEqual(controls(),['start','stop']);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);
+  assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+  assert.equal(f.clicks(),0);
+});
+test('DEC25 Manual reports which prerequisite stopped ratings without exposing a private record',async()=>{
+  for(const [failure,reason] of [['busy','provider_busy'],['stale','current_market_unverified'],['permit','promotion_scope_history']]){
+    const {f}=await splitWorker('DISPATCHED');
+    if(failure==='busy')f.provider.requestInFlight=true;
+    if(failure==='stale')f.provider.safety.ratingsOnlyMarket.capturedAt=iso(splitAt-5000);
+    if(failure==='permit')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
+    const result=await f.call(targetRequest);
+    assert.equal(result.reason,'execution_uncertain');
+    assert.equal(result.setupStatus.entryDiagnosticReason,reason,failure);
+    assert.equal(vm.runInContext('observerWorkflowStatus().entry.reason',f.context),reason);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')),false);
+    assert.equal(f.clicks(),0);
+  }
+});
+
+for(const cap of ['available','held'])test('DEC25 isolated Manual ratings can outlive an expired reservation / '+cap,async()=>{
+  const {f,forecast}=await splitWorker('RESERVED');
+  const journal=f.state.appOwnedEntryJournal;
+  if(cap==='held')journal.ledger.declaredCapCents=journal.ledger.attempts[0].reservedCents-1;
+  const original=structuredClone(journal);
+  const {get,refresh,messages}=await manualPanel(f);
+  await get('workflowStart').click();
+  const started=messages.find(r=>r.message.type==='WORKFLOW_START').reply;
+  assert.equal(started.state,'running',started.setupStatus?.entryDiagnosticReason);
+  assert.equal(started.purpose,'ratings_only');assert.equal(started.remainingCycles,3);
+  Object.assign(f.provider,{lastForecast:forecast,state:'running',estimateValidity:{forecastCurrent:true}});
+  for(let n=0;n<3;n++){
+    if(n)f.moveTo(fixture({feed:'split',marketAt:splitAt+n*900000}));
+    f.provider.safety.ratingsOnlyMarket=ratingsMarket(f);
+    await f.capture();await refresh();
+    const current=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(current.remainingCycles,3-n);assert.equal(current.automatic.state,'disarmed');
+    assert.equal(current.purpose,'ratings_only');assert.equal(current.entryRecoveryPending,undefined);
+    for(const side of ['yes','no']){
+      assert.match(get(side+'ActionStrength').textContent,/^([1-9]|10)$/);
+      assert.equal(get(side+'SelectBUY').disabled,true);
+    }
+    for(const event of ['ARM','PREPARE','COMMIT'])
+      assert.equal((await f.call({type:'privateTicket',event})).order.reason,'own_submission_unresolved');
+  }
+  f.advance(splitStart+900000-splitAt);
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).remainingCycles,0);await new Promise(setImmediate);
+  assert.equal(f.provider.running,false);assert.equal(f.provider.safety.acknowledged,false);
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/safety/prior-order-start')),false);
+  assert.deepEqual(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action),['start','stop']);
+});
+
+test('DEC25 isolated Manual rejects an unbound, active or changed reservation and never arms Auto',async()=>{
+  for(const fault of ['active','changed','unbound','Auto','Stop']){
+    const {f}=await splitWorker('RESERVED');
+    const journal=f.state.appOwnedEntryJournal;
+    if(fault==='active')journal.ledger.runs[0].closedAt=null;
+    if(fault==='unbound')delete f.provider.safety.boundPriorExecution;
+    const send=f.context.fetch;
+    f.context.fetch=async(url,...args)=>{
+      if(url.endsWith('/provider/settings')){
+        if(fault==='changed')journal.contexts[0].attempt.expiresAt=splitAt+1;
+        if(fault==='Stop')await f.call({type:'WORKFLOW_STOP'});
+      }
+      return send(url,...args);
+    };
+    const start=await f.call({...targetRequest,mode:fault==='Auto'?'auto':'manual'});
+    assert.notEqual(start.state,'running',fault);
+    assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false,fault);
+    assert.equal(f.provider.safety.acknowledged,false);assert.equal(f.clicks(),0);
+    assert.equal(journal.ledger.attempts[0].state,'RESERVED');
+  }
+});
+
 test('DEC25 Manual split analysis refuses missing, stale, conflicting, current or in-flight evidence',async()=>{
   for(const fault of ['unbound','missing incident time','acknowledged','missing pair','expired','conflict','current','live permit','reserved','Auto']){
     const {f}=await splitWorker(fault==='reserved'?'RESERVED':'DISPATCHED'),safety=f.provider.safety;
+    if(fault==='reserved')f.state.appOwnedEntryJournal.contexts[0].attempt.expiresAt=splitAt+1;
     if(fault==='unbound')delete safety.boundPriorExecution;
     if(fault==='missing incident time')delete safety.firstSeenAt;
     if(fault==='acknowledged')safety.acknowledged=true;

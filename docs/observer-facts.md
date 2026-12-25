@@ -38,6 +38,14 @@ Use this sequence as the acceptance test for startup and recovery.
 
 `HOST_REQUEST_EXPIRED` concerns the launcher's readiness request. Check the request deadline and reply identity in `test/companion-startup.test.cjs`. Retrying a readiness check must never replay a Start or order command. Diagnose `execution_uncertain` separately.
 
+### Which checks expire at rollover
+
+Use the verified 15-minute contract window to scope quote freshness, ticket identity, side, EV threshold and attempt limits. Discard stale readings and check the new market independently. A missing or changing ticket must not decide whether fresh public prices can support ratings. A previous order's reservation stays in the spending calculation until reconciled. Keep the selected countdown deadline, Stop and explicit Auto choice across windows. Repeated matching Manual starts share one Jev session.
+
+For Manual ratings on a target-based contract, a spending hold from expired orders can coexist with a clean current round. Require a fresh pair, a confirmed earlier incident, a valid ledger with no current orders or position, and no overlapping work. The order hold, evidence and budget must be unchanged. Check the heartbeat's `workflow.entry.reason` for a busy provider, an unverified current market, or an earlier order whose window could not be confirmed. Test the DEC25 moving pair, cycle boundary and refusal cases in `test/own-entry-background.test.cjs`.
+
+The status `RESERVED` alone cannot date an attempt. For Manual ratings only, verify every saved attempt against its original window and permit. When all windows ended before or at the new market open, all permits expired, no run is open and the supervisor independently confirms the prior incident, Jev can start without reconstructing old ticket identities. Keep every reservation intact. A current attempt, a live permit or an unknown window must never qualify as historical. Test the DEC25 isolated Manual cases in `test/own-entry-background.test.cjs`.
+
 ## Verify Manual ratings and alerts
 
 An Observer heartbeat can report a stopped Manual run with three cycles remaining, no deadline and `own_submission_unresolved` even when the provider reports `ratingsOnlyReady`. Check the live pair and incident window together. The split public layout can provide ratings without a verified native ticket. For an older attempt with no entry fingerprint, a durable unacknowledged incident bound to a verified earlier window can support analysis while the journal independently marks the attempt historical. Current or unverified attempts, contradictory evidence and orders in flight must keep their protection. Reproduce with the DEC25 cases in `test/own-entry-background.test.cjs`. Confirm both EV values and a Stop at zero with no Buy, promotion or order replay.

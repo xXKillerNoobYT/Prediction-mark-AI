@@ -210,18 +210,23 @@ async function verifyRecoveredMarket(resume){
   return !!proof&&proof.observation.acquisition.generation===resume.observerGeneration
     &&proof.binding.roundKey===resume.market.roundKey&&samePublicContract(resume.market,proof.identity);
 }
-function verifiedCurrentRound(proof,book){
+function verifiedCurrentRound(proof,book,ratingsOnly=false){
   const round=book?.currentRound,budget=book?.budget,orders=round?.ownOrders,at=Date.now();
+  const priorOnly=ratingsOnly&&book?.earlierAttemptsOnly===true&&book.activeRun===null;
+  const held=priorOnly&&book.state==='blocked'&&book.reason==='declared_cap_exceeded';
   if(!proof||book?.schema!=='app-owned-entry/v1'||book.scope!=='app-owned-entry'||book.authority!=='projection-only'
-    ||book.state!=='ready'||book.reason!==null||book.priorIdentityConflict===true
+    ||(!held&&(book.state!=='ready'||book.reason!==null))||(!priorOnly&&book.priorIdentityConflict===true)
     ||typeof book.ledgerId!=='string'||!book.ledgerId||!Number.isSafeInteger(book.revision)||book.revision<0
     ||!Number.isSafeInteger(book.coverageStartedAt)||book.coverageStartedAt<0||book.coverageStartedAt>book.validatedAt
     ||!Number.isSafeInteger(book.validatedAt)||book.validatedAt>at||at-book.validatedAt>=5000
     ||round?.roundKey!==proof.binding.roundKey||round?.contractFingerprint!==proof.binding.contractFingerprint
-    ||round.initialBuyBlockedReason!==null||round.ownPosition?.state!=='none'||orders?.state!=='known'
+    ||round.initialBuyBlockedReason!==book.reason||round.ownPosition?.state!=='none'||orders?.state!=='known'
     ||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].every(k=>orders[k]===0)
     ||budget?.kind!=='user-declared'||!['declaredCapCents','reservedCents','debitedCents','availableDeclaredCents'].every(k=>Number.isSafeInteger(budget[k])&&budget[k]>=0)
-    ||budget.declaredCapCents<=0||budget.availableDeclaredCents!==budget.declaredCapCents-budget.reservedCents-budget.debitedCents)return null;
+    ||budget.declaredCapCents<=0)return null;
+  // The ledger reports zero available when historic commitments exceed the cap. It remains blocked for entry.
+  const remaining=budget.declaredCapCents-budget.reservedCents-budget.debitedCents;
+  if(held?remaining>=0||budget.availableDeclaredCents!==0:budget.availableDeclaredCents!==remaining)return null;
   return round;
 }
 function currentEntryAudit(proof,book){
@@ -300,8 +305,7 @@ async function waitForEntryMarket(attempt,current){
 }
 const manualRatingsReasons=new Set(['execution_uncertain','event_missing','event_stale','btc_missing','btc_stale','quotes_missing',
   'quotes_stale','capture_unpaired','source_unverified','round_expired','transport_disconnected','round_unverified']);
-function manualRatingsProof(proof,book,safety){
-  if(!verifiedCurrentRound(proof,book))return false;
+function manualRatingsBlocker(proof,book,safety){
   const market=safety.ratingsOnlyMarket,at=Date.now(),prior=Date.parse(safety.priorExecutionWindowStart);
   const captured=Date.parse(market?.capturedAt),start=Date.parse(proof.observation.window.start);
   const history=book.priorOrderMarkets??[];
@@ -310,18 +314,29 @@ function manualRatingsProof(proof,book,safety){
   const firstSeen=Date.parse(safety.firstSeenAt);
   const boundHold=safety.boundPriorExecution===true&&safety.acknowledged===false
     &&firstSeen>=prior&&firstSeen<prior+900000&&safety.firstSeenAt===new Date(firstSeen).toISOString();
-  return safety.state==='paused'&&safety.ready===false&&safety.ratingsOnlyReady===true&&safety.resumeAvailable===false
+  if(!(safety.state==='paused'&&safety.ready===false&&safety.ratingsOnlyReady===true&&safety.resumeAvailable===false
     &&safety.persistence==='durable'&&Array.isArray(safety.reasons)&&safety.reasons.includes('execution_uncertain')
     &&new Set(safety.reasons).size===safety.reasons.length&&safety.reasons.every(reason=>manualRatingsReasons.has(reason))
-    &&typeof safety.incidentId==='string'&&!!safety.incidentId&&typeof safety.observerInstanceId==='string'&&!!safety.observerInstanceId
-    &&safety.observerGeneration===proof.observation.acquisition.generation
+    &&typeof safety.incidentId==='string'&&!!safety.incidentId&&typeof safety.observerInstanceId==='string'&&!!safety.observerInstanceId))
+    return 'promotion_scope_incident';
+  if(!(safety.observerGeneration===proof.observation.acquisition.generation
     &&market?.boundary===false&&market.roundKey===proof.binding.roundKey&&market.exchangeContractId===proof.identity.instrumentId
     &&market.start===proof.observation.window.start&&market.end===proof.observation.window.end
-    &&captured>=start&&captured<=at&&at-captured<5000&&market.capturedAt===new Date(captured).toISOString()
-    &&Number.isSafeInteger(prior)&&prior%900000===0&&prior<start&&safety.priorExecutionWindowStart===new Date(prior).toISOString()
-    &&(boundHold||history.some(row=>row.start===safety.priorExecutionWindowStart)||safety.boundPriorExecution===true&&book.coverageStartedAt<=prior)
-    &&book.priorOwnedRounds.every(order=>order.state!=='RESERVED'&&(!['UNKNOWN','DISPATCHED'].includes(order.state)
-      ||order.historical===true&&(boundHold||history.some(row=>row.roundKey===order.roundKey))));
+    &&captured>=start&&captured<=at&&at-captured<5000&&market.capturedAt===new Date(captured).toISOString()))
+    return 'current_market_unverified';
+  if(!(Number.isSafeInteger(prior)&&prior%900000===0&&prior<start&&safety.priorExecutionWindowStart===new Date(prior).toISOString()))
+    return 'promotion_scope_history';
+  // Public analysis only needs a verified later window. Keep the original hold even when
+  // matching a broker receipt or reconstructing an old entry fingerprint is impossible.
+  const priorOnly=boundHold&&book.earlierAttemptsOnly===true;
+  if(!priorOnly){
+    if(!(boundHold||history.some(row=>row.start===safety.priorExecutionWindowStart)||safety.boundPriorExecution===true&&book.coverageStartedAt<=prior))
+      return 'promotion_scope_history';
+    if(!book.priorOwnedRounds.every(order=>order.state!=='RESERVED'&&(!['UNKNOWN','DISPATCHED'].includes(order.state)
+      ||order.historical===true&&(boundHold||history.some(row=>row.roundKey===order.roundKey)))))
+      return 'promotion_scope_history';
+  }
+  return verifiedCurrentRound(proof,book,priorOnly)?null:'own_ledger_unavailable';
 }
 async function authorizePriorMarketStart(attempt,book,current){
   const quiet=()=>current()&&![...privateRequests].some(record=>financialCommand(record.event))
@@ -335,13 +350,27 @@ async function authorizePriorMarketStart(attempt,book,current){
   if(manualTarget&&unresolved)attempt.manualTargetHold=true;
   if(!proof)attempt.entryDiagnosticReason='current_market_unverified';
   if(!proof||!quiet())return null;
-  const scoped=await ownExecution.readBook(proof.binding,{...proof,mode});
-  if(!quiet()||scoped.state!=='ready'||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision
-    ||(unresolved&&scoped.priorMarketSubmissionHeld!==true))return null;
+  const readScoped=market=>ownExecution.readBook(market.binding,{...market,mode},{checkRatingsWindow:manualTarget===true});
+  const scoped=await readScoped(proof);
+  if(manualTarget&&unresolved)attempt.entryDiagnosticReason='own_ledger_unavailable';
+  if(!quiet()||scoped.ledgerId!==book.ledgerId||scoped.revision!==book.revision)return null;
+  const entryBlocked=scoped.state!=='ready'||(unresolved&&scoped.priorMarketSubmissionHeld!==true);
+  const ratingsOnly=entryBlocked&&manualTarget&&unresolved&&scoped.earlierAttemptsOnly===true;
+  if(entryBlocked&&!ratingsOnly){
+    if(manualTarget)attempt.entryDiagnosticReason='promotion_scope_history';
+    return null;
+  }
+  if(manualTarget)attempt.entryDiagnosticReason='promotion_context_unavailable';
   const provider=await workflowProvider();
-  if(!quiet()||!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)
-    ||provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
+  if(!quiet())return null;
+  if(!['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(flag=>provider[flag]===false)){
+    if(manualTarget)attempt.entryDiagnosticReason='provider_busy';
+    return null;
+  }
+  if(manualTarget)attempt.entryDiagnosticReason='promotion_scope_capture';
+  if(provider.safety?.observerGeneration!==proof.observation.acquisition.generation)return null;
   const manualPublicFeedResume=attempt.message.mode==='manual'?PublicRecords.publicFeedResumeProof(provider.safety):null;
+  if(ratingsOnly&&(provider.safety.ready!==false||manualPublicFeedResume))return null;
   const recovered=manualPublicFeedResume?.market;
   if(recovered&&(recovered.roundKey!==proof.binding.roundKey||!samePublicContract(recovered,proof.identity)))return null;
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
@@ -354,22 +383,24 @@ async function authorizePriorMarketStart(attempt,book,current){
     const captured=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
       ||!samePublicContract(captured.identity,proof.identity)||captured.observation.acquisition.generation!==provider.safety.observerGeneration)return null;
-    const checked=await ownExecution.readBook(captured.binding,{...captured,mode});
+    const checked=await readScoped(captured);
     if(!quiet()||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
     if(manualTarget){
       // A target-based market supports public ratings only under this hold. Never request entry clearance.
       const safety=provider.safety;
-      if(!attempt.manualTargetHold||!manualRatingsProof(captured,checked,safety))return null;
+      if(!attempt.manualTargetHold)return null;
+      attempt.entryDiagnosticReason=manualRatingsBlocker(captured,checked,safety);
+      if(attempt.entryDiagnosticReason!==null)return null;
       return {async verifyManualRatings(next){
         if(!ratingsHold()||!automaticQuiet()||[...privateRequests].some(record=>financialCommand(record.event))
           ||!['observerGeneration','observerInstanceId','incidentId','priorExecutionWindowStart'].every(key=>next?.[key]===safety[key]))return false;
         const state=await chrome.storage.local.get([...entryMarketKeys,ratingsFenceKey]),latest=entryMarketProof(state);
         if(!latest||state[ratingsFenceKey]!==true||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
           ||!samePublicContract(latest.identity,proof.identity))return false;
-        const ledger=await ownExecution.readBook(latest.binding,{...latest,mode});
+        const ledger=await readScoped(latest);
         return ratingsHold()&&automaticQuiet()&&![...privateRequests].some(record=>financialCommand(record.event))
           &&ledger.ledgerId===checked.ledgerId&&ledger.revision===checked.revision
-          &&manualRatingsProof(latest,ledger,next);
+          &&manualRatingsBlocker(latest,ledger,next)===null;
       }};
     }
     const audit=currentEntryAudit(captured,checked);
