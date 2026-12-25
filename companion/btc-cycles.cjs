@@ -32,29 +32,49 @@ function summarize({end, target, prices}) {
   return points;
 }
 
+const CHART_LIMIT = 672;
+function chartHistory(rows) {
+  const series = () => checkpoints.map(() => ({cross:'',win:''}));
+  const history = {recordedCycles:0,YES:series(),NO:series()};
+  for (const row of rows) appendChart(history,row);
+  return history;
+}
+
+function appendChart(history,{points,winner}) {
+  // Each line has its own FIFO of observed bits. Missing evidence adds nothing.
+  let eligible = false;
+  for (let i=0;i<checkpoints.length;i++) {
+    const point = points[i];
+    if (point?.side !== 'YES' && point?.side !== 'NO') continue;
+    const line = history[point.side][i];
+    if (typeof point.crossed === 'boolean') {
+      line.cross = (line.cross + Number(point.crossed)).slice(-CHART_LIMIT);
+      eligible = true;
+    }
+    if (winner === 'YES' || winner === 'NO') {
+      line.win = (line.win + Number(winner === point.side)).slice(-CHART_LIMIT);
+      eligible = true;
+    }
+  }
+  if (eligible) history.recordedCycles = Math.min(CHART_LIMIT,history.recordedCycles+1);
+}
+
 function curve(rows, side) {
+  return chartCurve(chartHistory(rows)[side]);
+}
+
+function chartCurve(series) {
   const warmup = 100;
   return checkpoints.map((secondsLeft,i) => {
     const rate = (secondsLeft - 30)/840;
-    let crosses = 0, wins = 0, crossCount = 0, winCount = 0;
-    for (const row of rows) {
-      const point = row.points[i];
-      if (point?.side !== side) continue;
-      if (point.crossed !== null) {
-        crossCount++;
-        if (point.crossed) crosses++;
-      }
-      if (row.winner) {
-        winCount++;
-        if (row.winner === side) wins++;
-      }
-    }
-    const percent = (hits,count,seed) => {
+    const {cross,win} = series[i];
+    const percent = (bits,seed) => {
+      const count = bits.length, hits = bits.replaceAll('0','').length;
       const mock = Math.max(0,warmup-count);
       return Math.round(100*(hits + mock*seed)/(count+mock));
     };
-    return {secondsLeft, crossPercent:percent(crosses,crossCount,rate),
-      winPercent:percent(wins,winCount,1-rate/2), crossCount, winCount};
+    return {secondsLeft, crossPercent:percent(cross,rate),
+      winPercent:percent(win,1-rate/2), crossCount:cross.length, winCount:win.length};
   });
 }
 
@@ -78,6 +98,15 @@ function forecastStats(stats) {
 function createBtcCycles(file) {
   let db, unavailable = false, current = null, live = null, curves;
   const rows = new Map();
+  let history = chartHistory([]);
+  function closingSide({end,target,prices}) {
+    // Reads are strictly chronological, so a final-second read always wins
+    // over the fallback. Receipt must also precede the cutoff.
+    const last = prices.findLast(p => Array.isArray(p) && p.length === 3 &&
+      p.every(Number.isSafeInteger) && p[1] >= end-5000 && p[1] <= p[0] && p[0] < end && p[2] > 0);
+    return last ? (last[2] >= target ? 'YES' : 'NO') : null;
+  }
+
   function open() {
     if (db) return;
     if (file !== ':memory:') {
@@ -93,24 +122,30 @@ function createBtcCycles(file) {
     // Never reinterpret the legacy spot series or its official settlement labels.
     db.exec('PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS event_cycles ('+
       'id TEXT PRIMARY KEY, end INTEGER UNIQUE, target INTEGER, condition TEXT, prices TEXT, points TEXT, winner TEXT)');
+    // Backfill only unresolved, completed event rows from the one-second rule.
+    // Stream prices once to bound memory.
+    if (db.prepare('PRAGMA user_version').get().user_version === 0) {
+      db.exec('BEGIN');
+      const recovered = [];
+      for (const row of db.prepare('SELECT id,end,target,prices FROM event_cycles WHERE points IS NOT NULL AND winner IS NULL').iterate()) {
+        const side = closingSide({...row,prices:JSON.parse(row.prices)});
+        if (side) recovered.push([side,row.id]);
+      }
+      const update = db.prepare('UPDATE event_cycles SET winner=? WHERE id=?');
+      for (const pair of recovered) update.run(...pair);
+      db.exec('PRAGMA user_version=1; COMMIT');
+    }
     for (const row of db.prepare('SELECT id,end,target,condition,points,winner FROM event_cycles ORDER BY end').all()) {
       if (row.points === null) {
         current = {...row,prices:JSON.parse(db.prepare('SELECT prices FROM event_cycles WHERE id=?').get(row.id).prices)};
       } else rows.set(row.id,{...row,points:JSON.parse(row.points)});
     }
     if (rows.size > SLOTS) throw Error('cycle limit exceeded');
-  }
-
-  function expire(now) {
-    const cutoff = now - SLOTS*WINDOW;
-    if (rows.values().next().value?.end <= cutoff) {
-      db.prepare('DELETE FROM event_cycles WHERE end<=? AND points IS NOT NULL').run(cutoff);
-      for (const [id,row] of rows) {
-        if (row.end > cutoff) break;
-        rows.delete(id);
-      }
-      curves = null;
-    }
+    // Bootstrap from held event evidence once. Subsequent closes persist the
+    // chart atomically with the raw row so a restart cannot count it twice.
+    db.exec('CREATE TABLE IF NOT EXISTS event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL)');
+    const saved = db.prepare('SELECT history FROM event_chart WHERE id=1').get();
+    history = saved ? JSON.parse(saved.history) : chartHistory(rows.values());
   }
 
   function advance(now) {
@@ -118,13 +153,16 @@ function createBtcCycles(file) {
     const {id,end,condition,target} = current;
     const points = summarize(current);
     db.exec('BEGIN');
-    // Final local display read only. Both read and receipt must precede close.
-    const last = current.prices.at(-1);
-    const winner = last && last[1] >= end-1000 && last[0] < end
-      ? (last[2] >= target ? 'YES' : 'NO') : null;
+    const winner = closingSide(current);
     db.prepare('UPDATE event_cycles SET points=?,winner=? WHERE id=?').run(JSON.stringify(points),winner,id);
     rows.set(id,{id,end,condition,target,points,winner});
-    expire(now);
+    appendChart(history,{points,winner});
+    db.prepare('INSERT OR REPLACE INTO event_chart(id,history) VALUES(1,?)').run(JSON.stringify(history));
+    if (rows.size > SLOTS) {
+      const oldest = rows.keys().next().value;
+      db.prepare('DELETE FROM event_cycles WHERE id=?').run(oldest);
+      rows.delete(oldest);
+    }
     db.exec('COMMIT');
     current = live = curves = null;
   }
@@ -191,14 +229,13 @@ function createBtcCycles(file) {
   }
 
   function snapshot(now, stopped) {
-    expire(now);
     const side = !stopped && live && current && now >= live.at && now < current.end && live.expires > now
       ? live.side : null;
     const remaining = current ? current.end - now : 0;
     const checkpointSeconds = !stopped && remaining >= 30000 && remaining <= 870000
       ? Math.ceil(remaining/30000)*30 : null;
-    const recordedCycles = rows.size;
-    curves ??= {YES:curve([...rows.values()],'YES'),NO:curve([...rows.values()],'NO')};
+    const {recordedCycles} = history;
+    curves ??= {YES:chartCurve(history.YES),NO:chartCurve(history.NO)};
     return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES']};
   }
 

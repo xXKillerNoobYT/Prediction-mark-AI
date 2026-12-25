@@ -78,7 +78,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.match(await text('simulatedIntervals'),/0:30 – 1:00 .*simulated net \$0.57/);
       assert.match(await text('simulatedIntervals'),/14:30 – 15:00 .*1 unknown .*simulated net Unknown/);
       assert.match(await text('cycleStatus'),/^NO side · 7:30 left/);
-      assert.equal(await text('cycleCoverage'),'42 of 1,344 markets observed · last 14 days');
+      assert.equal(await text('cycleCoverage'),'42 of 672 markets recorded');
       assert.equal(await text('crossPercent'),'50%');
       assert.equal(await text('winPercent'),'75%');
       assert.equal(await text('crossCount'),'30 observed · 70 estimated');
@@ -122,12 +122,13 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('winPercent'),'75%');
       assert.deepEqual(await page.evaluate(()=>messages.filter(t=>t==='PREDICT_ACTIVITY_READ'||t==='WORKFLOW_START'||t==='AUTO_ARM')),['PREDICT_ACTIVITY_READ']);
       await page.evaluate(()=>{
-        stats.recordedCycles=1344;
+        stats.recordedCycles=672;
         Object.assign(stats.points[14],{crossPercent:null,crossCount:0,winPercent:46,winCount:267});
       });
       await page.locator('#refreshSettings').click();
       await page.waitForFunction(()=>document.getElementById('winPercent').textContent==='46%');
       assert.equal(await text('crossPercent'),'—');
+      assert.equal(await text('cycleCoverage'),'672 of 672 markets recorded');
       assert.equal((await page.locator('#crossLine').getAttribute('d')).split('M').length,3);
       assert.equal(await page.locator('#crossDot').getAttribute('r'),'0');
       await page.evaluate(()=>{stats.side=null;stats.checkpointSeconds=null;});

@@ -1028,11 +1028,11 @@ if (globalThis.chrome?.storage) {
     const plot=byId('cyclePlot');
     if(!plot)return;
     const stats=companion?.btcCycleStats,points=stats?.points;
-    const validSample=(percent,count)=>Number.isInteger(count)&&count>=0&&count<=1344
+    const validSample=(percent,count)=>Number.isInteger(count)&&count>=0&&count<=672
       &&(percent===null?count===0:Number.isInteger(percent)&&percent>=0&&percent<=100);
     const valid=Array.isArray(points)&&points.length===29
       &&points.every((p,i)=>p?.secondsLeft===870-i*30&&validSample(p.crossPercent,p.crossCount)&&validSample(p.winPercent,p.winCount))
-      &&Number.isInteger(stats.recordedCycles)&&stats.recordedCycles>=0&&stats.recordedCycles<=1344
+      &&Number.isInteger(stats.recordedCycles)&&stats.recordedCycles>=0&&stats.recordedCycles<=672
       &&points.every(p=>Math.max(p.crossCount,p.winCount)<=stats.recordedCycles);
     plot.hidden=!valid;
     if(!valid){
@@ -1046,7 +1046,7 @@ if (globalThis.chrome?.storage) {
     const checkpoint=index<0?'No active checkpoint':clock(stats.checkpointSeconds)+' left';
     const readAt=new Date(companionCheckedAt).toLocaleTimeString();
     setText('cycleStatus',(side?side+' side':'Side unknown · YES preview')+' · '+checkpoint+' · Read '+readAt);
-    setText('cycleCoverage',stats.recordedCycles+' of 1,344 markets observed · last 14 days');
+    setText('cycleCoverage',stats.recordedCycles+' of 672 markets recorded');
     const weights=n=>n+' observed · '+Math.max(0,100-n)+' estimated';
     const x=i=>36+10*i;
     byId('cycleMarker').setAttribute('d',index<0?'':'M'+x(index)+' 5V115');

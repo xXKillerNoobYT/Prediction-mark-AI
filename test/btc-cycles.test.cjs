@@ -81,7 +81,7 @@ test('both directions cross once despite reversals and gaps, independent of the 
     assert.deepEqual(points[0],{side,crossed:true});
     assert.equal(points[1],undefined);
     const rows=Array(1344).fill({points,winner:side});
-    assert.deepEqual(curve(rows,side)[0],{secondsLeft:870,crossPercent:100,winPercent:100,crossCount:1344,winCount:1344});
+    assert.deepEqual(curve(rows,side)[0],{secondsLeft:870,crossPercent:100,winPercent:100,crossCount:672,winCount:672});
     assert.equal(curve(rows,side==='YES'?'NO':'YES')[0].winCount,0);
     assert.equal(curve(Array(1344).fill({points}),side)[0].winCount,0);
   }
@@ -98,10 +98,11 @@ test('as-of excludes delayed prices and stale prices, touch never crosses, incom
   assert.deepEqual(last(prices),{side:'NO',crossed:null});
 });
 
-test('only a timely final-second event read resolves the chart, including equality and reversals',t=>{
+test('only a timely final-five-second event read resolves the chart, including equality and reversals',t=>{
   for(const [offset,age,value,change,expected] of [
-    [898999,0,'$101.00',undefined,null],[899000,0,'$100.00',undefined,true],
-    [899999,999,'$99.00',undefined,false],[899999,1000,'$101.00',undefined,null],
+    [894999,0,'$101.00',undefined,null],[895000,0,'$100.00',undefined,true],
+    [899999,999,'$99.00',undefined,false],[899999,1000,'$101.00',undefined,true],
+    [899999,4999,'$99.00',undefined,false],[899999,5000,'$101.00',undefined,null],
     [900000,1,'$101.00',undefined,null],[899999,0,'$101.00',(e,i)=>i.status='missing',null],
     [899999,0,'$101.00',(e,i)=>i.status='ambiguous',null],[899999,0,'$101.00',e=>e.conflicts.push('bad'),null],
     [899999,0,'$101.00',e=>e.acquisition.status='incomplete',null],
@@ -122,7 +123,34 @@ test('only a timely final-second event read resolves the chart, including equali
   }
 });
 
-test('restart retains the latest in-window event and expires sparse history after 14 days',t=>{
+test('one-second ledger migration uses only completed event rows with timely evidence',t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'btc-migrate-')),file=path.join(dir,'cycles.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(file);
+  db.exec('CREATE TABLE event_cycles(id TEXT PRIMARY KEY,end INTEGER UNIQUE,target INTEGER,condition TEXT,prices TEXT,points TEXT,winner TEXT)');
+  const put=db.prepare("INSERT INTO event_cycles VALUES(?,?,100,'fixture',?,?,NULL)");
+  const points=JSON.stringify([{side:'YES',crossed:null}]);
+  put.run('a',Q,JSON.stringify([[Q-5000,Q-5000,99],[Q-2000,Q-2000,100]]),points);
+  put.run('b',2*Q,JSON.stringify([[2*Q-5001,2*Q-5001,101]]),points);
+  put.run('c',3*Q,JSON.stringify([[3*Q,3*Q-1,101]]),points);
+  put.run('d',4*Q,JSON.stringify([[4*Q-1500,4*Q-1500,99]]),points);
+  put.run('e',5*Q,JSON.stringify([[5*Q-2000,5*Q-2000,101]]),null);
+  db.close();
+  for(let restart=0;restart<2;restart++){
+    const book=createBtcCycles(file);
+    const snap=book.snapshot(5*Q-1,false);
+    book.close();
+    assert.equal(snap.recordedCycles,2);
+    assert.deepEqual(snap.points[0],{secondsLeft:870,crossPercent:100,crossCount:0,winPercent:50,winCount:2});
+  }
+  const saved=new DatabaseSync(file);
+  assert.deepEqual(saved.prepare('SELECT winner FROM event_cycles ORDER BY end').all().map(r=>r.winner),
+    ['YES',null,null,'NO',null]);
+  saved.close();
+});
+
+test('inactivity beyond 14 days, restart and an unscored cycle never expire chart data',t=>{
   const dir=mkdtempSync(path.join(os.tmpdir(),'btc-cycles-')),file=path.join(dir,'cycles.sqlite');
   const old=new (require('node:sqlite').DatabaseSync)(file);
   old.exec("CREATE TABLE cycles(id TEXT); INSERT INTO cycles VALUES('legacy')");
@@ -130,7 +158,7 @@ test('restart retains the latest in-window event and expires sparse history afte
   let book=createBtcCycles(file);
   t.after(()=>{book.close();rmSync(dir,{recursive:true,force:true});});
   record(book,1,30000,'$101.00');
-  record(book,1,899000,'$99.00');
+  record(book,1,898000,'$99.00');
   record(book,1,899999,'$101.00');
   book.close();
   book=createBtcCycles(file);
@@ -139,28 +167,75 @@ test('restart retains the latest in-window event and expires sparse history afte
   book=createBtcCycles(file);
   assert.deepEqual(book.snapshot(1346*Q-1,false).points[0],
     {secondsLeft:870,crossPercent:100,crossCount:1,winPercent:51,winCount:1});
-  assert.equal(book.snapshot(1346*Q,false).recordedCycles,0);
+  const before=book.snapshot(2*Q,false);
+  assert.equal(before.recordedCycles,1);
+  assert.deepEqual(book.snapshot(5000*Q,false),before);
+  record(book,5000,30000,'$101.00');
+  book.advance(5001*Q);
+  book.close();
+  book=createBtcCycles(file);
+  assert.deepEqual(book.snapshot(9999*Q,false),before);
 });
 
-test('duplicate replay and chronological replacement at 1343/1344/1345',t=>{
+test('only the 673rd eligible outcome displaces the oldest, despite duplicate replay',t=>{
   const book=createBtcCycles(':memory:');
   t.after(()=>book.close());
-  record(book,1,30000,'$101.00');
-  record(book,1,30000,'$101.00');
-  record(book,1,899000,'$99.00');
-  for(let n=2;n<=1345;n++){
+  for(let n=1;n<=673;n++){
     record(book,n,30000,'$101.00');
+    record(book,n,30000,'$101.00');
+    record(book,n,899000,n<=4?'$101.00':'$99.00');
     book.advance((n+1)*Q);
-    if(n<1343)continue;
+    if(n<671)continue;
     const snap=book.snapshot((n+1)*Q,false);
-    assert.equal(snap.recordedCycles,Math.min(n,1344));
-    assert.equal(snap.points[0].crossCount,n>1344?0:1);
-    assert.equal(snap.points[0].winCount,n>1344?0:1);
+    assert.equal(snap.recordedCycles,Math.min(n,672));
+    assert.equal(snap.points[0].crossCount,n-4);
+    assert.equal(snap.points[0].winCount,Math.min(n,672));
+    assert.equal(snap.points[0].winPercent,n===673?0:1);
   }
 });
 
+test('sparse chart history outlives raw FIFO rollover and persists across restart',t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'btc-fifo-')),file=path.join(dir,'cycles.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const {DatabaseSync}=require('node:sqlite');
+  const db=new DatabaseSync(file);
+  db.exec('CREATE TABLE event_cycles(id TEXT PRIMARY KEY,end INTEGER UNIQUE,target INTEGER,condition TEXT,prices TEXT,points TEXT,winner TEXT); BEGIN');
+  const put=db.prepare("INSERT INTO event_cycles VALUES(?,?,100,'fixture','[]',?,'YES')");
+  for(let n=1;n<=1344;n++) put.run(String(n),n*Q,JSON.stringify([{side:n===1?'YES':'NO',crossed:true}]));
+  db.exec('COMMIT');
+  db.close();
+  let book=createBtcCycles(file);
+  record(book,2000,60000,'$101.00');
+  record(book,2000,899500,'$101.00');
+  book.advance(2001*Q);
+  book.close();
+  book=createBtcCycles(file);
+  const snap=book.snapshot(4000*Q,false);
+  book.close();
+  assert.equal(snap.recordedCycles,672);
+  assert.equal(snap.points[0].crossCount,1);
+  assert.equal(snap.points[0].winCount,1);
+  assert.equal(snap.points[1].winCount,1);
+  const saved=new DatabaseSync(file);
+  assert.equal(saved.prepare('SELECT count(*) AS n FROM event_cycles').get().n,1344);
+  assert.equal(saved.prepare('SELECT min(end) AS first FROM event_cycles').get().first,2*Q);
+  saved.close();
+});
+
+test('newest 672 qualifying outcomes independently per side, checkpoint and line',()=>{
+  const rows=Array.from({length:1344},(_,i)=>({
+    points:[{side:'YES',crossed:i<672?true:i<1008?false:null},
+      {side:i<672?'YES':'NO',crossed:false}],
+    winner:i<672?'YES':i<1008?null:'NO'
+  }));
+  const yes=curve(rows,'YES');
+  assert.deepEqual(yes[0],{secondsLeft:870,crossCount:672,crossPercent:50,winCount:672,winPercent:50});
+  assert.deepEqual(yes[1],{secondsLeft:840,crossCount:672,crossPercent:0,winCount:672,winPercent:100});
+  assert.deepEqual(curve(rows,'NO')[1],{secondsLeft:840,crossCount:672,crossPercent:0,winCount:336,winPercent:100});
+});
+
 test('each line replaces 100 mock weights independently, with a stable rolling feed',()=>{
-  for(const n of [0,15,29,30,90,99,100,101,1344]){
+  for(const n of [0,15,29,30,90,99,100,101,672]){
     const rows=Array.from({length:n},()=>({points:[{side:'NO',crossed:false}],winner:'YES'}));
     const points=curve(rows,'NO');
     const p=points[0];
