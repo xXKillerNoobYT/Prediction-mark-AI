@@ -4,14 +4,14 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {createProviderSession}=require('../companion/provider-session.cjs');
 const start=Date.parse('2026-12-25T15:00:00.000Z'),iso=ms=>new Date(ms).toISOString();
 const quarter=900000;
-function providerFixture(limit=3){
+function providerFixture(limit=3,resumeScope){
   let time=start+quarter+1000;
   const control={action:'start',newSession:true,commandId:2,...(limit?{autoContinuation:true}:{}),
     autoStartWindow:{requestedAt:start+60000,anchorStart:iso(start),deadline:limit?iso(start+limit*quarter):null,limit}};
   const capture={status:'paired',generation:'observer',cycleId:10,capturedAt:iso(time)};
   const safety={state:'healthy',ready:true,resumeAvailable:true,incidentId:null,observerInstanceId:'worker',observerGeneration:'observer'};
   let trust=true,calls=0;
-  const provider=createProviderSession({now:()=>time,getSafety:()=>safety,getContext:()=>({current:{liveUsable:true,usable:true,observation:{
+  const provider=createProviderSession({now:()=>time,getSafety:()=>safety,resumeSafety:id=>resumeScope?resumeScope(safety,id):true,getContext:()=>({current:{liveUsable:true,usable:true,observation:{
     roundKey:'synthetic',window:{start:iso(time-time%quarter),end:iso(time-time%quarter+quarter)},acquisition:capture
   }}}),ratingsPublishReady:()=>trust,appendForecast(){},fetchImpl:async()=>{calls++;throw Error('unexpected request');}});
   provider.configure({key:'synthetic-offline-only',commandId:1});
@@ -54,8 +54,8 @@ async function drainUntil(condition){
   for(let n=0;n<100&&!condition();n++)await new Promise(setImmediate);
   assert.ok(condition(),'synthetic worker did not advance');
 }
-function workerFixture(limit){
-  let now=start+quarter-10000,listener,workflowState={state:'stopped',mode:'manual',stopPending:false,recoveryPending:false,automatic:{state:'disarmed'}};
+function workerFixture(limit,previous='stopped'){
+  let now=start+quarter-10000,listener,workflowState={state:previous,mode:'manual',stopPending:false,recoveryPending:false,automatic:{state:'disarmed'}};
   const issued=[],requestIds=[],timers=[],state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:7,collectorReadyCommandId:7,observation:{sourceUrl:event}};
   const tabs={1:{url:event},2:{url:spotUrl}};
   let bus=null, ticket=null;
@@ -110,7 +110,7 @@ function workerFixture(limit){
     state.observationBinding={roundKey:key,collectorCommandId:7,eventTabId:1,sourceUrl:event};
     state.spot={observedAt:iso(now)};
   };
-  return {issued,call,request,state,now:()=>now,before,tick,pair,waiting:()=>c.waiting(),ticket(value){ticket=value;},
+  return {issued,call,request,state,now:()=>now,before,tick,pair,waitTick:()=>drainUntil(()=>timers.length>0),jump(at){now=at;},waiting:()=>c.waiting(),ticket(value){ticket=value;},
     setTransport(generation,seq,hard,at){fixture.setTransport(generation,seq,hard,at);c.setTransport(generation);}};
 }
 
@@ -141,7 +141,8 @@ for(const [fault,limit] of [['resume',3],['unlimited',0],['Stop',3],['disarm',3]
     w.pair('new');
     await w.tick(later+2000);
     assert.equal(w.issued.length,0,'missing ticket does not start Jev or Auto');
-    w.ticket({snapshot:{verified:true}});
+    w.ticket({snapshot:{verified:true,ticket:{verified:true},binding:{tabId:1,documentId:'doc-1',collectorCommandId:7,
+      roundKey:w.state.observation.roundKey,sourceUrl:event,contractFingerprint:w.state.observation.roundKey}}});
     w.pair('new');
     await w.tick(later+3000);
     const result=await task;
@@ -215,4 +216,70 @@ test('ARM advisory fallback preserves the confirmed window without continuation 
     assert.equal(result.recommendation,null);
     assert.equal(f.calls(),0);
   }finally{f.provider.stop();}
+});
+
+test('ARM rejects an untrusted pair before mutating a resumable incident',()=>{
+  let acknowledgements=0;
+  const f=providerFixture(3,(safety,id)=>{
+    assert.equal(id,'held-original');
+    acknowledgements++;
+    Object.assign(safety,{state:'healthy',ready:true,incidentId:null});
+    return true;
+  });
+  try{
+    Object.assign(f.safety,{state:'paused',ready:false,incidentId:'held-original',resumeAvailable:true});
+    f.untrust();
+    const status=f.provider.control({...f.control,acknowledgedIncidentId:'held-original'});
+    assert.equal(status.running,false);
+    assert.equal(status.safety.incidentId,'held-original');
+    assert.equal(acknowledgements,0);
+    assert.equal(f.calls(),0);
+  }finally{f.provider.stop();}
+});
+
+for(const fault of ['split_action','wrong document','wrong round','split_book'])test('ARM deferred current ticket '+fault,async()=>{
+  const w=workerFixture(3),pending=await w.call(w.request),task=w.waiting();
+  assert.equal(pending.autoStartPending,true);
+  w.pair('original');
+  const key=w.state.observation.roundKey;
+  const binding={tabId:1,documentId:fault==='wrong document'?'other-document':'doc-1',
+    collectorCommandId:7,roundKey:fault==='wrong round'?'other-round':key,sourceUrl:event,contractFingerprint:key};
+  const verified=fault.startsWith('wrong');
+  w.ticket({snapshot:{verified,ticket:{verified,...(!verified?{identityReason:fault}:{})},binding}});
+  await w.tick(w.before+2000);
+  assert.equal(w.issued.length,0,'deferred Start must await a verified current ticket');
+  if(fault==='split_book'){
+    const wait=await w.call({type:'WORKFLOW_STATUS'});
+    assert.equal(wait.autoStartPending,true);
+    w.ticket({snapshot:{verified:true,ticket:{verified:true},binding}});
+    await w.tick(w.before+3000);
+    assert.equal((await task).state,'running');
+    assert.equal(w.issued.length,1);
+  }else{
+    const result=await task;
+    assert.equal(result.status,'app_entry_blocked');
+    assert.equal(result.reason,'private_identity_unverified');
+  }
+});
+
+for(const stop of [false,true])test('ARM deferred expiry replaces a completed Manual '+(stop?'until explicit Stop':'with Auto zero'),async()=>{
+  const w=workerFixture(1,'completed'),pending=await w.call(w.request),task=w.waiting();
+  assert.equal(pending.autoStartPending,true);
+  assert.equal(pending.mode,'auto');
+  const end=start+quarter+1000;
+  await w.waitTick();
+  w.jump(end);
+  const terminal=await w.call({type:'WORKFLOW_STATUS'});
+  assert.equal(terminal.state,'completed');
+  assert.equal(terminal.mode,'auto');
+  assert.equal(terminal.remainingCycles,0);
+  if(stop)await w.call({type:'WORKFLOW_STOP'});
+  await w.tick(end);
+  await task;
+  const final=await w.call({type:'WORKFLOW_STATUS'});
+  assert.equal(final.state,stop?'stopped':'completed');
+  assert.equal(final.reason,stop?'user_stopped':'countdown_complete');
+  assert.equal(final.mode,stop?'manual':'auto');
+  if(!stop)assert.equal(final.remainingCycles,0);
+  assert.equal(w.issued.length,0);
 });

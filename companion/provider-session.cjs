@@ -772,11 +772,8 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     return w.anchorStart===new Date(anchor).toISOString()
       &&(w.limit===0?w.deadline===null:w.deadline===new Date(anchor+w.limit*900000).toISOString()&&at<anchor+w.limit*900000);
   }
-  function autoStartPairCurrent(body){
-    const safety=getSafety();
-    const ready=body.purpose==='ratings_only'?matchesRatingsStart(safety,body)
-      :safety?.ready===true&&safety.state==='healthy'&&safety.incidentId===null;
-    if(!ready||!safety.observerInstanceId||!safety.observerGeneration)return false;
+  function autoStartPairCurrent(body,safety){
+    if(!safety?.observerInstanceId||!safety.observerGeneration)return false;
     let packet;
     try{packet=readContext(settings);}catch{return false;}
     const o=packet?.current?.observation,pair=o?.acquisition,at=now();
@@ -812,12 +809,19 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       const research=body.purpose==='ratings_only';
       if(research && (busy||running))return status();
       if(!validFeedStart(body,safety))throw Error('public feed start unavailable');
+      if(body.autoStartWindow&&!autoStartPairCurrent(body,safety))return status();
       if(research
         ? !matchesRatingsStart(safety,body)
         : safety&&(!safety.resumeAvailable||!resumeSafety(body.acknowledgedIncidentId,body.manualPublicFeedResume??body.currentMarketResume))){
         cancel();running=false;lastForecast=null;state='safety_paused';return status();
       }
-      if(body.autoStartWindow&&!autoStartPairCurrent(body))return status();
+      if(body.autoStartWindow){
+        const scoped=getSafety();
+        const ready=research?matchesRatingsStart(scoped,body)
+          :scoped?.ready===true&&scoped.state==='healthy'&&scoped.incidentId===null;
+        if(!ready||scoped.observerInstanceId!==safety.observerInstanceId||scoped.observerGeneration!==safety.observerGeneration
+          ||!autoStartPairCurrent(body,scoped))return status();
+      }
       if(key)analysisIntent=bindContinuation({startedAt:now(),generation:safety?.observerGeneration||null,instanceId:safety?.observerInstanceId||null,
         ...((body.manualContinuation===true||body.autoContinuation===true)&&safety?.observerInstanceId&&safety?.observerGeneration
           ?{continuationMode:body.autoContinuation===true?'auto':'manual'}:{}),
