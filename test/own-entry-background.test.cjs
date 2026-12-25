@@ -2171,7 +2171,73 @@ test('DEC25 Manual Buy checks the scope again after the companion reply',async()
     else assert.notEqual(result.state,'running',fault);
     assert.equal(f.state.appOwnedEntryJournal.ledger.runs.some(r=>r.closedAt===null),false,fault);
     assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,1);assert.equal(f.clicks(),0);
+    if(['Stop','generation','ledger'].includes(fault)){
+      f.broker.ticket={verified:false,reason:'current_market_not_verified'};
+      const retry=await f.call(targetRequest);
+      assert.notEqual(retry.state,'running',fault);
+      assert.equal(posts,1,fault);
+      assert.equal(f.state.appOwnedEntryJournal.ledger.runs.some(r=>r.closedAt===null),false,fault);
+    }
   }
+});
+
+for(const fault of ['unverified','observed','held','side','mode','document','collector','read failure','Stop during read'])
+test('DEC25 Manual Buy revalidates the native ticket after authorization / '+fault,async()=>{
+  const f=await manualBuyCycle('NO',8),send=f.context.fetch,original=structuredClone(f.state.appOwnedEntryJournal);
+  let checks=0;
+  f.context.fetch=async(url,options)=>{
+    const reply=await send(url,options);
+    if(!url.endsWith('/safety/prior-order-start'))return reply;
+    checks++;
+    const b=f.broker;
+    if(fault==='unverified')b.ticket={verified:false,reason:'current_market_not_verified'};
+    if(fault==='observed')b.entryObservedFor=b.binding.contractFingerprint;
+    if(fault==='held')b.position={state:'held',side:'YES',quantity:1};
+    if(fault==='side')b.binding={...b.binding,side:'YES'};
+    if(fault==='mode')b.binding={...b.binding,mode:'CLOSE'};
+    if(fault==='document')b.binding={...b.binding,documentId:'new-document'};
+    if(fault==='collector')b.binding={...b.binding,collectorCommandId:2};
+    if(fault==='read failure'||fault==='Stop during read'){
+      const tabs=f.context.chrome.tabs,route=tabs.sendMessage;
+      tabs.sendMessage=async(tab,message,...rest)=>{
+        if(message.event==='READ'){
+          if(fault==='read failure')throw Error('read failed');
+          await f.call({type:'WORKFLOW_STOP'});
+        }
+        return route(tab,message,...rest);
+      };
+    }
+    return reply;
+  };
+  const result=await f.call(targetRequest);
+  assert.equal(checks,1);
+  assert.notEqual(result.state,'running');
+  assert.deepEqual(f.state.appOwnedEntryJournal,original);assert.equal(f.clicks(),0);
+  assert.equal(f.publicRequests.some(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start'),false);
+});
+
+for(const state of ['UNKNOWN','DISPATCHED'])for(const mode of ['manual','auto'])
+test('DEC25 Manual Buy clearance cannot be reused by '+mode+' / '+state,async()=>{
+  const f=await manualBuyCycle('NO',8);
+  f.state.appOwnedEntryJournal.ledger.attempts[0].state=state;
+  const first=await f.call(targetRequest);
+  assert.equal(first.state,'running');assert.notEqual(first.purpose,'ratings_only');
+  await f.call({type:'WORKFLOW_STOP'});
+  assert.equal(f.provider.safety.ready,true);
+  const prior=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  f.broker.ticket={verified:false,reason:'current_market_not_verified'};
+  const retry=await f.call({...targetRequest,mode});
+  assert.notEqual(retry.state,'running',JSON.stringify(retry));
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).automatic.state,'disarmed');
+  f.broker.ticket={verified:true,stage:'ENTRY'};
+  const verified=await f.call({...targetRequest,mode});
+  if(mode==='manual'){
+    assert.equal(verified.state,'running',JSON.stringify(verified));
+    assert.ok(await f.prepare({side:'NO',expectedScore:9}));
+  }else assert.notEqual(verified.state,'running');
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior);
+  assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/safety/prior-order-start')).length,1);
+  assert.equal(f.clicks(),0);
 });
 
 test('PMAI-12 unattributed historical reservations allow only a funded fresh Manual review',async()=>{

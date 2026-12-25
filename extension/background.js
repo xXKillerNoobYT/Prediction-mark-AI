@@ -345,18 +345,23 @@ function manualRatingsBlocker(proof,book,safety){
   }
   return verifiedCurrentRound(proof,book,priorOnly)?null:'own_ledger_unavailable';
 }
-function manualTargetAudit(proof,book,safety){
-  const audit=currentEntryAudit(proof,book),prior=Date.parse(safety.priorExecutionWindowStart);
+function manualTargetLedger(proof,book){
+  const audit=currentEntryAudit(proof,book);
   if(!audit||book.earlierAttemptsOnly!==true||book.activeRun!==null||book.priorMarketSubmissionHeld!==true
     ||!book.priorOwnedRounds?.length||!book.priorOwnedRounds.every(row=>row.historical===true)
-    ||!boundPriorHold(safety,prior)||audit.coverageStartedAt>prior
-    ||audit.validatedAt<Date.parse(proof.observation.window.start)||manualRatingsBlocker(proof,book,safety)!==null)return null;
+    ||audit.validatedAt<Date.parse(proof.observation.window.start))return null;
+  return audit;
+}
+function manualTargetAudit(proof,book,safety){
+  const audit=manualTargetLedger(proof,book),prior=Date.parse(safety.priorExecutionWindowStart);
+  if(!audit||!boundPriorHold(safety,prior)||audit.coverageStartedAt>prior||manualRatingsBlocker(proof,book,safety)!==null)return null;
   return {...audit,schema:'manual-current-entry-audit/v1'};
 }
 function manualTargetTicket(snapshot,proof,state){
   const binding=snapshot?.binding,age=Date.now()-Date.parse(snapshot?.observedAt);
   return snapshot?.ticket?.verified===true&&snapshot.ticket.stage==='ENTRY'&&snapshot.liveUsable===true
     &&age>=0&&age<5000&&binding?.mode==='BUY'&&['YES','NO'].includes(binding.side)
+    &&typeof binding.documentId==='string'&&!!binding.documentId
     &&binding.tabId===state.eventTabId&&binding.collectorCommandId===state.collectorCommandId
     &&['sourceUrl','roundKey','contractFingerprint'].every(key=>binding[key]===proof.binding[key])
     &&snapshot.contractFingerprint===binding.contractFingerprint&&!OrderSizing.currentEntrySeen(snapshot)
@@ -369,9 +374,10 @@ async function authorizePriorMarketStart(attempt,book,current){
   const unresolved=book.reason==='own_submission_unresolved',mode=attempt.message.mode;
   attempt.entryDiagnosticReason=null;
   const state=await chrome.storage.local.get(entryMarketKeys),proof=entryMarketProof(state);
-  const manualTarget=mode==='manual'&&state.observation&&Market.settlementFamily(
+  const target=state.observation&&Market.settlementFamily(
     PublicRecords.snapshot(proof?.observation??state.observation,state.spot,false,'unknown',Date.now()))==='closing_brti_at_least_target';
-  if(manualTarget&&unresolved)attempt.manualTargetHold=true;
+  const manualTarget=mode==='manual'&&target;
+  if(manualTarget&&unresolved)attempt.targetEntryHold=true;
   if(!proof)attempt.entryDiagnosticReason='current_market_unverified';
   if(!proof||!quiet())return null;
   const readScoped=market=>ownExecution.readBook(market.binding,{...market,mode},{checkRatingsWindow:manualTarget===true});
@@ -397,15 +403,40 @@ async function authorizePriorMarketStart(attempt,book,current){
   if(ratingsOnly&&(provider.safety.ready!==false||manualPublicFeedResume))return null;
   const recovered=manualPublicFeedResume?.market;
   if(recovered&&(recovered.roundKey!==proof.binding.roundKey||!samePublicContract(recovered,proof.identity)))return null;
+  const mutation=lastTicketMutation,version=collectorBindingVersion,nav=tabNavigationVersions.get(state.eventTabId);
+  const targetQuiet=()=>quiet()&&automaticQuiet()&&mutation===lastTicketMutation
+    &&version===collectorBindingVersion&&nav===tabNavigationVersions.get(state.eventTabId);
+  async function verifyTargetEntry(previous){
+    if(!targetQuiet())return null;
+    const fresh=(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot;
+    if(!fresh||!targetQuiet())return null;
+    const verified=await readScoped(proof);
+    const after=await chrome.storage.local.get(entryMarketKeys),latest=entryMarketProof(after);
+    if(!targetQuiet()||verified.ledgerId!==scoped.ledgerId||verified.revision!==scoped.revision
+      ||after.eventTabId!==state.eventTabId||after.collectorCommandId!==state.collectorCommandId
+      ||!latest||latest.observation.acquisition.generation!==provider.safety.observerGeneration
+      ||latest.binding.contractFingerprint!==proof.binding.contractFingerprint||!samePublicContract(latest.identity,proof.identity)
+      ||!manualTargetTicket(fresh,latest,after)||!manualTargetLedger(latest,verified))return null;
+    if(previous&&(!['documentId','side','mode'].every(key=>fresh.binding[key]===previous.binding[key])
+      ||!manualTargetAudit(latest,verified,provider.safety)))return null;
+    return {book:verified,proof:{...latest,mode},manualPublicFeedResume};
+  }
+  // A supervisor may have scoped the previous incident before a Stop or a failed startup.
+  // Its healthy status cannot attest the current ticket or authorize Auto on a later start.
+  if(target&&unresolved&&(provider.safety.ready===true||manualPublicFeedResume)){
+    attempt.targetEntryHold=true;
+    if(!manualTarget||provider.safety.state!=='healthy'||provider.safety.ready!==true
+      ||provider.safety.incidentId!==null||!manualTargetLedger(proof,scoped))return null;
+    return verifyTargetEntry(null);
+  }
   if(provider.safety.ready!==true&&!manualPublicFeedResume){
-    if(manualTarget&&provider.safety.reasons?.includes('execution_uncertain'))attempt.manualTargetHold=true;
+    if(manualTarget&&provider.safety.reasons?.includes('execution_uncertain'))attempt.targetEntryHold=true;
     if(provider.safety.ratingsOnlyReady!==true||!provider.safety.incidentId)return null;
     if(!scoped.priorOrderMarkets?.length&&provider.safety.boundPriorExecution!==true){
       attempt.entryDiagnosticReason='promotion_scope_history';
       return null;
     }
-    const mutation=lastTicketMutation;
-    const ticket=manualTarget&&automaticQuiet()&&manualTargetAudit(proof,scoped,provider.safety)
+    const ticket=manualTarget&&targetQuiet()&&manualTargetAudit(proof,scoped,provider.safety)
       ?(await requestPrivate({type:'privateTicket',event:'READ'}))?.snapshot:null;
     const latestState=await chrome.storage.local.get(entryMarketKeys),captured=entryMarketProof(latestState);
     if(!quiet()||!captured||captured.binding.contractFingerprint!==proof.binding.contractFingerprint
@@ -413,12 +444,12 @@ async function authorizePriorMarketStart(attempt,book,current){
     const checked=await readScoped(captured);
     if(!quiet()||checked.ledgerId!==scoped.ledgerId||checked.revision!==scoped.revision)return null;
     const audit=manualTarget
-      ?ticket&&mutation===lastTicketMutation&&automaticQuiet()&&manualTargetTicket(ticket,captured,latestState)
+      ?ticket&&targetQuiet()&&manualTargetTicket(ticket,captured,latestState)
         &&manualTargetAudit(captured,checked,provider.safety)
       :currentEntryAudit(captured,checked);
     const ratingsFallback=()=>{
       const safety=provider.safety;
-      if(!attempt.manualTargetHold)return null;
+      if(!attempt.targetEntryHold)return null;
       attempt.entryDiagnosticReason=manualRatingsBlocker(captured,checked,safety);
       if(attempt.entryDiagnosticReason!==null)return null;
       return {async verifyManualRatings(next){
@@ -446,15 +477,7 @@ async function authorizePriorMarketStart(attempt,book,current){
     }
     if(authorized?.state!=='healthy'||authorized.ready!==true||authorized.incidentId!==null
       ||authorized.observerGeneration!==provider.safety.observerGeneration)return null;
-    if(manualTarget){
-      if(!quiet())return null;
-      const verified=await readScoped(captured);
-      const after=await chrome.storage.local.get(entryMarketKeys),latest=entryMarketProof(after);
-      if(!quiet()||mutation!==lastTicketMutation||!automaticQuiet()||verified.ledgerId!==checked.ledgerId
-        ||verified.revision!==checked.revision||!latest||!samePublicContract(latest.identity,captured.identity)
-        ||!manualTargetTicket(ticket,latest,after)||!manualTargetAudit(latest,verified,provider.safety))return null;
-      return {book:verified,proof:{...latest,mode},manualPublicFeedResume};
-    }
+    if(manualTarget)return verifyTargetEntry(ticket);
   }else if(!unresolved&&!scoped.historicalAccounting)return null;
   const latest=entryMarketProof(await chrome.storage.local.get(entryMarketKeys));
   if(!quiet()||!latest||latest.binding.contractFingerprint!==proof.binding.contractFingerprint
@@ -626,7 +649,7 @@ async function prepareOwnedWorkflow(attempt,valid){
         }
       }
       if(!current())return workflow.status();
-      if(!priorMarket&&attempt.manualTargetHold)throw Error('own_submission_unresolved');
+      if(!priorMarket&&attempt.targetEntryHold)throw Error('own_submission_unresolved');
       if(priorMarket?.book)book=priorMarket.book;
     }
     if(priorMarket?.verifyManualRatings||!priorMarket&&message.requireStopped===true&&book.reason==='own_submission_unresolved'
