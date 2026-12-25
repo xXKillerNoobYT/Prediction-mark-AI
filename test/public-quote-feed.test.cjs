@@ -374,6 +374,33 @@ test('passive fetch preserves promise and arguments and never reads private endp
   guard.stop();
 });
 
+test('MAIN forwards a blocked page analytics request once and still delivers the next public quotes',async()=>{
+  const {win,calls,messages}=browser();
+  Object.assign(win,{URL,Date:class extends Date{static now(){return T;}},location:{origin:'https://robinhood.com'}});
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/public-quote-main.js'),'utf8'),win);
+  const receiver=Feed.createReceiver(win,{now:()=>T,market:Market});
+  const url='https://metrics.example.invalid/g/collect?en=FCP',init={method:'POST',keepalive:true};
+  const blocked=new TypeError('Failed to fetch');
+  win.nextResponse=Promise.reject(blocked);
+  const result=win.fetch(url,init);
+  assert.equal(result,win.nextResponse);
+  await assert.rejects(result,error=>error===blocked);
+  await flush();
+  assert.deepEqual(calls,[['fetch',url,init]]);
+  assert.equal(calls[0][2],init);
+  assert.deepEqual(messages.map(message=>message.type),['ready']);
+
+  for(const [endpoint,body]of [[EVENT_URL,metadata()],[QUOTE_URL,quotes()]]){
+    win.nextResponse=Promise.resolve(response(endpoint,body));
+    await win.fetch(endpoint);await flush();
+  }
+  const value=receiver.read(observation(),T);
+  assert.equal(value.status,'verified');
+  assert.deepEqual(value.pairs.map(pair=>[pair.side,pair.bid,pair.ask]),[['YES',42,43],['NO',55,60]]);
+  assert.deepEqual(calls.map(call=>call[1]),[url,EVENT_URL,QUOTE_URL]);
+  receiver.stop();
+});
+
 test('passive XHR preserves native calls and ignores private, malformed and unsuccessful responses',()=>{
   const b=browser(),guard=install(b.win,Feed,{now:()=>T});
   const xhr=new b.win.XMLHttpRequest();assert.equal(xhr.open('GET',QUOTE_URL,true),'open-result');
