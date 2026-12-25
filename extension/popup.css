@@ -68,6 +68,13 @@ body #entryIntervals h3{font-size:13px;margin:12px 0 5px}
 body #entryIntervals p{margin:4px 0;line-height:1.5}
 body .interval-estimate{background:var(--j-soft);padding:1px 10px 6px;border-radius:8px;margin:12px 0}
 body #entryEstimate{color:var(--j-accent);font-size:16px}
+body .feed-watch{min-width:0;font-variant-numeric:tabular-nums}
+body .feed-watch .cycle-key[hidden]{display:none}
+body .feed-watch .cycle-key strong{font-size:17px}
+body .feed-watch details{margin-top:12px}
+body .feed-watch table{font-size:12px;width:100%;text-align:right;margin:10px 0}
+body .feed-watch :is(th,td){padding:4px 0}
+body .feed-watch tr>:first-child{text-align:left}
 body .cycle-chart{min-width:0;font-variant-numeric:tabular-nums}
 body .cycle-chart p{margin-top:5px}
 body .cycle-key{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0 4px;font-size:12px}

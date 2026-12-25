@@ -45,7 +45,14 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
         window.stats={recordedCycles:42,side:'NO',checkpointSeconds:450,
           points:Array.from({length:29},(_,i)=>({secondsLeft:870-i*30,crossPercent:Math.round(100-i*100/28),
             winPercent:Math.round(50+i*50/28),crossCount:30,winCount:20}))};
-        window.fetch=async url=>({ok:true,json:async()=>url.endsWith('/snapshot')?{btcCycleStats:structuredClone(stats)}:{}});
+        const at=new Date().toISOString();
+        const sample={count:8,correlation:0.72};
+        const btcComparison={status:'observing',asOf:at,latest:{eventUsd:61002.75,spotUsd:61001,
+          eventObservedAt:at,spotObservedAt:at},lags:[{minutes:1,eventLeads:sample,spotLeads:{count:2,correlation:null}}]};
+        const logWatch={active:['manual_start_mismatch'],pending:0,webhookEnabled:true,persistence:'durable',
+          recent:[{code:'manual_start_mismatch',state:'opened',delivery:'sent',at}]};
+        window.fetch=async url=>({ok:true,json:async()=>url.endsWith('/snapshot')?
+          {btcCycleStats:structuredClone(stats),btcComparison,logWatch}:{}});
       });
       await page.goto(pathToFileURL(path.resolve(__dirname,'../extension/'+surface+'.html')).href);
       const chart=page.locator('#activity .cycle-chart');
@@ -54,6 +61,13 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       await page.locator('#activityTab').click();
       assert.deepEqual(errors,[]);
       assert.equal(await chart.isVisible(),true);
+      assert.equal(await text('eventIndex'),'$61,002.75');
+      assert.equal(await text('spotIndex'),'$61,001.00');
+      assert.equal(await text('feedGap'),'Event chart is $1.75 above spot.');
+      assert.match(await text('alertsRecent'),/Manual startup blocked.*sent/);
+      await page.locator('#feedWatch details').first().locator('summary').click();
+      assert.deepEqual(await page.locator('#lagRows tr').nth(1).locator('td').allTextContents(),['1 min','0.72 (8)','— (2)']);
+      assert.equal(await page.locator('#feedWatch').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       assert.equal(await page.locator('#activity #readPredictActivity').isVisible(),true);
       assert.equal(await page.locator('#activity #tradeHistory').isVisible(),true);
       assert.equal(await text('actualWinRate'),'60%');

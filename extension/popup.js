@@ -960,6 +960,55 @@ if (globalThis.chrome?.storage) {
     }
   }
 
+  function renderFeedWatch(){
+    const rows=byId('lagRows');
+    if(!rows)return;
+    const report=companion?.btcComparison,latest=report?.latest,at=Date.now();
+    const recent=stamp=>{const age=at-Date.parse(stamp);return age>=0&&age<5000;};
+    const priced=value=>Number.isFinite(value)&&value>0;
+    const show=report?.status==='observing'&&recent(report.asOf)&&recent(latest?.eventObservedAt)
+      &&recent(latest?.spotObservedAt)&&priced(latest.eventUsd)&&priced(latest.spotUsd);
+    const reasons={ambiguous:'Multiple chart prices found.',missing:'Waiting for a labeled current price on the event chart.',
+      stale:'Waiting for both prices to update.',crossWindow:'Waiting for a pair from one market.',inactive:'Waiting for Observer.'};
+    const usd=n=>n.toLocaleString('en-US',{style:'currency',currency:'USD'});
+    const local=stamp=>new Date(stamp).toLocaleTimeString();
+    setText('feedStatus',show?'Latest paired observations':reasons[report?.reason]||'Waiting for paired prices…');
+    byId('feedPrices').hidden=!show;
+    setText('eventIndex',show?usd(latest.eventUsd):'');
+    setText('indexTime',show?local(latest.eventObservedAt):'');
+    setText('spotIndex',show?usd(latest.spotUsd):'');
+    setText('spotTime',show?local(latest.spotObservedAt):'');
+    const gap=show?Math.round((latest.eventUsd-latest.spotUsd)*100)/100:0;
+    setText('feedGap',!show?'':gap===0?'Prices match to the cent.':'Event chart is '+usd(Math.abs(gap))+(gap>0?' above':' below')+' spot.');
+    const sample=side=>{
+      if(!Number.isSafeInteger(side?.count)||side.count<0)return '—';
+      const r=side.correlation;
+      return (side.count>=3&&Number.isFinite(r)&&Math.abs(r)<=1?r.toFixed(2):'—')+' ('+side.count+')';
+    };
+    const table=[0,1,3,5].map(minutes=>{
+      const lag=report?.lags?.find?.(row=>row?.minutes===minutes);
+      return [minutes?minutes+' min':'Same',sample(lag?.eventLeads),sample(lag?.spotLeads)];
+    });
+    if(rows.dataset.values!==JSON.stringify(table)){
+      rows.replaceChildren(...table.map(values=>{
+        const tr=document.createElement('tr');
+        for(const value of values){const td=document.createElement('td');td.textContent=value;tr.append(td);}
+        return tr;
+      }));
+      rows.dataset.values=JSON.stringify(table);
+    }
+    const excluded=report?.excluded;
+    setText('excludedPairs',excluded?['missing','ambiguous','stale','crossWindow'].map(key=>
+      (Number.isSafeInteger(excluded[key])?excluded[key]:'—')+' '+(key==='crossWindow'?'other window':key)).join(' · '):'');
+    const watch=companion?.logWatch;
+    const names={manual_start_mismatch:'Manual startup blocked',stale_data:'Data stale',incomplete_data:'Pair incomplete',
+      recovery_fault:'Recovery failed',transport_fault:'Connection lost',log_unavailable:'Log unavailable'};
+    const last=watch?.recent?.at?.(-1);
+    setText('alertsStatus',!watch?'Alert status unavailable.':watch.persistence!=='durable'?'Alert storage unavailable.':
+      (watch.webhookEnabled?'Webhook on':'Local log only')+' · '+watch.active.length+' active · '+watch.pending+' queued');
+    setText('alertsRecent',last&&Object.hasOwn(names,last.code)?names[last.code]+' · '+last.state+' · '+local(last.at)+' · '+last.delivery:'');
+  }
+
   let cycleTableKey=null;
   function renderCycleChart(){
     const plot=byId('cyclePlot');
@@ -1465,6 +1514,7 @@ if (globalThis.chrome?.storage) {
       render();
       void reconcileDependency();
       renderCycleChart();
+      renderFeedWatch();
     }
     // The ticket refresh waits for entry status. Public polling can already read the next forecast.
     await entryTask;

@@ -183,6 +183,27 @@
         </details>
       </div>
     </section>
+    <section id="feedWatch" class="section feed-watch" aria-labelledby="feedTitle">
+      <h2 id="feedTitle">BTC price comparison</h2>
+      <p id="feedStatus" class="mini">Waiting for paired prices…</p>
+      <div id="feedPrices" class="cycle-key" hidden>
+        <div>Event chart<strong id="eventIndex"></strong><span class="mini" id="indexTime"></span></div>
+        <div>BTC spot<strong id="spotIndex"></strong><span class="mini" id="spotTime"></span></div>
+      </div>
+      <p class="mini" id="feedGap"></p>
+      <details>
+        <summary>Which price moved first?</summary>
+        <p class="mini">Correlation of one-minute returns over the last 24 hours of this session. Counts in parentheses show matched returns. A dash means there is too little variation or data.</p>
+        <table><thead><tr><th>Delay</th><th>Event first</th><th>Spot first</th></tr></thead><tbody id="lagRows"></tbody></table>
+        <p class="mini" id="excludedPairs"></p>
+        <p class="mini">Times show when Observer saw each price. Display delays can affect the comparison. This measure does not change EV or trigger orders.</p>
+      </details>
+      <details>
+        <summary>Observer alerts</summary>
+        <p id="alertsStatus" class="mini">Checking local alerts…</p>
+        <p id="alertsRecent" class="mini"></p>
+      </details>
+    </section>
     <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
       <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
       <dl>
