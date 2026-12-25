@@ -277,16 +277,18 @@ test('an interrupted third attempt cannot spend a fourth attempt on restart',asy
 test('server health tick tracks a synthetic worker, GET returns status without dispatching repairs',async t=>{
   const {createServer}=require('../companion/server.cjs');
   const {WebSocket}=require('ws');
+  // Register before the fixture cleanup so the cycle database is closed first.
+  let socket,server;
+  t.after(async()=>{socket?.terminate();if(server)await new Promise(resolve=>server.close(resolve));});
   const f=fixture(t),extensionId='a'.repeat(32);
   let time=Date.parse('2026-12-25T04:00:00Z'),calls=0;
   const offline=async()=>{calls++;throw Error('offline');};
-  const server=createServer({extensionId,logFile:path.join(f.folder,'records.jsonl'),now:()=>time,
+  server=createServer({extensionId,logFile:path.join(f.folder,'records.jsonl'),now:()=>time,
     fetchImpl:offline,publicFetchImpl:offline,healthIntervalMs:25,repairControlStore:{folder:f.folder,load:()=>null}});
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
   const address='127.0.0.1:'+server.address().port;
-  const socket=new WebSocket('ws://'+address+'/observer',{origin:'chrome-extension://'+extensionId});
-  t.after(async()=>{socket.terminate();await new Promise(resolve=>server.close(resolve));});
+  socket=new WebSocket('ws://'+address+'/observer',{origin:'chrome-extension://'+extensionId});
   const [bytes]=await once(socket,'message');
   const {cycleId,generation}=JSON.parse(bytes.toString());
   socket.send(JSON.stringify({type:'cycle',cycleId,generation,status:'incomplete',diagnostics:{pairStatus:'incomplete'}}));
