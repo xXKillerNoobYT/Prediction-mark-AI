@@ -4712,9 +4712,18 @@ test('Manual final shutdown after receipt timeout preserves the dispatch and its
     ['completed',0,false,'acknowledged']);
 });
 
-test('Manual delayed timeout in round two permits ratings only on the verified third market',async()=>{
+for(const target of [false,true])test(target?'APPROVED target Manual revalidates after an expired receipt watch in round two'
+  :'Manual delayed timeout in round two permits ratings only on the verified third market',async()=>{
   let resumes=0;
-  const f=fixture({feed:true,realWorkflow:true,completionObserved:true,continueManual(control,provider){
+  const feed=target?'target':true;
+  const f=fixture({feed,marketAt:target?targetStart+60000:T,realWorkflow:true,completionObserved:true,continueManual(control,provider){
+    if(target){
+      resumes++;
+      assert.equal(control.priorOrderStart?.currentEntryAudit?.schema,'manual-current-entry-audit/v1');
+      delete provider.manualRatingsPause;
+      return Object.assign(provider,{running:true,purpose:null,manualEntryContinuation:control.successor,
+        safety:{...worker,state:'healthy',ready:true,incidentId:null}});
+    }
     assert.equal(control.priorOrderStart,undefined);resumes++;
     return Object.assign(provider,{running:true,purpose:'ratings_only'});
   }});
@@ -4724,7 +4733,7 @@ test('Manual delayed timeout in round two permits ratings only on the verified t
   await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
   const start=await f.call({type:'WORKFLOW_START',mode:'manual',cycleLimit:3,limits:{...limits,roundLimit:3},requireStopped:true});
   const anchorStart=f.state.observation.window.start,status=()=>f.call({type:'WORKFLOW_STATUS'});
-  f.moveTo(fixture({feed:true,marketAt:Date.parse(anchorStart)+922000}));await f.capture();
+  f.moveTo(fixture({feed,marketAt:Date.parse(anchorStart)+922000}));await f.capture();
   assert.equal((await status()).state,'running');
   const reviewId=await f.prepare(),tabs=f.context.chrome.tabs,original=tabs.sendMessage;
   const continuation=Promise.withResolvers();
@@ -4750,15 +4759,23 @@ test('Manual delayed timeout in round two permits ratings only on the verified t
   assert.equal((await status()).reason,'pending_next_cycle');
   assert.equal(resumes,0);
   for(const delta of [22000,24000,26000,28000]){
-    f.moveTo(fixture({feed:true,marketAt:end+delta}));
+    f.moveTo(fixture({feed,marketAt:end+delta}));
+    if(target)targetSuccessor(f,'NO',old.window.start);
     safety.ratingsOnlyReady=true;safety.ratingsOnlyMarket=ratingsMarket(f);
     if((await status()).state==='running')break;
   }
   const result=await status();
-  assert.equal(result.purpose,'ratings_only');assert.equal(result.deadline,start.deadline);
+  assert.equal(result.state,'running',JSON.stringify(result));
+  assert.equal(result.purpose,target?undefined:'ratings_only',JSON.stringify(result));assert.equal(result.deadline,start.deadline);
   assert.equal(result.remainingCycles,1);assert.equal(resumes,1);assert.equal(h.historyComparisons.length,1);
   assert.equal(result.automatic.state,'disarmed');assert.equal(f.clicks(),1);
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+  if(target){
+    assert.equal(attempts[0].state,'DISPATCHED');
+    f.offer('NO');
+    assert.ok(await f.prepare({side:'NO'}));
+    assert.equal(f.clicks(),1);
+  }
 });
 
 for(const card of ['expired final','successor','expired original','unverified final','wrong generation','intervening quarter']){

@@ -485,7 +485,8 @@
         requestId:permit.submitRequestId,roundKey:permit.binding.roundKey,reviewId:permit.reviewId,fingerprint:grant.fingerprint,stage:null}:null;
       grant.used=true;permits.set(permit,grant);return permit;}
     // A watcher that actually ran to its deadline can supply a correlation
-    // key for ratings only. Keep DISPATCHED and the entire reserve intact.
+    // key for the same run. It grants no entry by itself and never releases
+    // the original DISPATCHED attempt or its reserve.
     let expiredWatch=null;
     function expireManualWatch(permit){
       const grant=permits.get(permit),until=grant?.context.observeUntil;

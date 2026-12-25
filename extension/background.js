@@ -1250,7 +1250,9 @@ async function prepareManualContinuation(pause,successor,valid,mode='manual',aut
 
   const epoch=ownEpoch;
   const scopedForRun=book=>book.state==='ready'&&book.priorIdentityConflict!==true&&book.activeRun?.runId===heldRun&&book.activeRun.mode===mode
-    &&!(manual&&book.priorOwnedRounds?.some(row=>row.roundKey===pause.roundKey&&row.state==='DISPATCHED'))
+    // heldManualRunForMarket requires the exact expired watch for this DISPATCHED
+    // attempt. Only the target path also revalidates its successor ticket and audit.
+    &&!(manual&&!target&&book.priorOwnedRounds?.some(row=>row.roundKey===pause.roundKey&&row.state==='DISPATCHED'))
     &&(book.priorMarketSubmissionHeld===true||book.historicalAccounting===true)&&book.currentRound?.initialBuyBlockedReason===null
     &&book.priorOrderMarkets?.some(row=>row.roundKey===pause.roundKey&&row.start===pause.windowStart&&row.end===pause.windowEnd);
   const mutation=lastTicketMutation;
