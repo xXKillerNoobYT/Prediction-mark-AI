@@ -84,7 +84,7 @@ test('missing, preview, expired input evidence and malformed points use the orig
   assert.equal(buy(Policy.buildScenarios(f,f.now),'YES').probability,null);
 });
 
-test('entry scoring uses the same decimal for valuation and review at zero and ten cents',()=>{
+test('entry scoring uses the same exact fraction for valuation and review at zero and ten cents',()=>{
   for (const side of ['YES','NO']) {
     for (const [raw,net,score] of [[.119999999998,-.0000000001,4],[.12,0,5],
       [.120000000002,.0000000001,5],[.319999999998,9.9999999999,5],[.32,10,6],[.320000000002,10.0000000001,6]]) {
@@ -94,7 +94,8 @@ test('entry scoring uses the same decimal for valuation and review at zero and t
       assert.equal(proposal.entryTradingNetCents,net);
       assert.equal(proposal.strength,score);
       assert.equal(proposal.eligible,net>0);
-      assert.equal(Policy.marginalValue({action:'BUY',quantity:1,priceCents:36,probability:proposal.probability,feesCents:4}),net);
+      assert.equal(Policy.marginalValue({action:'BUY',quantity:1,priceCents:36,probability:proposal.probability,
+        probabilityRatio:JSON.parse(JSON.stringify(proposal.probabilityRatio)),feesCents:2,reserveCents:2}),net);
     }
   }
 });
@@ -205,6 +206,56 @@ test('both Manual and Auto stop using a weighted 30-second point at the next mil
     assert.equal(late[0],'PREPARE');
     assert.equal(late.includes('COMMIT'),false);
   }
+});
+
+test('rounding a display at 0¢ or 10¢ never promotes either Buy, including at Auto Review',async()=>{
+  for(const side of ['YES','NO']){
+    const f=market(30000,side);
+    const setRaw=value=>{f.forecast.probabilityYes=side==='YES'?value:Number((1-value).toFixed(15));};
+    const candidate=mode=>buy(Proposals.build({...proposalArgs(f,f.forecast,mode),threshold:6},f.now),side);
+    setRaw(.1199999999995);
+    const belowZero=candidate('manual');
+    assert.equal(belowZero.probability,.4);
+    assert.equal(belowZero.entryTradingNetCents,-.000000000025);
+    assert.equal(belowZero.strength,4);
+    assert.equal(Proposals.manualEntryDecision(belowZero,f.now).eligible,false);
+    setRaw(.1200000000005);
+    const manualArgs=proposalArgs(f,f.forecast,'manual');
+    manualArgs.privateContext.binding={...manualArgs.privateContext.binding,side,mode:'BUY'};
+    manualArgs.privateContext.ticket={verified:true,quantity:1,limitCents:36,feesCents:2.00000000005};
+    const reviewed=buy(Proposals.build(manualArgs,f.now),side);
+    assert.equal(reviewed.entryTradingNetCents,.000000000025);
+    assert.equal(reviewed.reviewedTradingNetCents,-.000000000025);
+    assert.equal(Proposals.manualEntryDecision(reviewed,f.now).eligible,false);
+    setRaw(.3199999999995);
+    const belowTen=candidate('manual');
+    assert.equal(belowTen.probability,.5);
+    assert.equal(belowTen.entryTradingNetCents,9.999999999975);
+    assert.equal(belowTen.strength,5);
+    assert.equal(Proposals.manualEntryDecision(belowTen,f.now).eligible,true);
+    const autoArgs=proposalArgs(f,f.forecast,'auto');
+    assert.deepEqual(await runAuto(autoArgs,candidate('auto'),6,2),[]);
+    setRaw(.3200000000005);
+    const aboveTen=candidate('auto');
+    assert.equal(aboveTen.strength,6);
+    assert.deepEqual(await runAuto(autoArgs,aboveTen,6,2),['PREPARE','COMMIT']);
+    const extraFee=await runAuto(autoArgs,aboveTen,6,2.00000000005);
+    assert.equal(extraFee[0],'PREPARE');
+    assert.equal(extraFee.includes('COMMIT'),false);
+  }
+});
+
+test('malformed or inconsistent exact fractions fail review and public eligibility',()=>{
+  const f=market(30000), proposal=buy(Policy.buildScenarios(f,f.now),'YES');
+  assert.ok(Object.isFrozen(proposal.probabilityRatio));
+  for(const ratio of [null,[],{numerator:'-1',denominator:'2'},{numerator:'01',denominator:'2'},
+    {numerator:'1',denominator:'0'},{numerator:'3',denominator:'2'},{numerator:'3',denominator:'4'},
+    {numerator:'1',denominator:'9'.repeat(337)},{numerator:'1',denominator:'2',extra:true}]){
+    assert.equal(Policy.marginalValue({action:'BUY',quantity:1,priceCents:36,probability:.5,probabilityRatio:ratio,feesCents:4}),null);
+    assert.equal(Policy.publicEligible({...proposal,probabilityRatio:ratio},{minRating:6},f.now),false);
+  }
+  delete f.forecast.btcCycleStats;
+  assert.equal(Object.hasOwn(buy(Policy.buildScenarios(f,f.now),'YES'),'probabilityRatio'),false);
 });
 
 test('accepted provider status feeds Manual, Auto Review and inactive quote advisory for each side',async t=>{

@@ -70,7 +70,8 @@
         &&Number.isFinite(privateContext.ticket.feesCents)&&privateContext.ticket.feesCents>=0?privateContext.ticket.feesCents:null;
       const entryFees=held&&Number.isFinite(position.entryFeesCents)?position.entryFeesCents*quantity/position.quantity:null;
       const reviewedTradingNetCents=fee!==null&&limits&&(action==='CLOSE'||Number.isFinite(value.exitFeeReserveCents))?A.marginalValue({action,quantity,priceCents:limits.recommendedCents,
-        probability:value.probability,feesCents:fee+(action==='CLOSE'?0:value.exitFeeReserveCents*quantity)}):null;
+        probability:value.probability,probabilityRatio:value.probabilityRatio,feesCents:fee,
+        reserveCents:action==='CLOSE'?0:value.exitFeeReserveCents}):null;
       const availableDeclaredCents=appEntry&&Number.isSafeInteger(app?.book.budget?.availableDeclaredCents)?app.book.budget.availableDeclaredCents:null;
       if(appEntry&&(availableDeclaredCents===null||entryDebit(quantity,limits?.recommendedCents,fee)>availableDeclaredCents))reasons.push('declared_cap_exceeded');
       if(action==='BUY'&&fee!==null&&(reviewedTradingNetCents===null||reviewedTradingNetCents<=0))reasons.push('reviewed_edge_not_positive');

@@ -2651,7 +2651,7 @@ if (globalThis.chrome?.storage) {
       ||proposal.side!==review.side||proposal.quantity!==review.quantity||proposal.limits?.recommendedCents!==review.limitCents)return 'review_changed';
     if(!Number.isSafeInteger(review.feesCents)||review.feesCents<0||!Number.isFinite(proposal.exitFeeReserveCents))return 'reviewed_edge_unverified';
     const net=globalThis.AutoPolicy?.marginalValue({action:'BUY',quantity:review.quantity,priceCents:review.limitCents,probability:proposal.probability,
-      feesCents:review.feesCents+proposal.exitFeeReserveCents*review.quantity});
+      probabilityRatio:proposal.probabilityRatio,feesCents:review.feesCents,reserveCents:proposal.exitFeeReserveCents});
     if(!Number.isFinite(net))return 'reviewed_edge_unverified';
     if(net<=0)return 'reviewed_edge_not_positive';
     if(proposal.eligibilityScope==='app-owned-entry'&&(!Number.isSafeInteger(proposal.availableDeclaredCents)

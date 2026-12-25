@@ -9,7 +9,8 @@
   const counts=['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'];
   const binding=value=>JSON.stringify(['tabId','documentId','collectorCommandId','roundKey','sourceUrl','contractFingerprint'].map(key=>value?.[key]));
   const decision=p=>JSON.stringify([p?.id,p?.action,p?.side,p?.roundKey,p?.sourceUrl,p?.tabId,p?.collectorCommandId,p?.contractFingerprint,
-    p?.inputFingerprint,p?.inputAsOf,p?.expiresAt,p?.quantity,p?.limits?.recommendedCents,p?.probability,p?.strength,p?.sizing?.settingsFingerprint]);
+    p?.inputFingerprint,p?.inputAsOf,p?.expiresAt,p?.quantity,p?.limits?.recommendedCents,p?.probability,p?.strength,p?.sizing?.settingsFingerprint,
+    p?.probabilityRatio?.numerator,p?.probabilityRatio?.denominator]);
   const reviewKey=r=>JSON.stringify([r?.id,r?.verified,binding(r?.binding),r?.action,r?.side,r?.quantity,r?.limitCents,r?.feesCents,r?.timeInForce,r?.expiration]);
   const validLimits=A.validLimits;
   // Routine, non-financial conditions: the run stays armed and re-evaluates on the next tick.
@@ -547,10 +548,9 @@
         if(exitReserve===null)return stop('paused','settlement_fee_unverified');
         const runningCost=isClose||cycle(c.roundKey).runningCostCharged?0:Math.max(limits.runningCostCentsPerOrder,roundCost??0);
         const planningFees=Math.max(r.feesCents,2*frozen.quantity)+exitReserve*frozen.quantity;
-        const reviewedTradingFees=r.feesCents+exitReserve*frozen.quantity;
         const expense=planningFees+runningCost;
         const reviewed={action:frozen.action,quantity:frozen.quantity,priceCents:r.limitCents,probability:frozen.probability,
-          feesCents:reviewedTradingFees};
+          probabilityRatio:frozen.probabilityRatio,feesCents:r.feesCents,reserveCents:exitReserve};
         const marginal=A.marginalValue(reviewed);
         const currentCycle=cycle(c.roundKey),exitCredit=isClose?Math.min(currentCycle.exitReserveCents,planningFees):0;
         const reserved=Math.ceil((isClose?0:gross)+expense-exitCredit);

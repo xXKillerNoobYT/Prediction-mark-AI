@@ -21,7 +21,7 @@
     if(typeof A?.marginalValue!=='function'||typeof A?.planningExitFeeCents!=='function'
       ||!Number.isFinite(proposal.probability)||!Number.isFinite(reserve)||A.planningExitFeeCents(reserve)!==reserve)return 'reviewed_edge_unverified';
     const value=A.marginalValue({action:'BUY',quantity:review?.quantity,priceCents:review?.limitCents,probability:proposal.probability,
-      feesCents:review?.feesCents+review?.quantity*reserve});
+      probabilityRatio:proposal.probabilityRatio,feesCents:review?.feesCents,reserveCents:reserve});
     return !Number.isFinite(value)?'reviewed_edge_unverified':value>0?null:'reviewed_edge_not_positive';
   }
   function earlierAppAttempt(book,attempt,now){
