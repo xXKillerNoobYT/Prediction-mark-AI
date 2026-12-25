@@ -6,7 +6,7 @@ const Proposals=require('../extension/proposals.js'),OwnOrders=require('../exten
 const OwnOrderReceipt=require('../extension/own-order-receipt.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,pairOnStart=true,observerSession=null,collectorGate=null,timers=null,workflowFetch=null,buildProposals=null,onProposalBuild=null}={}){
+function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,pairOnStart=true,observerSession=null,collectorGate=null,timers=null,startupTransport=false,workflowFetch=null,buildProposals=null,onProposalBuild=null,lossProof=proof=>proof}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   let tabReadHook=null,nativeReplyHook=null,storageReadHook=null,updateTab;
   let executionBook=null;
@@ -71,12 +71,39 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   chrome.tabs.sendMessage=async(id,message,...args)=>message.type==='observerStartupStatus'
     ?{status:'ready',role:id===2?'spot':'event',documentId:'doc-'+id,sourceUrl:id===2?'https://robinhood.com/crypto/BTC':binding.sourceUrl,collectorCommandId:state.collectorCommandId}
     :sendTabMessage(id,message,...args);
-  let providerReadHook=null;const sockets=[];
-  class Socket{constructor(){this.readyState=1;this.sent=[];sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
-  const context=vm.createContext({chrome,Date:Clock,Market,AutoSession,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
+  let providerReadHook=null;const sockets=[];let transport=null;
+  class Socket{constructor(_url,protocols){this.readyState=1;this.sent=[];this.instanceId=protocols?.[1]?.slice(9);sockets.push(this);}send(value){this.sent.push(JSON.parse(value));}}
+  const fixtureAuto={...AutoSession,create(options){
+    const runId='synthetic-legacy-auto',ledgerId='synthetic-legacy-ledger';
+    let revision=0,orderExposure=0;
+    return AutoSession.create({...options,async read(...args){
+      const context=await options.read(...args),reply=context?.privateReply,b=reply?.snapshot?.binding;
+      if(!b)return context;
+      // A native-only resting receipt can still be contained while the optional owned projection is unavailable.
+      if(!reply.executionBook&&['PENDING','PARTIALLY_FILLED'].includes(reply.order?.kind))return context;
+      // The legacy broker fixture has no companion ledger. Model the owned
+      // context and its loss proof at the AutoSession input boundary.
+      const book=reply.executionBook||{schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
+        state:'ready',reason:null,ledgerId,revision,validatedAt:now,
+        activeRun:{runId,mode:'auto',closedAt:null},
+        currentRound:{roundKey:b.roundKey,contractFingerprint:b.contractFingerprint,ownPosition:reply.snapshot.position,ownOrders:reply.snapshot.orders}};
+      const active=book.activeRun;
+      const lossBudget=active?.mode==='auto'&&active.closedAt===null&&typeof book.ledgerId==='string'&&Number.isSafeInteger(book.revision)
+        ?{runId:active.runId,ledgerId:book.ledgerId,revision:book.revision,checkedAt:now,exposureCents:orderExposure}:null;
+      return {...context,lossBudget:lossProof(lossBudget),privateReply:{...reply,executionBook:book}};
+    },async request(event,proposal,...rest){
+      const result=await options.request(event,proposal,...rest);
+      if(event==='COMMIT'&&result?.order?.noClickConfirmed!==true&&proposal?.action==='BUY'){
+        orderExposure+=proposal.quantity*proposal.limits.recommendedCents+2;
+        revision++;
+      }
+      return result;
+    }});
+  }};
+  const context=vm.createContext({chrome,Date:Clock,Market,AutoSession:fixtureAuto,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
-    OrderSizing:{...require('../extension/order-sizing.js'),fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
+    OrderSizing:{...require('../extension/order-sizing.js'),fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),...(startupTransport?{sanitizeObservation:Public.sanitizeObservation}:{}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
     Proposals:{appContext:Proposals.appContext,build(input){
       onProposalBuild?.(input);
       if(buildProposals)return buildProposals(input,now);
@@ -92,11 +119,18 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
         if(url.endsWith('/provider/settings')){provider.settings=body;provider.analysisSession.limit=body.roundLimit;}
         else if(url.endsWith('/provider/control')){
           provider.running=body.action!=='stop';if(body.action==='stop'){provider.analysisResumePending=false;provider.forecastRefreshPending=false;}
+          if(body.action==='start'&&body.autoStartWindow){
+            const {requestedAt,anchorStart,deadline,limit}=body.autoStartWindow;
+            assert.equal(anchorStart,iso(Math.floor(requestedAt/900000)*900000));
+            assert.equal(deadline,limit===0?null:iso(Date.parse(anchorStart)+limit*900000));
+            provider.analysisSession={phase:'active',anchorStart,deadline,limit,elapsedWindows:1+Math.floor((now-Date.parse(anchorStart))/900000)};
+          }
           if(body.action==='wait_next_cycle'){provider.state='waiting_for_next_cycle';provider.lastForecast=null;}
         }
         else throw Error('unexpected write route');
         return new Response(JSON.stringify(provider));
       }
+      if(startupTransport&&url.endsWith('/snapshot'))return Response.json({observerConnection:transport});
       if(url.endsWith('/provider/status')){providerReads++;if(providerReadHook)await providerReadHook();return new Response(JSON.stringify(provider));}
       if(url.endsWith('/entry')){entryReads++;return new Response(JSON.stringify({roundKey:state.observation.roundKey,state:'none',hold:false}));}
       throw Error('unexpected route');
@@ -109,7 +143,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   });
   return {invoke,limits,events,writes,provider,account,state,quotes,tabs:chrome.tabs,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
     privateLookupPending:()=>vm.runInContext('privateRequests.size>0',context),
-    health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,
+    health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,transport:value=>{transport=value;},
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
     automaticContext:()=>vm.runInContext('automaticContext(false)',context),proposal:p,proofRequests,proofReply:fn=>proofReply=fn,executionBook:value=>{executionBook=value;},
     terminalReply:body=>{const identity=sanitizeIdentity(body.identity);return {status:'settled',identity,proof:{status:'settled',identityFingerprint:identity.fingerprint,
@@ -1698,15 +1732,25 @@ for(const mode of ['manual','auto'])for(const change of ['navigation','stale','d
   });
 }
 
-function slowStartup({heartbeatReturns=true}={}){
-  let elapsed=0,r;
+function slowStartup({heartbeatReturns=true,authenticated=false}={}){
+  let elapsed=0,r,cycle=0,disconnectedAt=null;
   const timers={setTimeout(fn,ms){
     if(ms!==500&&ms!==200)return setTimeout(fn,ms);
     return setImmediate(()=>{elapsed+=ms;r.advance(ms);r.account.observedAt=iso(T+elapsed);fn();});
   },clearTimeout};
-  r=autoThree({coldStart:true,pairOnStart:false,heartbeat:true,timers,workflowFetch:async(url,options)=>{
+  const generation=()=>r.sockets.length===1?'original':'restored';
+  const pulse=jevRunning=>{
+    const socket=r.sockets.at(-1),gen=generation(),captureAt=iso(T+elapsed);
+    r.transport({connected:true,instanceId:socket.instanceId,generation:gen,disconnectSequence:r.sockets.length-1,
+      hardDisconnectSequence:0,lastDisconnectReason:disconnectedAt===null?null:'capture_ack_timeout',lastDisconnectedAt:disconnectedAt});
+    r.provider.safety.observerGeneration=gen;
+    socket.onmessage({data:JSON.stringify({type:'collect',generation:gen,cycleId:++cycle,
+      at:captureAt,jevRunning,safety:r.provider.safety})});
+  };
+  r=autoThree({coldStart:true,pairOnStart:false,heartbeat:true,settlement:authenticated,startupTransport:authenticated,timers,workflowFetch:async(url,options)=>{
     if(heartbeatReturns&&url.endsWith('/provider/control')&&JSON.parse(options.body).action==='start'){
-      r.sockets.at(-1).onmessage({data:JSON.stringify({type:'collect',generation:'restored',cycleId:1,
+      if(authenticated)pulse(true);
+      else r.sockets.at(-1).onmessage({data:JSON.stringify({type:'collect',generation:'restored',cycleId:1,
         at:iso(T+elapsed),jevRunning:true,safety:{ready:true,state:'healthy'}})});
     }
   }});
@@ -1714,31 +1758,67 @@ function slowStartup({heartbeatReturns=true}={}){
   const pair=()=>{
     r.account.binding.collectorCommandId=r.state.collectorReadyCommandId=r.state.collectorCommandId;
     r.state.observationBinding={...r.account.binding,eventTabId:1};
+    if(authenticated){
+      const at=iso(T+elapsed),o=r.state.observation,gen=generation(),health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
+      Object.assign(o,{observedAt:at,sourceHealth:health,
+        acquisition:{status:'paired',generation:gen,cycleId:cycle+1,pairSkewMs:0,eventReadAt:at,spotReadAt:at,capturedAt:at}});
+      for(const p of o.pairs)Object.assign(p,{observedAt:at,quoteEvidence:{...p.quoteEvidence,
+        sourceUpdatedAt:at,receivedAt:at,validatedAt:at,identityVerifiedAt:at,metadataReceivedAt:at}});
+      r.state.spot={price:'$101.00',observedAt:at,...health};
+      Object.assign(r.proposal,{inputAsOf:at,expiresAt:iso(T+elapsed+15000)});
+    }
     r.fresh();
   };
   const send=r.tabs.sendMessage;
   let onProbe=()=>{};
   r.tabs.sendMessage=async(id,message,...args)=>{
-    if(id===2&&message.type==='observerStartupStatus')await onProbe(elapsed);
+    if(id===2&&message.type==='observerStartupStatus'){
+      await onProbe(elapsed);
+      if(authenticated&&r.sockets.length)pulse(heartbeatReturns&&r.provider.running);
+    }
     return send(id,message,...args);
   };
-  return {r,pair,elapsed:()=>elapsed,probe:fn=>{onProbe=fn;}};
+  const disconnect=()=>{
+    disconnectedAt=iso(T+elapsed);
+    r.sockets.at(-1).onclose();
+  };
+  return {r,pair,disconnect,elapsed:()=>elapsed,probe:fn=>{onProbe=fn;}};
+}
+async function waitForSetup(r,first){
+  if(!first.autoStartPending)return first;
+  let status=first;
+  for(let i=0;i<200&&status.state==='starting';i++){
+    await new Promise(setImmediate);
+    status=await r.invoke({type:'WORKFLOW_STATUS'});
+  }
+  return status;
 }
 
 for(const mode of ['manual','auto']){
   test(mode+' one click retains a slow BTC start through disconnect and duplicate requests',async()=>{
-    const {r,probe,pair,elapsed}=slowStartup(),request={...runOptions(r),mode};
+    const {r,probe,pair,disconnect,elapsed}=slowStartup({authenticated:mode==='auto'}),request={...runOptions(r),mode};
     let disconnected=false;
     probe(ms=>{
-      if(ms>=6000&&!disconnected){r.sockets[0].onclose();disconnected=true;}
+      if(ms>=6000&&!disconnected){disconnect();disconnected=true;}
       if(ms>=31000)pair();
     });
     const first=r.invoke(request),duplicate=r.invoke(structuredClone(request));
     const conflict=await r.invoke({...request,limits:{...request.limits,minRating:8}});
     assert.equal(conflict.reason,'run_already_active');
-    const result=await first;
+    const initial=await first;
+    assert.deepEqual(await duplicate,initial);
+    if(mode==='auto'){
+      assert.equal(initial.autoStartPending,true);
+      assert.equal(initial.automatic.state,'disarmed');
+      assert.equal(initial.deadline,iso(T-60000+3*900000));
+      assert.equal(r.writes.filter(w=>w.body.action==='start').length,0);
+    }
+    const result=await waitForSetup(r,initial);
     assert.equal(result.state,'running',result.reason);
-    assert.deepEqual(await duplicate,result);
+    if(mode==='auto'){
+      assert.equal(result.deadline,initial.deadline);
+      assert.equal(result.automatic.limits.maxLossCents,request.limits.maxSpendCents);
+    }
     assert.ok(elapsed()>=31000);assert.equal(r.sockets.length,2);
     assert.equal(result.mode,mode);assert.equal(result.remainingCycles,3);
     assert.equal(result.limits.maxSpendCents,request.limits.maxSpendCents);
@@ -1798,10 +1878,27 @@ for(const mode of ['manual','auto']){
     });
   }
 }
+test('authenticated Auto expires on its confirmed countdown without a pair',async()=>{
+  const {r}=slowStartup({authenticated:true});
+  const start=await r.invoke({...runOptions(r),cycleLimit:1,limits:{...r.limits,roundLimit:1}});
+  assert.equal(start.autoStartPending,true);
+  assert.equal(start.deadline,iso(T+840000));
+  r.advance(840001);
+  await relayFlush();
+  const terminal=await r.invoke({type:'WORKFLOW_STATUS'});
+  assert.equal(terminal.state,'completed');
+  assert.equal(terminal.mode,'auto');
+  assert.equal(terminal.remainingCycles,0);
+  assert.equal(terminal.deadline,start.deadline);
+  assert.equal(r.status().state,'disarmed');
+  assert.equal(r.writes.some(w=>w.body.action==='start'),false);
+  assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+});
+
 test('auto one click remains disarmed when Jev status never recovers',async()=>{
-  const {r,probe,pair}=slowStartup({heartbeatReturns:false});
-  probe(ms=>{if(!ms)r.sockets[0].onclose();if(ms>=31000)pair();});
-  const result=await r.invoke(runOptions(r));
+  const {r,probe,pair}=slowStartup({heartbeatReturns:false,authenticated:true});
+  probe(ms=>{if(ms>=31000)pair();});
+  const result=await waitForSetup(r,await r.invoke(runOptions(r)));
   assert.equal(result.reason,'automatic_not_ready');
   assert.equal(r.status().state,'disarmed');
   assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
@@ -1861,17 +1958,39 @@ for(const mode of ['manual','auto']){
 }
 
 test('auto one click keeps the original market through the final private arm check',async()=>{
-  const r=autoThree({heartbeat:true});let changed=false;
+  const {r,probe,pair}=slowStartup({authenticated:true});let changed=false;
+  probe(ms=>{if(ms>=1500)pair();});
   r.storageRead(keys=>{
     if(changed||!r.provider.running||!Array.isArray(keys)||!keys.includes('jevRunning')||!keys.includes('orderSizing'))return;
     changed=true;
     r.state.observationBinding.roundKey=r.account.binding.roundKey=r.state.observation.roundKey='next';
     r.changes()({observation:{oldValue:{roundKey:'round'},newValue:r.state.observation}},'local');
   });
-  const result=await r.invoke(runOptions(r));
+  const initial=await r.invoke(runOptions(r));
+  assert.equal(initial.autoStartPending,true);
+  const result=await waitForSetup(r,initial);
+  assert.ok(r.sockets[0].sent.some(frame=>frame.type==='cycle'&&frame.generation==='original'));
+  assert.equal(r.writes.filter(w=>w.body.action==='start').length,1);
   assert.equal(changed,true);
   assert.equal(result.state,'paused');
   assert.equal(r.status().state,'disarmed');
   assert.equal(r.provider.running,false);
   assert.equal(r.events.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('a native OFF acknowledgment cannot supply missing or mismatched Auto loss proof',async()=>{
+  for(const fault of ['missing','stale','run','revision']){
+    const r=rig({workflowWrites:true,lossProof:proof=>{
+      assert.ok(proof);
+      if(fault==='missing')return null;
+      if(fault==='stale')return {...proof,checkedAt:proof.checkedAt-5000};
+      if(fault==='run')return {...proof,runId:'other-run'};
+      return {...proof,revision:proof.revision+1};
+    }});
+    const status=await r.invoke({type:'WORKFLOW_START',mode:'auto',cycleLimit:4,limits:r.limits});
+    assert.equal(status.state,'paused',fault);
+    assert.equal(status.startBlocker,'own_ledger_unavailable',fault);
+    assert.equal(r.status().state,'disarmed',fault);
+    assert.equal(r.events.some(event=>['PREPARE','COMMIT'].includes(event.event)),false,fault);
+  }
 });
