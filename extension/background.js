@@ -1254,7 +1254,7 @@ async function prepareRatingsEntry(intent,valid,incidentStart){
 // Standalone observation, Manual and confirmed Auto share one setup operation.
 // Only the workflow caller can proceed to Jev, and only after a fresh pair.
 const observerPairWaitMs=60000;
-function startObserver(requested=()=>true){
+function startObserver(requested=()=>true,handoff=null){
   if(observerStartTask)return observerStartTask;
   const epoch=observerStartEpoch;
   let open=true;
@@ -1271,7 +1271,7 @@ function startObserver(requested=()=>true){
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
     }
     try{
-      const receivers=await messageDeadline(ensureWorkflowObservations(valid),observerPairWaitMs+10000,
+      const receivers=await messageDeadline(ensureWorkflowObservations(valid,handoff),observerPairWaitMs+10000,
         Object.assign(Error('observer_setup_timeout'),{workflowCode:'observer_setup_timeout'}));
       return valid()&&receivers?{status:'started',receivers}:failed('collector_changed');
     }catch(error){return failed(error.workflowCode||'observations_unavailable');}
@@ -1292,9 +1292,13 @@ function observedPair(state,url){
   try{return PublicRecords.snapshot(o,state.spot,false,'unknown',Date.now()).liveUsable===true;}
   catch{return false;}
 }
-async function ensureWorkflowObservations(valid){
-  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation','observationBinding']);
+async function ensureWorkflowObservations(valid,handoff){
+  const current=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorActivationPending','observation','observationBinding','cyclePublicOnly']);
   if(!valid())return;
+  const changed=()=>Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
+  if(handoff&&(current.enabled!==false||current.collectorCommandId!==handoff.bootId
+    ||current.eventTabId!==handoff.eventTabId||current.spotTabId!==handoff.spotTabId
+    ||JSON.stringify(cycleLabel(current.observation,handoff.at))!==JSON.stringify(handoff.cycle)))throw changed();
   function matches(tab,kind,url){
     if(!roleUrl(kind,tab?.url))return false;
     const path=tab.url.split('?')[0];
@@ -1303,6 +1307,12 @@ async function ensureWorkflowObservations(valid){
   async function ensure(id,kind,url){
     const tab=await collectorTab(id);
     if(!valid())return null;
+    if(handoff){
+      if(!matches(tab,kind,url)||tab.pendingUrl||tab.discarded||tab.frozen||kind==='event'&&(
+        tab.url.split('?')[0]!==current.observation.sourceUrl||!Market.publicEventUrl(tab.url)
+        ||![handoff.cycle.title,handoff.cycle.title+' | Robinhood'].includes(tab.title)))throw changed();
+      return id;
+    }
     if(matches(tab,kind,url))return id;
     const tabs=await chrome.tabs.query({url:'https://robinhood.com/*'});if(!valid())return null;
     const found=tabs.find(tab=>tab.url?.split('?')[0]===url)||tabs.find(tab=>matches(tab,kind,url));if(found)return found.id;
@@ -1314,7 +1324,6 @@ async function ensureWorkflowObservations(valid){
   let commandId=current.collectorCommandId;
   const reuse=!collectorNeedsActivation&&current.collectorActivationPending==null&&current.enabled===true&&current.eventTabId===eventTabId
     &&current.spotTabId===spotTabId&&Number.isSafeInteger(commandId)&&commandId>0;
-  const changed=()=>Object.assign(Error('collector_changed'),{workflowCode:'collector_changed'});
   const bound=state=>state.collectorCommandId===commandId&&state.eventTabId===eventTabId&&state.spotTabId===spotTabId;
   if(!reuse){
     const before=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId']);if(!valid())return;
@@ -1325,12 +1334,14 @@ async function ensureWorkflowObservations(valid){
     if(result?.status!=='waiting')throw Object.assign(Error('collector_not_confirmed'),{workflowCode:'collector_not_confirmed'});
     const latest=await chrome.storage.local.get(['collectorCommandId','eventTabId','spotTabId']);if(!valid())return;
     if(!bound(latest))throw changed();
-    await chrome.storage.local.set({enabled:true,collectorStatus:'waiting',collectorActivationPending:null});if(!valid())return;
+    await chrome.storage.local.set({enabled:true,collectorStatus:'waiting',collectorActivationPending:null,cyclePublicOnly:!!handoff});if(!valid())return;
     collectorNeedsActivation=false;
+  }else if(!handoff&&current.cyclePublicOnly){
+    await chrome.storage.local.set({cyclePublicOnly:false});if(!valid())return;
   }
   connectObserver();
   // History can be delayed or absent. Never hold up a fresh public pair on it.
-  void checkPredictHistory(true).catch(()=>{});
+  if(!handoff)void checkPredictHistory(true).catch(()=>{});
   // A reused tab can navigate or still be loading its document-idle receiver.
   const openedAt=Date.now(),refreshed=new Set();
   const withinWait=()=>Date.now()>=openedAt&&Date.now()-openedAt<observerPairWaitMs;
@@ -1366,7 +1377,7 @@ async function ensureWorkflowObservations(valid){
     const observed=currentMarket(latest);
     if(observed!==null&&market!==null&&market!==observed)throw changed();
     market??=observed;
-    if(market===null&&Date.now()>=nextHubProbe&&stalledHub(latest)){
+    if(!handoff&&market===null&&Date.now()>=nextHubProbe&&stalledHub(latest)){
       nextHubProbe=Date.now()+5000;
       const version=marketVersion,spotNavigation=tabNavigationVersions.get(spotTabId);
       const unchanged=()=>valid()&&withinWait()&&bindingVersion===collectorBindingVersion&&version===marketVersion
@@ -1869,6 +1880,7 @@ async function bindCollectorRoles(state,patch,commandId=Math.max(Date.now(),stat
   return 'reattached';
 }
 async function reattachCollectorRoles(state,request,epoch){
+  if(state.cyclePublicOnly)return null;
   if(typeof chrome.tabs.query!=='function')return null;
   const kinds=['event','spot'],tabs=await Promise.all(kinds.map(kind=>collectorTab(state[kind+'TabId'])));
   if(request.captureOwner&&!captureAlive(request.captureOwner))return 'superseded';
@@ -2023,7 +2035,7 @@ async function collectPaired(request,epoch){
 }
 async function collectPairedTask(request,epoch){
   const expiresAt=request.captureOwner.expiresAt;
-  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics']);
+  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics','cyclePublicOnly']);
   if(!captureAlive(request.captureOwner))return {status:'superseded'};
   if(!state.enabled)return {status:'inactive'};
   request.captureOwner.spotTabId=state.spotTabId;
@@ -2357,7 +2369,7 @@ async function resumeUpdatedObserver(details){
     ||!Market.publicEventUrl(event?.url)||event.url.split('?')[0]!==state.observation.sourceUrl
     ||![h.cycle.title,h.cycle.title+' | Robinhood'].includes(event.title))return;
   // Public startup requires a new pair with current terms. Saved prices never satisfy it.
-  await startObserver(valid);
+  await startObserver(valid,{...h,bootId:state.collectorCommandId});
 }
 
 chrome.alarms?.onAlarm?.addListener(alarm=>{
@@ -2686,8 +2698,8 @@ async function maybeReadAccountHistory(result){
   if(!['history_checked','no_known_receipts','history_terms_unverified','history_tab_required'].includes(result?.status)
     ||typeof globalThis.OwnExecution?.mergePredictActivity!=='function'||!chrome.storage.session
     ||activityRead||historyTask||Date.now()<activityRetryAt)return;
-  const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorReadyCommandId',activityKey]);
-  if(!state.enabled||!state.collectorCommandId||state.collectorReadyCommandId!==state.collectorCommandId)return;
+  const state=await chrome.storage.local.get(['enabled','collectorCommandId','collectorReadyCommandId',activityKey,'cyclePublicOnly']);
+  if(state.cyclePublicOnly||!state.enabled||!state.collectorCommandId||state.collectorReadyCommandId!==state.collectorCommandId)return;
   const last=state[activityKey],age=Date.now()-last?.checkedAt;
   if(age>=0&&age<(last.reachedCutoff&&last.latestCovered&&!last.unverified?activityFreshMs:120000))return;
   activityRetryAt=Date.now()+120000;
@@ -3117,8 +3129,8 @@ async function collectPredictHistory(automatic,check){
   if(!ownExecution)return {status:'ledger_unavailable'};
   const epoch=automatic?observerStartEpoch:null,version=automatic?collectorBindingVersion:null;
   if(automatic&&observerBoot&&!await observerBoot)return {status:'inactive'};
-  const owner=automatic?await chrome.storage.local.get(['enabled','collectorCommandId']):null;
-  if(automatic&&(owner.enabled!==true||!Number.isSafeInteger(owner.collectorCommandId)||owner.collectorCommandId<1))return {status:'inactive'};
+  const owner=automatic?await chrome.storage.local.get(['enabled','collectorCommandId','cyclePublicOnly']):null;
+  if(automatic&&(owner.cyclePublicOnly||owner.enabled!==true||!Number.isSafeInteger(owner.collectorCommandId)||owner.collectorCommandId<1))return {status:'inactive'};
   const quiet=()=>(!automatic||epoch===observerStartEpoch&&version===collectorBindingVersion)
     &&![...privateRequests].some(record=>record.event==='COMMIT')&&autoSession?.status().state!=='submitting';
   if(!quiet())return {status:'submission_pending'};

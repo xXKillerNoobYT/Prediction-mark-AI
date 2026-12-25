@@ -74,3 +74,32 @@ test('installer evidence binds the instance, source, expiry, worker and exact 37
   assert.equal(read(folder,root,'test',instanceId,at),null);assert.equal(check({})?.nonce,nonce);
   for(const change of [{instanceId:'bad'},{sourceHash:'bad'},{inventoryHash:'bad'},{expiresAt:iso(at)},{fromBuild:current},{toBuild:'pmai-20260102-8'}])assert.equal(check(change),null);
 });
+test('the real reload startup never searches, creates, or reads History, even after worker suspension',async()=>{
+  const startup=worker.slice(worker.indexOf('function startObserver('),worker.indexOf("const reason=pairedWait?"))+'return true;\n}';
+  const collect=worker.slice(worker.indexOf('async function collectPredictHistory('),worker.indexOf('const book=await ownExecution.readBook(null,null,{includeHistory:true});',worker.indexOf('async function collectPredictHistory(')))+"return {status:'would_read_private'};\n}";
+  for(const missing of [false,true]){
+    const e=setup();await e.boot().checkCycleUpdate();
+    Object.assign(e.local,{enabled:false,collectorCommandId:8});
+    const w=e.boot(next),ops=[];
+    let gets=0;
+    Object.assign(w,{observerStartEpoch:0,observerStartTask:null,companionStartup:null,
+      observerPairWaitMs:0,collectorNeedsActivation:false,marketHub:'https://robinhood.com/prediction-markets',
+      collectorBindingVersion:0,ownExecution:{},autoSession:null,connectObserver(){},
+      messageDeadline:async p=>p,workflowPost:async(route,value)=>{ops.push([route,value.active]);return {status:'waiting'};},
+      checkPredictHistory:async()=>ops.push('history'),
+      roleUrl:(kind,url)=>kind==='event'?Market.publicEventUrl(url):url?.endsWith('/crypto/BTC')});
+    w.chrome.tabs={query:async()=>{ops.push('search');return [];},create:async()=>{ops.push('create');return {id:99};}};
+    const get=w.collectorTab;
+    w.collectorTab=async id=>missing&&++gets>2?null:get(id);
+    vm.runInContext(startup,w);
+    await w.resumeUpdatedObserver({reason:'update'});
+    assert.deepEqual(ops,missing?[]:[['/collector',true]]);
+    if(missing){assert.equal(e.local.enabled,false);continue;}
+    assert.equal(e.local.enabled,true);assert.equal(e.local.cyclePublicOnly,true);
+    const cold=e.boot(next);
+    Object.assign(cold,{observerStartEpoch:0,collectorBindingVersion:0,ownExecution:{},autoSession:null});
+    vm.runInContext(collect,cold);
+    assert.equal((await cold.collectPredictHistory(true,{})).status,'inactive');
+    await w.startObserver();assert.equal(e.local.cyclePublicOnly,false);assert.equal(ops.at(-1),'history');
+  }
+});
