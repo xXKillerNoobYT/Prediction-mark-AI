@@ -33,30 +33,38 @@ function summarize({end, target, prices}) {
 }
 
 const CHART_LIMIT = 672;
-function chartHistory(rows) {
-  const series = () => checkpoints.map(() => ({cross:'',win:''}));
-  const history = {recordedCycles:0,YES:series(),NO:series()};
+function chartHistory(rows, saved) {
+  // Distribute the starting rates evenly. Existing bits occupy the newest
+  // slots exactly as if they had arrived one at a time.
+  function slots(rate, bits) {
+    if (typeof bits !== 'string' || bits.length > CHART_LIMIT || /[^01]/.test(bits)) throw Error('invalid chart series');
+    let prefix = '';
+    for (let i=bits.length;i<CHART_LIMIT;i++) prefix += Math.round((i+1)*rate)-Math.round(i*rate);
+    return prefix + bits;
+  }
+  const series = side => checkpoints.map((secondsLeft,i) => {
+    const rate = (secondsLeft-30)/840;
+    const line = saved ? saved[side][i] : {cross:'',win:''};
+    return {cross:slots(rate,line.cross),win:slots(1-rate/2,line.win)};
+  });
+  const history = {YES:series('YES'),NO:series('NO')};
   for (const row of rows) appendChart(history,row);
   return history;
 }
 
 function appendChart(history,{points,winner}) {
-  // Each line has its own FIFO of observed bits. Missing evidence adds nothing.
-  let eligible = false;
+  // Each line advances only on its own qualifying result.
   for (let i=0;i<checkpoints.length;i++) {
     const point = points[i];
     if (point?.side !== 'YES' && point?.side !== 'NO') continue;
     const line = history[point.side][i];
     if (typeof point.crossed === 'boolean') {
       line.cross = (line.cross + Number(point.crossed)).slice(-CHART_LIMIT);
-      eligible = true;
     }
     if (winner === 'YES' || winner === 'NO') {
       line.win = (line.win + Number(winner === point.side)).slice(-CHART_LIMIT);
-      eligible = true;
     }
   }
-  if (eligible) history.recordedCycles = Math.min(CHART_LIMIT,history.recordedCycles+1);
 }
 
 function curve(rows, side) {
@@ -64,31 +72,24 @@ function curve(rows, side) {
 }
 
 function chartCurve(series) {
-  const warmup = 100;
+  const percent = bits => Math.round(100*bits.replaceAll('0','').length/CHART_LIMIT);
   return checkpoints.map((secondsLeft,i) => {
-    const rate = (secondsLeft - 30)/840;
     const {cross,win} = series[i];
-    const percent = (bits,seed) => {
-      const count = bits.length, hits = bits.replaceAll('0','').length;
-      const mock = Math.max(0,warmup-count);
-      return Math.round(100*(hits + mock*seed)/(count+mock));
-    };
-    return {secondsLeft, crossPercent:percent(cross,rate),
-      winPercent:percent(win,1-rate/2), crossCount:cross.length, winCount:win.length};
+    return {secondsLeft, crossPercent:percent(cross),
+      winPercent:percent(win), crossCount:cross.length, winCount:win.length};
   });
 }
 
 function currentStats(snapshot) {
   if (!snapshot?.side || !snapshot.checkpointSeconds) return null;
   const point = snapshot.points.find(p => p.secondsLeft === snapshot.checkpointSeconds);
-  return point ? {side:snapshot.side,...point,crossCount:Math.max(100,point.crossCount),
-    winCount:Math.max(100,point.winCount)} : null;
+  return point ? {side:snapshot.side,...point} : null;
 }
 
 function forecastStats(stats) {
   if (!stats || !['YES','NO'].includes(stats.side) || !checkpoints.includes(stats.secondsLeft)) return {};
   const {side,secondsLeft,crossPercent,winPercent,crossCount,winCount} = stats;
-  const valid = (n,p) => Number.isInteger(n) && n >= 100 && n <= SLOTS &&
+  const valid = (n,p) => n === CHART_LIMIT &&
     Number.isInteger(p) && p >= 0 && p <= 100;
   if (!valid(crossCount,crossPercent) || !valid(winCount,winPercent)) return {};
   return {btcCycleStats:{side,secondsLeft,crossPercent,winPercent,crossCount,winCount,
@@ -145,7 +146,9 @@ function createBtcCycles(file) {
     // chart atomically with the raw row so a restart cannot count it twice.
     db.exec('CREATE TABLE IF NOT EXISTS event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL)');
     const saved = db.prepare('SELECT history FROM event_chart WHERE id=1').get();
-    history = saved ? JSON.parse(saved.history) : chartHistory(rows.values());
+    history = saved ? chartHistory([],JSON.parse(saved.history)) : chartHistory(rows.values());
+    const encoded = JSON.stringify(history);
+    if (encoded !== saved?.history) db.prepare('INSERT OR REPLACE INTO event_chart(id,history) VALUES(1,?)').run(encoded);
   }
 
   function advance(now) {
@@ -234,7 +237,7 @@ function createBtcCycles(file) {
     const remaining = current ? current.end - now : 0;
     const checkpointSeconds = !stopped && remaining >= 30000 && remaining <= 870000
       ? Math.ceil(remaining/30000)*30 : null;
-    const {recordedCycles} = history;
+    const recordedCycles = CHART_LIMIT;
     curves ??= {YES:chartCurve(history.YES),NO:chartCurve(history.NO)};
     return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES']};
   }
@@ -254,7 +257,7 @@ function createBtcCycles(file) {
       return null;
     };
   }
-  if (fs.existsSync(file)) guard(open)();
+  if (file === ':memory:' || fs.existsSync(path.dirname(file))) guard(open)();
   return {observe:guard(observe),advance:guard(advance),snapshot:guard(snapshot),simulatedIntervals,
     stop(){live = null;},close};
 }

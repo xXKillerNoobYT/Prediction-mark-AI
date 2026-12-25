@@ -1028,12 +1028,10 @@ if (globalThis.chrome?.storage) {
     const plot=byId('cyclePlot');
     if(!plot)return;
     const stats=companion?.btcCycleStats,points=stats?.points;
-    const validSample=(percent,count)=>Number.isInteger(count)&&count>=0&&count<=672
-      &&(percent===null?count===0:Number.isInteger(percent)&&percent>=0&&percent<=100);
+    const validSample=(percent,count)=>count===672&&Number.isInteger(percent)&&percent>=0&&percent<=100;
     const valid=Array.isArray(points)&&points.length===29
       &&points.every((p,i)=>p?.secondsLeft===870-i*30&&validSample(p.crossPercent,p.crossCount)&&validSample(p.winPercent,p.winCount))
-      &&Number.isInteger(stats.recordedCycles)&&stats.recordedCycles>=0&&stats.recordedCycles<=672
-      &&points.every(p=>Math.max(p.crossCount,p.winCount)<=stats.recordedCycles);
+      &&stats.recordedCycles===672;
     plot.hidden=!valid;
     if(!valid){
       setText('cycleStatus',companionCheckedAt?'Observer chart unavailable.':'Waiting for Observer data…');
@@ -1042,41 +1040,37 @@ if (globalThis.chrome?.storage) {
     const clock=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
     const side=['YES','NO'].includes(stats.side)?stats.side:null;
     const index=points.findIndex(p=>p.secondsLeft===stats.checkpointSeconds);
-    const current=side?points[index]:null;
-    const checkpoint=index<0?'No active checkpoint':clock(stats.checkpointSeconds)+' left';
+    const live=side!==null&&index>=0;
+    const current=points[index<0?Math.floor(points.length/2):index];
+    const checkpoint=clock(current.secondsLeft)+' left'+(index<0?' · No active checkpoint':'');
     const readAt=new Date(companionCheckedAt).toLocaleTimeString();
-    setText('cycleStatus',(side?side+' side':'Side unknown · YES preview')+' · '+checkpoint+' · Read '+readAt);
-    setText('cycleCoverage',stats.recordedCycles+' of 672 markets recorded');
-    const weights=n=>n+' observed · '+Math.max(0,100-n)+' estimated';
+    const label=live?side+' side':(side||'YES')+' preview';
+    setText('cycleStatus',label+' · '+checkpoint+' · Read '+readAt);
+    setText('cycleCoverage',stats.recordedCycles+' results per checkpoint');
     const x=i=>36+10*i;
-    byId('cycleMarker').setAttribute('d',index<0?'':'M'+x(index)+' 5V115');
+    byId('cycleMarker').setAttribute('d',live?'M'+x(index)+' 5V115':'');
     for(const key of ['cross','win']){
       const percent=key+'Percent',count=key+'Count';
-      setText(percent,current?.[percent]==null?'—':current[percent]+'%');
-      setText(count,current?.[percent]==null?'':weights(current[count]));
-      let path='',connected=false;
-      for(const [i,p] of points.entries()){
-        if(p[percent]==null){connected=false;continue;}
-        path+=(connected?'L':'M')+x(i)+' '+(110-p[percent])+(connected?'':'h0');
-        connected=true;
-      }
+      setText(percent,current[percent]+'%');
+      setText(count,current[count]+' results');
+      const path=points.map((p,i)=>(i?'L':'M')+x(i)+' '+(110-p[percent])).join('');
       byId(key+'Line').setAttribute('d',path);
       const dot=byId(key+'Dot');
-      dot.setAttribute('r',current?.[percent]==null?0:4);
-      if(current?.[percent]!=null){
+      dot.setAttribute('r',live?4:0);
+      if(live){
         dot.setAttribute('cx',x(index));
         dot.setAttribute('cy',110-current[percent]);
       }
     }
     const rows=byId('cycleRows');
-    const tableKey=JSON.stringify([points,current?.secondsLeft]);
+    const tableKey=JSON.stringify([points,live?current.secondsLeft:null]);
     if(!rows?.insertRow||cycleTableKey===tableKey)return;
     cycleTableKey=tableKey;
     rows.replaceChildren();
-    const sample=(percent,count)=>percent===null?'—':percent+'% ('+count+' + '+Math.max(0,100-count)+')';
+    const sample=(percent,count)=>percent+'% ('+count+')';
     for(const p of points){
       const row=rows.insertRow();
-      if(p===current)row.setAttribute('aria-current','true');
+      if(live&&p===current)row.setAttribute('aria-current','true');
       row.insertCell().textContent=clock(p.secondsLeft);
       row.insertCell().textContent=sample(p.crossPercent,p.crossCount);
       row.insertCell().textContent=sample(p.winPercent,p.winCount);

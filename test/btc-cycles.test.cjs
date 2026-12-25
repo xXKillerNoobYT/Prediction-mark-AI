@@ -65,9 +65,9 @@ test('seed anchors, no extrapolation, latest elapsed checkpoint and strict touch
     assert.equal(snap.side,'NO');
     assert.equal(snap.points.length,29);
     assert.deepEqual([0,14,28].map(i=>snap.points[i]),[
-      {secondsLeft:870,crossPercent:100,winPercent:50,crossCount:0,winCount:0},
-      {secondsLeft:450,crossPercent:50,winPercent:75,crossCount:0,winCount:0},
-      {secondsLeft:30,crossPercent:0,winPercent:100,crossCount:0,winCount:0}]);
+      {secondsLeft:870,crossPercent:100,winPercent:50,crossCount:672,winCount:672},
+      {secondsLeft:450,crossPercent:50,winPercent:75,crossCount:672,winCount:672},
+      {secondsLeft:30,crossPercent:0,winPercent:100,crossCount:672,winCount:672}]);
     if(!checkpoint)assert.equal(currentStats(snap),null);
   }
   record(book,1,871000,'$100.00');
@@ -82,8 +82,8 @@ test('both directions cross once despite reversals and gaps, independent of the 
     assert.equal(points[1],undefined);
     const rows=Array(1344).fill({points,winner:side});
     assert.deepEqual(curve(rows,side)[0],{secondsLeft:870,crossPercent:100,winPercent:100,crossCount:672,winCount:672});
-    assert.equal(curve(rows,side==='YES'?'NO':'YES')[0].winCount,0);
-    assert.equal(curve(Array(1344).fill({points}),side)[0].winCount,0);
+    assert.equal(curve(rows,side==='YES'?'NO':'YES')[0].winPercent,50);
+    assert.equal(curve(Array(1344).fill({points}),side)[0].winPercent,50);
   }
 });
 
@@ -110,16 +110,16 @@ test('only a timely final-five-second event read resolves the chart, including e
   ]){
     const book=createBtcCycles(':memory:');
     t.after(()=>book.close());
-    record(book,1,870000,'$101.00');
-    record(book,1,871000,'$99.00');
-    assert.equal(book.snapshot(Q+871000,false).side,'NO');
-    record(book,1,offset,value,age,change);
-    book.advance(2*Q);
-    const p=book.snapshot(2*Q,false).points[28];
-    assert.equal(p.crossCount,1);
-    assert.equal(p.crossPercent,1);
-    assert.equal(p.winCount,expected===null?0:1);
-    assert.equal(p.winPercent,expected===false?99:100);
+    // Four replacements are enough to change the rounded percentage.
+    for(let n=1;n<=4;n++){
+      record(book,n,870000,'$101.00');
+      record(book,n,871000,'$99.00');
+      assert.equal(book.snapshot(n*Q+871000,false).side,'NO');
+      record(book,n,offset,value,age,change);
+      book.advance((n+1)*Q);
+    }
+    const p=book.snapshot(5*Q,false).points[28];
+    assert.deepEqual(p,{secondsLeft:30,crossCount:672,crossPercent:1,winCount:672,winPercent:expected===false?99:100});
   }
 });
 
@@ -141,8 +141,8 @@ test('one-second ledger migration uses only completed event rows with timely evi
     const book=createBtcCycles(file);
     const snap=book.snapshot(5*Q-1,false);
     book.close();
-    assert.equal(snap.recordedCycles,2);
-    assert.deepEqual(snap.points[0],{secondsLeft:870,crossPercent:100,crossCount:0,winPercent:50,winCount:2});
+    assert.equal(snap.recordedCycles,672);
+    assert.deepEqual(snap.points[0],{secondsLeft:870,crossPercent:100,crossCount:672,winPercent:50,winCount:672});
   }
   const saved=new DatabaseSync(file);
   assert.deepEqual(saved.prepare('SELECT winner FROM event_cycles ORDER BY end').all().map(r=>r.winner),
@@ -166,9 +166,9 @@ test('inactivity beyond 14 days, restart and an unscored cycle never expire char
   book.close();
   book=createBtcCycles(file);
   assert.deepEqual(book.snapshot(1346*Q-1,false).points[0],
-    {secondsLeft:870,crossPercent:100,crossCount:1,winPercent:51,winCount:1});
+    {secondsLeft:870,crossPercent:100,crossCount:672,winPercent:50,winCount:672});
   const before=book.snapshot(2*Q,false);
-  assert.equal(before.recordedCycles,1);
+  assert.equal(before.recordedCycles,672);
   assert.deepEqual(book.snapshot(5000*Q,false),before);
   record(book,5000,30000,'$101.00');
   book.advance(5001*Q);
@@ -187,9 +187,9 @@ test('only the 673rd eligible outcome displaces the oldest, despite duplicate re
     book.advance((n+1)*Q);
     if(n<671)continue;
     const snap=book.snapshot((n+1)*Q,false);
-    assert.equal(snap.recordedCycles,Math.min(n,672));
-    assert.equal(snap.points[0].crossCount,n-4);
-    assert.equal(snap.points[0].winCount,Math.min(n,672));
+    assert.equal(snap.recordedCycles,672);
+    assert.equal(snap.points[0].crossCount,672);
+    assert.equal(snap.points[0].winCount,672);
     assert.equal(snap.points[0].winPercent,n===673?0:1);
   }
 });
@@ -213,11 +213,12 @@ test('sparse chart history outlives raw FIFO rollover and persists across restar
   const snap=book.snapshot(4000*Q,false);
   book.close();
   assert.equal(snap.recordedCycles,672);
-  assert.equal(snap.points[0].crossCount,1);
-  assert.equal(snap.points[0].winCount,1);
-  assert.equal(snap.points[1].winCount,1);
+  assert.equal(snap.points[0].crossCount,672);
   const saved=new DatabaseSync(file);
   assert.equal(saved.prepare('SELECT count(*) AS n FROM event_cycles').get().n,1344);
+  const chart=JSON.parse(saved.prepare('SELECT history FROM event_chart').get().history);
+  assert.equal(chart.YES[0].win.at(-1),'1');
+  assert.equal(chart.YES[1].win.at(-1),'1');
   assert.equal(saved.prepare('SELECT min(end) AS first FROM event_cycles').get().first,2*Q);
   saved.close();
 });
@@ -231,28 +232,77 @@ test('newest 672 qualifying outcomes independently per side, checkpoint and line
   const yes=curve(rows,'YES');
   assert.deepEqual(yes[0],{secondsLeft:870,crossCount:672,crossPercent:50,winCount:672,winPercent:50});
   assert.deepEqual(yes[1],{secondsLeft:840,crossCount:672,crossPercent:0,winCount:672,winPercent:100});
-  assert.deepEqual(curve(rows,'NO')[1],{secondsLeft:840,crossCount:672,crossPercent:0,winCount:336,winPercent:100});
+  assert.deepEqual(curve(rows,'NO')[1],{secondsLeft:840,crossCount:672,crossPercent:0,winCount:672,winPercent:76});
 });
 
-test('each line replaces 100 mock weights independently, with a stable rolling feed',()=>{
-  for(const n of [0,15,29,30,90,99,100,101,672]){
+test('fixed slot rates at first use, 1, 100, 671, 672 and 673, identical on the feed',()=>{
+  for(const n of [0,1,100,671,672,673]){
     const rows=Array.from({length:n},()=>({points:[{side:'NO',crossed:false}],winner:'YES'}));
-    const points=curve(rows,'NO');
-    const p=points[0];
-    assert.equal(p.crossCount,n);
-    assert.equal(p.winCount,n);
-    assert.equal(p.crossPercent,Math.max(0,100-n));
-    assert.equal(p.winPercent,Math.round(Math.max(0,100-n)/2));
+    const points=curve(rows,'NO'), p=points[0];
+    const left=Math.max(0,672-n);
+    assert.deepEqual(p,{secondsLeft:870,crossCount:672,winCount:672,
+      crossPercent:Math.round(100*left/672),winPercent:Math.round(100*Math.floor(left/2)/672)});
     const projected=forecastStats(currentStats({side:'NO',checkpointSeconds:870,points})).btcCycleStats;
     assert.deepEqual(Object.keys(projected),['side','secondsLeft','crossPercent','winPercent','crossCount','winCount','use']);
-    assert.equal(projected.crossCount,Math.max(100,n));
-    assert.equal(projected.winPercent,p.winPercent);
-    if(n){
-      rows[0].winner=null;
-      const corrected=curve(rows,'NO')[0];
-      assert.equal(corrected.winCount,n-1);
-      assert.equal(corrected.crossCount,n);
+    for(const key of Object.keys(p))assert.equal(projected[key],p[key]);
+  }
+});
+
+test('7:30 crossing and loss replace one bit per eligible line even when displayed rates round the same',t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'btc-half-')),file=path.join(dir,'cycles.sqlite');
+  const book=createBtcCycles(file);
+  const db=new (require('node:sqlite').DatabaseSync)(file);
+  t.after(()=>{db.close();book.close();rmSync(dir,{recursive:true,force:true});});
+  const read=()=>JSON.parse(db.prepare('SELECT history FROM event_chart').get().history);
+  const hits=bits=>bits.split('1').length-1;
+  const expected={secondsLeft:450,crossPercent:50,winPercent:75,crossCount:672,winCount:672};
+  const check=n=>{
+    record(book,n,450000,'$101.00');
+    const snap=book.snapshot(n*Q+450000,false);
+    assert.deepEqual(snap.points[14],expected);
+    const feed=forecastStats(currentStats(snap)).btcCycleStats;
+    assert.equal(feed.side,'YES');
+    for(const key of Object.keys(expected))assert.equal(feed[key],expected[key]);
+    return read();
+  };
+  const initial=check(1), line=initial.YES[14];
+  assert.deepEqual([hits(line.cross),hits(line.win)],[336,504]);
+  record(book,1,899500,'$99.00');
+  book.advance(2*Q);
+  book.advance(2*Q);
+  const after=check(2);
+  assert.deepEqual([hits(after.YES[14].cross),hits(after.YES[14].win)],[336,503]);
+  line.cross=line.cross.slice(1)+'1';
+  line.win=line.win.slice(1)+'0';
+  assert.deepEqual(after,initial);
+});
+
+test('first open persists full lines and upgrades partial queues in order without replay or split',t=>{
+  const dir=mkdtempSync(path.join(os.tmpdir(),'btc-slots-')),file=path.join(dir,'cycles.sqlite');
+  const {DatabaseSync}=require('node:sqlite');
+  createBtcCycles(file).close();
+  const db=new DatabaseSync(file);
+  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+  const read=()=>JSON.parse(db.prepare('SELECT history FROM event_chart').get().history);
+  const initial=read();
+  assert.deepEqual(Object.keys(initial),['YES','NO']);
+  for(const series of Object.values(initial)){
+    assert.equal(series.length,29);
+    for(const line of series){
+      assert.deepEqual(Object.keys(line),['cross','win']);
+      for(const bits of Object.values(line))assert.match(bits,/^[01]{672}$/);
     }
+  }
+  const old=structuredClone(initial);
+  old.recordedCycles=3;
+  old.NO[0]={cross:'010',win:'11'};
+  db.prepare('UPDATE event_chart SET history=?').run(JSON.stringify(old));
+  initial.NO[0].cross=initial.NO[0].cross.slice(3)+'010';
+  initial.NO[0].win=initial.NO[0].win.slice(2)+'11';
+  for(let i=0;i<2;i++){
+    createBtcCycles(file).close();
+    assert.deepEqual(read(),initial);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM event_cycles').get().n,0);
   }
 });
 
@@ -276,7 +326,7 @@ test('Stop drops current context, no private fields or seed fractions enter fore
   const stats=currentStats(book.snapshot(Q+30000,false));
   const {btcCycleStats}=forecastStats({...stats,privateData:'excluded',seedCycles:1344});
   assert.equal(btcCycleStats.side,'NO');
-  assert.equal(btcCycleStats.crossCount,100);
+  assert.equal(btcCycleStats.crossCount,672);
   assert.doesNotMatch(JSON.stringify(btcCycleStats),/excluded|seedCycles/);
   assert.deepEqual(forecastStats({...stats,winCount:{privateData:3}}),{});
   assert.equal(currentStats(book.snapshot(Q+35000,false)),null);

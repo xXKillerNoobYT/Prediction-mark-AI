@@ -75,21 +75,21 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
       await request('/records',record);
     }finally{socket.terminate();}
   }
-  async function checkCheckpoint(recordedCycles,crossCount,winCount){
+  async function checkCheckpoint(){
     assert.deepEqual((await request('/shadow')).simulatedIntervals,[]);
     const chart=(await request('/snapshot')).btcCycleStats;
-    assert.equal(chart.recordedCycles,recordedCycles);
+    assert.equal(chart.recordedCycles,672);
     assert.equal('seedCycles' in chart,false);
     assert.equal(chart.points.length,29);
     assert.equal(chart.side,'YES');
     assert.equal(chart.checkpointSeconds,450);
-    const point={secondsLeft:450,crossPercent:crossCount?51:50,winPercent:winCount?74:75,crossCount,winCount};
+    const point={secondsLeft:450,crossPercent:50,winPercent:75,crossCount:672,winCount:672};
     assert.deepEqual(chart.points[14],point);
     const context=await request('/context');
-    assert.deepEqual(context.btcCycleStats,{side:'YES',...point,crossCount:100,winCount:100});
+    assert.deepEqual(context.btcCycleStats,{side:'YES',...point});
     const stats=forecastRequest(context).state.btcCycleStats;
-    assert.equal(stats.crossCount,100);
-    assert.equal(stats.winCount,100);
+    assert.equal(stats.crossCount,672);
+    assert.equal(stats.winCount,672);
     assert.doesNotMatch(JSON.stringify(Object.keys(stats)),/real|mock|seed|verified|simulated/i);
     assert.equal(stats.side,'YES');
     const interval={index:15,payoutProbability:.5};
@@ -107,17 +107,17 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
   }
 
   await sample(first,450,'$101.00');
-  await checkCheckpoint(0,0,0);
+  await checkCheckpoint();
   await sample(first,451,'$99.00');
   await sample(first,452,'$101.00');
   await sample(first,453,'$99.00');
   await sample(first,899.5,'$99.00');
   await sample(second,450,'$101.00');
-  await checkCheckpoint(1,1,1);
+  await checkCheckpoint();
   assert.deepEqual(settlementReads,[]);
   const settled=await request('/public-settlement',{identity:first});
   assert.equal(settled.proof.winner,'YES');
-  await checkCheckpoint(1,1,1);
+  await checkCheckpoint();
   assert.deepEqual(settlementReads,[first]);
   const provider=await request('/provider/status');
   assert.equal(provider.running,false);

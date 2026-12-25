@@ -167,7 +167,7 @@
           <div class="cross">Crosses again<strong id="crossPercent"></strong><span class="mini" id="crossCount"></span></div>
           <div class="win">Current side wins<strong id="winPercent"></strong><span class="mini" id="winCount"></span></div>
         </div>
-        <svg viewBox="0 0 326 140" role="img" aria-label="Crossings and official wins by time left. All values are listed below.">
+        <svg viewBox="0 0 326 140" role="img" aria-label="Rolling estimates for crossings and current side wins by time left. All values are listed below.">
           <path d="M36 10H316 M36 60H316 M36 110H316" stroke="var(--j-line)"/>
           <g text-anchor="end"><text x="30" y="14">100%</text><text x="30" y="64">50%</text><text x="30" y="114">0%</text></g>
           <g><text x="36" y="133">14:30</text><text x="176" y="133" text-anchor="middle">7:30 left</text><text x="316" y="133" text-anchor="end">0:30</text></g>
@@ -176,9 +176,9 @@
           <circle id="crossDot" class="cross"/><circle id="winDot" class="win"/>
         </svg>
         <p class="mini" id="cycleCoverage"></p>
-        <p class="mini">Each point keeps the latest 672 qualifying cycles. Wins use the last event price in the final 5 seconds, preferably the final second. At target counts as YES. Official settlements can differ.</p>
+        <p class="mini">Rolling estimates use the last event price in the final 5 seconds for wins, preferably the final second. At target counts as YES. Official settlements can differ.</p>
         <details><summary>All checkpoints and sample sizes</summary>
-          <p class="mini">Each observed result replaces one estimate until 100. Missing closes are excluded.</p>
+          <p class="mini">Each qualifying result replaces the oldest one. A missing close leaves the win rate unchanged.</p>
           <table><thead><tr><th>Time left</th><th>Crosses</th><th>Wins</th></tr></thead><tbody id="cycleRows"></tbody></table>
         </details>
       </div>
