@@ -447,3 +447,15 @@ test('HTTP export reads only the configured repository log and rejects foreign o
   const snapshot = await fetch(testOrigin + '/snapshot', {headers:{Connection:'close'}});
   assert.equal((await snapshot.json()).collector, 'stopped');
 });
+
+test('loss diagnostics transmit only the recognized blocker codes',()=>{
+  const P=require('../extension/public-records.js');
+  for(const reason of ['loss_limit_reached','loss_budget_unverified']){
+    assert.equal(P.manualUiBlocker(reason),reason);
+    const internal={phase:'held',reason,runId:'private-run',exposureCents:771,maxLossCents:500,ledgerId:'private-ledger'};
+    assert.deepEqual(P.sanitizeEntryDiagnostics(internal),{phase:'held',reason});
+  }
+  const arbitrary='loss_budget_unverified private details';
+  assert.equal(P.manualUiBlocker(arbitrary),'unrecognized_blocker');
+  assert.deepEqual(P.sanitizeEntryDiagnostics({phase:'held',reason:arbitrary}),{phase:'held',reason:'other_gate'});
+});

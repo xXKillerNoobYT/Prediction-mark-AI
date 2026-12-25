@@ -764,7 +764,7 @@ if (globalThis.chrome?.storage) {
   const autoEntryReasons=new Set(['proposal_unavailable','automatic_action_not_allowed','contract_changed','quote_state_unverified',
     'entry_history_unverified','entry_history_changed',
     'strength_below_entry_threshold','no_eligible_opportunity','entry_already_attempted','current_entry_already_attempted','entry_limit_reached','retry_cooldown',
-    'spending_limit_reached','loss_limit_reached','private_identity_unverified','position_needs_verification','own_submission_unresolved',
+    'spending_limit_reached','loss_limit_reached','loss_budget_unverified','private_identity_unverified','position_needs_verification','own_submission_unresolved',
     'execution_uncertain','own_ledger_unavailable','declared_pool_required','own_order_pending','own_run_unavailable',
     'declared_cap_exceeded','own_fees_unknown','position_state_unknown','order_state_unknown','order_submission_pending',
     'order_pending','research_entry_held','previous_round_unresolved','pending_next_cycle','source_recovery_wait','native_pause_pending',
@@ -1817,11 +1817,24 @@ if (globalThis.chrome?.storage) {
       :manualRatingsHold(value.entryDiagnosticReason)??'The app cannot verify an earlier order';
     return `${detail}. Buying stays locked. Reconcile the original order in Robinhood. Do not resubmit it. Start ${label} rechecks the evidence.`;
   }
+  const AUTO_WAIT_STATUS='Auto armed · waiting for entry checks';
+  const AUTO_WAIT_DETAILS='Auto is armed for this run. Orders are blocked until entry checks pass. Stop cancels the run.';
+  function confirmedAutoWait(value){
+    if(value?.autoStartPending!==true||value.mode!=='auto'||value.state!=='starting'||value.setupPending!==true
+      ||value.reason!=='startup_waiting_for_sources'||value.stopPending!==false||value.recoveryPending!==false
+      ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending===true
+      ||!globalThis.AutoPolicy?.validLimits?.(value.limits)||value.limits.roundLimit!==value.cycleLimit)return false;
+    if(value.cycleLimit===0)return value.deadline===null&&value.remainingCycles===null;
+    const end=typeof value.deadline==='string'?Date.parse(value.deadline):NaN;
+    return Number.isInteger(value.remainingCycles)&&value.remainingCycles>0&&value.remainingCycles<=value.cycleLimit
+      &&end>Date.now()&&end%900000===0;
+  }
   function acceptWorkflow(value){
     if(!value||!['stopped','starting','running','paused','completed'].includes(value.state)||!['manual','auto'].includes(value.mode)
       ||!Number.isInteger(value.cycleLimit)||value.cycleLimit<0||value.cycleLimit>20
       ||value.recoveryPending!==undefined&&typeof value.recoveryPending!=='boolean'
       ||value.cycleLimit===0&&value.remainingCycles!==null||value.cycleLimit>0&&(!Number.isInteger(value.remainingCycles)||value.remainingCycles<0||value.remainingCycles>value.cycleLimit))throw Error('workflow_status_unverified');
+    if(value.state==='starting'&&value.autoStartPending===true&&!confirmedAutoWait(value))throw Error('auto_start_wait_unverified');
     if(value.mode==='auto'&&value.purpose==='ratings_only'
       &&(value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==false))throw Error('workflow_status_unverified');
     if(setupFailure&&(['starting','running'].includes(value.state)||value.stopPending
@@ -1928,9 +1941,11 @@ if (globalThis.chrome?.storage) {
     const autoRatings=mode==='auto'&&workflowStatus.purpose==='ratings_only';
     const entryHeld=active&&mode==='auto'&&workflowStatus.entryRecoveryPending===true;
     const autoNote=autoRatings?' · ratings only':autoReason&&/^[a-z_]{1,80}$/.test(autoReason)?' · '+autoReason.replaceAll('_',' '):'';
+    const autoWaiting=known&&confirmedAutoWait(workflowStatus);
+    if(!autoWaiting&&byId('workflowControlResult')?.textContent===AUTO_WAIT_DETAILS)setText('workflowControlResult','');
     const pending=startingMode||(!workflowBusy&&known&&workflowStatus.state==='starting'&&workflowStatus.mode);
     const refusal=known&&!pending&&!workflowBusy&&workflowSetupMessage(workflowStatus);
-    const runStatus=pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
+    const runStatus=autoWaiting?AUTO_WAIT_STATUS:pending?`${pending==='auto'?'Auto':'Manual'} starting · waiting for fresh BTC data and Jev`:!known?'Run status unverified':workflowBusy?'Updating run…':entryHeld?'Auto waiting · orders on hold':blocker?`Auto startup blocked · ${blocker}. ${startupMessages[blocker]}`:recovering?'Paused — recovering data; resumes automatically':wait?'Pending next cycle':workflowStatus.state==='running'?`${mode==='auto'?'Auto':'Manual'} running${autoNote}`:workflowStatus.state==='completed'
       ?workflowStatus.reason==='loss_limit_reached'?'Net loss limit reached. Auto entry stopped'
       :workflowStatus.reason==='spending_limit_reached'?'Spend limit reached. Jev and order actions stopped':'Countdown complete. Jev and order actions stopped'
       :`${workflowStatus.state.replaceAll('_',' ')}${workflowStatus.reason&&workflowStatus.reason!=='user_stopped'?' · '+workflowStatus.reason.replaceAll('_',' '):''}`;
@@ -1949,8 +1964,9 @@ if (globalThis.chrome?.storage) {
     const diagnostic=known?workflowDiagnosticText(workflowStatus.diagnostic,workflowStatus.stopPending):'';
     if(diagnostic)setText('workflowHelp',diagnostic);
     if(refusal)setText('workflowHelp',refusal);
-    if(pending)setText('workflowHelp','Setup continues automatically. Stop cancels this start.');
-    setText('workflowStart',pending?'Starting…':recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
+    if(autoWaiting)setText('workflowHelp',AUTO_WAIT_DETAILS);
+    else if(pending)setText('workflowHelp','Setup continues automatically. Stop cancels this start.');
+    setText('workflowStart',autoWaiting?'Armed · waiting':pending?'Starting…':recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
     if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||companionRetrying||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
     if(manualCheckAvailable()&&!diagnostic&&!refusal)
@@ -2074,9 +2090,17 @@ if (globalThis.chrome?.storage) {
         showSetupFailure(value.reason==='working_budget_save_pending'?'Start blocked. Wait for the working budget to save. [working_budget_save_pending]'
           :'Start blocked. Check the saved run limits. [invalid_workflow_limits]');return;
       }
-      if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit||value.state==='running'&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit))throw Error('workflow_request_mismatch');
+      const autoWaiting=confirmedAutoWait(value);
+      if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit
+        ||(value.state==='running'||autoWaiting)&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit)
+        ||value.autoStartPending===true&&!autoWaiting)throw Error('workflow_request_mismatch');
       if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
       acceptWorkflow(value);
+      if(autoWaiting){
+        if(!stopUnconfirmed&&!workflowStopUnconfirmed&&!['stop','disconnect'].includes(pendingJevAction))stopRequested=false;
+        setText('workflowControlResult',AUTO_WAIT_DETAILS);
+        return;
+      }
       const update={strengthThreshold:limits.minRating};
       if(persistQuickStart){
         const saved=await chrome.storage.local.get('workflowPreferences');
@@ -2182,7 +2206,9 @@ if (globalThis.chrome?.storage) {
       ['reference_pending','reference verified, awaiting status'],['completion_unlinked','completion observed, ownership unconfirmed'],
       ['awaiting_receipt','awaiting verification'],['not_clicked','no submission']]);
     const receipt=known&&receipts.get(automaticStatus.lastReceipt);
-    setText('automaticStatus',`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}${receipt?' Latest Auto receipt · '+receipt+'.':''}`+(known?autoReviewWarning(automaticStatus):''));
+    setText('automaticStatus',workflowFresh()&&confirmedAutoWait(workflowStatus)
+      ?'Automatic submission: orders blocked while entry checks run.'
+      :`Automatic submission: ${status}${reason?' · '+reason:''}.${recovering?' The existing run resumes automatically after verified fresh inputs.':''}${receipt?' Latest Auto receipt · '+receipt+'.':''}`+(known?autoReviewWarning(automaticStatus):''));
     const p=automaticStatus.progress,limits=automaticStatus.limits;
     const money=value=>Number.isFinite(value)?'$'+(value/100).toFixed(2):'unknown';
     const lossLimit=validAutoLoss(limits?.maxLossCents)?' Net loss limit $'+formatAutoLoss(limits.maxLossCents)+'.':'';

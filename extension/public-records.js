@@ -258,7 +258,7 @@ const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
   'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
   'native_pause_unconfirmed','prior_order_proof_refused','proof_expired','forecast_unavailable_or_changed',
-  'automatic_not_ready','ticket_unverified','coverage_unverified','spending_limit_reached','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
+  'automatic_not_ready','ticket_unverified','coverage_unverified','spending_limit_reached','loss_limit_reached','loss_budget_unverified','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
 const entryChecks=new Set(['eligible','below_threshold','fresh_quote_required','other_gate']);
 const entrySubmissionStages=new Set(['commit_requested','not_clicked','pending_receipt','partial_receipt','filled_receipt',
   'terminal_receipt','execution_uncertain']);
@@ -295,7 +295,7 @@ const manualUiBlockers=new Set(['ratings_only','ticket_unverified','coverage_unv
   'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',
   'manual_run_unknown','manual_run_stopped','manual_run_paused','manual_run_starting','manual_run_completed',
   'not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete','pending_next_cycle','user_stopped',
-  'clock_changed','session_changed','spending_limit_reached','source_or_safety_paused','automatic_paused','jev_paused','jev_not_connected',
+  'clock_changed','session_changed','spending_limit_reached','loss_limit_reached','loss_budget_unverified','source_or_safety_paused','automatic_paused','jev_paused','jev_not_connected',
   'countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast','startup_data_unavailable','startup_forecast_unavailable',
   'workflow_start_failed','automatic_not_ready','execution_uncertain','live_inputs_unavailable','model_action_unverified','forecast_unavailable_or_changed',
   'fresh_observed_quote_required','strength_below_entry_threshold','opposite_position_held','ask_above_maximum','limit_unavailable',

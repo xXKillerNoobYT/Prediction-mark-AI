@@ -949,6 +949,13 @@ test('Auto cards report the worker score, trigger and blocker for the exact live
       await view.click('refreshAutomatic');view.render();await view.flush();
       assert.equal(yes(),'Auto trigger 7/10 · Waiting for worker evaluation.');
     }
+    const no=()=>view.elements.get('noFillState').textContent;
+    view.updateAutomatic({entryEvaluation:{...entryEvaluation,selectedSide:null,
+      sides:{YES:{score:6,blocker:'loss_budget_unverified'},NO:{score:9,blocker:'loss_limit_reached'}}}});
+    await view.click('refreshAutomatic');view.render();await view.flush();
+    assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · loss budget unverified.');
+    assert.equal(no(),'Auto worker EV 9/10 · trigger 7/10 · loss limit reached.');
+    for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
     view.updateAutomatic({entryEvaluation:{...entryEvaluation,sides:{...entryEvaluation.sides,YES:{score:6,blocker:'private_canary'}}}});
     await view.click('refreshAutomatic');view.render();await view.flush();
     assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · blocker unverified.');
@@ -4995,6 +5002,73 @@ for(const panel of [true,false])test('Auto preflight refusal does not attribute 
   remote.updateWorkflow(refused);remote.render();await remote.flush();remote.render();
   assert.equal(remote.elements.get('workflowStatus').textContent,'Auto Start blocked · startup_data_unavailable');
   assert.equal(remote.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_DISARM','AUTO_ARM'].includes(m.type)),false);
+});
+
+for(const [panel,cycleLimit] of [[true,4],[false,4],[true,0]])test('Confirmed Auto stays armed while waiting for entry admission '+panel+' '+cycleLimit,async()=>{
+  const base=candidateFixture('YES');
+  const now=base.now, deadline=cycleLimit===0?null:new Date(Math.floor(now/900000)*900000+cycleLimit*900000).toISOString();
+  const pending={state:'starting',mode:'auto',autoStartPending:true,setupPending:true,reason:'startup_waiting_for_sources',
+    stopPending:false,recoveryPending:false,cycleLimit,remainingCycles:cycleLimit||null,deadline};
+  const state={...base.state,workflowPreferences:{mode:'auto',cycleLimit,countdownCycles:4,autoMaxLossCents:127}};
+  const f=await harness({...base,state,panel,proposals:true,workflowStartResult:pending,
+    workflowStopResult:{autoStartPending:false,setupPending:false},automaticStatus:{state:'disarmed',recoveryPending:false}});
+  const text=id=>f.elements.get(id).textContent;
+  await f.click('workflowStart');assert.match(text('workflowControlResult'),/Confirm Start Auto/);
+  await f.click('workflowStart');
+  const starts=f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+  assert.equal(starts.length,1);assert.equal(starts[0].limits.maxLossCents,127);
+  assert.equal(text('workflowStatus'),'Auto armed · waiting for entry checks');
+  assert.match(text('automaticStatus'),/orders blocked/i);
+  assert.equal(f.elements.get('workflowStart').disabled,true);assert.equal(f.elements.get('workflowStop').disabled,false);
+  for(const side of ['yes','no'])assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
+  const polled=f.panelMessages.filter(m=>m.type==='WORKFLOW_STATUS').length;
+  f.updateWorkflow({remainingCycles:cycleLimit?cycleLimit-1:null});f.setNow(now+3000);f.render();await f.flush();f.render();
+  assert.ok(f.panelMessages.filter(m=>m.type==='WORKFLOW_STATUS').length>polled);
+  assert.match(text('workflowRemaining'),cycleLimit?/3 cycles left/:/Unlimited/);
+  assert.equal(text('workflowStatus'),'Auto armed · waiting for entry checks');
+  await f.click('workflowStart');
+  assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+  const remote=await harness({...base,state,panel:!panel,proposals:true,workflowStatus:{...pending,limits:starts[0].limits},
+    automaticStatus:{state:'disarmed',recoveryPending:false}});
+  assert.match(remote.elements.get('workflowStatus').textContent,/Auto armed · waiting/);
+  assert.equal(remote.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM','WORKFLOW_STOP'].includes(m.type)),false);
+  remote.setNow(now+3000);remote.updateWorkflow({state:'stopped',reason:'not_started',autoStartPending:false,setupPending:false});
+  remote.render();await remote.flush();remote.render();
+  assert.doesNotMatch(remote.elements.get('workflowStatus').textContent,/Auto armed/);
+  assert.equal(remote.panelMessages.some(m=>['WORKFLOW_START','AUTO_ARM','WORKFLOW_STOP'].includes(m.type)),false);
+  if(panel&&cycleLimit){
+    await f.click('workflowStop');
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_STOP').length,1);
+    assert.match(text('workflowControlResult'),/Run stopped/);
+  }else if(cycleLimit){
+    f.updateWorkflow({state:'completed',reason:'countdown_complete',remainingCycles:0,autoStartPending:false,setupPending:false});
+    f.setNow(Date.parse(deadline));f.render();await f.flush();f.render();
+    assert.match(text('workflowStatus'),/Countdown complete/);
+    assert.doesNotMatch(text('workflowControlResult'),/armed/i);
+  }else{
+    f.updateWorkflow({state:'running',reason:null,autoStartPending:false,setupPending:false});
+    f.updateAutomatic({state:'armed',limits:starts[0].limits,recoveryPending:false});
+    f.setNow(now+6000);f.render();await f.flush();f.render();
+    assert.match(text('workflowStatus'),/Auto running/);
+    assert.match(text('automaticStatus'),/Automatic submission: ARMED/);
+    assert.doesNotMatch(text('workflowControlResult'),/waiting/i);
+  }
+  assert.equal(f.panelMessages.some(m=>['AUTO_ARM','AUTO_DISARM'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
+});
+
+test('Malformed Auto waiting status cannot acknowledge a confirmed Start',async()=>{
+  const base=candidateFixture('YES'),deadline=new Date(Math.floor(base.now/900000)*900000+4*900000).toISOString();
+  const state={...base.state,workflowPreferences:{mode:'auto',cycleLimit:4,countdownCycles:4,autoMaxLossCents:127}};
+  const pending={state:'starting',mode:'auto',autoStartPending:true,setupPending:true,reason:'startup_waiting_for_sources',
+    stopPending:false,recoveryPending:false,cycleLimit:4,remainingCycles:4,deadline};
+  for(const change of [{mode:'manual'},{deadline:null},{stopPending:true},{setupPending:false},{limits:{maxSpendCents:300,maxLossCents:300}}]){
+    const f=await harness({...base,state:structuredClone(state),panel:true,workflowStartResult:{...pending,...change}});
+    await f.click('workflowStart');await f.click('workflowStart');
+    assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+    assert.doesNotMatch(f.elements.get('workflowStatus').textContent,/Auto armed/);
+    assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
+    assert.equal(f.panelMessages.some(m=>['AUTO_ARM','AUTO_DISARM','WORKFLOW_STOP'].includes(m.type)),false);
+  }
 });
 
 test('VR2 startup blockers show safe concrete reasons and never promise automatic recovery for a stopped attempt',async()=>{
