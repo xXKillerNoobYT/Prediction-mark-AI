@@ -178,9 +178,16 @@
             ?ensure({retry:true}):result);
           return active.followup;
         }
+        // Boot and the reconnect alarm can wake the same worker. A commandless
+        // cache lookup must not consume the alarm's one eligible check.
+        if(command(options.observerCommand)&&!active.observer&&!active.retry){
+          active.alarm??=active.task.then(result=>result.cached&&options.stillCurrent?.()
+            ?ensure(options):result);
+          return active.alarm;
+        }
         return active.task;
       }
-      const active={retry:!!options.retry,reused:READY.has(current.state)&&!!port&&!options.refresh};
+      const active={retry:!!options.retry,observer:command(options.observerCommand),reused:READY.has(current.state)&&!!port&&!options.refresh};
       const task=run(options);active.task=task;inFlight=active;
       task.finally(()=>{if(inFlight===active)inFlight=null;});return task;
     }

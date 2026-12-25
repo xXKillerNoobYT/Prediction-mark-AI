@@ -64,6 +64,20 @@ test('DEC25 reconnect survives suspension before close and honors Stop at native
   assert.equal(f.sent.length,2);
 });
 
+test('DEC25 reconnect joins a simultaneous boot lookup without losing the alarm or duplicating the check',async t=>{
+  for(const enabled of [true,false]){
+    const record={v:1,incidentId:ID,attempts:1,openedAt:T,deadlineAt:T+30000,state:'blocked',
+      code:'STARTUP_TIMEOUT',readyAt:null,reconnect:{command:7,step:0}};
+    const f=fixture((m,p)=>p.onMessage.emit(reply(m)),{[Startup.KEY]:record});
+    t.after(()=>f.client.dispose());f.advance(30000);
+    const alarm=()=>f.client.ensure({observerCommand:7,stillCurrent:()=>enabled});
+    const [boot,a,b]=await Promise.all([f.client.ensure(),alarm(),alarm()]);
+    assert.equal(boot.cached,true);assert.deepEqual(a,b);
+    assert.equal(a.state,enabled?'ready_started':'blocked');
+    assert.equal(f.sent.length,enabled?1:0);
+  }
+});
+
 test('DEC25 reconnect cannot resume an interrupted automatic attempt without the same enabled command',async t=>{
   for(const state of ['starting','blocked']){
     const record={v:1,incidentId:ID,attempts:1,openedAt:T,deadlineAt:T+30000,state,
