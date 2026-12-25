@@ -28,14 +28,14 @@ function fixture(evHistory,side='YES',orderSizing=S.normalize()){
     activeRun:{closedAt:null,maxPriceCents:70,maxContractsPerCycle:3,quantitySettingsFingerprint:S.fingerprint(orderSizing)},
     currentRound:{roundKey,contractFingerprint,ownOrders:{...orders},ownPosition:{state:'none'},initialBuyBlockedReason:null}};
   return {forecast,observation,spot,orderSizing,privateContext,executionBook,entry:{state:'none',hold:false},
-    running:true,jevRunning:true,threshold:7,collectorCommandId:1,tabId:1};
+    running:true,jevRunning:true,threshold:5,collectorCommandId:1,tabId:1};
 }
 const proposal=f=>Live.build(f,T).sides[f.privateContext.binding.side][0];
 
 for(const side of ['YES','NO']){
   test(side+' entry uses the lesser of forecast, verified win rate and 50% without boosting the opposite side',()=>{
     const other=side==='YES'?'NO':'YES';
-    for(const [wins,probability,maximum,net,score] of [[60,.5,43,16,10],[50,.5,43,16,10],[42,.42,35,8,8],[34,.34,27,0,5],[0,0,null,-34,1]]){
+    for(const [wins,probability,maximum,net,score] of [[60,.5,45,16,6],[50,.5,45,16,6],[42,.42,37,8,5],[34,.34,29,0,5],[0,0,null,-34,1]]){
       const f=fixture(history(wins),side),raw=structuredClone(f.forecast);
       const model=Live.build(f,T),p=model.sides[side][0],advisory=Live.ratings(f,T).sides[side][0];
       assert.equal(p.probability,probability);
@@ -59,19 +59,19 @@ for(const side of ['YES','NO']){
     const advisory=Live.ratings(f,T).sides[side][0];
     assert.equal(p.probability,.49);
     assert.equal(p.entryTradingNetCents,15);
-    assert.equal(p.limits.maximumCents,42);
-    assert.equal(p.strength,10);
-    assert.equal(advisory.advisoryPrices.maximumCents,42);
+    assert.equal(p.limits.maximumCents,44);
+    assert.equal(p.strength,6);
+    assert.equal(advisory.advisoryPrices.maximumCents,44);
     assert.equal(advisory.eligible,false);
-    assert.equal(Live.entryDecision(p,10,T).eligible,true);
-    assert.equal(A.select([p],{minRating:10},T),p);
+    assert.equal(Live.entryDecision(p,10,T).eligible,false);
+    assert.equal(A.select([p],{minRating:6},T),p);
     assert.equal(A.matchesEntryHistory(p,f.executionBook),true);
     assert.equal(A.matchesEntryHistory({...p,probability:.5},f.executionBook),false);
     f.executionBook.evHistory=history(0,2);
     assert.equal(proposal(f).probability,.49);
     assert.equal(A.matchesEntryHistory(p,f.executionBook),false);
     f.executionBook.evHistory=history(0,30);
-    assert.equal(proposal(f).strength,6);
+    assert.equal(proposal(f).strength,5);
     assert.equal(Live.entryDecision(proposal(f),7,T).eligible,false);
   });
   test(side+' preparation and approval bind the settled sample without counting a new reservation',async()=>{
@@ -151,20 +151,20 @@ test('auto sizing and declared budget remain independent of the capped per-contr
   const f=fixture(history(42),'NO',sizing),p=proposal(f);
   assert.equal(p.quantity,2);
   assert.equal(p.entryTradingNetCents,16);
-  assert.equal(p.strength,8);
+  assert.equal(p.strength,5);
   assert.equal(p.eligible,true);
   f.executionBook.budget.availableDeclaredCents=63;
   assert.ok(proposal(f).reasons.includes('declared_cap_exceeded'));
-  for(const threshold of [7,9]){
+  for(const threshold of [5,6]){
     const gate=Live.entryDecision(proposal(f),threshold,T);
     assert.equal(gate.requiredCents,64);assert.equal(gate.shortfallCents,1);
     assert.equal(gate.baseEligible,false);assert.equal(gate.eligible,false);
     assert.ok(gate.reasons.includes('declared_cap_exceeded'));
   }
   f.executionBook.budget.availableDeclaredCents=64;
-  for(const threshold of [7,9]){
+  for(const threshold of [5,6]){
     const gate=Live.entryDecision(proposal(f),threshold,T);
-    assert.equal(gate.shortfallCents,0);assert.equal(gate.baseEligible,true);assert.equal(gate.eligible,threshold===7);
+    assert.equal(gate.shortfallCents,0);assert.equal(gate.baseEligible,true);assert.equal(gate.eligible,threshold===5);
     assert.equal(Live.entryDecision(proposal(f),threshold,T+900000).eligible,false);
   }
   const zero=proposal(fixture(history(90),'NO',{...sizing,autoBudgetCents:29}));

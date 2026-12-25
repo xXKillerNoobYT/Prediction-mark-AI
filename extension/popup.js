@@ -639,11 +639,17 @@ if (globalThis.chrome?.storage) {
     const running=math.costs?.runningCostPerRoundCents,settlement=math.costs?.settlementFeeCents;
     setText('mathTenRounds',`Ten-window conditional net: ${totals.join(' · ')}. One contract per entered window at identical price/probability; not realized results. Running cost ${cash(running?.value)} per window (${running?.status||'unknown'}), charged in all ten windows including skips; settlement fee ${cash(settlement?.value)} per contract (${settlement?.status||'unknown'}). Ten skipped windows: ${cash(math.skippedWindowProjection?.netAfterAllCostsCents)}.`);
   }
+  function netEdgeText(p){
+    const edge=p.entryTradingNetCents/p.quantity;
+    if(edge!==0&&Math.abs(edge)<.01)return edge>0?'between 0 and +0.01¢':'between -0.01¢ and 0';
+    if(edge>0&&Number(edge.toFixed(2))>edge&&Number(edge.toFixed(2))%10===0)return 'just under +'+edge.toFixed(2)+'¢';
+    return (edge>0?'+':'')+edge.toFixed(2)+'¢';
+  }
   function entryValueText(p){
     const limit=p?.valuationLimitCents??p?.limits?.recommendedCents;
     const price=Number.isFinite(limit)&&limit!==p?.askCents?`proposed limit ${limit}¢ (observed ask ${p?.askCents}¢)`:`current ask ${p?.askCents}¢`;
     return p?.publicInputsReady===true&&p.quoteKind==='observed'&&Number.isSafeInteger(p.quantity)&&p.quantity>0&&Number.isFinite(p.entryTradingNetCents)
-      ?`${p.entryTradingNetCents>=0?'+':''}${(p.entryTradingNetCents/p.quantity).toFixed(2)}¢ per contract at ${price} after assumed trading fees (2¢ opening + ${p.exitFeeReserveCents}¢ exit). Operating expense excluded.`
+      ?`${netEdgeText(p)} per contract at ${price} after assumed trading fees (2¢ opening + ${p.exitFeeReserveCents}¢ exit). Operating expense excluded.`
       :'Planning net at current ask unavailable.';
   }
   function renderStrengthGauge(prefix,strength,ratingLabel,historical=false){
@@ -757,7 +763,7 @@ if (globalThis.chrome?.storage) {
     'current_market_unverified','successor_ticket_pending','own_quarter_identity_changed','fresh_entry_evidence_required','native_pause_unconfirmed','automatic_not_ready','waiting_for_market','provider_busy',
     'checking_order_proof','prior_order_proof_refused','proof_expired',
     'model_action_unverified','forecast_unavailable_or_changed','fresh_observed_quote_required','opposite_position_held',
-    'ask_above_maximum','limit_unavailable','sizing_settings_invalid','sizing_quote_unavailable','auto_sizing_not_configured',
+    'ask_above_maximum','entry_edge_not_positive','limit_unavailable','sizing_settings_invalid','sizing_quote_unavailable','auto_sizing_not_configured',
     'quantity_outside_budget','sizing_settings_changed','entry_quantity_invalid','entry_quantity_changed','opposite_entry_fill_unresolved']);
   const promotionHoldLabels={
     promotion_superseded:'An earlier-order check was replaced by a newer request',
@@ -870,6 +876,10 @@ if (globalThis.chrome?.storage) {
         :p.inactiveAdvisory?'Advisory EV · inactive quote'
         :advisory?'Advisory entry EV'
         :`${p.action.replace('_',' ')} · ${['BUY','BUY_MORE'].includes(p.action)?'entry EV heuristic':p.action==='CLOSE'?'exit-value heuristic':'hold-value heuristic'}`);
+      const showValue=['BUY','BUY_MORE'].includes(p?.action)&&p.publicInputsReady===true&&p.quoteKind==='observed'
+        &&Number.isFinite(p.probability)&&Number.isFinite(p.entryTradingNetCents)&&Number.isSafeInteger(p.quantity)&&p.quantity>0;
+      setText(prefix+'EntryValue',showValue
+        ?`Expected wins per 100 · ${Number((100*p.probability).toFixed(4))} · Net edge ${netEdgeText(p)} per contract`:'');
       const prices=model?.purpose==='ratings_only'?p?.advisoryPrices:p?.limits;
       if(model)for(const [field,value]of Object.entries({Minimum:prices?.minimumCents,Recommended:prices?.recommendedCents,Maximum:prices?.maximumCents}))setText(prefix+field,Number.isFinite(value)?`${value}¢`:'—');
       if(p?.action==='HOLD')for(const field of ['Minimum','Recommended','Maximum'])setText(prefix+field,'—');
@@ -877,8 +887,8 @@ if (globalThis.chrome?.storage) {
       const ticketHold=action==='BUY'&&(block==='own_ledger_unavailable'&&executionBook?.scope==='app-owned-entry'
         &&executionBook?.state==='ready'&&executionBook.reason===null||block==='own_submission_unresolved'&&manualCheckAvailable())
         ?ticketCheckText():null;
-      const priceHold=block==='ask_above_maximum'&&Number.isFinite(p?.askCents)&&Number.isFinite(prices?.maximumCents)
-        ?'Ask '+p.askCents+'¢ exceeds the '+prices.maximumCents+'¢ maximum after fees and the 3¢ margin':null;
+      const priceHold=['ask_above_maximum','entry_edge_not_positive'].includes(block)&&Number.isFinite(p?.askCents)&&Number.isFinite(prices?.maximumCents)
+        ?'Ask '+p.askCents+'¢ exceeds the '+prices.maximumCents+'¢ maximum for a positive edge after fees':null;
       const forecastHold=action==='BUY'&&block==='forecast_unavailable_or_changed'?forecastMessage:null;
       const extraChecks=[workflowStatus.diagnostic?.transitionReason,privateSnapshot?.ticket?.verified===false?privateSnapshot.ticket.reason:null,
         ...(p?.reasons||[])].filter((code,i,all)=>typeof code==='string'&&/^[a-z_]{1,80}$/.test(code)&&code!==block&&all.indexOf(code)===i);
@@ -898,7 +908,7 @@ if (globalThis.chrome?.storage) {
           fresh_inputs:'Prices need a current forecast and fresh direct quotes.',
           fees:'Prices unavailable until fees are verified.',
           history:'Prices unavailable until entry history is verified.',
-          no_positive_limit:'No whole-cent price meets the margin after fees.'
+          no_positive_limit:'No whole-cent price gives a positive edge after fees.'
         }[p?.advisoryPriceReason];
         const status=byId(prefix+'FillState');
         if(status&&note)status.textContent+=' '+note;

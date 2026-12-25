@@ -142,7 +142,7 @@
         :!value.limits?'no_positive_limit':null;
       sides[side]=[{side,action:'BUY',threshold:args.threshold,eligible:false,syncEligible:false,
         reasons:['own_submission_unresolved'],ratingLabel:'Advisory entry EV',publicInputsReady:ready,
-        strength:ready?value.strength:null,limits:ready&&!inactiveBook?value.limits:null,quantity:value?.quantity,
+        strength:ready?value.strength:null,probability:ready?value.probability:null,limits:ready&&!inactiveBook?value.limits:null,quantity:value?.quantity,
         advisoryPriceReason,advisoryPrices:advisoryPriceReason?null:advisoryPrices(value),
         ...(inactiveBook?{quoteStateVerified:false,inactiveAdvisory:true}:{}),
         valuationLimitCents:ready?value.valuationLimitCents:null,askCents:ready?value.askCents:null,quoteKind:value?.quoteKind,quoteObservedAt:ready?value.currentQuoteObservedAt:null,

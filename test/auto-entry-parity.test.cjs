@@ -15,7 +15,9 @@ const iso = t => new Date(t).toISOString();
 const sizes = Sizing.fingerprint();
 const times = ['6:30','6:45','7:00','7:15','7:30','7:45','8:00','8:15','8:30','8:45','9:00'];
 
-function inputs(t, side, score) {
+const askFor = score => 46 - 10*(score-5);
+function inputs(t, side, score, minimum) {
+  const ask = askFor(minimum);
   const i = Math.floor((t - start) / quarter), at = iso(t);
   const begin = times[i], end = times[i+1], title = 'BTC 15 min · '+begin+'–'+end+' PM EST';
   const sourceUrl = 'https://robinhood.com/events/synthetic-parity-'+i;
@@ -28,10 +30,10 @@ function inputs(t, side, score) {
   const observation = Public.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:at,sourceHealth,
     acquisition:{generation:'synthetic',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'},
     pairs:['YES','NO'].map(name => ({side:name,threshold:'100.00',condition:'or above',
-      bid:name===side?30:66,ask:name===side?34:70}))});
+      bid:name===side?ask-4:100-ask,ask:name===side?ask:104-ask}))});
   const roundKey = observation.roundKey, contractFingerprint = Public.contractFingerprint(observation);
   const binding = {tabId:1,collectorCommandId:1,documentId:'doc-'+i,roundKey,sourceUrl,contractFingerprint};
-  const probability = {6:39,7:41,8:44,9:47,10:50}[score];
+  const probability = score===minimum?50:49;
   const forecast = {kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'WAIT',
     probabilityYes:(side==='YES'?probability:100-probability)/100,strength:5,inputAsOf:at,
     expiresAt:iso(Math.min(t+30000,Date.parse(terms.window.end))),inputObservation:{...observation,spotContext:spot},
@@ -54,7 +56,7 @@ async function fixture(rounds, side, minRating, delayed, replyGate = null) {
 
   const events = [], broker = [], completions = [], errors = [];
   async function read() {
-    const t = now(), {binding,observation,spot,forecast} = inputs(t,side,clock.score);
+    const t = now(), {binding,observation,spot,forecast} = inputs(t,side,clock.score,minRating);
     const book = await ledger.readBook(binding,null,{includeHistory:true});
     const {ownPosition:position,ownOrders:orders} = book.currentRound;
     const snapshot = {binding,position,orders,observedAt:iso(t)};
@@ -82,7 +84,7 @@ async function fixture(rounds, side, minRating, delayed, replyGate = null) {
     const book = await ledger.recordNativeOutcome(permit.attemptId,
       {kind:sequence===1?'receipt':'read',permit,receipt,proof,currentBinding:binding});
     assert.equal(book.state,'ready',book.reason);
-    order = {kind:status,result:{id,status,filledQuantity,side:review.side,action:'BUY',quantity:1,limitCents:34}};
+    order = {kind:status,result:{id,status,filledQuantity,side:review.side,action:'BUY',quantity:1,limitCents:review.limitCents}};
   }
   async function request(event, p, extra) {
     events.push(event);
@@ -129,26 +131,21 @@ async function compare(f, side, score, threshold) {
       const decision = Proposals.manualEntryDecision(manual.sides[name][0],f.clock.t);
       const auto = Proposals.entryDecision(proposals.find(p=>p.side===name),minimum,f.clock.t);
       assert.equal(auto.baseEligible,decision.baseEligible);
-      const withinPriceLimit = score>=7;
-      assert.equal(decision.baseEligible,name===side && withinPriceLimit,decision.reasons.join(','));
-      assert.equal(decision.eligible,name===side && withinPriceLimit);
+      assert.equal(decision.baseEligible,name===side,decision.reasons.join(','));
+      assert.equal(decision.eligible,name===side);
       assert.equal(manual.sides[name][0].eligible,decision.eligible);
       assert.equal(auto.eligible,decision.eligible && score>=minimum);
       if (name===side) {
         assert.equal(decision.score,score);
-        if (!withinPriceLimit) {
-          assert.ok(decision.reasons.includes('ask_above_maximum'));
-          continue;
-        }
-        assert.equal(decision.limitCents,34);
-        assert.equal(decision.requiredCents,36);
+        assert.equal(decision.limitCents,askFor(threshold));
+        assert.equal(decision.requiredCents,askFor(threshold)+2);
       }
     }
   }
   return roundKey;
 }
 
-for (const rounds of [3,5,10]) for (const threshold of rounds===3?[7,8,9,10]:[9,10]) for (const side of ['YES','NO'])
+for (const rounds of [3,5,10]) for (const threshold of rounds===3?[6,7,8,9]:[8,9]) for (const side of ['YES','NO'])
 for (const delayed of [false,true]) {
   test('Auto '+rounds+' '+side+' EV '+(threshold-1)+' vs '+threshold+(delayed?' pending across outage':' immediate fill'),async()=>{
     const f = await fixture(rounds,side,threshold,delayed);
@@ -163,7 +160,7 @@ for (const delayed of [false,true]) {
       const s = await tick();
       assert.equal(s.progress.elapsedRounds,i+1);
       assert.equal(s.entryEvaluation.selectedSide,null);
-      const blocker = threshold===7?'ask_above_maximum':'strength_below_entry_threshold';
+      const blocker = 'strength_below_entry_threshold';
       assert.deepEqual(s.entryEvaluation.sides[side],{score:threshold-1,blocker});
     }
     await compare(f,side,threshold-1,threshold);
@@ -171,7 +168,7 @@ for (const delayed of [false,true]) {
     clock.score = threshold;
     clock.t += 10000;
     const key = await compare(f,side,threshold,threshold);
-    const expected = [['BUY',side,1,34,key,clock.t]];
+    const expected = [['BUY',side,1,askFor(threshold),key,clock.t]];
     const bought = await tick();
     assert.equal(bought.entryEvaluation.selectedSide,side);
     assert.deepEqual(bought.entryEvaluation.sides[side],{score:threshold,blocker:null});
@@ -203,7 +200,7 @@ for (const delayed of [false,true]) {
     }
     const book = (await f.read()).privateReply.executionBook;
     assert.deepEqual(book.currentRound.ownPosition,{state:'held',side,quantity:1});
-    assert.equal(book.budget.debitedCents,36);
+    assert.equal(book.budget.debitedCents,askFor(threshold)+2);
     assert.equal(book.budget.reservedCents,0);
     clock.t = deadline;
     const stop = await tick();
@@ -225,7 +222,7 @@ for (const rounds of [3,5,10]) for (const outage of [false,true]) {
     assert.equal((await engine.arm(f.limits)).state,'armed');
     clock.t = deadline-1000;
     clock.score = 9;
-    const key = await compare(f,'NO',9,10);
+    const key = await compare(f,'NO',9,9);
     const inFlight = f.tick();
     await Promise.race([sent.promise,inFlight.then(()=>assert.fail('COMMIT never reached broker'))]);
     const overlap = engine.tick();
@@ -240,7 +237,7 @@ for (const rounds of [3,5,10]) for (const outage of [false,true]) {
     const zero = engine.status();
     assert.equal(zero.state,'completed');
     assert.equal(zero.reason,outage?'execution_uncertain':'round_limit_reached');
-    assert.equal(zero.progress.reservedCents,38);
+    assert.equal(zero.progress.reservedCents,askFor(9)+4);
     await atZero;
     assert.deepEqual(f.completions,[deadline]);
     release.resolve();
@@ -249,11 +246,11 @@ for (const rounds of [3,5,10]) for (const outage of [false,true]) {
     assert.equal(stop.state,'completed');
     assert.equal(stop.lastReceipt,'filled_receipt');
     assert.equal(stop.reason,outage?'execution_uncertain':'round_limit_reached');
-    assert.equal(stop.progress.spentCents,38);
+    assert.equal(stop.progress.spentCents,askFor(9)+4);
     assert.equal(stop.progress.submittedOrders,1);
     assert.equal(stop.progress.reservedCents,0);
     assert.deepEqual(f.completions,[deadline]);
     assert.deepEqual(f.events.filter(e=>e!=='PAUSE'),['PREPARE','COMMIT']);
-    assert.deepEqual(f.broker,[['BUY','NO',1,34,key,deadline-1000]]);
+    assert.deepEqual(f.broker,[['BUY','NO',1,askFor(9),key,deadline-1000]]);
   });
 }

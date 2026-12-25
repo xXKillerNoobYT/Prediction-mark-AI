@@ -712,10 +712,12 @@ test('Manual EV cards show direct inactive prices on both sides without authoriz
     const f=await harness({...fixture,panel,proposals:true,providerStatus,workflowStatus,executionBook:tradeHistoryBook(fixture.now,60,40),
       automaticStatus:{state:'disarmed',recoveryPending:false}});
     for(let i=0;i<3;i++){f.render();await f.flush();}
-    assert.equal(f.elements.get('noActionStrength').textContent,'8');
+    assert.equal(f.elements.get('noActionStrength').textContent,'5');
     assert.match(f.elements.get('noActionName').textContent,/Advisory EV .*inactive quote/);
-    assert.deepEqual(displayedPrices(f,'no'),['37¢','39¢','43¢']);
-    assert.deepEqual(displayedPrices(f,'yes'),['1¢','2¢','3¢']);
+    assert.deepEqual(displayedPrices(f,'no'),['37¢','39¢','45¢']);
+    assert.deepEqual(displayedPrices(f,'yes'),['3¢','4¢','5¢']);
+    assert.equal(f.elements.get('noEntryValue').textContent,'Expected wins per 100 · 50 · Net edge +7.00¢ per contract');
+    assert.equal(f.elements.get('yesEntryValue').textContent,'Expected wins per 100 · 10 · Net edge -57.00¢ per contract');
     assert.match(f.elements.get('yesFillState').textContent,/below the current ask/);
     for(const side of ['yes','no']){
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
@@ -725,6 +727,7 @@ test('Manual EV cards show direct inactive prices on both sides without authoriz
     f.setNow(fixture.now+5000);f.render();await f.flush();
     for(const side of ['yes','no']){
       assert.deepEqual(displayedPrices(f,side),['—','—','—']);
+      assert.equal(f.elements.get(side+'EntryValue').textContent,'');
       assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
       assert.match(f.elements.get(side+'FillState').textContent,/fresh|stale/i);
     }
@@ -732,7 +735,7 @@ test('Manual EV cards show direct inactive prices on both sides without authoriz
 });
 
 for(const side of ['YES','NO'])test('Manual EV 9 stays passive on recovery and reopening both views '+side,async()=>{
-  const fixture=candidateFixture(side,side==='YES'?{bid:34,ask:36}:{bid:64,ask:66});
+  const fixture=candidateFixture(side,side==='YES'?{bid:4,ask:6}:{bid:94,ask:96});
   const prefix=side.toLowerCase(),snapshot=privateFixture(fixture);
   snapshot.binding.side=side;
   fixture.state.liveSyncEnabled=true;
@@ -753,13 +756,13 @@ for(const side of ['YES','NO'])test('Manual EV 9 stays passive on recovery and r
 
 test('Manual EV 9 shows current prices and requires a verified ticket on each side',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=candidateFixture(side,side==='YES'?{bid:34,ask:36}:{bid:64,ask:66});
+    const fixture=candidateFixture(side,side==='YES'?{bid:4,ask:6}:{bid:94,ask:96});
     const snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot),prefix=side.toLowerCase();
     snapshot.binding.side=side;
     const f=await harness({...fixture,proposals:true,panel:true,privateSnapshot:snapshot,executionBook:book});
     for(let i=0;i<3;i++){f.render();await f.flush();}
     assert.equal(f.elements.get(prefix+'ActionStrength').textContent,'9');
-    assert.deepEqual(displayedPrices(f,prefix),['34¢','36¢','43¢']);
+    assert.deepEqual(displayedPrices(f,prefix),['4¢','6¢','45¢']);
     assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
     snapshot.ticket={verified:false,reason:'ticket_contract_identity'};
     for(let i=0;i<3;i++){f.render();await f.flush();}
@@ -786,7 +789,7 @@ for(const mode of ['manual','auto'])test(`${mode} ratings show both fresh public
   const floating=await harness({...options,pageUrl:sidebar.windowCreates[0].url});
   for(const f of [sidebar,floating]){
     f.render();await f.flush();f.render();await f.flush();
-    assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+    assert.equal(f.elements.get('yesActionStrength').textContent,'6');
     assert.equal(f.elements.get('noActionStrength').textContent,'1');
     assert.equal(f.elements.get('workflowRemaining').textContent,'5 cycles left');
     if(mode==='auto'){
@@ -888,7 +891,7 @@ test('Auto cards report the worker score, trigger and blocker for the exact live
     assert.equal(yes(),'Auto worker EV 6/10 · trigger 7/10 · strength below entry threshold.');
     assert.equal(view.elements.get('noFillState').textContent,'Auto worker EV 9/10 · trigger 7/10 · Selected for review.');
     assert.equal(view.elements.get('yesActionName').textContent,'Advisory entry EV');
-    assert.equal(view.elements.get('yesActionStrength').textContent,'10');
+    assert.equal(view.elements.get('yesActionStrength').textContent,'6');
     for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
     for(const mismatch of [{roundKey:'foreign'}, {contractFingerprint:'foreign'}, {instrumentId:null}, {minRating:8},
       {evaluatedAt:fixture.now+1},{expiresAt:fixture.now}]){
@@ -935,7 +938,7 @@ test('second-quarter Manual ratings refresh while the previous research entry re
   const values=view=>['yes','no'].map(side=>view.elements.get(side+'ActionStrength').textContent);
   for(const [view,options] of [[sidebar,sidebarOptions],[compact,compactOptions]]){
     view.render();await view.flush();
-    assert.deepEqual(values(view),['10','1']);
+    assert.deepEqual(values(view),['6','1']);
     view.setNow(Date.parse(first.window.end)-500);
     options.entryStatus={roundKey:first.roundKey,state:'filled',hold:true,origin:'user',researchRunning:true,asOf:first.observedAt};
     const oldRead=deferred();options.entryGate=oldRead;view.render();await view.flush();
@@ -946,7 +949,7 @@ test('second-quarter Manual ratings refresh while the previous research entry re
     assert.deepEqual(values(view),['—','—'],'the old forecast is invalid in the new market');
     options.entryStatus={roundKey:next.roundKey,state:'none',hold:false,origin:'user',researchRunning:true,asOf:at};
     view.updateProvider({safety:safety(next),lastForecast:forecast});view.render();await view.flush();
-    assert.deepEqual(values(view),['10','1'],'a fresh matching forecast is visible before the old read finishes');
+    assert.deepEqual(values(view),['6','1'],'a fresh matching forecast is visible before the old read finishes');
     oldRead.resolve();await view.flush();
     assert.match(view.elements.get('entryGate').textContent,/none · hold false/,'the earlier reply cannot replace the new market acknowledgement');
     for(const side of ['yes','no'])assert.equal(view.elements.get(side+'SelectBUY').disabled,true);
@@ -1965,7 +1968,7 @@ test('M3 explicit PAUSE owns the lock until its own completion after an older pr
   assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED/);
 });
 test('M3 UPDATE is exclusive and a superseding PAUSE rejects its late reply',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+  const fixture=candidateFixture('YES',{bid:35,ask:36}),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
     commitOutcome:{kind:'IDLE',noClickConfirmed:true,review:{...separateBuyReview(fixture,privateFixture(fixture)),id:'fixture-review'}}};
   const f=await harness(options);await f.click('checkTicket');await f.click('yesSelectBUY');
   const update=deferred();options.updateGate=update;options.readReply={snapshot:options.privateSnapshot,status:{kind:'ARMED'},order:{kind:'IDLE'}};
@@ -2164,7 +2167,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   await f.click('checkTicket');
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'8/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'45¢');
-  assert.equal(f.elements.get('yesMaximum').textContent,'57¢');
+  assert.equal(f.elements.get('yesMaximum').textContent,'59¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:00/);
 
@@ -2187,7 +2190,7 @@ test('provider refresh updates prediction cards and gates through waiting, new f
   f.updateProvider({state:'running',contextStatus:{status:'ready',reason:null},lastForecast:forecast,recommendation});f.render();await f.flush();
   assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
   assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
-  assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
+  assert.equal(f.elements.get('yesMaximum').textContent,'67¢');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:02/);
   assert.match(f.elements.get('forecastDetails').textContent,/pYES 0\.72/);
@@ -2277,7 +2280,7 @@ test('real provider results reach the panel and resume after a blocked context w
     f.updateProvider(session.status());f.render();await f.flush();
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');assert.match(f.elements.get('forecastDetails').textContent,new RegExp('Jev advisory strength '+'7/10'+' is informational only'));
     assert.equal(f.elements.get('yesRecommended').textContent,'52¢');
-    assert.equal(f.elements.get('yesMaximum').textContent,'65¢');
+    assert.equal(f.elements.get('yesMaximum').textContent,'67¢');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     assert.match(f.elements.get('lastSuccess').textContent,/2026-11-14T23:34:31/);
     assert.equal(requests.length,2);assert.equal(f.modelTicks(),0);assert.equal(f.providerRequests.length,0);
@@ -2322,7 +2325,7 @@ for(const intervalSeconds of [24,30])test('Manual refresh on a '+intervalSeconds
     assert.equal((await session.tick()).status,'forecast_recorded');
     const f=await harness({...fixture,panel:true,proposals:true,providerStatus:session.status(),privateSnapshot:privateFixture(fixture)});
     await f.click('checkTicket');
-    assert.equal(f.elements.get('yesActionStrength').textContent,'8');
+    assert.equal(f.elements.get('yesActionStrength').textContent,'5');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     now+=intervalSeconds*1000;
     const at=new Date(now).toISOString();
@@ -2453,7 +2456,7 @@ test('real provider gaps keep only labeled prior scores and never restore action
 });
 
 test('Manual default research enables BUY while its account acknowledgement remains unknown',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),roundKey=fixture.state.observation.roundKey;
+  const fixture=candidateFixture('YES',{bid:35,ask:36}),snapshot=privateFixture(fixture),roundKey=fixture.state.observation.roundKey;
   const entryStatus={roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus});
   await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -2529,11 +2532,11 @@ test('model WAIT is advisory and entry EV remains separate from action confidenc
 });
 for(const side of ['YES','NO'])for(const minimum of [7,8]){
   test(`Manual 3 can display ${side} EV at minimum ${minimum} without a Buy or prior Stop`,async()=>{
-    for(const [score,yesProbability,noProbability] of [[6,.39,.61],[7,.41,.59],[8,.44,.56]]){
-      const fixture=candidateFixture(side,side==='YES'?{bid:30,ask:34}:{bid:66,ask:70});
+    for(const score of [6,7,8]){
+      const ask=46-10*(score-5),fixture=candidateFixture(side,side==='YES'?{bid:ask-2,ask}:{bid:100-ask,ask:102-ask});
       const snapshot=privateFixture(fixture);
       snapshot.binding.side=side;
-      fixture.providerStatus.lastForecast.probabilityYes=side==='YES'?yesProbability:noProbability;
+      fixture.providerStatus.lastForecast.probabilityYes=.5;
       fixture.state.workflowPreferences={mode:'manual',cycleLimit:3,limits:{minRating:minimum},autoMinRating:10};
       const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
         workflowStatus:{state:'stopped'},executionBook:ownedBookFixture(fixture,snapshot)});
@@ -2545,27 +2548,27 @@ for(const side of ['YES','NO'])for(const minimum of [7,8]){
       const name=side.toLowerCase();
       assert.equal(f.elements.get(name+'ActionStrength').textContent,String(score));
       assert.equal(f.elements.get(name+'Candidate').textContent,score<minimum?'Not recommended':'Recommended');
-      assert.equal(f.elements.get(name+'SelectBUY').disabled,score===6);
-      if(score===6)assert.match(f.elements.get(name+'FillState').textContent,/34¢.*32¢/);
+      assert.equal(f.elements.get(name+'SelectBUY').disabled,false);
+      assert.equal(f.elements.get(name+'EntryValue').textContent,'Expected wins per 100 · 50 · Net edge +'+10*(score-5)+'.00¢ per contract');
       assert.equal(f.elements.get((side==='YES'?'no':'yes')+'SelectBUY').disabled,true);
       assert.equal(f.panelMessages.some(m=>['WORKFLOW_STOP','AUTO_ARM'].includes(m.type)||['PREPARE','COMMIT'].includes(m.event)),false);
     }
   });
 }
 
-for(const side of ['YES','NO'])for(const panel of [true,false])
-test('Manual below-warning EV 7 takes one explicit click through Review '+side+' '+panel,async()=>{
-  const fixture=candidateFixture(side,side==='YES'?{bid:30,ask:34}:{bid:66,ask:70});
-  fixture.providerStatus.lastForecast.probabilityYes=side==='YES'?.41:.59;
-  fixture.state.workflowPreferences={mode:'manual',limits:{minRating:8},autoMinRating:9};
+for(const side of ['YES','NO'])for(const score of [6,7])for(const panel of [true,false])
+test('Manual below-warning EV '+score+' takes one explicit click through Review '+side+' '+panel,async()=>{
+  const ask=46-10*(score-5),fixture=candidateFixture(side,side==='YES'?{bid:ask-2,ask}:{bid:100-ask,ask:102-ask});
+  fixture.providerStatus.lastForecast.probabilityYes=.5;
+  fixture.state.workflowPreferences={mode:'manual',limits:{minRating:score+1},autoMinRating:9};
   fixture.state.liveSyncEnabled=true;
   const snapshot=privateFixture(fixture),prefix=side.toLowerCase();
   snapshot.binding.side=side;
   const options={...fixture,privateSnapshot:snapshot,panel,proposals:true,executionBook:ownedBookFixture(fixture,snapshot),
-    workflowStatus:{mode:'manual',state:'running',limits:{minRating:8}}};
+    workflowStatus:{mode:'manual',state:'running',limits:{minRating:score+1}}};
   const f=await harness(options);
   await f.click('checkTicket');
-  assert.equal(f.elements.get(prefix+'ActionStrength').textContent,'7');
+  assert.equal(f.elements.get(prefix+'ActionStrength').textContent,String(score));
   assert.equal(f.elements.get(prefix+'Candidate').textContent,'Not recommended');
   assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
   assertPassivePanel(f);
@@ -2588,15 +2591,31 @@ test('Manual below-warning EV 7 takes one explicit click through Review '+side+'
   assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
 });
 
+for(const side of ['YES','NO'])test('Manual '+side+' separates expected wins from fractional edge at break-even',async()=>{
+  for(const [yes,no,score,edge,blocked] of [[.3999,.6001,4,'-0.01',true],[.4,.6,5,'0.00',true],[.4001,.5999,5,'+0.01',false]]){
+    const fixture=candidateFixture(side,side==='YES'?{bid:34,ask:36}:{bid:64,ask:66});
+    fixture.providerStatus.lastForecast.probabilityYes=side==='YES'?yes:no;
+    const snapshot=privateFixture(fixture),prefix=side.toLowerCase();
+    snapshot.binding.side=side;
+    const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:ownedBookFixture(fixture,snapshot)});
+    await f.click('checkTicket');
+    assert.equal(f.elements.get(prefix+'ActionStrength').textContent,String(score));
+    assert.equal(f.elements.get(prefix+'EntryValue').textContent,'Expected wins per 100 · '+Number((100*yes).toFixed(2))+' · Net edge '+edge+'¢ per contract');
+    assert.equal(f.elements.get(prefix+'SelectBUY').disabled,blocked);
+    assert.equal(f.elements.get(prefix+'Maximum').textContent,blocked?'35¢':'36¢');
+    assertPassivePanel(f);
+  }
+});
+
 test('Manual warning follows the active frozen limit without disabling Buy',async()=>{
-  for(const [active,saved,label]of [[9,9,'Recommended'],[10,9,'Not recommended']]){
+  for(const [active,saved,label]of [[6,6,'Recommended'],[7,6,'Not recommended']]){
     const fixture=candidateFixture('YES');fixture.state.observation.pairs[0].ask=50;fixture.providerStatus.lastForecast.strength=5;
     fixture.state.strengthThreshold=7;fixture.state.workflowPreferences={limits:{minRating:saved}};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{limits:{minRating:active}}});
-    await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'9');
+    await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'6');
     assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     assert.equal(f.elements.get('yesCandidate').textContent,label);
-    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`9/10.*warning ${active}/10`));
+    assert.match(f.elements.get('yesFillState').textContent,new RegExp(`6/10.*warning ${active}/10`));
     assert.equal(f.elements.get('manualSessionRating').value,active);
     assert.equal(f.elements.get('autoSessionRating').value,saved);
   }
@@ -2609,7 +2628,7 @@ test('preview strength uses saved run settings while Manual locks still require 
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus});
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     assert.match(f.elements.get('yesFillState').textContent,/Fill blocked/);
-    assert.match(f.elements.get('yesFillState').textContent,/9\/10.*warning 5\/10/);
+    assert.match(f.elements.get('yesFillState').textContent,/6\/10.*warning 5\/10/);
     assert.doesNotMatch(f.elements.get('yesFillState').textContent,/Fill eligible/);
     await f.click('yesSelectBUY');assert.equal(f.panelMessages.some(value=>value.event==='PREPARE'),false);
   }
@@ -2621,7 +2640,7 @@ test('WAIT remains advisory while paused inputs still lock all held actions',asy
   const snapshot=privateFixture(fixture);snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:5}}});
   await f.click('checkTicket');assert.equal(f.elements.get('heldBUY_MORESelect').disabled,false);
-  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/9\/10.*minimum 5\/10/);
+  assert.match(f.elements.get('heldBUY_MOREAvailability').textContent,/6\/10.*minimum 5\/10/);
   f.updateWorkflow({state:'paused',reason:'source_or_safety_paused'});f.render();await f.flush();
   for(const action of ['BUY_MORE','CLOSE','HOLD']){
     assert.equal(f.elements.get('held'+action+'Select').disabled,true);
@@ -2644,7 +2663,7 @@ test('a stale workflow read cannot unlock an otherwise eligible Manual action',a
 
 test('source recovery blocks all trade choices until companion freshness is confirmed',async()=>{
   for(const action of ['BUY','BUY_MORE','CLOSE']){
-    const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+    const fixture=candidateFixture('YES',{bid:35,ask:36}),snapshot=privateFixture(fixture);
     if(action!=='BUY')snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
     if(action==='CLOSE')fixture.providerStatus.lastForecast.probabilityYes=.1;
     fixture.providerStatus.safety={state:'syncing',ready:false,acquisitionGrace:true,recoveryDeadline:new Date(fixture.now+5000).toISOString()};
@@ -3092,7 +3111,7 @@ test('selecting another ineligible side revokes a prior review before reading th
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
-  assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'6');assert.equal(f.elements.get('noActionStrength').textContent,'2');
   await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
   assert.equal(messages.at(-2).event,'PAUSE');assert.equal(messages.at(-1).event,'READ');
   assert.equal(messages.filter(m=>m.event==='PREPARE').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
@@ -3280,7 +3299,7 @@ for(const side of ['YES','NO'])test('account entry keeps a 52¢ '+side+' ask blo
 });
 
 test('current candidate clears a raw BUY YES at the no-data ceiling and after a verified loss',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  const fixture=candidateFixture('YES',{bid:44,ask:46}),snapshot=privateFixture(fixture);
   assert.equal(fixture.providerStatus.recommendation.action,'BUY YES');
   for(const losses of [0,1]){
     const book={...ownedBookFixture(fixture,snapshot),evHistory:tradeHistoryBook(fixture.now,0,losses).evHistory};
@@ -3291,6 +3310,7 @@ test('current candidate clears a raw BUY YES at the no-data ceiling and after a 
     assert.equal(text('proposalLimit'),'—');
     assert.equal(text('proposalStatus'),'WAIT · historical analysis only. No eligible current entry.');
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);
+    assert.match(text('yesFillState'),new RegExp('46¢.*'+(losses?44:45)+'¢.*positive edge'));
     assert.equal(text('actualWinRate'),losses?'0%':'—');
   }
 });
@@ -3683,7 +3703,7 @@ test('held YES and NO positions show independent action meters and clear unavail
     snapshot.binding.side=side;snapshot.position={state:'held',side,quantity:3,availableCloseQuantity:2};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});await f.click('checkTicket');
     assert.equal(f.elements.get('positionChoices').hidden,false);
-    for(const [action,value]of Object.entries({BUY_MORE:9,CLOSE:1,HOLD:10})){
+    for(const [action,value]of Object.entries({BUY_MORE:6,CLOSE:1,HOLD:10})){
       const id='held'+action;
       assert.equal(f.elements.get(id+'ActionStrength').textContent,String(value));
       assert.equal(f.elements.get(id+'StrengthGauge').attributes['aria-valuenow'],String(value));
@@ -3691,8 +3711,8 @@ test('held YES and NO positions show independent action meters and clear unavail
       assert.equal(f.elements.get(id+'StrengthArc').attributes['stroke-dasharray'],`${(value-1)/9*157} 157`);
     }
     f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,strength:7}});f.render();await f.flush();
-    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'10');assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'9');
-    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'9');
+    assert.equal(f.elements.get('heldHOLDActionStrength').textContent,'10');assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'6');
+    assert.equal(f.elements.get('heldBUY_MOREActionStrength').textContent,'6');
     assert.equal(f.elements.get('heldCLOSEActionStrength').textContent,'1');
     f.updatePrivate({...snapshot,position:{state:'unknown'}});await f.click('checkTicket');
     for(const action of ['BUY_MORE','CLOSE','HOLD']){
@@ -4616,7 +4636,7 @@ test('legacy entry EV persists for both modes until Auto saves its own score',as
 });
 
 test('an EV 8 Manual NO passes its saved 7 while confirmed Auto uses its own 9',async()=>{
-  const fixture=candidateFixture('NO'),snapshot=privateFixture(fixture);
+  const fixture=candidateFixture('NO',{bid:64,ask:66}),snapshot=privateFixture(fixture);
   snapshot.binding.side='NO';
   fixture.providerStatus.lastForecast.probabilityYes=.30;
   fixture.state.workflowPreferences={mode:'manual',limits:{minRating:7},autoMinRating:9};
@@ -4762,7 +4782,7 @@ test('inline Jev Start cannot bypass an owned controller Stop awaiting confirmat
 test('entry cards expose the gated EV score and close cards identify an independent exit-value score',async()=>{
   const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
   Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});
-  Object.assign(fixture.providerStatus.lastForecast,{strength:7,probabilityYes:.67});
+  Object.assign(fixture.providerStatus.lastForecast,{strength:7,probabilityYes:.84});
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,workflowStatus:{limits:{minRating:7}}});
   await f.click('checkTicket');assert.equal(f.elements.get('yesActionStrength').textContent,'7');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);assert.match(f.elements.get('yesActionName').textContent,/entry EV heuristic/);
@@ -4781,7 +4801,7 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});Object.assign(fixture.state.observation.pairs[1],{bid:29,ask:30});
   bindCandidateBook(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});await f.click('checkTicket');
-  assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'6');assert.equal(f.elements.get('noActionStrength').textContent,'3');
   assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00¢ per contract.*current ask.*assumed trading fees/);
   assert.match(f.elements.get('noSignalMath').textContent,/-14\.00¢ per contract/);
   assert.match(f.elements.get('yesActionName').textContent,/entry EV heuristic/);assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -4789,10 +4809,10 @@ test('VR2 entry cards show independent current-ask EV and leave historical accur
   assert.match(f.elements.get('forecastDetails').textContent,/Jev advisory strength 1\/10.*informational only/);
   const original=JSON.stringify(fixture.providerStatus.lastForecast);
   await f.setStorage({observation:{...fixture.state.observation,pairs:fixture.state.observation.pairs.map(p=>({...p,bid:p.side==='YES'?84:9,ask:p.side==='YES'?85:10}))}});
-  assert.equal(f.elements.get('yesActionStrength').textContent,'3');assert.equal(f.elements.get('noActionStrength').textContent,'8');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'4');assert.equal(f.elements.get('noActionStrength').textContent,'5');
   assert.equal(f.elements.get('noSelectBUY').disabled,false);assert.equal(JSON.stringify(fixture.providerStatus.lastForecast),original);
-  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('yesActionStrength').textContent,'3');
-  assert.equal(f.elements.get('noActionStrength').textContent,'8');assert.equal(f.elements.get('noSelectBUY').disabled,true);
+  f.setNow(fixture.now+31000);f.render();await f.flush();assert.equal(f.elements.get('yesActionStrength').textContent,'4');
+  assert.equal(f.elements.get('noActionStrength').textContent,'5');assert.equal(f.elements.get('noSelectBUY').disabled,true);
   for(const side of ['yes','no']){
     assert.match(f.elements.get(side+'ActionName').textContent,/historical.*forecast expired.*quote 31s old/i);
     assert.equal(f.elements.get(side+'SelectBUY').disabled,true);
@@ -4811,13 +4831,13 @@ test('entry cards keep the last rated YES and NO display through same-market ref
     const f=await harness({...fixture,panel:boundary!=='missing instrument',proposals:true,privateSnapshot:snapshot,executionBook:book,workflowStatus});
     await f.click('checkTicket');
     const scores=()=>['yes','no'].map(side=>f.elements.get(side+'ActionStrength').textContent);
-    assert.deepEqual(scores(),['10','1'],boundary);
+    assert.deepEqual(scores(),book?['6','3']:['9','3'],boundary);
 
     f.setNow(fixture.now+1000);
     if(['age','rollover','missing instrument'].includes(boundary))await f.setStorage({observation:{...original,pairs:original.pairs.map(pair=>({...pair,bid:null,ask:null}))}});
     f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});
     f.render();await f.flush();
-    assert.deepEqual(scores(),['10','1'],boundary);
+    assert.deepEqual(scores(),book?['6','3']:['9','3'],boundary);
     for(const side of ['yes','no']){
       assert.match(f.elements.get(side+'ActionName').textContent,/last rated.*refreshing.*quote [0-9]+s old/i,boundary);
       if(boundary==='age')assert.match(f.elements.get(side+'FillState').textContent,/executable ask unavailable/i);
@@ -4830,7 +4850,7 @@ test('entry cards keep the last rated YES and NO display through same-market ref
 
     if(boundary==='age'){
       f.setNow(fixture.now+59999);f.render();await f.flush();
-      assert.deepEqual(scores(),['10','1'],boundary);
+      assert.deepEqual(scores(),book?['6','3']:['9','3'],boundary);
       f.setNow(fixture.now+60000);f.render();await f.flush();
     }else if(boundary==='missing instrument'||boundary==='changed instrument'){
       const observation=boundary==='missing instrument'?{...original,pairs:[]}:withVerifiedBook(original,'33333333-3333-4333-8333-333333333333');
@@ -4859,10 +4879,10 @@ test('entry cards keep the last rated YES and NO display through same-market ref
       f.setNow(fixture.now+2000);
       f.updateProvider({lastForecast:{...fixture.providerStatus.lastForecast,probabilityYes:.2},state:'running'});
       f.render();await f.flush();
-      assert.deepEqual(scores(),['1','10']);
+      assert.deepEqual(scores(),['3','9']);
       assert.doesNotMatch(f.elements.get('noActionName').textContent,/last rated/i);
       f.updateProvider({lastForecast:null,state:'waiting_for_current_data'});f.render();await f.flush();
-      assert.deepEqual(scores(),['1','10']);
+      assert.deepEqual(scores(),['3','9']);
       await f.click('workflowStop');
     }
     assert.deepEqual(scores(),['—','—'],boundary);
@@ -4926,7 +4946,8 @@ test('all settings views label both entry EV scores for their mode',async()=>{
     const f=await harness(surface);
     assert.match(f.html,/<label for="manualSessionRating">Manual EV warning level<\/label>/);
     assert.match(f.html,/<label for="autoSessionRating">Auto minimum entry EV score<\/label>/);
-    assert.match(f.html,/7 means at least 3¢ net per contract/);
+    assert.match(f.html,/7 requires at least 20¢/);
+    assert.match(f.html,/10 requires a 50¢ edge, unreachable after fees with the 50% history cap/);
     assert.match(f.html,/Jev strength is informational/);
   }
 });
@@ -4969,7 +4990,7 @@ test('SM2 Stop wins over an in-flight standalone Manual five start without autom
 test('P1 acknowledged explicit header Start supersedes an earlier Jev Stop for Manual and Auto',async()=>{
   for(const mode of ['manual','auto']){
     const fixture=candidateFixture('YES');fixture.state.workflowPreferences={mode,cycleLimit:5,countdownCycles:5};
-    Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.8});
+    Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.84});
     Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});Object.assign(fixture.state.observation.pairs[1],{bid:29,ask:30});
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStatus:{mode}});
     await f.click('toggleJev');assert.match(f.elements.get('workflowStatus').textContent,/stopped/);
@@ -4977,8 +4998,8 @@ test('P1 acknowledged explicit header Start supersedes an earlier Jev Stop for M
     await f.click('workflowStart');if(mode==='auto')await f.click('workflowStart');f.render();await f.flush();
     assert.match(f.elements.get('workflowStatus').textContent,new RegExp(mode==='auto'?'Auto running':'Manual running'));
     assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');
-    assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('noActionStrength').textContent,'1');
-    assert.match(f.elements.get('yesSignalMath').textContent,/\+16\.00¢ per contract.*Jev advisory strength 1\/10/);
+    assert.equal(f.elements.get('yesActionStrength').textContent,'7');assert.equal(f.elements.get('noActionStrength').textContent,'3');
+    assert.match(f.elements.get('yesSignalMath').textContent,/\+20\.00¢ per contract.*Jev advisory strength 1\/10/);
     assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
     assert.equal(f.elements.get('yesSelectBUY').disabled,mode==='auto');
     assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
@@ -5016,13 +5037,13 @@ test('P1 failed malformed pending and already-active Start acknowledgements pres
 });
 
 test('P1 pending explicit Start does not supersede Stop before its acknowledged response',async()=>{
-  const fixture=candidateFixture('YES'),gate=deferred(),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStartGate:gate});
+  const fixture=candidateFixture('YES',{bid:35,ask:36}),gate=deferred(),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),workflowStartGate:gate});
   await f.click('toggleJev');const starting=f.click('workflowStart');await f.flush();
   f.updateProvider({running:true,state:'running'});f.render();await f.flush();
   assert.equal(f.elements.get('recommendationTitle').textContent,'Stop not confirmed');assert.equal(f.elements.get('yesActionStrength').textContent,'—');
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);assert.equal(f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length,1);
   gate.resolve();await starting;f.render();await f.flush();
-  assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+  assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');assert.equal(f.elements.get('yesActionStrength').textContent,'7');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
 });
 
@@ -5053,7 +5074,7 @@ test('P1 successful header Start preserves private unknown stale source and pend
     assert.match(f.elements.get('workflowStatus').textContent,/Manual running/);
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');
     assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
-    if(kind==='private')assert.equal(f.elements.get('yesActionStrength').textContent,'10');
+    if(kind==='private')assert.equal(f.elements.get('yesActionStrength').textContent,'6');
   }
 });
 
@@ -5074,10 +5095,10 @@ test('P1-R1 contradictory or malformed running acknowledgements cannot become St
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
     assert.equal(f.panelMessages.some(m=>['PREPARE','COMMIT'].includes(m.event)),false);
   }
-  const fixture=candidateFixture('YES'),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+  const fixture=candidateFixture('YES',{bid:35,ask:36}),f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
   await f.click('toggleJev');await f.click('workflowStart');f.render();await f.flush();
   assert.equal(f.elements.get('workflowStatus').textContent,'Manual running');assert.equal(f.elements.get('recommendationTitle').textContent,'BUY YES');
-  assert.equal(f.elements.get('yesActionStrength').textContent,'10');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'7');assert.equal(f.elements.get('strengthNumber').textContent,'Unrated');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);await f.click('yesSelectBUY');
   assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);
 });

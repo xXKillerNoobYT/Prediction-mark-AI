@@ -36,15 +36,15 @@
       &&(ceiling===1||Number.isFinite(proposal?.probability)&&proposal.probability>=0&&proposal.probability<=ceiling);
   }
   function entryValue(p,ask,reserve){
-    const a=E.probabilityRatio(ask),f=E.probabilityRatio(reserve);
-    const denominator=p.denominator*a.denominator*f.denominator;
-    const numerator=100n*p.numerator*a.denominator*f.denominator-a.numerator*p.denominator*f.denominator
-      -(2n*f.denominator+f.numerator)*p.denominator*a.denominator;
+    const fee=E.probabilityRatio(reserve);
+    const denominator=p.denominator*fee.denominator;
+    const available=100n*p.numerator*fee.denominator-(2n*fee.denominator+fee.numerator)*p.denominator;
+    const numerator=available-BigInt(ask)*denominator;
+    // The largest whole-cent limit strictly below the fee-adjusted valuation.
+    const maximum=Number((available-1n)/denominator);
     let score=1;
-    for(let band=2;band<=10;band++)if(numerator>=BigInt(3*band-18)*denominator)score=band;
-    if(numerator===0n)score=5;
-    else if(numerator<0n)score=Math.min(4,score);
-    return {score,netCents:decimal(numerator,denominator)};
+    for(let band=2;band<=10;band++)if(numerator>=BigInt(10*(band-5))*denominator)score=band;
+    return {score,netCents:decimal(numerator,denominator),maximum:maximum>=1?Math.min(99,maximum):null};
   }
   const fresh=(value,now)=>Number.isFinite(Date.parse(value))&&Date.parse(value)<=now&&now-Date.parse(value)<5000;
   function inactiveBookRow(o,side,now){
@@ -124,11 +124,12 @@
       const p=raw?decimal(raw.numerator,raw.denominator):null;
       const entryRatio=E.sideRatio(estimate?.probabilityYes,side,ceiling);
       const entryProbability=entryRatio?decimal(entryRatio.numerator,entryRatio.denominator):null;
-      const maximum=estimate&&exitFeeReserveCents!==null?E.sideMaximumCents(estimate.probabilityYes,side,2+exitFeeReserveCents,ceiling):null;
-      const low=q&&maximum!==null&&Number.isFinite(q.ask)?Math.max(1,Math.min(Math.floor(Number.isFinite(q.bid)?q.bid:q.ask),maximum-2)):null;
       const actual=(liveQuotes[side]?.bidStatus==='fresh'||liveQuotes[side]?.askStatus==='fresh')&&q?.fresh===true&&!q.implied;
       const askReady=actual&&liveQuotes[side].askStatus==='fresh'&&Number.isFinite(q.ask),bidReady=actual&&liveQuotes[side].bidStatus==='fresh'&&Number.isFinite(q.bid)&&Math.floor(q.bid)>=1;
       const entryLimit=askReady?Math.max(1,Math.ceil(q.ask)):null;
+      const valuation=current&&entryRatio&&askReady&&exitFeeReserveCents!==null?entryValue(entryRatio,entryLimit,exitFeeReserveCents):null;
+      const maximum=valuation?.maximum??null;
+      const low=maximum!==null?Math.max(1,Math.min(Math.floor(Number.isFinite(q.bid)?q.bid:q.ask),maximum-2)):null;
       const buyEdge=askReady&&entryProbability!==null?entryProbability*100-entryLimit-2:null;
       const closeEdge=bidReady&&p!==null?Math.min(99,Math.floor(q.bid))-2-p*100:null;
       const holdEdge=bidReady&&p!==null?p*100-(Math.min(99,Math.floor(q.bid))-2):null;
@@ -143,7 +144,7 @@
       for(const action of actions) {
         const edge=action==='CLOSE'?closeEdge:action==='HOLD'?holdEdge:buyEdge;
         const entry=action==='BUY'||action==='BUY_MORE';
-        const value=entry&&current&&entryRatio&&askReady&&exitFeeReserveCents!==null?entryValue(entryRatio,entryLimit,exitFeeReserveCents):null;
+        const value=entry?valuation:null;
         const entryNet=value?.netCents??null;
         let strength=current&&actual?entry?value?.score??null:rating(edge,10):null;
         const quoteReady=action==='CLOSE'||action==='HOLD'?bidReady:askReady;
@@ -182,7 +183,7 @@
         const proceeds=action==='CLOSE'&&actual&&limits?limits.recommendedCents*quantity:null;
         const entryTradingNetCents=entryNet===null?null:quantity*entryNet;
         const entryPlanningNetCents=entryTradingNetCents!==null&&roundCost!==null?entryTradingNetCents-roundCost:null;
-        const ratingLabel=entry?'Entry EV heuristic; 5 is estimated break-even after assumed trading fees; not Jev confidence or win probability; not empirically calibrated'
+        const ratingLabel=entry?'Entry EV heuristic. Break-even scores 5. Every 10¢ of net edge adds one point, up to 10.'
           :`${action==='CLOSE'?'Exit':'Hold'}-value heuristic; not Jev confidence or win probability`;
         const proposal={...common,threshold:minimum,...(witnessedBuy?{quoteStateVerified:true,automaticReasons:[],initialBuyQuoteProof:initialBuyProof}:{}),
           ...(entry?{probability:current?entryProbability:null}:{}),...(entry&&entryHistoryKey?{entryHistoryKey}:{}),

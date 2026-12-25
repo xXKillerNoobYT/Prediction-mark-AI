@@ -85,15 +85,15 @@ test('split market pairs four independent public prices in Edge without granting
       assert.equal(card.quoteStateVerified,false);assert.equal(card.eligible,false);
       assert.equal(card.syncEligible,false);assert.equal(card.limits,null);
       assert.deepEqual(card.advisoryPrices,side==='YES'
-        ?{minimumCents:55,recommendedCents:56,maximumCents:57}
-        :{minimumCents:6,recommendedCents:7,maximumCents:29});
+        ?{minimumCents:57,recommendedCents:58,maximumCents:59}
+        :{minimumCents:6,recommendedCents:7,maximumCents:31});
       const gate=Proposals.entryDecision(card,1,now);
       assert.equal(gate.eligible,false);assert.equal(gate.limitCents,null);
       assert.equal(Proposals.ratings(review,now+5000).sides[side][0].advisoryPrices,null);
       assert.equal(Proposals.ratings({...review,running:false},now).sides[side][0].advisoryPrices,null);
       const costlier=Proposals.ratings({...review,settlementFeeCents:5},now).sides[side][0];
-      assert.equal(costlier.advisoryPrices.maximumCents,side==='YES'?54:26);
-      const noMargin=Proposals.ratings({...review,settlementFeeCents:60},now).sides[side][0];
+      assert.equal(costlier.advisoryPrices.maximumCents,side==='YES'?56:28);
+      const noMargin=Proposals.ratings({...review,settlementFeeCents:61},now).sides[side][0];
       assert.equal(noMargin.advisoryPrices,null);assert.equal(noMargin.advisoryPriceReason,'no_positive_limit');
       const invalid=Proposals.ratings({...review,settlementFeeCents:-1},now).sides[side][0];
       assert.equal(invalid.advisoryPrices,null);assert.equal(invalid.advisoryPriceReason,'fees');
