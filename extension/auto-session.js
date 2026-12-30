@@ -434,11 +434,11 @@
         if(countdownComplete())return finishCountdown();
         c=await readContext(token);if(token!==generation)return status();
         if(countdownComplete())return finishCountdown();
+        if(lossBlock(c)==='loss_limit_reached')return stop('completed','loss_limit_reached');
         entryEvaluation=null;
         if(recoveryPending&&c.reason==='native_pause_pending')return status();
         if(passiveReadLost(c)){lastClock=now();reason='source_recovery_wait';return status();}
         if(awaitingForm(c)){
-          if(c.autoForm.consumed&&lossBlock(c)==='loss_limit_reached')return stop('completed','loss_limit_reached');
           session.waitingForForm=true;lastClock=now();reason='private_state_unverified';return status();
         }
         const recoveredForm=recoveryPending&&session.waitingForForm===true;
@@ -482,7 +482,6 @@
             &&item.brokerOrderId===pending.orderId&&['PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'].includes(item.state)))pending=null;
           else if(book.state==='ready'&&pending.roundKey===c.roundKey&&['PENDING','PARTIALLY_FILLED'].includes(c.privateReply.order?.kind)){
             const failure=armedProblem(c,{pendingReceipt:true});if(failure&&!SKIPPABLE.has(failure))return stop('paused',failure);
-            if(!failure&&lossBlock(c)==='loss_limit_reached')return stop('completed','loss_limit_reached');
             reason=failure||'order_pending';return status();
           }
         }
@@ -501,8 +500,6 @@
           if(recoveredForm)return status();
         }
         settlementWaiting=false;
-        const loss=lossBlock(c);
-        if(loss==='loss_limit_reached')return stop('completed',loss);
         if(budgetComplete(c))return stop('completed','spending_limit_reached');
         if(holding(privateView(c))){reason='holding_to_settlement';return status();}
         if(c.waitingForNextCycle===true){

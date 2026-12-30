@@ -2362,6 +2362,61 @@ test('LOSS worker enforces the reviewed Auto loss boundary through the actual re
   }
 });
 
+
+for(const nativeStatus of ['PENDING','FILLED'])for(const form of ['regular','receipt only']){
+  test('LOSS without forecast stops at the verified cap / '+nativeStatus+' / '+form,async()=>{
+    const f=await manualBuyCycle('YES',0,null,'auto',{nativeStatus});
+    vm.runInContext('if(workflow.syncEntryAnalysis)workflow.syncEntryAnalysis=()=>{}',f.context);
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,maxLossCents:8,minRating:8}});
+    assert.equal(started.automatic.state,'armed');
+    const before=await vm.runInContext('automaticContext()',f.context);
+    assert.equal(before.lossBudget.exposureCents,0);
+    await tick();
+    assert.equal(f.clicks(),1);
+    const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    assert.equal(attempts[0].state,nativeStatus);
+    const reserved=OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents;
+    f.provider.lastForecast=null;
+    f.provider.estimateValidity={forecastCurrent:false};
+    if(form==='receipt only'){
+      f.broker.ticket={verified:false,reason:'current_market_not_verified',identityReason:'split_action'};
+      f.broker.binding={};
+    }
+    const missing=await vm.runInContext('automaticContext()',f.context);
+    assert.equal(missing.reason,'forecast_unavailable_or_changed');
+    assert.equal(missing.lossBudget.exposureCents,8);
+    const result=await tick();
+    assert.equal(result.reason,'loss_limit_reached');
+    assert.equal(result.state,'completed');
+    await tick();
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+    assert.equal(OwnOrders.summarize(f.state.appOwnedEntryJournal.ledger).reservedCents,reserved);
+    assert.equal(f.events.filter(e=>e.event==='COMMIT').length,1);
+    assert.equal(f.events.some(e=>['PREPARE_CANCEL','CANCEL'].includes(e.event)),false);
+  });
+}
+test('LOSS without forecast ignores a stale or mismatched loss proof',async()=>{
+  const f=await manualBuyCycle('YES',0,null,'auto');
+  vm.runInContext('if(workflow.syncEntryAnalysis)workflow.syncEntryAnalysis=()=>{}',f.context);
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,maxLossCents:8,minRating:8}});
+  assert.equal(started.automatic.state,'armed');
+  await tick();
+  assert.equal(f.clicks(),1);
+  f.provider.lastForecast=null;
+  const attempts=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+  vm.runInContext('globalThis.readValidAutoLoss=ownExecution.readAutoLoss',f.context);
+  for(const altered of ['checkedAt:Date.now()-5000','revision:proof.revision+1']){
+    vm.runInContext('ownExecution.readAutoLoss=async runId=>{const proof=await readValidAutoLoss(runId);return {...proof,'+altered+'};}',f.context);
+    const result=await tick();
+    assert.equal(result.state,'armed');
+    assert.equal(result.reason,'forecast_unavailable_or_changed');
+  }
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,attempts);
+});
+
 async function coveredManualLedger(side,filled,mode='manual'){
   const old=fixture({marketAt:targetStart-840000});
   await old.ready();old.offer(side);
