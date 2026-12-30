@@ -116,6 +116,19 @@
   function manualEntryDecision(proposal,now=Date.now()){
     return entryDecision(proposal,1,now);
   }
+  function reviewedEntryProblem(proposal,review,minRating){
+    if(!Number.isInteger(minRating)||minRating<1||minRating>10)return 'entry_threshold_invalid';
+    if(!Number.isSafeInteger(review?.feesCents)||review.feesCents<0||!Number.isFinite(proposal?.exitFeeReserveCents))
+      return 'reviewed_edge_unverified';
+    const order={action:'BUY',quantity:review.quantity,priceCents:review.limitCents,probability:proposal.probability,
+      probabilityRatio:proposal.probabilityRatio,feesCents:review.feesCents,reserveCents:proposal.exitFeeReserveCents};
+    const net=A.marginalValue(order);
+    if(!Number.isFinite(net))return 'reviewed_edge_unverified';
+    if(net<=0)return 'reviewed_edge_not_positive';
+    if(minRating<=5)return null;
+    const excess=A.marginalValue({...order,priceCents:order.priceCents+A.entryEdgeFloor(minRating)});
+    return !Number.isFinite(excess)?'reviewed_edge_unverified':excess<0?'strength_below_entry_threshold':null;
+  }
   function advisoryPrices(value){
     const {minimumCents,recommendedCents,maximumCents}=value.limits;
     const midpoint=Math.floor((value.bidCents+value.askCents)/2);
@@ -151,6 +164,6 @@
     }
     return {current:model.current,sides,position:{state:'unknown'},orders:{state:'unknown'},purpose:'ratings_only'};
   }
-  const api={build,ratings,appContext,entryDecision,manualEntryDecision,rating:A.rating,POLICY:A.POLICY};
+  const api={build,ratings,appContext,entryDecision,manualEntryDecision,reviewedEntryProblem,rating:A.rating,POLICY:A.POLICY};
   if(typeof module!=='undefined')module.exports=api;root.Proposals=api;
 })(globalThis);

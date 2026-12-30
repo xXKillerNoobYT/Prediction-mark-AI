@@ -74,6 +74,32 @@ test('only the original prior ticket may wait for the adjacent verified market; 
   }
 });
 
+for(const side of ['YES','NO'])test('LIVE EV armed Auto uses a saved trigger after verified rollover / '+side,async()=>{
+  const f=engineFixture();
+  await f.engine.arm({...LIMITS,minRating:10});
+  assert.equal((await f.engine.tick()).entryEvaluation.sides.YES.blocker,'strength_below_entry_threshold');
+  const elapsed=841000,stamp=new Date(BASE+elapsed).toISOString();
+  f.advance(elapsed);
+  Object.assign(f.context,{verifiedSuccessorTicketWait:true,ready:false,reason:'private_state_unverified',
+    roundKey:'round-2',roundEnd:'2026-11-16T01:30:00.000Z',elapsedRounds:2});
+  assert.equal((await f.engine.tick()).reason,'successor_ticket_pending');
+  f.engine.setEntryRating(9);
+  assert.equal(f.engine.status().state,'armed');
+  assert.equal(f.engine.status().limits.minRating,9);
+  assert.equal((await f.engine.tick()).reason,'successor_ticket_pending');
+  assert.equal(f.prepares().length,0);
+  Object.assign(f.context,{ready:true,reason:null,verifiedSuccessorTicketWait:false});
+  Object.assign(f.context.privateReply.snapshot.binding,{roundKey:'round-2'});
+  f.context.privateReply.snapshot.observedAt=stamp;
+  Object.assign(f.proposal,{id:'new-second',roundKey:'round-2',side,inputAsOf:stamp,expiresAt:new Date(BASE+elapsed+30000).toISOString()});
+  const status=await f.engine.tick();
+  assert.equal(status.entryEvaluation.minRating,9);
+  assert.equal(status.entryEvaluation.selectedSide,side);
+  assert.deepEqual(f.commits().map(({p})=>[p.roundKey,p.side]),[['round-2',side]]);
+  await f.engine.tick();
+  assert.equal(f.commits().length,1);
+});
+
 test('M4 raw default enters one BUY and holds the confirmed position through its original countdown',async()=>{
   const f=engineFixture();f.proposal.quantity=1;f.context.roundLimit=3;
   const deadline=f.context.sessionDeadline;
@@ -779,6 +805,111 @@ function restingFixture(replyTransform,executionOptions={executionPolicy:'manage
 }
 function withClock(f){let at=BASE;const advance=f.advance;f.advance=ms=>{at+=ms;advance(ms);f.context.privateReply.snapshot.observedAt=new Date(at).toISOString();return at;};f.now=()=>at;return f;}
 
+function entryEvidence(f,id,side=f.proposal.side){
+  const at=new Date(f.now()).toISOString();
+  Object.assign(f.proposal,{id,side,inputAsOf:at,currentQuoteObservedAt:at,expiresAt:new Date(f.now()+30000).toISOString()});
+}
+
+for(const side of ['YES','NO']){
+  const opposite=side==='YES'?'NO':'YES';
+  for(const boundary of ['PREPARE','COMMIT']){
+    function misses(remaining=3){
+      const f=withClock(engineFixture({},(reply,event)=>{
+        if(event!==boundary||remaining===0)return reply;
+        remaining--;
+        return {order:{kind:'PAUSED',...(boundary==='COMMIT'?{noClickConfirmed:true}:{})}};
+      }));
+      f.commit(()=>({order:{kind:'FILLED'}}));
+      f.pause(()=>{f.context.privateReply.order={kind:'IDLE'};});
+      entryEvidence(f,'first',side);
+      return f;
+    }
+
+    test(`no-submit ${boundary} ${side} can enter on the fourth fresh check`,async()=>{
+      const f=misses();
+      await f.engine.arm({...LIMITS,maxOrders:1});
+      for(let n=1;n<=3;n++){
+        const value=await f.engine.tick();
+        assert.equal(value.reason,boundary==='PREPARE'?'review_unverified':'submission_not_confirmed');
+        assert.equal(value.cycle.entryAttempted,false);
+        assert.equal(value.progress.submittedOrders,0);
+        assert.equal(value.progress.contracts,0);
+        assert.equal(value.progress.reservedCents,0);
+        f.advance(10001);
+        entryEvidence(f,`fresh-${n}`);
+      }
+      const filled=await f.engine.tick();
+      assert.equal(filled.cycle.entryAttempted,true,filled.reason);
+      assert.equal(filled.progress.submittedOrders,1);
+      assert.equal(f.commits().at(-1).p.side,side);
+
+      entryEvidence(f,'same-market-other-side',opposite);
+      await f.engine.tick();
+      assert.equal(f.prepares().length,4,'a fill still consumes both sides of this cycle');
+    });
+
+    test(`no-submit ${boundary} ${side} immediately leaves ${opposite} usable`,async()=>{
+      const f=misses(1);
+      await f.engine.arm(LIMITS);
+      await f.engine.tick();
+      Object.assign(f.proposal,{id:'opposite',side:opposite});
+      const value=await f.engine.tick();
+      assert.equal(value.entryEvaluation.selectedSide,opposite,value.reason);
+      assert.deepEqual(f.prepares().map(event=>event.p.side),[side,opposite]);
+      assert.equal(value.cycle.entryAttempted,true);
+      assert.equal(value.progress.submittedOrders,1);
+      assert.equal(f.commits().at(-1).p.side,opposite);
+    });
+  }
+
+  test(`no-submit ${side} waits for advancing evidence and does not replay`,async()=>{
+    let miss=true;
+    const f=withClock(engineFixture({},(reply,event)=>event==='PREPARE'&&miss
+      ?{order:{kind:'PAUSED'}}:reply));
+    f.pause(()=>{f.context.privateReply.order={kind:'IDLE'};});
+    entryEvidence(f,'first',side);
+    await f.engine.arm(LIMITS);
+    await f.engine.tick();
+    f.advance(10001);
+    f.proposal.id='new-id-only';
+    miss=false;
+    await f.engine.tick();
+    assert.equal(f.prepares().length,1);
+    f.context.proposals=[];
+    await f.engine.tick();
+    assert.equal(f.prepares().length,1);
+    f.context.proposals=[f.proposal];
+    entryEvidence(f,'new-evidence');
+    await Promise.all([f.engine.tick(),f.engine.tick()]);
+    assert.equal(f.prepares().length,2);
+    assert.deepEqual(f.commits().map(event=>event.p.side),[side]);
+  });
+
+  test(`no-submit ${side} recovers at rollover only while the same run is armed`,async()=>{
+    for(const stopped of [false,true]){
+      let miss=true;
+      const f=withClock(engineFixture({},(reply,event)=>event==='PREPARE'&&miss
+        ?{order:{kind:'PAUSED'}}:reply));
+      f.pause(()=>{f.context.privateReply.order={kind:'IDLE'};});
+      const end=Date.parse(f.context.roundEnd);
+      f.advance(end-f.now()-4000);
+      entryEvidence(f,'old-market',side);
+      await f.engine.arm(LIMITS);
+      await f.engine.tick();
+      if(stopped)f.engine.disarm('user_stopped');
+      f.advance(5000);
+      Object.assign(f.context,{roundKey:'round-2',roundEnd:new Date(end+900000).toISOString(),elapsedRounds:2,
+        runningCostEstimate:{status:'assumed',value:2,roundStart:new Date(end).toISOString(),asOf:new Date(end).toISOString()}});
+      f.context.privateReply.snapshot.binding.roundKey='round-2';
+      f.proposal.roundKey='round-2';
+      entryEvidence(f,'new-market');
+      miss=false;
+      await f.engine.tick();
+      assert.deepEqual(f.commits().map(event=>[event.p.side,event.p.roundKey]),stopped?[]:[[side,'round-2']]);
+    }
+  });
+}
+
 test('routine order waits never absorb an uncertain submission or unknown receipt',async()=>{
   for(const [kind,field] of [['IDLE','submissionPendingQuantity'],['UNKNOWN','pendingEntryQuantity'],['SUBMITTING','pendingCloseQuantity']]){
     const f=managedFixture();await f.engine.arm(LIMITS);
@@ -840,7 +971,7 @@ test('uncertain PREPARE replies latch an incident while an ordinary preparation 
   const ordinary=withClock(managedFixture((reply,event)=>event==='PREPARE'&&!missed?(missed=true,{order:{kind:'PAUSED'}}):reply));
   ordinary.pause(()=>{ordinary.context.privateReply.order={kind:'PAUSED'};});await ordinary.engine.arm(LIMITS);await ordinary.engine.tick();
   assert.equal(ordinary.engine.status().state,'armed');assert.equal(ordinary.engine.status().reason,'review_unverified');assert.equal(ordinary.issues.length,0);
-  ordinary.advance(10000);await ordinary.engine.tick();assert.equal(ordinary.commits().length,1);
+  ordinary.advance(1000);entryEvidence(ordinary,'fresh-review');await ordinary.engine.tick();assert.equal(ordinary.commits().length,1);
 });
 
 test('uncertain cancellation preparation and commit replies latch without refunding the resting entry',async()=>{
@@ -904,16 +1035,17 @@ test('a stale private read waits without ending the run and trades once fresh ev
   assert.equal(f.engine.status().state,'armed');assert.equal(f.engine.status().reason,'private_data_stale');assert.equal(f.prepares().length,0);
   f.advance(1000);await f.engine.tick();assert.equal(f.commits().length,1);assert.equal(f.engine.status().state,'armed');
 });
-test('a changed proposal after review discards the review, cools down and gives up for the quarter after three tries',async()=>{
+test('a changed proposal after review discards only that review and checks a fourth fresh proposal in the same quarter',async()=>{
   const f=withClock(managedFixture());let changeNext=false;f.prepare(()=>{changeNext=true;});
   f.read(()=>{if(changeNext){changeNext=false;f.context.proposals[0].quantity++;}});
   f.pause(()=>{f.context.privateReply.order={kind:'PAUSED',reason:'proposal_changed'};});await f.engine.arm(LIMITS);
   await f.engine.tick();assert.equal(f.engine.status().reason,'proposal_changed');assert.equal(f.prepares().length,1);
-  await f.engine.tick();assert.equal(f.prepares().length,1,'cooldown blocks an immediate retry');
-  f.advance(10000);await f.engine.tick();assert.equal(f.prepares().length,2);
-  f.advance(10000);await f.engine.tick();assert.equal(f.prepares().length,3);
-  f.advance(10000);await f.engine.tick();assert.equal(f.prepares().length,3,'three misses wait for the next quarter');
-  assert.equal(f.engine.status().state,'armed');assert.equal(f.commits().length,0);
+  await f.engine.tick();assert.equal(f.prepares().length,1,'unchanged source evidence cannot prepare again');
+  for(const n of [2,3]){
+    f.advance(1000);entryEvidence(f,`updated-${n}`);await f.engine.tick();assert.equal(f.prepares().length,n);
+  }
+  f.prepare(null);f.advance(1000);entryEvidence(f,'fourth');await f.engine.tick();assert.equal(f.prepares().length,4);
+  assert.equal(f.engine.status().state,'armed');assert.equal(f.commits().length,1);
   assert.equal(f.events.filter(e=>e.event==='PAUSE').length,3);
 });
 test('a resting bid unfilled at its deadline is cancelled through the native cancel review without an incident',async()=>{
@@ -1004,7 +1136,9 @@ test('entry review misses never delay an exit: a close still commits after three
   f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
   f.pause(()=>{f.context.privateReply.order={kind:'PAUSED'};});
   let changeNext=false;f.prepare(()=>{changeNext=true;});f.read(()=>{if(changeNext){changeNext=false;f.context.proposals[0].strength=8;}});
-  for(let i=0;i<3;i++){Object.assign(f.proposal,{id:'more-'+i,action:'BUY_MORE',strength:9});await f.engine.tick();f.advance(10000);}
+  for(let i=0;i<3;i++){
+    entryEvidence(f,`more-${i}`);Object.assign(f.proposal,{action:'BUY_MORE',strength:9});await f.engine.tick();f.advance(1000);
+  }
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().reason,'proposal_changed');
   f.prepare(null);f.read(null);
   Object.assign(f.proposal,{id:'exit',action:'CLOSE',probability:.1,scenarioEdgeCents:48,strength:9,limits:{recommendedCents:60},expiresAt:new Date(f.now()+15000).toISOString()});
@@ -1100,13 +1234,14 @@ test('buy-and-hold requires positive no-click evidence before releasing a paused
     const f=withClock(engineFixture());
     f.commit(()=>({order:{kind,noClickConfirmed},...(book?{executionBook:{}}:{})}));f.pause(()=>{f.context.privateReply.order={kind:'IDLE'};});
     await f.engine.arm(LIMITS);await f.engine.tick();const first=f.engine.status();
-    assert.equal(first.progress.submittedOrders,1);
     if(noClickConfirmed===true){
+      assert.equal(first.progress.submittedOrders,0);
       assert.equal(first.state,'armed');assert.equal(first.lastSubmissionStage,'not_clicked');assert.equal(first.progress.spentCents,2);
       assert.equal(first.cycle.entryAttempted,false);assert.equal(f.issues.length,0);
       f.proposal.id='fresh-next-opportunity';await f.engine.tick();assert.equal(f.commits().length,1);
-      f.advance(10000);f.commit(()=>({order:{kind:'FILLED'}}));await f.engine.tick();assert.equal(f.commits().length,2);
+      f.advance(1000);entryEvidence(f,'advanced-quote');f.commit(()=>({order:{kind:'FILLED'}}));await f.engine.tick();assert.equal(f.commits().length,2);
     }else{
+      assert.equal(first.progress.submittedOrders,1);
       assert.equal(first.state,'paused');assert.equal(first.reason,'execution_uncertain');assert.equal(first.lastSubmissionStage,'execution_uncertain');
       assert.equal(first.progress.spentCents,90);assert.equal(first.cycle.entryAttempted,true);assert.equal(f.issues.length,1);
       f.advance(10000);await f.engine.tick();assert.equal(f.commits().length,1);

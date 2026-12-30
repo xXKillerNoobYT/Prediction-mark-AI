@@ -3,35 +3,81 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-const NOW = Date.parse('2026-11-15T18:34:00Z');
-const ROUND = 'synthetic-current-round';
+const Market=require('../extension/market.js');
+const PublicRecords=require('../extension/public-records.js');
+const AutoPolicy=require('../extension/auto-policy.js');
+const Proposals=require('../extension/proposals.js');
+const OrderSizing=require('../extension/order-sizing.js');
+
+const NOW=Date.parse('2026-11-16T01:01:00Z');
+const SOURCE='https://robinhood.com/events/synthetic-retention';
+const TITLE='BTC 15 min · 8:00–8:15 PM EST';
+const CONDITION="If the simple average of the sixty seconds of CF Benchmarks' BRTI before 8:15 PM EST on Nov 15, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 8:00 PM EST on November 15, 2026, then the market resolves to Yes.";
+const TERMS=Market.parseAbout('Will the price of Bitcoin be at or above the $100.00 target price? '+CONDITION,TITLE,null);
+const ROUND=Market.roundKey(TERMS.window,TERMS.threshold,SOURCE);
+const iso=at=>new Date(at).toISOString();
 const ORDER = 'synthetic-order-1';
 const clone = value => JSON.parse(JSON.stringify(value));
 const manualMessages = f => f.forwarded.filter(message=>['PREPARE','PREPARE_CANCEL','COMMIT'].includes(message.event));
 
 function replyFixture({documentId='document-a',roundKey=ROUND,order={kind:'IDLE'},items=[],ordersState='known',position={state:'none'}}={}) {
   return {status:{kind:'OFF'},order,snapshot:{observedAt:new Date(NOW).toISOString(),
-    binding:{tabId:1,documentId,roundKey,sourceUrl:'https://robinhood.com/events/synthetic-retention'},
+    binding:{tabId:1,documentId,roundKey,sourceUrl:SOURCE},
     orders:{state:ordersState,items,submissionPendingQuantity:0,pendingEntryQuantity:0,
       filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0},position}};
 }
 
-function harness(t) {
+function qualifyingManualInputs(){
+  const at=iso(NOW),sourceAt=iso(NOW-100);
+  const quoteEvidence={kind:'companion-public-book',sourceUrl:SOURCE,roundKey:ROUND,
+    eventId:'11111111-1111-4111-8111-111111111111',instrumentId:'22222222-2222-4222-8222-222222222222',
+    symbol:'KXBTC15M-26NOV152015-15',sourceUpdatedAt:sourceAt,receivedAt:at,validatedAt:at,identityVerifiedAt:at,
+    metadataReceivedAt:at,quoteState:'active'};
+  const observation=PublicRecords.sanitizeObservation({sourceUrl:SOURCE,title:TITLE,terms:TERMS,window:TERMS.window,observedAt:at,
+    sourceHealth:{sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:sourceAt},
+    pairs:[['YES',14,16],['NO',83,85]].map(([side,bid,ask])=>({side,bid,ask,threshold:'100.00',condition:'or above',
+      observedAt:sourceAt,thresholdProvenance:'About',provenance:'companion-public-book',quoteEvidence}))});
+  observation.acquisition={generation:'fixture',cycleId:1,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0,status:'paired'};
+  const contractFingerprint=PublicRecords.contractFingerprint(observation);
+  const spot={price:'$101.00',observedAt:at,lastReadAt:at,lastSourceUpdateAt:sourceAt,sourceStatus:'fresh'};
+  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.85,strength:9,
+    inputObservation:{...observation,spotContext:spot},inputAsOf:at,expiresAt:iso(NOW+5000),roundKey:ROUND,
+    contractFingerprint,inputFingerprint:PublicRecords.marketFingerprint(observation,spot)};
+  const limits={minRating:7},orderSizing=OrderSizing.normalize();
+  const state={observation,spot,orderSizing,collectorCommandId:1,collectorReadyCommandId:1,jevRunning:true,safetyState:'healthy',
+    workflowPreferences:{limits},
+    observationBinding:{eventTabId:1,collectorCommandId:1,roundKey:ROUND,sourceUrl:SOURCE,contractFingerprint}};
+  const [entry]=AutoPolicy.buildScenarios({forecast,observation,spot,orderSizing,running:true,position:{state:'none'},entryMode:'manual',
+    executionBook:{scope:'app-owned-entry'}},NOW).sides.YES;
+  assert.equal(entry.publicInputsReady,true);
+  assert.ok(entry.strength>=limits.minRating);
+  const proposal={...entry,tabId:1,collectorCommandId:1,validFrom:Date.parse(entry.inputAsOf),validUntil:Date.parse(entry.expiresAt)};
+  return {state,proposal,provider:{running:true,safety:{ready:true},lastForecast:forecast},limits};
+}
+
+function harness(t,{manualEntry=false}={}) {
   let listener,sequence=0,reply=replyFixture(),transport=null,entryReads=0;
   const writes=[],requests=[],forwarded=[];
-  const state={eventTabId:1,enabled:true,observation:{roundKey:ROUND}};
+  const inputs=manualEntry?qualifyingManualInputs():null;
+  const state={eventTabId:1,enabled:true,observation:{roundKey:ROUND},...inputs?.state};
   class ClockDate extends Date {constructor(...args){super(...(args.length?args:[NOW]));}static now(){return NOW;}}
   const chrome={
     runtime:{id:'owned',getURL:path=>'chrome-extension://owned/'+path,onMessage:{addListener(value){listener=value;}}},
     storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},
       async set(value){writes.push(clone(value));},async remove(value){writes.push({remove:value});}}},
-    tabs:{async get(id){assert.equal(id,1);return {url:'https://robinhood.com/events/synthetic-retention'};},
+    tabs:{async get(id){assert.equal(id,1);return {url:SOURCE};},
       async sendMessage(id,message){assert.equal(id,1);forwarded.push(clone(message));return transport?transport(message,clone(reply)):clone(reply);}},
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
     chrome,Date:ClockDate,setTimeout,clearTimeout,
+    ...(inputs?{PublicRecords,AutoPolicy,Proposals,OrderSizing,WorkflowSession:{create:()=>({
+      status:()=>({state:'running',mode:'manual',limits:inputs.limits}),
+      refresh(){},check(){},reserve(){},releaseReview(){},observePrivate(){},
+    })}}:{}),
     AbortSignal,fetch:async(url,options)=>{
-      requests.push([url,options]);assert.equal(url,'http://127.0.0.1:8765/entry');assert.equal(options.method,undefined);assert.equal(options.body,undefined);
+      requests.push([url,options]);assert.equal(options.method,undefined);assert.equal(options.body,undefined);
+      if(inputs&&url==='http://127.0.0.1:8765/provider/status')return new Response(JSON.stringify(inputs.provider));
+      assert.equal(url,'http://127.0.0.1:8765/entry');
       return new Response(JSON.stringify({roundKey:state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(NOW).toISOString()}));},
   });
   t.after(()=>{
@@ -39,18 +85,27 @@ function harness(t) {
     const value=writes[0].researchEntryAuthority;assert.deepEqual(Object.keys(value).sort(),['blocked','epoch','instance']);
     assert.equal(typeof value.instance,'string');assert.ok(value.instance.length>0);assert.equal(value.epoch,0);assert.equal(value.blocked,false);
     assert.doesNotMatch(JSON.stringify(writes),/synthetic-order|document-|position|orders|review|holdings/);
-    assert.equal(requests.length,entryReads,'private retention must not post or fetch account/provider data');
-    for(const [url,options]of requests){assert.equal(url,'http://127.0.0.1:8765/entry');assert.equal(options.method,undefined);assert.equal(options.body,undefined);}
+    assert.equal(requests.filter(([url])=>url==='http://127.0.0.1:8765/entry').length,entryReads);
+    for(const [url,options]of requests){
+      assert.ok(url==='http://127.0.0.1:8765/entry'||inputs&&url==='http://127.0.0.1:8765/provider/status',
+        'retention may only read entry authority and current Manual analysis evidence');
+      assert.equal(options.method,undefined);assert.equal(options.body,undefined);
+    }
   });
   const api={forwarded,setReply(value){reply=value;},setTransport(value){transport=value;},setRound(roundKey){state.observation={roundKey};},
     invoke(event,extra={}) {return new Promise(resolve=>{
       const message={type:'privateTicket',event,commandId:++sequence,expiresAt:NOW+8000,...extra};
       if(!listener(message,{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve))resolve({rejected:true});
     });}};
+  api.entryLimit=inputs?.proposal.limits.recommendedCents;
   api.prepareEntry=async()=>{
+    const proposal=inputs.proposal;
+    Object.assign(reply.order.review,{verified:true,proposalId:proposal.id,limitCents:api.entryLimit,feesCents:2});
     entryReads++;
     const view=await new Promise(resolve=>listener({type:'RESEARCH_ENTRY_STATUS',roundKey:state.observation.roundKey},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));
-    return api.invoke('PREPARE',{proposal:{action:'BUY',side:'YES',quantity:1,roundKey:state.observation.roundKey,limits:{recommendedCents:42},entryAuthority:view.authority}});
+    const prepared=await api.invoke('PREPARE',{proposal:{...proposal,entryAuthority:view.authority}});
+    assert.equal(prepared.order.kind,'REVIEW_READY',prepared.order.reason);
+    return prepared;
   };
   return api;
 }
@@ -89,7 +144,7 @@ test('pending and unknown submissions survive document replacement and repeated 
 
 test('only a known terminal receipt for the same order releases a retained submission block',async t=>{
   for(const terminal of ['FILLED','CANCELED','REJECTED','EXPIRED','SETTLED']) {
-    const f=harness(t);await replaceUnresolvedDocument(f);
+    const f=harness(t,{manualEntry:true});await replaceUnresolvedDocument(f);
     for(const evidence of [
       {items:[{id:'different-synthetic-order',status:terminal}]},
       {items:[{id:ORDER,status:'PENDING'}]},
@@ -182,8 +237,8 @@ test('the retention bound prunes only known-flat terminal records and keeps unkn
 });
 
 test('a lost COMMIT response retains its reserved review across page replacement until one matching new order is known terminal',async t=>{
-  const f=harness(t),review={id:'synthetic-review',action:'BUY',side:'YES',quantity:1,limitCents:42};
-  const matching={side:'YES',action:'BUY',quantity:1,limitCents:42,status:'FILLED'};
+  const f=harness(t,{manualEntry:true}),review={id:'synthetic-review',action:'BUY',side:'YES',quantity:1,limitCents:f.entryLimit};
+  const matching={side:'YES',action:'BUY',quantity:1,limitCents:f.entryLimit,status:'FILLED'};
   const baseline={...matching,id:'synthetic-preexisting-order'};
   f.setReply(replyFixture({order:{kind:'REVIEW_READY',review},items:[baseline]}));
   assert.equal((await f.prepareEntry()).order.review.id,review.id);
@@ -199,7 +254,7 @@ test('a lost COMMIT response retains its reserved review across page replacement
     [baseline],
     [{...matching,id:ORDER,side:'NO'}],
     [{...matching,id:ORDER,quantity:2}],
-    [{...matching,id:ORDER,limitCents:43}],
+    [{...matching,id:ORDER,limitCents:f.entryLimit+1}],
     [{...matching,id:ORDER},{...matching,id:'synthetic-ambiguous-order'}],
   ]) {
     f.setReply(replyFixture({documentId:'document-b',items}));
@@ -215,21 +270,26 @@ test('a lost COMMIT response retains its reserved review across page replacement
   assert.equal((await f.invoke('READ')).order.kind,'UNKNOWN','once identified, only that order can resolve the submission');
   f.setReply(replyFixture({documentId:'document-b',items:[{...matching,id:ORDER}]}));
   assert.equal((await f.invoke('READ')).order.kind,'FILLED');
-  const before=manualMessages(f).length;await f.invoke('PREPARE');assert.equal(manualMessages(f).length,before+1);
+  const before=manualMessages(f).length;
+  f.setReply(replyFixture({documentId:'document-b',order:{kind:'REVIEW_READY',review:{...review,id:'next-synthetic-review'}}}));
+  await f.prepareEntry();
+  assert.equal(manualMessages(f).length,before+1);
   assert.equal(f.forwarded.filter(message=>message.event==='COMMIT').length,1,'a lost submit must never be retried');
 });
 
 test('simultaneous COMMIT requests reserve one review and forward only one submission',async t=>{
-  const f=harness(t),reviewId='synthetic-review';let rejectCommit;
+  const f=harness(t,{manualEntry:true}),reviewId='synthetic-review';let rejectCommit;
   const pending=new Promise((_,reject)=>{rejectCommit=reject;});
   f.setReply(replyFixture({order:{kind:'REVIEW_READY',review:{id:reviewId,action:'BUY',side:'YES',quantity:1,limitCents:42}}}));
   await f.prepareEntry();
   f.setTransport((message,value)=>message.event==='COMMIT'?pending:value);
   const first=f.invoke('COMMIT',{reviewId}),second=f.invoke('COMMIT',{reviewId});
   const blocked=await second;
-  assert.equal(blocked.order.kind,'SUBMITTING');assert.equal(blocked.order.review.id,reviewId);
+  assert.deepEqual(clone(blocked.order),{kind:'PAUSED',reason:'review_not_current',noClickConfirmed:true});
   assert.equal(f.forwarded.filter(message=>message.event==='COMMIT').length,1);
-  rejectCommit(Error('synthetic lost response'));assert.equal((await first).order.kind,'UNKNOWN');
+  rejectCommit(Error('synthetic lost response'));
+  const lost=await first;
+  assert.equal(lost.order.kind,'UNKNOWN');assert.equal(lost.order.review.id,reviewId);
   f.setReply(replyFixture({documentId:'document-b'}));
   assert.equal((await f.invoke('READ')).order.kind,'UNKNOWN');
   await f.invoke('COMMIT',{reviewId});
@@ -237,13 +297,14 @@ test('simultaneous COMMIT requests reserve one review and forward only one submi
 });
 
 test('a delayed pre-submit READ cannot restore a review while its submission is reserved',async t=>{
-  const f=harness(t),reviewId='synthetic-review';let releaseRead,rejectCommit;
+  const f=harness(t,{manualEntry:true}),reviewId='synthetic-review';let releaseRead,rejectCommit;
   const delayedRead=new Promise(resolve=>{releaseRead=resolve;}),pendingCommit=new Promise((_,reject)=>{rejectCommit=reject;});
   const prepared=replyFixture({order:{kind:'REVIEW_READY',review:{id:reviewId,action:'BUY',side:'YES',quantity:1,limitCents:42}}});
   f.setReply(prepared);await f.prepareEntry();
   f.setTransport((message,value)=>message.event==='READ'?delayedRead:message.event==='COMMIT'?pendingCommit:value);
   const reading=f.invoke('READ');await new Promise(resolve=>setImmediate(resolve));
   const submitting=f.invoke('COMMIT',{reviewId});await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.forwarded.filter(message=>message.event==='COMMIT').length,1);
   releaseRead(clone(prepared));const stale=await reading;
   assert.equal(stale.order.kind,'SUBMITTING','the late reply must return the active reservation instead of its obsolete review');
   assert.equal(stale.order.review.id,reviewId);

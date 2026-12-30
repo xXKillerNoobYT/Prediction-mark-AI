@@ -1,4 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
+const AutoPolicy=require('../extension/auto-policy.js');
 const AutoSession=require('../extension/auto-session.js');
 const WorkflowSession=require('../extension/workflow-session.js');
 const Public=require('../extension/public-records.js'),Market=require('../extension/market.js'),Proof=require('../extension/public-settlement-proof.js');
@@ -6,7 +7,7 @@ const Proposals=require('../extension/proposals.js'),OwnOrders=require('../exten
 const OwnOrderReceipt=require('../extension/own-order-receipt.js');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
 const T=Date.parse('2026-11-16T01:01:00Z'),iso=n=>new Date(n).toISOString();
-function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false,coldStart=false,pairOnStart=true,observerSession=null,collectorGate=null,timers=null,startupTransport=false,workflowFetch=null,buildProposals=null,onProposalBuild=null,lossProof=proof=>proof}={}){
+function rig({workflowWrites=false,settlement=false,manualBuy=false,respond=null,heartbeat=false,coldStart=false,pairOnStart=true,observerSession=null,collectorGate=null,timers=null,startupTransport=false,workflowFetch=null,buildProposals=null,onProposalBuild=null,lossProof=proof=>proof}={}){
   let listener,providerReads=0,entryReads=0,events=[],changes,order={kind:'IDLE'},now=T,liveUsable=true,pauseReply=null;const writes=[];
   let tabReadHook=null,nativeReplyHook=null,storageReadHook=null,updateTab;
   let executionBook=null;
@@ -22,8 +23,8 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const provider={configured:true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,estimateValidity:{forecastCurrent:true},settings:{intervalSeconds:5,screenshotEnabled:false,missingScanThreshold:2,roundLimit:4},runningCostEstimate:{status:'assumed',value:2,roundStart:iso(T-60000),asOf:iso(T-60000)},running:true,safety:{ready:true,state:'healthy',observerInstanceId:'worker-1'},lastForecast:{},analysisSession:{phase:'active',anchorStart:iso(T-60000),
     deadline:iso(T+3540000),limit:4,elapsedWindows:1}};
   let proofReply=()=>({status:'unknown',reason:'settlement_pending'});const proofRequests=[];
-  if(settlement){
-    binding.sourceUrl='https://robinhood.com/events/btc-synthetic';
+  if(settlement||manualBuy){
+    if(settlement)binding.sourceUrl='https://robinhood.com/events/btc-synthetic';
     const sourceUrl=binding.sourceUrl,title='BTC 15 min · 8:00–8:15 PM EST';
     const condition="If the simple average of the sixty seconds of CF Benchmarks' BRTI before 8:15 PM EST on Nov 15, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 8:00 PM EST on November 15, 2026, then the market resolves to Yes.";
     const terms=Market.parseAbout('Will the price of Bitcoin be at or above the $100.00 target price? '+condition,title,null);
@@ -31,11 +32,28 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
     const evidence={kind:'companion-public-book',sourceUrl,roundKey,eventId:'11111111-1111-4111-8111-111111111111',instrumentId:'22222222-2222-4222-8222-222222222222',symbol:'KXBTC15M-26NOV152015-15',
       sourceUpdatedAt:iso(T-100),receivedAt:iso(T-50),validatedAt:iso(T),identityVerifiedAt:iso(T),metadataReceivedAt:iso(T-10),quoteState:'active'};
     state.observation=Public.sanitizeObservation({sourceUrl,title,terms,window:terms.window,observedAt:iso(T),
-      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(T),lastSourceUpdateAt:iso(T-100)},pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:40,ask:42,
+      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(T),lastSourceUpdateAt:iso(T-100)},pairs:['YES','NO'].map(side=>({side,threshold:'100.00',condition:'or above',bid:manualBuy?(side==='YES'?14:83):40,ask:manualBuy?(side==='YES'?16:85):42,
         observedAt:iso(T-100),thresholdProvenance:'About',provenance:'companion-public-book',quoteEvidence:evidence}))});
     Object.assign(binding,{roundKey,contractFingerprint:Public.contractFingerprint(state.observation)});
     state.observationBinding={...binding,eventTabId:1};Object.assign(p,binding);
+    if(manualBuy){
+      state.orderSizing=require('../extension/order-sizing.js').normalize();
+      state.spot={price:'$101.00',observedAt:iso(T),lastReadAt:iso(T),lastSourceUpdateAt:iso(T-100),sourceStatus:'fresh'};
+      state.observation.acquisition={generation:'fixture',cycleId:1,capturedAt:iso(T),eventReadAt:iso(T),spotReadAt:iso(T),pairSkewMs:0,status:'paired'};
+      provider.lastForecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.85,strength:9,
+        inputObservation:{...state.observation,spotContext:state.spot},inputAsOf:iso(T),expiresAt:iso(T+5000),
+        roundKey,contractFingerprint:binding.contractFingerprint,inputFingerprint:Public.marketFingerprint(state.observation,state.spot)};
+    }
     assert.ok(Proof.captureIdentity(state.observation,binding,T),'the fixture must supply real public original identity');
+  }
+  function manualProposal(){
+    const {observation,spot,orderSizing}=state;
+    const [scenario]=AutoPolicy.buildScenarios({forecast:provider.lastForecast,observation,spot,orderSizing,running:true,
+      position:{state:'none'},entryMode:'manual',executionBook:{scope:'app-owned-entry'}},now).sides.YES;
+    assert.equal(scenario.publicInputsReady,true);
+    assert.ok(scenario.strength>=limits.minRating,JSON.stringify({strength:scenario.strength,reasons:scenario.reasons}));
+    Object.assign(p,scenario,binding,{validFrom:Date.parse(scenario.inputAsOf),validUntil:Date.parse(scenario.expiresAt)});
+    return {...p};
   }
   const reply=()=>({snapshot:structuredClone(account),order:structuredClone(order),status:{kind:'OFF'},
     ...(executionBook?{executionBook:structuredClone(executionBook)}:{})});
@@ -45,7 +63,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       if(nativeReplyHook){const value=await nativeReplyHook(m);if(value!==undefined)return value;}
       if(respond?.(m,{account,setOrder:value=>order=value,now:()=>now}))return reply();
       if(m.event==='PREPARE')order={kind:'REVIEW_READY',review:{id:'review',verified:true,binding,action:p.action,side:p.side,quantity:1,
-        limitCents:40,feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff',preparedAt:iso(now)}};
+        limitCents:manualBuy?m.proposal.limits.recommendedCents:40,...(manualBuy?{proposalId:m.proposal.id}:{}),feesCents:2,timeInForce:'Good till date',expiration:'Synthetic cutoff',preparedAt:iso(now)}};
       if(m.event==='COMMIT'){
         order={kind:'FILLED',result:{id:'synthetic-receipt-'+p.action,action:p.action==='CLOSE'?'CLOSE':'BUY',side:'YES',quantity:1,limitCents:40,status:'FILLED'}};
         account.position=p.action==='CLOSE'?{state:'none'}:{state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
@@ -100,11 +118,11 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
       return result;
     }});
   }};
-  const context=vm.createContext({chrome,Date:Clock,Market,AutoSession:fixtureAuto,WorkflowSession,...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
+  const context=vm.createContext({chrome,Date:Clock,Market,AutoSession:fixtureAuto,WorkflowSession,...(manualBuy?{AutoPolicy}:{}),...(heartbeat?{WebSocket:Socket,crypto:require('node:crypto').webcrypto}:{}),PublicSettlementProof:{captureIdentity:Proof.captureIdentity,
     verifyTerminalProof:(identity,response,at)=>Proof.verifyTerminalProof(structuredClone(identity),structuredClone(response),at)},AbortSignal,AbortController,
     setTimeout:timers?.setTimeout||setTimeout,clearTimeout:timers?.clearTimeout||clearTimeout,console,
     OrderSizing:{...require('../extension/order-sizing.js'),fingerprint:()=> 'sizing'},PublicRecords:{snapshot:()=>({liveUsable}),...(startupTransport?{sanitizeObservation:Public.sanitizeObservation}:{}),quoteStatuses:()=>structuredClone(quotes),contractFingerprint:Public.contractFingerprint},
-    Proposals:{appContext:Proposals.appContext,build(input){
+    Proposals:{appContext:Proposals.appContext,reviewedEntryProblem:Proposals.reviewedEntryProblem,build(input){
       onProposalBuild?.(input);
       if(buildProposals)return buildProposals(input,now);
       return {current:!!input.forecast,orders:account.orders,position:account.position,sides:{YES:[{...p,validUntil:p.validUntil??Date.parse(p.expiresAt),eligible:input.entry?.hold===false}],NO:[]}};
@@ -141,7 +159,7 @@ function rig({workflowWrites=false,settlement=false,respond=null,heartbeat=false
   const invoke=(message,sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'})=>new Promise(resolve=>{
     if(!listener(message,sender,resolve))resolve(null);
   });
-  return {invoke,limits,events,writes,provider,account,state,quotes,tabs:chrome.tabs,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
+  return {invoke,limits,events,writes,provider,account,state,quotes,manualProposal,tabs:chrome.tabs,order:value=>order=value,pauseReply:value=>pauseReply=value,readHook:fn=>providerReadHook=fn,
     privateLookupPending:()=>vm.runInContext('privateRequests.size>0',context),
     health:()=>vm.runInContext('workflow.publicStatus()',context),epochs:()=>vm.runInContext('[ownEpoch,settlementAuthority].join(":")',context),sockets,transport:value=>{transport=value;},
     captureDiagnostics:value=>{context.fixtureCapture=value;vm.runInContext('collectPaired=async()=>({status:"context_invalidated",diagnostics:fixtureCapture})',context);},
@@ -352,10 +370,10 @@ test('same original Stop confirmed passively during tab setup still needs a fres
   }
 });
 async function relayUntil(check){for(let i=0;i<20&&!check();i++)await relayFlush();assert.ok(check(),'relay reached the controlled boundary');}
-async function pauseReadRig(){
+async function pauseReadRig(options={}){
   let elapsed=0,serial=0,listener,holdReads=false,blockedLookups=0,blockedStorage=0,cancelReply=null;const timers=new Map(),lookupGates=[],storageGates=[],ackGates=[],readGates=[],trace=[];
   const clock={setTimeout(fn,ms){const id=++serial;timers.set(id,{fn,at:elapsed+Math.max(0,ms)});return id;},clearTimeout:id=>timers.delete(id)};
-  const r=autoThree({timers:clock}),env={enabled:true,eventTabId:1,spotTabId:2,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
+  const r=autoThree({timers:clock,...options}),env={enabled:true,eventTabId:1,spotTabId:2,observation:r.state.observation,spot:{},collectorCommandId:1,liveSyncEnabled:false,
     strengthThreshold:7,jevRunning:false,orderSizing:{},safetyState:'healthy'};
   const snapshot={...r.account,ticket:{verified:false,stage:'ENTRY',quantity:null,limitCents:null}};
   class Clock extends Date{constructor(...args){super(...(args.length?args:[T+elapsed]));}static now(){return T+elapsed;}}
@@ -661,10 +679,13 @@ test('S3 R1 a late native acknowledgement cannot republish or restore expired Pa
 });
 
 test('S3 R1 obsolete lookup cannot cancel or replace a newer prepared review',async()=>{
-  const x=await pauseReadRig(),gate=relayGate();x.holdLookup(gate);const old=x.request('PAUSE');await relayUntil(()=>x.blockedLookups===1);await x.advance(2000);assert.equal((await old).status.reason,'request_timeout');
-  x.r.nativeReply(null);const authority=(await x.r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:'round'})).authority;
-  const prepared=await x.r.invoke({type:'privateTicket',event:'PREPARE',proposal:{...x.r.proposal,entryAuthority:authority},expiresAt:T+10000});
-  assert.equal(prepared.order.kind,'REVIEW_READY');const retained=JSON.stringify(x.r.retained()),events=JSON.stringify(x.r.events);gate.resolve();await relayFlush();
+  const x=await pauseReadRig({manualBuy:true}),gate=relayGate();
+  assert.equal((await x.start('manual')).state,'running');
+  x.holdLookup(gate);const old=x.request('PAUSE');await relayUntil(()=>x.blockedLookups===1);await x.advance(2000);assert.equal((await old).status.reason,'request_timeout');
+  x.r.nativeReply(null);const proposal=x.r.manualProposal();
+  const authority=(await x.r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:proposal.roundKey})).authority;
+  const prepared=await x.r.invoke({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority},expiresAt:T+10000});
+  assert.equal(prepared.order.kind,'REVIEW_READY',prepared.order.reason);const retained=JSON.stringify(x.r.retained()),events=JSON.stringify(x.r.events);gate.resolve();await relayFlush();
   assert.equal(JSON.stringify(x.r.retained()),retained);assert.equal(JSON.stringify(x.r.events),events);assert.equal(x.r.events.filter(v=>v.event==='PREPARE').length,1);assert.equal(x.r.events.some(v=>v.event==='COMMIT'),false);
 });
 
@@ -1501,17 +1522,23 @@ test('Stop during deferred observation setup prevents a late provider Start or a
   assert.equal(r.state.enabled,false,'a late collector response cannot finish the canceled activation');
 });
 test('a manual workflow submit consumes one cycle entry and stopped workflow rejects new preparations',async()=>{
-  const r=rig({workflowWrites:true});await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits});
-  const unstamped={action:'BUY',side:'YES',roundKey:'round',quantity:1,limits:{recommendedCents:40}};
-  assert.equal((await r.invoke({type:'privateTicket',event:'PREPARE',proposal:unstamped,expiresAt:T+8000})).order.reason,'research_entry_changed');
-  const authority=(await r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:'round'})).authority;
+  const r=rig({workflowWrites:true,manualBuy:true});
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
+  const unstamped=r.manualProposal();
+  const authority=(await r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:unstamped.roundKey})).authority;
+  const prepare=proposal=>r.invoke({type:'privateTicket',event:'PREPARE',proposal,expiresAt:T+8000});
+  const stale={...authority,instance:'00000000-0000-4000-8000-000000000001'};
+  for(const proposal of [unstamped,{...unstamped,entryAuthority:stale}])
+    assert.equal((await prepare(proposal)).order.reason,'research_entry_changed');
+  assert.equal(r.events.some(m=>m.event==='PREPARE'),false);
   const proposal={...unstamped,entryAuthority:authority};
-  const prepare=()=>r.invoke({type:'privateTicket',event:'PREPARE',proposal,expiresAt:T+8000});
-  assert.equal((await prepare()).order.kind,'REVIEW_READY');
-  const result=await r.invoke({type:'privateTicket',event:'COMMIT',reviewId:'review',proposal,expiresAt:T+2000});
-  assert.equal(result.order.kind,'FILLED');assert.equal((await prepare()).order.reason,'cycle_action_limit_reached');
+  const prepared=await prepare(proposal);
+  assert.equal(prepared.order.kind,'REVIEW_READY');
+  assert.equal(prepared.order.review.feesCents,2);
+  const result=await r.invoke({type:'privateTicket',event:'COMMIT',reviewId:prepared.order.review.id,proposal,expiresAt:T+2000});
+  assert.equal(result.order.kind,'FILLED');assert.equal((await prepare(proposal)).order.reason,'cycle_action_limit_reached');
   await r.invoke({type:'WORKFLOW_STOP'});
-  assert.equal((await prepare()).order.reason,'workflow_not_running');assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
+  assert.equal((await prepare(proposal)).order.reason,'workflow_not_running');assert.equal(r.events.filter(event=>event.event==='COMMIT').length,1);
 });
 async function heldAutoCycle(){
   const r=rig({workflowWrites:true});

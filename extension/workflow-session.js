@@ -38,7 +38,7 @@
   function create({readProvider,configureProvider,controlProvider,ensureObservations,automatic,prepareManualContinuation=()=>false,prepareRatingsEntry,
     verifyRecoveredMarket=()=>false,pauseActions=()=>true,now=Date.now,delay=ms=>new Promise(resolve=>setTimeout(resolve,ms))}){
     let state='stopped',mode='manual',reason='not_started',cycleLimit=5,remainingCycles=5,generation=0,deadline=null,anchor=null;
-    let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null;
+    let started=false,startTask=null,refreshTask=null,limits={...defaults},spentCents=0,waitedRound=null,lastClock=null,waitProof=null,entryPause=null;
     let acquisitionWaiting=false,startBlocker=null,rolloverMarkers=null;
     let manualCheck=null,checkTask=null;
     let ratingsOnly=false,ratingsBinding=null,manualContinuation=null,inheritedRatings=false,entryRecovery=null;
@@ -245,6 +245,7 @@
     }
     function stop(next='stopped',why='user_stopped',origin=null,entryRefusal=null,transitionReason=null){
       ratingsReadLostAt=null;
+      entryPause=null;
       if(why==='user_stopped')startBlocker=null;
       const carried=ownsDiagnostic(origin)?origin:null;
       const finalHold=next==='completed'&&why==='countdown_complete'?finalEntryHold:null;
@@ -660,7 +661,7 @@
       const stageAt=value=>{stage=value;};
       const startStop=(why,code)=>{failDiagnostic(record,stage,code);return stop('paused',why,record);};
       mode=options.mode;cycleLimit=options.cycleLimit;limits={...defaults,...clone(options.limits),roundLimit:cycleLimit};
-      state='starting';reason=null;startBlocker=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;
+      state='starting';reason=null;startBlocker=null;if(!keepSession)remainingCycles=cycleLimit||null;started=true;waitedRound=null;waitProof=null;entryPause=null;
       if(!keepSession){
         spentCents=0;anchor=autoWindow?.anchorStart??null;deadline=autoWindow?.deadline?Date.parse(autoWindow.deadline):null;
         planningCosts=null;transportProof=null;readRecovery=false;reservations.clear();
@@ -928,6 +929,7 @@
       if(!proposal||!['BUY','BUY_MORE','CLOSE'].includes(proposal.action)||typeof proposal.roundKey!=='string'
         ||!Number.isSafeInteger(proposal.quantity)||proposal.quantity<1)return 'workflow_action_unverified';
       const slot=cycle(proposal.roundKey),close=proposal.action==='CLOSE';
+      if(!close&&entryPause?.market.roundKey===proposal.roundKey&&now()<Date.parse(entryPause.market.roundEnd))return 'cycle_action_limit_reached';
       if(close?slot.close:slot.close||proposal.action==='BUY'&&slot.entry)return 'cycle_action_limit_reached';
       if((close?slot.closeRetries:slot.entryRetries)>=MAX_FAILED_ATTEMPTS_PER_CYCLE)return 'cycle_attempt_limit_reached';
       if(!close&&(slot.entryContracts+proposal.quantity>limits.maxContractsPerCycle||proposal.limits?.recommendedCents>limits.maxPriceCents))return 'entry_limit_reached';
@@ -950,7 +952,7 @@
       return null;
     }
     // Unknown fills stay charged; a close retry still requires fresh native position and order verification.
-    function undo(record,filled){
+    function undo(record,filled,{noClick=false}={}){
       const slot=cycle(record.roundKey);
       if(record.close){
         if(filled===null||filled<record.quantity){slot.close=false;slot.closeRetries++;}
@@ -962,15 +964,18 @@
       const refund=filled===0?record.expense-record.runningCost:unfilled*(record.limitCents+2);
       spentCents=Math.max(0,spentCents-Math.max(0,refund));
       slot.entryContracts=Math.max(0,slot.entryContracts-unfilled);slot.exitReserveCents=Math.max(0,slot.exitReserveCents-2*unfilled);
-      if(filled===0){slot.entry=record.previousEntry;slot.entryRetries++;}
+      if(filled===0){
+        slot.entry=record.previousEntry;
+        if(!noClick)slot.entryRetries++;
+      }
     }
     function retireReservation(reviewId){
       if(mode==='manual'&&finalEntryHold?.reviewId===reviewId)finalEntryHold=null;
       reservations.delete(reviewId);
     }
-    function releaseReview(reviewId){
+    function releaseReview(reviewId,{noClick=true}={}){
       const record=reservations.get(reviewId);if(!record)return false;
-      retireReservation(reviewId);undo(record,0);return true;
+      retireReservation(reviewId);undo(record,0,{noClick});return true;
     }
     function settleReservation(order){
       const reviewId=order?.review?.id,orderId=order?.result?.id;
@@ -983,6 +988,40 @@
       const filled=order.result?.filledQuantity;
       retireReservation(record.reviewId);
       undo(record,Number.isSafeInteger(filled)&&filled>=0&&filled<=record.quantity?filled:null);
+    }
+    function entryAnalysisPaused(observation){
+      const market=entryPause?.market;
+      return !!market&&state==='running'&&!stopIntent&&now()<Date.parse(market.roundEnd)
+        &&observation?.roundKey===market.roundKey&&observation.window?.end===market.roundEnd
+        &&publicRecords.contractFingerprint(observation)===market.contractFingerprint;
+    }
+    async function syncEntryAnalysis(market,runMode,receipts){
+      expire();
+      const at=now(),end=Date.parse(market.roundEnd);
+      if(state!=='running'||stopIntent||ratingsOnly||mode!==runMode||!anchor
+        ||!Number.isFinite(end)||at<end-quarterMs||at>=end)return;
+      const prior=entryPause?.market.roundKey===market.roundKey?entryPause:null;
+      if(prior&&prior.market.contractFingerprint!==market.contractFingerprint)return;
+      const accepted=receipts.find(item=>['PENDING','PARTIALLY_FILLED','FILLED'].includes(item.status)||item.filledQuantity>0);
+      const canceled=!accepted&&prior&&receipts.some(item=>item.id===prior.orderId&&item.filledQuantity===0&&item.remainingQuantity===0
+        &&['CANCELED','REJECTED','EXPIRED'].includes(item.status));
+      if(!accepted&&!canceled)return;
+      if(!prior||prior.resuming!==canceled)entryPause={market,orderId:accepted?.id??prior.orderId,resuming:canceled,attempts:0,lastAttemptAt:-Infinity,confirmed:false};
+      const pause=entryPause;
+      if(pause.confirmed||pause.attempts>=3||at-pause.lastAttemptAt<entryRetryMs)return;
+      pause.attempts++;pause.lastAttemptAt=at;
+      try{
+        const provider=await controlProvider({action:canceled?'resume_entry_analysis':'pause_entry_analysis',market,anchorStart:anchor});
+        if(entryPause!==pause||provider?.running!==true||provider.analysisSession?.anchorStart!==anchor)return;
+        const reported=provider.entryAnalysisPause;
+        if(canceled){
+          const receivedAt=now();
+          if(state==='running'&&receivedAt>=at&&receivedAt<end&&reported===undefined&&provider.lastForecast===null)entryPause=null;
+          return;
+        }
+        pause.confirmed=reported?.roundKey===market.roundKey&&reported?.roundEnd===market.roundEnd
+          &&reported?.contractFingerprint===market.contractFingerprint;
+      }catch{}
     }
     async function observePrivate(snapshot,roundEnd,order,observation,{allowBudgetComplete=true}={}){
       if(state!=='running'||ratingsOnly)return;
@@ -1032,7 +1071,7 @@
         &&slot?.entry===true&&slot.close===true;
     }
     function cycleStatus(key){const slot=cycles.get(key);return slot?{entryAttempted:slot.entry,entryContracts:slot.entryContracts,closeAttempted:slot.close}:null;}
-    return {start,recheckBuy,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,retainManualDispatch,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
+    return {start,recheckBuy,stop,stopForCollectorDependency,pendingStopForStart,retainFinalAutoHold,retainManualDispatch,refresh,status,publicStatus,check,reserve,releaseReview,observePrivate,syncEntryAnalysis,entryAnalysisPaused,cycleStatus,waitingForNextCycle,autoRecoverySource,firstForecastPending};
   }
   const api={create,defaults};if(typeof module!=='undefined'){root.AutoPolicy??=require('./auto-policy.js');module.exports=api;}root.WorkflowSession=api;
 })(globalThis);

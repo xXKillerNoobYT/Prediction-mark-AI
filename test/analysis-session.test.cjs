@@ -190,3 +190,42 @@ test('future and prematurely completed anchors are rejected and never overwritte
   assert.equal(fresh.persistence.reason,'load_failed');assert.deepEqual(db.value(),original);
  }
 });
+
+test('AFTER BUY provider discards in-flight analysis and waits for a verified successor',async()=>{
+ const a=setup();start(a.s);
+ const pending=a.s.tick();assert.equal(a.calls(),1);
+ const observation=a.f.current(),P=require('../extension/public-records.js');
+ const market={roundKey:observation.roundKey,contractFingerprint:P.contractFingerprint(observation),roundEnd:observation.window.end};
+ const original=a.s.status().analysisSession;
+ const pause={action:'pause_entry_analysis',market,anchorStart:original.anchorStart,commandId:3};
+ assert.throws(()=>a.s.control({...pause,market:{...market,contractFingerprint:'different'} }),/invalid entry analysis pause/);
+ assert.equal(a.s.control({...pause,commandId:4}).state,'entry_analysis_paused');
+ a.resolve();assert.equal((await pending).status,'discarded');
+ a.f.advance(Date.parse(market.roundEnd)-a.f.now());
+ assert.equal((await a.s.tick()).status,'entry_analysis_paused');
+ assert.equal(a.calls(),1);
+ nextCycle(a.f);
+ const next=a.s.tick();assert.equal(a.calls(),2);a.resolve();
+ assert.equal((await next).status,'forecast_recorded');
+ const current=a.s.status();
+ assert.equal(current.entryAnalysisPause,undefined);
+ assert.equal(current.analysisSession.anchorStart,original.anchorStart);
+ assert.equal(current.analysisSession.deadline,original.deadline);
+ assert.notEqual(current.lastForecast.roundKey,market.roundKey);
+ a.s.stop();
+});
+
+test('AFTER BUY explicit Stop and countdown expiry both fence a paused entry',async()=>{
+ for(const explicit of [true,false]){
+  const a=setup();a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:1});start(a.s);
+  const o=a.f.current(),market={roundKey:o.roundKey,contractFingerprint:require('../extension/public-records.js').contractFingerprint(o),roundEnd:o.window.end};
+  const pause={action:'pause_entry_analysis',market,anchorStart:a.s.status().analysisSession.anchorStart,commandId:3};
+  assert.equal(a.s.control(pause).state,'entry_analysis_paused');
+  if(explicit)a.s.control({action:'stop',commandId:4});
+  nextCycle(a.f);
+  assert.equal((await a.s.tick()).status,'not_started');
+  assert.equal(a.s.status().entryAnalysisPause,undefined);
+  assert.equal(a.calls(),0);
+  a.s.stop();
+ }
+});

@@ -532,9 +532,9 @@
         }catch{return false;}
       });
     }
-    function releaseUnclaimedAutoLossPermit(permit){
+    function releaseUnclaimedPermit(permit,mode){
       const grant=permits.get(permit);
-      if(!grant||grant.used||grant.mode!=='auto'||grant.context.maxLossCents===undefined)return Promise.resolve(false);
+      if(!grant||grant.used||grant.mode!==mode||mode==='auto'&&grant.context.maxLossCents===undefined)return Promise.resolve(false);
       // Invalidate the one-use permit before waiting on storage. Only an unclaimed permit proves no dispatch here.
       permits.delete(permit);
       decoders.delete(permit.attemptId);
@@ -710,7 +710,9 @@
     }
     const heldManualRunForMarket=(market,successor)=>heldRunForMarket(market,'manual',successor);
     const heldAutoRunForMarket=(marker,market)=>heldRunForMarket(marker||{},'auto',market?freeze(copy(market)):null);
-    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,readAutoLoss,receiptStage,reserveForCommit,confirmAutoLossPermit,releaseUnclaimedAutoLossPermit,claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
+    return {enrollDeclaredPool,updateDeclaredPoolCap,beginRun,stopRun,discardProvisionalRun,readBook,readAutoLoss,receiptStage,reserveForCommit,confirmAutoLossPermit,
+      releaseUnclaimedAutoLossPermit:permit=>releaseUnclaimedPermit(permit,'auto'),
+      releaseUnclaimedManualPermit:permit=>releaseUnclaimedPermit(permit,'manual'),claimPermit,expireManualWatch,recordNativeOutcome,heldManualRunForMarket,heldAutoRunForMarket,reconcilePredictHistory,recordHistoryFills,revoke};
   }
   // History is account-wide. These facts never enter the execution journal or an ownership proof.
   const activitySchema='predict-activity/v1',activityRange=14*86400000;

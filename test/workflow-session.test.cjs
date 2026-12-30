@@ -961,9 +961,40 @@ test('an unknown or filled outcome keeps the slot charged and retries stay bound
   assert.equal(f.flow.check({action:'CLOSE',roundKey:'quarter',quantity:1}),'cycle_action_limit_reached');
   assert.ok(f.flow.status().spentCents>=spent);
   const g=fixture();await g.start('manual',5);
-  for(const id of ['a','b','c']){assert.equal(g.flow.reserve({...g.review(),id},end),null);g.flow.releaseReview(id);}
+  for(const id of ['a','b','c']){
+    assert.equal(g.flow.reserve({...g.review(),id},end),null);
+    const receipt={id:`order-${id}`,status:'CANCELED',filledQuantity:0};
+    await g.flow.observePrivate(snapshot,end,{kind:'CANCELED',review:{id},result:receipt});
+  }
   assert.equal(g.flow.check({action:'BUY',roundKey:'quarter',quantity:1}),'cycle_attempt_limit_reached');
 });
+
+for(const mode of ['manual','auto'])for(const side of ['YES','NO']){
+  test(`no-submit ${mode} ${side} releases four reservations for either side`,async()=>{
+    const f=fixture();
+    await f.start(mode,5);
+    const end='2026-11-16T01:15:00.000Z',opposite=side==='YES'?'NO':'YES';
+    const proposal={action:'BUY',roundKey:'quarter',quantity:1,side:opposite};
+    for(let n=0;n<4;n++){
+      const id=`no-click-${n}`;
+      assert.equal(f.flow.reserve({...f.review(),id,side},end),null);
+      assert.equal(f.flow.check(proposal),'cycle_action_limit_reached','the open reservation blocks concurrent entry');
+      assert.equal(f.flow.releaseReview(id),true);
+      assert.equal(f.flow.releaseReview(id),false);
+      assert.equal(f.flow.check(proposal),null,'either side can use a fresh opportunity');
+      assert.equal(f.flow.status().spentCents,defaults.runningCostCentsPerOrder);
+    }
+    assert.equal(f.flow.reserve({...f.review(),id:'filled',side:opposite},end),null);
+    const snapshot={orders:{state:'unknown'}},review={id:'filled'};
+    await f.flow.observePrivate(snapshot,end,{kind:'PENDING',review,result:{id:'order',status:'PENDING'}});
+    assert.equal(f.flow.check(proposal),'cycle_action_limit_reached');
+    await f.flow.observePrivate(snapshot,end,{kind:'FILLED',review,result:{id:'order',status:'FILLED',filledQuantity:1}});
+    assert.equal(f.flow.check({...proposal,side}),'cycle_action_limit_reached');
+    assert.equal(f.flow.check({...proposal,roundKey:'successor'}),null);
+    await f.flow.stop();
+    assert.equal(f.flow.check({...proposal,roundKey:'successor'}),'workflow_not_running');
+  });
+}
 
 test('the panel Start button cannot switch or restart an active run',async()=>{
   const f=fixture();await f.start('manual',5);const spent=f.flow.status().spentCents;
