@@ -397,7 +397,7 @@ async function harness(options = {}) {
 async function startAuto(f){await f.click('workflowAuto');await f.click('workflowStart');return f.click('workflowStart');}
 
 test('the sidebar Buy controls stay visible and disabled when a forecast goes away',async()=>{
-  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=withManualMinimum(qualifyingCandidate('YES'),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book});
   await f.click('checkTicket');
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -412,7 +412,7 @@ test('the sidebar Buy controls stay visible and disabled when a forecast goes aw
 });
 
 test('NO waits for verified market data when a read loses its contract, and reports a real current hold',async()=>{
-  const fixture=qualifyingCandidate('NO'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=withManualMinimum(qualifyingCandidate('NO'),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
   const blocker=async()=>{
     f.render();await f.flush();
@@ -437,7 +437,7 @@ test('NO waits for verified market data when a read loses its contract, and repo
 
 test('B1 Manual UI diagnostic reports the actual initial BUY buttons without action or private values',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+    const fixture=withManualMinimum(qualifyingCandidate(side),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
     book.privateCanary='DO_NOT_REPORT_BOOK';snapshot.privateCanary='DO_NOT_REPORT_NATIVE';
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
     for(let i=0;i<3;i++){f.render();await f.flush();}
@@ -533,7 +533,7 @@ test('B2 context verification distinguishes cached binding and age failures with
     ['book fingerprint mismatch','YES',(s,b)=>{b.currentRound.contractFingerprint='synthetic-other';},{bookMatchesNative:false},'own_ledger_unavailable'],
   ];
   for(const [name,side,change,flags,blocker]of cases){
-    const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);change(snapshot,book,fixture);
+    const fixture=withManualMinimum(qualifyingCandidate(side),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);change(snapshot,book,fixture);
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true});
     for(let i=0;i<3;i++){f.render();await f.flush();}
     const report=f.diagnosticRequests.at(-1)?.manualUiDiagnostic;assert.equal(report?.version,2,name);
@@ -588,7 +588,7 @@ test('Manual ratings-only diagnostics compare fresh public and native identity w
 });
 
 for(const side of ['YES','NO'])test('the '+side+' card waits for a matching native target and recovers on a passive read',async()=>{
-  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=withManualMinimum(qualifyingCandidate(side),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
   const f=await harness(options),prefix=side.toLowerCase();
   const button=f.elements.get(prefix+'SelectBUY');
@@ -607,7 +607,7 @@ for(const side of ['YES','NO'])test('the '+side+' card waits for a matching nati
 });
 
 test('B2 context ticket facts are finite and fresh matching READ recovery remains passive',async()=>{
-  const fixture=qualifyingCandidate('YES'),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=withManualMinimum(qualifyingCandidate('YES'),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,executionBook:book,diagnostics:true};
   const f=await harness(options);
   const reasons=['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force'];
@@ -640,7 +640,7 @@ test('B2 context actual sender shape remains below the unchanged collector body 
 });
 
 for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifying ${side} candidate like the sidebar`,async()=>{
-  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
+  const fixture=withManualMinimum(qualifyingCandidate(side),6),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
   const options={...fixture,proposals:true,privateSnapshot:snapshot,executionBook:book};
   const sidebar=await harness({...options,panel:true});
   await sidebar.click('openCompact');
@@ -658,7 +658,7 @@ for(const side of ['YES','NO'])test(`B2 opened compact URL refreshes a qualifyin
 
 async function compactMirror(side='YES'){
   const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),book=ownedBookFixture(fixture,snapshot);
-  fixture.state.workflowPreferences={mode:'manual',cycleLimit:5,countdownCycles:5};
+  fixture.state.workflowPreferences={mode:'manual',cycleLimit:5,countdownCycles:5,limits:{minRating:6}};
   snapshot.position={state:'unknown'};snapshot.orders={state:'unknown'};
   const provider={...fixture.providerStatus,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false,
     settings:{intervalSeconds:30,screenshotEnabled:false},safety:{ready:true,state:'healthy'},
@@ -1018,7 +1018,7 @@ test('explicit Auto confirmation retains the preset EV trigger and reports a dis
 
 for(const panel of [true,false])for(const side of ['YES','NO'])
 test('Manual Buy waits for a verified Review control '+side+' '+panel,async()=>{
-  const fixture=qualifyingCandidate(side),snapshot=privateFixture(fixture),prefix=side.toLowerCase();
+  const fixture=withManualMinimum(qualifyingCandidate(side),6),snapshot=privateFixture(fixture),prefix=side.toLowerCase();
   snapshot.binding.side=side;
   const book=ownedBookFixture(fixture,snapshot),blocked={...snapshot,ticket:{...snapshot.ticket,reviewOnlyUnverified:true}};
   const prepareReply={snapshot,executionBook:book,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason:'fixture_review_not_opened'}};
@@ -2007,6 +2007,10 @@ test('resume finds the current market before accepting a cached recommendation o
   await f.click('toggleObservations');assert.equal(f.state.enabled,false);
 });
 
+function withManualMinimum(fixture,minRating){
+  fixture.state.workflowPreferences={mode:'manual',limits:{minRating}};
+  return fixture;
+}
 function qualifyingCandidate(side) {
   return candidateFixture(side,side==='YES'?{bid:32,ask:34}:{bid:66,ask:68});
 }
@@ -2049,7 +2053,7 @@ function assertPassivePanel(f){
   assert.equal(f.panelMessages.some(message=>message.type==='AUTO_ARM'||['PREPARE','COMMIT','UPDATE'].includes(message.event)),false);
 }
 for(const side of ['YES','NO'])test(`M3 qualifying ${side} click proceeds while a passive READ is pending`,async()=>{
-  const fixture=candidateFixture(side),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');
   const gate=deferred();options.readGate=gate;f.render();await f.flush();
   const before=f.panelMessages.length;options.readGate=null;
@@ -2066,7 +2070,7 @@ for(const side of ['YES','NO'])test(`M3 qualifying ${side} click proceeds while 
 });
 
 test('M3 passive READ coalesces and public polling continues without preparing or submitting',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');const gate=deferred();options.readGate=gate;
   const initial=f.snapshotReads.length;
   for(let i=0;i<3;i++){
@@ -2091,7 +2095,7 @@ for(const kind of ['missing','stale','unknown'])test(`M3 pending READ cannot byp
   gate.resolve();await f.flush();
 });
 test('M3 explicit BUY requires its own fresh private verification after superseding a passive READ',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');const gate=deferred();options.readGate=gate;f.render();await f.flush();
   options.readGate=null;options.privateSnapshot={...options.privateSnapshot,position:{state:'unknown'},orders:{state:'unknown'}};
   await f.click('yesSelectBUY');gate.resolve();await f.flush();
@@ -2101,7 +2105,7 @@ test('M3 explicit BUY requires its own fresh private verification after supersed
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
 });
 for(const phase of ['PREPARING','SUBMITTING'])test(`M3 late passive READ cannot overwrite or unlock ${phase}`,async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');const read=deferred(),mutation=deferred();
   options.readGate=read;options.readReply={snapshot:{...options.privateSnapshot,position:{state:'unknown'},orders:{state:'unknown'}},status:{kind:'OFF'},order:{kind:'IDLE'}};
   f.render();await f.flush();options.readGate=null;options.readReply=null;options[phase==='PREPARING'?'prepareGate':'commitGate']=mutation;
@@ -2115,7 +2119,7 @@ for(const phase of ['PREPARING','SUBMITTING'])test(`M3 late passive READ cannot 
   mutation.resolve();await selected;assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED.*order pending/);
 });
 for(const failure of ['timeout','missing snapshot','stale snapshot','wrong binding','UNKNOWN status','UNKNOWN order'])test(`M3 explicit verification ${failure} cannot reuse the cached private snapshot`,async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture),options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot};
   const f=await harness(options);await f.click('checkTicket');const passive=deferred();options.readGate=passive;f.render();await f.flush();
   assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   const fresh=deferred();options.readGate=failure==='timeout'?fresh:null;
@@ -2134,7 +2138,7 @@ for(const failure of ['timeout','missing snapshot','stale snapshot','wrong bindi
   if(['timeout','missing snapshot','UNKNOWN status','UNKNOWN order'].includes(failure))assert.match(f.elements.get('manualOrderStatus').textContent,/UNKNOWN/);
 });
 for(const stop of ['workflow Stop','Jev pause','disconnect','source recovery','collector','source URL','round','entry hold','shared entry generation'])test(`M3 ${stop} wins while explicit preparation supersedes a pending READ`,async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');const read=deferred(),prepare=deferred();
   options.readGate=read;f.render();await f.flush();options.readGate=null;options.prepareGate=prepare;
   const selected=f.click('yesSelectBUY');await f.flush();assert.equal(f.panelMessages.filter(m=>m.event==='PREPARE').length,1);
@@ -2158,7 +2162,7 @@ for(const stop of ['workflow Stop','Jev pause','disconnect','source recovery','c
   assert.equal(f.elements.get('yesSelectBUY').disabled,true);
 });
 test('M3 explicit PAUSE owns the lock until its own completion after an older preparation ends',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');const prepare=deferred();options.prepareGate=prepare;
   const selected=f.click('yesSelectBUY');await f.flush();const pause=deferred();options.pauseGate=pause;
   const paused=f.click('pauseLiveSync');prepare.resolve();await selected;await f.flush();
@@ -2189,7 +2193,7 @@ test('M3 UPDATE is exclusive and a superseding PAUSE rejects its late reply',asy
 });
 
 test('M3 separate Submit needs REVIEW_READY and ignores an older READ while committing',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),commit=deferred();
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture),commit=deferred();
   const review=separateBuyReview(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review},commitGate:commit};
   const f=await harness(options);await f.click('submitManualOrder');assert.equal(f.panelMessages.some(m=>m.event==='COMMIT'),false);
@@ -2217,7 +2221,7 @@ test('M3 cancellation and its late cleanup cannot release a newer explicit PAUSE
   pause.resolve();await pausing;assert.match(f.elements.get('manualOrderStatus').textContent,/PAUSED/);
 });
 test('M3 late first PAUSE cannot release or overwrite a second pending PAUSE',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)};
   const f=await harness(options);await f.click('checkTicket');const first=deferred(),second=deferred();
   options.pauseGate=first;const older=f.click('pauseLiveSync');options.pauseGate=second;const newer=f.click('cancelManualReview');
   first.resolve();await older;assert.equal(f.elements.get('yesSelectBUY').disabled,true);
@@ -2226,7 +2230,7 @@ test('M3 late first PAUSE cannot release or overwrite a second pending PAUSE',as
   assert.equal(f.panelMessages.filter(m=>m.event==='COMMIT').length,1);assert.match(f.elements.get('manualOrderStatus').textContent,/SUBMITTED/);
 });
 test('M3 late separate Submit completion cannot release the superseding PAUSE lock',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),commit=deferred();
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture),commit=deferred();
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitGate:commit,
     privateOrder:{kind:'REVIEW_READY',review:separateBuyReview(fixture,snapshot)}};
   const f=await harness(options);await f.click('checkTicket');const submitting=f.click('submitManualOrder');await f.flush();
@@ -2510,7 +2514,7 @@ test('every Jev settings view warns about refresh gaps on load, edit and save wi
 for(const intervalSeconds of [24,30])test('Manual refresh on a '+intervalSeconds+'s interval distinguishes a valid forecast from an expired score',async()=>{
   const {createHistory}=require('../companion/market-context.cjs');
   const {createProviderSession}=require('../companion/provider-session.cjs');
-  const fixture=candidateFixture('YES'),history=createHistory(),gate=deferred(),requests=[];
+  const fixture=withManualMinimum(candidateFixture('YES'),5),history=createHistory(),gate=deferred(),requests=[];
   let now=fixture.now,current=bindCandidateBook(fixture),spot=fixture.state.spot;
   const session=createProviderSession({now:()=>now,requireLive:true,
     getEligibility:()=>({state:'none',hold:false}),getContext:settings=>history.packet(current,spot,now,settings),
@@ -2677,7 +2681,7 @@ test('Manual default research enables BUY while its account acknowledgement rema
 
 test('Pause and I entered block immediately and reject an older default response',async()=>{
   for(const button of ['holdResearchEntry','reportEntry']){
-    const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+    const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
       entryStatus:{roundKey:fixture.state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()}};
     const f=await harness(options);await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
     const oldRead=deferred(),post=deferred();options.entryGate=oldRead;f.render();await f.flush();await f.flush();
@@ -2691,7 +2695,7 @@ test('Pause and I entered block immediately and reject an older default response
 });
 
 test('unconfirmed entry changes remain blocked and superseded writes cannot reopen a newer Pause',async()=>{
-  const fixture=candidateFixture('YES'),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
+  const fixture=withManualMinimum(candidateFixture('YES'),6),options={...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
     entryStatus:{roundKey:fixture.state.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(fixture.now).toISOString()}};
   const f=await harness(options);await f.click('checkTicket');options.entryPostFailure=true;
   await f.click('holdResearchEntry');f.render();await f.flush();await f.flush();assert.equal(f.elements.get('yesSelectBUY').disabled,true);
@@ -2722,7 +2726,7 @@ test('another popup revokes a pending entry through shared authority metadata',a
 });
 
 test('model WAIT is advisory and entry EV remains separate from action confidence',async()=>{
-  const fixture=candidateFixture('YES');fixture.providerStatus.lastForecast.modelAction='WAIT';
+  const fixture=withManualMinimum(candidateFixture('YES'),6);fixture.providerStatus.lastForecast.modelAction='WAIT';
   fixture.providerStatus.lastForecast.actionConfidence=.73;
   fixture.providerStatus.recommendation={action:'WAIT',strength:8,reasonCodes:['model_wait']};
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
@@ -2949,7 +2953,7 @@ test('source recovery blocks all trade choices until companion freshness is conf
 });
 
 test('source recovery arriving during preparation prevents a late Manual commit',async()=>{
-  const fixture=candidateFixture('YES'),prepareGate=deferred();
+  const fixture=withManualMinimum(candidateFixture('YES'),6),prepareGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),prepareGate});
   await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   const selecting=f.click('yesSelectBUY');await f.flush();
@@ -3086,7 +3090,7 @@ function ownedBookFixture(f,snapshot){return {schema:'app-owned-entry/v1',scope:
     ownOrders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0,items:[]}},priorOwnedRounds:[]};}
 
 async function b3StoredPanel(side){
-  const fixture=qualifyingCandidate(side),canonical=PublicRecords.sanitizeObservation(fixture.state.observation);
+  const fixture=withManualMinimum(qualifyingCandidate(side),6),canonical=PublicRecords.sanitizeObservation(fixture.state.observation);
   const sort=value=>Array.isArray(value)?value.map(sort):value&&typeof value==='object'
     ?Object.fromEntries(Object.keys(value).sort().map(key=>[key,sort(value[key])])):value;
   const stored=sort(canonical);fixture.state.observation=stored;
@@ -3166,7 +3170,7 @@ test('P1 null-context rejects incomplete matching identities without manufacturi
 
 test('P1 null-context actual panel storage refresh stays responsive and recovers only on a complete fresh context',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=qualifyingCandidate(side),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw),prefix=side.toLowerCase();
+    const fixture=withManualMinimum(qualifyingCandidate(side),6),raw=privateFixture(fixture),book=ownedBookFixture(fixture,raw),prefix=side.toLowerCase();
     raw.position={state:'unknown'};raw.orders={state:'unknown'};
     const fullBinding={...raw.binding},fullRound=structuredClone(book.currentRound);
     const options={...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook:book},f=await harness(options);
@@ -3199,7 +3203,7 @@ test('P1 null-context actual panel storage refresh stays responsive and recovers
 });
 test('app entry uses separate own book and keeps a still-valid forecast actionable while its next request is in flight',async()=>{
   for(const side of ['YES','NO']){
-    const fixture=qualifyingCandidate(side),raw=privateFixture(fixture),executionBook=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
+    const fixture=withManualMinimum(qualifyingCandidate(side),6),raw=privateFixture(fixture),executionBook=ownedBookFixture(fixture,raw);raw.position={state:'unknown'};raw.orders={state:'unknown'};
     const options={...fixture,panel:true,proposals:true,privateSnapshot:raw,executionBook,providerStatus:{...fixture.providerStatus,requestInFlight:true,state:'requesting'}};
     const f=await harness(options);await f.click('checkTicket');const prefix=side.toLowerCase();
     assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);assert.match(f.elements.get('positionStatus').textContent,/This app.*External positions remain unknown/);
@@ -3417,18 +3421,29 @@ test('budget enrollment is explicit and missing enrolled history has distinct re
   const broken=await harness({settings:true,executionBook:{scope:'app-owned-entry',state:'blocked',reason:'own_ledger_unavailable'}});
   assert.match(broken.elements.get('ownPoolStatus').textContent,/App order history needs repair/);assert.doesNotMatch(broken.elements.get('ownPoolStatus').textContent,/Set the app working budget/);
 });
-test('selecting another ineligible side revokes a prior review before reading the new proposal',async()=>{
-  const fixture=candidateFixture('YES');fixture.state.liveSyncEnabled=true;
-  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
-  await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
-  await f.click('yesSelectBUY');assert.equal(f.panelMessages.filter(m=>m.type==='privateTicket'&&m.event==='PREPARE').length,1);
-  assert.equal(f.elements.get('yesActionStrength').textContent,'6');assert.equal(f.elements.get('noActionStrength').textContent,'2');
-  await f.click('noSelectBUY');const messages=f.panelMessages.filter(m=>m.type==='privateTicket');
-  assert.equal(messages.at(-2).event,'PAUSE');assert.equal(messages.at(-1).event,'READ');
-  assert.equal(messages.filter(m=>m.event==='PREPARE').length,1);assert.match(f.elements.get('liveSyncStatus').textContent,/PAUSED/);
+test('an ineligible side leaves the Review untouched until explicit cancellation',async()=>{
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture);
+  const review=separateBuyReview(fixture,snapshot);
+  const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review}});
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('yesActionStrength').textContent,'6');
+  assert.equal(f.elements.get('noActionStrength').textContent,'2');
+  assert.equal(f.elements.get('noSelectBUY').disabled,true);
+  assert.equal(f.elements.get('manualReviewCard').hidden,false);
+  const requests=f.panelMessages.length;
+  await f.click('noSelectBUY');
+  assert.equal(f.panelMessages.length,requests);
+  assert.equal(f.elements.get('manualReviewCard').hidden,false);
+  await f.click('cancelManualReview');
+  assert.equal(f.panelMessages.at(-1).event,'PAUSE');
+  assert.equal(f.elements.get('manualReviewCard').hidden,true);
+  await f.click('checkTicket');
+  assert.equal(f.elements.get('yesSelectBUY').disabled,false);
+  assert.equal(f.elements.get('noSelectBUY').disabled,true);
+  assertPassivePanel(f);
 });
 test('a pending Jev Stop cannot prepare another candidate and unavailable gauges do not announce numeric strength',async()=>{
-  const fixture=candidateFixture('YES'),providerStopGate=deferred();fixture.state.liveSyncEnabled=true;
+  const fixture=withManualMinimum(candidateFixture('YES'),6),providerStopGate=deferred();fixture.state.liveSyncEnabled=true;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),providerStopGate});
   await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
   await f.click('yesSelectBUY');const stopping=f.click('toggleJev');await f.flush();await f.click('yesSelectBUY');
@@ -3628,7 +3643,7 @@ test('current candidate clears a raw BUY YES at the no-data ceiling and after a 
 
 test('current candidate limit clears when no entry is eligible and stale or unknown private data cannot prepare',async()=>{
   for(const reason of ['unaffordable','stale','private-unknown']){
-    const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+    const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture);
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot});
     await f.click('checkTicket');
     assert.equal(f.elements.get('proposalLimit').textContent,'45¢');
@@ -3646,7 +3661,7 @@ test('current candidate limit clears when no entry is eligible and stale or unkn
 });
 
 test('manual card choice prepares and submits exactly once, never from render or refresh',async()=>{
-  const fixture=candidateFixture('YES'),commitGate=deferred();
+  const fixture=withManualMinimum(candidateFixture('YES'),6),commitGate=deferred();
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),commitGate});
   const events=()=>f.panelMessages.filter(m=>m.type==='privateTicket');
   f.render();await f.flush();assert.equal(events().some(m=>['PREPARE','COMMIT','ARM'].includes(m.event)),false);
@@ -3667,7 +3682,7 @@ test('manual card choice prepares and submits exactly once, never from render or
 });
 
 test('unknown submission outcomes remain visible and are never replayed by refresh or a second submit click',async()=>{
-  const fixture=candidateFixture('YES');
+  const fixture=withManualMinimum(candidateFixture('YES'),6);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),
     commitOutcome:{kind:'UNKNOWN',reason:'submission_outcome_unconfirmed'}});
   await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,false);
@@ -3700,7 +3715,7 @@ for(const side of ['YES','NO']){
     ['another pending order',{status:{kind:'PAUSED',reason:'native_order_pending'}},/ticket check.*order.*pending/i],
     ['unconfirmed pause',{status:{kind:'UNKNOWN',reason:'private_read_unavailable'}},/ticket check.*pause.*unconfirmed/i]
   ])test(`Manual Buy ${side} explains ${failure} after a fresh passive read`,async()=>{
-    const fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture);
     const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot};
     const f=await harness(options);await f.click('checkTicket');
     const prefix=side.toLowerCase(),card=()=>f.elements.get(prefix+'FillState').textContent;
@@ -3723,7 +3738,7 @@ for(const side of ['YES','NO']){
     ['ticket_target_pending',/Robinhood still displays \$TBD\. Waiting for a verified ticket/],
     ['ticket_contract_identity',/could not match the Robinhood ticket to this market/i]
   ])test(`Manual Buy ${side} explains ${reason} in the ticket check and after preparation`,async()=>{
-    const fixture=candidateFixture(side),snapshot={...privateFixture(fixture),ticket:{verified:false,reason}};
+    const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot={...privateFixture(fixture),ticket:{verified:false,reason}};
     const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
       privateReplies:{PREPARE:{snapshot,status:{kind:'PAUSED'},order:{kind:'PAUSED',reason}}}};
     const f=await harness(options);await f.click('checkTicket');
@@ -3875,7 +3890,7 @@ test('pausing Jev preserves observations but close requires a fresh valid Manual
 
 test('recent timestamps alone cannot enable a manual entry without paired live source evidence',async()=>{
   for(const missing of ['pair','event-source','spot-source']) {
-    const fixture=candidateFixture('YES');
+    const fixture=withManualMinimum(candidateFixture('YES'),6);
     if(missing==='pair')delete fixture.state.observation.acquisition;
     if(missing==='event-source')fixture.state.observation.sourceHealth={...freshSource(fixture.state.observation.observedAt),sourceStatus:'unknown',lastSourceUpdateAt:null};
     if(missing==='spot-source')fixture.state.spot={...fixture.state.spot,lastSourceUpdateAt:new Date(fixture.now-5000).toISOString()};
@@ -3884,7 +3899,7 @@ test('recent timestamps alone cannot enable a manual entry without paired live s
     assert.equal(f.elements.get('yesSelectBUY').disabled,true,missing);
     await f.click('yesSelectBUY');
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false,missing);
-    assert.match(f.elements.get('manualOrderStatus').textContent,/live inputs unavailable/);
+    assert.match(f.elements.get('yesFillState').textContent,/live inputs unavailable/i,missing);
   }
 });
 
@@ -4127,7 +4142,7 @@ test('Manual Resume with an earlier execution hold rechecks eligibility through 
 });
 
 test('a reservation read from another view cannot replace or report this view\'s submission',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitOutcome:{kind:'FILLED',reason:'own_fill'}};
   const f=await harness(options);await f.click('checkTicket');await f.click('yesSelectBUY');await f.flush();
   const orderStatus=()=>f.elements.get('manualOrderStatus').textContent;
@@ -4146,7 +4161,7 @@ test('a reservation read from another view cannot replace or report this view\'s
 });
 
 test('only actual uncertain submission reports an execution incident; unreadable initial position does not',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture);
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,commitOutcome:{kind:'UNKNOWN',reason:'submission_response_lost'}});
   await f.click('checkTicket');assert.equal(f.providerRequests.filter(r=>r.url.endsWith('/safety/issue')).length,0);
   await f.click('yesSelectBUY');await f.click('submitManualOrder');await f.flush();
@@ -5142,7 +5157,7 @@ test('entry cards expose the gated EV score and close cards identify an independ
 
 
 test('VR2 entry cards show independent current-ask EV and leave historical accuracy unrated',async()=>{
-  const fixture=candidateFixture('YES');Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.8});
+  const fixture=withManualMinimum(candidateFixture('YES'),5);Object.assign(fixture.providerStatus.lastForecast,{strength:1,modelAction:'WAIT',probabilityYes:.8});
   Object.assign(fixture.state.observation.pairs[0],{bid:59,ask:60});Object.assign(fixture.state.observation.pairs[1],{bid:29,ask:30});
   bindCandidateBook(fixture);
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});await f.click('checkTicket');
@@ -5886,7 +5901,7 @@ test('working budget retains the stored cap and commitments after an invalid sav
 for(const side of ['YES','NO']){
   const prefix=side.toLowerCase();
   test('Manual Review blocks a new Buy on either side until resolved '+side,async()=>{
-    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+    const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review}});
     await f.click('checkTicket');
     for(const id of ['yesSelectBUY','noSelectBUY']){
@@ -5937,7 +5952,7 @@ for(const side of ['YES','NO']){
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);
   });
   test('Manual Review vetoes a changed quote while preparing '+side,async()=>{
-    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),prepareGate=deferred();
+    const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture),prepareGate=deferred();
     const f=await harness({...fixture,panel:true,proposals:true,diagnostics:true,privateSnapshot:snapshot,prepareGate});
     await f.click('checkTicket');assert.equal(f.elements.get(prefix+'SelectBUY').disabled,false);
     const selected=f.click(prefix+'SelectBUY');await f.flush();
@@ -5950,7 +5965,7 @@ for(const side of ['YES','NO']){
   });
   for(const reason of ['review_fields_unverified','proposal_changed','reviewed_edge_not_positive','proposal_expired']){
     test('Manual Review retains safe failure '+side+' '+reason,async()=>{
-      const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+      const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
       if(reason==='proposal_changed')review.proposalId='PRIVATE_CANARY';
       if(reason==='reviewed_edge_not_positive')review.feesCents=90;
       const order=['review_fields_unverified','proposal_expired'].includes(reason)?{kind:'PAUSED',reason}:{kind:'REVIEW_READY',review};
@@ -5976,7 +5991,7 @@ for(const side of ['YES','NO']){
     });
   }
   test('Manual Review waits for broker receipt without another action '+side,async()=>{
-    const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+    const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
     review.id='fixture-review';
     const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,diagnostics:true,
       commitOutcome:{kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',observeUntil:fixture.now+1000,review}};
@@ -6011,7 +6026,7 @@ for(const side of ['YES','NO']){
   });
   for(const outcome of ['PENDING','FILLED','missing deadline','Stop']){
     test('Manual Review receipt watch '+side+' '+outcome,async()=>{
-      const fixture=candidateFixture(side),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
+      const fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot,side);
       review.id='fixture-review';
       const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,
         commitOutcome:{kind:'AWAITING_RECEIPT',reason:'awaiting_receipt',scope:'app-owned-entry',observeUntil:fixture.now+1000,review}};
@@ -6055,7 +6070,7 @@ function separateBuyReview(fixture, snapshot, side='YES') {
 for (const fault of ['valid YES','valid NO','no proposal ID','different proposal','stale snapshot','wrong binding','changed limit',
   'changed fee','cost consumed by fees','changed quantity','changed side','changed forecast limits','different run','stopped','unknown submit','review expires','read unavailable']) {
   test('DEC10 secondary Manual Buy reacquires the current review: '+fault, async()=>{
-    const side=fault==='valid NO'?'NO':'YES',fixture=candidateFixture(side),snapshot=privateFixture(fixture);
+    const side=fault==='valid NO'?'NO':'YES',fixture=withManualMinimum(candidateFixture(side),side==='YES'?6:8),snapshot=privateFixture(fixture);
     snapshot.binding.side=side;
     const review=separateBuyReview(fixture,snapshot,side), options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review}};
     // Make the native review's lifetime the tightest bound on this synthetic opportunity.
@@ -6098,7 +6113,7 @@ for (const fault of ['valid YES','valid NO','no proposal ID','different proposal
 }
 
 test('DEC10 secondary Manual Buy keeps an uncertain dispatch blocked through fresh-looking later reads',async()=>{
-  const fixture=candidateFixture('YES'),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot);
+  const fixture=withManualMinimum(candidateFixture('YES'),6),snapshot=privateFixture(fixture),review=separateBuyReview(fixture,snapshot);
   const options={...fixture,panel:true,proposals:true,privateSnapshot:snapshot,privateOrder:{kind:'REVIEW_READY',review},
     commitOutcome:{kind:'UNKNOWN',reason:'request_outcome_unconfirmed'}};
   const f=await harness(options);await f.click('checkTicket');await f.click('submitManualOrder');

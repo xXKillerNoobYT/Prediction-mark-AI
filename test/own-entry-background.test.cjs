@@ -1540,7 +1540,11 @@ test('Manual rollover reads the same open ledger before enabling entry with an e
         assert.equal((await deferredArm).state,'disarmed');
       }
       f.offer('NO');
-      assert.equal(typeof await f.prepare({side:'NO'}),'string');
+      await f.capture();
+      assert.equal(f.state.jevRunning,true,scenario);
+      assert.equal(f.state.safetyState,'healthy',scenario);
+      assert.equal(f.events.some(event=>event.event==='COMMIT'),false,scenario);
+      assert.equal(typeof await f.prepare({side:'NO',expectedScore:5}),'string');
     }else if(scenario==='foreign native review'){
       assert.equal(result.state,'running',scenario);
       assert.equal(result.purpose,'ratings_only');
@@ -4542,7 +4546,9 @@ for (const [firstSide, nextSide, firstReceipt] of [
   assert.equal(f.clicks(), 2);
   assert.equal(journal().ledger.attempts.length, 2);
   assert.equal(f.events.filter(x => x.event === 'COMMIT').length, 2);
-  assert.deepEqual(f.publicRequests.filter(x => x.url.endsWith('/provider/control')).map(x => JSON.parse(x.body).action), ['start']);
+  const controls=f.publicRequests.filter(x=>x.url.endsWith('/provider/control')).map(x=>JSON.parse(x.body));
+  assert.deepEqual(controls.map(x=>x.action),['start','pause_entry_analysis','pause_entry_analysis']);
+  assert.deepEqual(controls.slice(1).map(x=>x.market.roundKey),[firstMarket.roundKey,successor.roundKey]);
 });
 
 for(const mode of ['manual','auto'])test('explicit '+mode+' Start audits the verified current entry before an old incident history row is available',async()=>{
@@ -5262,7 +5268,7 @@ async function manualPanel(f,page='sidepanel'){
   const html=fs.readFileSync(require.resolve('../extension/'+page+'.html'),'utf8');
   const nodes=new Map([...html.matchAll(/id="([^"]+)"/g)].map(([,id])=>[id,{
     value:'',textContent:'',style:{},setAttribute(){},removeAttribute(){},
-    addEventListener(event,fn){this[event]=fn;}
+    addEventListener(event,fn){this[event]=(input={type:event,isTrusted:true,currentTarget:this})=>fn(input);}
   }]));
   const get=id=>nodes.get(id),messages=[];
   let changed,tick;
@@ -5591,6 +5597,9 @@ for(const [first,lostReply] of [['YES',false],['NO',false],['YES',true],['NO',tr
         'Ask 60¢ exceeds the '+maximum+'¢ maximum for a positive edge after fees. 1/10 entry EV'));
       assert.equal(f.clicks(),index);
       const before=panel.messages.length;
+      await button.click({type:'click',isTrusted:false});
+      assert.equal(panel.messages.length,before);
+      assert.equal(f.clicks(),index);
       await Promise.all([button.click(),button.click()]);
       const steps=panel.messages.slice(before).filter(x=>x.message.event);
       assert.deepEqual(steps.map(x=>x.message.event),['PAUSE','READ','PREPARE','COMMIT']);
@@ -5614,7 +5623,12 @@ for(const [first,lostReply] of [['YES',false],['NO',false],['YES',true],['NO',tr
       prior.push(structuredClone(attempt));
       f.offer(other.toUpperCase(),6);
       await panel.refresh();
-      assert.equal(panel.get(other+'ActionStrength').textContent,'10');
+      if(lostReply)assert.equal(panel.get(other+'ActionStrength').textContent,'10');
+      else{
+        assert.equal(f.provider.state,'entry_analysis_paused');
+        assert.equal(f.provider.entryAnalysisPause.roundKey,roundKey);
+        assert.equal(f.provider.lastForecast,null);
+      }
       for(const prefix of ['yes','no'])assert.equal(panel.get(prefix+'SelectBUY').disabled,true);
       await f.call(commit.message);
       assert.equal(f.clicks(),index+1);
