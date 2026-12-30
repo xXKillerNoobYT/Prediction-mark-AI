@@ -1,4 +1,5 @@
 const test=require('node:test');const assert=require('node:assert/strict');const vm=require('node:vm');const fs=require('node:fs');
+const PublicRecords=require('../extension/public-records.js');
 
 test('visible-panel bridge reads only owned allowed tabs at selected cadence without relying on document title',async()=>{
   let now=100000;let listener;const requests=[];const behavior=[];
@@ -11,7 +12,7 @@ test('visible-panel bridge reads only owned allowed tabs at selected cadence wit
     runtime:{id:'owned',getURL:path=>'chrome-extension://owned/'+path,onMessage:{addListener(fn){listener=fn;}}},
     sidePanel:{async setPanelBehavior(value){behavior.push(value);}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
-    chrome,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,fetch:async()=>new Response('{}'),crypto:require('node:crypto').webcrypto,TextEncoder,
+    chrome,PublicRecords,Date:ClockDate,AbortSignal,setTimeout,clearTimeout,fetch:async()=>new Response('{}'),crypto:require('node:crypto').webcrypto,TextEncoder,
   });
   const invoke=(sender)=>new Promise(resolve=>{if(!listener({type:'panelTick'},sender,resolve))resolve({status:'rejected'});});
   const sender={id:'owned',url:'chrome-extension://owned/sidepanel.html'};
@@ -31,7 +32,7 @@ test('nonreplying owned-tab messages reach a deadline and release the bridge for
       async sendMessage(id){requests.push(id);return new Promise(()=>{});}},
     runtime:{id:'owned',getURL:p=>'chrome-extension://owned/'+p,onMessage:{addListener(fn){listener=fn;}}}};
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[now]));}static now(){return now;}}
-  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,Date:ClockDate,AbortSignal,
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{chrome,PublicRecords,Date:ClockDate,AbortSignal,
     setTimeout(callback){const id=++timerId;timers.set(id,callback);return id;},clearTimeout(id){timers.delete(id);},
     fetch:async()=>new Response('{}')});
   const invoke=()=>new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));
