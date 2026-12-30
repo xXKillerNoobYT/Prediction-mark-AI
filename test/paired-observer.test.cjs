@@ -5,6 +5,9 @@ const vm=require('node:vm');
 const Acquisition=require('../extension/acquisition.js');
 const Market=require('../extension/market.js');
 const PublicRecords=require('../extension/public-records.js');
+const AutoPolicy=require('../extension/auto-policy.js');
+const Proposals=require('../extension/proposals.js');
+const OrderSizing=require('../extension/order-sizing.js');
 const now=Date.parse('2026-11-14T23:34:00Z');
 const iso=offset=>new Date(now+offset).toISOString();
 const request={generation:'session-a',cycleId:1,at:iso(0)};
@@ -39,7 +42,7 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,sanitizeObservation=value=>value,blockedLogs=false,deadlineTimer=setTimeout,savedInterval,negotiated=false}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,workflow,provider,windows,startup,onFetch,sanitizeObservation=value=>value,blockedLogs=false,deadlineTimer=setTimeout,savedInterval,negotiated=false}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[],intervalSeconds:savedInterval};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
@@ -69,10 +72,12 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automati
     chrome,Date:ClockDate,WebSocket:Socket,Acquisition,AbortSignal,setTimeout:deadlineTimer,clearTimeout,TextEncoder,
     ...(startup?{CompanionStartup:startup(chrome,()=>time)}:{}),
     ...(automatic?{AutoSession:{create:()=>automatic}}:{}),
+    ...(workflow?{WorkflowSession:{create:()=>workflow},AutoPolicy,Proposals,OrderSizing}:{}),
     crypto:require('node:crypto').webcrypto,
     PublicRecords:{...PublicRecords,sanitizeObservation,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
       onFetch?.(url,options);
+      if(provider&&url==='http://127.0.0.1:8765/provider/status')return Response.json(provider);
       if(url==='http://127.0.0.1:8765/entry'){
         assert.equal(options.method,undefined);
         return new Response(JSON.stringify({roundKey:state.observation?.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(time).toISOString()}));
@@ -798,21 +803,48 @@ test('role reattachment invalidates prepared reviews and ignores late PREPARE re
 });
 
 test('role reattachment preserves an unresolved submission and prevents replay',async()=>{
-  let release;
-  const f=worker({reply:(id,message)=>{
-    if(message.event==='PREPARE')return {snapshot:{binding:{roundKey:'test-round',documentId:'prior-document'},orders:{state:'known',items:[]}},
-      status:{kind:'PAUSED'},order:{kind:'REVIEW_READY',review:{id:'old-review',action:'BUY',side:'YES',quantity:1,limitCents:40}}};
+  const run={state:'running',mode:'manual',limits:{minRating:6},stopPending:false,recoveryPending:false};
+  const workflow={status:()=>run,publicStatus:()=>run,async refresh(){return run;},check(){},reserve(){},async observePrivate(){}};
+  const provider={running:true,safety:{state:'healthy',ready:true}};
+  let release,proposal,review,binding;
+  const f=worker({workflow,provider,sanitizeObservation:PublicRecords.sanitizeObservation,reply:(id,message)=>{
+    if(message.type==='capturePair')return id===1?chartFixture(message):freshSpot(message);
+    if(message.event==='PREPARE')return {snapshot:{binding,observedAt:iso(0),orders:{state:'known',items:[]}},
+      status:{kind:'PAUSED'},order:{kind:'REVIEW_READY',review}};
     if(message.event==='COMMIT')return new Promise(resolve=>{release=()=>resolve({order:{kind:'SUBMITTED'},status:{kind:'PAUSED'}});});
     return {status:{kind:'PAUSED'},order:{kind:'PAUSED'}};
   }});
-  f.state.observation=f.observation;
-  const authority=(await f.research({type:'RESEARCH_ENTRY_STATUS',roundKey:f.observation.roundKey})).authority;
-  await f.private({event:'PREPARE',commandId:10,proposal:{action:'BUY',roundKey:f.observation.roundKey,entryAuthority:authority}});
+  f.tick(1,'session-a',{jevRunning:true,safety:provider.safety});await f.flush();
+  const {observation,spot,collectorCommandId,eventTabId}=f.state;
+  assert.equal(observation.acquisition.status,'paired');
+  assert.equal(f.state.collectorReadyCommandId,collectorCommandId);
+  const {roundKey,sourceUrl}=observation,contractFingerprint=PublicRecords.contractFingerprint(observation);
+  provider.lastForecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',
+    probabilityYes:.5,strength:6,roundKey,contractFingerprint,inputObservation:observation,
+    inputAsOf:iso(0),expiresAt:iso(4000),inputFingerprint:PublicRecords.marketFingerprint(observation,spot)};
+  const model=AutoPolicy.buildScenarios({forecast:provider.lastForecast,observation,spot,running:true,
+    position:{state:'none'},entryMode:'manual',executionBook:{scope:'app-owned-entry'}},now);
+  const candidate=model.sides.YES.find(p=>p.action==='BUY');
+  assert.equal(candidate.publicInputsReady,true);
+  assert.equal(candidate.strength,run.limits.minRating);
+  const authority=(await f.research({type:'RESEARCH_ENTRY_STATUS',roundKey})).authority;
+  binding={roundKey,sourceUrl,contractFingerprint,documentId:'event-doc',tabId:eventTabId,collectorCommandId};
+  proposal={...candidate,...binding,validFrom:now,validUntil:now+4000,entryAuthority:authority};
+  review={id:'old-review',action:'BUY',side:proposal.side,quantity:proposal.quantity,limitCents:proposal.limits.recommendedCents,
+    verified:true,feesCents:2,proposalId:proposal.id,binding};
+  const prepared=await f.private({event:'PREPARE',commandId:10,proposal});
+  assert.equal(prepared.order?.kind,'REVIEW_READY',JSON.stringify(prepared.order));
+
   const submission=f.private({event:'COMMIT',commandId:11,reviewId:'old-review'});await f.flush();
-  f.tabMap.delete(1);f.tabMap.set(11,{url:'https://robinhood.com/events/current'});f.tick();await f.flush();release();await f.flush();
+  assert.deepEqual(f.requests.filter(value=>value.message.event==='COMMIT').map(value=>value.id),[eventTabId]);
+  assert.equal(typeof release,'function','the original native reply must be pending');
+  f.tabMap.delete(eventTabId);f.tabMap.set(11,{url:'https://robinhood.com/events/current'});f.tick(2);await f.flush();
+  assert.equal(f.state.eventTabId,11);
+  release();await f.flush();
   assert.equal((await submission).order.kind,'UNKNOWN');
   const replay=await f.private({event:'COMMIT',commandId:12,reviewId:'old-review'});
-  assert.equal(replay.order.kind,'UNKNOWN');assert.equal(f.requests.filter(value=>value.message.event==='COMMIT').length,1);
+  assert.equal(replay.order.kind,'UNKNOWN');
+  assert.deepEqual(f.requests.filter(value=>value.message.event==='COMMIT').map(value=>value.id),[eventTabId]);
 });
 
 test('companion tick captures both inactive tabs concurrently and publishes without waiting for logs',async()=>{

@@ -124,6 +124,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   const context=vm.createContext({chrome,Market:M,Date:Clock,crypto:require('node:crypto').webcrypto,console,AbortController,AbortSignal,setTimeout,clearTimeout,
     ...(feed?{WebSocket:PublicSocket,Acquisition:require('../extension/acquisition.js'),PublicSettlementProof:require('../extension/public-settlement-proof.js')}:{}),
     OwnOrders,OwnOrderReceipt,OwnExecution:executionModule,PredictHistory,OrderSizing:S,PublicRecords:P,Proposals,AutoSession,
+    AutoPolicy:require('../extension/auto-policy.js'),
     WorkflowSession:realWorkflow?{create:options=>require('../extension/workflow-session.js').create({...options,delay:workflowDelay})}:WorkflowSession,TextEncoder,
     fetch:async(url,options={})=>{
       publicRequests.push({url,body:options.body});if(url.endsWith('/records'))return new Response('{}');
@@ -157,6 +158,11 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
           const control=JSON.parse(options.body);
           if(control.action==='continue_manual_ratings'&&continueManual)return new Response(JSON.stringify(await continueManual(control,provider)));
           if(control.action==='promote_ratings_entry'&&promoteRatings)return new Response(JSON.stringify(await promoteRatings(control,provider)));
+          if(control.action==='pause_entry_analysis')Object.assign(provider,{state:'entry_analysis_paused',entryAnalysisPause:control.market,lastForecast:null});
+          if(control.action==='resume_entry_analysis'){
+            delete provider.entryAnalysisPause;
+            Object.assign(provider,{state:'waiting_for_current_data',lastForecast:null});
+          }
           if(control.action==='stop')Object.assign(provider,{purpose:undefined,running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false});
           if(control.action==='start'&&control.purpose==='ratings_only')Object.assign(provider,{running:true,purpose:control.purpose});
           if(control.action==='start'&&control.purpose===undefined){
@@ -173,17 +179,17 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   }
   vm.runInContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),context);
   const call=(message,sender={id:'fixture',url:'chrome-extension://fixture/sidepanel.html'})=>new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('synthetic handler timeout')),message.type==='WORKFLOW_START'?7000:3000);const used=listener(message,sender,value=>{clearTimeout(timer);resolve(value);});if(used===false){clearTimeout(timer);reject(Error('synthetic unsupported handler'));}});
-  async function ready(runMode='manual'){
+  async function ready(runMode='manual',activeLimits=limits){
     const enrolled=await call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});assert.equal(enrolled.state,'ready');
-    const started=await call({type:'WORKFLOW_START',mode:runMode,cycleLimit:5,limits});assert.equal(started.state,'running');
+    const started=await call({type:'WORKFLOW_START',mode:runMode,cycleLimit:5,limits:activeLimits});assert.equal(started.state,'running');
   }
-  async function prepare({expectReady=true,side='YES',expectedScore}={}){const response=await call({type:'privateTicket',event:'READ'});assert.equal(response.snapshot.position.state,'unknown');assert.equal(response.snapshot.orders.state,'unknown');
+  async function prepare({expectReady=true,side='YES',expectedScore,override}={}){const response=await call({type:'privateTicket',event:'READ'});assert.equal(response.snapshot.position.state,'unknown');assert.equal(response.snapshot.orders.state,'unknown');
     const model=Proposals.build({forecast,observation,spot,running:true,jevRunning:true,privateContext:response.snapshot,executionBook:response.executionBook,
       collectorCommandId:1,tabId:1,orderSizing:state.orderSizing,entry:{state:'none',hold:false},entryMode:'manual',threshold:7,runningCostEstimate:provider.runningCostEstimate,settlementFeeCents:0},now);
     const proposal=model.sides[side].find(p=>p.action==='BUY');assert.equal(proposal.eligible,true,JSON.stringify(proposal.reasons));
     if(expectedScore!==undefined)assert.equal(proposal.strength,expectedScore);
     const authority=await call({type:'RESEARCH_ENTRY_STATUS',roundKey:observation.roundKey});
-    const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,entryAuthority:authority.authority}});if(!expectReady)return result;
+    const result=await call({type:'privateTicket',event:'PREPARE',proposal:{...proposal,...override,entryAuthority:authority.authority}});if(!expectReady)return result;
     assert.equal(result.order.kind,'REVIEW_READY',JSON.stringify(result));return result.order.review.id;}
   function moveTo(next,documentId=binding.documentId,keepPreviousTicket=false){
     const rollover=observation.roundKey!==next.state.observation.roundKey;
@@ -192,13 +198,17 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
     if(!keepPreviousTicket)binding={...binding,documentId,roundKey:observation.roundKey,sourceUrl,contractFingerprint:P.contractFingerprint(observation)};
     Object.assign(state,{observation,spot,observationBinding:structuredClone(next.state.observationBinding)});
     Object.assign(forecast,structuredClone(next.provider.lastForecast));provider.lastForecast=forecast;
+    if(rollover&&provider.entryAnalysisPause){
+      delete provider.entryAnalysisPause;
+      provider.state='running';
+    }
     provider.runningCostEstimate=structuredClone(next.provider.runningCostEstimate);if(rollover)provider.analysisSession.elapsedWindows++;
   }
   // Supply an affordable quote on the requested side. With an empty account
   // sample the 50% ceiling makes the old 60-cent NO ask ineligible.
-  function offer(side,ask=40,probabilityYes=side==='YES'?.85:.1){
+  function offer(side,ask=40,probabilityYes=side==='YES'?.85:.1,otherAsk=100-ask){
     for(const pair of observation.pairs){
-      pair.ask=pair.side===side?ask:100-ask;
+      pair.ask=pair.side===side?ask:otherAsk;
       pair.bid=pair.ask-1;
     }
     state.observation=structuredClone(observation);
@@ -219,6 +229,104 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   return {offer,witnessBook,broker,state,provider,events,writes,publicRequests,settlementRows,call,ready,prepare,controller,capture,reconnect,moveTo,clicks:()=>clicks,context,advance:delta=>{now+=delta;},changes:value=>changeListener(value,'local'),readReceipt:value=>{readReceipt=value;}};
 
 }
+
+async function autoBuyCommand(f,side){
+  const context=await vm.runInContext('automaticContext()',f.context);
+  const p=context.proposals.find(p=>p.action==='BUY'&&p.side===side);
+  assert.equal(!!p,true);
+  return {type:'AUTO_BUY',runId:context.privateReply.executionBook.activeRun.runId,side,proposalId:p.id,
+    documentId:context.privateReply.snapshot.binding.documentId,bidCents:p.bidCents,askCents:p.askCents,
+    quantity:p.quantity,limitCents:p.limits.recommendedCents,expiresAt:Date.parse(f.state.observation.observedAt)+2000};
+}
+
+for(const side of ['YES','NO'])test('Shared Buy armed worker routes '+side+' through one Review and pending receipt',async()=>{
+  const f=fixture({feed:true,realWorkflow:true,nativeStatus:'PENDING'});
+  f.provider.estimateValidity={forecastCurrent:true};
+  f.offer(side);await f.capture();await f.ready('auto');
+  const command=await autoBuyCommand(f,side);
+  const status=await f.call(command);
+  assert.equal(status.lastSubmissionStage,'pending_receipt');
+  assert.equal(f.clicks(),1);
+  assert.deepEqual(f.events.filter(e=>['PREPARE','COMMIT'].includes(e.event)).map(e=>e.event),['PREPARE','COMMIT']);
+  const [attempt]=f.state.appOwnedEntryJournal.ledger.attempts;
+  assert.equal(attempt.side,side);
+  assert.equal(attempt.state,'PENDING');
+  await f.call(command);
+  await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(f.clicks(),1);
+});
+
+for(const first of ['click','tick'])test(`Shared Buy ${first} owns a delayed native reply across both views`,async()=>{
+  let release,observed;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const clicked=new Promise(resolve=>{observed=resolve;});
+  const f=fixture({feed:true,realWorkflow:true,nativeStatus:'PENDING',afterMockNativeClick:()=>{observed();return gate;}});
+  f.provider.estimateValidity={forecastCurrent:true};
+  f.offer('YES',30,.5,35);await f.capture();await f.ready('auto');
+  const command=await autoBuyCommand(f,'NO');
+  const other=await autoBuyCommand(f,'YES');
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  const active=first==='click'?f.call(command):tick();
+  const competitor=first==='click'?tick():f.call(command);
+  try{
+    await Promise.race([clicked,active.then(()=>assert.fail('expected one native click'))]);
+    const popup={id:'fixture',url:'chrome-extension://fixture/popup.html'};
+    await f.call(first==='click'?other:command,popup);
+    assert.equal(f.clicks(),1);
+    assert.deepEqual(f.events.filter(e=>['PREPARE','COMMIT'].includes(e.event)).map(e=>e.event),['PREPARE','COMMIT']);
+  }finally{release();await Promise.all([active,competitor]);}
+  const [attempt]=f.state.appOwnedEntryJournal.ledger.attempts;
+  assert.deepEqual([attempt.side,attempt.state],[first==='click'?'NO':'YES','PENDING']);
+  await tick();
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,1);
+});
+
+test('Shared Buy drops a stale or mismatched click without falling back to the eligible side',async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  f.provider.estimateValidity={forecastCurrent:true};
+  f.offer('YES');await f.capture();await f.ready('auto');
+  const command=await autoBuyCommand(f,'YES');
+  for(const change of [{side:'NO'},{runId:'old-run'},{proposalId:'old-proposal'},{documentId:'old-document'},
+    {askCents:command.askCents-1},{expiresAt:Date.parse(f.state.observation.observedAt)}]){
+    await f.call({...command,...change});
+    assert.equal(f.clicks(),0,JSON.stringify(change));
+    assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false,JSON.stringify(change));
+  }
+  await f.call(command);
+  assert.equal(f.clicks(),1);
+});
+
+for(const blocker of ['trigger','reviewed fees'])test(`Shared Buy applies the armed Auto ${blocker} to a button request`,async()=>{
+  const f=fixture({feed:true,realWorkflow:true,reviewFees:blocker==='reviewed fees'?5:2});
+  f.provider.estimateValidity={forecastCurrent:true};
+  f.offer('YES',36,.5);await f.capture();
+  await f.ready('auto',{...limits,minRating:blocker==='trigger'?7:6});
+  const status=await f.call(await autoBuyCommand(f,'YES'));
+  assert.equal(f.clicks(),0);
+  assert.equal(f.events.filter(e=>e.event==='PREPARE').length,blocker==='trigger'?0:1);
+  assert.equal(f.events.some(e=>e.event==='COMMIT'),false);
+  assert.equal(blocker==='trigger'?status.entryEvaluation.sides.YES.blocker:status.reason,'strength_below_entry_threshold');
+});
+
+for(const interruption of ['Stop','rollover'])test(`Shared Buy drops an in-flight click after ${interruption} during the fresh read`,async()=>{
+  let release,observed,wait=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const reading=new Promise(resolve=>{observed=resolve;});
+  const f=fixture({feed:true,realWorkflow:true,beforeProviderStatus:()=>{
+    if(wait){wait=false;observed();return gate;}
+  }});
+  f.provider.estimateValidity={forecastCurrent:true};
+  await f.capture();await f.ready('auto');
+  const command=await autoBuyCommand(f,'YES');
+  wait=true;const active=f.call(command);
+  try{
+    await Promise.race([reading,active.then(()=>assert.fail('expected a fresh read'))]);
+    if(interruption==='Stop')await f.call({type:'WORKFLOW_STOP'});
+    else f.moveTo(fixture({feed:true,marketAt:Date.parse(f.state.observation.window.end)+1000}),'successor');
+  }finally{release();await active;}
+  assert.equal(f.clicks(),0);
+  assert.equal(f.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+});
 
 for(const mode of ['manual','auto'])for(const signal of ['held','pending','filled'])test(mode+' blocks both initial Buys for observed '+signal+' broker entry until rollover',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
@@ -590,6 +698,84 @@ test('Manual can prepare NO in the next cycle after a confirmed YES fill without
   assert.deepEqual(f.state.appOwnedEntryJournal,previous);
 });
 
+for(const mode of ['manual','auto'])for(const side of ['YES','NO'])for(const cycles of [1,8])
+test('Buy continues while prior settlement history is refreshing / '+mode+' / '+side+' / '+cycles,async()=>{
+  const f=fixture({feed:true,realWorkflow:true});
+  Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+  f.provider.estimateValidity={forecastCurrent:true};
+  const first=side==='YES'?'NO':'YES';
+  f.offer(first,15);
+  await f.capture();
+  await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const started=await f.call({type:'WORKFLOW_START',mode,cycleLimit:10,
+    limits:{...limits,roundLimit:10,minRating:8},requireStopped:true});
+  assert.equal(started.state,'running');
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  const buy=reviewId=>f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  if(mode==='auto')await tick();
+  else assert.equal((await buy(await f.prepare({side:first}))).order.kind,'FILLED');
+  const {roundKey,sourceUrl,window,terms:{condition,threshold}}=f.state.observation;
+  const previous=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts[0]);
+  assert.equal(previous.state,'FILLED');
+  assert.equal(f.clicks(),1);
+  await new Promise(setImmediate);
+  assert.equal(f.provider.state,'entry_analysis_paused');
+  assert.equal(f.provider.lastForecast,null);
+  assert.equal((await f.call({type:'OWN_POOL_STATUS'})).appHistory.pending,1);
+
+  for(let cycle=1;cycle<cycles;cycle++){
+    f.moveTo(fixture({feed:true,marketAt:Date.parse(window.start)+cycle*900000+1000}));
+    f.offer(side,50);
+    await f.capture();
+    if(mode==='auto')await tick();
+    assert.equal(f.clicks(),1);
+    assert.equal((await f.call({type:'OWN_POOL_STATUS'})).appHistory.pending,1);
+  }
+  const at=Date.parse(window.start)+cycles*900000+1000;
+  f.moveTo(fixture({feed:true,marketAt:at}));
+  f.offer(side,15);
+  const requested=Promise.withResolvers(),history=Promise.withResolvers(),fetch=f.context.fetch;
+  let historyRequests=0;
+  f.context.fetch=async(url,options)=>{
+    if(!url.endsWith('/settlement-history'))return fetch(url,options);
+    historyRequests++;
+    requested.resolve();
+    return new Response(JSON.stringify({version:1,rows:await history.promise}));
+  };
+  let completed=false;
+  const action=f.capture().then(async()=>{
+    if(mode==='auto')return tick();
+    const reviewId=await f.prepare({side});
+    assert.equal(f.clicks(),1);
+    return buy(reviewId);
+  }).then(value=>{completed=true;return value;});
+  try{
+    await Promise.race([requested.promise,action]);
+    await new Promise(setImmediate);
+    assert.equal(historyRequests,1);
+    assert.equal(completed,true,'current Buy completes before prior settlement responds');
+    assert.equal(f.clicks(),2);
+    const current=await f.call({type:'WORKFLOW_STATUS'});
+    assert.deepEqual([current.mode,current.deadline,current.remainingCycles], [mode,started.deadline,10-cycles]);
+    assert.equal(current.automatic.state,mode==='auto'?'armed':'disarmed');
+  }finally{
+    const row={roundKey,sourceUrl,window,condition,threshold,winner:first,observedAt:iso(at)};
+    history.resolve([row,row]);
+    await action;
+  }
+  const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+  assert.deepEqual(attempts[0],previous);
+  assert.deepEqual([attempts[1].roundKey,attempts[1].side,attempts[1].runId],
+    [f.state.observation.roundKey,side,previous.runId]);
+  if(mode==='auto')await tick();
+  assert.equal(f.clicks(),2);
+  for(let read=0;read<2;read++){
+    const {appHistory}=await f.call({type:'OWN_POOL_STATUS'});
+    assert.deepEqual([appHistory.wins,appHistory.losses,appHistory.settled],[1,0,1]);
+  }
+  await f.call({type:'WORKFLOW_STOP'});
+});
+
 for(const side of ['YES','NO'])test('Manual binds '+side+' to the replacement event document after a fill',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
   const rate=s=>f.offer(s);
@@ -750,10 +936,12 @@ test('Auto retries same-price BUY after a verified terminal zero-fill with separ
     const started=await f.call({type:'WORKFLOW_STATUS'});
     const tick=()=>vm.runInContext('autoSession.tick()',f.context);
     const attempts=()=>f.state.appOwnedEntryJournal.ledger.attempts;
+    const controls=()=>f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body).action);
     const refresh=offset=>f.moveTo(fixture({feed:true,marketAt:T+offset}));
     await tick();
     const first=attempts()[0];assert.equal(first.state,firstStatus);
     assert.equal(first.brokerOrderId,'own-broker-1');
+    assert.equal(controls().includes('pause_entry_analysis'),firstStatus==='PENDING');
     let terminalAt=0;
     if(firstStatus==='PENDING'){
       refresh(121000);await tick();
@@ -765,6 +953,8 @@ test('Auto retries same-price BUY after a verified terminal zero-fill with separ
         status:'CANCELED',filledQuantity:0,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+terminalAt
       }:null);
       await tick();f.readReceipt(null);
+      assert.equal(controls().filter(action=>action==='resume_entry_analysis').length,1);
+      assert.equal(f.provider.lastForecast,null);
     }
     const terminal=structuredClone(attempts()[0]);
     assert.equal(terminal.state,firstStatus==='PENDING'?'CANCELED':firstStatus);
@@ -1577,6 +1767,42 @@ test('Auto Review diagnostic follows one unresolved YES click with stable or lat
     assert.doesNotMatch(JSON.stringify([f.state.appOwnedEntryJournal,f.publicRequests,status]),/PRIVATE_CANARY/);
     assert.doesNotMatch(JSON.stringify([f.state.appOwnedEntryJournal,f.publicRequests]),/review_still_visible/);
     assert.equal((await f.call({type:'AUTO_DISARM'})).receiptDiagnostic,undefined);
+  }
+});
+
+for(const side of ['YES','NO'])test('Manual and Auto disclose the same scoped '+side+' post-click diagnostic without releasing the reservation',async()=>{
+  for(const [scenario,receiptDiagnostic,expected] of [
+    ['quantity','review_quantity_error','review_quantity_error'],
+    ['review','review_still_visible','review_still_visible'],
+    ['missing reference','receipt_id_unverified','receipt_id_unverified'],
+    ['unrecognized','PRIVATE_CANARY',undefined],
+    ['wrong document','review_quantity_error',undefined],
+    ['expired','review_quantity_error',undefined],
+    ['reply lost','review_quantity_error',undefined]
+  ])for(const mode of ['manual','auto']){
+    const label=mode+' '+scenario;
+    const f=fixture({feed:true,realWorkflow:true,receiptDiagnostic,transportLost:scenario==='reply lost',
+      diagnosticDelay:scenario==='expired'?2000:0,
+      afterMockNativeClick(){if(scenario==='wrong document')f.moveTo(fixture({feed:true}),'another-document');}});
+    f.offer(side,23);
+    Object.assign(f.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    await f.capture();await f.ready(mode);
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const result=mode==='auto'?await tick()
+      :(await f.call({type:'privateTicket',event:'COMMIT',reviewId:await f.prepare({side})})).order;
+    const [attempt]=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(attempt.side,side,label);
+    assert.equal(attempt.state,'UNKNOWN',label);
+    assert.equal(result.receiptDiagnostic,expected,label);
+    assert.equal(mode==='auto'?result.lastReceipt:result.reason,mode==='auto'?'awaiting_receipt':'own_submission_unresolved',label);
+    if(mode==='auto')await tick();
+    const read=await f.call({type:'privateTicket',event:'READ'});
+    assert.equal(read.order?.receiptDiagnostic,undefined,label);
+    assert.equal((await f.call({type:'OWN_POOL_STATUS'})).budget.reservedCents,attempt.reservedCents,label);
+    assert.ok(attempt.reservedCents>0,label);
+    assert.equal(f.clicks(),1,label);
+    assert.equal(JSON.stringify([f.state.appOwnedEntryJournal,f.publicRequests]).includes(receiptDiagnostic),false,label);
   }
 });
 
@@ -2603,7 +2829,7 @@ for(const side of ['YES','NO']){
   });
 }
 for(const side of ['YES','NO']){
-  for(const page of ['sidepanel','popup'])test('EDGE Manual '+page+' positive one cent below warning / '+side,async()=>{
+  for(const page of ['sidepanel','popup'])test('EDGE Manual '+page+' positive one cent below minimum / '+side,async()=>{
     const f=await manualBuyCycle(side,1,'mid-window','manual',{ask:45});
     const started=await f.call({...targetRequest,limits:{...targetRequest.limits,minRating:6}});
     assert.equal(started.state,'running');
@@ -2611,14 +2837,12 @@ for(const side of ['YES','NO']){
     assert.equal(panel.get(key+'ActionStrength').textContent,'5');
     assert.match(panel.get(key+'Candidate').textContent,/Not recommended/);
     const button=panel.get(key+'SelectBUY');
-    assert.equal(button.disabled,false,panel.get(key+'ActionReason').textContent);
+    assert.equal(button.disabled,true,panel.get(key+'ActionReason').textContent);
+    assert.match(panel.get(key+'EntryValue').textContent,/Net edge \+1/);
     assert.equal(f.clicks(),0);
     await button.click();
-    const prepare=panel.messages.find(row=>row.message.event==='PREPARE');
-    assert.equal(prepare.message.proposal.entryTradingNetCents,1);
-    assert.equal(prepare.reply.order.kind,'REVIEW_READY');
-    assert.equal(f.clicks(),1);
-    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.at(-1).side,side);
+    assert.equal(panel.messages.some(row=>row.message.event==='PREPARE'),false);
+    assert.equal(f.clicks(),0);
   });
   for(const [ask,reviewFees,expected] of [[37,2,0],[36,2,1],[36,3,0],[36,1,1],[45,2,0],[46,2,0]])
     test('EDGE armed Auto EV6 / '+side+' ask '+ask+' fee '+reviewFees,async()=>{
@@ -2636,18 +2860,23 @@ for(const side of ['YES','NO']){
     });
 }
 for(const side of ['YES','NO'])for(const reviewFees of [2,3]){
-  test('EV35 verified Manual '+side+' remains eligible with Review fee '+reviewFees,async()=>{
+  test('EV35 verified Manual '+side+' enforces EV10 with Review fee '+reviewFees,async()=>{
     const f=await manualBuyCycle(side,1,'mid-window','manual',{ask:11,reviewFees});
     const started=await f.call({...targetRequest,limits:{...targetRequest.limits,minRating:10}});
     assert.equal(started.state,'running');
     assert.equal(started.automatic.state,'disarmed');
     const reviewId=await f.prepare({side,expectedScore:10});
     const receipt=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
-    assert.equal(receipt.order.kind,'FILLED');
-    const attempt=f.state.appOwnedEntryJournal.ledger.attempts.at(-1);
-    assert.equal(attempt.side,side);
-    assert.equal(attempt.confirmedFeeCents,reviewFees);
-    assert.equal(f.clicks(),1);
+    if(reviewFees===2){
+      assert.equal(receipt.order.kind,'FILLED');
+      const attempt=f.state.appOwnedEntryJournal.ledger.attempts.at(-1);
+      assert.equal(attempt.side,side);
+      assert.equal(attempt.confirmedFeeCents,reviewFees);
+    }else{
+      assert.equal(receipt.order.reason,'strength_below_entry_threshold');
+      assert.equal(receipt.order.noClickConfirmed,true);
+    }
+    assert.equal(f.clicks(),reviewFees===2?1:0);
     await f.call({type:'WORKFLOW_STOP'});
   });
   test('EV35 verified Auto '+side+' enforces EV10 with Review fee '+reviewFees,async()=>{
@@ -2664,6 +2893,145 @@ for(const side of ['YES','NO'])for(const reviewFees of [2,3]){
     await f.call({type:'WORKFLOW_STOP'});
   });
 }
+for(const side of ['YES','NO'])for(const reviewFees of [2,3])test('LIVE EV armed Auto applies saved levels and actual Review fees / '+side+' / '+reviewFees,async()=>{
+  const f=await manualBuyCycle(side,1,'mid-window','auto',{ask:16,reviewFees});
+  const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:10}});
+  assert.equal(started.automatic.state,'armed');
+  const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+  assert.equal((await tick()).entryEvaluation.sides[side].blocker,'strength_below_entry_threshold');
+  await saveLiveAutoLevel(f,9);
+  await saveLiveAutoLevel(f,10,6);
+  assert.equal((await tick()).entryEvaluation.minRating,10);
+  assert.equal(f.clicks(),0);
+  await saveLiveAutoLevel(f,9,10);
+  const evaluated=await tick();
+  assert.equal(evaluated.entryEvaluation.minRating,9);
+  assert.equal(evaluated.entryEvaluation.sides[side].score,9);
+  assert.equal(evaluated.entryEvaluation.selectedSide,side);
+  assert.equal(f.events.filter(e=>e.event==='PREPARE').at(-1)?.executionBook.autoEntry.minRating,9);
+  assert.equal(f.clicks(),reviewFees===2?1:0);
+  if(reviewFees===3)assert.equal(evaluated.reason,'strength_below_entry_threshold');
+  await tick();
+  assert.equal(f.clicks(),reviewFees===2?1:0);
+  const status=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(status.automatic.limits.minRating,9);
+  assert.equal(status.deadline,started.deadline);
+  assert.equal(status.limits.maxSpendCents,started.limits.maxSpendCents);
+  assert.equal(status.automatic.limits.maxLossCents,started.automatic.limits.maxLossCents);
+  await f.call({type:'WORKFLOW_STOP'});
+});
+
+async function saveLiveAutoLevel(f,autoMinRating,minRating=7){
+  const newValue={mode:'auto',limits:{minRating},autoMinRating},oldValue=f.state.workflowPreferences;
+  await f.context.chrome.storage.local.set({workflowPreferences:newValue});
+  f.changes({workflowPreferences:{oldValue,newValue}});
+}
+for(const phase of ['Review','routing','reservation','Stop'])test('LIVE EV Auto raises during '+phase,async()=>{
+  const f=await manualBuyCycle('YES',1,'mid-window','auto',{ask:11,reviewFees:3});
+  const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,minRating:9}});
+  assert.equal(started.automatic.state,'armed');
+  const priorAttempts=f.state.appOwnedEntryJournal.ledger.attempts.length;
+  let changed=false,readingLevel=0;
+  if(phase==='routing'||phase==='reservation'){
+    const storage=f.context.chrome.storage.local,get=storage.get.bind(storage);
+    storage.get=async keys=>{
+      if(!changed&&keys==='workflowPreferences'&&vm.runInContext('autoSession.status().state',f.context)==='submitting'
+        &&++readingLevel===(phase==='routing'?1:2)){
+        changed=true;
+        await saveLiveAutoLevel(f,10);
+      }
+      return get(keys);
+    };
+  }else{
+    const tabs=f.context.chrome.tabs,send=tabs.sendMessage.bind(tabs);
+    tabs.sendMessage=async(tab,message,...args)=>{
+      const result=await send(tab,message,...args);
+      if(message.event==='PREPARE'){
+        changed=true;
+        await saveLiveAutoLevel(f,10);
+        if(phase==='Stop')await f.call({type:'WORKFLOW_STOP'});
+      }
+      return result;
+    };
+  }
+  await vm.runInContext('autoSession.tick()',f.context);
+  assert.equal(changed,true);
+  assert.equal(f.events.filter(e=>e.event==='PREPARE').length,1);
+  assert.equal(f.clicks(),0);
+  const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+  assert.equal(attempts.length,priorAttempts+(phase==='reservation'?1:0));
+  if(phase==='reservation')assert.equal(attempts.at(-1).state,'NO_CLICK');
+  const status=await f.call({type:'WORKFLOW_STATUS'});
+  assert.equal(status.automatic.state,phase==='Stop'?'disarmed':'armed');
+  if(phase==='routing'||phase==='reservation'){
+    await saveLiveAutoLevel(f,9);
+    await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(f.clicks(),1);
+    await vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(f.clicks(),1);
+  }
+  if(phase!=='Stop')await f.call({type:'WORKFLOW_STOP'});
+});
+
+async function setManualMinimum(f,minRating){
+  const oldValue=f.state.workflowPreferences;
+  const newValue={mode:'manual',limits:{minRating},autoMinRating:8};
+  await f.context.chrome.storage.local.set({workflowPreferences:newValue});
+  f.changes({workflowPreferences:{oldValue,newValue}});
+}
+for(const side of ['YES','NO'])test('MANUAL MINIMUM worker rejects forged high EV / '+side,async()=>{
+  const f=await manualBuyCycle(side,1,'mid-window','manual',{ask:17});
+  await setManualMinimum(f,9);
+  assert.equal((await f.call(targetRequest)).state,'running');
+  const result=await f.prepare({side,expectedScore:8,expectReady:false,override:{strength:10,threshold:1}});
+  assert.equal(result.order.kind,'PAUSED');
+  assert.equal(result.order.reason,'strength_below_entry_threshold');
+  assert.equal(f.events.some(e=>e.event==='PREPARE'),false);
+  assert.equal(f.clicks(),0);
+  await f.call({type:'WORKFLOW_STOP'});
+});
+for(const side of ['YES','NO'])for(const change of ['fee','saved level'])test('MANUAL MINIMUM rechecks '+change+' before dispatch / '+side,async()=>{
+  const f=await manualBuyCycle(side,1,'mid-window','manual',{ask:16,reviewFees:change==='fee'?3:2});
+  await setManualMinimum(f,9);
+  const started=await f.call(targetRequest);
+  assert.equal(started.state,'running');
+  const reviewId=await f.prepare({side,expectedScore:9});
+  if(change==='saved level')await setManualMinimum(f,10);
+  const previous=f.state.appOwnedEntryJournal.ledger.attempts.length;
+  const result=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(result.order.kind,'PAUSED');
+  assert.equal(result.order.reason,'strength_below_entry_threshold');
+  assert.equal(result.order.noClickConfirmed,true);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,previous);
+  assert.equal(f.clicks(),0);
+  await setManualMinimum(f,8);
+  await f.call({type:'WORKFLOW_STATUS'});
+  const replay=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(replay.order.kind,'PAUSED');
+  assert.equal(f.clicks(),0);
+  await f.call({type:'WORKFLOW_STOP'});
+});
+
+test('MANUAL MINIMUM a raise during reservation preserves verified no-click',async()=>{
+  const f=await manualBuyCycle('YES',1,'mid-window','manual',{ask:16});
+  await setManualMinimum(f,9);
+  assert.equal((await f.call(targetRequest)).state,'running');
+  const reviewId=await f.prepare({side:'YES',expectedScore:9});
+  const storage=f.context.chrome.storage.local,get=storage.get.bind(storage);
+  const before=f.state.appOwnedEntryJournal.ledger.attempts.length;
+  storage.get=async keys=>{
+    if(Array.isArray(keys)&&keys.includes('workflowPreferences')&&f.state.appOwnedEntryJournal.ledger.attempts.length>before
+      &&f.state.workflowPreferences.limits.minRating===9)await setManualMinimum(f,10);
+    return get(keys);
+  };
+  const response=await f.call({type:'privateTicket',event:'COMMIT',reviewId});
+  assert.equal(response.order.reason,'strength_below_entry_threshold');
+  assert.equal(response.order.noClickConfirmed,true);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.at(-1).state,'NO_CLICK');
+  assert.equal(f.clicks(),0);
+  await f.call({type:'WORKFLOW_STOP'});
+});
+
 function withPassiveSync(f){
   const sync=require('../extension/live-sync.js').create({read:()=>f.broker,write:()=>assert.fail('unexpected sync write')});
   const tabs=f.context.chrome.tabs,send=tabs.sendMessage;
@@ -2874,6 +3242,9 @@ for(const side of ['YES','NO'])test('DEC25 explicit Manual recheck consumes one 
   assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='start').length,1);
   assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,prior.ledger.attempts);
   assert.equal(f.clicks(),0);assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+  await f.capture();
+  assert.equal(f.state.safetyState,'healthy');
+  assert.equal(f.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
   assert.ok(await f.prepare({side,expectedScore:10}));assert.equal(f.clicks(),0);
 });
 
@@ -3454,6 +3825,50 @@ test('actual native opening fees enforce the same positive reviewed trading valu
   }
 });
 
+for(const mode of ['manual','auto'])for(const side of ['YES','NO']){
+  test(`no-submit worker keeps the fourth ${mode} ${side} available after matched refusals`,async()=>{
+    const reviewChange={expiration:'Changed synthetic cutoff'};
+    const f=fixture({feed:true,realWorkflow:true,reviewChange});
+    f.provider.estimateValidity={forecastCurrent:true};
+    f.offer(side);await f.capture();await f.ready(mode);
+    const before=await f.call({type:'WORKFLOW_STATUS'});
+    const attempts=()=>f.state.appOwnedEntryJournal.ledger.attempts;
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    async function buy(){
+      if(mode==='auto')return tick();
+      const reviewId=await f.prepare({side});
+      return f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    }
+    for(let n=0;n<3;n++){
+      if(n){f.moveTo(fixture({feed:true,marketAt:T+n*1000}));f.offer(side);}
+      const previousAttempts=attempts().length;
+      const result=await buy();
+      assert.equal(attempts().length,previousAttempts+1,result.reason??result.order?.reason);
+      assert.equal(attempts().at(-1).state,'NO_CLICK');
+      assert.equal(attempts().at(-1).brokerOrderId,null);
+      assert.equal(f.clicks(),0);
+    }
+
+    const refusals=structuredClone(attempts()),commitCount=f.events.filter(e=>e.event==='COMMIT').length;
+    delete reviewChange.expiration;
+    await tick();
+    assert.equal(f.events.filter(e=>e.event==='COMMIT').length,commitCount,'unchanged evidence cannot repeat COMMIT');
+    f.moveTo(fixture({feed:true,marketAt:T+3000}));f.offer(side);
+    if(mode==='manual'){
+      await tick();await f.call({type:'WORKFLOW_STATUS'});
+      assert.equal(f.events.filter(e=>e.event==='COMMIT').length,commitCount,'Manual still waits for a fresh click');
+    }
+    await buy();
+    assert.equal(f.clicks(),1);
+    assert.equal(attempts().at(-1).state,'FILLED');
+    assert.equal(attempts().at(-1).side,side);
+    assert.deepEqual(attempts().slice(0,-1),refusals);
+    const after=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(after.deadline,before.deadline);
+    assert.equal(after.remainingCycles,before.remainingCycles);
+  });
+}
+
 
 for(const mode of ['manual','auto'])test('DEC08 '+mode+' first paired later market remains inside the original admission',async()=>{
   const oldAt=Date.parse('2027-01-01T04:49:00Z'),marketAt=Date.parse('2027-01-01T05:31:00Z');
@@ -3774,6 +4189,7 @@ for(const mode of ['manual','auto'])test('ENTRY worker '+mode+' promotes the ori
   assert.equal(ordinary.automatic.state,mode==='auto'?'armed':'disarmed');
   for(let index=0;index<2;index++){
     if(index){await ratingsNext(f,T+1800500,mode==='auto'?36:undefined);await f.call({type:'WORKFLOW_STATUS'});}
+    if(mode==='manual')assert.equal(f.clicks(),index);
     if(mode==='auto'){
       if(index===0){
         const waiting=await vm.runInContext('autoSession.tick()',f.context);
@@ -3787,6 +4203,8 @@ for(const mode of ['manual','auto'])test('ENTRY worker '+mode+' promotes the ori
       await vm.runInContext('autoSession.tick()',f.context);
     }else{const id=await f.prepare();assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId:id})).order.kind,'FILLED');}
     assert.equal(f.clicks(),index+1);
+    assert.equal(f.provider.state,'entry_analysis_paused');
+    assert.equal(f.provider.lastForecast,null);
     if(mode==='auto')await vm.runInContext('autoSession.tick()',f.context);
     assert.equal(f.clicks(),index+1,'same quarter never repeats the owned submit');
   }
@@ -3801,6 +4219,7 @@ for(const mode of ['manual','auto'])test('ENTRY worker '+mode+' promotes the ori
   assert.equal(OwnOrders.summarize(after.ledger).debitedCents,2*(fillCents+2));
   const controls=f.publicRequests.filter(r=>r.url.endsWith('/provider/control')).map(r=>JSON.parse(r.body));
   assert.equal(controls.filter(c=>c.action==='start').length,1);assert.equal(controls.filter(c=>c.action==='promote_ratings_entry').length,1);
+  assert.equal(controls.filter(c=>c.action==='pause_entry_analysis').length,2);
 });
 
 test('ENTRY worker promotion holds on same market, absent proof, native uncertainty and Stop without journal writes',async()=>{
@@ -5104,7 +5523,7 @@ test('DEC25 Manual split analysis refuses missing, stale, conflicting, current o
   }
 });
 
-async function manualWorker(minRating=7,cap=500,options={}){
+async function manualWorker(minRating=5,cap=500,options={}){
   const f=fixture({feed:true,realWorkflow:true,...options});
   await f.capture();
   const budget=await f.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:cap});
@@ -5144,7 +5563,7 @@ test(`PMAI-12 Manual panel redraws a stale ${side} click in ${page} before the n
 for(const [first,lostReply] of [['YES',false],['NO',false],['YES',true],['NO',true]]){
   const sides=first==='YES'?['YES','NO','NO']:['NO','YES','NO','NO'];
   test(`PMAI-12 Manual panel ${sides.join(' then ')} on one run after ${lostReply?'UNKNOWN':'FILLED'}`,async()=>{
-    const f=await manualWorker(7,500,{lostReply});
+    const f=await manualWorker(5,500,{lostReply});
     const started=await f.call({type:'WORKFLOW_STATUS'});
     const panel=await manualPanel(f);
     const prior=[];
@@ -5238,8 +5657,8 @@ for(const [minimum,cap] of [[5,500],[6,500],[6,36]]){
       await panel.refresh();
       const key=side.toLowerCase(),reason=panel.get(key+'ActionReason').textContent;
       assert.equal(panel.get(key+'ActionStrength').textContent,String(score));
-      assert.equal(panel.get(key+'SelectBUY').disabled,cap===36);
-      assert.match(reason,cap===36?/declared cap exceeded/:/^Eligible/);
+      assert.equal(panel.get(key+'SelectBUY').disabled,cap===36||score<minimum);
+      assert.match(reason,cap===36?/declared cap exceeded/:score<minimum?/strength below entry threshold/:/^Eligible/);
       if(cap!==36)assert.match(panel.get(key+'Candidate').textContent,score<minimum?/Not recommended/:/Recommended/);
       assert.equal(panel.get(side==='YES'?'noSelectBUY':'yesSelectBUY').disabled,true);
     }
@@ -5249,7 +5668,7 @@ for(const [minimum,cap] of [[5,500],[6,500],[6,36]]){
 
 for(const side of ['YES','NO'])test('PMAI-12 Manual panel checks '+side+' ticket identity and changed Review',async()=>{
   const other=side==='YES'?'NO':'YES',key=side.toLowerCase();
-  const f=await manualWorker(7,500,{reviewChange:{side:other}});
+  const f=await manualWorker(5,500,{reviewChange:{side:other}});
   f.offer(side);
   const {get,refresh,messages}=await manualPanel(f);
   const button=get(key+'SelectBUY');
@@ -5745,3 +6164,235 @@ for(const side of ['YES','NO'])test('REVIEW SAFETY armed Auto waits without cons
   assert.equal(attempts[0].side,side);
   assert.equal(attempts[0].state,'FILLED');
 });
+
+for(const mode of ['manual','auto'])for(const nativeStatus of ['PENDING','FILLED']){
+  test('AFTER BUY '+mode+' pauses Jev only after a verified '+nativeStatus+' receipt',async()=>{
+    const side=mode==='manual'?'NO':'YES',f=await manualBuyCycle(side,mode==='auto'?1:0,mode==='auto'?'mid-window':null,mode,{nativeStatus});
+    f.provider.state='running';
+    const start=await f.call({...targetRequest,mode,limits:{...targetRequest.limits,minRating:8}});
+    assert.equal(start.state,'running');
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    assert.equal(f.provider.state,'running');
+    assert.equal(f.clicks(),0);
+    if(mode==='manual'){
+      const reviewId=await f.prepare({side});
+      assert.equal(f.provider.state,'running');
+      assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,nativeStatus);
+    }else await tick();
+    await new Promise(setImmediate);
+    assert.equal(f.clicks(),1);
+    const receipt=f.state.appOwnedEntryJournal.ledger.attempts.at(-1);
+    assert.equal(receipt.state,nativeStatus);
+    assert.equal(receipt.filledQuantity,nativeStatus==='PENDING'?0:1);
+    assert.equal(f.provider.state,'entry_analysis_paused');
+    assert.equal(f.provider.lastForecast,null);
+    assert.equal(f.state.enabled,true);
+    const current=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(current.deadline,start.deadline);
+    assert.equal(current.automatic.state,mode==='auto'?'armed':'disarmed');
+    if(mode==='auto')await tick();
+    assert.equal(f.clicks(),1);
+    assert.equal(f.publicRequests.filter(r=>r.url.endsWith('/provider/control')&&JSON.parse(r.body).action==='pause_entry_analysis').length,1);
+  });
+}
+
+for(const nativeStatus of ['PENDING','FILLED'])for(const form of ['regular','receipt only']){
+  test('AFTER BUY Auto enforces the verified loss cap with Jev paused / '+nativeStatus+' / '+form,async()=>{
+    const f=await manualBuyCycle('YES',0,null,'auto',{nativeStatus});
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const started=await f.call({...targetRequest,mode:'auto',limits:{...targetRequest.limits,maxLossCents:8,minRating:8}});
+    assert.equal(started.automatic.state,'armed');
+    await tick();
+    assert.equal(f.clicks(),1);
+    const journal=structuredClone(f.state.appOwnedEntryJournal.ledger.attempts);
+    assert.equal(journal[0].state,nativeStatus);
+    assert.equal(f.provider.state,'entry_analysis_paused');
+    f.provider.estimateValidity={forecastCurrent:false};
+    if(form==='receipt only'){
+      f.broker.ticket={verified:false,reason:'current_market_not_verified',identityReason:'split_action'};
+      f.broker.binding={};
+    }
+    assert.equal((await vm.runInContext('automaticContext()',f.context)).lossBudget.exposureCents,8);
+    const result=await tick();
+    assert.equal(result.reason,'loss_limit_reached');
+    assert.equal(result.state,'completed');
+    assert.deepEqual(f.state.appOwnedEntryJournal.ledger.attempts,journal);
+    assert.equal(f.clicks(),1);
+  });
+}
+
+for(const mode of ['manual','auto'])for(const side of ['YES','NO']){
+  test('RESUME ACK retries unchanged provider state after exact zero-fill / '+mode+' / '+side,async()=>{
+    const f=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>{},nativeStatus:'PENDING'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    f.offer(side,15);
+    await f.capture();
+    await f.ready(mode);
+    const start=await f.call({type:'WORKFLOW_STATUS'});
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const read=mode==='auto'?tick:()=>f.call({type:'privateTicket',event:'READ'});
+    if(mode==='manual'){
+      const reviewId=await f.prepare({side});
+      assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'PENDING');
+    }else await tick();
+    const first=f.state.appOwnedEntryJournal.ledger.attempts[0];
+    assert.equal(first.state,'PENDING');
+    assert.equal(first.side,side);
+    assert.equal(f.provider.state,'entry_analysis_paused');
+    const paused=structuredClone(f.provider.entryAnalysisPause);
+    const send=f.context.fetch;
+    let resumes=0;
+    f.context.fetch=async(url,options)=>{
+      if(url.endsWith('/provider/control')&&JSON.parse(options.body).action==='resume_entry_analysis'&&++resumes===1)
+        return Response.json(f.provider);
+      return send(url,options);
+    };
+    const terminalAt=mode==='auto'?122000:1000;
+    if(mode==='auto'){
+      f.moveTo(fixture({feed:true,marketAt:T+terminalAt}));
+      f.provider.lastForecast=null;
+    }else f.advance(terminalAt);
+    f.readReceipt(target=>target.brokerOrderId===first.brokerOrderId?{
+      brokerOrderId:first.brokerOrderId,status:'CANCELED',side,quantity:first.quantity,limitCents:first.limitCents,
+      filledQuantity:0,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+terminalAt
+    }:null);
+    await read();
+    f.readReceipt(null);
+    const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(attempts[0].state,'CANCELED');
+    assert.equal(attempts[0].filledQuantity,0);
+    assert.equal(resumes,1);
+    assert.deepEqual(f.provider.entryAnalysisPause,paused);
+    await read();
+    assert.equal(resumes,1,'unchanged reply must respect the retry interval');
+    f.advance(2500);
+    await read();
+    assert.equal(resumes,2,'unchanged resume reply must leave another attempt available');
+    assert.equal(f.provider.entryAnalysisPause,undefined);
+    assert.equal(f.provider.state,'waiting_for_current_data');
+    assert.equal(f.provider.lastForecast,null);
+    if(mode==='auto')await tick();
+    await read();
+    const current=await f.call({type:'WORKFLOW_STATUS'});
+    assert.equal(current.deadline,start.deadline);
+    assert.deepEqual(current.limits,start.limits);
+    assert.deepEqual(current.automatic.limits,start.automatic.limits);
+    assert.equal(current.automatic.state,mode==='auto'?'armed':'disarmed');
+    assert.equal(resumes,2);
+    assert.equal(f.clicks(),1,'resume alone cannot reuse the old forecast or click');
+    assert.equal(f.events.filter(e=>e.event==='COMMIT').length,1);
+    f.moveTo(fixture({feed:true,marketAt:T+terminalAt+10000}));
+    f.offer(side,15);
+    await f.capture();
+    if(mode==='manual'){
+      assert.equal(f.clicks(),1,'fresh evidence alone cannot click in Manual');
+      const newReview=await f.prepare({side});
+      assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId:newReview})).order.kind,'PENDING');
+    }else await tick();
+    assert.equal(f.clicks(),2);
+    const final=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(final.length,2);
+    assert.equal(final[0].state,'CANCELED');
+    assert.equal(final[1].runId,final[0].runId);
+    assert.notEqual(final[1].reviewId,final[0].reviewId);
+  });
+}
+
+for(const scenario of ['Stop','retry limit'])test('RESUME ACK '+scenario+' preserves the no-replay fence',async()=>{
+  const f=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>{},nativeStatus:'PENDING'});
+  f.offer('YES',15);
+  await f.capture();
+  await f.ready();
+  const reviewId=await f.prepare();
+  assert.equal((await f.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'PENDING');
+  const first=f.state.appOwnedEntryJournal.ledger.attempts[0];
+  const entered=Promise.withResolvers(),release=Promise.withResolvers(),send=f.context.fetch;
+  let resumes=0;
+  f.context.fetch=async(url,options)=>{
+    if(url.endsWith('/provider/control')&&JSON.parse(options.body).action==='resume_entry_analysis'){
+      if(++resumes===1||scenario==='retry limit')return Response.json(f.provider);
+      entered.resolve();
+      return release.promise;
+    }
+    return send(url,options);
+  };
+  f.advance(1000);
+  f.readReceipt(target=>target.brokerOrderId===first.brokerOrderId?{
+    brokerOrderId:first.brokerOrderId,status:'CANCELED',side:first.side,quantity:first.quantity,limitCents:first.limitCents,
+    filledQuantity:0,remainingQuantity:0,feeCents:2,feeUnit:'cents',sourceUpdatedAt:T+1000
+  }:null);
+  const read=()=>f.call({type:'privateTicket',event:'READ'});
+  await read();
+  f.readReceipt(null);
+  assert.equal(resumes,1);
+  f.advance(2500);
+  await read();
+  assert.equal(resumes,2);
+  if(scenario==='retry limit'){
+    for(const offset of [6000,8500]){
+      f.moveTo(fixture({feed:true,marketAt:T+offset}));
+      f.provider.lastForecast=null;
+      await read();
+    }
+    assert.equal(resumes,3);
+    assert.equal(f.provider.state,'entry_analysis_paused');
+    assert.equal(f.clicks(),1);
+    return;
+  }
+  await entered.promise;
+  const late={...f.provider,state:'waiting_for_current_data',lastForecast:null};
+  delete late.entryAnalysisPause;
+  const stopped=await f.call({type:'WORKFLOW_STOP'});
+  assert.equal(stopped.reason,'user_stopped');
+  release.resolve(Response.json(late));
+  await new Promise(setImmediate);
+  await read();
+  assert.equal((await f.call({type:'WORKFLOW_STATUS'})).reason,'user_stopped');
+  assert.equal(f.provider.running,false);
+  assert.equal(resumes,2);
+  assert.equal(f.clicks(),1);
+  assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].state,'CANCELED');
+});
+
+for(const mode of ['manual','auto'])for(const side of ['YES','NO']){
+  test('a missing order in the post-click diagnostic preserves the '+mode+' '+side+' reservation',async()=>{
+    const f=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>{},nativeStatus:'PENDING'});
+    f.provider.estimateValidity={forecastCurrent:true};
+    f.offer(side,15);
+    await f.capture();await f.ready(mode);
+    const reviewId=mode==='manual'?await f.prepare({side}):null;
+    const tabs=f.context.chrome.tabs,send=tabs.sendMessage.bind(tabs);
+    tabs.sendMessage=async(tab,message)=>{
+      const response=await send(tab,message);
+      return message.event==='COMMIT'?{...response,order:undefined,receiptDiagnostic:'review_still_visible'}:response;
+    };
+    const tick=()=>vm.runInContext('autoSession.tick()',f.context);
+    const commit=()=>f.call({type:'privateTicket',event:'COMMIT',reviewId});
+    let timer,result;
+    try{
+      result=await Promise.race([mode==='auto'?tick():commit(),
+        new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('synthetic COMMIT fallback did not return')),3000);})]);
+    }finally{clearTimeout(timer);}
+    if(mode==='auto'){
+      assert.equal(result.state,'paused');
+      assert.equal(result.reason,'execution_uncertain');
+      assert.equal(result.lastReceipt,'awaiting_receipt');
+      assert.equal(result.receiptDiagnostic,undefined);
+    }else{
+      assert.equal(result.order.kind,'UNKNOWN');
+      assert.equal(result.order.reason,'own_submission_unresolved');
+      assert.equal(result.order.receiptDiagnostic,undefined);
+    }
+    const attempts=f.state.appOwnedEntryJournal.ledger.attempts;
+    assert.equal(attempts.length,1);
+    const [attempt]=attempts;
+    assert.equal(attempt.side,side);
+    assert.equal(attempt.state,'UNKNOWN');
+    assert.ok(attempt.reservedCents>0);
+    assert.equal((await f.call({type:'OWN_POOL_STATUS'})).budget.reservedCents,attempt.reservedCents);
+    if(mode==='auto')await tick();
+    else await commit();
+    assert.equal(f.clicks(),1);
+    assert.equal(f.state.appOwnedEntryJournal.ledger.attempts.length,1);
+  });
+}

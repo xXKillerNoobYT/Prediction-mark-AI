@@ -120,6 +120,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   let analysisSession = {phase:'idle',anchorStart:null,firstPartial:false};
   let deadlineTimer = null;
   let waitUntil = null;
+  let entryAnalysisPause = null;
   let coverageStartedAt = new Date(now()).toISOString();
   let persistence = {available:!!stateStore?.supported,reason:stateStore?.supported ? 'ready' : 'unsupported'};
   let persistenceBlocked = false;
@@ -663,6 +664,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       analysisIntent=null;
       forecastRefreshPending=false;
       waitUntil=null;
+      entryAnalysisPause=null;
       state=key ? 'configured_stopped' : 'not_connected'; persist();
       clearFailure();
       void captureCostBoundary('end');
@@ -751,6 +753,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       catch { savedKey = {...savedKey,reason:'save_failed'}; throw Error('credential storage unavailable'); }
     }
     if(ratingsOnly())lastForecast=null;
+    entryAnalysisPause=null;
     cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false;keyEpoch++;keyCosts.invalidate(); key = body.key; running = false; state = 'configured_stopped';
     return status();
   }
@@ -785,8 +788,9 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   }
   function control(body) {
     const promotion=body.action==='promote_ratings_entry'||body.action==='recheck_manual_entry';
+    const entryAnalysisControl=body.action==='pause_entry_analysis'||body.action==='resume_entry_analysis';
     if(!validAutoStartWindow(body,now()))throw Error('invalid Auto start window');
-    if (!promotion&&!['start', 'stop', 'disconnect', 'wait_next_cycle','continue_manual_ratings'].includes(body.action)) throw Error('invalid control');
+    if (!promotion&&!entryAnalysisControl&&!['start', 'stop', 'disconnect', 'wait_next_cycle','continue_manual_ratings'].includes(body.action)) throw Error('invalid control');
     if(Object.hasOwn(body,'manualRatingsCountdown')&&(body.manualRatingsCountdown!==true||body.purpose!=='ratings_only'
       ||body.newSession!==true||body.action!=='start'||!(settings.roundLimit>0)))throw Error('invalid Manual ratings countdown');
     if(!continuationAllowed(body))throw Error('invalid Manual continuation');
@@ -802,6 +806,20 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     }
     if(body.action==='continue_manual_ratings')return continueManualRatings(body);
     if(promotion)return promoteRatingsEntry(body);
+    if(entryAnalysisControl){
+      const {market}=body,at=now(),end=Date.parse(market?.roundEnd);
+      reconcileSession(null);
+      if(!running||ratingsOnly()||analysisSession.phase!=='active'||body.anchorStart!==analysisSession.anchorStart
+        ||!Number.isFinite(end)||at<end-900000||at>=end)throw Error('invalid entry analysis pause');
+      const observation=readContext(settings)?.current?.observation;
+      if(!observation||observation.roundKey!==market.roundKey||observation.window?.end!==market.roundEnd
+        ||contractFingerprint(observation)!==market.contractFingerprint)throw Error('invalid entry analysis pause');
+      const pausing=body.action==='pause_entry_analysis';
+      entryAnalysisPause=pausing?{roundKey:market.roundKey,contractFingerprint:market.contractFingerprint,roundEnd:market.roundEnd}:null;
+      cancel();lastForecast=null;forecastRefreshPending=false;
+      state=pausing?'entry_analysis_paused':'waiting_for_current_data';
+      return status();
+    }
     manualRatingsPause=null;
     if(body.action==='stop'||body.action==='disconnect'){if(ratingsOnly())lastForecast=null;clearFailure();analysisIntent=null;forecastRefreshPending=false;}
     if(body.action==='start'){
@@ -848,7 +866,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       persist();
       lastForecast=null;lastRequestedCapture=null;lastStartedAt=-Infinity;lastStartedRound=null;lastGapMs=null;lastDueWait=null;
     }
-    cancel();waitUntil=null;
+    cancel();waitUntil=null;entryAnalysisPause=null;
     if (body.action === 'disconnect') {key='';keyEpoch++;keyCosts.invalidate();}
     running = body.action === 'start' && !!key;
     startRefusedNotConnected = body.action === 'start' && !running;
@@ -860,7 +878,18 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   }
   function stop() {
     startRefusedNotConnected=false;
-    manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; stopObserved=true; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end');
+    manualRatingsPause=null;
+    if(ratingsOnly())lastForecast=null;
+    cancel();
+    clearFailure();
+    analysisIntent=null;
+    forecastRefreshPending=false;
+    waitUntil=null;
+    entryAnalysisPause=null;
+    running=false;
+    stopObserved=true;
+    state=key?'configured_stopped':'not_connected';
+    void captureCostBoundary('end');
   }
   function updateSettings(body) {
     // The countdown and cadence have independent controls. Update one field
@@ -934,6 +963,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
         ?{[manualRatingsPause.intent.continuationMode+'PauseOriginGeneration']:manualRatingsPause.transport.generation}:{}),
       ...(ratingsOnly()&&(analysisIntent.inherited||analysisIntent.manualRatingsCountdown)&&running&&state==='waiting_for_current_data'&&!lastForecast&&!safety?.ratingsOnlyReady?{ratingsRolloverWaiting:true}:{}),
       ratingsOnlyInstrumentId:ratingsOnly()?analysisIntent.market.exchangeContractId??null:null,
+      ...(running&&entryAnalysisPause?{entryAnalysisPause:{...entryAnalysisPause}}:{}),
       requestInFlight:busy, state, safety,analysisResumePending:!!analysisIntent&&!running&&state==='waiting_for_data_recovery',forecastRefreshPending, savedKey:{...savedKey}, settings:structuredClone(settings),
       lastError:lastError?{...lastError}:null,retryAt:lastError?.retryAt??null,
       decisionMath:current?.decisionMath || null,
@@ -957,6 +987,9 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     if(analysisIntent?.manualRatingsReconnect||safety&&safety.ready!==true&&!(ratingsOnly()&&safety.ratingsOnlyReady===true)){
       noteWait('safety_wait');return {status:'waiting_for_current_data'};
     }
+    if(entryAnalysisPause&&waitUntil===null&&now()<Date.parse(entryAnalysisPause.roundEnd)){
+      forecastRefreshPending=false;noteWait('next_cycle');state='entry_analysis_paused';return {status:state};
+    }
     if (busy) {noteWait('busy');return {status:'busy'};}
     if(lastError&&(lastError.recovery==='manual'||now()<Date.parse(lastError.retryAt))){noteWait('provider_delay');failureState();return {status:state,code:lastError.code,retryAt:lastError.retryAt};}
     let packet;
@@ -970,7 +1003,16 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     if (!running) return {status:'not_started'};
     if (analysisSession.phase !== 'active') {noteWait('session_wait');return {status:'waiting_for_current_data'};}
     if(waitUntil!==null){noteWait('next_cycle');state='waiting_for_next_cycle';return {status:state};}
-    if(!requestReady(packet)){noteWait('request_not_ready');state='waiting_for_current_data';return {status:state};}
+    const ready=requestReady(packet);
+    if(entryAnalysisPause){
+      const next=packet.current?.observation, start=Date.parse(next?.window?.start),end=Date.parse(next?.window?.end),at=now();
+      if(!packet.current?.usable||!next?.roundKey||next.roundKey===entryAnalysisPause.roundKey
+        ||!(start>=Date.parse(entryAnalysisPause.roundEnd)&&at>=start&&at<end&&end-start===900000)||!ready){
+        noteWait('next_cycle');state='entry_analysis_paused';return {status:state};
+      }
+      entryAnalysisPause=null;
+    }
+    if(!ready){noteWait('request_not_ready');state='waiting_for_current_data';return {status:state};}
     bindRatingsObservation(packet.current?.observation);
     if(!running)return {status:'not_started'};
     const capture=packet.current?.observation?.acquisition;
