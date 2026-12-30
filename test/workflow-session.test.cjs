@@ -876,13 +876,30 @@ test('failed status or changed session revokes automation rather than trusting a
   const g=fixture();await g.start();g.readHook(()=>{throw Error('private details must not escape');});
   assert.equal((await g.flow.refresh()).reason,'workflow_status_unavailable');
 });
-test('a confirmed flat close waits for the next cycle exactly once',async()=>{
-  const f=fixture();await f.start();f.flow.reserve(f.review(),'2026-11-16T01:15:00Z');f.flow.reserve(f.review('CLOSE'),'2026-11-16T01:15:00Z');
+for(const mode of ['manual','auto'])test(`${mode} waits for the next cycle after a confirmed flat close, not a pending or filled Buy`,async()=>{
+  const f=fixture();await f.start(mode);
   const snapshot={observedAt:iso(BASE),binding:{roundKey:'quarter',tabId:1,documentId:'doc',contractFingerprint:'terms',collectorCommandId:1,sourceUrl:'https://robinhood.com/events/synthetic'},position:{state:'none'},orders:{state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,pendingCloseQuantity:0}};
-  const order={kind:'FILLED',result:{status:'FILLED',action:'CLOSE',id:'close-receipt'}};
   const observation={roundKey:'quarter',sourceUrl:snapshot.binding.sourceUrl,window:{end:'2026-11-16T01:15:00Z'}};
-  await f.flow.observePrivate(snapshot,observation.window.end,order,observation);await f.flow.observePrivate(snapshot,observation.window.end,order,observation);
-  assert.equal(f.controls.filter(body=>body.action==='wait_next_cycle').length,1);assert.equal(f.flow.status().reason,'pending_next_cycle');
+  const observe=(value,order)=>f.flow.observePrivate(value,observation.window.end,order,observation);
+  const waitCount=()=>f.controls.filter(body=>body.action==='wait_next_cycle').length;
+  assert.equal(f.flow.reserve(f.review(),observation.window.end),null);
+  const originalSpend=f.flow.status().spentCents;
+  await observe({...snapshot,orders:{...snapshot.orders,pendingEntryQuantity:1}},{kind:'PENDING'});
+  assert.equal(waitCount(),0);
+  assert.equal(f.flow.status().spentCents,originalSpend);
+  const buy={kind:'FILLED',result:{status:'FILLED',action:'BUY',id:'buy-receipt'}};
+  await observe({...snapshot,position:{state:'held',side:'YES',quantity:1}},buy);
+  assert.equal(waitCount(),0);
+  assert.equal(f.flow.status().state,'running');
+  assert.equal(f.flow.reserve(f.review(),observation.window.end),'cycle_action_limit_reached');
+  assert.equal(f.flow.reserve(f.review('CLOSE'),observation.window.end),null);
+  const close={kind:'FILLED',result:{status:'FILLED',action:'CLOSE',id:'close-receipt'}};
+  await observe(snapshot,close);await observe(snapshot,close);
+  assert.equal(waitCount(),1);
+  assert.equal(f.flow.status().reason,'pending_next_cycle');
+  await f.flow.stop();await observe(snapshot,close);
+  assert.equal(waitCount(),1);
+  assert.equal(f.flow.status().state,'stopped');
 });
 test('Buy more stays within the same held entry episode and shares its cost and contract caps',async()=>{
   const f=fixture();await f.start('manual',5,{...defaults,maxContractsPerCycle:2,maxSpendCents:90});

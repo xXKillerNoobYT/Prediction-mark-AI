@@ -55,6 +55,58 @@ function record(book,n,offset,price,age=0,change=()=>{}) {
   book.observe(event,book.comparison.observe(event,index,now),now);
 }
 
+function useR5ChartSchema(db) {
+  db.exec('ALTER TABLE event_chart RENAME TO chart_fixture;'+
+    'CREATE TABLE event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL);'+
+    'INSERT INTO event_chart SELECT id,history FROM chart_fixture; DROP TABLE chart_fixture');
+}
+
+test('chart reports the latest contributing cutoff even when the rolling results are identical',t=>{
+  const directory=mkdtempSync(path.join(os.tmpdir(),'btc-chart-update-'));
+  const file=path.join(directory,'cycles.sqlite');
+  let book=createBtcCycles(file);
+  t.after(()=>{book.close();rmSync(directory,{recursive:true,force:true});});
+  const cutoff=(now,stopped=false)=>book.snapshot(now,stopped).lastResultCycleEndAt;
+  const storedHistory=()=>{
+    const db=new (require('node:sqlite').DatabaseSync)(file,{readOnly:true});
+    try{return db.prepare('SELECT history FROM event_chart WHERE id=1').get().history;}
+    finally{db.close();}
+  };
+
+  record(book,1,899000,'$99.00');
+  book.advance(2*Q);
+  assert.equal(cutoff(2*Q),null,'a valid close without a checkpoint contributes nothing');
+
+  record(book,2,450000,'$99.00');
+  record(book,2,894999,'$101.00');
+  const beforeCross=JSON.parse(storedHistory()).NO[14];
+  book.advance(3*Q-1);
+  assert.equal(cutoff(3*Q-1),null);
+  book.advance(3*Q);
+  assert.equal(cutoff(3*Q),iso(3*Q),'a proved cross counts despite a stale closing read');
+  assert.deepEqual(JSON.parse(storedHistory()).NO[14],{cross:beforeCross.cross.slice(1)+'1',win:beforeCross.win});
+
+  const beforeWin=storedHistory();
+  record(book,3,870000,'$99.00');
+  record(book,3,899000,'$99.00');
+  assert.equal(cutoff(4*Q-1),iso(3*Q));
+  book.close();
+  book=createBtcCycles(file);
+  assert.equal(cutoff(4*Q-1),iso(3*Q),'reopening with a partial cycle preserves the earlier cutoff');
+  book.advance(4*Q+2000);
+  book.advance(4*Q+2000);
+  assert.equal(storedHistory(),beforeWin,'the NO 0:30 win replaces an identical bit while crossing is unknown');
+  assert.equal(cutoff(4*Q+2000,true),iso(4*Q),'report the cycle cutoff rather than when it was processed');
+
+  record(book,4,450000,'$101.00');
+  record(book,4,894999,'$101.00');
+  book.advance(5*Q);
+  book.close();
+  book=createBtcCycles(file);
+  assert.equal(cutoff(2000*Q),iso(4*Q),'an unscored cycle, downtime, and restart keep the last real cutoff');
+  assert.equal(storedHistory(),beforeWin);
+});
+
 test('a missing split index leaves a preview at 56 seconds, never an active forecast point',t=>{
   const book=createBtcCycles(':memory:');
   t.after(()=>book.close());
@@ -215,6 +267,7 @@ test('one-second ledger migration uses only completed event rows with timely evi
     const snap=book.snapshot(5*Q-1,false);
     book.close();
     assert.equal(snap.recordedCycles,672);
+    assert.equal(snap.lastResultCycleEndAt,iso(4*Q));
     assert.deepEqual(snap.points[0],{secondsLeft:870,crossPercent:100,crossCount:672,winPercent:50,winCount:672});
   }
   const saved=new DatabaseSync(file);
@@ -237,11 +290,16 @@ test('inactivity beyond 14 days, restart and an unscored cycle never expire char
   book=createBtcCycles(file);
   book.advance(2*Q);
   book.close();
+  // R5 stored the rolling slots and completed rows without a saved cutoff.
+  const r5=new (require('node:sqlite').DatabaseSync)(file);
+  useR5ChartSchema(r5);
+  r5.close();
   book=createBtcCycles(file);
   assert.deepEqual(book.snapshot(1346*Q-1,false).points[0],
     {secondsLeft:870,crossPercent:100,crossCount:672,winPercent:50,winCount:672});
   const before=book.snapshot(2*Q,false);
   assert.equal(before.recordedCycles,672);
+  assert.equal(before.lastResultCycleEndAt,iso(2*Q));
   assert.deepEqual(book.snapshot(5000*Q,false),before);
   record(book,5000,30000,'$101.00');
   book.advance(5001*Q);
@@ -273,11 +331,38 @@ test('sparse chart history outlives raw FIFO rollover and persists across restar
   const {DatabaseSync}=require('node:sqlite');
   const db=new DatabaseSync(file);
   db.exec('CREATE TABLE event_cycles(id TEXT PRIMARY KEY,end INTEGER UNIQUE,target INTEGER,condition TEXT,prices TEXT,points TEXT,winner TEXT); BEGIN');
-  const put=db.prepare("INSERT INTO event_cycles VALUES(?,?,100,'fixture','[]',?,'YES')");
-  for(let n=1;n<=1344;n++) put.run(String(n),n*Q,JSON.stringify([{side:n===1?'YES':'NO',crossed:true}]));
+  const put=db.prepare("INSERT INTO event_cycles VALUES(?,?,100,'fixture','[]',?,?)");
+  put.run('1',Q,JSON.stringify([{side:'YES',crossed:false}]),'YES');
+  for(let n=2;n<=1344;n++) put.run(String(n),n*Q,'[]',null);
   db.exec('COMMIT');
   db.close();
   let book=createBtcCycles(file);
+  record(book,1500,60000,'$101.00');
+  book.advance(1501*Q);
+  book.close();
+  book=createBtcCycles(file);
+  const sparse=book.snapshot(1501*Q,false);
+  assert.equal(sparse.lastResultCycleEndAt,iso(Q),'a retained chart result outlives its raw row');
+  assert.equal(sparse.points[0].crossCount,672);
+  book.close();
+  const retained=new DatabaseSync(file);
+  try {
+    assert.equal(retained.prepare('SELECT min(end) AS first FROM event_cycles').get().first,2*Q);
+    const readHistory=()=>retained.prepare('SELECT history FROM event_chart').get().history;
+    const history=readHistory();
+    assert.equal(JSON.parse(history).YES[0].cross.at(-1),'0');
+    useR5ChartSchema(retained);
+    for(let open=0;open<2;open++){
+      const legacy=createBtcCycles(file);
+      try {
+        const snapshot=legacy.snapshot(1501*Q,false);
+        assert.equal(snapshot.lastResultCycleEndAt,null,'retained R5 results cannot establish a cutoff without raw evidence');
+        assert.deepEqual(snapshot.points,sparse.points);
+        assert.equal(readHistory(),history);
+      } finally {legacy.close();}
+    }
+  } finally {retained.close();}
+  book=createBtcCycles(file);
   record(book,2000,60000,'$101.00');
   record(book,2000,899500,'$101.00');
   book.advance(2001*Q);
@@ -287,12 +372,13 @@ test('sparse chart history outlives raw FIFO rollover and persists across restar
   book.close();
   assert.equal(snap.recordedCycles,672);
   assert.equal(snap.points[0].crossCount,672);
+  assert.equal(snap.lastResultCycleEndAt,iso(2001*Q));
   const saved=new DatabaseSync(file);
   assert.equal(saved.prepare('SELECT count(*) AS n FROM event_cycles').get().n,1344);
   const chart=JSON.parse(saved.prepare('SELECT history FROM event_chart').get().history);
   assert.equal(chart.YES[0].win.at(-1),'1');
   assert.equal(chart.YES[1].win.at(-1),'1');
-  assert.equal(saved.prepare('SELECT min(end) AS first FROM event_cycles').get().first,2*Q);
+  assert.equal(saved.prepare('SELECT min(end) AS first FROM event_cycles').get().first,3*Q);
   saved.close();
 });
 

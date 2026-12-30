@@ -71,6 +71,24 @@ test('a settled empty hub after rollover recovers the unique verified successor 
   assert.deepEqual(f.reloads,[]);
 });
 
+test('a failed hub with one visible link recovers to a verified current tab before pairing',async()=>{
+  const f=worker();
+  f.state.collectorStatus='recovery_failed';
+  f.state.collectorRecovery.reloads=3;
+  Object.assign(f.state.collectorDiagnostics,{discoveryCandidateCount:1,recoveryAttemptCount:3});
+
+  assert.equal((await f.tick()).status,'reattached');
+  assert.equal(f.state.eventTabId,3);
+  assert.equal(f.state.observationBinding,null);
+  assert.equal(f.records.length,0);
+  assert.equal((await f.tick(1000)).status,'received');
+  assert.equal(f.state.observationBinding.sourceUrl,current);
+  assert.equal(f.state.observation.terms.cutoff,'6:15 PM EST on December 20, 2026');
+  assert.equal(f.state.observation.acquisition.cycleId,2);
+  assert.deepEqual(f.records.map(record=>record.type),['observation']);
+  assert.deepEqual(f.reloads,[]);
+});
+
 test('the content script waits for the successor document, then verifies About despite a TBD label',async()=>{
   const f=worker(),send=f.chrome.tabs.sendMessage;
   const node=innerText=>({innerText,children:[],getClientRects:()=>[1]});
@@ -105,6 +123,10 @@ test('hub lookup respects settling, stale and ambiguous diagnostics, and in-prog
   for(const change of [
     f=>{f.state.collectorDiagnostics.discoveryCandidateCount=null;},
     f=>{f.state.collectorDiagnostics.discoveryCandidateCount=2;},
+    f=>{
+      f.state.collectorStatus='catching_up';f.state.collectorRecovery.reloads=3;
+      Object.assign(f.state.collectorDiagnostics,{discoveryCandidateCount:1,recoveryAttemptCount:3});
+    },
     f=>{f.state.collectorDiagnostics.at='2026-12-20T23:03:51.000Z';},
     f=>{f.state.collectorDiagnostics.plannedAction='FIND_CURRENT';},
     f=>{f.state.collectorDiagnostics.attemptedAction='RELOAD';},
@@ -188,5 +210,30 @@ test('a Stop, new command, route change or same-URL navigation during identifica
     assert.equal(f.requests[0][1],'identifyObserverRole');
     assert.equal(f.state.eventTabId,1,String(change));
     assert.deepEqual(f.reloads,[]);
+  }
+});
+
+test('hub discovery resuming during the existing-tab probe prevents reassignment',async t=>{
+  for(const [name,candidateCount] of [['link remains visible',1],['hub becomes empty',0]]){
+    await t.test(name,async()=>{
+      const f=worker(),send=f.chrome.tabs.sendMessage;
+      f.state.collectorStatus='recovery_failed';
+      f.state.collectorRecovery.reloads=3;
+      Object.assign(f.state.collectorDiagnostics,{discoveryCandidateCount:1,recoveryAttemptCount:3});
+      f.chrome.tabs.sendMessage=async(id,message)=>{
+        const result=await send(id,message);
+        if(message.type==='identifyObserverRole'){
+          f.state.collectorStatus='catching_up';
+          f.state.collectorDiagnostics.discoveryCandidateCount=candidateCount;
+        }
+        return result;
+      };
+
+      assert.equal((await f.tick()).status,'incomplete');
+      assert.deepEqual(f.requests[0],[3,'identifyObserverRole']);
+      assert.equal(f.state.eventTabId,1);
+      assert.deepEqual(f.records.map(record=>record.type),['spot']);
+      assert.deepEqual(f.reloads,[]);
+    });
   }
 });

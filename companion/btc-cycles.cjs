@@ -96,19 +96,25 @@ function chartHistory(rows, saved) {
   return history;
 }
 
-function appendChart(history,{points,winner}) {
-  // Each line advances only on its own qualifying result.
+function* chartResults({points,winner}) {
   for (let i=0;i<checkpoints.length;i++) {
     const point = points[i];
     if (point?.side !== 'YES' && point?.side !== 'NO') continue;
-    const line = history[point.side][i];
-    if (typeof point.crossed === 'boolean') {
-      line.cross = (line.cross + Number(point.crossed)).slice(-CHART_LIMIT);
-    }
-    if (winner === 'YES' || winner === 'NO') {
-      line.win = (line.win + Number(winner === point.side)).slice(-CHART_LIMIT);
-    }
+    const cross = typeof point.crossed === 'boolean' ? Number(point.crossed) : null;
+    const win = winner === 'YES' || winner === 'NO' ? Number(winner === point.side) : null;
+    if (cross !== null || win !== null) yield {i,side:point.side,cross,win};
   }
+}
+
+function appendChart(history,row) {
+  let contributed = false;
+  for (const {i,side,cross,win} of chartResults(row)) {
+    const line = history[side][i];
+    if (cross !== null) line.cross = (line.cross + cross).slice(-CHART_LIMIT);
+    if (win !== null) line.win = (line.win + win).slice(-CHART_LIMIT);
+    contributed = true;
+  }
+  return contributed;
 }
 
 function curve(rows, side) {
@@ -146,9 +152,10 @@ function forecastStats(stats) {
 }
 
 function createBtcCycles(file) {
-  let db, unavailable = false, current = null, live = null, curves;
+  let db, saveChart, unavailable = false, current = null, live = null, curves;
   const rows = new Map();
   let history = chartHistory([]);
+  let lastResultCycleEnd = null;
   function closingSide({end,target,prices}) {
     // Reads are strictly chronological, so a final-second read always wins
     // over the fallback. Receipt must also precede the cutoff.
@@ -193,11 +200,19 @@ function createBtcCycles(file) {
     if (rows.size > SLOTS) throw Error('cycle limit exceeded');
     // Bootstrap from held event evidence once. Subsequent closes persist the
     // chart atomically with the raw row so a restart cannot count it twice.
-    db.exec('CREATE TABLE IF NOT EXISTS event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL)');
-    const saved = db.prepare('SELECT history FROM event_chart WHERE id=1').get();
+    db.exec('CREATE TABLE IF NOT EXISTS event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL, last_result_cycle_end INTEGER)');
+    if (!db.prepare("SELECT name FROM pragma_table_info('event_chart') WHERE name='last_result_cycle_end'").get()) {
+      db.exec('ALTER TABLE event_chart ADD COLUMN last_result_cycle_end INTEGER');
+    }
+    saveChart = db.prepare('INSERT OR REPLACE INTO event_chart(id,history,last_result_cycle_end) VALUES(1,?,?)');
+    const saved = db.prepare('SELECT history,last_result_cycle_end FROM event_chart WHERE id=1').get();
     history = saved ? chartHistory([],JSON.parse(saved.history)) : chartHistory(rows.values());
+    lastResultCycleEnd = saved?.last_result_cycle_end ??
+      [...rows.values()].findLast(row=>!chartResults(row).next().done)?.end ?? null;
     const encoded = JSON.stringify(history);
-    if (encoded !== saved?.history) db.prepare('INSERT OR REPLACE INTO event_chart(id,history) VALUES(1,?)').run(encoded);
+    if (!saved || encoded !== saved.history || lastResultCycleEnd !== saved.last_result_cycle_end) {
+      saveChart.run(encoded,lastResultCycleEnd);
+    }
   }
 
   function advance(now) {
@@ -207,9 +222,10 @@ function createBtcCycles(file) {
     db.exec('BEGIN');
     const winner = closingSide(current);
     db.prepare('UPDATE event_cycles SET points=?,winner=? WHERE id=?').run(JSON.stringify(points),winner,id);
-    rows.set(id,{id,end,condition,target,points,winner});
-    appendChart(history,{points,winner});
-    db.prepare('INSERT OR REPLACE INTO event_chart(id,history) VALUES(1,?)').run(JSON.stringify(history));
+    const row = {id,end,condition,target,points,winner};
+    rows.set(id,row);
+    if (appendChart(history,row)) lastResultCycleEnd = end;
+    saveChart.run(JSON.stringify(history),lastResultCycleEnd);
     if (rows.size > SLOTS) {
       const oldest = rows.keys().next().value;
       db.prepare('DELETE FROM event_cycles WHERE id=?').run(oldest);
@@ -311,7 +327,8 @@ function createBtcCycles(file) {
     const checkpointSeconds = stopped ? null : activeCheckpoint(remaining);
     const recordedCycles = CHART_LIMIT;
     curves ??= {YES:chartCurve(history.YES),NO:chartCurve(history.NO)};
-    return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES']};
+    const lastResultCycleEndAt = lastResultCycleEnd === null ? null : new Date(lastResultCycleEnd).toISOString();
+    return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES'],lastResultCycleEndAt};
   }
 
   function close() {

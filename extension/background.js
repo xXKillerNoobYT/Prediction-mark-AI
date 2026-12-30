@@ -1494,17 +1494,22 @@ async function prepareRatingsEntry(intent,valid,incidentStart,recheck){
 // Only the workflow caller can proceed to Jev, and only after a fresh pair.
 const observerPairWaitMs=60000;
 function startObserver(requested=()=>true,handoff=null,autoAttempt=null){
-  if(observerStartTask)return observerStartTask;
   const epoch=observerStartEpoch;
+  const failed=reason=>({status:'observations_not_ready',reason});
+  if(observerStartTask){
+    if(observerStartTask.epoch===epoch)return observerStartTask.promise;
+    // Let the stopped Start finish before a new one claims or creates tabs.
+    return observerStartTask.promise.then(()=>epoch===observerStartEpoch&&requested()
+      ?startObserver(requested,handoff,autoAttempt):failed('collector_changed'));
+  }
   let open=true;
   const valid=()=>open&&epoch===observerStartEpoch&&requested();
-  const failed=reason=>({status:'observations_not_ready',reason});
   async function start(){
     if(observerBoot&&!await observerBoot)return failed('observer_initialization_failed');
     if(!valid())return failed('collector_changed');
     if(companionStartup){
       let dependency;
-      try{dependency=await messageDeadline(ensureCompanion({retry:true}),globalThis.CompanionStartup.BUDGET_MS+1000);}
+      try{dependency=await messageDeadline(ensureCompanion({retry:true,pendingStart:handoff?undefined:valid}),globalThis.CompanionStartup.BUDGET_MS+1000);}
       catch{dependency={state:'blocked',code:'STARTUP_TIMEOUT'};}
       if(!valid())return failed('collector_changed');
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
@@ -1520,8 +1525,8 @@ function startObserver(requested=()=>true,handoff=null,autoAttempt=null){
         ?{status:'app_entry_blocked',reason}:failed(reason||'observations_unavailable');
     }
   }
-  const task=start().finally(()=>{open=false;if(observerStartTask===task)observerStartTask=null;});
-  observerStartTask=task;
+  const task=start().finally(()=>{open=false;if(observerStartTask?.promise===task)observerStartTask=null;});
+  observerStartTask={epoch,promise:task};
   return task;
 }
 function missingReceiver(error){
@@ -2185,20 +2190,25 @@ async function identifyCollectorTab(tab,kinds,request){
   }catch{return null;}
 }
 const marketHub='https://robinhood.com/prediction-markets';
-function stalledHub(state){
+function stalledHub(state,allowExhaustedCandidate=false){
   const diagnostic=state.collectorDiagnostics,recovery=state.collectorRecovery,now=Date.now();
   const age=now-Date.parse(diagnostic?.at);
+  const candidateCount=diagnostic?.discoveryCandidateCount;
+  const exhaustedWithCandidate=allowExhaustedCandidate&&candidateCount===1&&state.collectorStatus==='recovery_failed'
+    &&diagnostic.recoveryAttemptCount===3&&recovery?.reloads===3;
   // The content script leaves the count null throughout the five-second settle.
   return state.enabled===true&&Number.isSafeInteger(state.collectorCommandId)&&state.collectorCommandId>=0
     &&recovery?.collectorCommandId===state.collectorCommandId&&recovery.lastNow<=now
     &&diagnostic?.sourceUrl===marketHub&&diagnostic.phase==='hub'&&age>=0&&age<5000
-    &&diagnostic.discoveryCandidateCount===0&&diagnostic.plannedAction==='WAIT'&&diagnostic.attemptedAction==='NONE'
+    &&(candidateCount===0||exhaustedWithCandidate)&&diagnostic.plannedAction==='WAIT'&&diagnostic.attemptedAction==='NONE'
     &&(!Number.isFinite(recovery.lastProgressAt)||now-recovery.lastProgressAt>=5000)
     &&(!Number.isFinite(recovery.lastReloadAt)||now-recovery.lastReloadAt>=5000);
 }
 let lastHubProbe=null;
 async function findHubSuccessor(state,request,valid){
-  if(!stalledHub(state)||typeof chrome.tabs.query!=='function'||!valid())return null;
+  const inCapture=!!request.captureOwner;
+  if(!stalledHub(state,inCapture)||typeof chrome.tabs.query!=='function'||!valid())return null;
+  const admittedCandidateCount=state.collectorDiagnostics.discoveryCandidateCount;
   const {eventTabId,spotTabId,collectorCommandId}=state,now=Date.now();
   const navigation=tabNavigationVersions.get(eventTabId),binding=collectorBindingVersion;
   const unchanged=()=>valid()&&binding===collectorBindingVersion&&navigation===tabNavigationVersions.get(eventTabId)
@@ -2206,7 +2216,7 @@ async function findHubSuccessor(state,request,valid){
   const ready=tab=>tab&&!tab.pendingUrl&&tab.status!=='loading'&&!tab.frozen&&!tab.discarded&&!replacedTabs.has(tab.id);
   const hub=await collectorTab(eventTabId);
   if(!unchanged()||!ready(hub)||hub.url?.split('?')[0]!==marketHub)return null;
-  if(request.captureOwner){
+  if(inCapture){
     if(lastHubProbe?.eventTabId===eventTabId&&lastHubProbe.collectorCommandId===collectorCommandId
       &&now-lastHubProbe.at<5000)return null;
     lastHubProbe={eventTabId,collectorCommandId,at:now};
@@ -2219,8 +2229,9 @@ async function findHubSuccessor(state,request,valid){
   if(matches.length!==1||!unchanged())return null;
   const [{tab,result,navigationVersion}]=matches;
   const [origin,target]=await Promise.all([collectorTab(eventTabId),collectorTab(tab.id)]);
-  const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','collectorRecovery','collectorDiagnostics']);
-  if(!unchanged()||!stalledHub(current)||current.collectorCommandId!==collectorCommandId
+  const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','collectorRecovery','collectorDiagnostics','collectorStatus']);
+  if(!unchanged()||!stalledHub(current,inCapture)||current.collectorDiagnostics.discoveryCandidateCount!==admittedCandidateCount
+    ||current.collectorCommandId!==collectorCommandId
     ||current.eventTabId!==eventTabId||current.spotTabId!==spotTabId||!ready(origin)||origin.url!==hub.url
     ||!ready(target)||target.url!==tab.url||replacedTabs.has(tab.id)||navigationVersion!==(tabNavigationVersions.get(tab.id)||0)
     ||!verifiedRole(result,'event',tab,request))return null;
@@ -2388,7 +2399,7 @@ async function collectPaired(request,epoch){
 }
 async function collectPairedTask(request,epoch){
   const expiresAt=request.captureOwner.expiresAt;
-  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics','cyclePublicOnly']);
+  const state=await chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorCommandId','collectorRecovery','eventTransportRecovery','spotRecovery','collectorDiagnostics','collectorStatus','cyclePublicOnly']);
   if(!captureAlive(request.captureOwner))return {status:'superseded'};
   if(!state.enabled)return {status:'inactive'};
   companionStartup?.collected?.(state.collectorCommandId);
@@ -2741,7 +2752,7 @@ function connectObserver(verifiedNow=false){
 }
 // Change the build label with each reviewed local package. A verified marker
 // must name this exact worker as its predecessor. An ordinary wake has no grant.
-const observerWorkerBuild='pmai-20261225-8';
+const observerWorkerBuild='pmai-20261230-1';
 let updateChecking=false;
 function cycleLabel(o,at){
   const start=Date.parse(o?.window?.start),end=Date.parse(o?.window?.end);

@@ -164,6 +164,43 @@ test('S1 startup coalesces concurrent ensures and sends only the fixed native op
 
 const expired=m=>({v:1,requestId:m.requestId,state:'blocked',code:'HOST_REQUEST_EXPIRED'});
 
+for(const retry of [false,true])test('independent '+(retry?'settings retry':'passive bootstrap')+' keeps its transient budget after native expiry',async t=>{
+  const f=fixture((message,port)=>{
+    if(f.sent.length===1){
+      f.advance(19999);
+      port.onMessage.emit(expired(message));
+    }else if(f.sent.length===2){
+      port.onMessage.emit({v:1,requestId:message.requestId,state:'starting',code:'STARTUP_BUSY'});
+    }else port.onMessage.emit(reply(message,{state:'ready_preserved'}));
+  });
+  t.after(()=>f.client.dispose());
+  assert.equal((await f.client.ensure({retry})).state,'ready_preserved');
+  assert.equal(f.sent.length,3);
+  assert.equal(Date.parse(f.sent[2].expiresAt),T+30000);
+});
+
+test('a worker wake cannot dispatch a third request for a suspended explicit timeout recheck',async t=>{
+  const f=fixture((message,port)=>{
+    if(f.sent.length>=3)port.onMessage.emit(reply(message,{state:'ready_preserved'}));
+  });
+  t.after(()=>f.client.dispose());
+  const started=f.client.ensure({retry:true,pendingStart:()=>true});
+  await flush();
+  f.advance(20000);
+  [...f.timers.values()][0].fn();
+  await flush();
+  assert.equal(f.sent.length,2);
+  f.client.dispose();
+  await started;
+  const wake=f.make();
+  t.after(()=>wake.dispose());
+  const boot=await wake.ensure();
+  assert.equal(f.sent.length,2,'a passive wake cannot continue the previous Start’s recheck');
+  assert.equal(boot.code,'STARTUP_TIMEOUT');
+  assert.equal((await wake.ensure({retry:true})).state,'ready_preserved');
+  assert.equal(f.sent.length,3,'an independent settings retry can open its own incident');
+});
+
 test('first native expiry rechecks readiness once inside the original incident',async t=>{
   const f=fixture((m,p)=>{
     if(f.sent.length===1){f.advance(19999);p.onMessage.emit(expired(m));}
@@ -368,7 +405,7 @@ function background(probe){
   const {rig}=fixtureModule('auto-background.test.cjs',text=>{
     const change=(from,to)=>{assert.equal(text.split(from).length,2,from);text=text.replace(from,to);};
     change('function rig({workflowWrites=false','function rig({startupProbe,workflowWrites=false');
-    change('  const context=vm.createContext({chrome,',"  chrome.storage.session=startupProbe.store;chrome.runtime.connectNative=startupProbe.connectNative;\n  const CompanionStartup=require('../extension/companion-startup.js');\n  const context=vm.createContext({chrome,CompanionStartup,");return text;
+    change('  const context=vm.createContext({chrome,',"  chrome.storage.session=startupProbe.store;chrome.runtime.connectNative=startupProbe.connectNative;\n  const Startup=require('../extension/companion-startup.js');\n  const CompanionStartup={...Startup,create:options=>Startup.create({...options,...startupProbe.timing})};\n  const context=vm.createContext({chrome,CompanionStartup,");return text;
   },'{rig}');
   return rig({workflowWrites:true,startupProbe:probe});
 }
@@ -395,6 +432,141 @@ test('Start Observer alone retries an old port block without Jev or Auto activat
   assert.equal(messages.length,2);assert.equal(observer.status,'started');
   assert.equal(r.writes.some(w=>w.body?.action==='start'),false);
   assert.equal(r.events.some(e=>['PREPARE','COMMIT'].includes(e.event)),false);
+});
+
+for(const scenario of ['ready','late reply','stop before recheck','stop during recheck','restart',
+  'busy recheck','busy recheck after Stop','disconnected recheck','disconnected recheck after Stop',
+  'typed expiry then busy','typed expiry then disconnect'])test('Start Observer with a timed-out first native request: '+scenario,async()=>{
+  const saved={observerInitialized:true},checks=[],timers=new Set();
+  const typedExpiry=scenario.startsWith('typed expiry');
+  const failedRecheck=scenario.includes('busy')?'busy':scenario.includes('disconnect')?'disconnected':null;
+  let now=T;
+  const r=background({store:{async get(key){return {[key]:saved[key]};},async set(value){Object.assign(saved,value);}},
+    timing:{now:()=>now,setTimer(fn){timers.add(fn);return fn;},clearTimer:fn=>timers.delete(fn),delay:async ms=>{now+=ms;}},
+    connectNative(){let receive,disconnected;const port={closed:false,onMessage:{addListener(fn){receive=fn;}},onDisconnect:{addListener(fn){disconnected=fn;}},
+      postMessage(message){
+        checks.push({message,port,ready:()=>receive(reply(message)),expire:()=>receive(expired(message)),disconnected,
+          busy:()=>receive({v:1,requestId:message.requestId,state:'starting',code:'STARTUP_BUSY'})});
+        if(failedRecheck&&checks.length>2)queueMicrotask(()=>receive({v:1,requestId:message.requestId,state:'blocked',code:'PORT_OWNER_UNVERIFIED'}));
+      },disconnect(){port.closed=true;}};return port;}});
+  Object.assign(r.state,{enabled:false,eventTabId:null,spotTabId:null,collectorReadyCommandId:null,observationBinding:null});
+  Object.assign(r.provider,{running:false,configured:false});
+  const queries=[],opened=[];
+  const stop=['stop during recheck','restart'].includes(scenario)||scenario.endsWith('after Stop');
+  const query=r.tabs.query;
+  r.tabs.query=async options=>{
+    queries.push(options);
+    return (await query(options)).filter(tab=>tab.id===1||opened.length>0);
+  };
+  r.tabs.create=async options=>{opened.push(structuredClone(options));return {id:2};};
+  await flush();
+  const start=()=>r.invoke({type:'OBSERVER_START'});
+  const task=start(),duplicate=start();
+  await flush();
+  assert.equal(checks.length,1,'the explicit Start joins the pending boot check');
+  assert.equal(queries.length,0);
+  assert.equal(timers.size,1);
+  if(scenario==='stop before recheck')assert.equal((await r.invoke({type:'OBSERVER_CANCEL_START'})).status,'received');
+  now=Date.parse(checks[0].message.expiresAt)-(typedExpiry?1:0);
+  if(typedExpiry)checks[0].expire();
+  else if(scenario==='late reply')checks[0].ready();
+  else [...timers][0]();
+  await flush();
+  if(scenario==='stop before recheck'){
+    assert.deepEqual((await Promise.all([task,duplicate])).map(result=>result.reason),['collector_changed','collector_changed']);
+    assert.equal(checks.length,1);
+    assert.equal(r.state.enabled,false);
+    assert.equal(queries.length,0);
+    return;
+  }
+  assert.equal(checks.length,2,'one explicit Start must recheck when the first request times out within its incident');
+  assert.equal(checks[0].port.closed,true);
+  assert.notEqual(checks[1].message.requestId,checks[0].message.requestId);
+  assert.equal(Date.parse(checks[1].message.expiresAt),T+30000);
+  checks[0].ready();
+  await flush();
+  assert.equal(queries.length,0,'an expired request cannot authorize discovery');
+  if(stop)assert.equal((await r.invoke({type:'OBSERVER_CANCEL_START'})).status,'received');
+  const replacement=scenario==='restart'?start():null;
+  if(failedRecheck){
+    assert.equal(now,T+(typedExpiry?20999:21000));
+    checks[1][failedRecheck]();
+    const results=await Promise.all([task,duplicate]);
+    assert.equal(checks.length,2,'a timeout recheck refusal must not dispatch a third readiness request');
+    assert.deepEqual(results.map(result=>result.status),Array(2).fill(stop?'observations_not_ready':'companion_not_ready'));
+    assert.equal(r.state.companionStartup.state,'blocked');
+    assert.equal(r.state.companionStartup.code,typedExpiry?'HOST_REQUEST_EXPIRED':'STARTUP_TIMEOUT');
+    assert.equal(r.state.enabled,false);
+    assert.equal(queries.length,0);
+    assert.equal(r.writes.some(w=>w.body.active===true||w.body.action==='start'),false);
+    return;
+  }
+  now=T+24000;
+  checks[1].ready();
+  const results=await Promise.all([task,duplicate]);
+  assert.deepEqual(results.map(result=>result.status),Array(2).fill(stop?'observations_not_ready':'started'));
+  assert.equal(queries.length,stop?0:2);
+  assert.equal(r.state.enabled,!stop);
+  if(replacement){
+    await flush();
+    assert.equal(checks.length,3,'a new Start must get its own readiness check after Stop');
+    assert.equal(queries.length,0);
+    checks[2].ready();
+    assert.equal((await replacement).status,'started');
+  }
+  const started=!stop||replacement!==null;
+  assert.equal(r.writes.filter(w=>w.url.endsWith('/collector')&&w.body.active===true).length,started?1:0);
+  assert.deepEqual(opened,started?[{url:'https://robinhood.com/crypto/BTC',active:false}]:[]);
+  if(started){
+    assert.equal(r.state.eventTabId,1);
+    assert.equal(r.state.spotTabId,2);
+    assert.equal(r.state.observationBinding.collectorCommandId,r.state.collectorCommandId);
+  }
+  assert.equal(r.provider.running,false);
+  assert.equal(r.writes.some(w=>w.body?.action==='start'),false);
+  assert.equal(r.events.some(e=>['ARM','PREPARE','COMMIT'].includes(e.event)),false);
+});
+
+for(const scenario of ['canceled cached Start','canceled before dispatch','authorized settings retry','passive bootstrap'])test('Observer Stop during bootstrap lookup: '+scenario,async()=>{
+  const lookup=Promise.withResolvers(),reservation=Promise.withResolvers(),release=Promise.withResolvers(),checks=[];
+  const previous={v:1,incidentId:ID,attempts:1,openedAt:T-60000,deadlineAt:T-30000,
+    state:'blocked',code:'STARTUP_TIMEOUT',readyAt:null};
+  const passive=scenario==='passive bootstrap',settings=scenario==='authorized settings retry';
+  const beforeDispatch=scenario==='canceled before dispatch';
+  const saved={observerInitialized:true};
+  let first=true;
+  const r=background({store:{async get(key){
+    if(key===Startup.KEY&&first){
+      first=false;
+      await lookup.promise;
+      if(!passive)saved[key]=previous;
+    }
+    return {[key]:saved[key]};
+  },async set(value){
+    Object.assign(saved,value);
+    if(beforeDispatch&&value[Startup.KEY]?.state==='starting'){
+      reservation.resolve();
+      await release.promise;
+    }
+  }},timing:{now:()=>T},
+  connectNative(){let receive;return {onMessage:{addListener(fn){receive=fn;}},onDisconnect:{addListener(){}},disconnect(){},
+    postMessage(message){checks.push(message);queueMicrotask(()=>receive(reply(message)));}};}});
+  Object.assign(r.state,{enabled:false,eventTabId:null,spotTabId:null});
+  await flush();
+  const start=r.invoke({type:'OBSERVER_START'});
+  await flush();
+  const settingsRetry=settings?r.invoke({type:'COMPANION_ENSURE',retry:true},
+    {id:'owned',url:'chrome-extension://owned/settings.html'}):null;
+  if(beforeDispatch){lookup.resolve();await reservation.promise;}
+  assert.equal((await r.invoke({type:'OBSERVER_CANCEL_START'})).status,'received');
+  lookup.resolve();
+  release.resolve();
+  assert.equal((await start).reason,'collector_changed');
+  if(settingsRetry)assert.equal((await settingsRetry).state,'ready_started');
+  assert.equal(checks.length,passive||settings?1:0,'Stop can retire only the canceled Start’s lookup continuation');
+  assert.equal(r.state.companionStartup.state,passive||settings?'ready_started':'blocked');
+  assert.equal(r.state.enabled,false);
+  assert.equal(r.writes.some(w=>w.body.active===true||w.body.action==='start'),false);
 });
 for(const stop of [false,true])test('Manual native expiry recheck '+(stop?'honors Stop':'starts the provider once'),async()=>{
   const saved={},messages=[],recheck=Promise.withResolvers();
