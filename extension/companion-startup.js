@@ -100,15 +100,17 @@
         catch{pending=null;clearTimer(item.timer);reject(failure('HOST_DISCONNECTED'));detach();}
       });
     }
-    async function run({retry=false,refresh=false,observerCommand=null,stillCurrent=()=>true},hasPendingStart){
+    async function run({retry=false,refresh=false,observerCommand=null,stillCurrent=()=>true},active){
       if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
       if(READY.has(current.state)&&port&&!refresh&&!retry)return status();
       if(!store?.get||!store?.set)return publish('blocked','HOST_STATE_UNAVAILABLE');
+      const canceled=()=>retry&&!active.independentRetry&&active.pendingStart?.()!==true;
       try{
         const stored=(await store.get(KEY))[KEY],at=now();
         let attempted=false,startTimeout=null;
         if(stored!==undefined&&!validRecord(stored,at))return publish('blocked','HOST_STATE_UNAVAILABLE');
         record=stored||null;
+        if(canceled())return publish('blocked',record?.state==='blocked'?record.code:'HOST_REQUEST_EXPIRED',true);
         const stable=record&&READY.has(record.state)&&record.readyAt!==null&&at-record.readyAt>=BUDGET_MS;
         const gap=record?.reconnect;
         // Worker suspension can interrupt the reservation, the request or a
@@ -129,7 +131,7 @@
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
           const before=now();
           if(before<record.openedAt)return publish('blocked','HOST_STATE_UNAVAILABLE');
-          if(startTimeout&&!hasPendingStart())return publish('blocked',startTimeout.code);
+          if(startTimeout&&!startTimeout.current())return publish('blocked',startTimeout.record.code);
           if(record.attempts>=MAX_ATTEMPTS||before>=record.deadlineAt){
             record={...record,state:'blocked',code:'STARTUP_BUDGET_EXHAUSTED'};await persist();return publish('blocked',record.code,!attempted);
           }
@@ -142,10 +144,14 @@
             if(now()<=before)return publish('blocked','HOST_STATE_UNAVAILABLE');
             continue;
           }
-          record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();publish('starting',record.code);
-          if(startTimeout&&!hasPendingStart()){
-            record=startTimeout;await persist();return publish('blocked',record.code);
+          const previous=record;
+          record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();
+          if(canceled()||startTimeout&&!startTimeout.current()){
+            const prior=startTimeout?.record??(previous.attempts===0&&stored?.state==='blocked'?stored:previous);
+            record=prior.state==='blocked'?prior:{...prior,state:'blocked',code:'HOST_REQUEST_EXPIRED'};
+            await persist();return publish('blocked',record.code);
           }
+          publish('starting',record.code);
           // A Stop or a new command may have won while reserving the attempt.
           if((watchdog||recover||resuming)&&!stillCurrent()){
             // The automatic request expired before dispatch. Preserve a prior
@@ -155,7 +161,6 @@
           }
           const deadline=Math.min(record.deadlineAt,now()+REQUEST_MS);
           let reply,recheckExpiry=false;
-          startTimeout=null;
           attempted=true;
           try{
             reply=await request(deadline);
@@ -164,6 +169,11 @@
           }catch(error){reply={state:'blocked',code:code(error?.code)};}
           record.checkedAt=now();
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
+          // The timeout recheck uses one request. A busy or disconnected host
+          // cannot turn it into the ordinary transient retry loop.
+          if(startTimeout&&(TRANSIENT.has(reply.code)||READY.has(reply.state)&&!startTimeout.current())){
+            reply={state:'blocked',code:startTimeout.record.code};
+          }
           if(READY.has(reply.state)){
             record={...record,state:reply.state,code:reply.code,readyAt:now()};await persist();publish(reply.state,reply.code);
             try{onReady(status());}catch{}return status();
@@ -173,8 +183,10 @@
             record={...record,state:'blocked',code:reply.code};
             // The native request can time out before the incident ends. A current
             // explicit Start can use the remaining time for a new readiness check.
+            const pendingStart=active.pendingStart;
             startTimeout=reply.code==='STARTUP_TIMEOUT'&&record.attempts===1
-              &&record.checkedAt>=before&&record.checkedAt<record.deadlineAt&&hasPendingStart()?record:null;
+              &&record.checkedAt>=before&&record.checkedAt<record.deadlineAt&&pendingStart?.()===true
+              ?{record,current:pendingStart}:null;
             await persist();
             if(!recheckExpiry&&!startTimeout)publish('blocked',reply.code);
           }
@@ -184,14 +196,17 @@
         }
       }catch{detach();return publish('blocked','HOST_STATE_UNAVAILABLE');}
     }
-    function ensure(options={}){
+    function ensure(options={},independentRetry=options.retry===true&&!options.pendingStart){
       if(inFlight){
         // A deliberate retry can join an active native check, never a cache lookup.
         const active=inFlight;
         active.pendingStart=options.pendingStart??active.pendingStart;
+        active.independentRetry||=independentRetry;
         if(options.retry&&!active.retry){
-          active.followup??=active.task.then(result=>result.cached||active.reused
-            ?ensure({retry:true,pendingStart:active.pendingStart}):result);
+          active.followup??=active.task.then(result=>{
+            if(!(result.cached||active.reused)||!active.independentRetry&&active.pendingStart?.()!==true)return result;
+            return ensure({retry:true,pendingStart:active.pendingStart},active.independentRetry);
+          });
           return active.followup;
         }
         // Boot and the reconnect alarm can wake the same worker. A commandless
@@ -204,8 +219,8 @@
         return active.task;
       }
       const active={retry:!!options.retry,observer:command(options.observerCommand),reused:READY.has(current.state)&&!!port&&!options.refresh,
-        pendingStart:options.pendingStart};
-      const task=run(options,()=>active.pendingStart?.()===true);active.task=task;inFlight=active;
+        pendingStart:options.pendingStart,independentRetry};
+      const task=run(options,active);active.task=task;inFlight=active;
       task.finally(()=>{if(inFlight===active)inFlight=null;});return task;
     }
     function dispose(){closed=true;if(pending){const item=pending;pending=null;clearTimer(item.timer);item.reject(failure('HOST_DISCONNECTED'));}detach();}
