@@ -8,7 +8,7 @@ const historyUrl='https://robinhood.com/account/history?type=eventContracts';
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 // The default 40-cent ask has a positive six-cent edge after both fees (EV 5).
 const limits={maxSpendCents:500,maxContracts:10,maxOrders:10,minRating:5,roundLimit:5,runningCostCentsPerOrder:2,maxPriceCents:99,maxContractsPerCycle:1};
-function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,auditMode='manual',priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead,mockGuardedQuote=false}={}){
+function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNativeHold=false,completionObserved=false,donePending=false,receiptDiagnostic,diagnosticDelay=0,beforeWrite=null,beforeJournalRead=null,afterMockNativeClick,beforeNativePause,pauseHook=null,pauseUnknown=false,pauseOrder,realWorkflow=false,workflowDelay,resumeSafety,continueManual,promoteRatings,beforeProviderStatus,executionModule=OwnExecution,nativeStatus='FILLED',reviewFees=2,initialState={},offset=0,marketAt=T+offset,feed=false,priorMarket=null,auditMode='manual',priorAckGeneration='fixture',priorAckFailures=0,reviewChange,refusalTransform=value=>value,historyRead,mockGuardedQuote=false,fullRestart=false,captureSubmissionTime=false}={}){
   let now=marketAt,listener,changeListener,book=null,review=null,clicks=0,writeCount=0,workflowState='stopped',mode='manual',readReceipt=null,preparedEntryQuote=null;
   const events=[],writes=[],publicRequests=[],quarter=Math.floor(now/900000)*900000,settlementRows=[];
   const clock=new Intl.DateTimeFormat('en-US',{hour:'numeric',minute:'2-digit',timeZoneName:'short',timeZone:'America/New_York'});
@@ -63,7 +63,7 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
       if(receiptDiagnostic!==undefined){now+=diagnosticDelay;return {clicked:true,receiptDiagnostic,observedAt:now,receivedAt:now};}
        const status=typeof nativeStatus==='function'?nativeStatus(clicks):nativeStatus;
        const brokerOrderId=offset?'own-broker-next':'own-broker-'+clicks;
-       return {clicked:true,donePending,receipt:{brokerOrderId,status,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
+       return {clicked:true,donePending,...(captureSubmissionTime?{submittedAt:now}:{}),receipt:{brokerOrderId,status,side:r.side,quantity:r.quantity,limitCents:r.limitCents,
           filledQuantity:status==='FILLED'?r.quantity:0,remainingQuantity:['ACKNOWLEDGED','PENDING'].includes(status)?r.quantity:0,feeCents:reviewFees,feeUnit:'cents',observedAt:now,receivedAt:now,sourceUpdatedAt:now},observedAt:now,receivedAt:now};}};
   const controller=Controller.create({adapter,readExecutionBook:()=>book,now:()=>now});
   const nativeReply=()=>{const value=controller.reconcile(1);const {snapshot,...order}=value;return {snapshot,status:{kind:'OFF'},order};};
@@ -176,6 +176,16 @@ function fixture({writeFault=false,lostReply=false,transportLost=false,forgedNat
   if(historyRead){
     chrome.tabs.onActivated={addListener(fn){this.fire=fn;}};
     chrome.tabs.onUpdated={addListener(fn){this.fire=fn;}};
+  }
+  if(fullRestart){
+    const session={};
+    chrome.storage.session={
+      async get(keys){
+        return structuredClone(Object.fromEntries([keys].flat().filter(key=>Object.hasOwn(session,key)).map(key=>[key,session[key]])));
+      },
+      async set(value){Object.assign(session,structuredClone(value));}
+    };
+    provider.running=false;
   }
   vm.runInContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),context);
   const call=(message,sender={id:'fixture',url:'chrome-extension://fixture/sidepanel.html'})=>new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('synthetic handler timeout')),message.type==='WORKFLOW_START'?7000:3000);const used=listener(message,sender,value=>{clearTimeout(timer);resolve(value);});if(used===false){clearTimeout(timer);reject(Error('synthetic unsupported handler'));}});
@@ -370,6 +380,59 @@ for(const mode of ['manual','auto'])for(const signal of ['held','pending','fille
   else{await tick();await tick();assert.equal(f.clicks(),1);assert.equal(f.state.appOwnedEntryJournal.ledger.attempts[0].side,'NO');}
 });
 
+for(const [mode,terminal,successor] of [['manual','SETTLED',8],['auto','EXPIRED',1]]){
+  test(`SUBMISSION TIMING worker History reconciles the original ${mode} dispatch at successor ${successor}`,async()=>{
+    const start=Math.floor(T/900000)*900000,end=start+900000,submittedAt=end-241000;
+    const side=mode==='manual'?'YES':'NO';
+    const executionModule={...OwnExecution,submissionIntervalReport:rows=>({count:rows.length,entry:rows[0]})};
+    const original=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>{},marketAt:submittedAt,nativeStatus:'PENDING',
+      captureSubmissionTime:true,executionModule});
+    Object.assign(original.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+    original.provider.estimateValidity={forecastCurrent:true};
+    original.offer(side,20);
+    await original.capture();
+    await original.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+    assert.equal((await original.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true})).state,'running');
+    if(mode==='manual'){
+      const reviewId=await original.prepare({side});
+      assert.equal((await original.call({type:'privateTicket',event:'COMMIT',reviewId})).order.kind,'PENDING');
+    }else await vm.runInContext('autoSession.tick()',original.context);
+    assert.equal(original.clicks(),1);
+    const order=original.state.appOwnedEntryJournal.ledger.attempts[0];
+    const before=await original.call({type:'OWN_POOL_STATUS'});
+    assert.deepEqual(before.submissionIntervals?.count,1);
+    assert.equal(before.submissionIntervals.entry.submittedAt,submittedAt);
+    assert.equal(before.submissionIntervals.entry.state,'PENDING');
+    assert.equal(before.entrySubmissions,undefined);
+
+    let privateReads=0,rows=[];
+    const marketAt=start+successor*900000+1000;
+    const restart=fixture({feed:true,realWorkflow:true,fullRestart:true,marketAt,executionModule,
+      initialState:structuredClone(original.state),historyRead:()=>{privateReads++;return rows;}});
+    assert.equal(await vm.runInContext('observerBoot',restart.context),true);
+    assert.equal((await vm.runInContext('checkPredictHistory(true)',restart.context)).status,'inactive');
+    assert.equal(privateReads,0);
+    assert.equal((await restart.call({type:'OWN_POOL_STATUS'})).submissionIntervals.entry.state,'PENDING');
+    rows=[{brokerOrderId:order.brokerOrderId,sourceUrl:order.sourceUrl,side,quantity:1,limitCents:order.limitCents,
+      status:terminal,filledQuantity:terminal==='SETTLED'?1:0,remainingQuantity:0,
+      feeCents:order.confirmedFeeCents,feeUnit:'cents',sourceUpdatedAt:marketAt}];
+    if(terminal==='SETTLED')Object.assign(rows[0],{priceCents:order.limitCents,
+      debitCents:order.limitCents+order.confirmedFeeCents,netPayoutCents:100});
+    assert.equal((await restart.call({type:'OWN_HISTORY_READ'})).updated,1);
+    assert.equal((await restart.call({type:'OWN_HISTORY_READ'})).updated,0);
+    const {count,entry}= (await restart.call({type:'OWN_POOL_STATUS'})).submissionIntervals;
+    assert.equal(count,1);
+    assert.equal(entry.submittedAt,submittedAt);
+    assert.equal(entry.marketWindow.end,iso(end));
+    assert.equal(entry.state,terminal);
+    assert.equal(entry.actual?.netCents,terminal==='SETTLED'?100-order.limitCents-order.confirmedFeeCents:undefined);
+    const workflow=await restart.call({type:'WORKFLOW_STATUS'});
+    assert.equal(workflow.state,'stopped');
+    assert.equal(workflow.automatic.state,'disarmed');
+    assert.equal(restart.clicks(),0);
+  });
+}
+
 for(const mode of ['manual','auto'])test(mode+' retains an observed same-market entry across enrollment and document replacement',async()=>{
   const f=fixture({feed:true,realWorkflow:true});
   f.provider.estimateValidity={forecastCurrent:true};
@@ -552,12 +615,12 @@ test('paired observations send only matched payout counts from both Activity win
   const f=fixture({feed:true,realWorkflow:true});
   await f.capture();
   const first=JSON.parse(f.publicRequests.find(r=>r.url.endsWith('/records')).body);
-  assert.deepEqual(first.matchedPayouts,{checkedAt:T,interval:{index:8,payoutProbability:.5}});
+  assert.equal(first.matchedPayouts,undefined);
   assert.equal(f.state.verifiedPredictActivity,undefined);
   await f.ready();
   const zero=await f.call({type:'OWN_POOL_STATUS'});
   const afterStart=JSON.parse(f.publicRequests.filter(r=>r.url.endsWith('/records')).at(-1).body);
-  assert.deepEqual(afterStart.matchedPayouts.interval,{index:8,payoutProbability:.5});
+  assert.equal(afterStart.matchedPayouts,undefined);
   assert.equal(f.provider.running,true);
   assert.equal(zero.evHistory.settled,0);
   assert.equal(zero.evHistory.actualRate,null);
@@ -588,31 +651,32 @@ test('paired observations send only matched payout counts from both Activity win
     return JSON.parse(records[0].body).matchedPayouts;
   }
   const last14Days={wins:2,losses:1,coverage:'complete'},latest100={wins:80,losses:20,coverage:'complete'};
-  const interval={index:8,payoutProbability:.5};
-  assert.deepEqual(await capture({}),{checkedAt:T,last14Days,latest100,interval});
+  const counts={checkedAt:T,last14Days,latest100};
+  assert.deepEqual(await capture({}),counts);
   const book=await f.call({type:'OWN_POOL_STATUS'});
   assert.equal(book.evHistory.actualRate,.8);
   assert.equal(book.evHistory.evRate,.5);
-  assert.deepEqual(await capture({latestCovered:false}),{checkedAt:T,last14Days,latest100:{...latest100,coverage:'partial'},interval});
+  assert.deepEqual(await capture({latestCovered:false}),{checkedAt:T,last14Days,latest100:{...latest100,coverage:'partial'}});
   assert.deepEqual(await capture({omitted:[Date.parse(historicalFills[0].marketWindow.start)]}),
-    {checkedAt:T,last14Days:{wins:1,losses:1,coverage:'partial'},latest100:{wins:79,losses:21,coverage:'partial'},interval});
+    {checkedAt:T,last14Days:{wins:1,losses:1,coverage:'partial'},latest100:{wins:79,losses:21,coverage:'partial'}});
   const timed=count=>({...activity,fills:activity.fills.map((row,i)=>({...row,
     filledAt:Date.parse(row.marketWindow.start)+(i<count?241000:271000)}))});
-  assert.deepEqual(await capture({activity:timed(29)}),{checkedAt:T,last14Days,latest100,
-    interval:{index:8,payoutProbability:24/59}});
+  assert.deepEqual(await capture({activity:timed(29)}),counts);
+  assert.equal((await f.call({type:'PREDICT_ACTIVITY_STATUS'})).intervals.rows[8].preview.payoutProbability,24/59);
   const thirty=timed(30);
-  assert.deepEqual(await capture({activity:thirty}),{checkedAt:T,last14Days,latest100,
-    interval:{index:8,payoutProbability:25/60}});
+  assert.deepEqual(await capture({activity:thirty}),counts);
   const {intervals}=await f.call({type:'PREDICT_ACTIVITY_STATUS'});
   assert.equal(intervals.rows[8].sample,30);
+  assert.equal(intervals.rows[8].preview.payoutProbability,25/60);
   assert.equal(intervals.rows[9].sample,71);
   assert.doesNotMatch(JSON.stringify(intervals),/private-history|ledgerId|profileScope|brokerOrderId|marketWindow|filledAt/);
   const correction={activity:thirty,missingPayouts:[Date.parse(thirty.fills[0].marketWindow.start)]};
-  assert.deepEqual((await capture(correction)).interval,{index:8,payoutProbability:25/59});
+  assert.deepEqual(await capture(correction),{checkedAt:T,last14Days,latest100:{...latest100,coverage:'partial'}});
   const corrected=(await f.call({type:'PREDICT_ACTIVITY_STATUS'})).intervals.rows[8];
   assert.equal(corrected.sample,29);
   assert.equal(corrected.entries,30);
   assert.equal(corrected.ambiguous,1);
+  assert.equal(corrected.preview.payoutProbability,25/59);
   for(const change of [{checkedAt:T-900000},{checkedAt:T+1},{activity:{...activity,profileScope:'unrelated'}},{activity:null}]){
     assert.equal(await capture(change),undefined);
   }
@@ -5271,6 +5335,10 @@ async function manualPanel(f,page='sidepanel'){
     addEventListener(event,fn){this[event]=(input={type:event,isTrusted:true,currentTarget:this})=>fn(input);}
   }]));
   const get=id=>nodes.get(id),messages=[];
+  nodes.set('entryPeriod',{...get('entryPeriod'),options:[],
+    replaceChildren(...options){this.options=options;this.value=options[0]?.value??'';},
+    get selectedIndex(){return this.options.findIndex(option=>option.value===this.value);}
+  });
   let changed,tick;
   const {Date:Clock,chrome}=f.context;
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/popup.js'),'utf8'),{
@@ -5278,6 +5346,7 @@ async function manualPanel(f,page='sidepanel'){
     AutoPolicy:require('../extension/auto-policy.js'),ResearchReview:require('../extension/research-review.js'),
     Proposals:{...Proposals,entryDecision:(p,min,at=Clock.now())=>Proposals.entryDecision(p,min,at)},
     Date:Clock,AbortSignal,setTimeout,clearTimeout,setInterval(fn){tick=fn;},
+    Option:function(text,value){this.text=String(text);this.value=String(value);},
     document:{visibilityState:'visible',body:{dataset:{surface:html.match(/data-surface="([^"]+)"/)[1]}},getElementById:get,
       createElement(){return {appendChild(){}};}},
     chrome:{storage:{local:chrome.storage.local,onChanged:{addListener(fn){changed=fn;}}},
@@ -6177,6 +6246,107 @@ for(const side of ['YES','NO'])test('REVIEW SAFETY armed Auto waits without cons
   assert.equal(attempts.length,1);
   assert.equal(attempts[0].side,side);
   assert.equal(attempts[0].state,'FILLED');
+});
+
+for(const mode of ['manual','auto'])for(const outcomeSource of ['broker history','public result'])
+test('Cold reopen from '+mode+' recovers a late result from '+outcomeSource,async()=>{
+  const side=mode==='manual'?'YES':'NO',winner='YES';
+  const original=fixture({feed:true,realWorkflow:true,workflowDelay:async()=>{}});
+  Object.assign(original.provider.safety,{observerGeneration:'fixture',observerInstanceId:'owned-worker'});
+  original.provider.estimateValidity={forecastCurrent:true};
+  original.offer(side,20);
+  await original.capture();
+  await original.call({type:'OWN_POOL_ENROLL',declared:true,noUnconfirmedAppOrders:true,declaredCapCents:500});
+  const started=await original.call({type:'WORKFLOW_START',mode,cycleLimit:5,limits,requireStopped:true});
+  assert.equal(started.state,'running');
+  if(mode==='auto')await vm.runInContext('autoSession.tick()',original.context);
+  else assert.equal((await original.call({type:'privateTicket',event:'COMMIT',reviewId:await original.prepare({side})})).order.kind,'FILLED');
+  assert.equal(original.clicks(),1);
+  const round=original.state.observation;
+  const prior=journalState(original);
+  const order=prior.appOwnedEntryJournal.ledger.attempts[0];
+  assert.equal(order.state,'FILLED');
+  const at=Date.parse(round.window.end)+1000;
+  const paid=side===winner?100:0;
+  let historyReads=0,rows=[];
+  const reopen=fixture({feed:true,realWorkflow:true,fullRestart:true,marketAt:at,
+    initialState:structuredClone(original.state),historyRead:()=>{historyReads++;return rows;}});
+  assert.equal(await vm.runInContext('observerBoot',reopen.context),true);
+  assert.equal(reopen.state.enabled,false);
+  assert.equal(reopen.state.jevRunning,false);
+  const status=()=>reopen.call({type:'OWN_POOL_STATUS'});
+  assert.deepEqual([(await status()).appHistory.pending,(await status()).appHistory.settled],[1,0]);
+
+  reopen.advance(7*900000);
+  const availableAt=at+7*900000;
+  assert.equal(availableAt-Date.parse(round.window.start),8*900000+1000);
+  const publicResult={roundKey:round.roundKey,sourceUrl:round.sourceUrl,window:round.window,
+    condition:round.terms.condition,threshold:round.terms.threshold,winner,observedAt:iso(availableAt)};
+  if(outcomeSource==='public result'){
+    reopen.settlementRows.push(publicResult,publicResult);
+  }else{
+    const latest={brokerOrderId:order.brokerOrderId,sourceUrl:order.sourceUrl,side:order.side,quantity:order.quantity,
+      limitCents:order.limitCents,status:'SETTLED',filledQuantity:order.filledQuantity,remainingQuantity:0,
+      feeCents:order.confirmedFeeCents,feeUnit:'cents',sourceUpdatedAt:availableAt,
+      priceCents:order.limitCents,debitCents:order.limitCents+order.confirmedFeeCents,netPayoutCents:paid};
+    const beforeAlarm=historyReads;
+    assert.equal((await vm.runInContext('checkPredictHistory(true)',reopen.context)).status,'inactive');
+    assert.equal(historyReads,beforeAlarm);
+    for(const rejected of [[{...latest,side:side==='YES'?'NO':'YES'}],[latest,latest],[{...latest,sourceUpdatedAt:order.createdAt}]]){
+      rows=rejected;
+      assert.equal((await reopen.call({type:'OWN_HISTORY_READ'})).updated,0);
+      assert.equal(reopen.state.appOwnedSettledCosts,undefined);
+      assert.equal((await status()).appHistory.pending,1);
+    }
+    rows=[{...latest,netPayoutCents:undefined}];
+    assert.equal((await reopen.call({type:'OWN_HISTORY_READ'})).updated,1);
+    assert.equal(reopen.state.appOwnedSettledCosts,undefined);
+    assert.equal((await status()).appHistory.pending,1);
+    rows=[latest];
+    assert.equal((await reopen.call({type:'OWN_HISTORY_READ'})).updated,0);
+    assert.equal(reopen.state.appOwnedEntryJournal.ledger.attempts[0].state,'SETTLED');
+    assert.equal(reopen.state.appOwnedSettledCosts.rows[0].netPayoutCents,paid);
+    const settled=structuredClone(reopen.state.appOwnedEntryJournal);
+    assert.equal((await reopen.call({type:'OWN_HISTORY_READ'})).updated,0);
+    assert.deepEqual(reopen.state.appOwnedEntryJournal,settled);
+  }
+  const workflow=await reopen.call({type:'WORKFLOW_STATUS'});
+  assert.equal(workflow.state,'stopped');
+  assert.equal(workflow.automatic.state,'disarmed');
+  assert.equal(reopen.clicks(),0);
+  assert.equal(reopen.publicRequests.some(req=>req.url.endsWith('/provider/control')&&JSON.parse(req.body).action==='start'),false);
+  const expected=paid?[1,0,1]:[0,1,1];
+  const assertOutcome=({appHistory})=>assert.deepEqual([appHistory.wins,appHistory.losses,appHistory.settled],expected);
+  const book=await status();
+  assertOutcome(book);
+  if(outcomeSource==='broker history'){
+    assert.equal((await reopen.call({type:'PREDICT_ACTIVITY_READ'})).status,'inactive');
+    assert.equal(book.evHistory.settled,0);
+    const realized=[{start:round.window.start,netCents:paid-order.limitCents-order.confirmedFeeCents}];
+    assert.deepEqual(book.realizedCycles,realized);
+
+    const saved=structuredClone(reopen.state);
+    let restoredHistoryReads=0;
+    const restored=fixture({fullRestart:true,marketAt:availableAt,initialState:saved,
+      historyRead:()=>{restoredHistoryReads++;return [];}});
+    restored.settlementRows.offline=true;
+    await vm.runInContext('observerBoot',restored.context);
+    const result=await restored.call({type:'OWN_POOL_STATUS'});
+    assertOutcome(result);
+    assert.deepEqual(result.realizedCycles,realized);
+    assert.deepEqual(journalState(restored),journalState(reopen));
+    assert.equal(restoredHistoryReads,0);
+    assert.equal(restored.clicks(),0);
+
+    const conflicting={...publicResult,winner:'NO'};
+    for(const rows of [[conflicting],[publicResult,conflicting],[{...publicResult,threshold:publicResult.threshold+1}]]){
+      reopen.settlementRows.splice(0,reopen.settlementRows.length,...rows);
+      reopen.advance(31000);
+      const {appHistory,realizedCycles}=await status();
+      assert.deepEqual([appHistory.wins,appHistory.losses,appHistory.settled,appHistory.pending],[0,0,0,1]);
+      assert.deepEqual(realizedCycles,[]);
+    }
+  }
 });
 
 for(const mode of ['manual','auto'])for(const nativeStatus of ['PENDING','FILLED']){

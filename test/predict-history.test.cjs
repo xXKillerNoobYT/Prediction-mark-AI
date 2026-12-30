@@ -246,9 +246,12 @@ const fields={'Order ID':'order-known','Status':'Filled','Side':'Yes','Action':'
   'Remaining contracts':'0','Limit price':'40¢','Total fees':'$0.02','Updated at':'2026-12-09T01:00:00Z'};
 function dom(list){
   const visible=()=>[1];
-  const rows=list.map(({values,links,hidden,borrowed})=>{
+  const rows=list.map(({values,links,hidden,borrowed,times})=>{
     const nodes=Object.entries(values).map(([textContent,value])=>{
-      const dd={tagName:'DD',textContent:value,getClientRects:visible,querySelector:()=>null};
+      const clocks=(times?.[textContent]??[]).map(clock=>({getClientRects:clock.hidden?()=>[]:visible,
+        closest:selector=>clock.foreign?null:selector==='dl'?fields:scope,
+        getAttribute:name=>name==='datetime'?clock.datetime:null}));
+      const dd={tagName:'DD',textContent:value,getClientRects:visible,querySelector:()=>clocks[0]??null,querySelectorAll:()=>clocks};
       return {textContent,getClientRects:hidden?()=>[]:visible,nextElementSibling:dd,closest:selector=>selector==='dl'?fields:scope};
     });
     const nested=borrowed?[...borrowed].map(([textContent,value])=>({textContent,getClientRects:visible,closest:()=>null,
@@ -272,6 +275,44 @@ test('Predict history returns only permitted precise receipt rows from the event
     assert.deepEqual(History.readRows(d,url,['order-known'],time),[]);
   }
   assert.deepEqual(History.readRows(d,URL,['unmatched'],time),[]);
+});
+test('SUBMISSION HISTORY accepts only an explicit precise submit time on the matching History card',()=>{
+  const read=values=>History.readRows(dom([page({...fields,...values})]),URL,['order-known'],time)[0];
+  const timestamp=Date.parse('2026-12-09T00:59:01Z');
+  assert.equal(read({'Submitted at':'2026-12-09T00:59:01Z'}).submittedAt,timestamp);
+  assert.equal(read({Submitted:'Dec 8, 2026 at 7:59:01 PM EST'}).submittedAt,timestamp);
+  for(const entry of [{Submitted:'Dec 8, 2026'},{'Submitted at':'Dec 8, 2026 at 7:59 PM EST'},
+    {'Submitted at':'Dec 8, 2026 at 7:59:01 PM'}, {'Filled at':'2026-12-09T00:59:01Z'},
+    {'Submitted at':'2026-12-09T01:00:01Z'},{Submitted:'Dec 8, 2026','Submitted at':'2026-12-09T00:59:01Z'}]){
+    assert.equal(read(entry).submittedAt,undefined);
+  }
+});
+test('SUBMISSION HISTORY rejects normalized dates and invalid zones while retaining the matched receipt',()=>{
+  const read=stamp=>History.readRows(dom([page({...fields,'Submitted at':stamp})]),URL,['order-known'],time)[0];
+  const baseline=History.readRows(dom([page()]),URL,['order-known'],time)[0];
+  for(const stamp of ['2026-11-31T00:59:01Z','2026-02-29T00:59:01-05:00','2026-12-08T24:00:00Z',
+    '2026-12-08T19:59:01-24:00','2026-12-08T19:59:01-05:60','Nov 31, 2026 at 7:59:01 PM EST',
+    'Nov 1, 2026 at 1:30:00 AM ET','Dec 8, 2026 at 7:59:01 PM EDT']){
+    assert.deepEqual(read(stamp),baseline,stamp);
+  }
+  for(const [stamp,utc] of [['2024-02-29T00:59:01Z','2024-02-29T00:59:01Z'],
+    ['2026-12-08T19:59:01.250-05:00','2026-12-09T00:59:01.250Z'],
+    ['Nov 1, 2026 at 1:30:00 AM EST','2026-11-01T06:30:00Z']]){
+    assert.deepEqual(read(stamp),{...baseline,submittedAt:Date.parse(utc)},stamp);
+  }
+});
+test('SUBMISSION HISTORY requires a single visible and order-local submit time element',()=>{
+  const read=clocks=>History.readRows(dom([{...page({...fields,'Submitted at':'2026-12-09T00:59:01Z'}),
+    times:{'Submitted at':clocks}}]),URL,['order-known'],time)[0];
+  const baseline=History.readRows(dom([page()]),URL,['order-known'],time)[0];
+  const first={datetime:'2026-12-09T00:59:01Z'},second={datetime:'2026-12-09T00:59:31Z'};
+  assert.deepEqual(read([first,second]),baseline);
+  assert.deepEqual(read([first,first]),baseline);
+  assert.deepEqual(read([{...first,hidden:true}]),baseline);
+  assert.deepEqual(read([{...first,foreign:true}]),baseline);
+  assert.deepEqual(read([{datetime:'2026-11-31T00:59:01Z'}]),baseline);
+  assert.deepEqual(read([second]),{...baseline,submittedAt:Date.parse(second.datetime)});
+  assert.deepEqual(read([{...first,hidden:true},second]),{...baseline,submittedAt:Date.parse(second.datetime)});
 });
 test('Predict history reads explicit commission and n of n only for precise known-ID fills',()=>{
   const {['Filled contracts']:filled,['Remaining contracts']:remaining,['Total fees']:fee,...rest}=fields;

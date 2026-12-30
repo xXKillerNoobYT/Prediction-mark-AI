@@ -5735,10 +5735,16 @@ for(const panel of [true,false]){
       const f=await harness({panel,now,executionBook:book}),text=id=>f.elements.get(id).textContent;
       const card=f.html.match(/<section id="tradeHistory"[\s\S]*?<\/section>/)[0];
       assert.match(card,/Robinhood BTC 15 min · Rolling 100/);
-      assert.doesNotMatch(card,/actual|partial|matched|verified|used for EV|tradeSample|tradeOutcomes|evWinRate/i);
+      assert.match(card,/id="evActual"/);
+      assert.match(card,/id="evCap"/);
       assert.equal((card.match(/<strong/g)||[]).length,1);
       assert.equal(text('evSample'),modeled+(modeled===1?' win':' wins')+' · '+(100-modeled)+(modeled===99?' loss':' losses'));
       assert.equal(text('rollingRate'),'Estimated win rate '+modeled+'%');
+      assert.equal(text('evCap'),'Historical EV cap '+Math.min(modeled,50)+'%');
+      if(wins+losses===0)assert.match(text('evActual'),/^No verified outcomes/);
+      else assert.ok(text('evActual').includes('of '+(wins+losses)+' settled account payouts'));
+      if(wins===3&&losses===10)assert.match(text('evActual'),/^3 wins · 10 losses · 23\.1% of 13 settled account payouts/);
+      assert.equal(text('appHistoryActual'),'Verified app outcomes unavailable.');
       assert.match(text('appReceiptStatus'),/2 app orders await receipt verification/);
       assert.deepEqual(book,original);
       assert.equal(f.panelMessages.some(m=>['OWN_POOL_UPDATE','OWN_POOL_ENROLL','OWN_HISTORY_READ','AUTO_ARM'].includes(m.type)||m.event==='COMMIT'),false);
@@ -6164,9 +6170,11 @@ test('verified cycle net uses actual fees independently of capped projection',as
     const now=Date.parse('2026-12-16T08:01:00Z'),executionBook=tradeHistoryBook(now,80,20);
     executionBook.realizedCycles=[{start:'2026-12-16T07:30:00Z',netCents:124}];
     const f=await harness({panel,now,executionBook});
-    assert.match(f.elements.get('appReceiptStatus').textContent,/cycle net after fees .*[$]1\.24/);
+    assert.match(f.elements.get('appHistoryNet').textContent,/^Latest verified app cycle net after fees .*[$]1\.24\.$/);
+    assert.equal(f.elements.get('appReceiptStatus').textContent,'2 app orders await receipt verification.');
     assert.equal(f.elements.get('evSample').textContent,'80 wins · 20 losses');
     assert.equal(f.elements.get('rollingRate').textContent,'Estimated win rate 80%');
+    assert.equal(f.elements.get('evCap').textContent,'Historical EV cap 50%');
   }
 });
 

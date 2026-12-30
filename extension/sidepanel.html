@@ -212,10 +212,15 @@
       <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · Rolling 100</h2>
       <strong id="evSample" aria-live="polite" aria-describedby="rollingRate">—</strong>
       <p id="rollingRate" class="mini">Loading estimate…</p>
+      <p id="evActual" class="mini"></p>
+      <p id="evCap" class="mini"></p>
       <details>
         <summary>How the estimate works</summary>
         <p class="mini">Start with 100 alternating wins and losses, win first. Each payout replaces the oldest result. EV caps this rate at 50%.</p>
       </details>
+      <h3>Verified app outcomes</h3>
+      <p id="appHistoryActual" class="mini"></p>
+      <p id="appHistoryNet" class="mini"></p>
     </section>
     <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
       <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
@@ -235,20 +240,16 @@
       <p class="research-note">First simulated fill per retained market, held to the last event reading within 5 seconds before close. At or above target counts as YES. Net includes modeled entry and settlement fees when known and excludes Jev costs. These estimates are separate from broker results.</p>
     </section>
     <section id="entryIntervals" class="section trade-history" aria-labelledby="intervalTitle">
-      <h2 id="intervalTitle">Entry results by fill time</h2>
-      <p class="mini">Latest 100 entries in each 30-second interval. Time starts at market open.</p>
-      <label for="entryPeriod">Elapsed time</label>
+      <h2 id="intervalTitle">Entry results by submission time</h2>
+      <p class="mini">Latest 100 verified app Buy submissions per bucket. Time remaining at submission rounds up to a 30-second boundary. The 30-submission milestone is informational.</p>
+      <label for="entryPeriod">Time remaining at submission</label>
       <select id="entryPeriod" disabled></select>
-      <p class="mini" id="entryStatus" role="status">Waiting for account history…</p>
+      <p class="mini" id="entryStatus" role="status">Waiting for verified submission history…</p>
       <div id="entryResults" hidden>
-        <div id="entryActual"></div>
-        <div class="interval-estimate">
-          <h3>Estimated payout probability</h3>
-          <strong id="entryEstimate"></strong>
-          <p class="mini" id="entryWeights"></p>
-          <p class="mini">The estimate uses the latest 100 verified payouts in this interval. It starts with 30 simulated outcomes at 50% and replaces one per payout after 70 verified outcomes. Simulations never affect realized net.</p>
-        </div>
-        <details id="entryGroups"><summary>By side and price paid</summary><div id="entryBreakdown"></div></details>
+        <p class="mini" id="entryActual"></p>
+        <p class="mini" id="entrySettled"></p>
+        <p class="mini" id="entryNet"></p>
+        <p class="mini" id="entryUnreconciled"></p>
       </div>
     </section>
     <section class="section"><div class="section-head"><h2>Status &amp; diagnostics</h2><button id="refreshSettings">Refresh status</button></div><p id="appReceiptStatus" class="mini"></p><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>

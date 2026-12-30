@@ -1284,13 +1284,30 @@ if (globalThis.chrome?.storage) {
       ?estimate.wins+(estimate.wins===1?' win':' wins')+' · '+estimate.losses+(estimate.losses===1?' loss':' losses')
       :'—');
     setText('rollingRate',estimate?'Estimated win rate '+estimate.wins+'%':stale?'History needs refreshing':'History unavailable');
+    function outcomes(sample,window){
+      if(!sample?.settled)return 'No verified outcomes in the available sample.';
+      const losses=sample.losses+(sample.losses===1?' loss':' losses');
+      return sample.wins+(sample.wins===1?' win':' wins')+' · '+losses+' · '
+        +Number((sample.actualRate*100).toFixed(1))+'% of '+sample.settled+' '+window;
+    }
+    const accountSample=estimate?book.evHistory:null;
+    const checkedAt=accountSample?.checkedAt;
+    const accountDate=Number.isSafeInteger(checkedAt)&&checkedAt>0&&checkedAt<=at
+      ?' · History read '+new Date(checkedAt).toLocaleString():'';
+    setText('evActual',accountSample?outcomes(accountSample,'settled account payouts')+accountDate:'Verified account sample unavailable.');
+    setText('evCap',estimate?'Historical EV cap '+Number((estimate.evRate*100).toFixed(1))+'%':'');
+    const appSample=verified&&!stale?globalThis.AutoPolicy?.validateEvHistory?.(book.appHistory):null;
+    setText('appHistoryActual',appSample?outcomes(appSample,'settled app entries')+' · '+appSample.pending
+      +' pending across app history · Latest 100 settled entries at most':'Verified app outcomes unavailable.');
     const latest=verified&&!stale&&book.realizedCycles?.[0];
     const realized=Number.isSafeInteger(latest?.netCents)&&Number.isFinite(Date.parse(latest.start))
-      ?' Latest verified app cycle net after fees ('+new Date(latest.start).toLocaleString()+') '+(latest.netCents<0?'−':'')+'$'+(Math.abs(latest.netCents)/100).toFixed(2)+'.'
-      :'';
+      ?'Latest verified app cycle net after fees ('+new Date(latest.start).toLocaleString()+') '+(latest.netCents<0?'−':'')+'$'+(Math.abs(latest.netCents)/100).toFixed(2)+'.'
+      :'Verified app-cycle net unavailable.';
+    setText('appHistoryNet',realized);
+    renderSubmissionIntervals(verified?book.submissionIntervals:null,verified?at:null,stale);
     const count=verified&&!stale?book.appReceiptsPending:null;
     setText('appReceiptStatus',(Number.isSafeInteger(count)&&count>0
-      ?count+' app '+(count===1?'order awaits':'orders await')+' receipt verification.':'')+realized);
+      ?count+' app '+(count===1?'order awaits':'orders await')+' receipt verification.':''));
   }
 
   function renderWorkingBudget(){
@@ -2553,64 +2570,51 @@ if (globalThis.chrome?.storage) {
     }finally{budgetReadPending=false;renderWorkingBudget();}
   }
   let accountReading=false,accountVersion=0,accountRefreshAt=0;
-  function renderIntervals(report,unread){
+  function renderSubmissionIntervals(report,checkedAt,stale){
     const period=byId('entryPeriod'),results=byId('entryResults');
     if(!period||!results)return;
     const rows=report?.rows;
-    const count=n=>Number.isSafeInteger(n)&&n>=0;
-    const valid=row=>row&&count(row.entries)&&row.entries<=100&&[row.sample,row.wins,row.losses,row.pending,
-      row.ambiguous,row.sales,row.contracts].every(count)&&row.wins+row.losses===row.sample
-      &&row.sample+row.pending+row.ambiguous+row.sales===row.entries;
-    results.hidden=true;
-    period.disabled=true;
+    const previous=period.value;
     period.onchange=null;
-    if(!Array.isArray(rows)||rows.length!==30||!count(report.unassigned)
-      ||unread&&rows.some(row=>row?.entries!==0||row.preview?.verified!==0||row.preview.payoutProbability!==.5||row.groups?.length!==0)
-      ||!rows.every((row,index)=>valid(row)&&row.index===index&&Array.isArray(row.groups)
-        &&row.groups.every(g=>valid(g)&&['YES','NO'].includes(g.side)&&Number.isFinite(g.priceCents)))){
+    if(!Array.isArray(rows)||rows.length!==30){
+      results.hidden=true;
+      period.disabled=true;
       period.replaceChildren?.();
-      setText('entryStatus','Interval results unavailable. Refresh account history to check again.');
+      setText('entryStatus','Verified submission history unavailable.');
       return;
     }
-    const tally=(value,singular,plural=singular+'s')=>value+' '+(value===1?singular:plural);
-    const previous=period.value;
+    const amount=n=>Number.isFinite(n)?(n>0?'+':'')+Number(n.toFixed(2))+'¢':'—';
     const clock=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
-    period.replaceChildren(...rows.map(row=>new Option(clock(row.index*30)+' – '+clock(row.index*30+30)
-      +' · '+tally(row.sample,'payout'),String(row.index))));
+    period.replaceChildren(...rows.map(row=>new Option(clock(row.secondsLeft)+' left · '+row.entries
+      +(row.entries===1?' submission':' submissions'),String(row.secondsLeft))));
     if(previous)period.value=previous;
     period.disabled=false;
-    const amount=n=>Number.isFinite(n)?(n>0?'+':'')+Number(n.toFixed(2))+'¢':'—';
-    function actual(row,label){
-      const block=document.createElement('div');
-      const title=document.createElement('h3');
-      title.textContent=label;
-      block.append(title);
-      for(const line of [
-        tally(row.entries,'entry','entries')+' · '+tally(row.wins,'win')+' · '+tally(row.losses,'loss','losses'),
-        row.pending+' pending · '+row.ambiguous+' ambiguous · '+tally(row.sales,'filled sale'),
-        'Realized net after fees '+amount(row.netCents)+' · '+amount(row.averageNetCents)+' per contract',
-        tally(row.sample,'verified payout')+' · '+(row.coverage==='complete'?'Complete':'Partial')+' coverage'
-      ]){
-        const detail=document.createElement('p');
-        detail.className='mini';
-        detail.textContent=line;
-        block.append(detail);
-      }
-      return block;
-    }
+    const snapshot=checkedAt?' · '+(stale?'Saved snapshot ':'Snapshot ')+new Date(checkedAt).toLocaleString():'';
+    const unassigned=report.unassigned?' · '+report.unassigned+' confirmed without verified submission time':'';
+    const uncertain=report.unassignedUnconfirmed?' · '+report.unassignedUnconfirmed+' unconfirmed without verified submission time':'';
     function show(){
-      const row=rows[period.selectedIndex],preview=row.preview;
-      const usable=count(preview?.verified)&&preview.verified>=row.sample&&preview.verified<=100
-        &&preview.simulated===Math.min(30,100-preview.verified)&&Number.isFinite(preview.payoutProbability)
-        &&preview.payoutProbability>=0&&preview.payoutProbability<=1;
-      const verified=usable?preview.verified:row.sample;
-      setText('entryStatus',(verified<30?verified+' of 30 verified payouts':'30-payout milestone reached')
-        +(report.unassigned?' · '+tally(report.unassigned,'entry','entries')+' excluded across all intervals because fill times lack verified seconds.':''));
-      byId('entryActual').replaceChildren(unread?'Actual results unavailable until history is read.':actual(row,'Actual results'));
-      setText('entryEstimate',usable?Number((100*preview.payoutProbability).toFixed(2))+'%':'Unavailable');
-      setText('entryWeights',usable?preview.verified+' verified · '+preview.simulated+' simulated':'');
-      byId('entryGroups').hidden=!row.groups.length;
-      byId('entryBreakdown').replaceChildren(...row.groups.map(g=>actual(g,g.side+' · '+g.priceCents+'¢ paid')));
+      const row=rows[period.selectedIndex];
+      const progress=row.entries<30?row.entries+' of 30 verified submissions':row.entries+' verified submissions · 30-submission milestone reached';
+      setText('entryStatus',progress+snapshot+unassigned+uncertain);
+      const {states,canceledUnfilled,expiredUnfilled}=row;
+      const unfilledStatuses=[[canceledUnfilled,'canceled'],[expiredUnfilled,'expired']]
+        .filter(([count])=>count>0).map(([count,label])=>count+' '+label).join(', ');
+      const outcomes=[
+        [states.PENDING,'pending'],[states.PARTIALLY_FILLED,'partially filled'],[states.FILLED,'filled'],
+        [canceledUnfilled+expiredUnfilled,'canceled or expired unfilled ('+unfilledStatuses+')'],
+        [states.CANCELED-canceledUnfilled,'canceled after a fill'],[states.REJECTED,'rejected'],
+        [states.EXPIRED-expiredUnfilled,'expired after a fill'],[states.SETTLED,'settled'],
+        [states.UNKNOWN,'unknown'],[row.unconfirmed,'unconfirmed attempt'+(row.unconfirmed===1?'':'s')]
+      ].filter(([count])=>count>0).map(([count,label])=>count+' '+label);
+      if(row.closedWithoutFill)outcomes.push(row.closedWithoutFill+' closed without a fill');
+      setText('entryActual',outcomes.length?outcomes.join(' · '):'No verified submissions in this bucket.');
+      const settledCount=row.wins+row.losses;
+      const settled=settledCount?row.wins+(row.wins===1?' win':' wins')+' · '+row.losses+(row.losses===1?' loss':' losses')
+        +' · '+Number((100*row.wins/settledCount).toFixed(1))+'% of '+settledCount+' matched settlements':'No matched settlements in this bucket.';
+      setText('entrySettled',settled);
+      setText('entryNet',row.netCents===null?'Realized net unavailable.':'Realized net after fees '+amount(row.netCents)
+        +' · Paid fees '+Number(row.feeCents.toFixed(2))+'¢');
+      setText('entryUnreconciled',row.unresolvedContracts?row.unresolvedContracts+' unreconciled filled contracts':'');
       results.hidden=false;
     }
     period.onchange=show;
@@ -2635,8 +2639,6 @@ if (globalThis.chrome?.storage) {
       data.unverified?data.unverified+' unverified cards excluded':null
     ].filter(Boolean).join('. '):'No verified account history read yet.';
     setText('accountCoverage',info);
-    const unread=data?.status==='history_not_read';
-    renderIntervals(checked||unread?data.intervals:null,unread);
   }
   async function readAccountHistory(scan=false){
     const button=byId('readPredictActivity');

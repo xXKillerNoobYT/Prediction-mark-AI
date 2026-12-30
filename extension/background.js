@@ -168,9 +168,10 @@ const ownExecution=globalThis.OwnExecution?.create({core:globalThis.OwnOrders,re
     }
     return value==null?null:OwnExecution.restoreObservations(value,marker);
   },async write(value){
-    const {journal,observations}=OwnExecution.separateObservations(value);
+    const {journal,observations,submissions}=OwnExecution.separateObservations(value);
     await chrome.storage.local.set({[ownStoreKey]:journal,[ownEnrollmentKey]:{schema:'app-owned-enrollment/v1',
-      ledgerId:journal.ledger.ledgerId,profileScope:journal.ledger.accountScope,...(observations.length?{observations}:{})}});
+      ledgerId:journal.ledger.ledgerId,profileScope:journal.ledger.accountScope,
+      ...(observations.length?{observations}:{}),...(submissions.length?{submissions}:{})}});
   }}});
 function revokeOwnExecution(){confirmedAutoPause=null;ownEpoch++;ownExecution?.revoke();}
 function revokeWorkflowStopAuthority(){
@@ -940,6 +941,13 @@ async function ownPrivateResponse(value,record){
       &&result.order.review.fingerprint===review.fingerprint&&sameObservationBinding(binding,permit)
       &&!native.completion&&(!r||['PENDING','PARTIALLY_FILLED'].includes(r.status));
     if(watching&&!r)outcome={kind:'unobserved'};
+    if(!record.continuation&&record.event==='COMMIT'&&record.dispatched===true&&!record.terminal
+      &&native?.clicked===true&&result.order?.review?.id===permit.reviewId&&result.order.review.fingerprint===review.fingerprint
+      &&sameObservationBinding(binding,permit)&&Number.isSafeInteger(native.submittedAt)&&native.submittedAt>=record.ownStartedAt
+      &&Number.isSafeInteger(native.observedAt)&&Number.isSafeInteger(native.receivedAt)
+      &&native.submittedAt<=native.observedAt&&native.observedAt<=native.receivedAt&&native.receivedAt<=receivedAt){
+      outcome={...outcome,permit,submission:{at:native.submittedAt,observedAt:native.observedAt,receivedAt:native.receivedAt}};
+    }
     try{book=await ownExecution.recordNativeOutcome(permit.attemptId,record.knownTarget?{...outcome,kind:'read'}:outcome);}catch{book=ownUnavailable();}
     completionDiagnostic=await finishOwnedCompletion(record,result,outcome,book);
     if(watching&&record.observationCurrent()&&book.ledgerId===permit.ledgerId&&book.activeRun?.mode==='manual'){
@@ -1987,7 +1995,7 @@ async function drainRecords(){
     while(pendingRecords.length){
       const record=pendingRecords.shift();
       if(record.type==='observation'&&record.observation?.acquisition){
-        const summary=await messageDeadline(forecastPayouts(record.observation.window),150).catch(()=>null);
+        const summary=await messageDeadline(forecastPayouts(),150).catch(()=>null);
         if(summary)record.matchedPayouts=summary;
       }
       const saved=await writeRecord(record);
@@ -3422,30 +3430,26 @@ function activityView(saved,owner,includeIntervals=true){
     latest:{...latest,checkedAt,unverified,complete,omitted:missing},
     status:reachedCutoff&&!recentOmitted&&!unverified&&!recent.conflicts&&!recent.ambiguous?'history_range_read':'history_partial'};
 }
-async function predictActivityStatus(){
+async function predictActivityStatus(includeIntervals=true){
   const saved=await chrome.storage.local.get([activityKey,ownEnrollmentKey]);
-  return activityView(saved[activityKey],saved[ownEnrollmentKey]);
+  return activityView(saved[activityKey],saved[ownEnrollmentKey],includeIntervals);
 }
-async function forecastPayouts(window){
+async function forecastPayouts(){
   const revision=activityRevision;
   let now=Date.now();
   // Keep only aggregates between captures. The 14-day cutoff can move without a storage change.
   if(!payoutProjection||now<payoutProjection.at||now>=payoutProjection.until){
-    const view=await predictActivityStatus();
+    const view=await predictActivityStatus(false);
     now=Date.now();
-    if(revision!==activityRevision||!view.intervals||view.latest&&(now<view.checkedAt||now-view.checkedAt>=activityFreshMs))return null;
+    if(revision!==activityRevision||!view.latest||now<view.checkedAt||now-view.checkedAt>=activityFreshMs)return null;
     const counts=({wins,losses},complete)=>({wins,losses,coverage:complete?'complete':'partial'});
-    const checkedAt=view.checkedAt??now;
+    const {checkedAt}=view;
     const until=Math.min(checkedAt+activityFreshMs,view.oldestAt?view.oldestAt+14*86400000+1:Infinity,now+30000);
-    const summary=view.latest?{checkedAt,last14Days:counts(view,view.status==='history_range_read'),
-      latest100:counts(view.latest,view.latest.complete)}:{checkedAt};
-    payoutProjection={at:now,until,summary,estimates:view.intervals.rows.map(row=>row.preview.payoutProbability)};
+    const summary={checkedAt,last14Days:counts(view,view.status==='history_range_read'),
+      latest100:counts(view.latest,view.latest.complete)};
+    payoutProjection={at:now,until,summary};
   }
-  const start=Date.parse(window?.start),end=Date.parse(window?.end);
-  const index=Math.floor((now-start)/30000);
-  const {summary,estimates}=payoutProjection;
-  if(end-start!==900000||now<start||now>=end)return summary.last14Days?summary:null;
-  return {...summary,interval:{index,payoutProbability:estimates[index]}};
+  return payoutProjection.summary;
 }
 function backfillPredictActivity(){
   if(activityRead)return activityRead;
@@ -4022,7 +4026,11 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
           ||!['stopped','completed'].includes(workflow?.status().state)||workflow.status().stopPending||workflow.status().recoveryPending)throw Error('declaration_not_verified');
         await ownExecution.enrollDeclaredPool({declared:true,ledgerId:'ledger-'+crypto.randomUUID(),accountScope:'pool-'+crypto.randomUUID(),declaredCapCents:message.declaredCapCents});
       }
-      return ownBook(state.observation,null,{waitForSettlementHistory:true});
+      const book=await ownBook(state.observation,null,{waitForSettlementHistory:true});
+      if(message.type!=='OWN_POOL_STATUS'||!book.ledgerId||typeof OwnExecution.submissionIntervalReport!=='function')return book;
+      const history=await ownExecution.readBook(null,null,{includeEntrySubmissions:true});
+      if(history.ledgerId!==book.ledgerId||history.revision!==book.revision||!Array.isArray(history.entrySubmissions))return book;
+      return {...book,submissionIntervals:OwnExecution.submissionIntervalReport(history.entrySubmissions)};
     })().then(reply,()=>reply(ownUnavailable()));return true;
   }
   if(message.type==='WORKFLOW_RECHECK_BUY'){

@@ -28,13 +28,18 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
         const pendingRow=intervals.rows[9];
         Object.assign(pendingRow,{entries:100,pending:100,preview:{verified:30,simulated:30,payoutProbability:.75}});
         intervals.rows[10].preview.payoutProbability=1.2;
+        const states={UNKNOWN:0,PENDING:0,PARTIALLY_FILLED:0,FILLED:0,CANCELED:0,REJECTED:0,EXPIRED:0,SETTLED:0};
+        window.submissionIntervals={unassigned:1,unassignedUnconfirmed:0,rows:Array.from({length:30},(_,i)=>({secondsLeft:(i+1)*30,entries:0,unconfirmed:0,states:{...states},wins:0,losses:0,unresolvedContracts:0,netCents:null,feeCents:null,canceledUnfilled:0,expiredUnfilled:0}))};
+        Object.assign(submissionIntervals.rows[7],{entries:1,states:{...states,PENDING:1}});
+        Object.assign(submissionIntervals.rows[8],{entries:30,unconfirmed:1,states:{...states,PENDING:26,CANCELED:2,EXPIRED:1,SETTLED:1},canceledUnfilled:1,expiredUnfilled:1,closedWithoutFill:2,wins:1,unresolvedContracts:2,netCents:59,feeCents:2});
         window.chrome??={};
         window.chrome.storage={local:{get:async()=>({enabled:false}),set:async()=>{}},onChanged:{addListener(fn){listeners.push(fn);}}};
         window.chrome.runtime={sendMessage:async({type})=>{
           messages.push(type);
           const now=Date.now();
           if(type==='OWN_POOL_STATUS')return {schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',
-            state:'ready',validatedAt:now,evHistory:{wins:3,losses:10,settled:13,pending:0,actualRate:3/13,evRate:3/13,checkedAt:now,complete:false}};
+            state:'ready',validatedAt:now,submissionIntervals:structuredClone(submissionIntervals),
+            appHistory:{wins:2,losses:1,settled:3,pending:2,actualRate:2/3,evRate:.5},evHistory:{wins:3,losses:10,settled:13,pending:0,actualRate:3/13,evRate:3/13,checkedAt:now,complete:false}};
           if(type==='PREDICT_ACTIVITY_READ'||type==='PREDICT_ACTIVITY_STATUS'){
             if(window.tempStatus)return window.tempStatus;
             const wins=type==='PREDICT_ACTIVITY_READ'?3:2;
@@ -65,6 +70,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       await page.locator('#activityTab').click();
       assert.deepEqual(errors,[]);
       assert.equal(await chart.isVisible(),true);
+      assert.equal(await text('intervalTitle'),'Entry results by submission time');
       assert.equal(await updated.count(),1,'Activity has a dedicated cycle update date');
       assert.equal(await updated.textContent(),'Last update time unavailable.');
       assert.equal(await updated.locator('time').isVisible(),false);
@@ -82,7 +88,9 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('tradeHistoryTitle'),'Robinhood BTC 15 min · Rolling 100');
       assert.equal(await text('evSample'),'46 wins · 54 losses');
       assert.equal(await text('rollingRate'),'Estimated win rate 46%');
-      assert.doesNotMatch(await rolling.innerText(),/actual|partial|matched|verified|23.1%|used for EV/i);
+      assert.match(await text('evActual'),/3 wins · 10 losses · 23.1% of 13 settled account payouts/);
+      assert.equal(await text('evCap'),'Historical EV cap 46%');
+      assert.match(await text('appHistoryActual'),/2 wins · 1 loss · 66.7% of 3 settled app entries/);
       const help=rolling.locator('summary');
       await help.focus();
       await help.press('Enter');
@@ -111,27 +119,21 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('winPercent'),'75%');
       const interval=page.locator('#entryPeriod');
       assert.equal(await interval.locator('option').count(),30);
-      assert.match(await interval.locator('option').last().textContent(),/14:30 – 15:00/);
-      const estimates=[[0,30,'50%'],[1,30,'48.39%'],[29,30,'25.42%'],[30,30,'25%'],[70,30,'15%'],
-        [71,29,'14.5%'],[90,10,'5%'],[99,1,'0.5%'],[100,0,'0%']];
-      for (const [index,[sample,simulated,estimate]] of estimates.entries()){
-        await interval.selectOption(String(index));
-        assert.equal(await text('entryWeights'),sample+' verified · '+simulated+' simulated');
-        assert.equal(await text('entryEstimate'),estimate);
-        assert.match(await text('entryStatus'),sample<30?/of 30 verified/:/milestone reached/);
-        assert.match(await text('entryStatus'),/1 entry excluded across all intervals.*seconds/);
-      }
-      await interval.selectOption('9');
-      assert.match(await text('entryActual'),/100 pending/);
-      assert.equal(await text('entryEstimate'),'75%');
-      assert.equal(await text('entryWeights'),'30 verified · 30 simulated');
-      assert.match(await text('entryStatus'),/milestone reached/);
-      await interval.selectOption('10');
-      assert.equal(await text('entryEstimate'),'Unavailable');
-      assert.equal(await text('entryWeights'),'');
-      await interval.selectOption('3');
-      assert.match(await text('entryBreakdown'),/NO · 2¢ paid/);
-      assert.match(await text('entryActual'),/Realized net after fees -90¢/);
+      assert.match(await interval.locator('option').first().textContent(),/^0:30 left/);
+      assert.match(await interval.locator('option').last().textContent(),/^15:00 left/);
+      assert.match(await text('entryStatus'),/^0 of 30 verified submissions/);
+      await interval.selectOption('240');
+      assert.match(await text('entryStatus'),/^1 of 30 verified submissions/);
+      assert.match(await text('entryActual'),/1 pending/);
+      await interval.selectOption('270');
+      assert.match(await text('entryStatus'),/^30 verified submissions · 30-submission milestone reached/);
+      assert.ok((await text('entryActual')).includes('2 canceled or expired unfilled (1 canceled, 1 expired)'));
+      assert.match(await text('entryActual'),/1 canceled after a fill/);
+      assert.match(await text('entryActual'),/26 pending/);
+      assert.match(await text('entryActual'),/1 unconfirmed/);
+      assert.match(await text('entryUnreconciled'),/2 unreconciled filled contracts/);
+      assert.match(await text('entryNet'),/59¢/);
+      assert.match(await text('entrySettled'),/1 win · 0 losses/);
       assert.equal(await page.locator('#entryIntervals').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       if(process.env.PMAI_ACTIVITY_SCREENSHOTS){
         await page.locator('#activity').screenshot({path:path.join(process.env.PMAI_ACTIVITY_SCREENSHOTS,surface+'.png')});
@@ -146,8 +148,8 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await text('winPercent'),'75%');
       await page.evaluate(()=>{intervals.rows[3]={...intervals.rows[2],index:3};});
       await page.locator('#readPredictActivity').click();
-      assert.equal(await text('entryWeights'),'29 verified · 30 simulated');
-      assert.equal(await text('entryEstimate'),'25.42%');
+      assert.equal(await interval.inputValue(),'270');
+      assert.match(await text('entryActual'),/1 canceled/);
       assert.equal(await text('accountRate'),'75%');
       assert.equal(await text('winPercent'),'75%');
       assert.deepEqual(await page.evaluate(()=>messages.filter(t=>t==='PREDICT_ACTIVITY_READ'||t==='WORKFLOW_START'||t==='AUTO_ARM')),['PREDICT_ACTIVITY_READ']);
@@ -187,12 +189,12 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
         for(const fn of listeners)fn({verifiedPredictActivity:{newValue:{}}},'local');
       },value);
       await update({status:'history_not_read',intervals:require('../extension/own-execution.js').emptyIntervals()});
-      await page.waitForFunction(()=>document.getElementById('entryWeights').textContent==='0 verified · 30 simulated');
-      assert.equal(await text('entryEstimate'),'50%');
-      assert.match(await text('entryActual'),/unavailable/);
+      await page.waitForFunction(()=>document.getElementById('accountRate').textContent==='—');
+      assert.match(await text('entryActual'),/1 canceled/);
       assert.equal(await text('accountRate'),'—');
       await update({status:'history_unverified'});
-      assert.equal(await page.locator('#entryResults').isVisible(),false);
+      assert.equal(await page.locator('#entryResults').isVisible(),true);
+      assert.equal(await page.locator('#entryEstimate').count(),0);
       assert.deepEqual(requests,[]);
       assert.deepEqual(errors,[]);
     }finally{await browser.close();}

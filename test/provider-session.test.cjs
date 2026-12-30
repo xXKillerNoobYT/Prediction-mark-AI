@@ -315,6 +315,23 @@ function response() {
     strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))},
   }};
 }
+test('Jev receives the same request for identical payouts with different legacy entry timing',async()=>{
+  const f=fixture(),packet=f.getContext(),requests=[];
+  const matchedPayouts={checkedAt:BASE,last14Days:{wins:2,losses:1,coverage:'complete'},
+    latest100:{wins:2,losses:1,coverage:'partial'}};
+  for(const payouts of [matchedPayouts,
+    {...matchedPayouts,interval:{index:8,payoutProbability:.25}},
+    {...matchedPayouts,interval:{index:8,payoutProbability:.75}}]){
+    await requestForecast({...packet,matchedPayouts:payouts},'synthetic-only',new AbortController().signal,
+      async(_url,options)=>{requests.push(JSON.parse(options.body));return new Response(JSON.stringify(response()));});
+  }
+  assert.equal(requests.length,3);
+  assert.equal(requests[0].state.matchedPayouts.latest100.actualRate,2/3);
+  assert.deepEqual(requests[1],requests[0]);
+  assert.deepEqual(requests[2],requests[0]);
+  assert.doesNotMatch(requests[0].questions.settlement_yes.instructions,/entryIntervalEstimate|payoutProbability/);
+});
+
 test('forecast distinguishes verified empty payouts from missing, stale, future or malformed history',async()=>{
   const f=fixture(),packet=f.getContext(),requests=[];
   const valid={checkedAt:BASE-899999,last14Days:{wins:0,losses:0,coverage:'complete'},
@@ -329,26 +346,9 @@ test('forecast distinguishes verified empty payouts from missing, stale, future 
   assert.deepEqual((await request(valid)).matchedPayouts,{
     last14Days:{wins:0,losses:0,sample:0,actualRate:null,coverage:'complete'},
     latest100:{wins:1,losses:0,sample:1,actualRate:1,coverage:'partial'}});
-  const interval={index:8,payoutProbability:.5,verified:0,simulated:30,groups:['PRIVATE_MARKER'],netCents:12345};
-  for(const payoutProbability of [0,1,15/31,.5,.845]){
-    const result=await request({...valid,interval:{...interval,payoutProbability}});
-    assert.deepEqual(result.entryIntervalEstimate,{index:8,payoutProbability});
-  }
-  for(const change of [{index:7},{index:9},{payoutProbability:'PRIVATE_MARKER'},{payoutProbability:1.01},
-    {payoutProbability:-.01},{payoutProbability:null},{payoutProbability:undefined,estimateNetCents:1}]){
-    const result=await request({...valid,interval:{...interval,...change}});
-    assert.equal(result.entryIntervalEstimate,undefined);
-    assert.equal(result.matchedPayouts.latest100.sample,1);
-  }
   const unknown={wins:null,losses:null,sample:null,actualRate:null,coverage:'unknown'};
-  const first=await request({checkedAt:BASE,interval});
-  assert.deepEqual(first.matchedPayouts,{last14Days:unknown,latest100:unknown});
-  assert.deepEqual(first.entryIntervalEstimate,{index:8,payoutProbability:.5});
-  assert.equal((await request({checkedAt:BASE,interval:{index:8,payoutProbability:.6}})).entryIntervalEstimate,undefined);
-  const noPayouts={...valid,latest100:valid.last14Days};
-  assert.deepEqual((await request({...noPayouts,interval})).entryIntervalEstimate,{index:8,payoutProbability:.5});
-  assert.equal((await request({...noPayouts,interval:{index:8,payoutProbability:.6}})).entryIntervalEstimate,undefined);
-  for(const data of [undefined,null,{...valid,checkedAt:BASE-900000},{...valid,checkedAt:BASE+1},
+  const legacy={checkedAt:BASE,interval:{index:8,payoutProbability:.5,groups:['PRIVATE_MARKER']}};
+  for(const data of [undefined,null,legacy,{...valid,checkedAt:BASE-900000},{...valid,checkedAt:BASE+1},
     {...valid,last14Days:null},...[{wins:'PRIVATE_MARKER'},{losses:-1},{wins:1.5},{losses:100},{coverage:'PRIVATE_MARKER'}]
       .map(change=>({...valid,latest100:{...valid.latest100,...change}}))]){
     const result=await request(data);
