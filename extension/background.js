@@ -1494,17 +1494,22 @@ async function prepareRatingsEntry(intent,valid,incidentStart,recheck){
 // Only the workflow caller can proceed to Jev, and only after a fresh pair.
 const observerPairWaitMs=60000;
 function startObserver(requested=()=>true,handoff=null,autoAttempt=null){
-  if(observerStartTask)return observerStartTask;
   const epoch=observerStartEpoch;
+  const failed=reason=>({status:'observations_not_ready',reason});
+  if(observerStartTask){
+    if(observerStartTask.epoch===epoch)return observerStartTask.promise;
+    // Let the stopped Start finish before a new one claims or creates tabs.
+    return observerStartTask.promise.then(()=>epoch===observerStartEpoch&&requested()
+      ?startObserver(requested,handoff,autoAttempt):failed('collector_changed'));
+  }
   let open=true;
   const valid=()=>open&&epoch===observerStartEpoch&&requested();
-  const failed=reason=>({status:'observations_not_ready',reason});
   async function start(){
     if(observerBoot&&!await observerBoot)return failed('observer_initialization_failed');
     if(!valid())return failed('collector_changed');
     if(companionStartup){
       let dependency;
-      try{dependency=await messageDeadline(ensureCompanion({retry:true}),globalThis.CompanionStartup.BUDGET_MS+1000);}
+      try{dependency=await messageDeadline(ensureCompanion({retry:true,pendingStart:handoff?undefined:valid}),globalThis.CompanionStartup.BUDGET_MS+1000);}
       catch{dependency={state:'blocked',code:'STARTUP_TIMEOUT'};}
       if(!valid())return failed('collector_changed');
       if(!companionReady()||!['ready_started','ready_preserved'].includes(dependency?.state))return {status:'companion_not_ready',dependency};
@@ -1520,8 +1525,8 @@ function startObserver(requested=()=>true,handoff=null,autoAttempt=null){
         ?{status:'app_entry_blocked',reason}:failed(reason||'observations_unavailable');
     }
   }
-  const task=start().finally(()=>{open=false;if(observerStartTask===task)observerStartTask=null;});
-  observerStartTask=task;
+  const task=start().finally(()=>{open=false;if(observerStartTask?.promise===task)observerStartTask=null;});
+  observerStartTask={epoch,promise:task};
   return task;
 }
 function missingReceiver(error){

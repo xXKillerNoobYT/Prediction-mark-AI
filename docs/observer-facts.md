@@ -38,6 +38,8 @@ Use this sequence as the acceptance test for startup and recovery.
 
 `HOST_REQUEST_EXPIRED` concerns the launcher's readiness request. Check the request deadline and reply identity in `test/companion-startup.test.cjs`. Retrying a readiness check must never replay a Start or order command. Diagnose `execution_uncertain` separately.
 
+An explicit Start can recheck a first native request timeout within the original 30-second startup budget. The recheck uses a new request ID. Tab discovery waits for a verified reply to a current request. Stop cancels the pending Start, and a new click waits for the canceled setup to finish before claiming the tabs. Test silent timeout, expired replies, Stop and restart in `test/companion-startup.test.cjs`.
+
 ### Which checks expire at rollover
 
 **Standing requirement for Manual and Auto.** Use the same Buy checks for each side of the current dated 15-minute contract. Verify the contract identity, target, date and exact window. Once a different market is verified, no error, unresolved status, attempt flag or cooldown from any earlier cycle may disable Buy YES or Buy NO. This applies immediately, including the very next cycle.
