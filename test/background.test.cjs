@@ -1,6 +1,6 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),Module=require('node:module');
-const Proposals=require('../extension/proposals.js');
+const Proposals=require('../extension/proposals.js'),PublicRecords=require('../extension/public-records.js');
 const T=Date.parse('2026-11-14T23:34:00Z'),iso=n=>new Date(n).toISOString();
 function fixtureModule(file,edit,exports){
   const filename=path.join(__dirname,file),m=new Module(filename,module);m.filename=filename;m.paths=Module._nodeModulePaths(__dirname);
@@ -8,7 +8,7 @@ function fixtureModule(file,edit,exports){
   m._compile(edit(fs.readFileSync(filename,'utf8').replace(/\r\n/g,'\n'))+'\nmodule.exports='+exports+';',filename);return m.exports;
 }
 const publicFixture=fixtureModule('live-sync.test.cjs',text=>text,'{fixture}').fixture;
-function rig(options={}){
+function rig({manualAuthority=false,...options}={}){
   const {rig:create}=fixtureModule('auto-background.test.cjs',text=>{
     const replace=(from,to)=>{assert.equal(text.split(from).length,2,from);text=text.replace(from,to);};
     replace("Date.parse('2026-11-16T01:01:00Z')","Date.parse('2026-11-14T23:34:00Z')");
@@ -19,16 +19,32 @@ function rig(options={}){
     replace('      if(options.method){',"      if(options.method&&url.endsWith('/entry')){const body=JSON.parse(options.body);writes.push({url,body});if(postGate)await postGate;if(postFailure)throw Error('synthetic entry failure');if(entry?.state==='filled'&&body.state!=='filled')return new Response('{}',{status:409});entry={...body,origin:'user',researchRunning:true,asOf:iso(now)};return new Response(JSON.stringify(entry));}\n      if(options.method){");
     replace('tabs:{async get(id){return',"tabs:{async get(id){if(tabGate){const gate=tabGate;tabGate=null;tabReached();await gate;}return");
     replace("account.position=p.action==='CLOSE'?{state:'none'}:{state:'held',side:'YES',quantity:1,availableCloseQuantity:1};","account.position=p.action==='CLOSE'?{state:'none'}:{state:'held',side:'YES',quantity:1,availableCloseQuantity:1};if(commitGate){commitReached();await commitGate;}");
-    replace('limitCents:40,feesCents:2','limitCents:p.limits.recommendedCents,feesCents:2');
+    replace('limitCents:manualBuy?m.proposal.limits.recommendedCents:40,...(manualBuy?{proposalId:m.proposal.id}:{}),',
+      'limitCents:p.limits.recommendedCents,proposalId:m.proposal.id,');
     replace("quantity:1,limitCents:40,status:'FILLED'","quantity:1,limitCents:p.limits.recommendedCents,status:'FILLED'");
-    replace('  return {invoke,limits,events,writes,provider,account,state,quotes,',"  return {storageWrites,delayEntry:(n,gate,reached)=>{entryGateAt=n;entryGate=gate;entryReached=reached;},failEntry:v=>postFailure=v,delayPost:gate=>postGate=gate,delayTab:(gate,reached)=>{tabGate=gate;tabReached=reached;},delayCommit:(gate,reached)=>{commitGate=gate;commitReached=reached;},reserveMutation:message=>{context.probeMutation=message;vm.runInContext('const originalReserve=workflow.reserve;workflow.reserve=(...args)=>{const value=originalReserve(...args);void mutateResearchEntry(probeMutation);return value;}',context);},changeAt:(n,fn)=>{entryChangeAt=n;readChange=fn;},setEntry:v=>entry=v,invoke,limits,events,writes,provider,account,state,quotes,");
+    replace('  return {invoke,limits,events,writes,provider,account,state,quotes,',"  return {storageWrites,enableManualPolicy:()=>{context.AutoPolicy=AutoPolicy;},delayEntry:(n,gate,reached)=>{entryGateAt=entryCalls+n;entryGate=gate;entryReached=reached;},failEntry:v=>postFailure=v,delayPost:gate=>postGate=gate,delayTab:(gate,reached)=>{tabGate=gate;tabReached=reached;},delayCommit:(gate,reached)=>{commitGate=gate;commitReached=reached;},reserveMutation:message=>{context.probeMutation=message;vm.runInContext('const originalReserve=workflow.reserve;workflow.reserve=(...args)=>{const value=originalReserve(...args);void mutateResearchEntry(probeMutation);return value;}',context);},changeAt:(n,fn)=>{entryChangeAt=n;readChange=fn;},setEntry:v=>entry=v,invoke,limits,events,writes,provider,account,state,quotes,");
     return text;
   },'{rig}');
-  const r=create({...options,buildProposals:Proposals.build}),f=publicFixture();Object.assign(r.account.binding,f.privateContext.binding);r.account.observedAt=iso(T);
+  const r=create({...options,buildProposals:Proposals.build}),f=publicFixture();
+  if(manualAuthority){
+    r.enableManualPolicy();
+    f.observation.pairs=f.observation.pairs.map(pair=>pair.side==='YES'?{...pair,bid:19,ask:20}:pair);
+    f.forecast.probabilityYes=.5;
+    f.forecast.inputObservation={...f.observation,spotContext:f.spot};
+    f.forecast.inputFingerprint=PublicRecords.marketFingerprint(f.observation,f.spot);
+  }
+  Object.assign(r.account.binding,f.privateContext.binding);r.account.observedAt=iso(T);
   Object.assign(r.account.orders,f.privateContext.orders);r.account.position=f.privateContext.position;
   Object.assign(r.state,{observation:f.observation,spot:f.spot,orderSizing:undefined,collectorCommandId:2,collectorReadyCommandId:2,observationBinding:{...r.account.binding,eventTabId:1}});
   r.provider.lastForecast=f.forecast;
   Object.assign(r.proposal,Proposals.build({...f,privateContext:r.account,entry:{roundKey:f.observation.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:iso(T)},threshold:1},T).sides.YES[0]);
+  return r;
+}
+function manualRig(){return rig({workflowWrites:true,manualAuthority:true});}
+async function startManual(r){
+  r.provider.analysisSession.anchorStart=r.state.observation.window.start;
+  r.provider.analysisSession.deadline=iso(Date.parse(r.state.observation.window.start)+4*900000);
+  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
   return r;
 }
 const mutate=(r,state='unknown',hold=true,sender)=>r.invoke({type:'RESEARCH_ENTRY_SET',roundKey:r.state.observation.roundKey,state,hold},sender);
@@ -41,14 +57,14 @@ for(const read of [2,3])test('shared intent revokes an entry response captured b
   assert.equal(r.events.some(e=>e.event==='COMMIT'),false);
 });
 test('a superseded read retains its original stamp after later explicit unhold',async()=>{
-  const r=rig();let release,entered;const gate=new Promise(resolve=>release=resolve),reached=new Promise(resolve=>entered=resolve);
+  const r=await startManual(manualRig());let release,entered;const gate=new Promise(resolve=>release=resolve),reached=new Promise(resolve=>entered=resolve);
   r.delayEntry(1,gate,entered);const pending=r.automaticContext();await reached;await mutate(r);const recovered=await mutate(r,'none',false);
   release();const context=await pending,p=context.proposals.find(p=>p.action==='BUY'&&p.side==='YES');
   assert.equal(p.entryAuthority.epoch,0);assert.ok(recovered.authority.epoch>p.entryAuthority.epoch);assert.equal(p.eligible,false);
   const result=await r.invoke(entryMessage({...p,eligible:true}));assert.equal(result.order.reason,'research_entry_changed');assert.equal(r.events.some(e=>e.event==='PREPARE'),false);
 });
 test('unconfirmed shared mutations stay closed and explicit recovery does not revive a prepared review',async()=>{
-  const r=rig(),p=await current(r),prepared=await r.invoke(entryMessage(p));assert.equal(prepared.order.kind,'REVIEW_READY');
+  const r=await startManual(manualRig()),p=await current(r),prepared=await r.invoke(entryMessage(p));assert.equal(prepared.order.kind,'REVIEW_READY',prepared.order.reason);
   r.failEntry(true);assert.equal((await mutate(r)).blocked,true);assert.equal((await r.invoke({type:'RESEARCH_ENTRY_STATUS',roundKey:r.state.observation.roundKey})).blocked,true);
   r.failEntry(false);const recovered=await mutate(r,'none',false);assert.equal(recovered.blocked,false);assert.equal(recovered.confirmed,true);
   const result=await r.invoke(entryMessage(undefined,'COMMIT',{reviewId:prepared.order.review.id}));assert.equal(result.order.reason,'research_entry_changed');assert.equal(r.events.some(e=>e.event==='COMMIT'),false);
@@ -62,14 +78,13 @@ test('two popup senders share one serialized acknowledgement writer',async()=>{
   assert.equal(final.blocked,true);assert.equal(final.entry.hold,true);assert.deepEqual(r.writes.filter(w=>w.url.endsWith('/entry')).map(w=>w.body.state),['none','unknown']);
 });
 test('final native dispatch rejects revoked PREPARE after its tab await',async()=>{
-  const r=rig(),p=await current(r);let release,entered;const gate=new Promise(resolve=>release=resolve),reached=new Promise(resolve=>entered=resolve);r.delayTab(gate,entered);
+  const r=await startManual(manualRig()),p=await current(r);let release,entered;const gate=new Promise(resolve=>release=resolve),reached=new Promise(resolve=>entered=resolve);r.delayTab(gate,entered);
   const prepare=r.invoke(entryMessage(p));await reached;await mutate(r);release();const result=await prepare;
   assert.equal(result.order.reason,'research_entry_changed');assert.equal(r.events.some(e=>e.event==='PREPARE'),false);
 });
 test('final native dispatch rejects revocation during reservation and returns only the undispatched reservation',async()=>{
-  const r=rig({workflowWrites:true});r.provider.analysisSession.anchorStart=r.state.observation.window.start;r.provider.analysisSession.deadline=iso(Date.parse(r.state.observation.window.start)+4*900000);
-  assert.equal((await r.invoke({type:'WORKFLOW_START',mode:'manual',cycleLimit:4,limits:r.limits})).state,'running');
-  const p=await current(r),prepared=await r.invoke(entryMessage(p));assert.equal(prepared.order.kind,'REVIEW_READY');
+  const r=await startManual(manualRig());
+  const p=await current(r),prepared=await r.invoke(entryMessage(p));assert.equal(prepared.order.kind,'REVIEW_READY',prepared.order.reason);
   r.reserveMutation({roundKey:r.state.observation.roundKey,state:'unknown',hold:true});const result=await r.invoke(entryMessage(undefined,'COMMIT',{reviewId:prepared.order.review.id}));
   assert.equal(result.order.reason,'research_entry_changed');assert.equal(r.events.some(e=>e.event==='COMMIT'),false);assert.notEqual(r.retained()[0].order.kind,'SUBMITTING');
 });
@@ -79,7 +94,9 @@ test('a hold after COMMIT dispatch preserves the actual fill and charge',async()
   assert.equal(r.events.filter(e=>e.event==='COMMIT').length,1);assert.equal(r.retained()[0].order.kind,'FILLED');assert.ok(r.status().progress.spentCents>0);
 });
 test('old worker authority and restored unconfirmed state cannot prepare a new entry',async()=>{
-  const first=rig(),p=await current(first),second=rig();second.state.researchEntryMutation={roundKey:second.state.observation.roundKey,pending:true,blocked:true};
+  const first=await startManual(manualRig()),p=await current(first),second=manualRig();
+  second.state.researchEntryMutation={roundKey:second.state.observation.roundKey,pending:true,blocked:true};
+  await startManual(second);
   const result=await second.invoke(entryMessage(p));assert.equal(result.order.reason,'research_entry_changed');assert.equal(second.events.some(e=>e.event==='PREPARE'),false);
 });
 test('worker startup publishes its own instance and preserves a restored blocking record',async()=>{
