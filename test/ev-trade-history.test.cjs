@@ -164,16 +164,26 @@ test('verified settled History records actual cycle net once and never uses the 
   assert.equal(writes,0);
   await read([row]);await read([row]);await read([]);
   assert.equal(writes,1);
+  const realized=[{start:f.results[0].window.start,netCents:124}];
   const after=await wake().readBook();
-  assert.deepEqual(after.realizedCycles,[{start:f.results[0].window.start,netCents:124}]);
+  assert.deepEqual(after.realizedCycles,realized);
   assert.deepEqual(after.budget,before.budget);
   assert.deepEqual(after.appHistory,expected(1,0,1));
   const old=f.results;
-  f.results=[];assert.deepEqual((await wake().readBook()).realizedCycles,[]);
+  for(const results of [[],null]){
+    f.results=results;
+    const restored=await wake().readBook();
+    assert.deepEqual(restored.realizedCycles,realized);
+    assert.deepEqual(restored.appHistory,expected(1,0,1));
+    assert.deepEqual(restored.budget,before.budget);
+    assert.equal(writes,1);
+  }
   f.results=old;
   const paid=structuredClone(costs);
   f.results[0].winner='NO';
-  assert.deepEqual((await wake().readBook()).appHistory,expected(0,0,2));
+  const disputed=await wake().readBook();
+  assert.deepEqual(disputed.appHistory,expected(0,0,2));
+  assert.deepEqual(disputed.realizedCycles,[]);
   costs=undefined;
   await read([{...row,netPayoutCents:0}]);
   const lost=await wake().readBook();
