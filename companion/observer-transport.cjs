@@ -4,7 +4,7 @@ const {WebSocketServer, WebSocket} = require('ws');
 const acknowledgementMs=5000;
 const acknowledgementBytes=1536;
 const chartEventBytes=8192;
-const {sanitizePauseRoute,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers}=require('../extension/public-records.js');
+const {sanitizePauseRoute,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers,observationFreshnessMs}=require('../extension/public-records.js');
 
 function workflowDiagnostic(value){
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
@@ -69,6 +69,7 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, on
   const sockets = new WebSocketServer({noServer:true, maxPayload:chartEventBytes, perMessageDeflate:false});
   const canReceiveChart=typeof onChartEvent==='function';
   let client=null, generation=null, instanceId=null, cycleId=0, pending=null, timer=null, lastReceipt=null;
+  let samplingMs=intervalMs,ackTimer=null,samplingResumedAt=null;
   let lastDisconnectReason=null,lastDisconnectedAt=null,disconnectSequence=0,hardDisconnectSequence=0;
   const issued=new Map(),closeReasons=new WeakMap();
   function recordDisconnect(connection,reason){
@@ -89,12 +90,25 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, on
       if (now()-pending.at>=acknowledgementMs) disconnect(client,'capture_ack_timeout');
       return;
     }
-    pending={id:++cycleId,at:now()};
+    const id=++cycleId;
+    const safety=getSafety(),jevRunning=providerRunning();
+    pending={id,at:now()};
     issued.set(cycleId,pending.at);
     for(const [id,at]of issued)if(issued.size>64||pending.at-at>=30000)issued.delete(id);
-    const safety=getSafety();
-    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning:providerRunning(),safety,
+    client.send(JSON.stringify({type:'collect',generation,cycleId,at:new Date(pending.at).toISOString(),jevRunning,safety,
       ...(canReceiveChart&&instanceId?{chartEvent:true}:{})}));
+  }
+  function setSampling(period){
+    clearInterval(timer);clearInterval(ackTimer);
+    samplingMs=period;
+    timer=period===null?null:setInterval(sendCycle,period);
+    timer?.unref?.();
+    // A deliberate wait between observations cannot extend delivery's ACK window.
+    ackTimer=period===null||period>intervalMs?setInterval(()=>{
+      if(client?.readyState===WebSocket.OPEN&&pending&&now()-pending.at>=acknowledgementMs)
+        disconnect(client,'capture_ack_timeout');
+    },intervalMs):null;
+    ackTimer?.unref?.();
   }
   server.on('upgrade', (request, socket, head) => {
     const header=request.headers['sec-websocket-protocol'];
@@ -114,8 +128,8 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, on
     // Keep an intervening worker change visible even between two safety polls.
     if(instanceId!==null&&workerInstanceId!==instanceId)hardDisconnectSequence++;
     client=connection;instanceId=workerInstanceId;generation=randomUUID(); cycleId=0; pending=null;lastReceipt=null;issued.clear();
-    if (timer) clearInterval(timer);
-    timer=setInterval(sendCycle,intervalMs); timer.unref?.();
+    samplingResumedAt=null;
+    setSampling(intervalMs);
     connection.on('message', bytes => {
       if (connection!==client||connection.readyState!==WebSocket.OPEN) return;
       const receivedAt=now();
@@ -138,6 +152,15 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, on
           connection.close(1009,'Observer message too large');
           return;
         }
+        if(value.type==='sampling_interval'){
+          if(!workerInstanceId||Object.keys(value).length!==3||!Number.isSafeInteger(value.revision)||value.revision<1
+            ||value.intervalSeconds!==null&&observationFreshnessMs(value.intervalSeconds)===null)return;
+          const period=value.intervalSeconds===null?null:value.intervalSeconds*1000;
+          if(samplingMs===null&&period!==null)samplingResumedAt=now();
+          if(period!==samplingMs)setSampling(period);
+          connection.send(JSON.stringify({type:'sampling_interval',generation,revision:value.revision,intervalSeconds:value.intervalSeconds}));
+          return;
+        }
         if (value.type!=='cycle'||value.generation!==generation||value.cycleId!==pending?.id
           ||typeof value.status!=='string'||! /^[a-z_]{1,40}$/.test(value.status)) return;
         const diagnostics=captureDiagnostics(value.diagnostics);
@@ -149,17 +172,18 @@ function attachObserver(server, {origin, providerRunning, getSafety=()=>null, on
       if (connection!==client) return;
       if(!closeReasons.has(connection))recordDisconnect(connection,'socket_closed');
       client=null;pending=null;generation=null;issued.clear();
-      clearInterval(timer);timer=null;
+      clearInterval(timer);clearInterval(ackTimer);timer=null;ackTimer=null;
     });
     sendCycle();
   });
-  server.on('close',()=>{clearInterval(timer);if(client)disconnect(client,'server_closed');sockets.close();});
+  server.on('close',()=>{clearInterval(timer);clearInterval(ackTimer);if(client)disconnect(client,'server_closed');sockets.close();});
   function status(){
     const connected=client?.readyState===WebSocket.OPEN,at=now(),age=at-Date.parse(lastReceipt?.at);
     const deadline=Date.parse(lastReceipt?.diagnostics?.workflow?.deadline);
     const receiptCountdownExpired=Number.isFinite(deadline)?at>=deadline:null;
     const lastReceiptStale=lastReceipt?!connected||!(age>=0&&age<acknowledgementMs)||receiptCountdownExpired===true:null;
     return {connected,generation:connected?generation:null,instanceId,lastDisconnectReason,lastDisconnectedAt,disconnectSequence,hardDisconnectSequence,
+      intervalSeconds:connected&&samplingMs!==null?samplingMs/1000:null,samplingResumedAt,
       lastReceipt,lastReceiptStale,receiptCountdownExpired,pendingCycle:pending?.id||null,latestCycle:cycleId};
   }
   return {

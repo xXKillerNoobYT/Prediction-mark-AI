@@ -40,12 +40,12 @@ async function body(response,assertLive){
   }finally{reader.releaseLock();}
   try{return JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw Error('body_invalid');}
 }
-function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=2000}={}){
+function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeoutMs=2000,observationMaxAge=()=>4999}={}){
   let entry=null,pending=null;
   const unavailable=reason=>({status:'unavailable',reason,records:[]});
   function result(current){
     if(!current.records)return unavailable(current.reason||'not_read');
-    const checked=Feed.readNetwork(identity(current.sourceUrl,current.records[0],now()),{status:'fresh',records:current.records},now(),Market);
+    const checked=Feed.readNetwork(identity(current.sourceUrl,current.records[0],now()),{status:'fresh',records:current.records},now(),Market,observationMaxAge());
     return checked.status==='verified'?{status:'fresh',reason:current.reason||null,records:structuredClone(current.records)}:unavailable(checked.reason);
   }
   async function refresh(current,request){
@@ -79,10 +79,11 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
         if(currentBinding&&unverifiedState())throw Error('quote_identity_or_state');
       }
       const seen=current.quoteEvidence.get(quote.instrumentId),previous=seen&&Date.parse(seen.record.value.updatedAt);
-      if(!(stamp<=received&&received<=at&&at-stamp<5000&&at-received<5000)){
+      const limit=observationMaxAge();
+      if(!(Number.isFinite(limit)&&stamp<=received&&received<=at&&at-stamp<=limit&&at-received<=limit)){
         // A valid but old source heartbeat is never a usable quote. Distinguish
         // it from clock errors, regressions and contradictory evidence for pacing.
-        if(stamp<=received&&received<=at&&at-received<5000&&at-stamp>=5000
+        if(Number.isFinite(limit)&&stamp<=received&&received<=at&&at-received<=limit&&at-stamp>limit
           &&(!seen||stamp>previous||stamp===previous&&!seen.conflicted&&JSON.stringify(quote)===JSON.stringify(seen.record.value)))
           expiredQuote=quote;
         throw Error('quote_stale');
@@ -144,7 +145,7 @@ function createPublicBookReader({fetchImpl=globalThis.fetch,now=Date.now,timeout
         if(!bound)throw Error('network_identity_unverified');
         let quote=known===bound.contract.id?await bookRead:await fetchRecords(quoteRequest(bound.contract.id));
         assertLive();
-        const checked=Feed.readNetwork(observation,{status:'fresh',records:[event,quote]},now(),Market);
+        const checked=Feed.readNetwork(observation,{status:'fresh',records:[event,quote]},now(),Market,observationMaxAge());
         if(checked.status!=='verified')throw Error(checked.reason);
         if(prior?.value.instrumentId===quote.value.instrumentId&&quote.value.updatedAt===prior.value.updatedAt)quote=prior;
         return [event,quote];

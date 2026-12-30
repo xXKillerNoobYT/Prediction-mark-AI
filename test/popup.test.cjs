@@ -21,11 +21,53 @@ function pairedObservation(value,at=value.observedAt) {
 function spotObservation(at,price='$63,800.00') {
   return {price,observedAt:at,...freshSource(at)};
 }
+function observerHealthSample(observation, now, cycleId) {
+  const at=new Date(now).toISOString();
+  const captured=pairedObservation({...observation,observedAt:at,pairs:observation.pairs.map(pair=>({...pair,observedAt:at}))});
+  captured.acquisition.cycleId=cycleId;
+  return {observation:captured,spot:spotObservation(at),acquisitionDiagnostics:{at,cycleId,generation:'fixture',status:'paired'}};
+}
+function observerHealthConnection(now) {
+  return {status:'connected',at:new Date(now-100).toISOString(),generation:'fixture',intervalSeconds:1};
+}
 function observation() {
   return pairedObservation({sourceUrl:'https://robinhood.com/events/popup-fixture', observedAt:'2026-11-14T23:34:00Z',
     title:'BTC 15 min · 6:30–6:45 PM EST', window:{start:'2026-11-14T23:30:00Z', end:'2026-11-14T23:45:00Z'},
     pairs:[{side:'NO', threshold:'63,713.28', condition:'or above', bid:65, ask:66}]});
 }
+for(const page of ['settings.html','sidepanel.html','popup.html']){
+  test('Observer interval Settings copy matches the input range in '+page,()=>{
+    const html=fs.readFileSync(require.resolve('../extension/'+page),'utf8');
+    const field=html.split('<label for="interval">')[1]?.split('</div>',1)[0]||'';
+    const input=field.match(/<input id="interval"[^>]*\bmin="(\d+)"[^>]*\bmax="(\d+)"[^>]*>/);
+    assert.deepEqual(input?.slice(1),['1','15']);
+    const help=field.split('<small>')[1]?.split('</small>',1)[0];
+    assert.equal(help,input[1]+'–'+input[2]+' seconds. Observations only.');
+  });
+}
+test('Observer interval settings explain freshness and reject invalid edits without replacing the saved interval',async()=>{
+  for(const page of ['settings.html','sidepanel.html','popup.html']){
+    const f=await harness({pageUrl:'chrome-extension://fixture/'+page,state:{intervalSeconds:1}});
+    const hint=()=>f.elements.get('observationIntervalHint').textContent;
+    assert.match(hint(),/\b5 seconds\b/);
+    for(const [input,limit] of [['1',5],['2',10],['3',15],['15',15]]){
+      f.edit('interval',input);
+      assert.match(hint(),new RegExp(`\\b${limit} seconds\\b`));
+      assert.match(hint(),/wait.*next valid observation/i);
+      await f.click('saveInterval');assert.equal(f.state.intervalSeconds,Number(input));
+    }
+    for(const invalid of ['0','16','60','1.5','Infinity','NaN','']){
+      f.edit('interval',invalid);await f.click('saveInterval');
+      assert.equal(f.state.intervalSeconds,15);
+      assert.match(f.elements.get('intervalStatus').textContent,/1 to 15/);
+    }
+  }
+  for(const saved of [16,60,null,'3']){
+    const f=await harness({settings:true,state:{intervalSeconds:saved}});
+    assert.equal(f.state.intervalSeconds,saved);
+    assert.match(f.elements.get('observationIntervalHint').textContent,/saved interval is invalid.*1 to 15/i);
+  }
+});
 async function harness(options = {}) {
   const page=options.pageUrl?new URL(options.pageUrl).pathname.slice(1):options.settings?'settings.html':options.panel?'sidepanel.html':'popup.html';
   assert.ok(['settings.html','sidepanel.html','popup.html'].includes(page));
@@ -1348,15 +1390,15 @@ test('unverified failure content is not rendered and a retry request shows Retry
   assert.match(f.elements.get('jevStatus').textContent,/Retrying.*provider_rate_limited/);assertPassivePanel(f);
 });
 
-test('the sidebar, popup and Settings show only Started or Stopped independently of feed readiness',async()=>{
+test('the sidebar, popup and Settings distinguish Observer off from an enabled switch without connection evidence',async()=>{
   for(const options of [{panel:true},{},{settings:true}]){
     const f=await harness(options),status=f.elements.get('observationStatus');
     assert.match(f.html,/id="observationStatus">Stopped</);
     assert.equal(status.textContent,'Stopped');
     assert.equal(f.panelMessages.some(m=>m.type==='OBSERVER_START'),false);
     await f.setStorage({enabled:true});
-    assert.equal(status.textContent,'Started');
-    assert.equal(f.elements.get('observationDataStatus').textContent,'Finding current market');
+    assert.equal(status.textContent,'No fresh connection');
+    assert.equal(f.elements.get('observationDataStatus').textContent,'Waiting for Observer connection');
     await f.setStorage({enabled:false});
     assert.equal(status.textContent,'Stopped');
     assert.equal(f.elements.get('observationDataStatus').textContent,'');
@@ -1368,7 +1410,7 @@ test('standalone observer activation asks the worker once without a Jev or run s
   const starts=()=>f.panelMessages.filter(m=>m.type==='OBSERVER_START');
   await Promise.all([f.click('toggleObservations'),f.click('toggleObservations')]);
   assert.deepEqual(structuredClone(starts()),[{type:'OBSERVER_START'}]);
-  assert.equal(f.elements.get('observationStatus').textContent,'Started');
+  assert.equal(f.elements.get('observationStatus').textContent,'No fresh connection');
   assert.equal(f.elements.get('toggleObservations').textContent,'Stop Observer');
   await f.click('toggleObservations');
   assert.equal(f.elements.get('observationStatus').textContent,'Stopped');
@@ -1400,16 +1442,21 @@ test('observer activation checks worker reply and enabled readback without leaki
 });
 
 test('waiting for a fresh matching pair is diagnostic and clears without another observer start',async()=>{
-  const {now,state:{observation:o,spot}}=estimateFixture();
+  const {now,state:{observation:o}}=candidateFixture('YES');
+  o.pairs[1]={...o.pairs[1],bid:39,ask:40};
   const f=await harness({panel:true,state:{enabled:false},now,
     afterCollectorStart:{status:'observations_not_ready',reason:'observer_pair_unavailable'}});
   await f.click('toggleObservations');
-  assert.equal(f.elements.get('observationStatus').textContent,'Started');
+  assert.equal(f.elements.get('observationStatus').textContent,'No fresh connection');
   assert.match(f.elements.get('observationDataStatus').textContent,/Waiting for matching BTC/);
-  await f.setStorage({observation:o,spot,collectorReadyCommandId:f.state.collectorCommandId,
+  await f.setStorage({...observerHealthSample(o,now,1),observerConnection:observerHealthConnection(now),
+    collectorReadyCommandId:f.state.collectorCommandId,
     observationBinding:{collectorCommandId:f.state.collectorCommandId,eventTabId:f.state.eventTabId,sourceUrl:o.sourceUrl,roundKey:o.roundKey}});
-  assert.equal(f.elements.get('observationStatus').textContent,'Started');
-  assert.match(f.elements.get('observationDataStatus').textContent,/Sources fresh/);
+  assert.doesNotMatch(f.elements.get('observationDataStatus').textContent,/Fresh paired prices/);
+  f.setNow(now+1000);
+  await f.setStorage(observerHealthSample(o,now+1000,2));
+  assert.equal(f.elements.get('observationStatus').textContent,'Connected');
+  assert.match(f.elements.get('observationDataStatus').textContent,/Fresh paired prices/);
   assert.equal(f.panelMessages.filter(m=>m.type==='OBSERVER_START').length,1);
 });
 
@@ -1627,7 +1674,7 @@ test('settings hydrates actual config, preserves focused and unsaved input, and 
   assert.equal(reopened.elements.get('interval').value,5);
   assert.equal(reopened.elements.get('missingScanThreshold').value,3);
   f.edit('interval','0');await f.click('saveInterval');assert.equal(f.state.intervalSeconds,5);
-  assert.match(f.elements.get('intervalStatus').textContent,/1 to 60/);
+  assert.match(f.elements.get('intervalStatus').textContent,/1 to 15/);
   await f.click('disconnectJev');assert.equal(f.elements.get('apiKey').value,'');
   assert.match(f.elements.get('sessionState').textContent,/No key configured/);
 });
@@ -1695,7 +1742,7 @@ test('a newly verified round refreshes panel status without scheduling Jev or st
   await f.setStorage({observation:next,spot:spotObservation(next.observedAt),observationBinding:{collectorCommandId:f.state.collectorCommandId,
     eventTabId:f.state.eventTabId,sourceUrl:verified.sourceUrl,roundKey:verified.roundKey}});f.render();await f.flush();assert.equal(f.modelTicks(),0);
   f.render();await f.flush();assert.equal(f.modelTicks(),0);
-  assert.match(f.elements.get('observationDataStatus').textContent,/^Sources fresh · /);
+  assert.equal(f.elements.get('observationDataStatus').textContent,'Waiting for Observer connection');
   await f.click('toggleJev');f.setNow(at+900000);f.render();await f.flush();assert.equal(f.modelTicks(),0);
   assert.equal(f.state.enabled,true);assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
 });
@@ -1934,6 +1981,7 @@ test('resume finds the current market before accepting a cached recommendation o
   const fixture=estimateFixture();fixture.state.enabled=false;
   const f=await harness({panel:true,...fixture});
   await f.click('toggleJev');f.render();await f.flush();
+  await f.setStorage({observerConnection:observerHealthConnection(fixture.now)});
   assert.equal(f.elements.get('observationDataStatus').textContent,'Finding current market');
   assert.equal(f.elements.get('recommendationTitle').textContent,'Finding current market');
   assert.equal(f.modelTicks(),0);
@@ -3695,11 +3743,13 @@ test('pausing Jev preserves observations but close requires a fresh valid Manual
   snapshot.binding.mode='CLOSE';snapshot.position={state:'held',side:'YES',quantity:2,availableCloseQuantity:2};
   snapshot.orders.filledEntryQuantity=2;
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:snapshot,entryStatus:{state:'filled',hold:true}});
+  const observed=fixture.state.observation;
+  const twoSides={...observed,pairs:[observed.pairs[0],{...observed.pairs[1],bid:39,ask:40}]};
+  await f.setStorage({...observerHealthSample(twoSides,fixture.now,1),observerConnection:observerHealthConnection(fixture.now)});
   await f.click('toggleJev');assert.equal(f.state.enabled,true);
   assert.equal(f.commands.some(command=>command.active===false),false);
   const at=new Date(fixture.now+1000).toISOString();f.setNow(fixture.now+1000);
-  const updated=pairedObservation({...fixture.state.observation,observedAt:at});
-  await f.setStorage({observation:updated,spot:spotObservation(at,'$63,810.00')});
+  await f.setStorage({...observerHealthSample(twoSides,fixture.now+1000,2),spot:spotObservation(at,'$63,810.00')});
   snapshot.observedAt=at;f.render();await f.flush();
   assert.match(f.elements.get('jevStatus').textContent,/Stopped/);
   assert.match(f.elements.get('sourceHealth').textContent,/Fresh paired data/);
@@ -3740,7 +3790,8 @@ test('freshness labels distinguish a new capture from a stale original source up
     fixture.state.observation.sourceHealth={...freshSource(fixture.state.observation.observedAt),sourceStatus:reported,lastSourceUpdateAt:updated};
     fixture.state.spot={...fixture.state.spot,sourceStatus:reported,lastSourceUpdateAt:updated};
     const f=await harness({...fixture,panel:true});
-    assert.equal(f.elements.get('observationDataStatus').textContent,'Waiting for current data · 1s');
+    await f.setStorage({observerConnection:observerHealthConnection(fixture.now)});
+    assert.equal(f.elements.get('observationDataStatus').textContent,'Market data stale');
     assert.equal(f.elements.get('observed').textContent,'Event captured 2026-11-14T23:34:00.000Z · 0s old. Source stale · last update 21s old (2026-11-14T23:33:39.000Z).');
     assert.match(f.elements.get('spot').textContent,/captured 0s old\. Source stale · last update 21s old/);
     assert.match(f.elements.get('sourceHealth').textContent,/Event source: stale · BTC source: stale/);
@@ -3757,7 +3808,8 @@ test('freshness labels preserve unknown sources and keep current BTC visible whi
   assert.match(f.elements.get('observed').textContent,/Source unknown · last update unverified/);
   assert.match(f.elements.get('spot').textContent,/Source unknown · last update unverified/);
   assert.doesNotMatch(f.elements.get('sourceHealth').textContent,/Fresh paired data/);
-  await f.setStorage({observation:null,collectorReadyCommandId:null,spot:spotObservation('2026-11-14T23:34:00Z','$63,810.00')});
+  await f.setStorage({observation:null,collectorReadyCommandId:null,spot:spotObservation('2026-11-14T23:34:00Z','$63,810.00'),
+    observerConnection:observerHealthConnection(fixture.now)});
   assert.equal(f.elements.get('observationDataStatus').textContent,'Finding current market');
   assert.equal(f.elements.get('headerSpotPrice').textContent,'$63,810.00');assert.equal(f.elements.get('spotPrice').textContent,'$63,810.00');
   assert.equal(f.elements.get('yesAsk').textContent,'—');assert.equal(f.elements.get('noAsk').textContent,'—');
@@ -3779,7 +3831,7 @@ test('manual pause label identifies manual actions without implying observations
   const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture),privateOrder:{kind:'PAUSED',reason:'observation_or_session_changed'}});
   await f.click('checkTicket');
   assert.equal(f.elements.get('manualOrderStatus').textContent,'Order preparation: PAUSED · observation or session changed');
-  assert.equal(f.elements.get('observationDataStatus').textContent,'Sources fresh · 1s');assert.equal(f.state.enabled,true);
+  assert.equal(f.elements.get('observationDataStatus').textContent,'Waiting for Observer connection');assert.equal(f.state.enabled,true);
 });
 
 test('current actual quote cells stay visible when event or BTC source eligibility is stale',async()=>{
@@ -3792,6 +3844,7 @@ test('current actual quote cells stay visible when event or BTC source eligibili
     if(staleSource==='event')fixture.state.observation.sourceHealth={...fixture.state.observation.sourceHealth,sourceStatus:'stale',lastSourceUpdateAt:updated};
     else fixture.state.spot={...fixture.state.spot,sourceStatus:'stale',lastSourceUpdateAt:updated};
     const f=await harness({...fixture,panel:true,proposals:true,privateSnapshot:privateFixture(fixture)});
+    await f.setStorage({observerConnection:observerHealthConnection(fixture.now)});
     const original=JSON.stringify(f.state.observation);
     assert.equal(f.elements.get('yesBid').textContent,`${clean.pairs[0].bid}¢`);
     assert.equal(f.elements.get('yesAsk').textContent,`${clean.pairs[0].ask}¢`);
@@ -3799,7 +3852,7 @@ test('current actual quote cells stay visible when event or BTC source eligibili
     assert.match(f.elements.get('yesQuoteStatus').textContent,/Quote capture fresh · 0s old/);
     assert.match(f.elements.get('yesQuoteStatus').textContent,staleSource==='event'?/Event source stale · last update 21s old/:/Event source fresh · last update 0s old/);
     assert.match(f.elements.get('sourceHealth').textContent,staleSource==='event'?/Event source: stale/:/BTC source: stale/);
-    assert.match(f.elements.get('observationDataStatus').textContent,/^Waiting for current data/);
+    assert.equal(f.elements.get('observationDataStatus').textContent,`${staleSource==='event'?'Market data':'BTC spot'} stale`);
     await f.click('checkTicket');assert.equal(f.elements.get('yesSelectBUY').disabled,true);
     f.render();await f.flush();assert.equal(JSON.stringify(f.state.observation),original);
     assert.equal(f.panelMessages.some(m=>m.event==='PREPARE'||m.event==='COMMIT'),false);assert.equal(f.modelTicks(),0);

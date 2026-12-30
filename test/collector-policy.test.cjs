@@ -5,7 +5,7 @@ const {intervalSeconds} = require('../extension/market.js');
 
 const start = Date.parse('2026-11-14T23:30:00Z');
 const window = {start:new Date(start).toISOString(), end:new Date(start + 900000).toISOString()};
-const input = {enabled:true, intervalSeconds:60, window, usableQuote:true};
+const input = {enabled:true, intervalSeconds:15, window, usableQuote:true};
 
 function exhausted(at=start+900000,command=7){
   return {startedAt:at-450000,lastProgressAt:at-450000,lastReloadAt:at,reloads:3,
@@ -88,7 +88,7 @@ test('interval storage boundary accepts only integer seconds from one through si
 });
 
 test('one-second burst begins in the final minute and ends on a verified next window', () => {
-  assert.equal(nextStep(null, {...input, now:start + 800000}).delayMs, 60000);
+  assert.equal(nextStep(null, {...input, now:start + 800000}).delayMs, 15000);
   const final = nextStep(null, {...input, now:start + 840000});
   assert.equal(final.delayMs, 1000);
   const rollover = nextStep(final.state, {...input, usableQuote:false,
@@ -96,7 +96,7 @@ test('one-second burst begins in the final minute and ends on a verified next wi
   assert.equal(rollover.action, 'CLICK_CURRENT');
   assert.equal(rollover.delayMs, 1000);
   const next = {start:new Date(start + 900000).toISOString(), end:new Date(start + 1800000).toISOString()};
-  assert.equal(nextStep(rollover.state, {...input, window:next, now:start + 906000}).delayMs, 60000);
+  assert.equal(nextStep(rollover.state, {...input, window:next, now:start + 906000}).delayMs, 15000);
 });
 
 test('rollover control is attempted before bounded recovery reloads', () => {
@@ -111,7 +111,7 @@ test('rollover control is attempted before bounded recovery reloads', () => {
   const failed = nextStep(result.state, {...input, usableQuote:false, now:start + 1325001});
   assert.equal(failed.action, 'WAIT');
   assert.equal(failed.status, 'recovery_failed');
-  assert.equal(failed.delayMs, 60000);
+  assert.equal(failed.delayMs, 59999);
   assert.equal(nextStep(failed.state, {...input, enabled:false, now:start + 1330000}).action, 'STOP');
 });
 

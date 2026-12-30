@@ -5,7 +5,7 @@ const cliStartupTiming=require.main===module?createStartupTiming():null;
 cliStartupTiming?.mark('dependencies','begin','pending');
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {sanitize,sanitizeObservation,snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizePromotionRefusal} = require('../extension/public-records.js');
+const {sanitize,sanitizeObservation,snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizePromotionRefusal,observationFreshnessMs} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
@@ -184,8 +184,19 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
   const logWatch=createLogWatch({folder:repairControlStore?.folder,now});
-  const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
-  const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  let publicReaders=null;
+  const publicReaderFaults=new Map();
+  function readerAge(){
+    const connection=observerTransport?.status();
+    return connection?.connected?observationFreshnessMs(connection.intervalSeconds):4999;
+  }
+  function currentPublicReaders(){
+    const generation=observerTransport?.status()?.generation??null;
+    if(publicReaders?.generation===generation&&publicReaders.run===comparisonRun)return publicReaders;
+    const options={...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now,observationMaxAge:readerAge};
+    publicReaderFaults.clear();
+    return publicReaders={generation,run:comparisonRun,spot:createPublicBtcReader(options),event:createPublicBookReader(options)};
+  }
   // Last completed reader calls only. A snapshot must not initiate a refresh
   // or present an older result as evidence for the current tab or cycle.
   const publicReaderDiagnostics={event:null,spot:null};
@@ -193,9 +204,17 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     'quote_stale','book_incomplete','source_regressed','conflicting_quote','body_too_large','body_unavailable','body_invalid',
     'request_timeout','network_unavailable','http_unavailable','rate_limited','request_failed','source_stale',
     'reader_busy','source_url_invalid','not_read']);
-  function readerResult(kind,result){
+  function readerResult(kind,result,readers,sourceUrl=null){
+    if(readers!==publicReaders||readers.generation!==(observerTransport?.status()?.generation??null)
+      ||readers.run!==comparisonRun)return result;
     publicReaderDiagnostics[kind]={at:new Date(now()).toISOString(),status:result.status==='fresh'?'fresh':'unavailable',
       reason:readerReasons.has(result.reason)?result.reason:result.reason==null?null:'unknown'};
+    if(latest?.acquisition?.generation===readers.generation&&(kind==='spot'||sourceUrl===latest.sourceUrl)
+      &&['conflicting_quote','quote_identity_or_state'].includes(result.reason)){
+      const source=kind==='spot'?latest.spotContext:latest.sourceHealth;
+      publicReaderFaults.set(kind,{generation:readers.generation,roundKey:latest.roundKey,run:comparisonRun,
+        updateAt:Date.parse(source?.lastSourceUpdateAt),at:now()});
+    }
     return result;
   }
   const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
@@ -213,7 +232,19 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       evidenceReceivedAt:record.evidenceReceivedAt||new Date(now()).toISOString(),observation:record.observation}));
     while(researchMarks.length>4096){researchMarks.shift();trimmedMarks++;}
   }
-  function safetyStatus(){return safety.observe({snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now()),
+  function pairedObservationAge(){
+    const connection=observerTransport?.status();
+    if(!connection?.connected||latest?.acquisition?.generation!==connection.generation
+      ||![latest.acquisition.eventReadAt,latest.acquisition.spotReadAt].every(at=>Date.parse(at)>=Math.max(comparisonStartedAt,connection.samplingResumedAt??-Infinity)))return null;
+    for(const [kind,fault] of publicReaderFaults){
+      if(fault.generation!==connection.generation||fault.roundKey!==latest.roundKey||fault.run!==comparisonRun)continue;
+      const source=kind==='spot'?latest.spotContext:latest.sourceHealth;
+      if(!(Date.parse(source?.lastSourceUpdateAt)>fault.updateAt&&Date.parse(source?.lastReadAt)>fault.at))return null;
+    }
+    return observationFreshnessMs(connection.intervalSeconds);
+  }
+  function publicSnapshot(at){return snapshot(latest,latestSpot,collectorStopped,logStatus,at,pairedObservationAge());}
+  function safetyStatus(){return safety.observe({snapshot:publicSnapshot(now()),observationMaxAgeMs:pairedObservationAge(),
     connection:observerTransport?.status()||{},collectorStopped,executionUncertain,executionIssueRound,identityConflict:latest?.conflicts?.length>0});}
   function scopePriorOrderStart(proof,reportRefusal){
     safetyStatus();
@@ -231,7 +262,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     }});
   } catch { logStatus = 'restore_unavailable'; }
   function context(settings = {}) {
-    const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
+    const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped,observationMaxAgeMs:pairedObservationAge()});
     const stats=currentStats(cycles.snapshot(Date.parse(packet.asOf),collectorStopped,packet.current.observation));
     if(stats)packet.btcCycleStats=stats;
     packet.evidenceAvailability.archiveStatus = logStatus;
@@ -415,13 +446,14 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     }
     if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,await researchPanel());
     if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
-      try{return reply(200,readerResult('spot',await publicBtc.read()));}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
+      const readers=currentPublicReaders();
+      try{return reply(200,readerResult('spot',await readers.spot.read(),readers));}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
     }
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
       const runtime=provider.runtimeState();
       const snapshotAt=now();
-      return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, snapshotAt),
+      return reply(200, {...publicSnapshot(snapshotAt),
         btcCycleStats:cycles.snapshot(snapshotAt,collectorStopped),
         btcComparison:comparison.snapshot(snapshotAt,collectorStopped?null:observerTransport.status().generation,comparisonRun),
         publicReaderDiagnostics,
@@ -499,7 +531,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if(req.url==='/public-book'){
           if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');
-          return reply(200,readerResult('event',await publicBook.read(incoming.sourceUrl)));
+          const readers=currentPublicReaders();
+          return reply(200,readerResult('event',await readers.event.read(incoming.sourceUrl),readers,incoming.sourceUrl));
         }
         if(req.url==='/safety/ack'){
           if(Object.keys(incoming).sort().join(',')!=='incidentId'||typeof incoming.incidentId!=='string')throw Error('invalid acknowledgement');
@@ -582,7 +615,9 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           return reply(200, {status:collectorStopped ? 'stopped' : collectorPhase});
         }
         if (incoming.type === 'forecast') throw Error('forecast must be provider issued');
-        const record = sanitize(incoming);
+        const observationAge=(incoming.type==='observation'&&incoming.observation?.acquisition||incoming.type==='spot')
+          ? readerAge():4999;
+        const record = sanitize(incoming,observationAge);
         if (record.observation?.acquisition && !observerTransport.acceptsRecord(record.observation.acquisition)) {
           return reply(409,{error:'superseded capture'});
         }
@@ -605,7 +640,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
           &&acquisition.cycleId<latest.acquisition.cycleId;
         if (record.type === 'observation'&&!olderCycle
           && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
-          record.observation=mergeObservations(latest,record.observation);
+          record.observation=mergeObservations(latest,record.observation,observationAge);
           latest = record.observation;
           // Keep the summary out of public observations, archives and exports.
           latestPayouts=acquisition&&observerTransport.accepts(acquisition)
@@ -651,7 +686,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     void shadow.resolvePending().catch(()=>{shadowError=true;});
     void repair.drain().catch(()=>{});
     void logWatch.tick({stopped:collectorStopped,phase:collectorPhase,logStatus,connection:observerTransport.status(),
-      safety:safety.status(),snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now())}).catch(()=>{});
+      safety:safety.status(),snapshot:publicSnapshot(now())}).catch(()=>{});
   },healthIntervalMs);healthTimer.unref?.();});
   // An upgraded Observer socket can delay the close event beyond local storage cleanup.
   const closeServer=server.close.bind(server);

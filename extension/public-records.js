@@ -2,6 +2,7 @@
   'use strict';
   const Market = typeof module !== 'undefined' ? require('./market.js') : root.Market;
   const RECORD_TYPES = new Set(['observation','spot','signal','forecast','acknowledgment','user_reported_outcome','review']);
+const maxObservationAgeMs=15000;
 function timestamp(value) {
   if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) {
     throw Error('invalid timestamp');
@@ -14,7 +15,17 @@ function validWindow(window) {
   return {start:timestamp(window.start), end:timestamp(window.end)};
 }
 
-function sanitizeSpot(spot) {
+function observationFreshnessMs(intervalSeconds) {
+  return Number.isInteger(intervalSeconds) && intervalSeconds>=1 && intervalSeconds<=15
+    ? Math.min(intervalSeconds*5000,maxObservationAgeMs) : null;
+}
+
+function observationTimeFresh(value, now, maxAgeMs) {
+  const at=typeof value==='number'?value:Date.parse(value);
+  return Number.isFinite(maxAgeMs) && maxAgeMs>=0 && at<=now && now-at<=maxAgeMs;
+}
+
+function sanitizeSpot(spot,maxAgeMs=4999) {
   if (!spot || !/^\$[\d,]+(?:\.\d{2})?$/.test(spot.price || '')) return null;
   try {
     const observedAt=timestamp(spot.observedAt),health=spot.sourceStatus?sanitizeSourceHealth(spot):{};
@@ -25,7 +36,7 @@ function sanitizeSpot(spot) {
       const sourceUpdatedAt=timestamp(e.sourceUpdatedAt),receivedAt=timestamp(e.receivedAt);
       const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),read=Date.parse(health.lastReadAt);
       if(sourceUpdatedAt!==health.lastSourceUpdateAt||!Number.isFinite(read)||source>received||received>read
-        ||read-source>=5000||read-received>=5000||read>Date.parse(observedAt))return null;
+        ||!observationTimeFresh(source,read,maxAgeMs)||!observationTimeFresh(received,read,maxAgeMs)||read>Date.parse(observedAt))return null;
       sourceEvidence={kind:e.kind,pairId:e.pairId,symbol:e.symbol,sourceUpdatedAt,receivedAt};
     }
     return {price:spot.price,observedAt,...health,...(sourceEvidence?{sourceEvidence}:{})};
@@ -48,9 +59,9 @@ function sanitizeAcquisition(value) {
       pairSkewMs:Math.abs(Date.parse(eventReadAt)-Date.parse(spotReadAt)),status:value.status==='paired'?'paired':'incomplete'};
   } catch {return null;}
 }
-function sourceFresh(value, now) {
-  const fresh = field => Number.isFinite(Date.parse(value?.[field])) && now>=Date.parse(value[field]) && now-Date.parse(value[field])<5000;
-  return value?.sourceStatus==='fresh' && fresh('lastReadAt') && fresh('lastSourceUpdateAt');
+function sourceFresh(value, now, maxAgeMs=4999) {
+  return value?.sourceStatus==='fresh' && Date.parse(value.lastSourceUpdateAt)<=Date.parse(value.lastReadAt)
+    && observationTimeFresh(value.lastReadAt,now,maxAgeMs) && observationTimeFresh(value.lastSourceUpdateAt,now,maxAgeMs);
 }
 
 function publicStrings(values, pattern) {
@@ -68,7 +79,7 @@ function sanitizeTicketQuote(witness,pair,evidence,window,validated){
   return {side:pair.side,bid:pair.bid,ask:pair.ask,observedAt:new Date(seen).toISOString(),roundKey:evidence.roundKey,instrumentId:evidence.instrumentId};
 }
 
-function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair){
+function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair,maxAgeMs){
   const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
   const network=value?.kind==='companion-public-book';
   if(!value||!['public-marketdata','companion-public-book'].includes(value.kind)||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
@@ -80,8 +91,8 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair){
     const proofAt=timestamp(network?value.identityVerifiedAt:value.domCorroboratedAt??value.validatedAt),corroborated=Date.parse(proofAt);
     const source=Date.parse(sourceUpdatedAt),received=Date.parse(receivedAt),validated=Date.parse(validatedAt);
     if(sourceUpdatedAt!==pairTime||source<Date.parse(window?.start)||source>=Date.parse(window?.end)
-      ||validated>Date.parse(observation.observedAt)||source>validated||validated-source>=5000
-      ||received>validated||validated-received>=5000||corroborated>validated||validated-corroborated>=5000
+      ||validated>Date.parse(observation.observedAt)||!observationTimeFresh(source,validated,maxAgeMs)
+      ||!observationTimeFresh(received,validated,maxAgeMs)||corroborated>validated||validated-corroborated>=5000
       ||corroborated<Date.parse(window?.start)||corroborated>=Date.parse(window?.end))return null;
     const proof={};
     if(network){
@@ -113,7 +124,7 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair){
   }catch{return null;}
 }
 
-function sanitizeObservation(observation) {
+function sanitizeObservation(observation,maxAgeMs=4999) {
   const o = observation;
   if (!o || !/^https:\/\/robinhood\.com\/events\/[A-Za-z0-9-]+$/.test(o.sourceUrl)) {
     throw Error('invalid event URL');
@@ -144,7 +155,7 @@ function sanitizeObservation(observation) {
     let pairTime;
     try { pairTime = timestamp(pair.observedAt === undefined ? observedAt : pair.observedAt); } catch { continue; }
     const publicFeed=['page-public-feed','companion-public-book'].includes(pair.provenance);
-    const quoteEvidence=publicFeed?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime,parsed):null;
+    const quoteEvidence=publicFeed?sanitizeQuoteEvidence(pair.quoteEvidence,o,terms,window,pairTime,parsed,maxAgeMs):null;
     if (Date.parse(pairTime) > Date.parse(observedAt)
       ||publicFeed&&(!quoteEvidence||(pair.provenance==='companion-public-book')!==(quoteEvidence.kind==='companion-public-book'))
       || (pair.provenance !== undefined && !['visible-dom','legacy-observation','page-public-feed','companion-public-book'].includes(pair.provenance))) {
@@ -184,7 +195,7 @@ function sanitizeObservation(observation) {
     selectedSide:conflicts.length ? null : ['YES','NO'].includes(o.selectedSide)
       && pairs.some(pair=>pair.side===o.selectedSide) ? o.selectedSide
         : o.selectedSide === undefined && pairs.length === 1 ? pairs[0].side : null,
-    spotContext:sanitizeSpot(o.spotContext),
+    spotContext:sanitizeSpot(o.spotContext,maxAgeMs),
     ...(o.sourceHealth ? {sourceHealth:sanitizeSourceHealth(o.sourceHealth)} : {}),
     ...(o.acquisition ? {acquisition:sanitizeAcquisition(o.acquisition)} : {}),
     conflicts:[...new Set(conflicts)],
@@ -196,10 +207,10 @@ function sanitizeObservation(observation) {
   };
 }
 
-function mergeObservations(previous, incoming) {
-  const next = sanitizeObservation(incoming);
+function mergeObservations(previous, incoming,maxAgeMs=4999) {
+  const next = sanitizeObservation(incoming,maxAgeMs);
   let prior;
-  try { prior = sanitizeObservation(previous); } catch { return next; }
+  try { prior = sanitizeObservation(previous,maxAgeMs); } catch { return next; }
   // A cached opposite side is only meaningful within the same verified event.
   // Current terms remain authoritative; a missing/conflicting new About block
   // cannot be repaired by silently carrying an earlier one forward.
@@ -208,14 +219,14 @@ function mergeObservations(previous, incoming) {
     || prior.conflicts.length || next.conflicts.length) return next;
   const sameTimeConflict=next.pairs.some(pair=>prior.pairs.some(old=>old.side===pair.side
     && old.observedAt===pair.observedAt && (old.bid!==pair.bid || old.ask!==pair.ask)));
-  if(sameTimeConflict)return sanitizeObservation({...next,pairs:[...next.pairs,...prior.pairs]});
+  if(sameTimeConflict)return sanitizeObservation({...next,pairs:[...next.pairs,...prior.pairs]},maxAgeMs);
   const sides = new Set(next.pairs.map(pair=>pair.side));
   const retained = prior.pairs.filter(pair=>!sides.has(pair.side)
     && Date.parse(pair.observedAt) <= Date.parse(next.observedAt));
-  return sanitizeObservation({...next,pairs:[...next.pairs,...retained]});
+  return sanitizeObservation({...next,pairs:[...next.pairs,...retained]},maxAgeMs);
 }
 
-function quoteStatuses(observation, now, maxAgeMs=30000) {
+function quoteStatuses(observation, now, maxAgeMs=30000, inclusive=false) {
   const result = {};
   for (const side of ['YES','NO']) {
     const pair = observation?.pairs?.find(value=>value.side===side);
@@ -224,7 +235,8 @@ function quoteStatuses(observation, now, maxAgeMs=30000) {
     const ageMs = Number.isFinite(time) ? now - time : null;
     const inWindow = time >= Date.parse(observation?.window?.start) && time < Date.parse(observation?.window?.end)
       &&now>=Date.parse(observation?.window?.start)&&now<Date.parse(observation?.window?.end);
-    const timely = ageMs !== null && ageMs >= 0 && ageMs < maxAgeMs && inWindow;
+    const timely = inWindow && (inclusive ? observationTimeFresh(time,now,maxAgeMs)
+      : ageMs !== null && ageMs >= 0 && ageMs < maxAgeMs);
     const fieldStatus = field => !Number.isFinite(pair?.[field]) ? 'unavailable' : timely ? 'fresh' : 'stale';
     const bidStatus=fieldStatus('bid'),askStatus=fieldStatus('ask');
     result[side] = {status:bidStatus==='unavailable' && askStatus==='unavailable' ? 'unavailable' : timely ? bidStatus==='fresh' && askStatus==='fresh' ? 'fresh' : 'partial' : 'stale',bidStatus,askStatus,
@@ -403,14 +415,14 @@ function sanitizeStrengthEvidence(value, displayStrength) {
     probabilities:Object.fromEntries(bins.map(key=>[key,value.probabilities[key]]))};
 }
 
-function sanitize(record) {
+function sanitize(record,maxAgeMs=4999) {
   if (!record || !RECORD_TYPES.has(record.type)) throw Error('invalid record');
   const out = {type:record.type, at:timestamp(record.at)};
   if (record.evidenceReceivedAt) out.evidenceReceivedAt = timestamp(record.evidenceReceivedAt);
   if (record.type === 'observation') {
-    out.observation = sanitizeObservation(record.observation);
+    out.observation = sanitizeObservation(record.observation,maxAgeMs);
   } else if (record.type === 'spot') {
-    out.spot = sanitizeSpot(record.spot);
+    out.spot = sanitizeSpot(record.spot,maxAgeMs);
     if (!out.spot) throw Error('invalid spot');
   } else if (record.type === 'forecast') {
     const f = record.forecast;
@@ -484,7 +496,7 @@ function sanitize(record) {
   return out;
 }
 
-function snapshot(latest, latestSpot, stopped, logStatus, now) {
+function snapshot(latest, latestSpot, stopped, logStatus, now, observationMaxAgeMs) {
   const spot = latestSpot || latest?.spotContext || null;
   const spotAgeMs = spot ? now - Date.parse(spot.observedAt) : null;
   const spotFresh = spotAgeMs !== null && spotAgeMs >= 0 && spotAgeMs < 30000;
@@ -514,13 +526,22 @@ function snapshot(latest, latestSpot, stopped, logStatus, now) {
   ];
   const usable = timely && !stopped && missing.length === 0;
   const acquisition=latest.acquisition;
-  const paired=acquisition?.status==='paired' && acquisition.pairSkewMs<=2000
-    && [acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt].every(time=>now>=Date.parse(time)&&now-Date.parse(time)<5000)
-    && acquisition.spotReadAt===spot?.lastReadAt && acquisition.eventReadAt===latest.sourceHealth?.lastReadAt;
+  const configured=observationMaxAgeMs!==undefined;
+  const liveAge=configured?observationMaxAgeMs:4999;
+  const paired=acquisition?.status==='paired' && acquisition.pairSkewMs<=(configured?liveAge:2000)
+    && [acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt].every(time=>observationTimeFresh(time,now,liveAge))
+    && acquisition.spotReadAt===spot?.lastReadAt && acquisition.eventReadAt===latest.sourceHealth?.lastReadAt
+    && (!configured || [acquisition.eventReadAt,acquisition.spotReadAt].every(time=>Date.parse(time)>=start
+      && Date.parse(time)<=Date.parse(acquisition.capturedAt))
+      && acquisition.pairSkewMs===Math.abs(Date.parse(acquisition.eventReadAt)-Date.parse(acquisition.spotReadAt)));
+  const liveQuotes=configured?quoteStatuses(latest,now,liveAge,true):null;
   const liveMissing=[...missing,...(!paired?['fresh paired capture']:[]),
-    ...(!sourceFresh(latest.sourceHealth,now)?['event source freshness unverified']:[]),
-    ...(!sourceFresh(spot,now)?['BTC source freshness unverified']:[])];
-  const liveUsable=usable&&paired&&sourceFresh(latest.sourceHealth,now)&&sourceFresh(spot,now);
+    ...(!sourceFresh(latest.sourceHealth,now,liveAge)?['event source freshness unverified']:[]),
+    ...(!sourceFresh(spot,now,liveAge)?['BTC source freshness unverified']:[]),
+    ...(configured&&!['YES','NO'].every(side=>liveQuotes[side].status==='fresh')?['fresh YES and NO quotes']:[]),
+    ...(configured&&!(Date.parse(spot?.lastSourceUpdateAt)>=start)?['BTC source update predates market']:[]),
+    ...(configured&&![latest.observedAt,spot?.observedAt].every(value=>observationTimeFresh(value,now,liveAge))?['fresh source readings']:[])];
+  const liveUsable=usable&&liveMissing.length===0;
   return {
     status:stopped ? 'unavailable' : !timely ? 'stale' : missing.length ? 'incomplete' : 'fresh',
     usable,
@@ -604,7 +625,7 @@ function matchesPublicFeedResume(safety,proof){
     &&current.reasons.every((reason,i)=>proof.reasons[i]===reason);
 }
 
-  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
+  const api = {sanitize, sanitizeObservation, mergeObservations, sanitizeSpot, snapshot, quoteStatuses,inputExpiryMs,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizeEntryDiagnostics,sanitizePromotionRefusal,sanitizeTransitionReason,sanitizeRolloverMarkers,manualUiBlocker,manualUiTicketReason,timestamp,marketFingerprint,contractFingerprint,sanitizeSourceHealth,sanitizeAcquisition,sourceFresh,observationFreshnessMs,observationTimeFresh,sanitizeStrengthEvidence,researchEntryAllowed,sanitizePauseRoute,publicFeedResumeProof,matchesPublicFeedResume};
   if (typeof module !== 'undefined') module.exports = api;
   root.PublicRecords = api;
 })(globalThis);

@@ -79,7 +79,7 @@ test('entry diagnostics keep distinct rollover markers and strip order material 
   assert.equal(workflowHealth({rollover:{...rollover,windowGap:'false'}}).rollover,undefined);
 });
 
-function offlineTransport(){
+function offlineTransport({safetyDelayMs=0}={}){
   const vm=require('node:vm'),fs=require('node:fs'),{EventEmitter}=require('node:events');
   let now=Date.parse('2026-11-14T23:34:00Z'),sockets,advanceCycle;
   class SocketServer extends EventEmitter{constructor(){super();sockets=this;}close(){}}
@@ -87,7 +87,8 @@ function offlineTransport(){
     setInterval(fn){advanceCycle=fn;return {unref(){}};},clearInterval(){}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../companion/observer-transport.cjs'),'utf8'),context);
   const server=new EventEmitter();server.address=()=>({port:12345});
-  const transport=context.module.exports.attachObserver(server,{origin:'chrome-extension://synthetic',providerRunning:()=>false,now:()=>now});
+  const transport=context.module.exports.attachObserver(server,{origin:'chrome-extension://synthetic',providerRunning:()=>false,now:()=>now,
+    getSafety:()=>{now+=safetyDelayMs;return {state:'stopped'};}});
   function connect(instanceId=null){const socket=new EventEmitter();socket.readyState=1;socket.messages=[];
     socket.close=code=>{socket.readyState=2;socket.closeCode=code;};
     socket.send=value=>socket.messages.push(JSON.parse(value));socket.terminate=()=>{socket.readyState=3;socket.emit('close');};
@@ -105,6 +106,24 @@ test('ACK timeout records a public reason and reconnect retains only the same RA
   const second=f.connect(instanceId),current=second.messages[0];assert.notEqual(current.generation,old.generation);
   assert.equal(f.transport.status().instanceId,instanceId);assert.equal(f.transport.acceptsRecord(f.capture(old)),false);
   assert.equal(f.transport.acceptsRecord(f.capture(current)),true);
+});
+
+test('safety reconciliation before dispatch does not consume the capture ACK budget',()=>{
+  const f=offlineTransport({safetyDelayMs:4800}),socket=f.connect('worker'),first=socket.messages[0];
+  assert.equal(first.jevRunning,false);
+  assert.equal(first.safety.state,'stopped');
+  f.advance(300);
+  const second=f.issueNext(socket);
+  const status=f.transport.status();
+  assert.equal(status.connected,true,'an ACK received 300 ms after dispatch must keep the socket open');
+  assert.equal(status.lastReceipt.cycleId,1);
+  assert.equal(status.lastReceipt.status,'received');
+  assert.equal(second.cycleId,2);
+  assert.equal(second.generation,first.generation);
+  f.advance(5000);f.poll();
+  assert.equal(f.transport.status().connected,false);
+  assert.equal(f.transport.status().lastDisconnectReason,'capture_ack_timeout');
+  assert.equal(f.transport.status().lastReceiptStale,true);
 });
 
 test('a disconnected receipt remains historical when its original countdown reaches zero',()=>{

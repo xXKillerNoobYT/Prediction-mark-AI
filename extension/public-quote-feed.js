@@ -136,7 +136,7 @@
     // Preserve it as an observation only when fresh, exact metadata proves both.
     return state==='active'||state==='inactive'&&event.state===active&&contract.tradability===tradable;
   }
-  function readNetwork(observation,payload,at=Date.now(),M=root.Market){
+  function readNetwork(observation,payload,at=Date.now(),M=root.Market,maxAgeMs=4999){
     const unavailable=reason=>({status:'unavailable',reason});
     if(payload?.status!=='fresh'||!Array.isArray(payload.records)||payload.records.length!==2)return unavailable('network_payload_invalid');
     const records=payload.records.map(sanitizeRecord),event=records.find(record=>record?.type==='event'),record=records.find(record=>record?.type==='quote');
@@ -145,7 +145,7 @@
     const {contract}=binding,book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
     const start=Date.parse(observation.window.start),end=Date.parse(observation.window.end);
     if(book.instrumentId!==contract.id||book.symbol!==contract.symbol||!networkBookStateAllowed(binding.event,contract,book.state))return unavailable('quote_identity_or_state');
-    if(!(updated>=start&&updated<end&&updated<=received&&received<=at&&at-updated<5000&&at-received<5000))return unavailable('quote_stale');
+    if(!(Number.isFinite(maxAgeMs)&&updated>=start&&updated<end&&updated<=received&&received<=at&&at-updated<=maxAgeMs&&at-received<=maxAgeMs))return unavailable('quote_stale');
     const readAt=new Date(at).toISOString(),evidence={kind:'companion-public-book',sourceUrl:observation.sourceUrl,roundKey:observation.roundKey,
       eventId:binding.event.id,instrumentId:contract.id,symbol:contract.symbol,sourceUpdatedAt:book.updatedAt,receivedAt:record.receivedAt,
       identityVerifiedAt:binding.identityVerifiedAt,metadataReceivedAt:binding.metadataReceivedAt,validatedAt:readAt,
@@ -170,7 +170,7 @@
         bounded(events,record.value.id,record,8);return true;
       }
       const stamp=Date.parse(record.value.updatedAt);
-      if(stamp>at||at-stamp>=5000||at-Date.parse(record.receivedAt)>=5000)return false;
+      if(stamp>Date.parse(record.receivedAt)||at-stamp>15000||at-Date.parse(record.receivedAt)>15000)return false;
       const old=books.get(record.value.instrumentId);
       if(old&&stamp<=Date.parse(old.value.updatedAt)){
         if(stamp===Date.parse(old.value.updatedAt)&&JSON.stringify(record.value)!==JSON.stringify(old.value)){
@@ -181,7 +181,7 @@
       }
       bounded(books,record.value.instrumentId,record,32);return true;
     }
-    function read(observation,at=now(),network=null){
+    function read(observation,at=now(),network=null,maxAgeMs=4999){
       const unavailable=reason=>{corroboration=null;return {status:'unavailable',reason};},M=typeof market==='function'?market():market;
       if(!M||!observation?.terms||!observation?.roundKey||!Number.isFinite(at))return unavailable('dom_binding_missing');
       const clockReversed=lastReadAt!==null&&at<lastReadAt;lastReadAt=at;
@@ -210,7 +210,8 @@
       if(!record||record.conflict)return unavailable(record?.conflict?'conflicting_quote':'quote_missing');
       const book=record.value,updated=Date.parse(book.updatedAt),received=Date.parse(record.receivedAt);
       if(book.symbol!==contract.symbol||!networkBookStateAllowed(event,contract,book.state))return unavailable('quote_identity_or_state');
-      const fresh=updated>=start&&updated<end&&at-updated>=0&&at-updated<5000&&at-received>=0&&at-received<5000;
+      const fresh=Number.isFinite(maxAgeMs)&&updated>=start&&updated<end&&updated<=received&&received<=at
+        &&at-updated<=maxAgeMs&&at-received<=maxAgeMs;
       if(book.state!=='active'){
         const inactive=unavailable('quote_identity_or_state');
         if(!network||book.state!=='inactive')return inactive;

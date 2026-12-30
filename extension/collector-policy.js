@@ -1,6 +1,7 @@
 (function (root) {
   'use strict';
 
+  const Records=typeof module!=='undefined'?require('./public-records.js'):root.PublicRecords;
   const pageWaitMs=5000;
   const commandId=value=>Number.isSafeInteger(value)&&value>=0?value:null;
   function retryDiscovery(next,input,normalMs){
@@ -36,9 +37,10 @@
 
   function nextStep(state, input) {
     const now = input.now;
-    const normalMs = (Number.isInteger(input.intervalSeconds) && input.intervalSeconds >= 1
-      && input.intervalSeconds <= 60 ? input.intervalSeconds : 1) * 1000;
     if (!input.enabled) return {action:'STOP', status:'stopped', delayMs:null, state};
+    const interval=input.intervalSeconds===undefined?1:input.intervalSeconds;
+    if(Records.observationFreshnessMs(interval)===null)return {action:'WAIT',status:'interval_unverified',delayMs:null,state};
+    const normalMs=interval*1000;
     if(Number.isFinite(state?.lastNow)&&now<state.lastNow)return {action:'WAIT',status:'clock_uncertain',delayMs:1000,state:{...state,lastNow:now}};
     const currentCommand=commandId(input.collectorCommandId),priorCommand=commandId(state?.collectorCommandId)??commandId(state?.controlCommandId);
     if(priorCommand!==null&&(currentCommand===null||currentCommand<priorCommand))

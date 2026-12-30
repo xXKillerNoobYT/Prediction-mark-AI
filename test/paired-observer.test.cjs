@@ -39,14 +39,14 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,sanitizeObservation=value=>value,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,sanitizeObservation=value=>value,blockedLogs=false,deadlineTimer=setTimeout,savedInterval,negotiated=false}={}){
   let time=now,listener;
-  const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
+  const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[],intervalSeconds:savedInterval};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
   const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC',active:false}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
-    constructor(url,protocols){this.url=url;this.protocols=protocols;this.readyState=0;this.sent=[];sockets.push(this);}
+    constructor(url,protocols){this.url=url;this.protocols=protocols;this.protocol=negotiated?protocols[0]:'';this.readyState=0;this.sent=[];sockets.push(this);}
     send(message){this.sent.push(JSON.parse(message));}
     close(){this.readyState=3;this.onclose?.();}
   }
@@ -93,6 +93,40 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automati
     private(message){return new Promise(resolve=>listener({type:'privateTicket',...message},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     setNow(value){time=value;},panel(){return new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));}};
 }
+
+test('the background worker waits for the current Settings acknowledgement before capturing without a panel',async()=>{
+  const f=worker({savedInterval:3,negotiated:true,sanitizeObservation:PublicRecords.sanitizeObservation,
+    reply(id,message){
+      if(id===1)return chartFixture(message);
+      const health={price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'};
+      return {...capture('spot'),generation:message.generation,cycleId:message.cycleId,spot:health};
+    }});
+  const setting=()=>f.socket.sent.findLast(message=>message.type==='sampling_interval');
+  const confirm=message=>f.socket.onmessage({data:JSON.stringify({...message,generation:'session-a'})});
+  const apply=async value=>{
+    const oldValue=f.state.intervalSeconds;
+    f.state.intervalSeconds=value;
+    f.chrome.storage.onChanged.fire({intervalSeconds:{oldValue,newValue:value}},'local');
+    await f.flush();return setting();
+  };
+  await f.flush();const first=setting();assert.equal(first.intervalSeconds,3);
+  f.tick(1);await f.flush();assert.equal(f.writes.length,0);
+  confirm(first);f.tick(2);await f.flush();
+  assert.equal(f.requests.findLast(x=>x.message.type==='capturePair').message.intervalSeconds,3);
+  assert.equal(f.state.observerConnection.generation,'session-a');
+  assert.equal(f.state.observerConnection.intervalSeconds,3);
+  assert.equal(f.writes.filter(x=>x.type==='observation').length,1);
+  const faster=await apply(1);assert.equal(faster.intervalSeconds,1);
+  confirm(first);f.tick(3);await f.flush();assert.equal(f.writes.filter(x=>x.type==='observation').length,1);
+  confirm(faster);f.tick(4);await f.flush();assert.equal(f.state.observerConnection.intervalSeconds,1);
+  const slower=await apply(15);assert.equal(slower.intervalSeconds,15);confirm(slower);
+  assert.equal(f.state.observerConnection.intervalSeconds,15);
+  const bad=await apply(60);assert.equal(bad.intervalSeconds,null);confirm(bad);
+  f.tick(5);await f.flush();assert.equal(f.socket.sent.at(-1).status,'unavailable');
+  assert.equal(f.state.intervalSeconds,60);
+  assert.equal(f.state.observerConnection.intervalSeconds,null);
+  assert.equal(f.socket.sent.some(x=>/submit|review|prepare/i.test(x.type)),false);
+});
 
 test('only the paired record transports the allowlisted displayed price outside market evidence',async()=>{
   for(const [eventIndex,expected] of [
@@ -353,10 +387,10 @@ async function reconnectWorker(fault='ready'){
     assert.equal(f.state.observation.acquisition.generation,generation);
     assert.equal(f.state.collectorReadyCommandId,5);
   }
-  function passive(){
+  function passive(recordTypes=['observation']){
     assert.deepEqual(actions,[]);assert.deepEqual(f.reloads,[]);
     assert.ok(f.requests.every(r=>r.message.type==='capturePair'));
-    assert.ok(f.writes.every(r=>r.type==='observation'));
+    assert.ok(f.writes.every(r=>recordTypes.includes(r.type)));
     assert.ok(checks.every(c=>c.request.op==='ENSURE_STATUS'));
     assert.equal(new Set(checks.map(c=>c.request.requestId)).size,checks.length);
   }
@@ -370,6 +404,34 @@ test('DEC25 reconnect: a recent accepted cycle preserves the connection and ordi
   assert.equal(f.sockets.length,1);assert.equal(f.checks.length,1);
   f.old.close();await f.flush();assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
   await f.pair(f.sockets[1],'after');f.passive();
+});
+
+test('without a panel, an inactive frozen tab acknowledges the gap and resumes with a new pair',async()=>{
+  const f=await reconnectWorker();
+  const event=f.tabMap.get(1);
+  event.active=true;
+  await f.pair(f.old,'current');
+
+  event.active=false;
+  event.frozen=true;
+  await f.advance(1000);
+  await f.collect(f.old,'current',2);
+  const gap=f.old.sent.at(-1);
+  assert.deepEqual([gap.type,gap.cycleId,gap.diagnostics.eventResult,gap.diagnostics.pairStatus],
+    ['cycle',2,'frozen','incomplete']);
+  assert.equal(f.state.collectorReadyCommandId,null);
+  assert.equal(f.state.observation.acquisition.cycleId,1);
+
+  event.frozen=false;
+  await f.advance(1000);
+  await f.collect(f.old,'current',3);
+  const recovered=f.old.sent.at(-1),pair=f.state.observation.acquisition;
+  assert.deepEqual([recovered.status,recovered.diagnostics.pairStatus,pair.generation,pair.cycleId],
+    ['received','paired','current',3]);
+  assert.equal(f.state.collectorReadyCommandId,5);
+  assert.equal(f.sockets.length,1);
+  assert.deepEqual(f.writes.map(record=>record.type),['observation','spot','observation']);
+  f.passive(['observation','spot']);
 });
 
 test('DEC25 reconnect: enabled observer outlives a timed-out native refresh and rejects late replies',async()=>{
