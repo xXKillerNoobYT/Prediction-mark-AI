@@ -164,6 +164,43 @@ test('S1 startup coalesces concurrent ensures and sends only the fixed native op
 
 const expired=m=>({v:1,requestId:m.requestId,state:'blocked',code:'HOST_REQUEST_EXPIRED'});
 
+for(const retry of [false,true])test('independent '+(retry?'settings retry':'passive bootstrap')+' keeps its transient budget after native expiry',async t=>{
+  const f=fixture((message,port)=>{
+    if(f.sent.length===1){
+      f.advance(19999);
+      port.onMessage.emit(expired(message));
+    }else if(f.sent.length===2){
+      port.onMessage.emit({v:1,requestId:message.requestId,state:'starting',code:'STARTUP_BUSY'});
+    }else port.onMessage.emit(reply(message,{state:'ready_preserved'}));
+  });
+  t.after(()=>f.client.dispose());
+  assert.equal((await f.client.ensure({retry})).state,'ready_preserved');
+  assert.equal(f.sent.length,3);
+  assert.equal(Date.parse(f.sent[2].expiresAt),T+30000);
+});
+
+test('a worker wake cannot dispatch a third request for a suspended explicit timeout recheck',async t=>{
+  const f=fixture((message,port)=>{
+    if(f.sent.length>=3)port.onMessage.emit(reply(message,{state:'ready_preserved'}));
+  });
+  t.after(()=>f.client.dispose());
+  const started=f.client.ensure({retry:true,pendingStart:()=>true});
+  await flush();
+  f.advance(20000);
+  [...f.timers.values()][0].fn();
+  await flush();
+  assert.equal(f.sent.length,2);
+  f.client.dispose();
+  await started;
+  const wake=f.make();
+  t.after(()=>wake.dispose());
+  const boot=await wake.ensure();
+  assert.equal(f.sent.length,2,'a passive wake cannot continue the previous Start’s recheck');
+  assert.equal(boot.code,'STARTUP_TIMEOUT');
+  assert.equal((await wake.ensure({retry:true})).state,'ready_preserved');
+  assert.equal(f.sent.length,3,'an independent settings retry can open its own incident');
+});
+
 test('first native expiry rechecks readiness once inside the original incident',async t=>{
   const f=fixture((m,p)=>{
     if(f.sent.length===1){f.advance(19999);p.onMessage.emit(expired(m));}
@@ -398,15 +435,17 @@ test('Start Observer alone retries an old port block without Jev or Auto activat
 });
 
 for(const scenario of ['ready','late reply','stop before recheck','stop during recheck','restart',
-  'busy recheck','busy recheck after Stop','disconnected recheck','disconnected recheck after Stop'])test('Start Observer with a timed-out first native request: '+scenario,async()=>{
+  'busy recheck','busy recheck after Stop','disconnected recheck','disconnected recheck after Stop',
+  'typed expiry then busy','typed expiry then disconnect'])test('Start Observer with a timed-out first native request: '+scenario,async()=>{
   const saved={observerInitialized:true},checks=[],timers=new Set();
-  const failedRecheck=scenario.startsWith('busy')?'busy':scenario.startsWith('disconnected')?'disconnected':null;
+  const typedExpiry=scenario.startsWith('typed expiry');
+  const failedRecheck=scenario.includes('busy')?'busy':scenario.includes('disconnect')?'disconnected':null;
   let now=T;
   const r=background({store:{async get(key){return {[key]:saved[key]};},async set(value){Object.assign(saved,value);}},
     timing:{now:()=>now,setTimer(fn){timers.add(fn);return fn;},clearTimer:fn=>timers.delete(fn),delay:async ms=>{now+=ms;}},
     connectNative(){let receive,disconnected;const port={closed:false,onMessage:{addListener(fn){receive=fn;}},onDisconnect:{addListener(fn){disconnected=fn;}},
       postMessage(message){
-        checks.push({message,port,ready:()=>receive(reply(message)),disconnected,
+        checks.push({message,port,ready:()=>receive(reply(message)),expire:()=>receive(expired(message)),disconnected,
           busy:()=>receive({v:1,requestId:message.requestId,state:'starting',code:'STARTUP_BUSY'})});
         if(failedRecheck&&checks.length>2)queueMicrotask(()=>receive({v:1,requestId:message.requestId,state:'blocked',code:'PORT_OWNER_UNVERIFIED'}));
       },disconnect(){port.closed=true;}};return port;}});
@@ -428,8 +467,9 @@ for(const scenario of ['ready','late reply','stop before recheck','stop during r
   assert.equal(queries.length,0);
   assert.equal(timers.size,1);
   if(scenario==='stop before recheck')assert.equal((await r.invoke({type:'OBSERVER_CANCEL_START'})).status,'received');
-  now=Date.parse(checks[0].message.expiresAt);
-  if(scenario==='late reply')checks[0].ready();
+  now=Date.parse(checks[0].message.expiresAt)-(typedExpiry?1:0);
+  if(typedExpiry)checks[0].expire();
+  else if(scenario==='late reply')checks[0].ready();
   else [...timers][0]();
   await flush();
   if(scenario==='stop before recheck'){
@@ -449,13 +489,13 @@ for(const scenario of ['ready','late reply','stop before recheck','stop during r
   if(stop)assert.equal((await r.invoke({type:'OBSERVER_CANCEL_START'})).status,'received');
   const replacement=scenario==='restart'?start():null;
   if(failedRecheck){
-    assert.equal(now,T+21000);
+    assert.equal(now,T+(typedExpiry?20999:21000));
     checks[1][failedRecheck]();
     const results=await Promise.all([task,duplicate]);
     assert.equal(checks.length,2,'a timeout recheck refusal must not dispatch a third readiness request');
     assert.deepEqual(results.map(result=>result.status),Array(2).fill(stop?'observations_not_ready':'companion_not_ready'));
     assert.equal(r.state.companionStartup.state,'blocked');
-    assert.equal(r.state.companionStartup.code,'STARTUP_TIMEOUT');
+    assert.equal(r.state.companionStartup.code,typedExpiry?'HOST_REQUEST_EXPIRED':'STARTUP_TIMEOUT');
     assert.equal(r.state.enabled,false);
     assert.equal(queries.length,0);
     assert.equal(r.writes.some(w=>w.body.active===true||w.body.action==='start'),false);

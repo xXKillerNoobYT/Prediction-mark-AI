@@ -145,13 +145,17 @@
             continue;
           }
           const previous=record;
-          record={...record,attempts:record.attempts+1,state:'starting',code:'STARTUP_BUSY'};await persist();
+          record={...record,attempts:record.attempts+1};
+          // A new worker cannot resume the last check of an explicit Start.
+          // Keep its refusal on disk until the current native request proves readiness.
+          if(!startTimeout)record={...record,state:'starting',code:'STARTUP_BUSY'};
+          await persist();
           if(canceled()||startTimeout&&!startTimeout.current()){
             const prior=startTimeout?.record??(previous.attempts===0&&stored?.state==='blocked'?stored:previous);
             record=prior.state==='blocked'?prior:{...prior,state:'blocked',code:'HOST_REQUEST_EXPIRED'};
             await persist();return publish('blocked',record.code);
           }
-          publish('starting',record.code);
+          publish('starting','STARTUP_BUSY');
           // A Stop or a new command may have won while reserving the attempt.
           if((watchdog||recover||resuming)&&!stillCurrent()){
             // The automatic request expired before dispatch. Preserve a prior
@@ -169,22 +173,24 @@
           }catch(error){reply={state:'blocked',code:code(error?.code)};}
           record.checkedAt=now();
           if(closed)return publish('blocked','HOST_TRANSPORT_UNAVAILABLE');
-          // The timeout recheck uses one request. A busy or disconnected host
-          // cannot turn it into the ordinary transient retry loop.
-          if(startTimeout&&(TRANSIENT.has(reply.code)||READY.has(reply.state)&&!startTimeout.current())){
-            reply={state:'blocked',code:startTimeout.record.code};
-          }
-          if(READY.has(reply.state)){
+          const ready=READY.has(reply.state);
+          if(ready&&(!startTimeout||startTimeout.current())){
             record={...record,state:reply.state,code:reply.code,readyAt:now()};await persist();publish(reply.state,reply.code);
             try{onReady(status());}catch{}return status();
           }
           detach();
+          if(startTimeout){
+            // Every result of the last check is terminal, including transient replies.
+            const reason=ready||TRANSIENT.has(reply.code)?startTimeout.record.code:reply.code;
+            record={...record,state:'blocked',code:reason};
+            await persist();return publish('blocked',record.code);
+          }
           if(reply.state!=='starting'){
             record={...record,state:'blocked',code:reply.code};
             // The native request can time out before the incident ends. A current
             // explicit Start can use the remaining time for a new readiness check.
             const pendingStart=active.pendingStart;
-            startTimeout=reply.code==='STARTUP_TIMEOUT'&&record.attempts===1
+            startTimeout=(reply.code==='STARTUP_TIMEOUT'||recheckExpiry)&&record.attempts===1
               &&record.checkedAt>=before&&record.checkedAt<record.deadlineAt&&pendingStart?.()===true
               ?{record,current:pendingStart}:null;
             await persist();
