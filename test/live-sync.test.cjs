@@ -15,7 +15,9 @@ function fixture(){
   const acquisition={generation:'fixture-generation',cycleId:1,capturedAt:iso(T),eventReadAt:iso(T),spotReadAt:iso(T),pairSkewMs:0,status:'paired'};
   const spot={price:'$101.00',observedAt:iso(T),...sourceHealth},o=P.sanitizeObservation({sourceUrl:'https://robinhood.com/events/synthetic-ticket',title,terms,window:terms.window,observedAt:iso(T),sourceHealth,acquisition,pairs:[
     {side:'YES',threshold:'100.00',condition:'or above',bid:59,ask:60},{side:'NO',threshold:'100.00',condition:'or above',bid:29,ask:30}]});
-  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.8,strength:8,
+  // This non-app fixture also feeds background.test.cjs. At the 60c ask the
+  // 84% forecast leaves 20c after fees and reserve, exactly the EV 7 trigger.
+  const forecast={kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:'YES',probabilityYes:.84,strength:8,
     inputObservation:{...o,spotContext:spot},inputAsOf:iso(T),expiresAt:iso(T+30000),roundKey:o.roundKey,inputFingerprint:P.marketFingerprint(o,spot)};
   const orders={state:'known',submissionPendingQuantity:0,pendingEntryQuantity:0,filledEntryQuantity:0,pendingCloseQuantity:0,filledCloseQuantity:0};
   const privateContext={observedAt:iso(T),binding:{roundKey:o.roundKey,sourceUrl:o.sourceUrl,collectorCommandId:2,contractFingerprint:P.contractFingerprint(o),side:'YES',mode:'BUY'},position:{state:'none'},orders,ticket:{verified:true}};
@@ -67,9 +69,10 @@ function rig(mode='BUY'){
 }
 test('entry scores show independent current-ask EV while Jev strength remains informational',()=>{
   const f=fixture(),p=Proposals.build(f,T);
-  assert.equal(p.sides.YES[0].strength,10);assert.equal(p.sides.NO[0].strength,1);
+  assert.equal(p.sides.YES[0].strength,7);assert.equal(p.sides.NO[0].strength,3);
+  assert.equal(p.sides.YES[0].entryTradingNetCents,20);assert.equal(p.sides.NO[0].entryTradingNetCents,-18);
   assert.equal(p.sides.YES[0].eligible,true);assert.equal(p.sides.NO[0].eligible,false);
-  assert.equal(p.sides.YES[0].scenarioEdgeCents,18);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
+  assert.equal(p.sides.YES[0].scenarioEdgeCents,22);assert.equal(p.sides.YES[0].feeCents,null);assert.equal(p.sides.YES[0].netProfitCents,null);
   assert.equal(Proposals.rating(-4,9),1);assert.equal(p.policy,'ev-entry-action-v3');
 });
 test('valid model advice does not veto entries while unknown protocol blocks entries and preserves close',()=>{
@@ -90,8 +93,8 @@ test('valid model advice does not veto entries while unknown protocol blocks ent
 test('entry recommendation strength remains separate from model action confidence',()=>{
   const f=fixture();f.forecast.strength=5;f.forecast.actionConfidence=.82;
   const p=Proposals.build(f,T).sides.YES[0];
-  assert.equal(p.strength,10);assert.equal(p.recommendationStrength,5);assert.equal(p.actionConfidence,.82);
-  assert.equal(p.scenarioEdgeCents,18);assert.equal(p.eligible,true);assert.equal(p.confidence,undefined);
+  assert.equal(p.strength,7);assert.equal(p.recommendationStrength,5);assert.equal(p.actionConfidence,.82);
+  assert.equal(p.scenarioEdgeCents,22);assert.equal(p.eligible,true);assert.equal(p.confidence,undefined);
 });
 test('pending entry is not ownership and pending or unknown orders block another entry',()=>{
   for(const patch of [{state:'unknown'},{pendingEntryQuantity:1},{submissionPendingQuantity:1},{pendingCloseQuantity:1}]){
@@ -130,8 +133,8 @@ test('live prices reprice actions without changing the original forecast probabi
   const f=fixture(),original=JSON.stringify(f.forecast);
   f.observation=structuredClone(f.observation);
   f.observation.pairs[0].ask=65;f.observation.pairs[0].bid=64;f.spot={...f.spot,price:'$102.00'};
-  const p=Proposals.build(f,T);assert.equal(p.current,true);assert.equal(p.sides.YES[0].scenarioEdgeCents,13);
-  assert.equal(p.sides.YES[0].probability,.8);assert.equal(p.sides.YES[0].expiresAt,iso(T+30000));
+  const p=Proposals.build(f,T);assert.equal(p.current,true);assert.equal(p.sides.YES[0].scenarioEdgeCents,17);
+  assert.equal(p.sides.YES[0].probability,.84);assert.equal(p.sides.YES[0].expiresAt,iso(T+30000));
   assert.equal(JSON.stringify(f.forecast),original);
 });
 
@@ -155,7 +158,7 @@ test('a confirmed holding permits one-contract Buy more without reusing a previo
 });
 
 for(const side of ['YES','NO'])test(`${side} proposal blocks a confirmed opposite fill while the position panel is flat`,()=>{
-  const f=fixture(),opposite=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.8:.1;
+  const f=fixture(),opposite=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.84:.1;
   Object.assign(f.privateContext.orders,{filledEntryQuantity:1,items:[{id:'opposite-fill',action:'BUY',side:opposite,
     roundKey:f.observation.roundKey,quantity:1,filledQuantity:1,remainingQuantity:0,status:'FILLED'}]});
   const model=Proposals.build(f,T),proposal=model.sides[side].find(p=>p.action==='BUY');
@@ -164,7 +167,7 @@ for(const side of ['YES','NO'])test(`${side} proposal blocks a confirmed opposit
 });
 
 for(const side of ['YES','NO'])test(`${side} proposal permits a flat position only after matching confirmed close quantities`,()=>{
-  const f=fixture(),opposite=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.8:.1;
+  const f=fixture(),opposite=side==='YES'?'NO':'YES';f.forecast.modelAction=side;f.forecast.probabilityYes=side==='YES'?.84:.1;
   Object.assign(f.privateContext.orders,{filledEntryQuantity:2,filledCloseQuantity:2,items:[
     {id:'prior-entry',action:'BUY',side:opposite,roundKey:f.observation.roundKey,quantity:2,filledQuantity:2,status:'FILLED'},
     {id:'prior-close',action:'CLOSE',side:opposite,roundKey:f.observation.roundKey,quantity:3,filledQuantity:2,status:'CANCELED'}]});

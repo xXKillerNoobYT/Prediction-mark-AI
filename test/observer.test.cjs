@@ -30,6 +30,14 @@ test('B2 context verification boundary preserves v1 and rejects partial or priva
     context:Object.fromEntries(Object.keys(good.context).map(k=>[k,k==='verification'?Object.fromEntries(Object.keys(good.context.verification).map(k=>[k,false])):false])),
     ticket:{state:'unverified',reason:'contracts_or_limit_price_label'}};
   assert.deepEqual(P.sanitizeManualUiDiagnostic(max),max);assert.ok(Buffer.byteLength(JSON.stringify({manualUiDiagnostic:max}))<=1024);
+  const extended={...max,startup:{state:'unavailable',code:'LAUNCH_RECONCILIATION_REQUIRED',checkedAt:Number.MAX_SAFE_INTEGER},
+    lastBuy:{side:'YES',stage:'prepare',reason:'forecast_unavailable_or_changed'},
+    ticket:{state:'unverified',reason:'current_market_not_verified',identityReason:'split_direction_only'}};
+  assert.deepEqual(P.sanitizeManualUiDiagnostic(extended),extended);
+  assert.ok(Buffer.byteLength(JSON.stringify({manualUiDiagnostic:extended}))<=1024);
+  for(const invalid of [{code:'raw data'},{state:'raw data'},{checkedAt:-1},{checkedAt:1.1},{extra:'PRIVATE'}])
+    assert.throws(()=>P.sanitizeManualUiDiagnostic({...extended,startup:{...extended.startup,...invalid}}));
+  assert.throws(()=>P.sanitizeManualUiDiagnostic({...extended,capturedAt:1}));
 });
 
 test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves finite facts only',()=>{
@@ -43,6 +51,10 @@ test('B1 Manual UI diagnostic boundary rejects arbitrary data and preserves fini
     {buy:{...good.buy,YES:{...good.buy.YES,disabled:true}}},{buy:{...good.buy,MAYBE:null}},
   ].map(delta=>({...good,...delta}))])assert.throws(()=>P.sanitizeManualUiDiagnostic(value));
   const absent={...good,buy:{YES:null,NO:null}};assert.deepEqual(P.sanitizeManualUiDiagnostic(absent),absent);
+  for(const reason of ['ratings_only','ticket_unverified','coverage_unverified','current_market_unverified','current_market_not_verified','provider_busy','private_identity_unverified','private_data_stale'])
+    assert.equal(P.manualUiBlocker(reason),reason);
+  for(const reason of ['ticket_unverified','coverage_unverified','spending_limit_reached','PRIVATE_STRING'])
+    assert.deepEqual(P.sanitizeEntryDiagnostics({phase:'held',reason}),{phase:'held',reason:reason==='PRIVATE_STRING'?'other_gate':reason});
   assert.equal(P.manualUiBlocker('own_run_unavailable'),'own_run_unavailable');assert.equal(P.manualUiBlocker('PRIVATE_STRING'),'unrecognized_blocker');
   for(const reason of ['entry_edge_not_positive','no_eligible_opportunity','entry_quantity_invalid','opposite_entry_fill_unresolved'])assert.equal(P.manualUiBlocker(reason),reason);
   for(const reason of ['fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid','own_quarter_identity_changed','current_entry_already_attempted'])assert.equal(P.manualUiBlocker(reason),reason);
@@ -434,4 +446,16 @@ test('HTTP export reads only the configured repository log and rejects foreign o
   assert.equal((await lateStart.json()).status, 'superseded');
   const snapshot = await fetch(testOrigin + '/snapshot', {headers:{Connection:'close'}});
   assert.equal((await snapshot.json()).collector, 'stopped');
+});
+
+test('loss diagnostics transmit only the recognized blocker codes',()=>{
+  const P=require('../extension/public-records.js');
+  for(const reason of ['loss_limit_reached','loss_budget_unverified']){
+    assert.equal(P.manualUiBlocker(reason),reason);
+    const internal={phase:'held',reason,runId:'private-run',exposureCents:771,maxLossCents:500,ledgerId:'private-ledger'};
+    assert.deepEqual(P.sanitizeEntryDiagnostics(internal),{phase:'held',reason});
+  }
+  const arbitrary='loss_budget_unverified private details';
+  assert.equal(P.manualUiBlocker(arbitrary),'unrecognized_blocker');
+  assert.deepEqual(P.sanitizeEntryDiagnostics({phase:'held',reason:arbitrary}),{phase:'held',reason:'other_gate'});
 });

@@ -315,6 +315,98 @@ function response() {
     strength:{type:'score',score:7,confidence:.9,probabilities:Object.fromEntries(Array.from({length:10},(_,i)=>[i,i===7?1:0]))},
   }};
 }
+test('forecast distinguishes verified empty payouts from missing, stale, future or malformed history',async()=>{
+  const f=fixture(),packet=f.getContext(),requests=[];
+  const valid={checkedAt:BASE-899999,last14Days:{wins:0,losses:0,coverage:'complete'},
+    latest100:{wins:1,losses:0,coverage:'partial'}};
+  async function request(data){
+    const count=requests.length;
+    await requestForecast({...packet,matchedPayouts:data},'synthetic-only',new AbortController().signal,
+      async(_url,options)=>{requests.push(JSON.parse(options.body));return new Response(JSON.stringify(response()));});
+    assert.equal(requests.length,count+1);
+    return requests.at(-1).state;
+  }
+  assert.deepEqual((await request(valid)).matchedPayouts,{
+    last14Days:{wins:0,losses:0,sample:0,actualRate:null,coverage:'complete'},
+    latest100:{wins:1,losses:0,sample:1,actualRate:1,coverage:'partial'}});
+  const interval={index:8,payoutProbability:.5,verified:0,simulated:30,groups:['PRIVATE_MARKER'],netCents:12345};
+  for(const payoutProbability of [0,1,15/31,.5,.845]){
+    const result=await request({...valid,interval:{...interval,payoutProbability}});
+    assert.deepEqual(result.entryIntervalEstimate,{index:8,payoutProbability});
+  }
+  for(const change of [{index:7},{index:9},{payoutProbability:'PRIVATE_MARKER'},{payoutProbability:1.01},
+    {payoutProbability:-.01},{payoutProbability:null},{payoutProbability:undefined,estimateNetCents:1}]){
+    const result=await request({...valid,interval:{...interval,...change}});
+    assert.equal(result.entryIntervalEstimate,undefined);
+    assert.equal(result.matchedPayouts.latest100.sample,1);
+  }
+  const unknown={wins:null,losses:null,sample:null,actualRate:null,coverage:'unknown'};
+  const first=await request({checkedAt:BASE,interval});
+  assert.deepEqual(first.matchedPayouts,{last14Days:unknown,latest100:unknown});
+  assert.deepEqual(first.entryIntervalEstimate,{index:8,payoutProbability:.5});
+  assert.equal((await request({checkedAt:BASE,interval:{index:8,payoutProbability:.6}})).entryIntervalEstimate,undefined);
+  const noPayouts={...valid,latest100:valid.last14Days};
+  assert.deepEqual((await request({...noPayouts,interval})).entryIntervalEstimate,{index:8,payoutProbability:.5});
+  assert.equal((await request({...noPayouts,interval:{index:8,payoutProbability:.6}})).entryIntervalEstimate,undefined);
+  for(const data of [undefined,null,{...valid,checkedAt:BASE-900000},{...valid,checkedAt:BASE+1},
+    {...valid,last14Days:null},...[{wins:'PRIVATE_MARKER'},{losses:-1},{wins:1.5},{losses:100},{coverage:'PRIVATE_MARKER'}]
+      .map(change=>({...valid,latest100:{...valid.latest100,...change}}))]){
+    const result=await request(data);
+    assert.deepEqual(result.matchedPayouts,{last14Days:unknown,latest100:unknown});
+    assert.equal(result.entryIntervalEstimate,undefined);
+  }
+  assert.doesNotMatch(JSON.stringify(requests),/PRIVATE_MARKER/);
+});
+
+test('DEC25 cadence observes overdue busy and safety waits without another request',async t=>{
+  const {provider,start,f,safety,calls,respond}=ratingsFixture(3);
+  t.after(()=>provider.stop());
+  provider.updateSettings({...provider.status().settings,intervalSeconds:24});
+  provider.control(start);
+  const pending=provider.tick();
+  f.advance(24001);
+  assert.equal((await provider.tick()).status,'busy');
+  assert.deepEqual(provider.status().cadence.lastDueWait,{at:new Date(f.now()).toISOString(),reason:'busy',overdueMs:1});
+  safety.ratingsOnlyReady=false;safety.ratingsOnlyMarket.boundary=true;
+  assert.equal((await provider.tick()).status,'waiting_for_current_data');
+  assert.equal(provider.status().cadence.lastDueWait.reason,'safety_wait');
+  respond();assert.equal((await pending).status,'discarded');
+  assert.equal(provider.status().lastForecast,null);assert.equal(calls(),1);
+});
+
+test('DEC25 cadence separates late capture eligibility from duplicate calls at 24 seconds',async t=>{
+  const f=fixture(),sent=[];let cycle=1,issued=1;
+  const provider=createProviderSession({now:f.now,requireLive:true,appendForecast:()=>{},
+    getContext(settings){
+      const at=f.current().observedAt,health={sourceStatus:'fresh',lastReadAt:at,lastSourceUpdateAt:at};
+      return f.history.packet({...f.current(),sourceHealth:health,acquisition:{
+        generation:'fixture',cycleId:cycle,status:'paired',capturedAt:at,eventReadAt:at,spotReadAt:at}},
+      {price:'$63,800.00',observedAt:at,...health},f.now(),settings);
+    },
+    requestReady:packet=>packet.current.usable&&cycle===issued,
+    fetchImpl:async()=>{sent.push(f.now());return new Response(JSON.stringify(response()));}});
+  t.after(()=>provider.stop());
+  provider.updateSettings({...provider.status().settings,intervalSeconds:24});enable(provider);
+  const advance=ms=>{f.advance(ms);f.quoteTime();f.spot('$63,800.00');};
+  assert.equal((await provider.tick()).status,'forecast_recorded');
+  issued++;advance(23999);await provider.tick();
+  assert.equal(provider.status().cadence.lastDueWait,null);
+  advance(1);assert.equal((await provider.tick()).status,'waiting_for_current_data');
+  assert.equal(provider.status().cadence.lastDueWait.reason,'request_not_ready');
+  advance(16082);await provider.tick();
+  const wait={at:new Date(BASE+40082).toISOString(),reason:'request_not_ready',overdueMs:16082};
+  assert.deepEqual(provider.status().cadence.lastDueWait,wait);
+  assert.equal(provider.status().estimateValidity.forecastCurrent,false);
+  cycle=issued;advance(1);
+  const pending=provider.tick();assert.equal((await provider.tick()).status,'busy');
+  assert.equal((await pending).status,'forecast_recorded');
+  assert.deepEqual(provider.status().cadence,{lastStartedAt:new Date(BASE+40083).toISOString(),lastGapMs:40083,lastDueWait:wait});
+  advance(24000);await provider.tick();
+  assert.equal(provider.status().cadence.lastDueWait.reason,'duplicate_capture');
+  assert.deepEqual(sent,[BASE,BASE+40083]);assert.equal(provider.status().reportedCost,.002);
+  provider.control({action:'stop',commandId:3});provider.control({action:'start',newSession:true,commandId:4});
+  assert.deepEqual(provider.status().cadence,{lastStartedAt:null,lastGapMs:null,lastDueWait:null});
+});
 
 test('one-second captures keep an accepted WAIT rating visible until its original expiry on a 30-second Jev cadence',async t=>{
   const f=fixture(),sent=[];let capture=1,issued=1,trusted=true;
@@ -546,6 +638,17 @@ test('ordinary forecast cannot publish after the market rolls while its archive 
   }finally{archive.resolve();await pending;s.stop();}
 });
 
+function useTargetMarket(market){
+  const o=market.observation;
+  const about='Will BTC be at or above the $100.00 target price at the end of the 15-minute window (6:45 PM - 7:00 PM EST)? '
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 7:00 PM EST on Saturday, November 14, 2026.";
+  const terms=Market.parseAbout(about,o.title,o.window);
+  assert.ok(terms);
+  market.observation=PublicRecords.sanitizeObservation({...o,terms,pairs:o.pairs.map(row=>({...row,
+    quoteEvidence:{...row.quoteEvidence,symbol:'BTC15M-26NOV141900-00'}}))});
+}
+
 function manualContinuationFixture(options={}){
   const end=Date.parse('2026-11-14T23:45:00Z');
   let now=end-9000,market=continuityMarket(now,0,true),calls=0,heldRound;
@@ -555,18 +658,21 @@ function manualContinuationFixture(options={}){
   const safety=()=>({...supervisor.observe({connection:{...connection},collectorStopped:false,executionUncertain:!!heldRound,executionIssueRound:heldRound,
     snapshot:PublicRecords.snapshot(market.observation,market.spot,false,'recording',now)}),...override});
   const provider=createProviderSession({now:()=>now,getSafety:safety,getObserverConnection:()=>connection,
-    recoverSafetyData:supervisor.recoverData,ratingsPublishReady:options.ratingsPublishReady,
+    recoverSafetyData:supervisor.recoverData,ratingsPublishReady:options.ratingsPublishReady,stateStore:options.stateStore,
     getContext:s=>history.packet(market.observation,market.spot,now,s),
     scopePriorOrderStart:proof=>{
       options.onScope?.(proof);
       if(!options.scopePriorOrders||!supervisor.scopePriorOrderStart(proof,market.observation,true))return false;
       heldRound=undefined;
+      options.afterScope?.();
       return true;
     },
     appendForecast:options.appendForecast||(()=>{}),fetchImpl:async()=>{calls++;return new Response(JSON.stringify(response()));}});
   function at(time,quarter,source){
     now=time;market=continuityMarket(now,quarter,true);
+    if(source==='target')useTargetMarket(market);
     if(source==='reconnected')market.observation.acquisition.generation=connection.generation;
+    if(source==='btc_missing')market.spot=null;
     if(source==='missing')market.observation=null;
     if(source==='unpaired')market.observation={...market.observation,acquisition:null};
   }
@@ -590,6 +696,189 @@ function manualContinuationFixture(options={}){
     heldRound=market.observation.roundKey;provider.reconcileContext();return provider.status();
   }};
 }
+
+for(const reader of ['isRunning','entryResearchRunning','simulationState']){
+  test('Manual 3 expires on the first '+reader+' read while disconnected with the timer delayed',()=>{
+    let saved;
+    const stateStore={supported:true,load:()=>null,save:value=>{saved=structuredClone(value);}};
+    const {provider,start,connection,at,end,calls}=manualContinuationFixture({stateStore});
+    const running=()=>reader==='simulationState'?provider.simulationState().running:provider[reader]();
+    try{
+      const initial=start(true,3);
+      assert.equal(initial.analysisSession.deadline,'2026-11-15T00:15:00.000Z');
+      at(end+1799999,2);
+      assert.equal(running(),true);
+      Object.assign(connection,{connected:false,generation:null,disconnectSequence:1,lastDisconnectReason:'capture_ack_timeout'});
+      at(end+1800000,3,'missing');
+      assert.equal(running(),false);
+      assert.equal(saved.analysisSession.phase,'completed');
+      const status=provider.status();
+      assert.equal(status.analysisSession.phase,'completed');
+      assert.equal(status.analysisSession.elapsedWindows,3);
+      assert.equal(status.analysisSession.deadline,initial.analysisSession.deadline);
+      assert.equal(status.analysisResumePending,false);
+      assert.equal(calls(),0);
+    }finally{provider.stop();}
+  });
+}
+
+for(const outcome of ['resume','stop','expired']){
+  test('Manual 3 at 24s across BTC gaps with a delayed continuation receipt: '+outcome,async()=>{
+    const stop=outcome==='stop';
+    const Workflow=require('../extension/workflow-session.js');
+    const {provider,hold,at,end,now,calls}=manualContinuationFixture();
+    const actions=[],receipt=pendingForecastIo(),sent=pendingForecastIo();
+    let commandId=1;
+    const flow=Workflow.create({now,automatic:require('../extension/auto-session.js').create({now}),
+      readProvider:()=>provider.status(),configureProvider:settings=>provider.updateSettings(settings),
+      prepareManualContinuation:()=>true,
+      controlProvider:async body=>{
+        actions.push(body.action);
+        const result=provider.control({...body,commandId:++commandId});
+        if(body.action==='continue_manual_ratings'){sent.resolve();await receipt.promise;}
+        return result;
+      }});
+    const check=(cycles,state)=>{
+      const status=flow.status();
+      assert.equal(status.mode,'manual');
+      assert.equal(status.automatic.state,'disarmed');
+      assert.equal(status.deadline,'2026-11-15T00:15:00.000Z');
+      assert.equal(status.remainingCycles,cycles);
+      assert.equal(status.state,state);
+    };
+    try{
+      provider.configure({key:'synthetic-offline-key',commandId});
+      provider.updateSettings({intervalSeconds:24});
+      await flow.start({mode:'manual',cycleLimit:3,limits:{...Workflow.defaults,roundLimit:3},requireStopped:true});
+      check(3,'running');
+      assert.equal((await provider.tick()).status,'forecast_recorded');
+      assert.ok(hold().safety.reasons.includes('execution_uncertain'));
+      assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      check(3,'paused');
+      at(end+500,1,'btc_missing');
+      assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      assert.equal((await provider.tick()).status,'not_started');
+      assert.deepEqual(actions,['start']);
+      check(2,'paused');
+      at(end+1000,1);
+      const pending=flow.refresh();
+      await Promise.race([sent.promise,pending.then(()=>assert.fail('missing continuation'))]);
+      at(end+4000,1);
+      if(stop)await flow.stop();
+      if(outcome==='expired')at(end+1800000,3,'missing');
+      receipt.resolve();
+      await pending;
+      if(outcome!=='resume'){
+        if(stop)check(2,'stopped');
+        assert.equal((await provider.tick()).status,'not_started');
+        assert.equal(calls(),1);
+      }else{
+        check(2,'running');
+        assert.equal(flow.status().purpose,'ratings_only');
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        for(const offset of [15000,39000]){
+          at(end+offset-1,1);
+          assert.equal((await provider.tick()).status,'not_due');
+          at(end+offset,1);
+          assert.equal((await provider.tick()).status,'forecast_recorded');
+          assert.equal(provider.status().recommendation,null);
+        }
+        at(end+900100,2,'btc_missing');
+        assert.equal((await flow.refresh()).reason,'source_recovery_wait');
+        check(1,'paused');
+        assert.equal((await provider.tick()).status,'waiting_for_current_data');
+        assert.equal(calls(),3);
+        at(end+906000,2);
+        await flow.refresh();
+        check(1,'running');
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        assert.equal(calls(),4);
+      }
+      at(end+1800000,3,'missing');
+      await flow.refresh();
+      assert.equal(flow.publicStatus().remainingCycles,0);
+      check(0,stop?'stopped':'completed');
+      assert.equal(flow.status().reason,stop?'user_stopped':'countdown_complete');
+      assert.equal(provider.status().analysisSession.phase,'completed');
+      assert.equal((await provider.tick()).status,'not_started');
+      assert.equal(calls(),stop||outcome==='expired'?1:4);
+      assert.deepEqual(actions,['start','continue_manual_ratings','stop']);
+    }finally{receipt.resolve();provider.stop();}
+  });
+}
+
+for(const outcome of ['ratings','Stop','missing proof']){
+  test('Manual 3 execution hold during second-round feed loss: '+outcome,async()=>{
+    const Workflow=require('../extension/workflow-session.js'),scopes=[],actions=[];
+    const {provider,hold,at,end,now,priorOrderStart,calls}=manualContinuationFixture({scopePriorOrders:true,onScope:p=>scopes.push(p)});
+    let commandId=1;
+    const flow=Workflow.create({now,automatic:require('../extension/auto-session.js').create({now}),
+      readProvider:()=>provider.status(),configureProvider:settings=>provider.updateSettings(settings),
+      prepareManualContinuation:pause=>outcome==='missing proof'?false:{priorOrderStart:priorOrderStart(pause),accept:()=>true},
+      controlProvider:body=>{actions.push(body.action);return provider.control({...body,commandId:++commandId});}});
+    try{
+      provider.configure({key:'synthetic-offline-key',commandId});
+      const started=await flow.start({mode:'manual',cycleLimit:3,limits:{...Workflow.defaults,roundLimit:3},requireStopped:true});
+      assert.equal(started.state,'running');
+      at(end+479000,1);
+      assert.equal((await flow.refresh()).remainingCycles,2);
+      at(end+480000,1,'btc_missing');
+      const paused=hold();
+      assert.ok(paused.safety.reasons.includes('execution_uncertain'));
+      assert.ok(paused.safety.reasons.includes('btc_missing'));
+      assert.equal(paused.safety.ratingsOnlyReady,false);
+      await flow.refresh();await flushForecastIo();
+      assert.equal(flow.status().reason,'pending_next_cycle');
+      assert.equal(flow.status().recoveryPending,true);
+      at(end+490000,1);
+      assert.equal((await flow.refresh()).reason,'pending_next_cycle');
+      assert.equal((await provider.tick()).status,'not_started');
+      if(outcome==='Stop')await flow.stop();
+      at(end+901000,2,'unpaired');
+      await flow.refresh();
+      assert.equal(provider.status().running,false);
+      assert.equal(calls(),0);
+      at(end+902000,2);
+      const result=await flow.refresh();
+      assert.equal(result.deadline,started.deadline);
+      assert.equal(result.remainingCycles,1);
+      assert.equal(result.automatic.state,'disarmed');
+      assert.deepEqual(scopes,[]);
+      assert.equal(provider.status().safety.incidentId,paused.safety.incidentId);
+      if(outcome==='ratings'){
+        assert.equal(result.purpose,'ratings_only');assert.equal(result.state,'running');
+        assert.equal(flow.check({action:'BUY'}),'own_submission_unresolved');
+        assert.deepEqual(actions,['start','continue_manual_ratings']);
+        assert.equal((await provider.tick()).status,'forecast_recorded');
+        assert.equal(provider.status().recommendation,null);
+      }else{
+        assert.equal(result.reason,outcome==='Stop'?'user_stopped':'pending_next_cycle');
+        assert.equal(provider.status().running,false);assert.equal(calls(),0);
+        assert.ok(!actions.includes('continue_manual_ratings'));
+      }
+    }finally{provider.stop();}
+  });
+}
+
+test('Execution with a missing feed cannot inherit an unverified Manual quarter or change Auto',()=>{
+  for(const fault of ['Auto','missing transport','changed generation','different contract','old incident','mixed incident','expired']){
+    const {provider,start,at,end,hold,connection,override,successor}=manualContinuationFixture();
+    try{
+      if(fault==='missing transport')delete connection.hardDisconnectSequence;
+      start(true,3,fault==='Auto'?'auto':'manual');
+      at(end+479000,1);assert.equal(provider.status().safety.ready,true);
+      if(fault==='changed generation')connection.generation='replacement';
+      if(fault==='old incident')override.firstSeenAt=new Date(end-1000).toISOString();
+      if(fault==='mixed incident')override.reasons=['execution_uncertain','capture_unpaired','archive_unavailable'];
+      if(fault==='different contract')override.ratingsOnlyMarket={...successor(),exchangeContractId:'other'};
+      at(fault==='expired'?end+901000:end+480000,1,'btc_missing');
+      const paused=hold();
+      assert.equal(paused.state,'safety_paused',fault);
+      assert.equal(paused.manualRatingsPause,undefined,fault);
+    }finally{provider.stop();}
+  }
+});
 
 test('Manual countdown retains a second-market execution pause after earlier same-worker recovery',async()=>{
   const {provider,start,end,at,hold,connection,successor}=manualContinuationFixture();
@@ -787,6 +1076,48 @@ test('Manual execution hold continues ratings only in the adjacent quarter on th
     assert.equal(provider.status().analysisSession.deadline,proof.deadline);
     at(Date.parse(proof.deadline),2);assert.equal((await provider.tick()).status,'not_started');assert.equal(calls(),3);
   }finally{provider.stop();}
+});
+
+for(const mode of ['manual','auto'])test('P0 '+mode+' target rollover requires the same live pause and a matching mode audit',async()=>{
+  for(const fault of ['none','other audit','other mode','expired','wrong hold','stop','stop during scope','reversed clock','stale confirmation']){
+    let scopes=0;
+    const f=manualContinuationFixture({scopePriorOrders:true,onScope(){scopes++;},afterScope(){
+      if(fault==='stop during scope')f.provider.control({action:'stop',commandId:4});
+      if(fault==='reversed clock')f.at(f.end+999,1,'target');
+      if(fault==='stale confirmation')f.at(f.end+5000,1,'target');
+    }});
+    try{
+      const initial=f.start(true,3,mode);
+      assert.equal((await f.provider.tick()).status,'forecast_recorded');
+      const pause=f.hold().manualRatingsPause;
+      f.at(f.end+1000,1,'target');
+      const entry=f.priorOrderStart(pause),other=mode==='auto'?'manual':'auto';
+      entry.currentEntryAudit={schema:(fault==='other audit'?other:mode)+'-current-entry-audit/v1',
+        roundKey:entry.roundKey,contractFingerprint:entry.contractFingerprint,
+        coverageStartedAt:Date.parse(pause.windowStart)+60000,validatedAt:f.end};
+      if(fault==='expired')entry.currentEntryAudit.validatedAt-=5000;
+      if(fault==='wrong hold')entry.priorOrderMarkets=[];
+      const body={action:'continue_manual_ratings',...pause,commandId:3,successor:f.successor(),priorOrderStart:entry,
+        ...((fault==='other mode'?other:mode)==='auto'?{autoContinuation:true}:{})};
+      if(fault==='stop')f.provider.stop();
+      const result=f.provider.control(body);
+      assert.equal(result.analysisSession.deadline,initial.analysisSession.deadline);
+      assert.equal(result[other+'EntryContinuation'],undefined);
+      if(fault==='none'){
+        assert.deepEqual(result[mode+'EntryContinuation'],body.successor);
+        assert.equal(result.running,true);
+        assert.equal(result.lastForecast,null);
+        assert.equal((await f.provider.tick()).status,'not_due');
+        assert.equal(f.provider.control({...body,commandId:5})[mode+'EntryContinuation'],undefined);
+        assert.equal(scopes,1);
+      }else{
+        assert.equal(result[mode+'EntryContinuation'],undefined,fault);
+        assert.equal(result.running,false,fault);
+        assert.equal(scopes,['stop during scope','reversed clock','stale confirmation'].includes(fault)?1:0,fault);
+      }
+      assert.equal(f.calls(),1);
+    }finally{f.provider.stop();}
+  }
 });
 
 test('Manual continuation scopes an earlier order only for the exact successor and keeps its original cadence',async()=>{
@@ -1668,10 +1999,10 @@ test('a late old-generation Retry-After cannot inhibit a newer explicitly starte
 });
 
 
-function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true,promotion={},delayedCycles=1,restoreSupervisor=false}={}){
+function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=true,promotion={},manualRatingsCountdown=false,delayedCycles=1,restoreSupervisor=false,target=false,reconnect=false}={}){
   const {createSafetySupervisor}=require('../companion/safety-supervisor.cjs'),history=createHistory();
   let now=Date.parse('2026-11-14T23:44:59Z'),market=continuityMarket(now,0,withExchangeIdentity),held=true,calls=0,scopes=0;
-  const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same',hardDisconnectSequence:0};
+  const original={roundKey:market.observation.roundKey,...market.observation.window},connection={connected:true,instanceId:'worker',generation:'same',disconnectSequence:0,hardDisconnectSequence:0};
   let persisted=require('../companion/incident-store.cjs').emptyState();
   const store={supported:true,load:()=>structuredClone(persisted),save:value=>{persisted=structuredClone(value);}};
   const createSupervisor=()=>createSafetySupervisor({now:()=>now,store});
@@ -1680,11 +2011,14 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
     snapshot:mutateSnapshot(PublicRecords.snapshot(market.observation,market.spot,false,'recording',now))});
   safety();
   if(restoreSupervisor)supervisor=createSupervisor();
-  now+=2000+(delayedCycles-1)*900000;market=continuityMarket(now,delayedCycles,withExchangeIdentity);const heldSafety=safety();
-  const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getContext:s=>{
+  now+=2000+(delayedCycles-1)*900000;market=continuityMarket(now,delayedCycles,withExchangeIdentity);
+  if(target)useTargetMarket(market);
+  const heldSafety=safety();
+  if(target)assert.equal(heldSafety.ratingsOnlyReady,true,JSON.stringify(heldSafety.reasons));
+  const records=[],provider=createProviderSession({now:()=>now,getSafety:safety,getObserverConnection:()=>reconnect?connection:null,getContext:s=>{
       if(promotion.contextUnavailable)throw Error('synthetic context unavailable');
       return history.packet(market.observation,market.spot,now,s);
-    },ratingsPublishReady:()=>promotion.publishReady!==false,
+    },ratingsPublishReady:packet=>promotion.publishReady!==false&&(!reconnect||connection.connected&&packet.current.observation?.acquisition?.generation===connection.generation),
     scopePriorOrderStart:(proof,reportRefusal)=>{
       scopes++;
       if(promotion.scopeRefusal){reportRefusal?.(promotion.scopeRefusal);return false;}
@@ -1695,7 +2029,8 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
       calls++;if(promotion.fetchWait)await promotion.fetchWait;return new Response(JSON.stringify(response()));
     }});
   provider.configure({key:'synthetic-offline-key',commandId:1});provider.updateSettings({...provider.status().settings,roundLimit:limit,intervalSeconds:30});
-  const started=provider.control({action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:heldSafety.incidentId,observerGeneration:'same',commandId:2});
+  const started=provider.control({action:'start',newSession:true,purpose:'ratings_only',ratingsIncidentId:heldSafety.incidentId,observerGeneration:'same',commandId:2,
+    ...(manualRatingsCountdown?{manualRatingsCountdown:true}:{})});
   assert.equal(started.purpose,'ratings_only');assert.equal(started.running,true);
   const body=mode=>{const status=provider.status(),o=market.observation,e=o.pairs[0].quoteEvidence;
     return {action:'promote_ratings_entry',mode,commandId:3,anchorStart:status.analysisSession.anchorStart,deadline:status.analysisSession.deadline,limit,
@@ -1703,9 +2038,97 @@ function ratingsEntryFixture(limit=5,{mutateSnapshot=s=>s,withExchangeIdentity=t
         observerGeneration:'same',roundKey:o.roundKey,contractFingerprint:PublicRecords.contractFingerprint(o),eventId:e.eventId,instrumentId:e.instrumentId,symbol:e.symbol,priorOrderMarkets:[original]}};};
   return {provider,body,records,connection,original,incidents:()=>supervisor.incidents(),scopes:()=>scopes,calls:()=>calls,
     advance(ms,quarter=1){now+=ms;market=continuityMarket(now,quarter,withExchangeIdentity);},
-    at(time,quarter,missing=false){now=time;market=continuityMarket(now,quarter,withExchangeIdentity);if(missing)market.observation=null;},
+    at(time,quarter,missing=false,generation='same'){now=time;market=continuityMarket(now,quarter,withExchangeIdentity);if(missing)market.observation=null;else market.observation.acquisition.generation=generation;},
     hold(){held=true;provider.reconcileContext();return provider.status();}};
 }
+
+function manualCheck(f){
+  const request=f.body('manual'),proof=request.priorOrderStart;
+  proof.currentEntryAudit={schema:'manual-current-entry-audit/v1',roundKey:proof.roundKey,contractFingerprint:proof.contractFingerprint,
+    coverageStartedAt:Date.parse(f.original.start),validatedAt:Date.parse(request.anchorStart)+1000};
+  return {...request,action:'recheck_manual_entry'};
+}
+
+test('explicit Manual Buy recheck holds the same countdown and requires a new forecast',async()=>{
+  const f=ratingsEntryFixture(3,{manualRatingsCountdown:true,target:true});
+  const before=f.provider.status().analysisSession;
+  assert.equal((await f.provider.tick()).status,'forecast_recorded');
+  const request=manualCheck(f),status=f.provider.control(request);
+  assert.equal(status.promotionRefusal,undefined);
+  assert.equal(status.purpose,null);
+  assert.equal(status.safety.ready,true);
+  assert.equal(status.forecastRefreshPending,true);
+  assert.equal(status.lastForecast,null);
+  assert.deepEqual(status.analysisSession,before);
+  assert.equal(f.scopes(),1);
+  assert.equal((await f.provider.tick()).status,'not_due');
+  assert.equal(f.calls(),1);
+  assert.equal(f.provider.control(request).promotionRefusal,'promotion_superseded');
+  assert.equal(f.provider.control({...request,commandId:4}).promotionRefusal,'promotion_inactive');
+  assert.equal(f.scopes(),1);
+  f.provider.control({action:'stop',commandId:5});
+  assert.equal(f.provider.control({...request,commandId:6}).running,false);
+});
+
+test('explicit Manual Buy recheck rejects substituted sessions, actions and incomplete proofs',()=>{
+  for(const [name,change] of Object.entries({
+    auto:b=>b.mode='auto', implicit:b=>b.action='promote_ratings_entry', stale:b=>b.priorOrderStart.currentEntryAudit.validatedAt-=5000,
+    autoProof:b=>b.priorOrderStart.currentEntryAudit.schema='auto-current-entry-audit/v1',
+    missing:b=>delete b.priorOrderStart.currentEntryAudit, ordinary:b=>b.priorOrderStart.currentEntryAudit.schema='current-entry-audit/v1',
+    deadline:b=>b.deadline=null, generation:b=>b.observerGeneration='other', incident:b=>b.incidentId='other',
+    extra:b=>b.intent='start', instrument:b=>b.priorOrderStart.instrumentId='other'
+  })){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:true,target:true});
+    const request=manualCheck(f);change(request);
+    const status=f.provider.control(request);
+    assert.ok(status.promotionRefusal,name);assert.equal(f.scopes(),0,name);
+    assert.equal(status.purpose,'ratings_only',name);assert.equal(status.running,true,name);
+    assert.equal(f.calls(),0,name);
+  }
+  for(const direct of [true,false]){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:direct,target:true});
+    const request=manualCheck(f);
+    request.priorOrderStart.currentEntryAudit.coverageStartedAt++;
+    request.priorOrderStart.priorOrderMarkets=[];
+    const status=f.provider.control(request);
+    assert.equal(status.promotionRefusal,direct?'promotion_scope_history':'promotion_inactive');
+    assert.equal(status.purpose,'ratings_only');assert.equal(f.scopes(),direct?1:0);
+  }
+});
+
+test('P0 Manual mid-window recheck requires a matched prior attempt with timely coverage',()=>{
+  for(const scenario of ['covered','late','missing']){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:true,target:true});
+    try{
+      const request=manualCheck(f),proof=request.priorOrderStart,session=f.provider.status().analysisSession;
+      proof.currentEntryAudit.coverageStartedAt=scenario==='late'?Date.parse(f.incidents()[0].firstSeenAt)+1:Date.parse(f.original.start)+60000;
+      if(scenario==='missing')proof.priorOrderMarkets=[];
+      const result=f.provider.control(request);
+      assert.deepEqual(result.analysisSession,session);
+      assert.equal(result.purpose,scenario==='covered'?null:'ratings_only');
+      assert.equal(result.promotionRefusal,scenario==='covered'?undefined:'promotion_scope_history');
+      assert.equal(result.forecastRefreshPending,scenario==='covered');
+      assert.equal(f.calls(),0);
+    }finally{f.provider.stop();}
+  }
+});
+
+test('P0 Auto target proof cannot promote a generic or Manual ratings session',()=>{
+  for(const direct of [true,false]){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:direct,target:true});
+    try{
+      const body=manualCheck(f);
+      body.mode='auto';
+      body.priorOrderStart.currentEntryAudit.schema='auto-current-entry-audit/v1';
+      if(!direct)body.action='promote_ratings_entry';
+      const result=f.provider.control(body);
+      assert.equal(result.promotionRefusal,'promotion_proof_mismatch');
+      assert.equal(result.purpose,'ratings_only');
+      assert.equal(f.scopes(),0);
+      assert.equal(f.calls(),0);
+    }finally{f.provider.stop();}
+  }
+});
 
 test('ENTRY promotion preserves the original countdown and cadence and restores later-order continuation for both modes',async()=>{
   for(const mode of ['manual','auto']){
@@ -1884,6 +2307,153 @@ test('DEC09 ratings wait retains the original session through a transient expire
       }
       assert.deepEqual([f.calls(),f.records.length,f.scopes()],[0,0,0],variant);
       if(resumed){assert.equal((await f.provider.tick()).status,'forecast_recorded',variant);assert.equal(f.calls(),1,variant);}
+    }finally{f.provider.stop();}
+  }
+});
+
+for(const kind of ['direct','without Manual intent'])test('SIMPLE ratings reconnect '+kind+' holds or revokes the current analysis',async()=>{
+  const f=ratingsEntryFixture(3,{manualRatingsCountdown:kind==='direct',reconnect:true});
+  try{
+    const start=f.provider.status(),mark=Date.parse(start.analysisSession.anchorStart),now=mark+62000;
+    f.at(now-100,1);
+    assert.equal((await f.provider.tick()).status,'forecast_recorded');
+    assert.equal(f.provider.status().estimateValidity.forecastCurrent,true);
+    f.at(now,1,true);
+    Object.assign(f.connection,{connected:false,generation:null,lastDisconnectedAt:new Date(now).toISOString(),
+      lastDisconnectReason:'capture_ack_timeout',disconnectSequence:1});
+    const paused=f.provider.status();
+    if(kind!=='direct'){
+      assert.equal(paused.running,false);
+      assert.equal(paused.manualRatingsReconnectPending,undefined);
+      return;
+    }
+    assert.equal(paused.running,true);
+    assert.equal(paused.purpose,'ratings_only');
+    assert.equal(paused.manualRatingsReconnectPending,true);
+    assert.equal(paused.state,'waiting_for_current_data');
+    assert.equal(paused.lastForecast,null);
+    assert.deepEqual(paused.analysisSession,start.analysisSession);
+    assert.equal((await f.provider.tick()).status,'waiting_for_current_data');
+    assert.equal(f.calls(),1);
+    Object.assign(f.connection,{connected:true,generation:'next'});
+    f.at(now+105000,1,false,'same');
+    assert.equal(f.provider.status().manualRatingsReconnectPending,true);
+    assert.equal((await f.provider.tick()).status,'waiting_for_current_data');
+    assert.equal(f.calls(),1);
+    f.at(now+106000,1,false,'next');
+    const rebound=f.provider.status();
+    assert.equal(rebound.manualRatingsReconnectFromGeneration,'same');
+    assert.equal(rebound.manualRatingsReconnectPending,undefined);
+    assert.equal(rebound.safety.observerGeneration,'next');
+    assert.equal(rebound.safety.incidentId,start.safety.incidentId);
+    assert.deepEqual(rebound.analysisSession,start.analysisSession);
+    assert.equal((await f.provider.tick()).status,'forecast_recorded');
+    assert.equal(f.calls(),2);
+    assert.equal(f.provider.status().recommendation,null);
+    assert.equal(f.provider.status().manualRatingsReconnectFromGeneration,'same');
+    assert.equal(f.scopes(),0);
+  }finally{f.provider.stop();}
+});
+
+for(const scenario of ['adjacent','skipped','late','old generation','unverified sequence','unverified hard sequence','hard disconnect','unverified time','foreign worker','Stop','deadline','clock reversal'])test('SIMPLE ratings reconnect '+scenario,async()=>{
+  const f=ratingsEntryFixture(scenario==='deadline'?1:3,{manualRatingsCountdown:true,reconnect:true});
+  try{
+    const initial=f.provider.status(),start=Date.parse(initial.analysisSession.anchorStart),end=start+900000;
+    const lost=scenario==='skipped'?end+895000:end-3000;
+    f.at(lost-1000,1);
+    if(scenario!=='skipped')assert.equal((await f.provider.tick()).status,'forecast_recorded');
+    const before=f.calls();
+    Object.assign(f.connection,{connected:false,generation:null,lastDisconnectedAt:new Date(lost).toISOString(),
+      lastDisconnectReason:'capture_ack_timeout',disconnectSequence:1});
+    if(scenario==='unverified sequence')delete f.connection.disconnectSequence;
+    if(scenario==='unverified hard sequence')delete f.connection.hardDisconnectSequence;
+    if(scenario==='unverified time')delete f.connection.lastDisconnectedAt;
+    if(scenario==='hard disconnect')f.connection.hardDisconnectSequence=1;
+    if(scenario==='foreign worker')f.connection.instanceId='other-worker';
+    const disconnected=['unverified sequence','unverified hard sequence','unverified time','hard disconnect','foreign worker','skipped'].includes(scenario);
+    f.at(lost,1,true);
+    const waiting=f.provider.status();
+    assert.equal(waiting.running,!disconnected);
+    assert.equal(waiting.manualRatingsReconnectPending,disconnected?undefined:true);
+    if(scenario==='Stop')assert.equal(f.provider.control({action:'stop',commandId:3}).running,false);
+    Object.assign(f.connection,{connected:true,generation:scenario==='old generation'?'same':'new-generation'});
+    const at=scenario==='skipped'?end+901000:scenario==='late'?lost+120000:scenario==='clock reversal'?lost-1:end+1000;
+    f.at(at,scenario==='skipped'?3:scenario==='clock reversal'?1:2,false,f.connection.generation);
+    const result=f.provider.status();
+    const accepted=scenario==='adjacent';
+    assert.equal(result.running,accepted);
+    assert.equal(result.manualRatingsReconnectFromGeneration,accepted?'same':undefined);
+    assert.equal(result.manualRatingsReconnectPending,undefined);
+    assert.equal(result.analysisSession.deadline,initial.analysisSession.deadline);
+    assert.equal((await f.provider.tick()).status,accepted?'not_due':'not_started');
+    assert.equal(f.calls(),before);
+    if(accepted){
+      f.at(lost-1000+30000,2,false,'new-generation');
+      assert.equal((await f.provider.tick()).status,'forecast_recorded');
+      assert.equal(f.provider.status().purpose,'ratings_only');
+    }
+  }finally{f.provider.stop();}
+});
+
+test('SIMPLE ratings reconnect drops an in-flight response from the old generation',async()=>{
+  const gate=pendingForecastIo(),promotion={fetchWait:gate.promise};
+  const f=ratingsEntryFixture(3,{manualRatingsCountdown:true,reconnect:true,promotion});
+  const start=Date.parse(f.provider.status().analysisSession.anchorStart),lost=start+10000;
+  const pending=f.provider.tick();
+  try{
+    assert.equal(f.calls(),1);
+    Object.assign(f.connection,{connected:false,generation:null,lastDisconnectedAt:new Date(lost).toISOString(),
+      lastDisconnectReason:'capture_ack_timeout',disconnectSequence:1});
+    f.at(lost,1,true);
+    assert.equal(f.provider.status().manualRatingsReconnectPending,true);
+    assert.equal((await pending).status,'discarded');
+    Object.assign(f.connection,{connected:true,generation:'next'});
+    f.at(lost+5000,1,false,'next');
+    assert.equal(f.provider.status().manualRatingsReconnectFromGeneration,'same');
+    gate.resolve();await flushForecastIo();
+    assert.equal(f.provider.status().lastForecast,null);
+    assert.equal(f.records.length,0);
+    assert.equal(f.calls(),1);
+    assert.equal((await f.provider.tick()).status,'not_due');
+  }finally{gate.resolve();await pending;f.provider.stop();}
+});
+
+test('DEC25 Manual ratings countdown waits through missing quotes on the same clock',async()=>{
+  const end=Date.parse('2026-11-15T00:00:00Z');
+  for(const fault of ['none','late','observer','stop','clock','recovered','promotion','identity']){
+    const f=ratingsEntryFixture(3,{manualRatingsCountdown:true}),initial=f.provider.status().analysisSession;
+    try{
+      f.at(end-104000,1);
+      assert.equal((await f.provider.tick()).status,'forecast_recorded');
+      for(const t of [end-100000,end-92000,end-1000,end+1000]){
+        f.at(t,t>=end?2:1,true);
+        const s=f.provider.status();
+        assert.equal(s.state,'waiting_for_current_data',fault+' '+t);
+        assert.equal(s.purpose,'ratings_only');assert.equal(s.running,true);assert.equal(s.lastForecast,null);
+        assert.equal(s.ratingsRolloverWaiting,true);
+        assert.equal(s.analysisSession.deadline,initial.deadline);
+        await f.provider.tick();assert.equal(f.calls(),1);
+        if(fault==='recovered'&&t===end-92000){
+          f.at(t+1000,1);assert.equal(f.provider.status().state,'running');
+        }
+      }
+      if(fault==='observer')f.connection.generation='different';
+      if(fault==='stop')f.provider.control({action:'stop',commandId:4});
+      f.at(fault==='late'?end+120000:fault==='clock'?end+999:end+63000,fault==='identity'?3:2);
+      const next=f.provider.status();
+      if(['none','recovered','promotion'].includes(fault)){
+        assert.equal(next.running,true);assert.equal(next.purpose,'ratings_only');
+        assert.equal(next.analysisSession.elapsedWindows,2);
+        assert.equal(next.analysisSession.anchorStart,initial.anchorStart);
+        assert.equal(next.analysisSession.deadline,initial.deadline);
+        if(fault==='promotion')assert.equal(f.provider.control(f.body('manual')).promotionRefusal,'promotion_inactive');
+        assert.equal((await f.provider.tick()).status,'forecast_recorded');
+        assert.equal((await f.provider.tick()).status,'not_due');
+        f.at(end+901000,3);assert.equal((await f.provider.tick()).status,'forecast_recorded');
+        f.advance(899000,3);assert.equal(f.provider.status().analysisSession.phase,'completed');
+        assert.equal(f.provider.status().running,false);assert.equal(f.calls(),3);
+      }else assert.equal(next.running,false,fault);
+      assert.equal(f.scopes(),0);
     }finally{f.provider.stop();}
   }
 });

@@ -1,4 +1,5 @@
 'use strict';
+const {createHash}=require('node:crypto');
 
 const PAIR_ID='3d961844-d360-45fc-989b-f6fca761d511';
 const QUOTE_URL=`https://api.robinhood.com/marketdata/forex/quotes/?ids=${PAIR_ID}`;
@@ -22,10 +23,16 @@ async function readBody(response,assertLive,retainReader){
 
 function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
   let cached=null,pending=null,nextAttemptAt=0,failures=0,lastError='not_read';
+  // One fixed instrument. This marker is only consulted for expired responses.
+  let expiredPoll=null;
+  function cacheFresh(at){
+    const stamp=Date.parse(cached?.updatedAt),received=Date.parse(cached?.receivedAt);
+    return !cached?.conflicted&&stamp<=at&&at-stamp<5000&&received<=at&&at-received<5000;
+  }
   function result(){
-    const at=now(),stamp=Date.parse(cached?.updatedAt),received=Date.parse(cached?.receivedAt);
-    if(!cached||at<stamp||at-stamp>=5000||at<received||at-received>=5000){
-      return {status:'unavailable',reason:cached?'source_stale':lastError,spot:null};
+    const at=now();
+    if(!cacheFresh(at)){
+      return {status:'unavailable',reason:lastError??'source_stale',spot:null};
     }
     const readAt=new Date(at).toISOString();
     return {status:'fresh',reason:null,spot:{price:cached.price,observedAt:readAt,lastReadAt:readAt,
@@ -35,7 +42,7 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
   }
   async function refresh(){
     const started=now(),deadline=started+2000,controller=new AbortController();
-    let live=true,timer,activeReader=null,responseBody=null;
+    let live=true,timer,activeReader=null,responseBody=null,expiredOnly=false;
     const assertLive=()=>{if(!live||now()<started||now()>=deadline)throw Error('request_timeout');};
     const work=(async()=>{
       assertLive();
@@ -50,21 +57,43 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
       if(body?.results?.length!==1||quote?.id!==PAIR_ID||quote.symbol!=='BTCUSD'
         ||typeof quote.mark_price!=='string'||!/^\d{1,10}(?:\.\d{1,18})?$/.test(quote.mark_price))throw Error('identity_invalid');
       const price=Number(quote.mark_price),updated=Date.parse(quote.updated_at),received=now();
-      if(!Number.isFinite(price)||price<=0||price>1e9||!Number.isFinite(updated)
-        ||updated>received||received-updated>=5000)throw Error('source_stale');
-      if(cached&&updated<Date.parse(cached.updatedAt))throw Error('source_regressed');
-      return {price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
+      if(!Number.isFinite(price)||price<=0||price>1e9||!Number.isFinite(updated)||updated>received)throw Error('source_stale');
+      // Compare source decimals before rounding for display, including sub-cent differences.
+      const [whole,fraction='']=quote.mark_price.split('.');
+      const priceKey=whole.replace(/^0+(?=\d)/,'')+'.'+fraction.replace(/0+$/,'');
+      const previous=Date.parse(cached?.updatedAt);
+      if(updated<previous)throw Error('source_regressed');
+      if(updated===previous&&(cached.conflicted||priceKey!==cached.priceKey)){
+        // A fresh contradiction invalidates both versions, including cache
+        // fallback and equal-clock replays. Only a later valid quote clears it.
+        if(received-updated<5000)cached.conflicted=true;
+        throw Error('conflicting_quote');
+      }
+      if(received-updated>=5000){
+        if(expiredPoll&&updated<expiredPoll.stamp)throw Error('source_regressed');
+        const digest=createHash('sha256').update(priceKey).digest('hex');
+        if(expiredPoll&&updated===expiredPoll.stamp&&digest!==expiredPoll.digest){
+          expiredPoll.digest=null;
+          throw Error('conflicting_quote');
+        }
+        expiredPoll={stamp:updated,digest};
+        expiredOnly=true;
+        throw Error('source_stale');
+      }
+      return {priceKey,price:'$'+price.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}),
         updatedAt:new Date(updated).toISOString(),receivedAt:new Date(received).toISOString()};
     })();
     try{
       const quote=await Promise.race([work,new Promise((resolve,reject)=>{timer=setTimeout(()=>{
         live=false;controller.abort();cancelBody(activeReader||responseBody);reject(Error('request_timeout'));
       },2000);})]);
-      assertLive();cached=quote;
+      assertLive();cached=quote;expiredPoll=null;
       failures=0;lastError=null;nextAttemptAt=now()+1000;
     }catch(error){
-      failures=Math.min(failures+1,5);nextAttemptAt=now()+Math.min(30000,1000*2**failures);
-      lastError=['response_invalid','identity_invalid','source_stale','source_regressed','body_too_large','body_unavailable','request_timeout'].includes(error?.message)
+      const failedAt=now();
+      failures=expiredOnly?0:Math.min(failures+1,5);nextAttemptAt=failedAt+Math.min(30000,1000*2**failures);
+      // If a usable cache survived this failure, its later expiry is a separate event.
+      lastError=cacheFresh(failedAt)?null:['response_invalid','identity_invalid','source_stale','source_regressed','conflicting_quote','body_too_large','body_unavailable','request_timeout'].includes(error?.message)
         ?error.message:'request_failed';
     }finally{live=false;clearTimeout(timer);controller.abort();cancelBody(activeReader||responseBody);}
   }

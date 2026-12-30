@@ -39,11 +39,11 @@ test('non-quarter event windows cannot become event identities',()=>{
   assert.equal(Market.roundKey({start:'2026-11-14T23:31:00Z',end:'2026-11-14T23:46:00Z'},'100.00','https://robinhood.com/events/example'),null);
 });
 
-function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLogs=false,deadlineTimer=setTimeout}={}){
+function worker({reply,identify,publicBtc,publicBook,onWrite,eventIndex,automatic,windows,startup,onFetch,sanitizeObservation=value=>value,blockedLogs=false,deadlineTimer=setTimeout}={}){
   let time=now,listener;
   const state={enabled:true,eventTabId:1,spotTabId:2,collectorCommandId:5,history:[]};
   const requests=[],writes=[],sockets=[],alarms=[],reloads=[],queries=[],publicRequests=[],bookRequests=[];
-  const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC'}]]);
+  const tabMap=new Map([[1,{url:'https://robinhood.com/events/example'}],[2,{url:'https://robinhood.com/crypto/BTC',active:false}]]);
   class ClockDate extends Date{constructor(...args){super(...(args.length?args:[time]));}static now(){return time;}}
   class Socket{
     constructor(url,protocols){this.url=url;this.protocols=protocols;this.readyState=0;this.sent=[];sockets.push(this);}
@@ -52,7 +52,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
   }
   const observation={sourceUrl:'https://robinhood.com/events/example',title:'BTC 15 min · 6:30–6:45 PM EST',window:{start:'2026-11-14T23:30:00Z',end:'2026-11-14T23:45:00Z'},terms:{verified:true},
     sourceHealth:{lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'},observedAt:iso(0),roundKey:'test-round'};
-  const chrome={storage:{onChanged:{addListener(fn){this.fire=fn;}},local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
+  const chrome={windows,storage:{onChanged:{addListener(fn){this.fire=fn;}},local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(key=>[key,state[key]]));},async set(value){Object.assign(state,value);}}},
     tabs:{async get(id){return tabMap.get(id);},async query(options){queries.push(options);return [...tabMap].map(([id,tab])=>({id,...tab}));},
       onActivated:{addListener(fn){this.fire=fn;}},
       onUpdated:{addListener(fn){this.fire=fn;}},onReplaced:{addListener(fn){this.fire=fn;}},
@@ -61,16 +61,18 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
       if(reply)return reply(id,message);
       const kind=tabMap.get(id)?.url?.includes('/events/')?'event':'spot',sourceUrl=tabMap.get(id)?.url?.split('?')[0],at=new Date(time).toISOString();
       return {...capture(kind,time-now),sourceUrl,generation:message.generation,cycleId:message.cycleId,
-        ...(kind==='event'?{observation:{...observation,sourceUrl,observedAt:at,sourceHealth:{lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}}}
+        ...(kind==='event'?{eventIndex,observation:{...observation,sourceUrl,observedAt:at,sourceHealth:{lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}}}
           :{spot:{price:'$64,123.45',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}})};}},
     runtime:{id:'owned',getURL:path=>'chrome-extension://owned/'+path,onMessage:{addListener(fn){listener=fn;}}},
     alarms:{create(name,settings){alarms.push({name,settings});},onAlarm:{addListener(fn){this.fire=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/background.js'),'utf8'),{
     chrome,Date:ClockDate,WebSocket:Socket,Acquisition,AbortSignal,setTimeout:deadlineTimer,clearTimeout,TextEncoder,
+    ...(startup?{CompanionStartup:startup(chrome,()=>time)}:{}),
     ...(automatic?{AutoSession:{create:()=>automatic}}:{}),
     crypto:require('node:crypto').webcrypto,
-    PublicRecords:{...PublicRecords,sanitizeObservation:value=>value,mergeObservations:(prior,next)=>next},
+    PublicRecords:{...PublicRecords,sanitizeObservation,mergeObservations:(prior,next)=>next},
     fetch:async(url,options)=>{
+      onFetch?.(url,options);
       if(url==='http://127.0.0.1:8765/entry'){
         assert.equal(options.method,undefined);
         return new Response(JSON.stringify({roundKey:state.observation?.roundKey,state:'unknown',hold:true,origin:'default',researchRunning:true,asOf:new Date(time).toISOString()}));
@@ -80,7 +82,7 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
       const record=JSON.parse(options.body);writes.push(record);onWrite?.(record);
       return blockedLogs?new Promise(()=>{}):new Response('{}');},
   });
-  const socket=sockets[0];socket.readyState=1;socket.onopen();
+  const socket=sockets[0];if(!startup){socket.readyState=1;socket.onopen();}
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   return {state,requests,writes,socket,sockets,alarms,chrome,tabMap,flush,observation,reloads,queries,publicRequests,bookRequests,
     research(message){return new Promise(resolve=>listener(message,{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
@@ -90,6 +92,377 @@ function worker({reply,identify,publicBtc,publicBook,onWrite,automatic,blockedLo
     tick(cycleId=1,generation='session-a',flags={}){socket.onmessage({data:JSON.stringify({type:'collect',generation,cycleId,at:new Date(time).toISOString(),...flags})});},
     private(message){return new Promise(resolve=>listener({type:'privateTicket',...message},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));},
     setNow(value){time=value;},panel(){return new Promise(resolve=>listener({type:'panelTick'},{id:'owned',url:'chrome-extension://owned/sidepanel.html'},resolve));}};
+}
+
+test('only the paired record transports the allowlisted displayed price outside market evidence',async()=>{
+  for(const [eventIndex,expected] of [
+    [{status:'observed',usd:49100.23,other:'discard'},{status:'observed',usd:49100.23}],
+    [{status:'observed',usd:'private'},{status:'ambiguous'}],
+    [{status:'missing',usd:50000},{status:'missing'}],
+  ]){
+    const f=worker({eventIndex});
+    f.tick();await f.flush();
+    assert.deepEqual(f.writes[0].eventIndex,expected);
+    assert.equal(f.writes[0].observation.acquisition.status,'paired');
+    assert.equal('eventIndex' in f.writes[0].observation,false);
+    assert.equal('eventIndex' in f.state.observation,false);
+  }
+});
+
+function chartFixture(message,mutate=()=>{},offset=0){
+  const sourceUrl='https://robinhood.com/events/example',title='BTC 15 min · 6:30–6:45 PM EST';
+  const about='Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)? '
+    +"The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "
+    +"Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.";
+  const terms=Market.parseAbout(about,title,null);
+  const instrumentId='22222222-2222-4222-8222-222222222222',eventId='11111111-1111-4111-8111-111111111111';
+  const roundKey=Market.roundKey(terms.window,terms.threshold,sourceUrl);
+  const evidence={kind:'companion-public-book',sourceUrl,roundKey,instrumentId,eventId,symbol:'BTC15M-26NOV141845-45',
+    quoteState:'active',eventState:'ARSENAL_EVENT_STATE_ACTIVE',contractTradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',
+    sourceUpdatedAt:iso(offset-1000),receivedAt:iso(offset-500),validatedAt:iso(offset),identityVerifiedAt:iso(offset),metadataReceivedAt:iso(offset-500)};
+  const result={...capture('event',offset),generation:message.generation,cycleId:message.cycleId,
+    eventIndex:{status:'observed',usd:64123.45,irrelevant:'strip me'},
+    observation:{sourceUrl,title,terms,window:terms.window,exchangeContractId:instrumentId,observedAt:iso(offset),
+      sourceHealth:{sourceStatus:'fresh',lastReadAt:iso(offset),lastSourceUpdateAt:iso(offset-1000)},
+      pairs:[{side:'YES',bid:32,ask:33},{side:'NO',bid:74,ask:75}].map(pair=>({...pair,threshold:terms.threshold,condition:'or above',
+        provenance:'companion-public-book',observedAt:iso(offset-1000),quoteEvidence:{...evidence}})),labels:['unrelated text']}};
+  mutate(result);
+  return result;
+}
+
+function partialChartFixture(message,offset,mutate=()=>{}){
+  const result=chartFixture(message,undefined,offset);
+  const observation=result.observation;
+  observation.pairs[0].bid=null;
+  observation.pairs[1].bid=null;
+  observation.pairs[1].ask=null;
+  const partial={...result,status:'incomplete',observation:null,chartObservation:observation};
+  mutate(partial);
+  return partial;
+}
+
+test('partial chart-only sends a last-second verified price, leaving both missing quotes and incomplete ACK intact',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z'),offset=cutoff-now-300;
+  const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+    if(id===1)return partialChartFixture(message,offset);
+    const at=iso(offset);
+    return {...capture('spot',offset),generation:message.generation,cycleId:message.cycleId,
+      spot:{price:'$64,123.45',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh'}};
+  }});
+  f.setNow(now+offset);
+  f.tick(1,'session-a',{chartEvent:true});await f.flush();
+  assert.deepEqual(f.socket.sent.map(m=>m.type),['chart_event','cycle']);
+  const [chart,ack]=f.socket.sent;
+  assert.equal(chart.eventReadAt,iso(offset));
+  assert.deepEqual(chart.observation.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',null,33],['NO',null,null]]);
+  assert.equal(ack.status,'incomplete');assert.equal(ack.diagnostics.eventResult,'incomplete');
+  assert.equal(f.state.observation,undefined);assert.equal(f.state.collectorReadyCommandId,null);
+  assert.ok(f.writes.every(r=>r.type==='spot'));
+});
+
+test('partial chart-only rejects missing proof, quote ambiguity and stale callback ownership',async()=>{
+  const cutoff=Date.parse('2026-11-14T23:45:00Z'),offset=cutoff-now-300;
+  const cases={
+    undisclosed:(f,r)=>{delete r.chartObservation;},
+    capturedInstead:(f,r)=>{r.status='captured';},
+    noQuote:(f,r)=>{r.chartObservation.pairs[0].ask=null;},
+    implicitNull:(f,r)=>{delete r.chartObservation.pairs[1].ask;},
+    malformedQuote:(f,r)=>{r.chartObservation.pairs[0].ask='33';},
+    noOppositeRow:(f,r)=>{r.chartObservation.pairs.pop();},
+    duplicateRow:(f,r)=>{r.chartObservation.pairs.push(r.chartObservation.pairs[0]);},
+    duplicateSide:(f,r)=>{r.chartObservation.pairs[1].side='YES';},
+    wrongEvent:(f,r)=>{r.chartObservation.pairs[1].quoteEvidence.eventId='33333333-3333-4333-8333-333333333333';},
+    wrongRoute:(f,r)=>{r.sourceUrl='https://robinhood.com/events/new-round';},
+    inactive:(f,r)=>{r.chartObservation.pairs[1].quoteEvidence.eventState='ARSENAL_EVENT_STATE_CLOSED';},
+    stale:(f,r)=>{r.chartObservation.sourceHealth.lastSourceUpdateAt=iso(offset-5000);},
+    staleEmptyRow:(f,r)=>{
+      const row=r.chartObservation.pairs[1],at=iso(offset-5000);
+      row.observedAt=at;
+      Object.assign(row.quoteEvidence,{sourceUpdatedAt:at,receivedAt:at,validatedAt:at,identityVerifiedAt:at,metadataReceivedAt:at});
+    },
+    ambiguousIndex:(f,r)=>{r.eventIndex={status:'ambiguous'};},
+    changedCommand:f=>{f.state.collectorCommandId++;},
+    stopped:f=>{f.state.enabled=false;},
+    cutoff:f=>{f.setNow(cutoff);},
+  };
+  for(const [label,mutate] of Object.entries(cases)){
+    let sendEvent;
+    const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+      if(id!==1)return {status:'incomplete'};
+      return new Promise(resolve=>{sendEvent=()=>resolve(partialChartFixture(message,offset,result=>mutate(f,result)));});
+    }});
+    f.setNow(now+offset);f.tick(1,'session-a',{chartEvent:true});await f.flush();
+    sendEvent();await f.flush();
+    assert.ok(f.socket.sent.every(m=>m.type!=='chart_event'),label);
+    assert.equal(f.state.observation,undefined,label);
+  }
+});
+
+test('chart-only sends a realistic verified market before stalled spot, without advancing pair or readiness',async()=>{
+  const timers=[],f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,
+    deadlineTimer(fn,ms){const timer=setTimeout(fn,60000);timers.push({fn,ms,timer});return timer;},
+    reply(id,message){return id===1?chartFixture(message):new Promise(()=>{});}});
+  try{
+    f.tick(1,'session-a',{chartEvent:true});await f.flush();
+    assert.equal(f.requests.filter(r=>r.message.type==='capturePair'&&r.id===2).length,1);
+    const [chart]=f.socket.sent;
+    assert.equal(f.socket.sent.length,1);
+    assert.deepEqual(Object.keys(chart).sort(),['cycleId','eventIndex','eventReadAt','generation','observation','type']);
+    assert.deepEqual([chart.type,chart.generation,chart.cycleId,chart.eventReadAt],['chart_event','session-a',1,iso(0)]);
+    assert.deepEqual(chart.eventIndex,{status:'observed',usd:64123.45});
+    assert.deepEqual(chart.observation.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+    assert.equal(chart.observation.exchangeContractId,'22222222-2222-4222-8222-222222222222');
+    const bytes=Buffer.byteLength(JSON.stringify(chart));
+    assert.ok(bytes>1536&&bytes<=8192,bytes);
+    for(const key of ['spotContext','acquisition','labels','quotes','selectedSide'])assert.equal(key in chart.observation,false);
+    assert.equal(f.state.collectorReadyCommandId,undefined);assert.equal(f.state.observation,undefined);assert.deepEqual(f.writes,[]);
+    const settleSpot=()=>timers.filter(t=>t.ms===1500).at(-1).fn();
+    f.setNow(now+1500);settleSpot();await f.flush();
+    f.setNow(now+3000);settleSpot();await f.flush();
+    assert.deepEqual(f.socket.sent.map(m=>m.type),['chart_event','cycle']);
+    assert.equal(f.socket.sent[1].status,'incomplete');
+    assert.equal(f.socket.sent[1].diagnostics.retryRole,'spot');
+    assert.equal(f.state.observation,undefined);assert.deepEqual(f.writes,[]);
+  }finally{for(const timer of timers)clearTimeout(timer.timer);}
+});
+
+test('chart-only leaves a valid paired acknowledgment and record on the normal path',async()=>{
+  const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+    if(id===1)return chartFixture(message);
+    return {...capture('spot'),generation:message.generation,cycleId:message.cycleId,
+      spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}};
+  }});
+  f.tick(1,'session-a',{chartEvent:true});await f.flush();
+  assert.deepEqual(f.socket.sent.map(m=>m.type),['chart_event','cycle']);
+  assert.equal(f.socket.sent[1].status,'received');
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  assert.equal(f.writes.length,1);assert.equal(f.writes[0].type,'observation');
+  assert.equal(f.writes[0].observation.acquisition.status,'paired');
+});
+
+test('chart-only validation cannot delay a paired acknowledgment or send after it',async()=>{
+  const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+    if(id===1)return chartFixture(message);
+    return {...capture('spot'),generation:message.generation,cycleId:message.cycleId,
+      spot:{price:'$64,123.45',observedAt:iso(0),lastReadAt:iso(0),lastSourceUpdateAt:iso(0),sourceStatus:'fresh'}};
+  }});
+  let finishChartCheck;
+  const storage=f.chrome.storage.local,get=storage.get;
+  storage.get=keys=>keys.includes('collectorActivationPending')
+    ?new Promise(resolve=>{finishChartCheck=()=>resolve(get(keys));})
+    :get(keys);
+  f.tick(1,'session-a',{chartEvent:true});await f.flush();
+  assert.equal(typeof finishChartCheck,'function');
+  assert.deepEqual(f.socket.sent.map(m=>[m.type,m.status]),[['cycle','received']]);
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  finishChartCheck();await f.flush();
+  assert.equal(f.socket.sent.length,1);
+});
+
+test('chart-only requires the companion to advertise exact support on the collect frame',async()=>{
+  for(const capability of [undefined,false,'true']){
+    const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+      return id===1?chartFixture(message):{status:'incomplete'};
+    }});
+    f.tick(1,'session-a',{chartEvent:capability});await f.flush();
+    assert.deepEqual(f.socket.sent.map(m=>[m.type,m.status]),[['cycle','incomplete']]);
+    assert.deepEqual(f.writes,[]);
+  }
+});
+
+test('chart-only rejects stale, malformed and superseded event replies',async()=>{
+  const cases={
+    stale:(f,r)=>{r.observation.sourceHealth.lastSourceUpdateAt=iso(-5000);},
+    partial:(f,r)=>{r.observation.pairs.pop();},
+    noVenueProof:(f,r)=>{delete r.observation.pairs[0].quoteEvidence.quoteState;},
+    conflict:(f,r)=>{r.observation.conflicts=['Conflicting quotes for one side'];},
+    missingIndex:(f,r)=>{r.eventIndex={status:'missing'};},
+    fakeIndex:(f,r)=>{r.eventIndex.usd='64123.45';},
+    tooPrecise:(f,r)=>{r.eventIndex.usd=64123.456;},
+    outdatedCycle:(f,r)=>{r.cycleId=0;},
+    stopped:f=>{f.state.enabled=false;},
+    commandChanged:f=>{f.state.collectorCommandId++;},
+    starting:f=>{f.state.collectorActivationPending=5;},
+    cutoff:f=>{f.setNow(Date.parse('2026-11-14T23:45:00Z'));},
+    navigation:f=>{f.tabMap.get(1).pendingUrl='https://robinhood.com/events/next';},
+    disconnected:f=>{f.socket.close();},
+  };
+  for(const [label,mutate] of Object.entries(cases)){
+    let eventReply;
+    const f=worker({sanitizeObservation:PublicRecords.sanitizeObservation,reply(id,message){
+      if(id===1)return new Promise(resolve=>{eventReply=()=>resolve(chartFixture(message,result=>mutate(f,result)));});
+      return {status:'incomplete'};
+    }});
+    f.tick(1,'session-a',{chartEvent:true});await f.flush();eventReply();await f.flush();
+    assert.equal(f.socket.sent.some(m=>m.type==='chart_event'),false,label);
+    assert.equal(f.state.observation,undefined,label);
+  }
+});
+
+// Run the real startup incident policy. Only the native port, browser and clock are simulated.
+async function reconnectWorker(fault='ready'){
+  const Startup=require('../extension/companion-startup.js');
+  const session={observerInitialized:true},checks=[],timers=new Set(),actions=[];
+  const automatic={status:()=>({state:'disarmed'}),arm(){actions.push('arm');},tick(){actions.push('tick');},disarm(){}};
+  const f=worker({automatic,onFetch(url,options){
+    if(options?.method==='POST'&&!['/records','/public-book'].includes(new URL(url).pathname))actions.push(url);
+  },startup(chrome,clock){
+    chrome.storage.session={async get(key){return {[key]:session[key]};},async set(value){Object.assign(session,value);}};
+    chrome.runtime.connectNative=()=>{
+      let receive;
+      return {onMessage:{addListener(fn){receive=fn;}},onDisconnect:{addListener(){}},disconnect(){},postMessage(request){
+        const reply=value=>receive({v:1,requestId:request.requestId,...value});
+        const ready=()=>reply({state:'ready_preserved',code:'COMPANION_READY',sourceHash:'a'.repeat(64),
+          instanceId:'11111111-1111-4111-8111-111111111111'});
+        checks.push({request,ready});
+        if(checks.length!==2||fault==='ready')queueMicrotask(ready);
+        else if(fault!=='timeout')queueMicrotask(()=>reply({state:'blocked',code:fault}));
+      }};
+    };
+    const setTimer=(fn,ms)=>{const timer={fn,at:clock()+ms};timers.add(timer);return timer;};
+    return {...Startup,create:options=>Startup.create({...options,now:clock,setTimer,clearTimer:t=>timers.delete(t),
+      delay:ms=>new Promise(resolve=>setTimer(resolve,ms))})};
+  }});
+  await f.flush();
+  assert.equal(checks.length,1);assert.equal(f.sockets.length,1);
+  assert.ok(f.alarms.some(a=>a.name==='observer-reconnect'&&a.settings.periodInMinutes===0.5));
+  let elapsed=0;
+  async function advance(ms){
+    const end=elapsed+ms;
+    while(timers.size){
+      const timer=[...timers].sort((a,b)=>a.at-b.at)[0];
+      if(timer.at>now+end)break;
+      timers.delete(timer);elapsed=timer.at-now;f.setNow(timer.at);timer.fn();await f.flush();
+    }
+    elapsed=end;f.setNow(now+elapsed);
+  }
+  async function alarm(ms=30000){
+    await advance(ms);
+    f.chrome.alarms.onAlarm.fire({name:'observer-reconnect'});await f.flush();
+  }
+  function open(socket){socket.readyState=1;socket.onopen();}
+  async function collect(socket,generation,cycleId=1){
+    socket.onmessage?.({data:JSON.stringify({type:'collect',generation,cycleId,at:iso(elapsed),jevRunning:false})});
+    await f.flush();
+  }
+  async function pair(socket,generation){
+    open(socket);await collect(socket,generation);
+    const ack=socket.sent.at(-1);
+    assert.deepEqual([ack?.type,ack?.generation,ack?.cycleId,ack?.status,ack?.diagnostics.pairStatus],
+      ['cycle',generation,1,'received','paired']);
+    assert.equal(f.state.observation.acquisition.generation,generation);
+    assert.equal(f.state.collectorReadyCommandId,5);
+  }
+  function passive(){
+    assert.deepEqual(actions,[]);assert.deepEqual(f.reloads,[]);
+    assert.ok(f.requests.every(r=>r.message.type==='capturePair'));
+    assert.ok(f.writes.every(r=>r.type==='observation'));
+    assert.ok(checks.every(c=>c.request.op==='ENSURE_STATUS'));
+    assert.equal(new Set(checks.map(c=>c.request.requestId)).size,checks.length);
+  }
+  return {...f,checks,advance,alarm,collect,pair,passive,old:f.sockets[0]};
+}
+
+test('DEC25 reconnect: a recent accepted cycle preserves the connection and ordinary close refreshes immediately',async()=>{
+  const f=await reconnectWorker();
+  await f.pair(f.old,'before');
+  await f.advance(29000);await f.collect(f.old,'before',2);await f.alarm(1000);
+  assert.equal(f.sockets.length,1);assert.equal(f.checks.length,1);
+  f.old.close();await f.flush();assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
+  await f.pair(f.sockets[1],'after');f.passive();
+});
+
+test('DEC25 reconnect: enabled observer outlives a timed-out native refresh and rejects late replies',async()=>{
+  const f=await reconnectWorker('timeout');
+  await f.advance(135000);await f.pair(f.old,'before');
+  f.old.close();await f.flush();assert.equal(f.checks.length,2);
+  await f.advance(20000);assert.equal(f.state.companionStartup.code,'STARTUP_TIMEOUT');
+  f.checks[1].ready();await f.flush();assert.equal(f.sockets.length,1);
+  for(let i=0;i<6&&f.sockets.length===1;i++)await f.alarm(i?30000:10000);
+  assert.equal(f.checks.length,3,'a new native check must run within six alarm ticks');
+  assert.equal(f.sockets.length,2);assert.equal(f.state.companionStartup.code,'COMPANION_READY');
+  await f.pair(f.sockets[1],'after');
+  await f.collect(f.old,'before',2);f.old.onclose?.();await f.flush();
+  assert.equal(f.state.observation.acquisition.generation,'after');assert.equal(f.state.observerConnection.status,'connected');
+  assert.equal(f.requests.length,4);assert.equal(f.writes.length,2);assert.equal(f.checks.length,3);f.passive();
+});
+
+for(const failure of ['PORT_OWNER_UNVERIFIED','HOST_RESPONSE_UNVERIFIED','stopped','never paired']){
+  test('DEC25 reconnect: no automatic native retry when '+failure,async()=>{
+    const f=await reconnectWorker(failure.includes('_')?failure:'timeout');
+    await f.advance(135000);
+    if(failure!=='never paired')await f.pair(f.old,'before');
+    f.old.close();await f.flush();assert.equal(f.checks.length,2);
+    if(failure==='stopped'){f.state.enabled=false;f.state.collectorCommandId++;}
+    for(let i=0;i<6;i++)await f.alarm();
+    assert.equal(f.checks.length,2);assert.equal(f.sockets.length,1);
+    assert.equal(f.state.companionStartup.code,failure.includes('_')?failure:'STARTUP_TIMEOUT');f.passive();
+  });
+}
+
+test('DEC25 reconnect: silence alone cannot reverify a stopped, changed, pending or unused command',async()=>{
+  for(const reason of ['stop','changed','pending','never collected','during read']){
+    const f=await reconnectWorker();
+    if(reason!=='never collected')await f.pair(f.old,'before');
+    const change=()=>{
+      f.state.enabled=reason==='changed';f.state.collectorCommandId++;
+      f.chrome.storage.onChanged.fire({enabled:{newValue:f.state.enabled},collectorCommandId:{newValue:6}},'local');
+    };
+    if(reason==='stop'||reason==='changed')change();
+    if(reason==='pending')f.state.collectorActivationPending=5;
+    if(reason==='during read'){
+      const read=f.chrome.storage.local.get;
+      f.chrome.storage.local.get=async keys=>{
+        const value=await read(keys);
+        if(value.collectorCommandId===5&&Array.isArray(keys)&&keys.includes('collectorActivationPending'))change();
+        return value;
+      };
+    }
+    for(let i=0;i<4;i++)await f.alarm(35000);
+    assert.equal(f.checks.length,1,reason);assert.equal(f.sockets.length,1,reason);f.passive();
+  }
+});
+
+test('DEC25 reconnect: a deliberate launcher retry can replace a never-used stalled connection once',async()=>{
+  const f=await reconnectWorker();
+  await f.alarm(35000);assert.equal(f.sockets.length,1);
+  const status=await f.private({type:'COMPANION_ENSURE',retry:true});await f.flush();
+  assert.equal(status.state,'ready_preserved');
+  assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
+  await f.pair(f.sockets.at(-1),'verified');f.old.onclose();await f.flush();
+  assert.equal(f.checks.length,2);f.passive();
+});
+
+test('DEC25 reconnect: a closing handle is retired and reverified before its delayed close event',async()=>{
+  const f=await reconnectWorker();
+  await f.pair(f.old,'before');
+  f.old.readyState=2;f.old.close=()=>{};
+  await f.alarm(1000);
+  assert.equal(f.checks.length,2);assert.equal(f.sockets.length,2);
+  f.old.onclose();await f.flush();
+  await f.pair(f.sockets[1],'after');
+  assert.equal(f.checks.length,2);f.passive();
+});
+
+for(const state of ['OPEN','CONNECTING']){
+  test('DEC25 reconnect: silence in '+state+' is recovered even without a close event',async()=>{
+    const f=await reconnectWorker();
+    await f.advance(135000);await f.pair(f.old,'before');
+    let silent=f.old;
+    if(state==='CONNECTING'){
+      f.old.close();await f.flush();silent=f.sockets[1];assert.equal(silent.readyState,0);
+    }
+    const count=f.sockets.length;
+    silent.close=()=>{silent.readyState=2;};
+    await f.alarm(14000);assert.equal(f.sockets.length,count);
+    await f.advance(29000);
+    if(state==='OPEN')await f.collect(silent,'before',1); // Duplicate cannot renew liveness.
+    await f.alarm(1000);assert.equal(f.sockets.length,count+1);
+    await f.pair(f.sockets.at(-1),'after');
+    await f.collect(silent,'before',2);silent.onclose?.();await f.flush();
+    assert.equal(f.state.observation.acquisition.generation,'after');assert.equal(f.requests.length,4);
+    assert.equal(f.sockets.length,count+1);f.passive();
+  });
 }
 
 test('a reconnect reuses only the current worker RAM tag and pauses its existing Auto intent',async()=>{
@@ -491,6 +864,135 @@ test('background fetches public inputs once before short document captures and p
   assert.deepEqual(JSON.parse(f.bookRequests[0].options.body),{sourceUrl:'https://robinhood.com/events/example'});
   assert.deepEqual(f.socket.sent[0].diagnostics,{eventResult:'captured',spotResult:'captured',eventSource:'fresh',spotSource:'fresh',pairStatus:'paired',
     networkMs:0,refreshMs:0,eventCaptureMs:0,spotCaptureMs:0,retryRole:'none',rereadRole:'none',eventAttempts:1,spotAttempts:1,automaticState:null});
+});
+
+function windowWorker(options){
+  const changes=[],listeners=[];
+  let focused=true;
+  const windows={WINDOW_ID_NONE:-1,onFocusChanged:{addListener(fn){listeners.push(fn);}},
+    async get(id){return {id,focused};},async update(...args){changes.push(args);}};
+  const f=worker({...options,windows});
+  Object.assign(f.tabMap.get(1),{windowId:7,active:true});
+  f.tabMap.get(2).windowId=7;
+  f.chrome.tabs.update=async(...args)=>changes.push(args);
+  const focus=value=>{focused=value;for(const fn of listeners)fn(value?7:windows.WINDOW_ID_NONE);};
+  return {f,focus,changes};
+}
+
+test('socket captures keep independent event and BTC timestamps across window focus loss and recovery',async()=>{
+  let offset=0,book='complete';
+  const {f,focus,changes}=windowWorker({publicBook:()=>{
+    if(book==='unavailable')return Response.json({status:'unavailable'});
+    const value={updatedAt:iso(offset-400),book:{YES:{bid:59,ask:60},NO:{bid:39,ask:book==='partial'?null:40}}};
+    return Response.json({status:'fresh',records:[{type:'quote',value,receivedAt:iso(offset-300)}]});
+  },publicBtc:()=>{
+    const body=publicBtcBody(),at=iso(offset-200);
+    Object.assign(body.spot,{observedAt:iso(offset),lastReadAt:iso(offset),lastSourceUpdateAt:at});
+    Object.assign(body.spot.sourceEvidence,{sourceUpdatedAt:at,receivedAt:iso(offset-100)});
+    return Response.json(body);
+  },reply:(id,message)=>{
+    if(id===2)return message.publicSpot?freshSpot(message,{readAt:iso(offset),spot:message.publicSpot}):{status:'incomplete'};
+    // Simulate the split event document refusing an absent book or missing NO ask.
+    const quote=message.publicBook?.records.find(r=>r.type==='quote')?.value;
+    if(!Number.isFinite(quote?.book.NO.ask))return incompleteEvent(message);
+    const event=freshEvent(f.observation,message,offset);
+    event.observation.sourceHealth.lastSourceUpdateAt=quote.updatedAt;
+    return event;
+  }});
+  // Drive only the companion socket. No panel ticks or content timers.
+  async function collect(cycle,input){
+    offset=(cycle-1)*1000;book=input;f.setNow(now+offset);
+    f.tick(cycle);await f.flush();
+    const receipt=f.socket.sent.at(-1);
+    assert.equal(receipt.cycleId,cycle);
+    assert.equal(receipt.diagnostics.spotResult,'captured');
+    assert.equal(f.state.spot.lastSourceUpdateAt,iso(offset-200));
+    return receipt.diagnostics.pairStatus;
+  }
+  assert.equal(await collect(1,'complete'),'paired');
+  focus(false);
+  assert.equal(await collect(2,'complete'),'paired');
+  f.tabMap.get(1).active=false;f.chrome.tabs.onActivated.fire({tabId:3,windowId:7});
+  assert.equal(await collect(3,'complete'),'paired');
+  for(let cycle=4;cycle<=9;cycle++){
+    assert.equal(await collect(cycle,cycle%2?'partial':'unavailable'),'incomplete');
+    assert.equal(f.state.observation.acquisition.cycleId,3);
+    assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(1600));
+    assert.equal(f.state.collectorReadyCommandId,null);
+  }
+  assert.equal(PublicRecords.sourceFresh(f.state.observation.sourceHealth,now+8000),false);
+  assert.equal(await collect(10,'complete'),'paired');
+  assert.equal(f.state.observation.sourceHealth.lastSourceUpdateAt,iso(8600));
+  assert.equal(f.state.observation.spotContext.lastSourceUpdateAt,iso(8800));
+  focus(true);
+  assert.equal(await collect(11,'partial'),'incomplete');
+  assert.equal(await collect(12,'complete'),'paired');
+  assert.deepEqual(f.writes.filter(r=>r.type==='observation').map(r=>r.observation.acquisition.cycleId),[1,2,3,10,12]);
+  assert.deepEqual(changes,[]);assert.deepEqual(f.reloads,[]);
+  assert.equal(f.requests.some(r=>r.message.type!=='capturePair'),false);
+});
+
+test('activating Edge Extensions in the same window keeps socket receipts on the two bound tabs',async()=>{
+  for(const url of ['edge://extensions/','https://example.invalid/']){
+    let offset=0,release;
+    const {f,changes}=windowWorker({reply:(id,message)=>{
+      if(id===2)return freshSpot(message,{readAt:iso(offset)});
+      const event=freshEvent(f.observation,message,offset);
+      return message.cycleId===2?new Promise(resolve=>{release=()=>resolve(event);}):event;
+    }});
+    f.tabMap.set(3,{windowId:7,active:false,url});
+    const activate=id=>{
+      for(const [tabId,tab] of f.tabMap)tab.active=tabId===id;
+      f.chrome.tabs.onActivated.fire({tabId:id,windowId:7});
+    };
+    for(let cycle=1;cycle<=10;cycle++){
+      offset=(cycle-1)*1000;f.setNow(now+offset);
+      if(cycle===10)activate(1);
+      f.tick(cycle);await f.flush();
+      if(cycle===2){
+        activate(3);
+        f.chrome.tabs.onUpdated.fire(3,{status:'loading',url});
+        release();await f.flush();
+      }
+      const receipt=f.socket.sent.at(-1);
+      assert.equal(receipt.cycleId,cycle);assert.equal(receipt.status,'received');
+      assert.equal(receipt.diagnostics.pairStatus,'paired');
+      const acquisition=f.writes.at(-1).observation.acquisition;
+      assert.equal(acquisition.cycleId,cycle);
+      assert.equal(acquisition.eventReadAt,iso(offset));assert.equal(acquisition.spotReadAt,iso(offset));
+      assert.equal(f.state.eventTabId,1);assert.equal(f.state.spotTabId,2);
+    }
+    assert.equal(f.socket.sent.length,10);assert.equal(f.writes.length,10);
+    assert.equal(f.requests.length,20);
+    assert.ok(f.requests.every(r=>[1,2].includes(r.id)&&r.message.type==='capturePair'));
+    assert.deepEqual(changes,[]);assert.deepEqual(f.reloads,[]);
+  }
+});
+
+test('losing window focus during capture preserves Stop, command and navigation checks',async()=>{
+  for(const change of ['focus only','Stop','new command','event navigation','BTC navigation']){
+    let release;
+    const {f,focus,changes}=windowWorker({reply:(id,message)=>id===2?freshSpot(message):
+      new Promise(resolve=>{release=()=>resolve(freshEvent(f.observation,message,700));})});
+    f.tick();await f.flush();
+    focus(false);
+    if(change==='Stop')f.state.enabled=false;
+    if(change==='new command')f.state.collectorCommandId++;
+    if(change==='event navigation')f.chrome.tabs.onUpdated.fire(1,{status:'loading'});
+    if(change==='BTC navigation')f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+    f.setNow(now+700);release();await f.flush();
+    if(change==='focus only'){
+      assert.equal(f.socket.sent[0].status,'received');
+      assert.equal(f.state.observation.acquisition.pairSkewMs,700);
+    }else{
+      const navigated=change.endsWith('navigation');
+      assert.equal(f.socket.sent[0].status,navigated?'incomplete':'superseded',change);
+      assert.equal(f.state.observation,undefined);
+      assert.deepEqual(f.writes.map(r=>r.type),change==='event navigation'?['spot']:[],change);
+    }
+    assert.deepEqual(changes,[]);assert.deepEqual(f.reloads,[]);
+    assert.equal(f.requests.some(r=>r.message.type!=='capturePair'),false);
+  }
 });
 
 test('slow network prefetch never occupies a content task and late replies cannot survive Stop',async()=>{
@@ -1114,15 +1616,14 @@ test('BTC navigation during the final publication storage read rejects the alrea
   assert.equal(f.state.observation,undefined);assert.equal(f.state.spot,undefined);assert.equal(f.writes.length,0);
 });
 
-function stalledPrice(origin=0){
+function stalledPrice(origin=0,spotReply){
   let offset=0,cycle=0,healthy=false;
   const timers=[];
   const f=worker({deadlineTimer:(fn,ms)=>{timers.push({fn,ms});return null;},reply:(id,message)=>{
     if(id===1)return freshEvent(f.observation,message,offset);
     if(healthy)return freshSpot(message,{readAt:iso(offset)});
-    return new Promise(()=>{});
+    return spotReply?.(message,offset)??new Promise(()=>{});
   }});
-  f.tabMap.get(2).active=false;
   const at=ms=>{offset=origin+ms;f.setNow(now+offset);};
   async function tick(ms,recoverOnRetry=false){
     at(ms);f.tick(++cycle);await f.flush();
@@ -1135,6 +1636,113 @@ function stalledPrice(origin=0){
   }
   return {f,tick,recover(){healthy=true;}};
 }
+
+function missingPrice(message,offset){
+  return {...capture('spot',offset),generation:message.generation,cycleId:message.cycleId,status:'incomplete',spot:null};
+}
+
+test('alternating BTC timeouts and current missing prices recover once and wait for a fresh pair',async()=>{
+  const {f,tick,recover}=stalledPrice(0,(message,offset)=>message.cycleId%2===0?missingPrice(message,offset):null);
+  assert.equal((await tick(0)).spotAttempts,2);
+  const missing=await tick(4000);
+  assert.equal(missing.eventSource,'fresh');assert.equal(missing.spotResult,'incomplete');
+  assert.equal(missing.pairStatus,'incomplete');assert.deepEqual(f.reloads,[]);
+  assert.equal(f.state.spotRecovery.unavailableSince,now+3000);
+  await tick(6000);assert.deepEqual(f.reloads,[2]);
+  f.chrome.tabs.onUpdated.fire(2,{status:'loading'});
+  const attempts=f.requests.filter(r=>r.id===2).length;
+  recover();await tick(13999);
+  assert.equal(f.requests.filter(r=>r.id===2).length,attempts);assert.equal(f.writes.length,0);
+  await tick(14000);assert.equal(f.writes.length,1);
+  assert.equal(f.state.observation.acquisition.status,'paired');
+  assert.equal(f.state.spotRecovery.reloads,0);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+  assert.equal(f.requests.some(r=>r.message.type==='privateTicket'),false);
+});
+
+test('current missing BTC prices after a timeout retry use normal capped backoff without accelerating',async()=>{
+  const {f,tick}=stalledPrice(0,(message,offset)=>offset===0?null:missingPrice(message,offset));
+  const first=await tick(0);
+  assert.equal(first.spotAttempts,2);assert.equal(first.spotResult,'incomplete');
+  for(const [ms,count] of [[6499,0],[6500,1],[31500,1],[36500,1],[126499,1],[126500,2],[366499,2],[366500,3],[620000,3]]){
+    assert.equal((await tick(ms)).pairStatus,'incomplete');
+    assert.deepEqual(f.reloads,Array(count).fill(2),String(ms));
+  }
+  assert.equal(f.writes.length,0);assert.equal(f.state.observation,undefined);
+});
+
+test('inactive, unbound or stale missing BTC replies cannot renew or spend a recovery attempt',async()=>{
+  for(const invalid of [{status:'inactive'},{kind:'event'},{spot:{}},{generation:'old'},{cycleId:42},{documentId:''},
+    {readAt:iso(-1)},{readAt:iso(6001)},{sourceUrl:'https://robinhood.com/crypto/ETH'}]){
+    const {f,tick}=stalledPrice(0,(message,offset)=>({...missingPrice(message,offset),...invalid}));
+    f.state.spotRecovery={unavailableSince:now-6000,reloads:0};
+    await tick(6000);
+    assert.deepEqual(f.reloads,[]);assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+    assert.equal(f.writes.length,0);
+  }
+});
+
+test('a missing BTC value needs an independently fresh event and a hidden idle tab',async()=>{
+  for(const reason of ['missing event','stale event','active','frozen event','loading','pending event','unknown visibility']){
+    const {f,tick}=stalledPrice(0,missingPrice);
+    await tick(0);
+    const send=f.chrome.tabs.sendMessage;
+    f.chrome.tabs.sendMessage=async(id,message)=>{
+      const reply=await send(id,message);
+      if(id===1&&message.type==='capturePair'){
+        if(reason==='missing event')return incompleteEvent(message);
+        if(reason==='stale event')reply.observation.sourceHealth.lastSourceUpdateAt=iso(0);
+      }
+      return reply;
+    };
+    if(reason==='active')f.tabMap.get(2).active=true;
+    if(reason==='unknown visibility')delete f.tabMap.get(2).active;
+    if(reason==='frozen event')f.tabMap.get(1).frozen=true;
+    if(reason==='loading')f.tabMap.get(2).status='loading';
+    if(reason==='pending event')f.tabMap.get(1).pendingUrl='https://robinhood.com/events/other';
+    await tick(5000);
+    assert.deepEqual(f.reloads,[],reason);assert.equal(f.writes.length,0);
+    if(reason==='missing event'||reason==='stale event')assert.equal(f.state.spotRecovery.unavailableSince,undefined);
+  }
+});
+
+test('the first missing BTC wait starts over on command, event or document changes',async()=>{
+  const prior=stalledPrice(0,missingPrice);
+  prior.f.state.spotRecovery={unavailableSince:now-60000,reloads:0};
+  await prior.tick(0);assert.deepEqual(prior.f.reloads,[],'no short wait inherited from an unrelated transport failure');
+  assert.equal(prior.f.state.spotRecovery.unavailableSince,now);
+  for(const change of [f=>f.state.collectorCommandId++,f=>{f.observation.roundKey='next-round';},
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.chrome.tabs.onUpdated.fire(2,{status:'loading'})]){
+    const {f,tick}=stalledPrice(0,missingPrice);
+    await tick(0);change(f);await tick(5000);
+    assert.deepEqual(f.reloads,[],String(change));assert.equal(f.state.spotRecovery.unavailableSince,now+5000);
+    await tick(10000);assert.deepEqual(f.reloads,[2]);assert.equal(f.writes.length,0);
+  }
+});
+
+test('Stop, expiry, activation and conflicting navigation fence the first missing BTC reload',async()=>{
+  for(const change of [f=>{f.state.enabled=false;},f=>{f.state.collectorCommandId++;},f=>f.setNow(now+9500),
+    f=>f.chrome.tabs.onActivated.fire({tabId:2}),f=>{f.tabMap.get(2).active=true;},f=>{f.state.spotTabId=9;},
+    f=>f.chrome.tabs.onUpdated.fire(1,{status:'loading'}),f=>f.chrome.tabs.onReplaced.fire(3,2),f=>f.socket.close()]){
+    const {f,tick}=stalledPrice(0,missingPrice);
+    await tick(0);
+    const save=f.chrome.storage.local.set;let guarded=false;
+    f.chrome.storage.local.set=async patch=>{
+      await save(patch);
+      if(patch.spotRecovery?.reloads===1){guarded=true;change(f);}
+    };
+    await tick(5000);
+    assert.equal(guarded,true);assert.deepEqual(f.reloads,[],String(change));assert.equal(f.writes.length,0);
+  }
+});
+
+test('a stale captured price cannot replenish a spent BTC recovery budget',async()=>{
+  const {f,tick,recover}=stalledPrice(0,(message,offset)=>freshSpot(message,{readAt:iso(offset),
+    spot:{sourceStatus:'stale',lastSourceUpdateAt:iso(0)}}));
+  f.state.spotRecovery={unavailableSince:now,reloads:3,lastReloadAt:now,settlingSpotTabId:2};
+  await tick(6000);assert.equal(f.state.spotRecovery.reloads,3);
+  recover();await tick(7000);assert.equal(f.state.spotRecovery.reloads,0);
+  assert.deepEqual(f.reloads,[]);
+});
 
 test('persistent isolated BTC timeouts recover on the second hidden reload inside the rollover window',async()=>{
   const {f,tick,recover}=stalledPrice();

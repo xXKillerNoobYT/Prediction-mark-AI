@@ -55,6 +55,89 @@ test('wrong identity, invalid price, future and stale timestamps fail closed',as
   }
 });
 
+test('BTC stale heartbeat does not prolong an outage once the genuine source advances',async()=>{
+  let now=T,updated=T-500,calls=0;
+  const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{
+    calls++;return response(body({updated_at:new Date(updated).toISOString()}));
+  }});
+  const initial=await reader.read();
+  for(let i=0;i<7;i++){
+    now=T+4500+i*1000;
+    assert.deepEqual(await reader.read(),{status:'unavailable',reason:'source_stale',spot:null});
+    now+=999;await reader.read();assert.equal(calls,i+2);
+  }
+  now++;updated=now-100;
+  const fresh=await reader.read();assert.equal(fresh.status,'fresh');assert.equal(calls,9);
+  assert.equal(fresh.spot.lastSourceUpdateAt,new Date(updated).toISOString());
+  assert.equal(initial.spot.lastSourceUpdateAt,new Date(T-500).toISOString());
+  now+=1000;updated=now+100;await reader.read();now+=1000;await reader.read();assert.equal(calls,10);
+});
+
+test('expired BTC responses require an exact same-time price for the ordinary cadence',async()=>{
+  for(const [mark,offset,reason] of [
+    ['80000',0,'conflicting_quote'],['90000.000000000000000001',0,'conflicting_quote'],
+    ['90000',-1,'source_regressed'],['090000.000',0,'source_stale'],['80000',1,'source_stale']
+  ]){
+    let now=T,calls=0;
+    const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{
+      calls++;
+      const stamp=calls===1?T:calls===2?T+offset:now-10;
+      return response(body({mark_price:calls===1?'90000':mark,updated_at:new Date(stamp).toISOString()}));
+    }});
+    const initial=await reader.read();assert.equal(initial.spot.price,'$90,000.00');
+    assert.doesNotMatch(JSON.stringify(initial),/priceKey|mark_price/);
+    now=T+10000;
+    const rejected=await reader.read();
+    now+=1000;const next=await reader.read();
+    assert.equal(calls,reason==='source_stale'?3:2,mark);
+    assert.deepEqual(rejected,{status:'unavailable',reason,spot:null});
+    if(reason==='source_stale')assert.equal(next.status,'fresh');
+    else{
+      assert.deepEqual(next,rejected);now+=1000;
+      assert.equal((await reader.read()).status,'fresh');assert.equal(calls,3);
+    }
+  }
+});
+
+test('cold expired BTC polls penalize conflicts and regressions without supplying prices',async()=>{
+  for(const change of ['equal','conflict','regression','newer']){
+    let now=T,calls=0,mark='90000',stamp=T-10000;
+    const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{
+      calls++;return response(body({mark_price:mark,updated_at:new Date(stamp).toISOString()}));
+    }});
+    assert.equal((await reader.read()).spot,null);
+    now+=1000;mark=change==='conflict'?'90000.000000000000000001':'090000.000';
+    if(change==='regression')stamp-=10000;
+    if(change==='newer')stamp+=1000;
+    const second=await reader.read();assert.equal(second.spot,null);assert.equal(calls,2);
+    const penalized=change==='conflict'||change==='regression';
+    now+=1000;stamp=now-10;mark='81000';const third=await reader.read();
+    assert.equal(calls,penalized?2:3,change);
+    if(penalized){assert.deepEqual(third,second);now+=1000;}
+    const fresh=penalized?await reader.read():third;
+    assert.equal(fresh.spot.price,'$81,000.00');assert.equal(fresh.spot.lastSourceUpdateAt,new Date(stamp).toISOString());
+  }
+});
+
+test('fresh same-clock BTC contradictions quarantine both versions until a newer source update',async()=>{
+  for(const second of ['80000','90000.000000000000000001']){
+    let now=T,stamp=T,price='90000',calls=0;
+    const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{
+      calls++;return response(body({mark_price:price,updated_at:new Date(stamp).toISOString()}));
+    }});
+    const first=await reader.read();assert.equal(first.spot.price,'$90,000.00');
+    now+=1000;price=second;
+    const blocked={status:'unavailable',reason:'conflicting_quote',spot:null};
+    assert.deepEqual(await reader.read(),blocked);
+    now+=1000;price='90000.0';assert.deepEqual(await reader.read(),blocked);assert.equal(calls,2);
+    now+=1000;assert.deepEqual(await reader.read(),blocked);assert.equal(calls,3);
+    now+=4000;stamp=now-100;price='81000';
+    const recovered=await reader.read();
+    assert.equal(recovered.spot.price,'$81,000.00');assert.equal(recovered.spot.lastSourceUpdateAt,new Date(stamp).toISOString());
+    assert.equal(first.spot.price,'$90,000.00');assert.equal(first.spot.lastSourceUpdateAt,new Date(T).toISOString());
+  }
+});
+
 test('failed BTC requests back off and strip raw error text',async()=>{
   let now=T,calls=0;const reader=createPublicBtcReader({now:()=>now,fetchImpl:async()=>{calls++;throw Error('private failure text');}});
   const first=await reader.read();assert.equal(first.reason,'request_failed');

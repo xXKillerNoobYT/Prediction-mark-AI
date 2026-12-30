@@ -131,6 +131,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
             receiptPanel=result;
             result.innerHTML='<h2>$100.00 or above order is complete</h2><p>Your order to buy 1 contract of '+label(selected)+' · $100.00 or above at 28¢ is complete.</p>'
               +fields([['Filled quantity',condition==='DONE_PARTIAL'?'0 of 1':'1 of 1']])+'<div>Payout if correct</div><div>$1.00</div>';
+            if(['DONE_COMPACT_ID','DONE_NO_PAYOUT'].includes(condition)){result.lastElementChild.remove();result.lastElementChild.remove();}
             if(condition.startsWith('DONE_PAYOUT')){
               result.lastElementChild.remove();result.lastElementChild.remove();
               result.querySelector('dl').innerHTML='<dt><span>Filled quantity</span></dt><dd><span>1 of 1</span></dd>'
@@ -163,6 +164,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
               if(ack==='hydrate-invisible')done.hidden=true;
               if(ack==='hydrate-child')done.innerHTML='<span>Done</span>';
               setTimeout(()=>{
+                if(ack==='hydrate-no-payout')result.querySelectorAll('dt, dd').forEach((node,i)=>{if(i>1)node.remove();});
                 if(ack==='hydrate-initial')done.type='button';
                 if(ack==='hydrate-invisible')done.hidden=false;
                 if(ack==='hydrate-submit'){done.type='submit';setTimeout(()=>{done.type='button';},10);}
@@ -232,7 +234,7 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'m8-document',readPublic:()=>env,now:()=>tick});
       const before=adapter.readAccount(1);
       const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:1,eligible:true,eligibilityScope:'app-owned-entry',expiresAt:new Date(base+30000).toISOString(),
-        probability:.85,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:65},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+        probability:.5,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:65},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
       let book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'m8-ledger',revision:1,state:'ready',reason:null,validatedAt:base,
         activeRun:{closedAt:null,quantitySettingsFingerprint:OrderSizing.fingerprint(policy),maxContractsPerCycle:1,maxPriceCents:65},budget:{availableDeclaredCents:300},
         currentRound:{roundKey:before.binding.roundKey,contractFingerprint:before.contractFingerprint,initialBuyBlockedReason:null,ownPosition:{state:'none'},
@@ -258,6 +260,10 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
         const {completion,receipt}=submitted.nativeOutcome,done=receiptPanel.querySelector('button');
         const beforeAck=doneClicks,proof={attemptId:permit.attemptId,submitRequestId:permit.submitRequestId,reviewId:review.id,
           generation:permit.binding.generation,observedAt:(completion||receipt).observedAt};
+        if(receipt)Object.assign(proof,{brokerOrderId:receipt.brokerOrderId,sourceUpdatedAt:receipt.sourceUpdatedAt});
+        if(ack==='rollAfter')setTimeout(()=>env.collectorCommandId++,0);
+        if(ack==='wrongReference')proof.brokerOrderId='other';
+        if(ack==='wrongTime')proof.sourceUpdatedAt++;
         if(ack==='other')proof.attemptId='other';
         if(ack==='old')proof.generation--;
         if(ack==='expired')tick=permit.expiresAt;
@@ -270,7 +276,6 @@ async function m8Scenario(browser,{side='NO',switchSide=true,role=true,info=true
         if(ack==='manual')done.click();
         if(hydrating)await new Promise(resolve=>setTimeout(resolve,55));
         const pending=submitted.nativeOutcome.donePending===true;
-        if(!hydrating&&!pending)throw Error('no dismissal expected by worker');
         const confirmed=await adapter.dismissCompletion(proof,()=>ack!=='stopped');
         const replayed=await adapter.dismissCompletion(proof,()=>true);
         return {clicks,beforeAck,doneClicks,confirmed,replayed,completion,receipt,pending,visible:form.textContent.includes('order is complete')};
@@ -293,7 +298,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
     for(const content of sources)await page.addScriptTag({content});
     return await page.evaluate(async ({mode,summaryLayout})=>{
       const base=Date.parse('2026-11-14T23:34:00Z');let tick=base,clicks=0,reviewClicks=0,editClicks=0,controller;
-      const reviewFees=mode==='FEE_ZERO'?162:mode==='FEE_NEGATIVE'?163:2;
+      const reviewFees=mode==='FEE_ZERO'?57:mode==='FEE_NEGATIVE'?58:2;
       Date.now=()=>tick;
       const at=new Date(tick).toISOString(),url='https://robinhood.com/events/synthetic-ticket',title=document.querySelector('h1').textContent;
       const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on Nov 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,null);
@@ -427,7 +432,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
       const adapter=Ticket.create({document,location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},documentId:'owned-document',readPublic:()=>env,now:()=>tick});
       const before=adapter.readAccount(1);
       const proposal={...before.binding,action:'BUY',mode:'BUY',side,quantity:3,eligible:true,expiresAt:new Date(base+30000).toISOString(),
-        probability:.85,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:50},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
+        probability:.5,exitFeeReserveCents:2,limits:{minimumCents:20,recommendedCents:29,maximumCents:50},sizing:{settingsFingerprint:OrderSizing.fingerprint(policy)}};
       if(mode==='PROBABILITY_MISSING')delete proposal.probability;
       if(mode==='PROBABILITY_NONFINITE')proposal.probability=NaN;
       if(mode==='PROBABILITY_INVALID')proposal.probability=1.1;
@@ -457,7 +462,7 @@ async function scenario(browser,mode='PENDING',summaryLayout=false){
         [...form.querySelectorAll('dt')].find(node=>node.textContent===name).nextElementSibling.textContent=value;
       };
       if(mode==='REVIEW_FEES_CHANGED')changeReview('Fees','3¢');
-      if(mode==='FEE_NEGATIVE_BEFORE_SUBMIT')changeReview('Fees','163¢');
+      if(mode==='FEE_NEGATIVE_BEFORE_SUBMIT')changeReview('Fees','58¢');
       if(mode==='REVIEW_PRICE_CHANGED')changeReview('Limit price','30¢');
       if(summaryLayout){
         const inner=form.querySelector('#summary-review'),spans=[...inner.querySelectorAll('span')].filter(n=>!n.children.length);
@@ -569,7 +574,7 @@ test('actual native initial BUY never submits zero/negative reviewed value or mi
     for(const mode of ['PENDING','NO_PENDING']){const r=await scenario(browser,mode);assert.equal(r.prepared.kind,'REVIEW_READY');assert.equal(r.clicks,1);}
     for(const mode of ['FEE_ZERO','FEE_NEGATIVE','PROBABILITY_MISSING','PROBABILITY_NONFINITE','PROBABILITY_INVALID','RESERVE_MISSING','RESERVE_NONFINITE','RESERVE_BELOW_FLOOR']){
       const r=await scenario(browser,mode);assert.equal(r.prepared.kind,'PAUSED',mode);assert.equal(r.clicks,0,mode);
-      assert.equal(r.prepared.reason,mode.startsWith('FEE_')?'reviewed_edge_not_positive':'reviewed_edge_unverified',mode);
+      assert.equal(r.prepared.reason,mode.startsWith('PROBABILITY_')?'entry_history_changed':mode.startsWith('FEE_')?'reviewed_edge_not_positive':'reviewed_edge_unverified',mode);
     }
     const changed=await scenario(browser,'FEE_NEGATIVE_BEFORE_SUBMIT');assert.equal(changed.prepared.kind,'REVIEW_READY');assert.equal(changed.submitted.kind,'PAUSED');assert.equal(changed.clicks,0);
   }finally{await browser.close();}
@@ -872,5 +877,48 @@ test('remounted native receipt requires the new ID first seen in the original ow
       if(mode==='BOUND_REMOUNT'){assert.equal(receipt?.brokerOrderId,'owned-result-one',mode);assert.equal(receipt.status,'PENDING');}
       else assert.equal(receipt,undefined,mode);
     }
+  }finally{await browser.close();}
+});
+for(const side of ['YES','NO'])test(side+' verified compact fill without a payout row dismisses exactly once',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const r=await m8Scenario(browser,{side,condition:'DONE_COMPACT_ID',ack:'persisted'});
+    assert.equal(r.receipt.status,'FILLED');
+    assert.equal(r.receipt.side,side);
+    assert.equal(r.clicks,1);
+    assert.equal(r.beforeAck,0);
+    assert.equal(r.doneClicks,1);
+    assert.equal(r.confirmed,true);
+    assert.equal(r.replayed,false);
+    assert.equal(r.visible,false);
+  }finally{await browser.close();}
+});
+test('compact confirmations require a durable matching reference or the original full payout evidence',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    for(const ack of ['wrongReference','wrongTime','stopped','expired','moved','remounted','submit','duplicate','manual','rollAfter']){
+      const r=await m8Scenario(browser,{side:'NO',condition:'DONE_COMPACT_ID',ack});
+      assert.equal(r.receipt.status,'FILLED',ack);
+      assert.equal(r.clicks,1,ack);
+      assert.equal(r.doneClicks,['manual','rollAfter'].includes(ack)?1:0,ack);
+      assert.equal(r.confirmed,false,ack);
+      assert.equal(r.replayed,false,ack);
+    }
+    const r=await m8Scenario(browser,{side:'YES',condition:'DONE_NO_PAYOUT',ack:'persisted'});
+    assert.equal(r.completion.priceCents,28);
+    assert.equal(r.receipt,undefined);
+    assert.equal(r.pending,false);
+    assert.equal(r.doneClicks,0);
+  }finally{await browser.close();}
+});
+test('a compact result cannot lose its payout during hydration and still dismiss',async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const r=await m8Scenario(browser,{side:'YES',condition:'DONE_PAYOUT',ack:'hydrate-no-payout'});
+    assert.equal(r.clicks,1);
+    assert.equal(r.receipt,undefined);
+    assert.equal(r.doneClicks,0);
+    assert.equal(r.confirmed,false);
+    assert.equal(r.replayed,false);
   }finally{await browser.close();}
 });

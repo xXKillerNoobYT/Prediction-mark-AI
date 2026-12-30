@@ -5,14 +5,14 @@ const code=fs.readFileSync(require.resolve('../extension/background.js'),'utf8')
 const start=code.indexOf('async function readPredictHistory()'),end=code.indexOf('chrome.runtime.onMessage.addListener',start);
 const close=Date.parse('2026-12-16T15:00:00Z'),due=close+300000;
 function fixture(){
-  const memory={enabled:true,collectorCommandId:1},times=[],reloads=[],writes=[],calls=[],requests=new Map();
-  const tab={id:2,url:'https://robinhood.com/account/history?type=eventContracts',active:false,status:'complete'};
+  const memory={enabled:true,eventTabId:1,collectorCommandId:1,offeredHistory:1,dedicatedHistoryId:2},times=[],reloads=[],writes=[],calls=[],requests=new Map();
+  const tab={id:2,incognito:false,windowId:7,url:'https://robinhood.com/account/history?type=eventContracts',active:false,status:'complete'};
   const state={at:due-1,document:'old',safe:true,tab,memory,times,reloads,writes,calls};
   const store={get:async()=>structuredClone(memory),set:async item=>Object.assign(memory,structuredClone(item))};
   const book={ledgerId:'fixture',historyMarketEnds:[new Date(close).toISOString()],readTargets:[
     {state:'PENDING',brokerOrderId:'owned',lastReceipt:{feeCents:0}}],historyComparisons:[]};
   const chrome={storage:{local:store,session:store},alarms:{create:(key,{when})=>times.push(when)},
-    tabs:{query:async()=>[tab],get:async()=>({...tab}),reload:async id=>reloads.push(id),
+    tabs:{query:async()=>[tab],get:async id=>id===1?{id,windowId:7,incognito:false}:{...tab},reload:async id=>reloads.push(id),
       sendMessage:async(id,msg)=>{
         calls.push(msg);if(state.noReceiver)throw Error('Receiving end does not exist.');
         requests.get(msg.requestId).resolve({documentId:state.document,receivedAt:state.at,
@@ -27,18 +27,157 @@ function fixture(){
   });
   state.chrome=chrome;state.book=book;return state;
 }
-for(const active of [true,false])test('a dedicated history document replaces an unavailable refresh route once across wake, active '+active,async()=>{
-  const f=fixture();f.at=due;f.noReceiver=true;f.tab.active=active;
+for(const active of [true,false])test('an unavailable user History page defers automatic refresh across wake, active '+active,async()=>{
+  const f=fixture();f.at=due;f.noReceiver=true;f.tab.active=active;f.memory.dedicatedHistoryId=9;f.memory.offeredHistory=0;
   const offered=[];
   f.chrome.tabs.create=async options=>{offered.push({...options});return {id:4};};
-  await f.wake()(true);
-  assert.deepEqual(offered,[{url:f.tab.url,active:false}]);assert.deepEqual(f.writes,[]);
-  const dedicated={...f.tab,id:4,active:false};
-  f.chrome.tabs.query=async()=>[f.tab,dedicated];
-  f.chrome.tabs.get=async id=>{assert.equal(id,4);return dedicated;};
-  f.document='owned';f.noReceiver=false;await f.wake()(true);
-  assert.deepEqual(f.writes,['owned']);assert.deepEqual(f.reloads,[]);
-  assert.equal(f.memory.predictHistoryProgress.completed,due);assert.equal(offered.length,1);
+  assert.equal((await f.wake()(true)).status,'history_refresh_deferred');
+  assert.equal((await f.wake()(false)).status,'history_unverified');
+  f.noReceiver=false;f.tab.id=12;
+  assert.equal((await f.wake()(true)).status,'history_refresh_deferred');
+  assert.deepEqual(offered,[]);assert.deepEqual(f.writes,[]);assert.deepEqual(f.reloads,[]);
+  assert.equal(f.memory.predictHistoryProgress,undefined);assert.equal(f.memory.dedicatedHistoryId,9);
+  assert.equal((await f.wake()(false)).status,'history_checked');
+  assert.deepEqual(f.writes,['old']);assert.equal(f.memory.predictHistoryProgress,undefined);
+  assert.ok(f.calls.every(msg=>!msg.expandMatching&&!msg.checkRefresh&&!msg.expandHistorical));
+});
+test('automatic and manual checks stay passive after restart and on a user-reopened tab',async()=>{
+  const f=fixture(),created=[];
+  f.memory.offeredHistory=0;
+  f.chrome.tabs.create=async options=>created.push(options);
+  f.book.historyComparisons=[{attemptId:'local',side:'YES',limitCents:20,quantity:1,priceCents:20,
+    roundKey:'example|60,000.00',marketWindow:{start:new Date(close-900000).toISOString(),end:new Date(close).toISOString()}}];
+  for(const id of [2,6,9]){
+    f.tab.id=id;
+    const check=f.wake();
+    assert.equal((await check(true)).status,'history_checked');
+    assert.equal((await check(false)).status,'history_checked');
+    assert.equal(f.memory.dedicatedHistoryId,2);
+  }
+  assert.equal(f.writes.length,6);assert.deepEqual(created,[]);assert.deepEqual(f.reloads,[]);
+  assert.ok(f.calls.every(msg=>msg.confirmations.length===1&&!msg.expandMatching&&!msg.checkRefresh));
+});
+test('wrong window, private, filtered, pending and unavailable History tabs block reads and creation',async()=>{
+  for(const flags of [{windowId:9},{incognito:true},{id:-1},{discarded:true},{frozen:true},{status:'loading'},
+    {url:'https://robinhood.com/account/history?type=stocks'},{url:'https://robinhood.com/account/history/'},
+    {url:'https://robinhood.com/account/history?type=eventContracts&type=stocks'},
+    {url:'about:blank',pendingUrl:'https://robinhood.com/account/history'}]){
+    const f=fixture(),created=[];delete f.memory.offeredHistory;
+    Object.assign(f.tab,flags);
+    f.chrome.tabs.create=async options=>created.push(options);
+    assert.equal((await f.wake()(true)).status,'history_tab_required');
+    assert.equal((await f.wake()(false)).status,'history_tab_required');
+    assert.deepEqual(created,[]);assert.deepEqual(f.calls,[]);assert.deepEqual(f.reloads,[]);
+  }
+});
+test('creation checks for a new History match again, and coalesces creation across repeat starts and wake',async()=>{
+  const f=fixture(),created=[];delete f.memory.offeredHistory;delete f.memory.dedicatedHistoryId;
+  const check=f.wake();
+  f.chrome.tabs.create=async options=>{created.push({...options});return {...options,id:8,incognito:false};};
+  f.chrome.tabs.query=async query=>query.windowId?[]:[f.tab];
+  assert.equal((await check(true)).status,'history_tab_required');
+  assert.deepEqual(created,[]);
+  f.chrome.tabs.query=async()=>[{id:5,url:'https://robinhood.com.example/account/history?type=eventContracts'},
+    {id:7,url:'https://other@robinhood.com/account/history?type=eventContracts'}];
+  assert.equal((await check(false)).status,'history_tab_required');
+  const results=await Promise.all([check(true),check(true)]);
+  assert.deepEqual(results.map(r=>r.status),['history_opening','history_opening']);
+  assert.equal((await f.wake()(true)).status,'history_tab_required');
+  assert.deepEqual(created,[{url:f.tab.url,active:false,windowId:7}]);assert.equal(f.memory.dedicatedHistoryId,8);
+  assert.deepEqual(f.calls,[]);
+});
+for(const step of ['passive','manual','due','renew','create','reply','reload']){
+  test('moving the event tab out of the History window blocks '+step,async()=>{
+    const f=fixture(),{tabs,storage}=f.chrome,created=[];
+    const get=tabs.get,send=tabs.sendMessage,set=storage.session.set;
+    let moved=false;
+    if(['passive','manual','reply','create'].includes(step))delete f.memory.dedicatedHistoryId;
+    if(step==='create')delete f.memory.offeredHistory;
+    if(['due','reload'].includes(step))f.at=due;
+    if(step==='renew'){
+      f.memory.collectorCommandId=2;f.reply={readSafe:true};
+      f.memory.dedicatedHistoryDocument={id:2,windowId:7,documentId:'old'};
+    }
+    tabs.query=async query=>{
+      if(step==='create'){if(query.url)moved=true;return [];}
+      if(!['reply','reload'].includes(step))moved=true;
+      return [f.tab];
+    };
+    tabs.get=async id=>id===1&&moved?{id,windowId:12,incognito:false}:get(id);
+    tabs.sendMessage=async(...args)=>{if(step==='reply')moved=true;return send(...args);};
+    storage.session.set=async patch=>{if(step==='reload'&&patch.predictHistoryReload)moved=true;return set(patch);};
+    tabs.create=async options=>{created.push(options);return {...options,id:4,incognito:false};};
+    const result=await f.wake()(step!=='manual');
+    assert.equal(moved,true);
+    assert.deepEqual(created,[]);assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+    assert.equal(f.calls.length,['reply','reload'].includes(step)?1:0);
+    assert.equal(result.status,step==='create'?'history_tab_required':step==='reload'?'history_refresh_deferred':'history_unverified');
+    assert.equal(f.memory.predictHistoryProgress,undefined);
+    if(step==='renew')assert.equal(f.memory.offeredHistory,1);
+  });
+}
+test('a moved tab or revoked dedication stops dispatch and revocation during reload leaves refresh due',async()=>{
+  for(const change of ['moved','released','during reload']){
+    const f=recent(),{tabs,storage}=f.chrome;
+    const get=tabs.get,store=storage.session,set=store.set,read=store.get;
+    tabs.get=async id=>{
+      const tab=await get(id);
+      if(id===2&&change==='moved')tab.windowId=12;
+      return tab;
+    };
+    store.get=async keys=>{
+      const result=await read(keys);
+      if(change==='released'&&keys.includes('predictHistoryReload'))f.memory.dedicatedHistoryId=null;
+      return result;
+    };
+    store.set=async patch=>{
+      await set(patch);
+      if(change==='during reload'&&patch.predictHistoryReload)f.memory.dedicatedHistoryId=null;
+    };
+    const result=await f.wake()(true);
+    assert.equal(result.status,change==='during reload'?'history_refresh_deferred':'history_unverified');
+    assert.equal(f.calls.length,change==='during reload'?1:0);
+    assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);assert.equal(f.memory.predictHistoryProgress,undefined);
+  }
+});
+test('a new observer command reuses only the same attested untouched document after a worker restart',async()=>{
+  for(const change of ['none','other document','other id','active','touched','no receiver','no proof','stale','stop']){
+    const f=fixture(),created=[],tabs=f.chrome.tabs;
+    tabs.create=async options=>{created.push(options);return {...options,incognito:false,id:2};};
+    delete f.memory.dedicatedHistoryId;delete f.memory.offeredHistory;
+    tabs.query=async()=>[];
+    assert.equal((await f.wake()(true)).status,'history_opening');
+    tabs.query=async()=>[f.tab];
+    assert.equal((await f.wake()(true)).status,'history_checked');
+    f.calls.length=0;f.writes.length=0;
+    f.memory.collectorCommandId=2;f.at=due;
+    f.reply={readSafe:true};
+    if(change==='other document')f.document='user-reopened';
+    if(change==='other id')f.tab.id=5;
+    if(change==='active')f.tab.active=true;
+    if(change==='touched'){f.safe=false;f.reply={};}
+    if(change==='no receiver')f.noReceiver=true;
+    if(change==='no proof')delete f.memory.dedicatedHistoryDocument;
+    if(change==='stale')f.reply.observedAt=f.at-6000;
+    if(change==='stop'){
+      const send=tabs.sendMessage;
+      tabs.sendMessage=async(...args)=>{f.memory.enabled=false;return send(...args);};
+    }
+    const check=f.wake();
+    await Promise.all([check(true),check(true)]);
+    assert.equal(created.length,1,change);assert.deepEqual(f.writes,[],change);
+    assert.equal(f.memory.predictHistoryProgress,undefined,change);
+    if(change==='none'){
+      assert.equal(f.memory.offeredHistory,2);assert.deepEqual(f.reloads,[2]);
+      assert.deepEqual([...f.calls[0].orderIds],[]);assert.equal(f.calls[0].checkRefresh,true);
+      f.document='replacement';assert.equal((await f.wake()(true)).status,'history_checked');
+      assert.equal(f.memory.predictHistoryProgress.completed,due);
+      assert.deepEqual(f.writes,['replacement']);
+    }else{
+      assert.equal(f.memory.offeredHistory,1,change);assert.deepEqual(f.reloads,[],change);
+      assert.ok(f.calls.every(m=>!m.orderIds.length&&!m.expandMatching&&!m.expandHistorical),change);
+    }
+  }
 });
 test('post-close alarm survives wake, never reconciles the pre-refresh document, and coalesces duplicate ticks',async()=>{
   const f=fixture(),check=f.wake();
@@ -137,14 +276,17 @@ test('a busy submission retries after quiet without touching a visible or duplic
   f.tab.active=true;f.busy=true;
   const created=[];
   f.chrome.tabs.query=async()=>[f.tab,{...f.tab,id:3,active:false}];
-  f.chrome.tabs.create=async options=>{created.push({...options});return {id:4};};
+  f.chrome.tabs.create=async options=>{created.push({...options});return {...options,incognito:false,id:4};};
   const check=f.wake();
   assert.equal((await check(true)).status,'submission_pending');
   f.busy=false;await f.timers.at(-1).fn();
-  assert.deepEqual(created,[{url:f.tab.url,active:false}]);
+  assert.deepEqual(created,[]);assert.equal(f.memory.predictHistoryStatus.reason,'history_tab_required');
   assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
+  f.chrome.tabs.query=async()=>[];
+  assert.equal((await check(true)).status,'history_opening');
+  assert.deepEqual(created,[{url:f.tab.url,active:false,windowId:7}]);
   const dedicated={...f.tab,id:4,active:false,status:'loading'};
-  f.chrome.tabs.query=async()=>[f.tab,dedicated];f.chrome.tabs.get=async()=>dedicated;
+  f.chrome.tabs.query=async()=>[dedicated];f.chrome.tabs.get=async id=>id===1?{id,windowId:7,incognito:false}:dedicated;
   await check(true);assert.equal(f.calls.length,0);
   dedicated.status='complete';f.document='created';await check(true);
   assert.deepEqual(f.writes,['created']);assert.deepEqual(f.reloads,[]);
@@ -158,15 +300,16 @@ for(const flags of [{active:true},{discarded:true},{frozen:true},{pendingUrl:'ht
   });
 }
 
-test('a user-touched hidden History gets a separate background read without refreshing that page',async()=>{
+test('a user-touched hidden History leaves refresh due without opening a separate tab',async()=>{
   const f=recent(),opened=[];
   f.safe=false;delete f.memory.offeredHistory;delete f.memory.dedicatedHistoryId;
   f.chrome.tabs.create=async options=>{opened.push({...options});return {id:9};};
   await f.wake()(true);
-  assert.deepEqual(opened,[{url:f.tab.url,active:false}]);
+  assert.deepEqual(opened,[]);
   assert.deepEqual(f.reloads,[]);assert.deepEqual(f.writes,[]);
   assert.equal(f.memory.predictHistoryStatus.readAt,null);
-  assert.equal(f.memory.predictHistoryStatus.reason,'history_opening');
+  assert.equal(f.memory.predictHistoryStatus.reason,'history_refresh_deferred');
+  assert.equal(f.memory.predictHistoryProgress,undefined);
 });
 test('Stop during replacement prevents receipt writes and cancels the retry',async()=>{
   const f=recent(),check=f.wake();

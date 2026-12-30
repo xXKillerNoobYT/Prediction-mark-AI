@@ -1102,3 +1102,121 @@ test('current-quarter relabeling blocks both the card projection and reservation
     assert.equal(f.data().ledger.attempts.length,1);assert.equal(book.budget.reservedCents+book.budget.debitedCents,42);
   }
 });
+
+test('LOSS a reviewed Auto reservation enforces the exact limit and fresh claim',async()=>{
+  for(const limit of [41,42]){
+    const f=fixture();await f.init({mode:'auto'});
+    const {review,context}=f.offer();context.maxLossCents=limit;
+    const original=f.data();
+    assert.equal((await f.store.readAutoLoss('run1')).exposureCents,0);
+    if(limit===41){
+      await assert.rejects(f.store.reserveForCommit(review,context),/loss_limit_reached/);
+      assert.deepEqual(f.data(),original);
+      continue;
+    }
+    const permit=await f.store.reserveForCommit(review,context);
+    assert.equal((await f.store.readAutoLoss('run1')).exposureCents,42);
+    assert.equal(await f.store.confirmAutoLossPermit(permit),true);
+    assert.equal(f.store.claimPermit(permit),permit);
+    assert.equal(f.store.claimPermit(permit),null);
+    f.advance(1);
+    await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PENDING',0,1));
+    assert.equal((await f.store.readAutoLoss('run1')).exposureCents,42);
+  }
+});
+test('LOSS unknown or unpriced fills keep liability, and closed runs supply no loss evidence',async()=>{
+  for(const status of ['unknown','FILLED','PENDING']){
+    const f=fixture();await f.init({mode:'auto',contracts:2});
+    const {review,context}=f.offer('1','round1','YES',2);context.maxLossCents=90;
+    const permit=await f.store.reserveForCommit(review,context);
+    assert.equal(await f.store.confirmAutoLossPermit(permit),true);assert.ok(f.store.claimPermit(permit));
+    f.advance(1);
+    const outcome=status==='unknown'?{kind:'unknown'}:f.packet(permit,status,status==='FILLED'?2:0,status==='PENDING'?2:0);
+    await f.store.recordNativeOutcome(permit.attemptId,outcome);
+    assert.equal((await f.store.readAutoLoss('run1')).exposureCents,82);
+    await f.store.stopRun({runId:'run1'});
+    assert.equal(await f.store.readAutoLoss('run1'),null);
+  }
+});
+
+test('LOSS credits only same-run matching settled payout and debit evidence',async()=>{
+  const Market=require('../extension/market.js'),Public=require('../extension/public-records.js');
+  const f=fixture({at:Date.parse('2026-11-14T23:34:00Z')});await f.init({mode:'auto'});
+  const {window,terms}=(()=>{
+    const title='BTC 15 min · 6:30 PM–6:45 PM EST';
+    const window={start:'2026-11-14T23:30:00.000Z',end:'2026-11-14T23:45:00.000Z'};
+    const terms=Market.parseAbout("Will the price of Bitcoin be at or above the $100.00 target price? If the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:45 PM EST on November 14, 2026 is at least the simple average of the sixty seconds of CF Benchmarks' BRTI before 6:30 PM EST on November 14, 2026, then the market resolves to Yes.",title,window);
+    return {window,terms};
+  })();
+  assert.ok(terms);
+  const sourceUrl=f.offer().context.binding.sourceUrl,roundKey=Market.roundKey(window,terms.threshold,sourceUrl);
+  const {review,context}=f.offer('1',roundKey,'YES');
+  const fingerprint=Public.contractFingerprint({roundKey,sourceUrl,terms,threshold:terms.threshold});
+  for(const binding of [review.binding,context.binding])binding.contractFingerprint=fingerprint;
+  const permit=await f.store.reserveForCommit(review,context);assert.ok(f.store.claimPermit(permit));
+  f.advance(1);await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED'));
+  f.advance(Date.parse(window.end)-f.now()+1000);
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'SETTLED',1,0,2,{kind:'own_order_read'}));
+  const ledger=f.data().ledger,attempt=ledger.attempts[0];
+  assert.equal(attempt.state,'SETTLED');
+  const cost={attemptId:attempt.attemptId,brokerOrderId:attempt.brokerOrderId,priceCents:37,debitCents:39,netPayoutCents:98,
+    sourceUpdatedAt:attempt.sourceUpdatedAt};
+  const row={roundKey,sourceUrl,window,threshold:terms.threshold,condition:terms.condition,winner:'YES',observedAt:iso(f.now())};
+  const rows=[row];const costs={ledgerId:ledger.ledgerId,profileScope:ledger.accountScope,rows:[cost]};
+  const store=OwnExecution.create({...f.options,storage:{...f.storage,costs:()=>costs},settlements:()=>rows});
+  const exposure=async()=> (await store.readAutoLoss('run1')).exposureCents;
+  assert.equal(await exposure(),-59);
+  cost.netPayoutCents=0;row.winner='NO';
+  assert.equal(await exposure(),39);
+  row.winner='YES';
+  assert.equal(await exposure(),42);
+  cost.netPayoutCents=98;rows.push({...row,winner:'NO'});
+  assert.equal(await exposure(),42);
+  await store.stopRun({runId:'run1'});
+  await store.beginRun({runId:'run2',mode:'auto',maxSpendCents:200,maxContractsPerCycle:1,maxPriceCents:99,quantitySettingsFingerprint:'size1'});
+  assert.equal((await store.readAutoLoss('run2')).exposureCents,0);
+});
+
+test('LOSS a guarded permit cannot dispatch after Stop or a changed journal revision',async()=>{
+  for(const scenario of ['unconfirmed','Stop','revision']){
+    const f=fixture();await f.init({mode:'auto'});
+    const {review,context}=f.offer();context.maxLossCents=42;
+    const permit=await f.store.reserveForCommit(review,context);
+    if(scenario==='Stop')await f.store.stopRun({runId:'run1'});
+    if(scenario==='revision'){
+      const next=f.data();next.ledger.revision++;f.setData(next);
+    }
+    if(scenario!=='unconfirmed')assert.equal(await f.store.confirmAutoLossPermit(permit),false);
+    assert.equal(f.store.claimPermit(permit),null);
+    assert.equal(f.data().ledger.attempts[0].state,'DISPATCHED');
+  }
+});
+
+test('LOSS only an exact unclaimed Auto loss permit can release an unsent debit',async()=>{
+  for(const scenario of ['release','stop before claim','claimed','uncertain','forged permit']){
+    const f=fixture();await f.init({mode:'auto'});
+    const {review,context}=f.offer();context.maxLossCents=42;
+    const permit=await f.store.reserveForCommit(review,context);
+    if(['claimed','uncertain'].includes(scenario)){
+      assert.equal(await f.store.confirmAutoLossPermit(permit),true);
+      assert.ok(f.store.claimPermit(permit));
+    }
+    if(scenario==='uncertain'){
+      f.advance(1);
+      await f.store.recordNativeOutcome(permit.attemptId,{kind:'unknown'});
+    }
+    if(scenario==='stop before claim')await f.store.stopRun({runId:'run1'});
+    const before=f.data();
+    const released=await f.store.releaseUnclaimedAutoLossPermit(scenario==='forged permit'?{...permit}:permit);
+    assert.equal(released,['release','stop before claim'].includes(scenario));
+    if(released){
+      assert.equal(f.data().ledger.attempts[0].state,'NO_CLICK');
+      assert.equal((await f.store.readBook()).budget.reservedCents,0);
+      assert.equal(f.store.claimPermit(permit),null);
+      assert.equal(await f.store.releaseUnclaimedAutoLossPermit(permit),false);
+    }else{
+      assert.deepEqual(f.data(),before);
+      assert.equal((await f.store.readBook()).budget.reservedCents,42);
+    }
+  }
+});

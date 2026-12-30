@@ -1,5 +1,6 @@
 'use strict';
 const fs=require('node:fs');
+const http=require('node:http');
 const path=require('node:path');
 const crypto=require('node:crypto');
 const childProcess=require('node:child_process');
@@ -220,4 +221,165 @@ function createRepairDispatcher({supervisor,repoRoot,release='0.0.6',controlStor
   function close(){closed=true;if(running)running.requestStop('blocked','dispatcher_stopped');}
   return {drain,status:()=>({...lastStatus}),close};
 }
-module.exports={createRepairDispatcher,createRepairControl,validControl,admission,repairPrompt};
+
+const watchCodes=['manual_start_mismatch','stale_data','incomplete_data','recovery_fault','transport_fault','log_unavailable'];
+const watchLimit=32;
+function validLogWatchEvent(event){
+  return !!exact(event,'version,id,at,code,state')&&event.version===1
+    &&typeof event.id==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(event.id)
+    &&validTime(event.at)&&event.at.length===24&&watchCodes.includes(event.code)&&['opened','recovered'].includes(event.state);
+}
+function validLogWatchState(value){
+  return !!exact(value,'version,active,recent')&&value.version===1
+    &&Array.isArray(value.active)&&value.active.length<=watchCodes.length&&value.active.every(code=>watchCodes.includes(code))
+    &&new Set(value.active).size===value.active.length&&Array.isArray(value.recent)&&value.recent.length<=watchLimit
+    &&value.recent.every(row=>exact(row,'event,delivery,attempts,nextAt')&&validLogWatchEvent(row.event)
+      &&['pending','sent','disabled','failed'].includes(row.delivery)
+      &&Number.isInteger(row.attempts)&&row.attempts>=0&&row.attempts<=3
+      &&Number.isSafeInteger(row.nextAt)&&(row.attempts===0?row.nextAt===0:row.nextAt>0)
+      &&(row.delivery!=='sent'||row.attempts>0)&&(row.delivery!=='failed'||row.attempts===3))
+    &&new Set(value.recent.map(row=>row.event.id)).size===value.recent.length;
+}
+
+// Missing evidence leaves an open incident unchanged. Stop and a lost heartbeat never prove recovery.
+function watchEvidence({stopped,phase,logStatus,connection,snapshot,safety},time){
+  const evidence={};
+  if(['restore_unavailable','unavailable'].includes(logStatus))evidence.log_unavailable=true;
+  else if(logStatus==='recording')evidence.log_unavailable=false;
+  if(stopped||safety.state==='stopped')return evidence;
+  const receipt=connection.lastReceipt,age=time-Date.parse(receipt?.at);
+  if(!connection.connected||!receipt||!(age>=0&&age<5000)){
+    if(connection.disconnectSequence>0||receipt||phase==='observing')evidence.transport_fault=true;
+    return evidence;
+  }
+  if(receipt.status==='inactive')return evidence;
+  evidence.transport_fault=false;
+  const d=receipt.diagnostics,w=d?.workflow;
+  // Countdown expiry invalidates workflow evidence even while the worker sends fresh captures.
+  const workflowFresh=connection.lastReceiptStale===false&&connection.receiptCountdownExpired!==true;
+  if(!workflowFresh&&!(connection.receiptCountdownExpired===true&&Date.parse(w?.deadline)<=time))return evidence;
+  const paired=snapshot.liveUsable===true&&d?.pairStatus==='paired';
+  if(workflowFresh&&paired&&w?.mode==='manual'&&w.stopPending===false&&w.recoveryPending===false){
+    if(w.state==='stopped'&&w.reason==='execution_uncertain'&&w.remainingCycles>0&&w.deadline===null
+      &&w.entry?.phase==='held'&&w.entry.reason==='own_submission_unresolved'&&d.automaticState==='disarmed'
+      &&safety.ratingsOnlyReady===true)evidence.manual_start_mismatch=true;
+    if(w.state==='running'&&Date.parse(w.deadline)>time)evidence.manual_start_mismatch=false;
+  }
+  if(['recovery_failed','clock_uncertain'].includes(phase)||receipt.status==='recovery_failed')evidence.recovery_fault=true;
+  else if(paired&&['observing','burst'].includes(phase))evidence.recovery_fault=false;
+  if(safety.boundaryGrace||safety.acquisitionGrace||phase==='boundary_wait')return evidence;
+  if(paired){
+    evidence.stale_data=false;
+    evidence.incomplete_data=false;
+  }else if([snapshot.status,snapshot.spotStatus,d?.pairStatus,d?.eventSource,d?.spotSource,receipt.status].includes('stale')){
+    evidence.stale_data=true;
+  }else if(snapshot.liveUsable===false||['incomplete','skewed','unavailable'].includes(d?.pairStatus)){
+    evidence.incomplete_data=true;
+  }
+  return evidence;
+}
+
+function watchFile(file,limit){
+  const stat=fs.lstatSync(file);
+  if(!stat.isFile()||stat.size>limit)throw Error('invalid_watch_file');
+  return fs.readFileSync(file,'utf8');
+}
+function webhookEnabled(folder){
+  try{return watchFile(path.join(folder,'observer-alerts.enabled'),16)==='pmai-loopback-v1';}
+  catch{return false;}
+}
+
+function postLogWatchEvent(event,signal){
+  return new Promise(resolve=>{
+    const body=JSON.stringify(event);
+    const request=http.request({host:'127.0.0.1',port:18765,path:'/pmai/v1/incident',method:'POST',agent:false,
+      signal:AbortSignal.any([signal,AbortSignal.timeout(1500)]),maxHeaderSize:4096,
+      headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(body)}},response=>{
+      resolve(response.statusCode===204);
+      response.destroy();
+    });
+    request.on('error',()=>resolve(false));
+    request.on('close',()=>resolve(false));
+    request.end(body);
+  });
+}
+
+function createLogWatch({folder,now=Date.now}={}){
+  const file=folder&&path.join(folder,'observer-alerts.json');
+  let state={version:1,active:[],recent:[]},persistence=file?'durable':'memory',enabled=false,busy=false;
+  const candidates=new Map(),controller=new AbortController();
+  if(file){
+    try{
+      const restored=JSON.parse(watchFile(file,16384));
+      if(!validLogWatchState(restored))throw Error('invalid_watch_state');
+      state=restored;
+    }catch(error){if(error.code!=='ENOENT')persistence='unavailable';}
+  }
+  function save(){
+    if(persistence!=='durable')return false;
+    const tmp=file+'.'+crypto.randomUUID()+'.tmp';
+    try{
+      fs.writeFileSync(tmp,JSON.stringify(state),{flag:'wx',mode:0o600,flush:true});
+      fs.renameSync(tmp,file);
+      return true;
+    }catch{
+      persistence='unavailable';enabled=false;
+      try{fs.unlinkSync(tmp);}catch{}
+      return false;
+    }
+  }
+  function observe(input,time){
+    const evidence=watchEvidence(input,time);
+    let changed=false;
+    for(const code of watchCodes){
+      const fault=evidence[code];
+      if(fault===undefined||fault===state.active.includes(code)){candidates.delete(code);continue;}
+      const since=candidates.get(code);
+      if(since===undefined||time<since){candidates.set(code,time);continue;}
+      if(time-since<3000)continue;
+      candidates.delete(code);
+      if(fault)state.active.push(code);
+      else state.active=state.active.filter(value=>value!==code);
+      const event={version:1,id:crypto.randomUUID(),at:new Date(time).toISOString(),code,state:fault?'opened':'recovered'};
+      state.recent.push({event,delivery:enabled?'pending':'disabled',attempts:0,nextAt:0});
+      if(state.recent.length>watchLimit)state.recent.shift();
+      changed=true;
+    }
+    return changed;
+  }
+  async function tick(input){
+    if(busy||controller.signal.aborted)return;
+    busy=true;
+    try{
+      const time=now();
+      enabled=persistence==='durable'&&webhookEnabled(folder);
+      let changed=observe(input,time);
+      for(const row of state.recent){
+        if(row.delivery==='pending'&&(!enabled||row.attempts===3)){
+          row.delivery=enabled?'failed':'disabled';
+          changed=true;
+        }
+      }
+      const row=state.recent.find(item=>item.delivery==='pending');
+      if(!row||row.nextAt>time){if(changed)save();return;}
+      // Reserve each attempt before sending, including the last one, so restart cannot reset the budget.
+      row.attempts++;
+      row.nextAt=time+(row.attempts===1?10000:60000);
+      if(!save())return;
+      const accepted=await postLogWatchEvent(row.event,controller.signal).catch(()=>false);
+      if(controller.signal.aborted)return;
+      if(accepted||row.attempts===3){
+        row.delivery=accepted?'sent':'failed';
+        save();
+      }
+    }finally{busy=false;}
+  }
+  function status(){
+    return {version:1,webhookEnabled:enabled,persistence,active:[...state.active],
+      pending:state.recent.filter(row=>row.delivery==='pending').length,
+      recent:state.recent.map(({event,delivery,attempts})=>({code:event.code,state:event.state,at:event.at,delivery,attempts}))};
+  }
+  return {tick,status,close:()=>controller.abort()};
+}
+module.exports={createRepairDispatcher,createRepairControl,validControl,admission,repairPrompt,
+  createLogWatch,validLogWatchEvent,validLogWatchState};

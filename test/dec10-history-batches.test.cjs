@@ -6,13 +6,14 @@ const start=worker.indexOf('async function readPredictHistory()'),end=worker.ind
 assert.ok(start>=0&&end>start);
 function fixture(change){
   const registry=new Map(),calls=[],writes=[],navigation=new Map(),historyUrl='https://robinhood.com/account/history?type=eventContracts';
-  const tab={id:3,url:historyUrl},targets=Array.from({length:513},(_,i)=>({brokerOrderId:'test-'+i,state:'PENDING',lastReceipt:{feeCents:0}}));
+  const tab={id:3,windowId:7,incognito:false,status:'complete',url:historyUrl},targets=Array.from({length:513},(_,i)=>({brokerOrderId:'test-'+i,state:'PENDING',lastReceipt:{feeCents:0}}));
   targets.splice(1,0,{brokerOrderId:'settled',state:'SETTLED',lastReceipt:{feeCents:0}});
   let serial=0,busy=false;
   const api=vm.runInNewContext(worker.slice(start,end)+'\nreadPredictHistory',{
     crypto:{randomUUID:()=>'batch-'+(++serial)},autoSession:{status:()=>({state:busy?'submitting':'off'})},
     privateRequests:new Set(),PredictHistory,tabNavigationVersions:navigation,predictHistoryRequests:registry,
-    messageDeadline:promise=>promise,chrome:{tabs:{query:async()=>[tab],get:async()=>tab,
+    messageDeadline:promise=>promise,chrome:{storage:{local:{get:async()=>({eventTabId:1})}},
+      tabs:{query:async()=>[tab],get:async id=>id===1?{id,windowId:7,incognito:false}:tab,
       async sendMessage(id,msg,options){
         assert.equal(id,tab.id);assert.equal(msg.type,'predictHistoryRead');assert.equal(options.frameId,0);
         assert.ok(msg.orderIds.length<=256);calls.push([...msg.orderIds]);

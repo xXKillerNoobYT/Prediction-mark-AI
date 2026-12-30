@@ -70,14 +70,16 @@
         &&Number.isFinite(privateContext.ticket.feesCents)&&privateContext.ticket.feesCents>=0?privateContext.ticket.feesCents:null;
       const entryFees=held&&Number.isFinite(position.entryFeesCents)?position.entryFeesCents*quantity/position.quantity:null;
       const reviewedTradingNetCents=fee!==null&&limits&&(action==='CLOSE'||Number.isFinite(value.exitFeeReserveCents))?A.marginalValue({action,quantity,priceCents:limits.recommendedCents,
-        probability:value.probability,feesCents:fee+(action==='CLOSE'?0:value.exitFeeReserveCents*quantity)}):null;
+        probability:value.probability,probabilityRatio:value.probabilityRatio,feesCents:fee,
+        reserveCents:action==='CLOSE'?0:value.exitFeeReserveCents}):null;
       const availableDeclaredCents=appEntry&&Number.isSafeInteger(app?.book.budget?.availableDeclaredCents)?app.book.budget.availableDeclaredCents:null;
       if(appEntry&&(availableDeclaredCents===null||entryDebit(quantity,limits?.recommendedCents,fee)>availableDeclaredCents))reasons.push('declared_cap_exceeded');
       if(action==='BUY'&&fee!==null&&(reviewedTradingNetCents===null||reviewedTradingNetCents<=0))reasons.push('reviewed_edge_not_positive');
       const validUntil=Math.min(value.initialBuyQuoteProof?.validUntil??Infinity,Date.parse(value.expiresAt),Date.parse(value.currentQuoteObservedAt)+5000,Date.parse(privateContext?.observedAt)+5000,
         appEntry?(app?.book.validatedAt??-Infinity)+5000:Infinity,Date.parse(observation?.window?.end));
       sides[side].push(Object.freeze({...value,tabId,collectorCommandId,availableDeclaredCents,validFrom:now,validUntil:Number.isFinite(validUntil)?validUntil:null,eligibilityScope:appEntry?'app-owned-entry':'verified-private-context',reasons,eligible:reasons.length===0,
-        syncEligible:!value.initialBuyQuoteProof&&reasons.length===0&&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
+        syncEligible:!value.initialBuyQuoteProof&&reasons.length===0&&(action!=='BUY'||args.entryMode!=='manual'||value.strength>=args.threshold)
+          &&privateContext?.ticket?.verified===true&&privateContext.binding?.side===side
           &&privateContext.binding?.mode===(action==='CLOSE'?'CLOSE':'BUY'),feeCents:fee,reviewedTradingNetCents,
         netProfitCents:value.estimatedProceedsCents!==null&&value.entryCostCents!==null&&entryFees!==null&&fee!==null
           ?value.estimatedProceedsCents-value.entryCostCents-entryFees-fee:null}));
@@ -111,21 +113,44 @@
       limitCents:p?.limits?.recommendedCents??null,quantity:p?.quantity??null,expiresAt:p?.expiresAt??null,
       availableDeclaredCents:p?.availableDeclaredCents??null,requiredCents,shortfallCents,baseEligible,eligible:!reasons.length,blocker:reasons[0]??null,reasons};
   }
+  function manualEntryDecision(proposal,now=Date.now()){
+    return entryDecision(proposal,1,now);
+  }
+  function advisoryPrices(value){
+    const {minimumCents,recommendedCents,maximumCents}=value.limits;
+    const midpoint=Math.floor((value.bidCents+value.askCents)/2);
+    const passive=Math.max(minimumCents,Math.min(midpoint,maximumCents-1));
+    return {minimumCents,recommendedCents:recommendedCents??passive,maximumCents};
+  }
   function ratings(args,now=Date.now()){
     const model=A.buildScenarios({...args,position:{state:'unknown'}},now);
     const quotes=P.quoteStatuses(args.observation,now,5000),sides={};
+    // A matched, fresh public book can value a hypothetical entry even when
+    // the exchange labels its quotes inactive. Never supply order limits here.
+    const pairs=args.observation?.pairs;
+    const inactiveBook=Array.isArray(pairs)&&pairs.length===2&&['YES','NO'].every(side=>{
+      const pair=pairs.find(p=>p.side===side);
+      return pair?.quoteEvidence?.kind==='companion-public-book'&&pair.quoteEvidence.quoteState==='inactive'
+        &&Number.isFinite(pair.bid)&&Number.isFinite(pair.ask)
+        &&quotes[side]?.bidStatus==='fresh'&&quotes[side]?.askStatus==='fresh';
+    });
     for(const side of ['YES','NO']){
       const value=model.sides[side].find(option=>option.action==='BUY');
-      const ready=value?.publicInputsReady===true&&value.quoteStateVerified&&value.quoteKind==='observed'
+      const ready=value?.publicInputsReady===true&&(value.quoteStateVerified||inactiveBook)&&value.quoteKind==='observed'
         &&quotes[side]?.askStatus==='fresh'&&!args.forecast?.researchOnly;
+      const advisoryPriceReason=!ready||quotes[side].bidStatus!=='fresh'||!Number.isFinite(value.bidCents)?'fresh_inputs'
+        :!Number.isFinite(value.exitFeeReserveCents)?'fees':value.reasons.includes('entry_history_unverified')?'history'
+        :!value.limits?'no_positive_limit':null;
       sides[side]=[{side,action:'BUY',threshold:args.threshold,eligible:false,syncEligible:false,
         reasons:['own_submission_unresolved'],ratingLabel:'Advisory entry EV',publicInputsReady:ready,
-        strength:ready?value.strength:null,limits:ready?value.limits:null,quantity:value?.quantity,
+        strength:ready?value.strength:null,probability:ready?value.probability:null,limits:ready&&!inactiveBook?value.limits:null,quantity:value?.quantity,
+        advisoryPriceReason,advisoryPrices:advisoryPriceReason?null:advisoryPrices(value),
+        ...(inactiveBook?{quoteStateVerified:false,inactiveAdvisory:true}:{}),
         valuationLimitCents:ready?value.valuationLimitCents:null,askCents:ready?value.askCents:null,quoteKind:value?.quoteKind,quoteObservedAt:ready?value.currentQuoteObservedAt:null,
         expiresAt:value?.expiresAt,entryTradingNetCents:ready?value.entryTradingNetCents:null,exitFeeReserveCents:value?.exitFeeReserveCents}];
     }
     return {current:model.current,sides,position:{state:'unknown'},orders:{state:'unknown'},purpose:'ratings_only'};
   }
-  const api={build,ratings,appContext,entryDecision,rating:A.rating,POLICY:A.POLICY};
+  const api={build,ratings,appContext,entryDecision,manualEntryDecision,rating:A.rating,POLICY:A.POLICY};
   if(typeof module!=='undefined')module.exports=api;root.Proposals=api;
 })(globalThis);

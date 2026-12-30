@@ -94,7 +94,7 @@ test('native controller distinguishes a retained earlier app attempt from a curr
     const r=rig(),{controller,account,proposal,review}=r;
     account.orderSizing={mode:'manual',manualContracts:1,autoBudgetCents:null,autoMaxContracts:null,revision:1};
     const settings=fingerprint(account.orderSizing);
-    Object.assign(proposal,{eligibilityScope:'app-owned-entry',probability:.9,exitFeeReserveCents:2,sizing:{settingsFingerprint:settings}});
+    Object.assign(proposal,{eligibilityScope:'app-owned-entry',probability:.5,exitFeeReserveCents:2,sizing:{settingsFingerprint:settings}});
     const book={schema:'app-owned-entry/v1',scope:'app-owned-entry',authority:'projection-only',ledgerId:'ledger',revision:1,state:'ready',reason:null,
       validatedAt:T,activeRun:{closedAt:null,quantitySettingsFingerprint:settings,maxContractsPerCycle:1,maxPriceCents:60},budget:{availableDeclaredCents:200},
       currentRound:{roundKey:'round',contractFingerprint:'contract',ownOrders:{...account.orders},ownPosition:{state:'none'}},priorOwnedRounds:[]};
@@ -214,4 +214,25 @@ test('native close remains independent of unresolved opposite order evidence',as
   const r=rig('CLOSE');r.account.orders.filledEntryQuantity=1;r.account.orders.items=[
     {id:'other-fill',action:'BUY',side:'NO',roundKey:'round',quantity:1,filledQuantity:1,status:'FILLED'}];
   assert.equal((await r.controller.prepare(r.proposal,1)).kind,'REVIEW_READY');assert.equal(r.clicks(),0);
+});
+
+for(const side of ['YES','NO'])test('REVIEW SAFETY direct initial BUY waits for a verified Review control / '+side,async()=>{
+  const r=rig();
+  r.proposal.side=side;
+  r.review.side=side;
+  r.account.quotes[side]={status:'fresh',bid:40,ask:42};
+  r.account.ticket={verified:true,stage:'ENTRY',reviewOnlyUnverified:true};
+
+  const blocked=await r.controller.prepare(r.proposal,1);
+  assert.equal(blocked.kind,'PAUSED');
+  assert.equal(blocked.reason,'review_control_unavailable');
+  assert.equal(r.prepares(),0);
+  assert.equal(r.clicks(),0);
+
+  delete r.account.ticket.reviewOnlyUnverified;
+  const ready=await r.controller.prepare(r.proposal,1);
+  assert.equal(ready.kind,'REVIEW_READY');
+  assert.equal(ready.review.side,side);
+  assert.equal(r.prepares(),1);
+  assert.equal(r.clicks(),0);
 });

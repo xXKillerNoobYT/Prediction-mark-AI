@@ -95,8 +95,8 @@ test('known pending, partial and late final receipts retain their own market thr
   let book=await f.read();
   assert.equal(book.currentRound.ownPosition.state,'none');
   assert.equal(book.currentRound.ownOrders.pendingEntryQuantity,3);
-  assert.equal(book.evHistory.pending,1);
-  assert.equal(book.evHistory.losses,0);
+  assert.equal(book.appHistory.pending,1);
+  assert.equal(book.appHistory.losses,0);
   assert.equal(book.historyPendingAt,base);
   f.at(100);
   for(const rows of [[],[row,row],[{...row,side:'NO'}],[{...row,sourceUpdatedAt:base+10}],[{...row,limitCents:30}]])
@@ -111,7 +111,7 @@ test('known pending, partial and late final receipts retain their own market thr
   assert.equal(book.currentRound.ownOrders.pendingEntryQuantity,2);
   assert.equal(book.historyPendingAt,base);
   assert.equal(book.budget.reservedCents,60);
-  assert.equal(book.evHistory.settled,0);
+  assert.equal(book.appHistory.settled,0);
   f.at(910000);
   const final={...row,status:'FILLED',filledQuantity:3,remainingQuantity:0,feeCents:3,sourceUpdatedAt:base+200};
   assert.equal(await f.reconcile([final]),1);
@@ -122,7 +122,7 @@ test('known pending, partial and late final receipts retain their own market thr
   assert.equal(book.historyPendingAt,base);
   assert.equal(book.currentRound.ownPosition.quantity,3);
   assert.equal(book.currentRound.ownOrders.pendingEntryQuantity,0);
-  assert.equal(book.evHistory.pending,1);
+  assert.equal(book.appHistory.pending,1);
   const next=await f.read(true,{...binding,roundKey:'next'});
   assert.equal(next.currentRound.ownPosition.state,'none');
   assert.equal(next.priorOwnedRounds[0].filledQuantity,3);
@@ -136,7 +136,7 @@ for(const status of ['CANCELED','EXPIRED'])test('confirmed zero-fill '+status+' 
   const book=await f.read();
   assert.equal(book.historyPendingAt,null);
   assert.equal(book.currentRound.ownPosition.state,'none');
-  assert.deepEqual(book.evHistory,{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null});
+  assert.deepEqual(book.appHistory,{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null});
 });
 
 test('pending prior market reserves costs without a current position or new-market order',async()=>{
@@ -146,8 +146,8 @@ test('pending prior market reserves costs without a current position or new-mark
   assert.equal(next.currentRound.ownOrders.pendingEntryQuantity,0);
   assert.equal(next.priorOwnedRounds[0].remainingQuantity,3);
   assert.equal(next.budget.reservedCents,90);
-  assert.equal(next.evHistory.pending,1);
-  assert.equal(next.evHistory.losses,0);
+  assert.equal(next.appHistory.pending,1);
+  assert.equal(next.appHistory.losses,0);
   assert.equal(await f.reconcile([]),0);
   assert.equal((await f.read()).budget.reservedCents,90);
 });

@@ -3,23 +3,29 @@ const {createHash}=require('node:crypto');
 const {requestFor}=require('./public-book.cjs');
 const Feed=require('../extension/public-quote-feed.js');
 const Market=require('../extension/market.js');
+const Public=require('../extension/public-records.js');
+const Proof=require('../extension/public-settlement-proof.js');
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const iso=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 function sanitizeIdentity(input){
   if(!input||!requestFor(input.sourceUrl)||!UUID.test(input.eventId||'')||!UUID.test(input.instrumentId||'')
-    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(input.symbol||''))return null;
+    ||typeof input.symbol!=='string')return null;
   const threshold=Market.normalizeThreshold(input.threshold),start=iso(input.window?.start),end=iso(input.window?.end);
   if(!threshold||!start||!end||Date.parse(end)-Date.parse(start)!==900000||Date.parse(start)%900000!==0)return null;
   const terms=Market.parseAbout(`Will the price of Bitcoin be at or above the $${threshold} target price? ${input.condition}`,input.title,{start,end});
-  if(!terms||terms.condition!==input.condition)return null;
+  if(!terms||terms.condition!==input.condition||!Market.matchesQuoteSymbol(input.symbol,terms))return null;
   const value={sourceUrl:input.sourceUrl,eventId:input.eventId,instrumentId:input.instrumentId,symbol:input.symbol,
     title:input.title,window:{start,end},threshold,condition:terms.condition};
   const fingerprint=hash(value);
   return input.fingerprint&&input.fingerprint!==fingerprint?null:{...value,fingerprint};
 }
 function identityFromObservation(observation){
+  if(typeof observation?.terms?.condition==='string'&&observation.terms.condition.startsWith('Will BTC be at or above ')){
+    const binding={roundKey:observation.roundKey,sourceUrl:observation.sourceUrl,contractFingerprint:Public.contractFingerprint(observation)};
+    return sanitizeIdentity(Proof.captureIdentity(observation,binding,Date.parse(observation.observedAt)));
+  }
   const evidence=observation?.pairs?.map(pair=>pair.quoteEvidence).filter(Boolean)||[];
   if(!evidence.length||evidence.some(item=>item.eventId!==evidence[0].eventId||item.instrumentId!==evidence[0].instrumentId
     ||item.symbol!==evidence[0].symbol))return null;
@@ -35,14 +41,16 @@ function parseSettlement(raw,identity,at){
   const event=records[0]?.value;
   if(records.length!==1||event?.id!==identity.eventId||event.name!==identity.title)return null;
   const terms=Market.parseAbout(event.longDescription,event.name,identity.window);
-  if(!terms||terms.threshold!==identity.threshold||terms.condition!==identity.condition)return null;
+  if(!terms||terms.threshold!==identity.threshold||terms.condition!==identity.condition
+    ||!Market.matchesQuoteSymbol(identity.symbol,terms))return null;
   const contracts=Object.values(raw.event.eventContracts).filter(c=>c.id===identity.instrumentId);
   if(contracts.length!==1)return null;
   const c=contracts[0],cutoff=Date.parse(identity.window.end),settled=iso(c.settlementTime),resolved=iso(c.resolutionTime);
   const value=settlementValue(c.expirationValue);
+  const label=typeof c.displayShortName==='string'&&/^\$([\d,.]+) or above$/.exec(c.displayShortName);
   if(c.eventId!==identity.eventId||c.symbol!==identity.symbol||iso(c.openDate)!==identity.window.start
     ||Market.normalizeThreshold(c.floorStrikeValue)!==identity.threshold
-    ||c.displayShortName!==`$${identity.threshold} or above`&&c.displayShortName!==`$${identity.threshold.replace(/,/g,'')} or above`
+    ||!label||Market.normalizeThreshold(label[1])!==identity.threshold
     ||raw.event.state!=='ARSENAL_EVENT_STATE_INACTIVE'||c.tradability!=='EVENT_CONTRACT_TRADABILITY_UNTRADABLE'
     ||c.multiplier!=='1'||resolved!==identity.window.end||!settled||Date.parse(settled)<cutoff||Date.parse(settled)>at
     ||cutoff>at||value===null)return null;

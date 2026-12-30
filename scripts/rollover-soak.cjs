@@ -58,15 +58,18 @@ function receipt(value) {
       ...Object.fromEntries(['eventAttempts','spotAttempts'].map(key=>[key,bounded(key,3)])),
       retryRole:choice(d.retryRole,['none','event','spot']),rereadRole:choice(d.rereadRole,['none','event','spot'])}:null};
 }
-function quote(value) {
+function quote(value,snapshot) {
   const e = value?.quoteEvidence;
+  const symbol=typeof e?.symbol==='string'&&Market.matchesQuoteSymbol(e.symbol,snapshot.terms)
+    &&(!e.symbol.startsWith('BTC15M-')||Market.settlementFamily(snapshot)==='closing_brti_at_least_target')
+    ?e.symbol:null;
   return {side:choice(value?.side,['YES','NO']),bid:number(value?.bid),ask:number(value?.ask),
     threshold:threshold(value?.threshold),condition:choice(value?.condition,['or above','or below']),
     thresholdProvenance:choice(value?.thresholdProvenance,['About','quote']),
     observedAt:date(value?.observedAt),status:choice(value?.status,['fresh','stale','unavailable']),
     provenance:choice(value?.provenance,['visible-dom','page-public-feed','companion-public-book','legacy-observation','implied']),
     quoteEvidence:e ? {kind:choice(e.kind,['public-marketdata','companion-public-book']),eventId:token(e.eventId,uuid),
-      instrumentId:token(e.instrumentId,uuid),symbol:token(e.symbol,/^KXBTC15M-[A-Z0-9-]{1,64}$/),
+      instrumentId:token(e.instrumentId,uuid),symbol,
       sourceUrl:eventUrl(e.sourceUrl),roundKey:roundKey(e.roundKey),sourceUpdatedAt:date(e.sourceUpdatedAt),
       receivedAt:date(e.receivedAt),validatedAt:date(e.validatedAt),
       identityVerifiedAt:date(e.identityVerifiedAt),metadataReceivedAt:date(e.metadataReceivedAt),
@@ -92,7 +95,7 @@ function frame(snapshot, before, after, httpDate = null) {
       observedAt:date(spot.observedAt),...health(spot),sourceEvidence:e ? {
         kind:choice(e.kind,['robinhood-public-btc']),pairId:token(e.pairId,uuid),symbol:choice(e.symbol,['BTCUSD']),
         sourceUpdatedAt:date(e.sourceUpdatedAt),receivedAt:date(e.receivedAt)} : null} : null,
-    spotStatus:choice(s.spotStatus,['fresh','stale','unavailable']),quotes:{YES:quote(s.quoteStatus?.YES),NO:quote(s.quoteStatus?.NO)},
+    spotStatus:choice(s.spotStatus,['fresh','stale','unavailable']),quotes:{YES:quote(s.quoteStatus?.YES,s),NO:quote(s.quoteStatus?.NO,s)},
     acquisition:a ? {generation:token(a.generation,/^[a-zA-Z0-9-]{1,80}$/),cycleId:Number.isSafeInteger(a.cycleId) ? a.cycleId : null,
       capturedAt:date(a.capturedAt),eventReadAt:date(a.eventReadAt),spotReadAt:date(a.spotReadAt),
       pairSkewMs:number(a.pairSkewMs),status:choice(a.status,['paired','incomplete'])} : null,

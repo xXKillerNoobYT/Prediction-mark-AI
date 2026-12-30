@@ -64,13 +64,15 @@ test('host labels reject path aliases, reserved names and truncation collisions;
 });
 
 test('two host servers append only their own files and preserve every legacy byte',async t=>{
+  const servers=[];
+  t.after(()=>Promise.all(servers.map(server=>new Promise(resolve=>server.close(resolve)))));
   const {root,runtime}=directory(t);const legacy=path.join(runtime,'records.jsonl');
   const original=JSON.stringify(spot(T-1000))+'\r\n';fs.writeFileSync(legacy,original);
-  const files=[resolveLogFile(root,'host-a'),resolveLogFile(root,'host-b')];const servers=[];
+  const files=[resolveLogFile(root,'host-a'),resolveLogFile(root,'host-b')];
   for(const [index,logFile] of files.entries()) {
     const id=(index?'b':'a').repeat(32);const server=createServer({extensionId:id,logFile,now:()=>T+1000});
-    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));servers.push(server);
-    t.after(()=>new Promise(resolve=>server.close(resolve)));
+    servers.push(server);
+    await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
     const response=await fetch(`http://127.0.0.1:${server.address().port}/records`,{method:'POST',
       headers:{Origin:'chrome-extension://'+id,'Content-Type':'application/json','X-Market-Observer':'1',Connection:'close'},
       body:JSON.stringify(spot(T+index))});assert.equal(response.status,201);
@@ -276,10 +278,13 @@ test('the directory-entry budget forbids creating a 1025th log while safe existi
 });
 
 test('context restores only at startup, leaves current live state empty and excludes machine/path provenance',async t=>{
+  // Node runs after hooks in registration order. Close SQLite before directory cleanup.
+  let server;
+  t.after(()=>server&&new Promise(resolve=>server.close(resolve)));
   const {root,runtime}=directory(t),own=resolveLogFile(root,'host-a');
   write(path.join(runtime,'records.sky-computer.jsonl'),[spot(T-1000)]);
-  const id='c'.repeat(32),server=createServer({extensionId:id,logFile:own,now:()=>T});
-  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+  server=createServer({extensionId:'c'.repeat(32),logFile:own,now:()=>T});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const base='http://127.0.0.1:'+server.address().port;
   const get=async route=>(await fetch(base+route,{headers:{Connection:'close'}})).json();
   const snapshot=await get('/snapshot');assert.equal(snapshot.observedAt,undefined);

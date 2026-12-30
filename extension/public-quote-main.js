@@ -6,7 +6,7 @@
   'use strict';
   const CHANNEL='pmai-public-quotes-v1',UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
   const EVENT_SLUG=/^btc-[a-z0-9-]{1,196}$/i;
-  const SYMBOL=/^KXBTC15M-[A-Z0-9-]{1,64}$/;
+  const SYMBOL=/^(?:KXBTC15M-[A-Z0-9-]{1,64}|BTC15M-\d{2}[A-Z]{3}\d{6}-(?:00|15|30|45))$/;
   const plain=value=>!!value&&typeof value==='object'&&!Array.isArray(value);
   const short=(value,max)=>typeof value==='string'&&value.length>0&&value.length<=max?value:null;
   const time=value=>typeof value==='string'&&value.length<=40&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
@@ -49,9 +49,12 @@
     const parsed=[];
     for(const c of contracts){
       const strike=target(c?.floorStrikeValue),name=short(c?.displayShortName,100),openDate=time(c?.openDate);
-      if(!plain(c)||!UUID.test(c.id)||c.eventId!==eventId||!SYMBOL.test(c.symbol)||!strike||!name||!openDate
+      if(!plain(c)||!UUID.test(c.id)||c.eventId!==eventId||typeof c.symbol!=='string'||!SYMBOL.test(c.symbol)||!strike||!name||!openDate
         ||parsed.some(old=>old.id===c.id))return null;
+      const rothera=c.symbol.startsWith('BTC15M-');
+      if(rothera?c.exchange!=='EXCHANGE_SOURCE_ROTHERA':c.exchange!==undefined&&c.exchange!=='EXCHANGE_SOURCE_KALSHI')return null;
       parsed.push({id:c.id,eventId,symbol:c.symbol,displayShortName:name,floorStrikeValue:strike,openDate,
+        ...(rothera?{exchange:c.exchange}:{}),
         ...(c.tradability===undefined?{}:{tradability:['EVENT_CONTRACT_TRADABILITY_TRADABLE','EVENT_CONTRACT_TRADABILITY_UNTRADABLE'].includes(c.tradability)?c.tradability:'unknown'})});
     }
     const slugs=Array.isArray(raw.urlSlugs)?raw.urlSlugs:[];
@@ -63,7 +66,7 @@
       ...(raw.state===undefined?{}:{state:['ARSENAL_EVENT_STATE_ACTIVE','ARSENAL_EVENT_STATE_INACTIVE'].includes(raw.state)?raw.state:'unknown'})};
   }
   function quote(raw,ids){
-    if(!plain(raw)||!UUID.test(raw.instrument_id)||!ids.includes(raw.instrument_id)||!SYMBOL.test(raw.symbol)
+    if(!plain(raw)||!UUID.test(raw.instrument_id)||!ids.includes(raw.instrument_id)||typeof raw.symbol!=='string'||!SYMBOL.test(raw.symbol)
       ||!['active','inactive','closed','settled','expired'].includes(raw.state))return null;
     const updatedAt=time(raw.updated_at),prices=['yes_bid_price','yes_ask_price','no_bid_price','no_ask_price'].map(key=>cents(raw[key]));
     if(!updatedAt||prices.some(value=>value===undefined))return null;
@@ -125,7 +128,7 @@
       ||!['source','condition','averaging','cutoff'].every(key=>terms[key]===observation.terms[key]))return null;
     const contracts=event.eventContracts.filter(contract=>{
       const label=/^\$([\d,]+(?:\.\d{1,2})?) or above$/.exec(contract.displayShortName);
-      return label&&M.normalizeThreshold(label[1])===terms.threshold&&M.normalizeThreshold(contract.floorStrikeValue)===terms.threshold
+      return label&&M.matchesQuoteSymbol(contract.symbol,terms)&&M.normalizeThreshold(label[1])===terms.threshold&&M.normalizeThreshold(contract.floorStrikeValue)===terms.threshold
         &&Date.parse(contract.openDate)===start&&(!observation.exchangeContractId||observation.exchangeContractId===contract.id);
     });
     return contracts.length===1?{event,contract:contracts[0],condition:'or above',identityVerifiedAt:time(observation.observedAt),metadataReceivedAt:record.receivedAt}:null;
@@ -201,7 +204,8 @@
         for(const contract of event.eventContracts){
           if(M.normalizeThreshold(contract.floorStrikeValue)!==terms.threshold||Date.parse(contract.openDate)!==start)continue;
           const display=/^\$([\d,]+(?:\.\d{1,2})?) (or above|or below)$/.exec(contract.displayShortName);
-          if(!display||M.normalizeThreshold(display[1])!==terms.threshold)continue;
+          if(!display||M.normalizeThreshold(display[1])!==terms.threshold||!M.matchesQuoteSymbol(contract.symbol,terms)
+            ||contract.exchange==='EXCHANGE_SOURCE_ROTHERA'&&display[2]!=='or above')continue;
           candidates.push({event,contract,condition:display[2]});
         }
       }

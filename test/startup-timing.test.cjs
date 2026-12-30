@@ -59,13 +59,16 @@ test('startup timing CLI measures original store, restore and listen order witho
  const filename=require.resolve('../companion/server.cjs'),local=createRequire(filename),order=[],moduleObject={exports:{}};let handler,statusCalls=0,ns=0n;
  const shadow={observe(){},resolvePending:async()=>{},close(){},status:()=>({status:'waiting'})};
  const provider={status(){statusCalls++;return {running:false,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};}};
- const fakeServer=new EventEmitter();fakeServer.address=()=>({port:8765});fakeServer.listen=()=>{order.push('listen');fakeServer.emit('listening');return fakeServer;};
+ const fakeServer=new EventEmitter();
+ fakeServer.close=()=>{fakeServer.emit('close');return fakeServer;};
+ fakeServer.address=()=>({port:8765});fakeServer.listen=()=>{order.push('listen');fakeServer.emit('listening');return fakeServer;};
  const replacements={
   'node:http':{createServer(fn){handler=fn;return fakeServer;}},
   './credential-store.cjs':{createCredentialStore(){order.push('credential');return null;}},
   './provider-state-store.cjs':{createStateStore(){order.push('state');return null;}},
   './incident-store.cjs':{createIncidentStore(){order.push('incident');return null;}},
-  './repair-dispatcher.cjs':{createRepairControl(){order.push('repair_control');return null;},createRepairDispatcher:()=>({close(){},drain:async()=>{}})},
+  './repair-dispatcher.cjs':{createLogWatch:local('./repair-dispatcher.cjs').createLogWatch,
+    createRepairControl(){order.push('repair_control');return null;},createRepairDispatcher:()=>({close(){},drain:async()=>{}})},
   './shadow-ledger.cjs':{createShadowLedger(){order.push('shadow');return shadow;}},
   './log-store.cjs':{resolveLogFile(){order.push('log_path');return '/synthetic/public.jsonl';},appendRecord(){throw Error('no append');},readArchive(){order.push('archive');return {metadata:{},restoreRecords:[]};}},
   './provider-session.cjs':{createProviderSession(){order.push('provider');return provider;}},

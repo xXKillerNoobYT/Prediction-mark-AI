@@ -7,14 +7,18 @@ const SettlementProof=require('../extension/public-settlement-proof.js');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
 const fresh=(value,now)=>{const n=age(value,now);return n!==null&&n>=0&&n<5000;};
-function priorStartProofShape(proof,at){
+const MANUAL_AUDIT='manual-current-entry-audit/v1';
+const AUTO_AUDIT='auto-current-entry-audit/v1';
+function priorStartProofShape(proof,at,targetMode=null){
   if(!proof||typeof proof!=='object'||Array.isArray(proof))return false;
   const keys=Object.keys(proof).sort().join(',');
   if(keys==='contractFingerprint,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol')return true;
   const audit=proof.currentEntryAudit;
   return keys==='contractFingerprint,currentEntryAudit,eventId,incidentId,instrumentId,observerGeneration,priorOrderMarkets,roundKey,symbol'
     &&audit&&typeof audit==='object'&&!Array.isArray(audit)&&Object.keys(audit).sort().join(',')==='contractFingerprint,coverageStartedAt,roundKey,schema,validatedAt'
-    &&audit.schema==='current-entry-audit/v1'&&audit.roundKey===proof.roundKey&&audit.contractFingerprint===proof.contractFingerprint
+    &&(audit.schema==='current-entry-audit/v1'||targetMode==='manual'&&audit.schema===MANUAL_AUDIT
+      ||targetMode==='auto'&&audit.schema===AUTO_AUDIT)
+    &&audit.roundKey===proof.roundKey&&audit.contractFingerprint===proof.contractFingerprint
     &&Number.isSafeInteger(audit.coverageStartedAt)&&audit.coverageStartedAt>=0&&audit.coverageStartedAt<=audit.validatedAt
     &&Number.isSafeInteger(audit.validatedAt)&&audit.validatedAt<=at&&at-audit.validatedAt<5000;
 }
@@ -37,17 +41,17 @@ function ownsTransport(origin,connection={}){
 const identity=s=>typeof s.roundKey==='string'&&typeof s.eventUrl==='string'&&s.terms&&typeof s.terms==='object'
   ?JSON.stringify([s.roundKey,s.eventUrl,s.terms,s.exchangeContractId||null]):null;
 function btcSettlementSemantics(s){
-  const terms=s?.terms;if(typeof terms?.threshold!=='string'||typeof terms.condition!=='string'||terms.condition.length>1500)return null;
-  const times=[...terms.condition.matchAll(/before (\d{1,2}:\d{2} [AP]M (?:EST|EDT)) on /g)].map(match=>match[1]);
-  if(times.length!==2)return null;
-  const title='BTC 15 min · '+times[1].replace(/ (EST|EDT)$/,'')+'–'+times[0];
-  const parsed=Market.parseAbout(`Will the price of Bitcoin be at or above the $${terms.threshold} target price? `+terms.condition,title,s.window);
-  if(!parsed||s.thresholdProvenance!=='About'||s.threshold!==parsed.threshold
-    ||['threshold','source','condition','averaging','cutoff','provenance'].some(key=>terms[key]!==parsed[key])
-    ||terms.window?.start!==parsed.window.start||terms.window?.end!==parsed.window.end
-    ||s.roundKey!==Market.roundKey(parsed.window,parsed.threshold,s.eventUrl))return null;
-  // Only dates, cutoff times and the target vary across this parser-verified BTC contract family.
-  return JSON.stringify(['BTC',900000,parsed.source,parsed.averaging,parsed.provenance,'terminal_average_at_least_opening_average']);
+  const family=Market.settlementFamily(s);
+  if(!family)return null;
+  for(const side of ['YES','NO']){
+    const q=s.quoteStatus?.[side],e=q?.quoteEvidence;
+    if(!e&&family==='closing_brti_at_least_opening_brti'&&!s.exchangeContractId)continue;
+    if(!e?.eventId||!s.exchangeContractId||e.instrumentId!==s.exchangeContractId
+      ||e.eventId!==s.quoteStatus.YES?.quoteEvidence?.eventId||e.symbol!==s.quoteStatus.YES?.quoteEvidence?.symbol
+      ||e.sourceUrl!==s.eventUrl||e.roundKey!==s.roundKey||!Market.matchesQuoteSymbol(e.symbol,s.terms)
+      ||q.condition!=='or above'||q.threshold!==s.threshold)return null;
+  }
+  return family;
 }
 function freshPair(s,now){
   const pair=s.acquisition;
@@ -94,13 +98,31 @@ function rolloverPosition(origin,s,connection,now){
   return start===origin.end&&end===start+900000&&start===Math.floor(now/900000)*900000
     &&!!identity(s)&&origin.settlementSemantics===btcSettlementSemantics(s)?'next':null;
 }
-function verifiedLaterQuarter(origin,s,connection,now,allowAdjacent=false){
+function completeRecoveryPair(s,now){
+  const start=Date.parse(s.window?.start),pair=s.acquisition;
+  return freshPair(s,now)&&pair.pairSkewMs===Math.abs(Date.parse(pair.eventReadAt)-Date.parse(pair.spotReadAt))
+    &&Date.parse(pair.capturedAt)>=Math.max(Date.parse(pair.eventReadAt),Date.parse(pair.spotReadAt))
+    &&['YES','NO'].every(side=>{
+      const q=s.quoteStatus?.[side],e=q?.quoteEvidence;
+      if(e){
+        const times=e.kind==='companion-public-book'?[e.identityVerifiedAt,e.metadataReceivedAt]
+          :e.kind==='public-marketdata'?[e.domCorroboratedAt??e.validatedAt]:[null];
+        if(e.sourceUpdatedAt!==q.observedAt||e.kind==='companion-public-book'&&Date.parse(e.sourceUpdatedAt)>Date.parse(e.receivedAt)
+          ||Date.parse(e.validatedAt)>Date.parse(s.observedAt)
+          ||![...times,e.receivedAt,e.validatedAt].every(time=>fresh(time,now)&&Date.parse(time)>=start&&Date.parse(time)<=Date.parse(e.validatedAt)))return false;
+      }
+      return q?.side===side&&q.status==='fresh'&&fresh(q.observedAt,now)&&Date.parse(q.observedAt)>=start
+        &&Number.isFinite(q.bid)&&Number.isFinite(q.ask)&&q.bid>=0&&q.bid<=q.ask&&q.ask<=100;
+    });
+}
+function verifiedLaterQuarter(origin,s,connection,now){
   const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end);
-  return !!origin.instanceId&&origin.hardDisconnectProofKnown===true
+  return origin.allowed===true&&!!origin.instanceId&&ownsTransport(origin,connection)
+    &&origin.hardDisconnectProofKnown===true&&origin.pairedProofKnown===true
     &&Number.isSafeInteger(connection?.hardDisconnectSequence)&&connection.hardDisconnectSequence>=0
-    &&(start>origin.end||allowAdjacent&&start===origin.end)&&start%900000===0&&end===start+900000&&start===Math.floor(now/900000)*900000
+    &&start>=origin.end&&start%900000===0&&end===start+900000&&start===Math.floor(now/900000)*900000
     &&origin.settlementSemantics!==null&&origin.settlementSemantics===btcSettlementSemantics(s)
-    &&freshPair(s,now);
+    &&completeRecoveryPair(s,now);
 }
 function assess({snapshot={},connection={},collectorStopped=false,executionUncertain=false},now){
   const s=snapshot,reasons=[];
@@ -219,7 +241,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
           i.sourceStates=a.sourceStates;i.delivery.state='queued';persist();onIncident(clone(i));}
       }
     }else badSince=null;
-    if(active()&&(a.stopped||a.recoveryBlocked||!ownsTransport(recoveryOrigins.get(active().id),input.connection))){
+    if(active()&&(a.stopped||a.recoveryBlocked||input.identityConflict||!ownsTransport(recoveryOrigins.get(active().id),input.connection))){
       const origin=recoveryOrigins.get(active().id);if(origin)origin.allowed=false;
     }
     const origin=active()&&recoveryOrigins.get(active().id);
@@ -259,15 +281,15 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
     lastHealthyWindow={start:Date.parse(a.window.start),end:Date.parse(a.window.end),at:now(),generation:lastInput?.connection?.generation,
       instanceId:lastInput?.connection?.instanceId||null,disconnectSequence:lastInput?.connection?.disconnectSequence,
       hardDisconnectSequence:lastInput?.connection?.hardDisconnectSequence||0,identity:identity(s),settlementSemantics:btcSettlementSemantics(s),
-      pairedProofKnown:freshPair(s,now()),
+      pairedProofKnown:completeRecoveryPair(s,now()),
       hardDisconnectProofKnown:Number.isSafeInteger(lastInput?.connection?.hardDisconnectSequence)&&lastInput.connection.hardDisconnectSequence>=0};
   }
   function status(){const a=lastAssessment||{ready:false,reasons:['event_missing','btc_missing'],stopped:false,boundaryGrace:false},i=active(),origin=i&&recoveryOrigins.get(i.id);
     if(origin?.rollover&&now()>=origin.rollover.deadline)origin.allowed=false;
-    const proofRequired=origin?.rollover&&origin.allowed;
-    const resumeProof=!proofRequired||identity(lastInput?.snapshot||{})===origin.rollover.successorIdentity
-      &&verifiedLaterQuarter(origin,lastInput?.snapshot||{},lastInput?.connection,now(),true);
     const s=lastInput?.snapshot;
+    const successor=origin?.identity&&Date.parse(s?.window?.start)>=origin.end;
+    const resumeProof=!successor&&!origin?.rollover||(!origin?.rollover||identity(s)===origin.rollover.successorIdentity)
+      &&verifiedLaterQuarter(origin,s||{},lastInput?.connection,now());
     // Historical transient source gaps stay recorded. Only the current paired market can fund another forecast.
     const ratingsHeld=!!(i && !a.stopped && !a.recoveryBlocked && !storeFailed && store?.supported===true
       && a.reasons.includes('execution_uncertain') && i.reasonCodes.includes('execution_uncertain')
@@ -337,7 +359,9 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   function scopePriorOrderStart(proof,observation,captureAccepted,reportRefusal=()=>{}){
     const issue=active(),s=lastInput?.snapshot,connection=lastInput?.connection,at=now();
     const refuse=reason=>{reportRefusal(reason);return false;};
-    if(!priorStartProofShape(proof,at)
+    const audit=proof?.currentEntryAudit;
+    const targetMode=audit?.schema===AUTO_AUDIT?'auto':audit?.schema===MANUAL_AUDIT?'manual':null;
+    if(!priorStartProofShape(proof,at,targetMode)
       ||!issue||proof.incidentId!==issue.id||!issue.window||issue.executionRoundKey===null||!issue.reasonCodes.includes('execution_uncertain')
       ||!issue.reasonCodes.every(r=>r==='execution_uncertain'||r==='round_unverified'||ANALYSIS_RECOVERY_REASONS.has(r)))
       return refuse('promotion_scope_incident');
@@ -347,7 +371,13 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       ||!connection?.instanceId||connection.connected!==true||!connection.generation||proof.observerGeneration!==connection.generation
       ||s.acquisition?.generation!==connection.generation||s.liveUsable!==true||!fresh(s.observedAt,at)
       ||!fresh(s.spotContext?.observedAt,at)||!freshPair(s,at))return refuse('promotion_scope_capture');
-    if(btcSettlementSemantics(s)===null||proof.roundKey!==s.roundKey)return refuse('promotion_scope_market');
+    const family=targetMode?'closing_brti_at_least_target':'closing_brti_at_least_opening_brti';
+    if(btcSettlementSemantics(s)!==family||proof.roundKey!==s.roundKey)return refuse('promotion_scope_market');
+    // Mid-window enrollment also needs an exact historical row. The rowless fallback below requires full-window coverage.
+    if(targetMode&&!(priorIncidentBound(issue,s,lastInput)&&issue.acknowledged===false
+      &&Date.parse(issue.firstSeenAt)>=Date.parse(issue.window.start)&&Date.parse(issue.firstSeenAt)<Date.parse(issue.window.end)
+      &&audit.coverageStartedAt<=Date.parse(issue.firstSeenAt)&&audit.validatedAt>=Date.parse(s.window.start)
+      &&status().ratingsOnlyReady===true))return refuse('promotion_scope_history');
     if(!Array.isArray(proof.priorOrderMarkets)||proof.priorOrderMarkets.length>1000)
       return refuse('promotion_scope_history');
     const market=SettlementProof.captureIdentity(observation,{roundKey:s.roundKey,sourceUrl:s.eventUrl,contractFingerprint:proof.contractFingerprint},at);
@@ -380,7 +410,7 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
   }
   function resume(id,manualPublicFeedResume){if(lastInput)observe(lastInput);const i=active();
     if(manualPublicFeedResume!==undefined&&(id!==manualPublicFeedResume?.incidentId||!matchesPublicFeedResume(status(),manualPublicFeedResume)))return false;
-    if(!lastAssessment?.ready||storeFailed)return false;
+    if(!lastAssessment?.ready||storeFailed||i&&!status().resumeAvailable)return false;
     if(i){if(id!==i.id&&!i.acknowledged)return false;if(id===i.id&&!acknowledge(id))return false;
       i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';state.activeId=null;persist();}
     if(!storeFailed)rememberHealthy();return !storeFailed;
@@ -393,9 +423,8 @@ function createSafetySupervisor({now=Date.now,store=null,buildVersion='0.0.6',on
       ||(origin.instanceId?instanceId!==origin.instanceId:generation!==origin.generation)
       ||!ownsTransport(origin,lastInput?.connection)||lastInput.connection.connected!==true
       ||storeFailed||!a?.ready||!identity(s)||!i.reasonCodes.every(reason=>ANALYSIS_RECOVERY_REASONS.has(reason))
-      ||origin.rollover&&(now()>=origin.rollover.deadline||identity(s)!==origin.rollover.successorIdentity
-        ||!verifiedLaterQuarter(origin,s,lastInput?.connection,now(),true))
-      ||!(start===origin.start&&end===origin.end&&identity(s)===origin.identity||start===origin.end&&end===origin.end+900000
+      ||origin.rollover&&(now()>=origin.rollover.deadline||identity(s)!==origin.rollover.successorIdentity)
+      ||!(start===origin.start&&end===origin.end&&identity(s)===origin.identity
         ||verifiedLaterQuarter(origin,s,lastInput?.connection,now())))return false;
     i.resolvedAt=new Date(now()).toISOString();if(!['running','launching'].includes(i.delivery.state))i.delivery.state='resolved';
     state.activeId=null;persist();if(!storeFailed)rememberHealthy();return !storeFailed;

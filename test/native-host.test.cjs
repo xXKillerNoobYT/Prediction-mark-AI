@@ -56,7 +56,7 @@ function Protect-FixtureItem([string]$Target,[bool]$Directory){
 Protect-FixtureItem $folder $true
 foreach($file in [IO.Directory]::GetFiles($folder)){Protect-FixtureItem $file $false}
 `);}
-const fixtureDiagnosticRoles=['host_directory','host_config','host_binary','synthetic_repo','synthetic_node',...SOURCE.map((_,i)=>'source_index'+i)];
+const fixtureDiagnosticRoles=['host_directory','host_config','host_binary','synthetic_repo','synthetic_node',...SOURCE.map((_,i)=>'src'+i)];
 const fixtureDiagnosticFacts=['configExists','configSizeBound','keysExact','versionValid','extensionValid','ownerSidMatches','repoMatches','nodeMatches','portValid','sourceHashFormat','aggregateMatches'];
 const ownData=(value,key)=>value&&typeof value==='object'?Object.getOwnPropertyDescriptor(value,key)?.value:undefined;
 function canonicalDetail(raw,invocation){
@@ -99,7 +99,7 @@ function fixtureDiagnostic(ordinal,before,after){
 function readFixtureDiagnostic(f){
   try{
     assert(fixtures.has(f));ownedTree(f.host);ownedTree(f.repo);
-    const targets=[{role:'host_directory',file:f.host,directory:true},{role:'host_config',file:path.join(f.host,'host-config.json')},{role:'host_binary',file:path.join(f.host,'CompanionHost.exe')},{role:'synthetic_repo',file:f.repo,directory:true},{role:'synthetic_node',file:nodeBinary},...SOURCE.map((relative,i)=>({role:'source_index'+i,file:path.join(f.repo,relative),relative}))];
+    const targets=[{role:'host_directory',file:f.host,directory:true},{role:'host_config',file:path.join(f.host,'host-config.json')},{role:'host_binary',file:path.join(f.host,'CompanionHost.exe')},{role:'synthetic_repo',file:f.repo,directory:true},{role:'synthetic_node',file:nodeBinary},...SOURCE.map((relative,i)=>({role:'src'+i,file:path.join(f.repo,relative),relative}))];
     for(const target of targets){ownedTree(path.dirname(target.file));if(fs.existsSync(target.file))ownedTree(target.file);}
     const shell=path.join(process.env.WINDIR||'','System32/WindowsPowerShell/v1.0/powershell.exe');if(!path.isAbsolute(shell)||!fs.existsSync(shell))return null;
     const script=`
@@ -149,7 +149,7 @@ function client(folder,origin=ORIGIN){
   child.stderr.on('data',d=>error+=d);child.stdout.on('data',chunk=>{data=Buffer.concat([data,chunk]);while(data.length>=4&&data.length>=4+data.readUInt32LE(0)){const size=data.readUInt32LE(0);assert.ok(size>0&&size<=4096);const reply=JSON.parse(data.subarray(4,4+size));data=data.subarray(4+size);const owner=[...fixtures].find(f=>f.host===folder);if(owner&&(['starting','ready_started','ready_preserved'].includes(reply.state)||['STARTUP_TIMEOUT','NEW_COMPANION_NOT_STOPPED'].includes(reply.code)))owner.expectExit=true;if(waiters.length)waiters.shift()(reply);else queue.push(reply);}});
   return {child,raw(bytes){child.stdin.write(bytes);},async next(){if(queue.length)return queue.shift();return Promise.race([new Promise(resolve=>waiters.push(resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('synthetic host response timeout')),25000).unref())]);},async request(edit={},fragmented=false){const bytes=frame({v:1,op:'ENSURE_STATUS',requestId:crypto.randomUUID(),expiresAt:new Date(Date.now()+19000).toISOString(),...edit});if(fragmented){for(const chunk of [bytes.subarray(0,1),bytes.subarray(1,3),bytes.subarray(3,11),bytes.subarray(11)]){child.stdin.write(chunk);await new Promise(setImmediate);}}else child.stdin.write(bytes);return this.next();},async close(){if(!child.stdin.writableEnded)child.stdin.end();if(child.exitCode===null)await Promise.race([new Promise(resolve=>child.once('exit',resolve)),new Promise((_,reject)=>setTimeout(()=>reject(Error('synthetic host EOF timeout')),5000).unref())]);assert.equal(error,'');}};
 }
-const fixtureProgram="'use strict';const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');const root=process.argv[3],config=JSON.parse(fs.readFileSync(path.join(root,'fixture.json'),'utf8'));const flags={running:config.active===true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};if(config.badBoolean)flags.requestInFlight='false';const instanceId=crypto.randomUUID();let server,stopping=false;process.on('exit',()=>fs.writeFileSync(path.join(root,'stopped'),config.stopNonce));const stop=setInterval(()=>{if(fs.existsSync(path.join(root,'SET_OFF')))flags.running=false;else if(fs.existsSync(path.join(root,'SET_ACTIVE')))flags.running=true;if(!fs.existsSync(path.join(root,'STOP'))||fs.readFileSync(path.join(root,'STOP'),'utf8')!==config.stopNonce||stopping)return;stopping=true;clearInterval(stop);if(server&&server.listening)server.close(()=>process.exit(0));else process.exit(0);},25);function beginListening(){if(stopping)return;if(config.holdListen&&!fs.existsSync(path.join(root,'ALLOW_LISTEN'))){setTimeout(beginListening,25);return;}server=http.createServer((req,res)=>{if(req.url!=='/bootstrap/status'){res.writeHead(404);res.end();return;}res.setHeader('Content-Type','application/json');const body=JSON.stringify({version:1,instanceId,pid:process.pid,sourceHash:config.sourceHash,buildVersion:'0.0.6',ready:true,provider:flags});if(config.trickle){let i=0;const timer=setInterval(()=>{if(i<body.length)res.write(body[i++]);else{clearInterval(timer);res.end();}},200);res.once('close',()=>clearInterval(timer));}else res.end(body);});server.listen(config.port,'127.0.0.1',()=>fs.appendFileSync(path.join(root,'started.jsonl'),JSON.stringify({pid:process.pid})+String.fromCharCode(10)));}setTimeout(beginListening,config.delay||0);";
+const fixtureProgram="'use strict';const fs=require('node:fs'),path=require('node:path'),http=require('node:http'),crypto=require('node:crypto');const root=process.argv[3],config=JSON.parse(fs.readFileSync(path.join(root,'fixture.json'),'utf8'));const flags={running:config.active===true,requestInFlight:false,analysisResumePending:false,forecastRefreshPending:false};if(config.badBoolean)flags.requestInFlight='false';const instanceId=crypto.randomUUID();let server,stopping=false;process.on('exit',()=>{const temp=path.join(root,'stopped-'+instanceId+'.tmp');fs.writeFileSync(temp,config.stopNonce,{flag:'wx'});fs.renameSync(temp,path.join(root,'stopped'));});const stop=setInterval(()=>{if(fs.existsSync(path.join(root,'SET_OFF')))flags.running=false;else if(fs.existsSync(path.join(root,'SET_ACTIVE')))flags.running=true;if(!fs.existsSync(path.join(root,'STOP'))||fs.readFileSync(path.join(root,'STOP'),'utf8')!==config.stopNonce||stopping)return;stopping=true;clearInterval(stop);if(server&&server.listening)server.close(()=>process.exit(0));else process.exit(0);},25);function beginListening(){if(stopping)return;if(config.holdListen&&!fs.existsSync(path.join(root,'ALLOW_LISTEN'))){setTimeout(beginListening,25);return;}server=http.createServer((req,res)=>{if(req.url!=='/bootstrap/status'){res.writeHead(404);res.end();return;}res.setHeader('Content-Type','application/json');const body=JSON.stringify({version:1,instanceId,pid:process.pid,sourceHash:config.sourceHash,buildVersion:'0.0.6',ready:true,provider:flags});if(config.trickle){let i=0;const timer=setInterval(()=>{if(i<body.length)res.write(body[i++]);else{clearInterval(timer);res.end();}},200);res.once('close',()=>clearInterval(timer));}else res.end(body);});server.listen(config.port,'127.0.0.1',()=>fs.appendFileSync(path.join(root,'started.jsonl'),JSON.stringify({pid:process.pid})+String.fromCharCode(10)));}setTimeout(beginListening,config.delay||0);";
 async function fixture(options={}){
   const base=path.join(temp,'fixture-'+(++serial)),repo=path.join(base,'repo'),host=path.join(base,'host');fs.mkdirSync(repo,{recursive:true});fs.mkdirSync(host,{recursive:true});secure(host);fs.copyFileSync(BINARY,path.join(host,'CompanionHost.exe'));
   for(const file of SOURCE){const target=path.join(repo,file);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,file==='companion/server.cjs'?fixtureProgram:file==='package.json'?'{"name":"synthetic-native-host","private":true,"type":"commonjs"}':'synthetic source '+file+'\n');}
@@ -189,7 +189,7 @@ function startupBridge(f,{stored={},beforePost=()=>{},afterReply=()=>{}}={}){
   return {controller,sent,replies,writes,stored,ready,ports,transportErrors,async close(){controller.dispose();await Promise.all(closing);}};
 }
 test.before(()=>{
-  assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,54);assert.equal(new Set(SOURCE).size,54);
+  assert.equal(process.platform,'win32','native host release checks require Windows');assert.ok(Array.isArray(SOURCE));assert.equal(SOURCE.length,55);assert.equal(new Set(SOURCE).size,55);
   tempParent=fixtureTempParent(fs.realpathSync(os.tmpdir()));temp=fs.mkdtempSync(path.join(tempParent,'pmai-native-host-'));ownedTree(temp);fs.mkdirSync(artifacts,{recursive:true});
   nodeBinary=path.join(temp,'PMAIStartupFixtureNode.exe');fs.copyFileSync(process.execPath,nodeBinary);assert.equal(HASH(fs.readFileSync(nodeBinary)),HASH(fs.readFileSync(process.execPath)));
   sid=powershell('[Security.Principal.WindowsIdentity]::GetCurrent().User.Value');assert.match(sid,/^S-1-/);
@@ -226,7 +226,7 @@ test('fixture temp parent uses the same existing directory with Framework normal
   }finally{if(linked){assert.equal(fs.lstatSync(link).isSymbolicLink(),true);fs.unlinkSync(link);}await f.cleanup();}
 });
 test('compiled cold handoff reports creation before a replacement host verifies the same stopped child',async()=>{
-  const f=await fixture({delay:1500}),preflight=readFixtureDiagnostic(f);let c=client(f.host);
+  const f=await fixture({delay:1500}),preflight=readFixtureDiagnostic(f);let c=client(f.host),primary;
   try{
     const first=await c.request(),message=first.code==='HOST_CONFIG_UNVERIFIED'?JSON.stringify(fixtureDiagnostic(f.ordinal,preflight,readFixtureDiagnostic(f))):JSON.stringify(first);assert.equal(first.state,'starting',message);assert.equal(first.code,'STARTUP_BUSY');
     assert.equal(Object.hasOwn(first,'instanceId'),false);assert.equal(Object.hasOwn(first,'sourceHash'),false);
@@ -236,7 +236,16 @@ test('compiled cold handoff reports creation before a replacement host verifies 
     const actual=await f.ready(),verified=JSON.parse(fs.readFileSync(path.join(f.host,'launch-state.json'),'utf8'));
     assert.equal(actual.pid,created.pid);assert.equal(second.instanceId,actual.instanceId);assert.equal(verified.pid,created.pid);assert.equal(verified.instanceId,actual.instanceId);
     assert.deepEqual(Object.values(actual.provider),[false,false,false,false]);assert.equal(f.starts().length,1);
-  }finally{await c.close();await f.cleanup();}
+  }catch(error){
+    primary=error;
+    throw error;
+  }finally{
+    try{await c.close();await f.cleanup();}
+    catch(cleanup){
+      if(!primary)throw cleanup;
+      throw new AggregateError([primary,cleanup],primary.message+'\nCleanup also failed: '+cleanup.message);
+    }
+  }
 });
 
 test('fixture diagnostic projects closed data and keeps its bounded payload in the failed assertion message',()=>{
@@ -245,7 +254,7 @@ test('fixture diagnostic projects closed data and keeps its bounded payload in t
   const raw={available:true,facts,rows,path:'C:\\PRIVATE_CANARY_NOT_REAL',sid:'SID_CANARY_NOT_REAL',exception:'EXCEPTION_CANARY_NOT_REAL'};
   const positive=fixtureDiagnostic(1,raw,raw);
   assert.deepEqual(positive.rows[0],{role:'host_directory',preflight:['pass','pass',true,0],readback:['pass','pass',true,0]});
-  assert.equal(positive.facts.preflight.keysExact,true);assert.equal(positive.nativeActualContextObserved,false);assert.equal(positive.rows.length,59);
+  assert.equal(positive.facts.preflight.keysExact,true);assert.equal(positive.nativeActualContextObserved,false);assert.equal(positive.rows.length,60);
   let getters=0;Object.defineProperty(facts,'configExists',{get(){getters++;return 'GETTER_CANARY_NOT_REAL';}});
   rows[0].checks=['PATH_CANARY_NOT_REAL','SID_CANARY_NOT_REAL','true',999999];rows[6]={role:'ROLE_CANARY_NOT_REAL',checks:['pass',true]};
   const negative=fixtureDiagnostic(-1,raw,{available:'true',rows:'ERROR_CANARY_NOT_REAL',facts:{sourceHashFormat:'false'}}),message=JSON.stringify(negative);
@@ -257,7 +266,7 @@ test('fixture diagnostic projects closed data and keeps its bounded payload in t
 test('fixture diagnostic bounds the complete paired payload using the longest allowed enum',()=>{
   const raw={available:true,facts:Object.fromEntries(fixtureDiagnosticFacts.map(key=>[key,false])),rows:fixtureDiagnosticRoles.map((role,i)=>({role,checks:i===0?['host_config_unverified','host_config_unverified',false,4096]:i<3?['host_config_unverified',false,4096]:i===3?['host_config_unverified']:['host_config_unverified',false]})),canonical:{at:'2026-12-01T00:00:00.000Z',method:true,argc:1,arg:'string',nonempty:true,same:true,hostFailure:true,code:'host_config_unverified',rooted:true,unc:false,quoted:false,normalized:false,selfReparse:false,ancestorReparse:false,scanComplete:false}};
   const result=fixtureDiagnostic(1000,raw,raw),text=JSON.stringify(result);assert.ok(Buffer.byteLength(text)<=8192);assert.ok(result.rows.length<=80);
-  assert.equal(result.truncated,false);assert.equal(result.rows.length,59);assert.deepEqual(result.rows[58].readback,['host_config_unverified',false]);
+  assert.equal(result.truncated,false);assert.equal(result.rows.length,60);assert.deepEqual(result.rows[59].readback,['host_config_unverified',false]);
 });
 
 test('canonical detail separates original rejection predicates from unknown binding and incomplete walks',()=>{
@@ -269,7 +278,7 @@ test('canonical detail separates original rejection predicates from unknown bind
 test('canonical detail closes raw metadata and the paired payload survives the release failure filter',()=>{
   let getters=0;const raw={at:'DATE_CANARY',method:'true',argc:99,arg:{path:'PATH_CANARY'},nonempty:'true',same:'true',hostFailure:'true',code:'EXCEPTION_CANARY',rooted:'true',unc:'false',quoted:'false',normalized:'true',selfReparse:'false',ancestorReparse:'false',scanComplete:'true',reason:'REASON_CANARY',sid:'SID_CANARY'};Object.defineProperty(raw,'path',{get(){getters++;return 'GETTER_CANARY';}});
   const detail=canonicalDetail(raw,'host_config_unverified');assert.equal(detail.at,null);assert.equal(detail.method,null);assert.equal(detail.argc,null);assert.equal(detail.arg,'unavailable');assert.equal(detail.code,'unavailable');assert.equal(detail.reason,'unavailable');assert.equal(getters,0);assert.doesNotMatch(JSON.stringify(detail),/CANARY/);
-  const payload=fixtureDiagnostic(1,{canonical:raw},{canonical:raw}),message=JSON.stringify(payload);assert.ok(Buffer.byteLength(message)<=8192);assert.equal(payload.rows.length,59);assert.equal(payload.nativeActualContextObserved,false);assert.deepEqual(payload.canonical.reason,['unavailable','unavailable']);assert.doesNotMatch(message,/CANARY/);
+  const payload=fixtureDiagnostic(1,{canonical:raw},{canonical:raw}),message=JSON.stringify(payload);assert.ok(Buffer.byteLength(message)<=8192);assert.equal(payload.rows.length,60);assert.equal(payload.nativeActualContextObserved,false);assert.deepEqual(payload.canonical.reason,['unavailable','unavailable']);assert.doesNotMatch(message,/CANARY/);
   let assertion;try{assert.equal('blocked','starting',message);}catch(error){assertion=error;}assert.equal(assertion.code,'ERR_ASSERTION');
   const block='not ok 1 - controlled fixture\n  ---\n  message: '+assertion.message+'\n  ...\n# Subtest: next\n';const retained=block.match(/not ok [\s\S]*?(?=\n# Subtest:|\n1\.\.|$)/g);assert.equal(retained.length,1);assert.ok(retained[0].includes('"canonical"'));assert.ok(retained[0].includes('"scanComplete"'));assert.doesNotMatch(retained[0],/CANARY/);
 });

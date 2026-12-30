@@ -1,5 +1,6 @@
 'use strict';
 const {parseDecision} = require('./decision-parser.cjs');
+const {activeCheckpoint,forecastStats} = require('./btc-cycles.cjs');
 const {marketFingerprint,quoteStatuses,snapshot,sanitizeObservation,sanitizeSpot,sanitizeStrengthEvidence,researchEntryAllowed} = require('../extension/public-records.js');
 const {validatePng,MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {sideMaximumCents} = require('../extension/estimate.js');
@@ -26,7 +27,37 @@ function publicFields(value, keys) {
   return value && Object.fromEntries(keys.filter(key=>Object.hasOwn(value,key)).map(key=>[key,value[key]]));
 }
 
-function forecastState(packet) {
+function sanitizeMatchedPayouts(value, asOf) {
+  const checkedAt=value?.checkedAt;
+  if(!Number.isSafeInteger(checkedAt)||checkedAt<=0||!Number.isFinite(asOf)
+    ||checkedAt>asOf||asOf-checkedAt>=900000)return null;
+  function windowCounts(row,limit){
+    const {wins,losses,coverage}=row??{};
+    if(!Number.isSafeInteger(wins)||wins<0||!Number.isSafeInteger(losses)||losses<0
+      ||wins+losses>limit||!['complete','partial'].includes(coverage))return null;
+    return {wins,losses,coverage};
+  }
+  const last14Days=windowCounts(value.last14Days,14*96+1);
+  const latest100=windowCounts(value.latest100,100);
+  const empty=value.last14Days===undefined&&value.latest100===undefined;
+  if(!empty&&(!last14Days||!latest100))return null;
+  const result=empty?{checkedAt}:{checkedAt,last14Days,latest100};
+  const {index,payoutProbability}=value.interval??{};
+  if(Number.isInteger(index)&&index>=0&&index<30&&Number.isFinite(payoutProbability)
+    &&payoutProbability>=0&&payoutProbability<=1
+    &&(payoutProbability===.5||latest100&&(latest100.wins+latest100.losses)>0)){
+    result.interval={index,payoutProbability};
+  }
+  return empty&&!result.interval?null:result;
+}
+
+function payoutSummary(row){
+  if(!row)return {wins:null,losses:null,sample:null,actualRate:null,coverage:'unknown'};
+  const {wins,losses,coverage}=row,sample=wins+losses;
+  return {wins,losses,sample,actualRate:sample?wins/sample:null,coverage};
+}
+
+function forecastState(packet, matchedPayouts=packet?.matchedPayouts) {
   if (packet?.schemaVersion !== 'btc-context/v1' || !packet.current
     || Buffer.byteLength(JSON.stringify(packet)) > MAX_CONTEXT_BYTES) {
     throw Error('invalid context');
@@ -35,12 +66,27 @@ function forecastState(packet) {
   const observation=current.observation?sanitizeObservation(current.observation):null;
   const spotContext=sanitizeSpot(current.spotContext);
   const asOf=Date.parse(packet.asOf);
+  const market=snapshot(observation,spotContext,false,'unknown',asOf);
+  const checkpoint=activeCheckpoint(Date.parse(observation?.window?.end)-asOf);
+  const chart=current.liveUsable===true && market.liveUsable && checkpoint!==null
+    && packet.btcCycleStats?.secondsLeft===checkpoint ? packet.btcCycleStats : null;
+  const payouts=sanitizeMatchedPayouts(matchedPayouts,asOf);
+  const matched={last14Days:payoutSummary(payouts?.last14Days),latest100:payoutSummary(payouts?.latest100)};
+  let entryIntervalEstimate;
+  if(payouts?.interval){
+    const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end);
+    const index=Math.floor((asOf-start)/30000);
+    if(end-start===900000&&asOf>=start&&asOf<end&&index===payouts.interval.index){
+      entryIntervalEstimate=payouts.interval;
+    }
+  }
   const state={
     schemaVersion:packet.schemaVersion,asOf:packet.asOf,
+    ...forecastStats(chart),
     current:{
       ...publicFields(current,['status','usable','liveUsable','liveMissing','missing','liveQuoteFreshnessMs','selectedSide','units']),
       observation,spotContext,
-      quoteStatus:snapshot(observation,spotContext,false,'unknown',asOf).quoteStatus,
+      quoteStatus:market.quoteStatus,
       ...(current.liveQuoteStatus?{liveQuoteStatus:quoteStatuses(observation,asOf,5000)}:{}),
       derivedQuoteEstimates:current.derivedQuoteEstimates?.map(value=>publicFields(value,['side','bidCents','askCents',
         'estimated','executable','liquidity','sourceSide','sourceObservedAt','sourceProvenance','method','meaning'])),
@@ -55,14 +101,16 @@ function forecastState(packet) {
       'conditionalContextProxy','settlementProbability','fillProbability','profitabilityVerified']),
     planningCostBasis:publicFields(packet.planningCostBasis,['declaredSettlementFeeCents','effectiveSettlementFeeCents',
       'minimumExitReserveCents','basis','actualFeeStatus']),
+    matchedPayouts:matched,
+    ...(entryIntervalEstimate?{entryIntervalEstimate}:{}),
     screenshot:packet.screenshot?.metadata?publicFields(packet.screenshot,
       ['optedIn','available','reason','metadata','scope','researchOnly']):undefined,
   };
   return fitContextBudget({...state,packetBudget:{maxBytes:MAX_CONTEXT_BYTES,serializedBytes:0}});
 }
 
-function forecastRequest(packet, image = null) {
-  const state=forecastState(packet);
+function forecastRequest(packet, image = null, matchedPayouts) {
+  const state=forecastState(packet,matchedPayouts);
   if (image) validatePng(image.dataUrl);
   const request = {
     model:'~typesafe/jev-latest', state:image
@@ -81,6 +129,11 @@ function forecastRequest(packet, image = null) {
     },
   };
   request.questions.settlement_yes.instructions+=' decisionMath gives sampled BTC context movement, target gap and time to cutoff. Its crossing proxy and movement bands are uncalibrated zero-drift scenarios, not the final-sixty-second CF BRTI settlement probability. Respect coverage gaps and basis uncertainty; do not convert them into certainty.';
+  if(state.btcCycleStats) request.questions.settlement_yes.instructions+=
+    ' Use both btcCycleStats rates as context for the current event-price side at the latest elapsed secondsLeft checkpoint. '+
+    'crossPercent estimates a later move across the target, including reversals. winPercent estimates how often that side finishes ahead on the event display. For NO it estimates a NO close. '+
+    'These rates need not sum to 100. Counts are rolling window sizes. Neither rate measures official settlement probability or authorizes entry.';
+  request.questions.settlement_yes.instructions+=' Treat matchedPayouts as historical context only. Respect sample size and coverage. entryIntervalEstimate.payoutProbability is a rolling estimate from 0 to 1 of a winning payout across both entry sides in this half-minute since market open, indexed from zero. Neither metric establishes the current YES probability, a fill, realized profit, expected net value or permission to enter.';
   request.questions.action.instructions+=' YES or NO identifies a supported hypothetical entry or additional-exposure scenario. WAIT means this recommendation does not support either scenario. These labels are analytical outputs, not execution permissions. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
   request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Jev development and operating expense does not lower trading strength; trading-fee and settlement uncertainty still matter. Never raise a score to meet an opportunity quota.';
   for (const question of Object.values(request.questions)) question.instructions="Use the supplied numerical facts and scenario math to return research recommendations, strategic strength and uncertainty. Your outputs are advisory: they do not decide whether a transaction occurs, authorize transactions or place orders. A separate application controls any subsequent action. "+question.instructions;
@@ -129,9 +182,9 @@ function forecastIo(operation,signal,discard=()=>{}) {
     },error=>{if(settled)return;settled=true;detach();reject(error);});
   });
 }
-async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch, image = null, now=Date.now) {
+async function requestForecast(packet, key, signal, fetchImpl = globalThis.fetch, image = null, now=Date.now, matchedPayouts) {
   let body;
-  try{body=JSON.stringify(forecastRequest(packet,image));}
+  try{body=JSON.stringify(forecastRequest(packet,image,matchedPayouts));}
   catch{throw new ForecastFailure('provider_request_rejected');}
   let response;
   try {
@@ -211,4 +264,4 @@ function fingerprint(packet) {
   const o = packet.current.observation;
   return marketFingerprint(o, packet.current.spotContext);
 }
-module.exports = {parseForecast, forecastState, forecastRequest, requestForecast, recommendation, fingerprint,ForecastFailure};
+module.exports = {parseForecast, forecastState, forecastRequest, requestForecast, recommendation, fingerprint,ForecastFailure,sanitizeMatchedPayouts};

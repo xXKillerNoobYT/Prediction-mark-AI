@@ -36,15 +36,39 @@ async function fixture(options = {}) {
   let now = options.now || Date.parse('2026-11-14T23:34:00Z');
   const label = new Element('div', '', [new Element('span', 'Yes'), new Element('span', '·'), new Element('span', '$TBD or above')]);
   const quote = new Element('div', '', [new Element('span', 'Bid 32¢'), new Element('span', '·'), new Element('span', 'Ask 33¢')]);
-  const h1 = new Element('h1', options.title || 'BTC 15 min · 6:30–6:45 PM EST');
-  const h2 = new Element('h2', 'About');
+  const h1 = new Element('h1', options.title ?? 'BTC 15 min · 6:30–6:45 PM EST');
+  const h2 = new Element('h2',options.split?'About Event contracts FAQ':'About');
+  if(options.faqIcon!==undefined){
+    const button=new Element('button',options.faqIcon);
+    button.getAttribute=name=>name==='aria-label'?(options.faqLabel??'Event contracts FAQ'):null;
+    h2.value='About'+options.faqIcon;
+    h2.querySelectorAll=()=>options.noButton?[]:[button];
+  }
+  const pieces=options.split?[new Element('span',options.range||'6:30–6:45 PM EST'),new Element('span','3:45')]:[];
+  const details=options.split?['Target price',options.strike||'$63,713.28','Source:',options.index||'BRTI',
+    options.card||'$63,713.28 or above'].map(t=>new Element('span',t)):[];
+  if(options.sourceLink){
+    const link=new Element('a',options.index||'BRTI');
+    const parent=new Element('div','Source: '+link.innerText,[link]);
+    parent.childNodes=[{nodeType:3,textContent:'Source: '},link];
+    if(options.hiddenLink)link.checkVisibility=()=>false;
+    details.splice(2,options.duplicateSource?0:2,parent);
+  }
+  if(options.omitRange)pieces.shift();
+  if(options.rangeBelow)details.push(pieces.shift());
+  if(options.duplicateRange)pieces.push(new Element('span',pieces[0].innerText));
+  if(options.noSource)details.splice(2,2);
+  if(options.noTarget)details.splice(0,2);
+  if(options.noCard)details.pop();
+  if(options.extraCard)details.push(new Element('span',options.extraCard));
   let clicks = 0;
   const navigations=[];
   const control = new Element('button','View current event'); control.click=()=>{clicks++;};
   const spotQuote=new Element('span');spotQuote.getAttribute=name=>name==='aria-label'?options.spotPrice:null;
   const paragraph = new Element('p',options.about || about);
-  const body = new Element('body', '', [h1, new Element('section', '', [label, quote]),
-    new Element('section', '', [new Element('header', '', [h2]), paragraph]),...(options.dates||[]).map(value=>new Element('span',value)),...(options.currentControl?[control]:[])]);
+  if(options.hiddenAbout)h2.checkVisibility=()=>false;
+  const body = new Element('body', '', [...pieces,h1,...details,new Element('section', '', [label, quote]),
+    new Element(options.wrapper||'section', '', [new Element('header', '', [h2]), paragraph]),...(options.dates||[]).map(value=>new Element('span',value)),...(options.currentControl?[control]:[])]);
   const nodes = [];
   function walk(node) { for (const child of node.children) { nodes.push(child); walk(child); } }
   walk(body);
@@ -101,11 +125,12 @@ async function fixture(options = {}) {
     Market, CollectorPolicy, PublicRecords, PublicQuoteBridge:options.feed,PublicQuoteFeed:options.networkFeed,Acquisition:require('../extension/acquisition.js'),chrome, URL, Date:ClockDate, location,
     ...(options.manual ? {
       Ticket:{create:()=>({read:()=>({binding:{},ticket:{}}),write(){},owns:()=>false,isWriting:()=>false,
-        dismissCompletion:options.dismissCompletion})},
+        observeCompletion:options.observeCompletion,cancelObservation:options.cancelObservation,dismissCompletion:options.dismissCompletion})},
       ...(options.orderController?{OrderController:{create:()=>options.orderController}}:{}),
       LiveSync:{create:()=>({status:()=>({kind:'PAUSED',generation:0}),setEnabled(){},inspect(){},pause:reason=>({kind:'PAUSED',reason})})},
     } : {}),
     document:{
+      title:options.documentTitle,
       addEventListener(){},
       querySelector(selector) {
         if(options.readFault)throw Error('synthetic public read failed');
@@ -117,7 +142,8 @@ async function fixture(options = {}) {
         if (selector === 'a[href]') return options.hubLinks||[];
         if (selector === '[role="tab"]') return options.hubTabs||[];
         if (selector === 'body *') return nodes;
-        if (selector === 'h2') return [h2];
+        if (selector === 'h1, [role="heading"][aria-level="1"]') return options.duplicateTitle?[h1,h1]:options.title===''?[]:[h1];
+        if (selector === 'h2'||selector==='h2, h3, [role="heading"]') return options.duplicateAbout?[h2,new Element('h2','About')]:[h2];
         if (selector === 'button, a') return options.currentControl ? [control] : [];
         return [];
       },
@@ -308,22 +334,299 @@ test('actual public response sanitizer and cache feed the content capture and pu
   assert.equal(stale.observation.pairs.length,1);assert.equal(stale.observation.pairs[0].provenance,'visible-dom');
 });
 
-test('background supplied public book binds fresh About identity without requiring ticket prices and never renews source age',async()=>{
+const targetQuestion='Will BTC be at or above the $63,713.28 target price at the end of the 15-minute window (6:30 PM - 6:45 PM EST)?';
+const closingRule="Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before 6:45 PM EST on Saturday, November 14, 2026.";
+const targetAbout=targetQuestion+" The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "+closingRule;
+
+test('closing BRTI target at midnight binds the previous day to the dated cutoff',()=>{
+  const text=targetAbout.replace('6:30 PM','11:45 PM').replaceAll('6:45 PM','12:00 AM')
+    .replace('Saturday, November 14','Sunday, November 15').replace('63,713.28','63,713.2');
+  const terms=Market.parseAbout('About '+text,'BTC 15 min · 11:45–12:00 AM EST',null);
+  assert.deepEqual(terms?.window,{start:'2026-11-15T04:45:00.000Z',end:'2026-11-15T05:00:00.000Z'});
+  assert.equal(terms.threshold,'63,713.20');
+  assert.equal(terms.displayThreshold,'63,713.2');
+  assert.equal(Market.matchesQuoteSymbol('BTC15M-26NOV150000-00',terms),true);
+  assert.equal(Market.matchesQuoteSymbol('BTC15M-26NOV140000-00',terms),false);
+});
+
+test('closing BRTI target requires the exact comparison, source, date, window and cutoff',()=>{
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const terms=Market.parseAbout(targetAbout,title,null);
+  assert.equal(terms?.condition,targetQuestion+' '+closingRule);
+  assert.equal(terms.threshold,'63,713.28');
+  assert.equal(terms.cutoff,'6:45 PM EST on Saturday, November 14, 2026');
+  for(const [from,to] of [['at or above','above'],['BRTI','RTI'],['sixty','thirty'],['Saturday','Sunday'],
+    ['6:30 PM','6:15 PM'],['before 6:45','before 6:30'],['November 14','November 31'],['EST','EDT'],
+    ['63,713.28','63,713.289'],['Contracts resolve','Contracts may resolve']]){
+    assert.equal(Market.parseAbout(targetAbout.replace(from,to),title,null),null,from);
+  }
+  assert.equal(Market.parseAbout(targetAbout+' '+targetQuestion,title,null),null);
+  assert.equal(Market.parseAbout(targetAbout,'BTC 15 min · 6:45–7:00 PM EST',null),null);
+  assert.equal(Market.parseAbout(targetAbout,title,{...terms.window,end:'2026-11-15T00:00:00Z'}),null);
+  const mismatched=PublicRecords.sanitizeObservation({sourceUrl:'https://robinhood.com/events/fixture',title,
+    terms:{...terms,threshold:'63,713.29'},window:terms.window,observedAt:'2026-11-14T23:34:00Z'});
+  assert.equal(mismatched.terms,null);
+});
+
+test('rendered RTI link permits a gap before the period only, preserving contract identity',()=>{
+  const title='BTC 15 min · 6:30–6:45 PM EST';
+  const baseline=Market.parseAbout(targetAbout,title,null);
+  assert.equal(baseline?.threshold,'63,713.28');
+  const rendered='About '+targetAbout.replace('(RTI).','(RTI) .');
+  assert.deepEqual(Market.parseAbout(rendered,title,null),baseline);
+  for(const replacement of ['(RTI)','(RTI) !','(RTI) extra .','(BRTI) .','(RTI) ..']){
+    assert.equal(Market.parseAbout(rendered.replace('(RTI) .',replacement),title,null),null);
+  }
+  for(const [from,to] of [['at or above','above'],['sixty','thirty'],['6:45 PM EST on','6:30 PM EST on'],
+    ['Bitcoin Real-Time Index','other index'],['63,713.28','TBD']]){
+    assert.equal(Market.parseAbout(rendered.replace(from,to),title,null),null);
+  }
+  assert.equal(Market.parseAbout(rendered+' '+targetQuestion.replace('63,713.28','63,713.29'),title,null),null);
+  assert.equal(Market.parseAbout(rendered+' Exception: equality resolves to No.',title,null),null);
+});
+
+test('UUID and slug events without a heading require exact title, visible About and current paired public evidence',async()=>{
   const Feed=require('../extension/public-quote-feed.js'),now=Date.parse('2026-11-14T23:34:00Z');
-  const eventId='11111111-1111-1111-1111-111111111111',id='22222222-2222-2222-2222-222222222222',symbol='KXBTC15M-SYNTHETIC';
-  const metadata={event:{id:eventId,name:'BTC 15 min · 6:30–6:45 PM EST',urlSlugs:['fixture'],longDescription:about,
+  const eventId='11111111-1111-4111-8111-111111111111',id='22222222-2222-4222-8222-222222222222';
+  const name='BTC 15 min · 6:30–6:45 PM EST',symbol='BTC15M-26NOV141845-45',url='https://robinhood.com/events/'+eventId;
+  const slug='btc-15-min-6-30-pm-6-45-pm-est-nov-14-2026';
+  const metadata={event:{id:eventId,name,state:'ARSENAL_EVENT_STATE_ACTIVE',urlSlugs:[slug],
+    longDescription:targetAbout,eventContracts:{'0':{id,eventId,symbol,displayShortName:'$63,713.28 or above',
+      floorStrikeValue:'63713.28',openDate:'2026-11-14T23:30:00Z',exchange:'EXCHANGE_SOURCE_ROTHERA',tradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'}}}};
+  const book={status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:'inactive',
+    yes_bid_price:'0.32',yes_ask_price:'0.33',no_bid_price:'0.74',no_ask_price:'0.75',updated_at:'2026-11-14T23:33:59Z'}}]};
+  const records=[];
+  for(const [path,body] of [['prediction-markets/v1/events/'+eventId,metadata],['marketdata/event/contract/quotes/v1/?ids='+id,book]]){
+    records.push(...Feed.sanitizeResponse(Feed.classifyRequest('https://api.robinhood.com/'+path),body,new Date(now-500).toISOString()));
+  }
+  const options={networkFeed:Feed,url:url+'?source=expired_settled_banner',documentTitle:name+' | Robinhood',title:'',about:targetAbout.replace('(RTI).','(RTI) .')};
+  const publicBook={status:'fresh',records};
+  const page=await fixture(options);
+  const check=f=>f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).titleCheck;
+  const result=await page.capturePair(1,{publicBook});
+  assert.equal(result.status,'captured');
+  assert.equal(check(page),'tab_title');
+  for(const [expected,overrides] of [
+    ['heading_missing',{documentTitle:''}],['heading_conflict',{title:'Ethereum'}],
+    ['heading_ambiguous',{duplicateTitle:true}],['about_unverified',{hiddenAbout:true}],
+    ['heading',{title:name}]
+  ]){
+    const f=await fixture({...options,...overrides});
+    const reply=await f.capturePair(1,{publicBook});
+    assert.equal(check(f),expected);
+    assert.equal(reply.status,expected==='heading'?'captured':'incomplete');
+  }
+  const saved=PublicRecords.sanitizeObservation(result.observation);
+  assert.equal(saved.selectedSide,null);assert.equal(saved.exchangeContractId,id);
+  assert.equal(saved.terms.condition,targetQuestion+' '+closingRule);
+  assert.deepEqual(saved.pairs.map(p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+  assert.ok(saved.pairs.every(p=>p.provenance==='companion-public-book'&&!p.quoteEvidence.nativeTicketQuote
+    &&p.observedAt==='2026-11-14T23:33:59.000Z'));
+  assert.equal(page.clicks(),0);assert.deepEqual(page.navigations,[]);
+  const canonical=url.replace(eventId,slug);
+  const split={...options,title:'BTC 15 min',split:true,url:canonical+'?source=prediction_hub_card'};
+  // A successor can render its complete dated header before all four prices.
+  const previousEnd=Date.parse('2026-11-14T23:30:00Z');
+  const prior={collectorCommandId:7,windowEnd:previousEnd,cutoff:previousEnd,controlAttempted:true,hubAttempted:false,
+    reloads:0,lastReloadAt:null,lastProgressAt:now-6000,startedAt:previousEnd,lastNow:now-6000};
+  for(const missing of ['YES.bid','YES.ask','NO.bid','NO.ask','reader']){
+    const route=missing.startsWith('NO')?options.url:split.url;
+    const next=await fixture({...split,url:route,now:now-6000,state:{collectorRecovery:{...prior}}});
+    const partial=structuredClone(publicBook);
+    if(missing!=='reader'){
+      const [side,field]=missing.split('.');
+      partial.records.find(record=>record.type==='quote').value.book[side][field]=null;
+    }
+    next.setNow(now);
+    const waiting=await next.capturePair(1,missing==='reader'?{}:{publicBook:partial});
+    const diag=next.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+    assert.equal(waiting.status,'incomplete');
+    assert.equal(waiting.observation,null);
+    assert.equal(waiting.eventIndex,undefined);
+    assert.equal(diag.publicFeedReason,missing==='reader'?'reader_unavailable':'quote_missing');
+    assert.equal(diag.titleCheck,'book_unverified');
+    assert.equal(diag.plannedAction,'WAIT',missing);
+    assert.deepEqual(next.navigations,[]);
+    assert.equal(next.state.collectorReadyCommandId,null);
+    assert.equal(next.state.collectorRecovery.windowEnd,previousEnd+900000);
+    const recovered=await next.capturePair(2,{publicBook});
+    assert.equal(recovered.status,'captured');
+    assert.equal(recovered.observation.selectedSide,null);
+    assert.equal(recovered.observation.pairs.length,2);
+    assert.equal(next.clicks(),0);
+  }
+  // An unbound UUID, wrong dated slug or mismatched book cannot replace the old recovery clock.
+  const mismatch=structuredClone(publicBook);
+  mismatch.records.find(record=>record.type==='quote').value.instrumentId=eventId;
+  for(const [route,input] of [[options.url,{}],[canonical.replace('nov-14','nov-13'),{}],[canonical,{publicBook:mismatch}]]){
+    const bad=await fixture({...split,url:route,now:now-6000,state:{collectorRecovery:{...prior}}});
+    bad.setNow(now);
+    assert.equal((await bad.capturePair(1,input)).status,'incomplete');
+    assert.equal(bad.state.collectorRecovery.windowEnd,previousEnd);
+    assert.equal(bad.state.collectorReadyCommandId,null);
+    assert.equal(bad.navigations.length,1);
+  }
+  for(const [reason,changes] of [
+    ['title_prefix',{documentTitle:'BTC 30 min'}],['label',{title:'Ethereum'}],
+    ['url_path',{url:'https://robinhood.com/events/wrong-market'}],['url_query',{url:canonical+'?source=unexpected'}],
+    ['range_missing',{omitRange:true}],['range_multiple',{duplicateRange:true}],['range_order',{rangeBelow:true}],
+    ['range_mismatch',{range:'6:15–6:30 PM EST'}],['target_missing',{noTarget:true}],['target_mismatch',{strike:'$63,713.29'}],
+    ['source_missing',{noSource:true}],['source_multiple',{sourceLink:true,duplicateSource:true}],
+    ['source_link',{sourceLink:true,hiddenLink:true}],['source_mismatch',{index:'Other'}],
+    ['card_missing',{noCard:true}],['card_multiple',{extraCard:'$63,713.28 or above'}],
+    ['card_multiple',{extraCard:'$65,000.00 or below'}],['card_condition',{card:'$63,713.28 or below'}],
+    ['card_target',{card:'$63,713.29 or above'}],['slug_mismatch',{url:canonical.replace('nov-14','nov-13')}],
+    ['date_conflict',{dates:['November 15, 2026']}]
+  ]){
+    const f=await fixture({...split,...changes});
+    assert.equal((await f.capturePair(1,{publicBook})).status,'incomplete',reason);
+    const msg=f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+    assert.equal(msg.titleCheck,reason==='date_conflict'?'about_unverified':'heading_conflict',reason);
+    assert.equal(PublicRecords.sanitizeCollectorDiagnostics(msg).headingReason,reason);
+    assert.equal(f.clicks(),0);
+  }
+  const midnight=await fixture({...split,now:Date.parse('2026-12-25T05:02:51Z'),range:'12:00–12:15 AM EST',
+    documentTitle:'BTC 15 min · 12:00–12:15 AM EST | Robinhood',
+    url:'https://robinhood.com/events/btc-15-min-12-00-am-12-15-am-est-dec-25-2026',
+    about:targetAbout.replace('6:30 PM','12:00 AM').replaceAll('6:45 PM','12:15 AM')
+      .replace('Saturday, November 14','Friday, December 25')});
+  assert.equal((await midnight.identifyRole()).status,'identified');
+  assert.equal((await midnight.capturePair(1,{publicBook})).status,'incomplete');
+  assert.equal(check(midnight),'book_unverified');
+  for(const route of [split.url,options.url]){
+    const current=await fixture({...split,url:route,wrapper:route===split.url?'div':'section'});
+    const probe=await current.identifyRole();
+    assert.equal(probe.status,'identified');assert.equal(probe.recoveryOnly,undefined);
+    assert.equal(probe.observation.pairs.length,0);assert.equal(probe.observation.title,name);
+    const warm=await current.capturePair(1,{publicBook});
+    assert.equal(warm.status,'captured');assert.equal(check(current),'split_heading');
+    assert.equal(warm.observation.selectedSide,null);
+    assert.deepEqual(Array.from(warm.observation.pairs,p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+    assert.equal((await current.capturePair(2)).status,'incomplete');assert.equal(current.clicks(),0);
+    current.setNow(Date.parse('2026-11-14T23:45:01Z'));
+    assert.equal((await current.identifyRole()).recoveryOnly,true);
+  }
+  for(const faqIcon of ['ⓘ','']){
+    const page=await fixture({...split,faqIcon,sourceLink:true});
+    assert.equal((await page.identifyRole()).status,'identified');
+    const warm=await page.capturePair(1,{publicBook});
+    assert.equal(check(page),'split_heading');
+    assert.deepEqual(Array.from(warm.observation.pairs,p=>[p.side,p.bid,p.ask]),[['YES',32,33],['NO',74,75]]);
+    assert.equal(warm.observation.selectedSide,null);assert.equal(page.clicks(),0);
+  }
+  const cutoff=Date.parse('2026-11-14T23:45:00Z');
+  const closed=await fixture({...split,now:cutoff,currentControl:true});
+  closed.setNow(cutoff+4999);await closed.capturePair();assert.equal(closed.clicks(),0);
+  closed.setNow(cutoff+5000);await closed.capturePair(2);assert.equal(closed.clicks(),1);
+  await closed.capturePair(3);assert.equal(closed.clicks(),1);
+  const stopped=await fixture({...split,now:cutoff,currentControl:true,state:{enabled:false}});
+  stopped.setNow(cutoff+5000);await stopped.capturePair();assert.equal(stopped.clicks(),0);
+  for(const changes of [{strike:'$63,713.29'},{card:'$63,713.29 or above'},{index:'Other'},
+    {sourceLink:true,index:'Other'},{sourceLink:true,duplicateSource:true},{sourceLink:true,hiddenLink:true},
+    {faqIcon:'ⓘ',noButton:true},{faqIcon:'ⓘ',faqLabel:'Wrong contract'},{faqIcon:'',faqLabel:'Wrong contract'},
+    {title:'ETH 15 min'},{range:'6:15–6:30 PM EST'},{documentTitle:'BTC 15 min · 6:15–6:30 PM EST | Robinhood'},
+    {duplicateAbout:true},{hiddenAbout:true},{duplicateTitle:true},{url:canonical.replace('nov-14','nov-13')}]){
+    const bad=await fixture({...split,...changes});
+    assert.equal((await bad.identifyRole()).status,'unavailable',JSON.stringify(changes));
+    assert.equal((await bad.capturePair(1,{publicBook})).status,'incomplete');
+  }
+  const slugPage=await fixture({...options,url:canonical,title:'BTC Up or Down'});
+  const bySlug=await slugPage.capturePair(1,{publicBook});
+  assert.equal(bySlug.status,'captured');
+  assert.equal(bySlug.observation.sourceUrl,canonical);
+  assert.equal(bySlug.observation.exchangeContractId,id);
+  assert.equal(bySlug.observation.selectedSide,null);
+  const wrongSlug=await fixture({...options,url:canonical.replace('nov-14','nov-13')});
+  assert.equal((await wrongSlug.capturePair(1,{publicBook})).status,'incomplete');
+  assert.equal(check(wrongSlug),'book_unverified');
+  const direction=await fixture({...options,title:'Up / Down',url});
+  const observed=await direction.capturePair(1,{publicBook});
+  assert.equal(observed.status,'captured');assert.equal(observed.observation.selectedSide,null);
+  assert.equal((await direction.capturePair(2)).status,'incomplete');
+  assert.equal(check(direction),'book_unverified');
+  assert.equal((await direction.identifyRole()).status,'unavailable');
+  const excluded=await fixture({...options,url:url+'?source=event_contract_position'});
+  assert.equal(await excluded.capturePair(1,{publicBook}),undefined);
+  for(const overrides of [{documentTitle:'Something went wrong'},{documentTitle:name+' | Fake'},{title:'Ethereum'},
+    {documentTitle:name.replace('6:30','6:15')},{title:'Something went wrong'},{title:'Up/Down',duplicateTitle:true},
+    {about:' '},{duplicateAbout:true},{hiddenAbout:true},
+    {url:url.replace('11111111','22222222')},{dates:['November 15, 2026']},
+    ...[['at or above','above'],['63,713.28','63,713.29'],['sixty','thirty'],['BRTI','other'],['Saturday','Sunday'],
+      ['before 6:45','before 6:30']].map(([a,b])=>({about:targetAbout.replace(a,b)}))]){
+    const bad=await fixture({...options,...overrides});
+    assert.equal((await bad.capturePair(1,{publicBook})).status,'incomplete',JSON.stringify(overrides));
+  }
+  for(const change of [p=>p.records.pop(),p=>p.records[0].receivedAt=new Date(now-5000).toISOString(),
+    p=>p.records[1].value.symbol='BTC15M-26NOV141900-00',p=>p.records[1].value.instrumentId=eventId,
+    p=>p.records[1].value.book.NO.ask=null,p=>p.records[1].value.book.YES.bid=null,
+    p=>p.records[0].value.eventContracts[0].tradability='EVENT_CONTRACT_TRADABILITY_UNTRADABLE']){
+    const bad=structuredClone(publicBook);change(bad);
+    assert.equal((await page.capturePair(2,{publicBook:bad})).status,'incomplete');
+  }
+  page.setNow(now+4000);
+  assert.equal((await page.capturePair(3,{publicBook})).status,'incomplete');
+  const diagnostic=page.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
+  assert.equal(PublicRecords.sanitizeCollectorDiagnostics(diagnostic).publicFeedReason,'quote_stale');
+  const expired=await fixture({...options,currentControl:true,now:Date.parse('2026-11-14T23:45:01Z')});
+  assert.equal((await expired.capturePair(1,{publicBook})).status,'incomplete');
+  assert.equal(expired.clicks(),0);
+  const direct=await fixture({...options,title:name,now:Date.parse('2026-11-14T23:45:01Z')});
+  const recovery=await direct.identifyRole();
+  assert.equal(recovery.status,'identified');assert.equal(recovery.recoveryOnly,true);
+  assert.deepEqual([...recovery.observation.pairs],[]);assert.equal(direct.clicks(),0);
+});
+
+for(const description of [about,targetAbout])
+test((description===about?'background supplied':'closing BRTI target')+' public book binds fresh About identity without requiring ticket prices and never renews source age',async()=>{
+  const Feed=require('../extension/public-quote-feed.js'),now=Date.parse('2026-11-14T23:34:00Z');
+  const eventId='11111111-1111-1111-1111-111111111111',id='22222222-2222-2222-2222-222222222222';
+  const closing=description===targetAbout,symbol=closing?'BTC15M-26NOV141845-45':'KXBTC15M-SYNTHETIC';
+  const metadata={event:{id:eventId,name:'BTC 15 min · 6:30–6:45 PM EST',urlSlugs:['fixture'],
+    longDescription:description.replace('Real Time Index (RTI)','[Real Time Index (RTI)](https://www.cfbenchmarks.com/data/indices/BRTI)').replace('. Contracts','. \n\nContracts'),
     eventContracts:{'0':{id,eventId,symbol,displayShortName:'$63,713.28 or above',floorStrikeValue:'63713.28',openDate:'2026-11-14T23:30:00Z'}}}};
   const book={status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:'active',
     yes_bid_price:'0.32',yes_ask_price:'0.33',no_bid_price:'0.74',no_ask_price:'0.75',updated_at:'2026-11-14T23:33:59Z'}}]};
+  if(closing){
+    metadata.event.state='ARSENAL_EVENT_STATE_ACTIVE';
+    Object.assign(metadata.event.eventContracts[0],{exchange:'EXCHANGE_SOURCE_ROTHERA',tradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE'});
+    book.data[0].data.state='inactive';
+  }
   const records=[];
   for(const [url,body]of [['https://api.robinhood.com/prediction-markets/v1/events/'+eventId,metadata],
     ['https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+id,book]]){
     records.push(...Feed.sanitizeResponse(Feed.classifyRequest(url),body,new Date(now-500).toISOString()));
   }
-  const publicBook={status:'fresh',reason:null,records},f=await fixture({networkFeed:Feed});
+  const rendered=description.replace('(RTI).','(RTI) .');
+  const publicBook={status:'fresh',reason:null,records},f=await fixture({networkFeed:Feed,about:rendered});
   f.quote.value='Unavailable';f.quote.children=[];
-  Object.defineProperty(f.label,'innerText',{configurable:true,get(){throw Error('ticket quote traversal must be skipped for verified network identity');}});
+  if(description===about)Object.defineProperty(f.label,'innerText',{configurable:true,get(){throw Error('ticket quote traversal must be skipped for verified network identity');}});
   const value=await f.capturePair(1,{publicBook}),o=value.observation;
+  assert.equal(value.status,'captured');
+  const saved=PublicRecords.sanitizeObservation(o);
+  const fresh=PublicRecords.quoteStatuses(saved,now,5000),stale=PublicRecords.quoteStatuses(saved,now+4000,5000);
+  assert.deepEqual([fresh.YES.bid,fresh.YES.ask,fresh.NO.bid,fresh.NO.ask],[32,33,74,75]);
+  assert.deepEqual([fresh.YES.status,fresh.NO.status,stale.YES.status,stale.NO.status],['fresh','fresh','stale','stale']);
+  if(closing){
+    assert.equal(f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).publicFeedStatus,'verified');
+    for(const different of [rendered.replace('63,713.28','63,713.29'),rendered.replace('at or above','above')]){
+      const mismatch=await fixture({networkFeed:Feed,about:different});
+      const rejected=await mismatch.capturePair(1,{publicBook});
+      assert.ok(!rejected.observation?.pairs?.some(p=>p.provenance==='companion-public-book'));
+      assert.notEqual(mismatch.messages.filter(m=>m.type==='collectorDiagnostics').at(-1).publicFeedStatus,'verified');
+    }
+    assert.equal(saved.pairs[1].quoteEvidence.symbol,'BTC15M-26NOV141845-45');
+    for(const change of [
+      ([event])=>{event.value.eventContracts[0].exchange='other';},
+      ([event])=>{event.value.eventContracts[0].tradability='EVENT_CONTRACT_TRADABILITY_UNTRADABLE';},
+      ([event,quote])=>{event.value.eventContracts[0].symbol=quote.value.symbol='BTC15M-26NOV141900-00';},
+      ([event,quote])=>{event.value.eventContracts[0].symbol=quote.value.symbol='ETH15M-26NOV141845-45';},
+      ([,quote])=>{quote.value.instrumentId=eventId;},
+      ([,quote])=>{quote.value.symbol='KXBTC15M-26NOV141845-45';},
+    ]){
+      const modified=structuredClone(publicBook);change(modified.records);
+      assert.equal(Feed.readNetwork(saved,modified,now,Market).status,'unavailable');
+    }
+  }
   assert.equal(o.pairs.length,2);assert.equal(o.selectedSide,null);assert.equal(o.exchangeContractId,id);
   assert.ok(o.pairs.every(pair=>pair.provenance==='companion-public-book'));
   assert.equal(o.pairs[0].observedAt,'2026-11-14T23:33:59.000Z');
@@ -331,9 +634,9 @@ test('background supplied public book binds fresh About identity without requiri
   assert.equal(o.pairs[0].quoteEvidence.metadataReceivedAt,new Date(now-500).toISOString());
   f.setNow(now+1000);const repeated=await f.capturePair(2,{publicBook});
   assert.equal(repeated.observation.pairs[0].observedAt,o.pairs[0].observedAt);
-  delete f.label.innerText;
+  if(description===about)delete f.label.innerText;
   f.setNow(now+4000);const expired=await f.capturePair(3,{publicBook});assert.equal(expired.observation.pairs.length,0);
-  const conflict=await fixture({networkFeed:Feed,dates:['November 15, 2026']});
+  const conflict=await fixture({networkFeed:Feed,about:rendered,dates:['November 15, 2026']});
   assert.notEqual((await conflict.capturePair(4,{publicBook})).observation?.pairs?.[0]?.provenance,'companion-public-book');
 });
 
@@ -1082,4 +1385,265 @@ test('valid partial feed evidence preserves actual prices without falling back t
  assert.equal(o.pairs[0].provenance,'page-public-feed');assert.equal(o.pairs[0].bid,32);assert.equal(o.pairs[0].ask,33);
  assert.equal(o.pairs[1].bid,74);assert.equal(o.pairs[1].ask,null);assert.equal(o.sourceHealth.sourceStatus,'fresh');
  assert.equal(o.pairs[1].observedAt,o.sourceHealth.lastSourceUpdateAt);assert.ok(o.exchangeContractId);
+});
+
+for(const action of ['PAUSE','OFF','CANCEL','READ'])test(action+' during delayed Manual receipt preserves one dispatch and invalidates before Stop acknowledgement',async()=>{
+  const now=Date.parse('2026-11-14T23:34:00Z'),gate=Promise.withResolvers();
+  let submissions=0,observations=0,canceled=0;
+  const order={kind:'UNKNOWN',review:{id:'review'},nativeOutcome:{observationPending:true}};
+  const f=await fixture({manual:true,now,state:{jevRunning:true,safetyState:'healthy'},
+    orderController:{async submit(){submissions++;return order;},status:()=>order,reconcile:()=>({...order,snapshot:{binding:{}}}),pause(){order.paused=true;}},
+    async observeCompletion(message,check){assert.equal(check(),true);observations++;await gate.promise;return {donePending:true};},
+    cancelObservation(){canceled++;}});
+  const request=message=>new Promise(resolve=>f.receive(message,resolve));
+  await request({type:'privateTicket',event:'COMMIT',tabId:1,commandId:8,reviewId:'review',expiresAt:now+800});
+  const observe={type:'observeOwnedCompletion',tabId:1,generation:8,reviewId:'review',attemptId:'attempt',submitRequestId:'submit',observeUntil:now+60000};
+  assert.equal(f.receive(observe,()=>assert.fail(),{id:'fixture-extension',tab:{id:1}}),false);
+  assert.equal(await request({...observe,generation:7}),null);
+  const pending=request(observe);
+  f.setNow(now+39000);
+  await request({type:'privateTicket',event:action,tabId:1,commandId:9,expiresAt:now+40000});
+  assert.equal(canceled,action==='READ'?0:1);
+  gate.resolve();
+  const reply=await pending;
+  if(action==='READ')assert.equal(reply.attemptId,'attempt');
+  else assert.equal(reply,null);
+  assert.equal(submissions,1);assert.equal(observations,1);
+});
+
+test.describe('BTC settlement formats',()=>{
+  const Feed=require('../extension/public-quote-feed.js'),Public=require('../extension/public-records.js');
+  const {pair}=require('../extension/acquisition.js');
+  const {createPublicBookReader}=require('../companion/public-book.cjs');
+  const Proof=require('../extension/public-settlement-proof.js');
+  const Settlement=require('../companion/public-settlement.cjs');
+  const {createSafetySupervisor,assess}=require('../companion/safety-supervisor.cjs');
+  const {frame,evaluate}=require('../scripts/rollover-soak.cjs');
+  const iso=t=>new Date(t).toISOString(),base=Date.parse('2026-11-14T23:00:00Z'),quarter=900000;
+  const connection={connected:true,generation:'fixture',instanceId:'fixture',disconnectSequence:0,hardDisconnectSequence:0};
+  function round(i,closing){
+    const start=base+i*quarter,end=start+quarter;
+    const clock=j=>(6+Math.floor(j/4))+':'+String(j%4*15).padStart(2,'0');
+    const open=clock(i),close=clock(i+1),title='BTC 15 min · '+open+'–'+close+' PM EST';
+    const target='63,71'+i+'.2',source="CF Benchmarks' BRTI before ";
+    const about=closing?'Will BTC be at or above the $'+target+' target price at the end of the 15-minute window ('+open+' PM - '+close+' PM EST)? '+
+      "The price used to determine this market is based on CF Benchmarks' corresponding Real Time Index (RTI). "+
+      "Contracts resolve based on the simple average of the sixty seconds of CF Benchmarks' Bitcoin Real-Time Index (BRTI) before "+close+' PM EST on Saturday, November 14, 2026.'
+      :'Will the price of Bitcoin be at or above the $'+target+' target price? If the simple average of the sixty seconds of '+source+close+
+      ' PM EST on November 14, 2026 is at least the simple average of the sixty seconds of '+source+open+' PM EST on November 14, 2026, then the market resolves to Yes.';
+    const slug='btc-synthetic-'+i,url='https://robinhood.com/events/'+slug;
+    const eventId='11111111-1111-4111-8111-11111111111'+i,id='22222222-2222-4222-8222-22222222222'+i;
+    const symbol=(closing?'':'KX')+'BTC15M-26NOV14'+(12+Number(close[0]))+close.slice(-2)+'-'+close.slice(-2);
+    const contract={id,eventId,symbol,openDate:iso(start),displayShortName:'$'+target+' or above',floorStrikeValue:target.replace(',',''),
+      tradability:'EVENT_CONTRACT_TRADABILITY_TRADABLE',...(closing?{exchange:'EXCHANGE_SOURCE_ROTHERA'}:{})};
+    const meta={event:{id:eventId,name:title,urlSlugs:[slug],state:'ARSENAL_EVENT_STATE_ACTIVE',longDescription:about,eventContracts:{0:contract}}};
+    const book=t=>({status:'SUCCESS',data:[{status:'SUCCESS',data:{instrument_id:id,symbol,state:closing?'inactive':'active',
+      yes_bid_price:'0.32',yes_ask_price:'0.33',no_bid_price:'0.66',no_ask_price:'0.67',updated_at:iso(t-100)}}]});
+    return {title,about,url,start,end,closing,id,symbol,meta,book};
+  }
+  async function run(formats,firstOffset=11000){
+    let current=round(0,formats[0]),now=base+11000,cycle=0;
+    const event=await fixture({...current,now,currentControl:true,networkFeed:Feed});
+    const btc=await fixture({url:'https://robinhood.com/crypto/BTC',title:'Bitcoin',now});
+    const reader=createPublicBookReader({now:()=>now,fetchImpl:async url=>{
+      const expected='https://api.robinhood.com/prediction-markets/v1/events/'+current.url.split('/').pop()+'?hydrateContractGroups=true';
+      assert.ok(url===expected||url==='https://api.robinhood.com/marketdata/event/contract/quotes/v1/?ids='+current.id);
+      return Response.json(url===expected?current.meta:current.book(now));
+    }});
+    const results=[];
+    for(const [i,closing] of formats.entries()){
+      if(i){
+        event.setNow(current.end);
+        assert.equal((await event.capturePair(++cycle)).status,'incomplete');
+        assert.equal(event.state.collectorStatus,'boundary_wait');
+        event.setNow(current.end+5000);
+        assert.equal((await event.capturePair(++cycle)).status,'incomplete');
+        assert.equal(event.clicks(),i);
+        current=round(i,closing);
+        event.setNow(current.start+6000);event.route(current.url);event.round(current.title,current.about);
+        assert.equal((await event.capturePair(++cycle)).status,'incomplete');
+        assert.equal(event.state.collectorStatus,'verifying');
+      }
+      now=current.start+(i?11000:firstOffset);event.setNow(now);btc.setNow(now);
+      const publicBook=await reader.read(current.url);
+      assert.equal(publicBook.status,'fresh',publicBook.reason);
+      const at=iso(now),publicSpot={price:'$63,725.00',observedAt:at,lastReadAt:at,lastSourceUpdateAt:at,sourceStatus:'fresh',
+        sourceEvidence:{kind:'robinhood-public-btc',pairId:'3d961844-d360-45fc-989b-f6fca761d511',symbol:'BTCUSD',sourceUpdatedAt:at,receivedAt:at}};
+      const request={cycleId:++cycle,generation:'fixture'};
+      const e=await event.capturePair(cycle,{publicBook}),b=await btc.capturePair(cycle,{publicSpot});
+      assert.equal(e.status,'captured');assert.equal(b.status,'captured');
+      assert.equal(event.state.collectorStatus,current.end-now<=60000?'burst':'observing');
+      const result=pair(e,b,request,now);
+      assert.equal(result.status,'paired');
+      const o=Public.sanitizeObservation(result.observation),spot=Public.sanitizeSpot(result.spot);
+      const s=Public.snapshot(o,spot,false,'recording',now);
+      assert.equal(s.liveUsable,true);assert.equal(o.sourceUrl,current.url);
+      assert.equal(o.exchangeContractId,current.id);assert.equal(o.window.start,iso(current.start));
+      assert.equal(o.pairs[0].quoteEvidence.symbol,current.symbol);
+      const {YES,NO}=s.quoteStatus;
+      assert.deepEqual([YES.bid,YES.ask,NO.bid,NO.ask],[32,33,66,67]);
+      assert.deepEqual([YES.status,NO.status,s.spotStatus],['fresh','fresh','fresh']);
+      assert.equal(assess({connection,snapshot:s},now).ready,true);
+      assert.equal(assess({connection,snapshot:s,executionUncertain:true},now).ready,false);
+      assert.equal(Public.snapshot(o,spot,false,'recording',now+5000).liveUsable,false);
+      assert.equal(pair(e,{...b,cycleId:cycle-1},request,now).status,'incomplete');
+      assert.equal(pair(e,{...b,readAt:iso(now-2001)},request,now).status,'skewed');
+      if(i)assert.equal(Feed.readNetwork(o,results.at(-1).publicBook,now,require('../extension/market.js')).status,'unavailable');
+      results.push({o,s,now,closing,publicBook,current});
+    }
+    return results;
+  }
+  for(const [name,formats] of [['legacy',[false,false,false,false,false]],['Rothera',[true,true,true,true,true]],
+    ['format switch',[false,false,true,true,false]]]){
+    test(name+' four successive rollovers with actual collector, book reader, pairing and stale rejection',async()=>{
+      const rows=await run(formats);
+      assert.equal(new Set(rows.map(r=>r.o.roundKey)).size,5);
+    });
+  }
+  for(const formats of [[false,false],[true,true],[false,true],[true,false]]){
+    const label=formats.map(closing=>closing?'Rothera':'legacy').join(' to ');
+    test(label+' normal boundary grace, incomplete successor and pre-cutoff incident',async()=>{
+      const [last,next]=await run(formats,quarter-1000);
+      let now=last.now;
+      const boundary=createSafetySupervisor({now:()=>now});
+      assert.equal(boundary.observe({connection,snapshot:last.s}).ready,true);
+      now=last.current.end;
+      const gap=boundary.observe({connection,snapshot:{...last.s,liveUsable:false}});
+      assert.equal(gap.boundaryGrace,true);
+      assert.equal(gap.recoveryDeadline,iso(now+120000));
+      now=next.now;assert.equal(boundary.observe({connection,snapshot:next.s}).ready,true);
+      const [prior]=await run([formats[0]],quarter-20000);
+      const intent={startedAt:base+1000,generation:'fixture',instanceId:'fixture'};
+      now=prior.now;
+      const interrupted=createSafetySupervisor({now:()=>now});
+      interrupted.observe({connection,snapshot:prior.s});
+      now=next.now;
+      const partial={...next.s,sourceHealth:{...next.s.sourceHealth,sourceStatus:'unknown'},liveUsable:false,liveMissing:['event source freshness unverified']};
+      const waiting=interrupted.observe({connection,snapshot:partial});
+      assert.equal(waiting.ready,false);
+      const compatible=formats[0]===formats[1];
+      assert.equal(waiting.dataRecoveryEligible,compatible);
+      now=next.now+500;interrupted.observe({connection,snapshot:next.s});
+      assert.equal(interrupted.recoverData(intent),compatible);
+      now=prior.now;
+      const interruptedBefore=createSafetySupervisor({now:()=>now});
+      interruptedBefore.observe({connection,snapshot:prior.s});
+      now+=6000;
+      const stale={...prior.s,liveUsable:false,liveMissing:['event source freshness unverified']};
+      assert.equal(interruptedBefore.observe({connection,snapshot:stale}).acquisitionGrace,true);
+      now+=5100;
+      const incident=interruptedBefore.observe({connection,snapshot:stale});
+      assert.equal(incident.state,'paused');
+      assert.equal(incident.ready,false);
+      now=prior.current.end;
+      assert.equal(interruptedBefore.observe({connection,snapshot:stale}).state,'paused');
+      now=next.now;
+      assert.equal(interruptedBefore.observe({connection,snapshot:next.s}).resumeAvailable,compatible);
+      assert.equal(interruptedBefore.recoverData({...intent,instanceId:'different'}),false);
+      assert.equal(interruptedBefore.recoverData(intent),compatible);
+      assert.equal(interruptedBefore.status().ready,compatible);
+      if(!compatible)assert.equal(interruptedBefore.resume(incident.incidentId),false);
+      now=prior.now;
+      const uncertain=createSafetySupervisor({now:()=>now});
+      uncertain.observe({connection,snapshot:prior.s});
+      now+=500;
+      assert.equal(uncertain.observe({connection,snapshot:prior.s,executionUncertain:true}).state,'paused');
+      now=next.now;
+      assert.equal(uncertain.observe({connection,snapshot:next.s}).ready,false);
+      assert.equal(uncertain.recoverData(intent),false);
+      assert.ok(uncertain.status().reasons.includes('execution_uncertain'));
+    });
+  }
+  for(const closing of [false,true])test((closing?'Rothera':'legacy')+' stale-before-cutoff requires verified successor evidence and preserves Stop',async()=>{
+    const [prior,next]=await run([closing,closing],quarter-20000);
+    for(const bad of ['stop','clock','identity','missingTerms','condition','symbol','source','incomplete','stale','skew','hardDisconnect','wrongInstrument','worker','side','receipt']){
+      let now=prior.now;
+      const store={supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}};
+      const supervisor=createSafetySupervisor({now:()=>now,store});
+      supervisor.observe({connection,snapshot:prior.s});
+      now+=6000;
+      const stale={connection,snapshot:{...prior.s,liveUsable:false}};
+      supervisor.observe(stale);
+      now+=6000;assert.equal(supervisor.observe(stale).state,'paused');
+      now=next.now;
+      const input=structuredClone({connection,snapshot:next.s}),s=input.snapshot;
+      if(bad==='stop')input.collectorStopped=true;
+      if(bad==='clock')now=prior.now-1;
+      if(bad==='identity')input.identityConflict=true;
+      if(bad==='missingTerms')delete s.terms;
+      if(bad==='condition')s.terms.condition=s.terms.condition.replace(closing?'at or above':'at least','above');
+      if(bad==='symbol')s.quoteStatus.YES.quoteEvidence.symbol='BTC15M-26NOV142345-45';
+      if(bad==='source')s.terms.source='spot';
+      if(bad==='incomplete')s.quoteStatus.NO.bid=null;
+      if(bad==='stale')s.quoteStatus.NO.quoteEvidence.metadataReceivedAt=iso(now-5000);
+      if(bad==='skew')s.acquisition.pairSkewMs=25;
+      if(bad==='hardDisconnect')input.connection.hardDisconnectSequence=1;
+      if(bad==='wrongInstrument')s.quoteStatus.YES.quoteEvidence.instrumentId=prior.current.id;
+      if(bad==='worker')delete input.connection.instanceId;
+      if(bad==='side')s.quoteStatus.NO.side='YES';
+      if(bad==='receipt')s.quoteStatus.YES.quoteEvidence.receivedAt=iso(now-101);
+      supervisor.observe(input);
+      if(bad==='stop')supervisor.observe({connection,snapshot:next.s});
+      assert.equal(supervisor.recoverData({startedAt:base+1000,generation:'fixture',instanceId:'fixture'}),false,bad);
+      assert.equal(supervisor.status().ready,false,bad);
+      const status=supervisor.status();
+      assert.equal(status.resumeAvailable,false,bad);
+      assert.equal(Public.publicFeedResumeProof(status),null,bad);
+      assert.equal(supervisor.resume(status.incidentId),false,bad);
+    }
+  });
+  test('separate feed health from settlement proof, ratings recovery and rollover report',async()=>{
+    for(const {o,s,now,closing,current} of await run([false,true])){
+      const binding={sourceUrl:o.sourceUrl,roundKey:o.roundKey,contractFingerprint:Public.contractFingerprint(o)};
+      const proof=Proof.captureIdentity(o,binding,now),identity=Settlement.identityFromObservation(o);
+      assert.equal(proof?.symbol,current.symbol,'extension settlement identity');
+      assert.equal(identity?.symbol,current.symbol,'companion settlement identity');
+      assert.equal(Settlement.sanitizeIdentity({...proof,symbol:closing?'KX'+current.symbol:current.symbol.slice(2)}),null);
+      const row=frame({...s,observerConnection:connection,providerRunning:false,providerState:'configured_stopped'},now-5,now);
+      const report=evaluate(row);
+      assert.equal(report.paired,true);assert.equal(report.btcFresh,true);
+      assert.equal(report.actualFourQuotes,true,'soak report');
+      assert.equal(report.ready,true);
+      const unrelated=structuredClone(s);
+      for(const q of Object.values(unrelated.quoteStatus))q.quoteEvidence.symbol='BTC15M-26NOV142345-45';
+      assert.equal(evaluate(frame({...unrelated,observerConnection:connection},now-5,now)).ready,false);
+      const store={supported:true,load:()=>({version:1,activeId:null,incidents:[]}),save(){}};
+      const supervisor=createSafetySupervisor({now:()=>now,store});
+      supervisor.observe({connection,snapshot:s});
+      const held=supervisor.observe({connection,snapshot:s,executionUncertain:true});
+      assert.equal(held.ready,false);assert.equal(held.ratingsOnlyReady,true,'ratings only under execution hold');
+      assert.equal(held.state,'paused');
+      {
+        const terminal=structuredClone(current.meta),contract=terminal.event.eventContracts[0];
+        terminal.event.state='ARSENAL_EVENT_STATE_INACTIVE';
+        Object.assign(contract,{tradability:'EVENT_CONTRACT_TRADABILITY_UNTRADABLE',resolutionTime:iso(current.end),
+          settlementTime:iso(current.end+500),expirationValue:contract.floorStrikeValue,multiplier:'1'});
+        const time=current.end+1000;
+        const receipt=Settlement.parseSettlement(terminal,identity,time);
+        assert.equal(receipt?.winner,'YES','short decimal equality');
+        assert.equal((await Proof.verifyTerminalProof(proof,{status:'settled',identity,proof:receipt},time))?.winner,'YES');
+        assert.equal(await Proof.verifyTerminalProof(proof,{status:'settled',identity,proof:{...receipt,winner:'NO'}},time),null);
+        if(closing){
+          assert.equal(Settlement.identityFromObservation({...o,pairs:o.pairs.slice(0,1)}),null);
+          const modified=structuredClone(terminal);
+          modified.event.longDescription+=' Get $1 for every contract you own if your prediction is correct. Or close your position before the event resolves. Additional fees apply. Read the full [contract terms and conditions](https://publicfiles.rotheramarkets.com/contract_terms/BTC-T&C.pdf)';
+          assert.equal(Settlement.parseSettlement(modified,identity,time)?.winner,'YES');
+          modified.event.longDescription+=' Exception: equality resolves to No.';
+          assert.equal(Settlement.parseSettlement(modified,identity,time),null);
+        }
+        for(const change of [{expirationValue:null},{resolutionTime:iso(current.end-1)},{displayShortName:'$0.2 or above'},
+          {displayShortName:'$'+identity.threshold+' or below'},{displayShortName:'$12,34.56 or above'},
+          {symbol:'BTC15M-26NOV142345-45'},{exchange:closing?'unknown':'EXCHANGE_SOURCE_ROTHERA'}]){
+          const bad=structuredClone(terminal);
+          Object.assign(bad.event.eventContracts[0],change);
+          assert.equal(Settlement.parseSettlement(bad,identity,time),null);
+        }
+        contract.expirationValue=contract.floorStrikeValue.replace('.2','.19999999');
+        assert.equal(Settlement.parseSettlement(terminal,identity,time)?.winner,'NO');
+        contract.expirationValue=contract.floorStrikeValue;
+        contract.displayShortName='$'+identity.threshold+' or above';
+        assert.equal(Settlement.parseSettlement(terminal,identity,current.end+1000)?.winner,'YES','exact equality on canonical label');
+      }
+    }
+  });
 });

@@ -27,7 +27,7 @@ internal static class CompanionHost {
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 131072, RecursionLimit = 12 };
     private static readonly string[] SourceFiles = {
-        "companion/server.cjs", "companion/shadow-ledger.cjs", "companion/research-store.cjs", "companion/research-evaluation.cjs", "companion/decision-math.cjs", "companion/decision-parser.cjs",
+        "companion/server.cjs", "companion/btc-cycles.cjs", "companion/shadow-ledger.cjs", "companion/research-store.cjs", "companion/research-evaluation.cjs", "companion/decision-math.cjs", "companion/decision-parser.cjs",
         "companion/forecast.cjs", "companion/market-context.cjs", "companion/context-budget.cjs", "companion/provider-session.cjs", "companion/provider-state-store.cjs", "companion/running-cost.cjs", "companion/key-cost-study.cjs",
         "companion/public-settlement.cjs", "companion/public-book.cjs", "companion/public-btc.cjs", "companion/legend-public.cjs", "companion/observer-transport.cjs", "companion/safety-supervisor.cjs",
         "companion/screenshot.cjs", "companion/log-store.cjs", "companion/incident-store.cjs", "companion/repair-dispatcher.cjs", "companion/credential-store.cjs", "companion/codex-usage.cjs", "companion/jev.cjs",

@@ -179,7 +179,7 @@ test('regimes require the frozen definition and labels known before the original
 test('the real public shadow export flows through the adapter without private state or another Jev charge',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pmai-research-'));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));let now=T+1000;
   const ledger=createShadowLedger({filePath:path.join(dir,'public.shadow.jsonl'),now:()=>now});
-  function input(at,bid,p=.8){const o=observation(0,at,bid),spot={price:'$101.00',observedAt:iso(at),sourceStatus:'fresh',lastReadAt:iso(at),lastSourceUpdateAt:iso(at)};
+  function input(at,bid,p=.84){const o=observation(0,at,bid),spot={price:'$101.00',observedAt:iso(at),sourceStatus:'fresh',lastReadAt:iso(at),lastSourceUpdateAt:iso(at)};
     return {observation:o,spot,observerRunning:true,jevRunning:true,sessionId:'synthetic',sessionDeadline:iso(T+Q),
       decisionCosts:{runningCostPerRoundCents:2,settlementFeeCents:2},runningCostEstimate:{status:'assumed',value:2,source:'user-baseline-per-round',roundStart:iso(T),asOf:iso(T)},
       forecast:{kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-1.14',modelAction:p<.5?'WAIT':'YES',probabilityYes:p,strength:8,

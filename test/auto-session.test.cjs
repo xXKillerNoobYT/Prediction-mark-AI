@@ -42,7 +42,7 @@ test('Auto publishes the evaluated entry score and frozen threshold for the same
   assert.equal(f.prepares().length,0);
   f.advance(3000);
   assert.equal(f.engine.status().entryEvaluation,undefined);
-  f.proposal.strength=10;
+  Object.assign(f.proposal,{strength:10,probability:.78,entryTradingNetCents:70});
   const accepted=await f.engine.tick();
   assert.equal(accepted.entryEvaluation.selectedSide,'YES');
   assert.deepEqual(accepted.entryEvaluation.sides.YES,{score:10,blocker:null});
@@ -421,6 +421,7 @@ function ownedRolloverFixture(){
   const successor={roundKey:'round-2',start:marker.windowEnd,end:'2026-11-16T01:30:00.000Z',
     exchangeContractId:'contract-2'};
   Object.assign(f.context,{roundLimit:2,sessionDeadline:successor.end});
+  f.proposal.probability=.84;
   const unknown={order:{kind:'UNKNOWN',reason:'own_submission_unresolved'},ownedRolloverHold:marker,
     executionBook:{state:'blocked',scope:'app-owned-entry',reason:'own_submission_unresolved',currentRound:{roundKey:marker.roundKey}}};
   f.commit(()=>unknown);
@@ -620,6 +621,29 @@ test('zero unlimited rounds keeps finite spend, order and contract caps',async()
   await f.engine.arm({...LIMITS,roundLimit:0,maxOrders:1});assert.equal(f.engine.status().state,'armed');
   await f.engine.tick();assert.equal(f.engine.status().state,'armed');await f.engine.tick();assert.equal(f.commits().length,1);
 });
+test('Auto YES 23 cent Review rejects a new 29/30 proposal and keeps the unchanged limit otherwise',async()=>{
+  for(const changed of [true,false]){
+    const f=engineFixture();
+    Object.assign(f.proposal,{quantity:1,askCents:23,bidCents:22,limits:{recommendedCents:23}});
+    f.commit(()=>({order:{kind:'FILLED'}}));
+    f.read(()=>{
+      if(changed&&f.context.privateReply.order.kind==='REVIEW_READY')
+        Object.assign(f.proposal,{bidCents:29,askCents:30,limits:{recommendedCents:30}});
+    });
+    await f.engine.arm(LIMITS);
+    const status=await f.engine.tick();
+    assert.equal(f.prepares()[0].p.limits.recommendedCents,23);
+    assert.equal(f.context.privateReply.order.review.limitCents,23);
+    if(changed){
+      assert.equal(status.reason,'proposal_changed');
+      assert.equal(f.commits().length,0);
+    }else{
+      assert.equal(status.lastSubmissionStage,'filled_receipt');
+      assert.equal(f.commits().length,1);
+    }
+  }
+});
+
 test('post-review manual edit, identity, proposal and native fee changes block commit',async()=>{
   // Routine changes discard the review and keep the run armed; authority or identity changes still stop it.
   for(const [change,expected,why] of [
@@ -668,16 +692,57 @@ test('unknown, mismatched or changed Jev expense does not veto a profitable trad
     await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.prepares().length,1);assert.equal(f.commits().length,1);
   }
 });
+for(const action of ['BUY','BUY_MORE'])for(const quantity of [1,3])
+test('EDGE '+action+' compares actual fees per contract with the armed Auto threshold x'+quantity,async()=>{
+  for(const change of [-1,0,1]){
+    const f=managedFixture();
+    if(action==='BUY_MORE')f.context.privateReply.snapshot.position={state:'held',side:'YES',quantity:1,availableCloseQuantity:1};
+    Object.assign(f.proposal,{action,quantity,probability:.5,strength:6,limits:{recommendedCents:36},entryTradingNetCents:10*quantity});
+    f.fees(2*quantity+change);
+    await f.engine.arm({...LIMITS,minRating:6});
+    const status=await f.engine.tick();
+    assert.equal(f.prepares().length,1,status.reason);
+    assert.equal(f.commits().length,change>0?0:1,'fee change '+change);
+    if(change>0){
+      assert.equal(status.reason,'strength_below_entry_threshold');
+      assert.equal(status.progress.submittedOrders,0);
+      assert.equal(status.progress.spentCents,0);
+      assert.equal(status.progress.reservedCents,0);
+    }
+  }
+});
+for(const [minRating,edge] of [[8,25],[9,30],[10,35]])
+for(const side of ['YES','NO'])
+for(const quantity of [1,3]){
+  test('EV35 Auto uses the exact reviewed EV'+minRating+' floor for '+side+' x'+quantity,async()=>{
+    for(const feeIncrease of [-1,0,1]){
+      const f=managedFixture();
+      Object.assign(f.proposal,{side,quantity,probability:.5,strength:minRating,
+        limits:{recommendedCents:46-edge},entryTradingNetCents:edge*quantity});
+      f.fees(quantity*2+feeIncrease);
+      await f.engine.arm({...LIMITS,minRating});
+      const status=await f.engine.tick();
+      assert.deepEqual(f.prepares().map(({p})=>[p.side,p.quantity]),[[side,quantity]]);
+      assert.equal(f.commits().length,feeIncrease>0?0:1,'actual Review fee increase '+feeIncrease);
+      if(feeIncrease>0){
+        assert.equal(status.reason,'strength_below_entry_threshold');
+        assert.equal(status.progress.submittedOrders,0);
+        assert.equal(status.progress.spentCents,0);
+        assert.equal(status.progress.reservedCents,0);
+      }
+    }
+  });
+}
 test('a positive after-trading-fees edge may enter when Jev makes its all-in projection negative',async()=>{
   const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.8,limits:{recommendedCents:75},entryTradingNetCents:1,entryPlanningNetCents:-1});
-  await f.engine.arm({...LIMITS,runningCostCentsPerOrder:0});await f.engine.tick();
+  await f.engine.arm({...LIMITS,minRating:5,runningCostCentsPerOrder:0});await f.engine.tick();
   assert.equal(f.commits().length,1);assert.equal(f.engine.status().progress.spentCents,81);
 });
 
 test('native fee changes veto negative trading net and verified zero fees remain zero for profitability',async()=>{
   for(const fees of [0,2,3,4]){
     const f=managedFixture();Object.assign(f.proposal,{quantity:1,probability:.9,limits:{recommendedCents:85},entryTradingNetCents:1});f.fees(fees);
-    await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.commits().length,fees>=3?0:1);
+    await f.engine.arm({...LIMITS,minRating:5});await f.engine.tick();assert.equal(f.commits().length,fees>=3?0:1);
     if(fees>=3)assert.equal(f.engine.status().reason,'reviewed_edge_not_positive');
   }
 });
@@ -945,6 +1010,22 @@ test('entry review misses never delay an exit: a close still commits after three
   Object.assign(f.proposal,{id:'exit',action:'CLOSE',probability:.1,scenarioEdgeCents:48,strength:9,limits:{recommendedCents:60},expiresAt:new Date(f.now()+15000).toISOString()});
   await f.engine.tick();assert.equal(f.commits().length,2,'the close is not blocked by the entry lockout');
 });
+test('APPROVED a rejected order cooldown ends at the verified successor',async()=>{
+  const f=withClock(managedFixture()),end=Date.parse(f.context.roundEnd);
+  f.advance(end-f.now()-4000);
+  Object.assign(f.proposal,{inputAsOf:new Date(f.now()).toISOString(),expiresAt:new Date(end).toISOString()});
+  f.commit(()=>{f.context.privateReply.order={kind:'REJECTED',result:{id:'r',status:'REJECTED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
+  await f.engine.arm(LIMITS);await f.engine.tick();assert.equal(f.engine.status().reason,'order_rejected');
+  f.context.privateReply.order={kind:'IDLE'};f.proposal.id='retry';await f.engine.tick();
+  assert.equal(f.engine.status().reason,'retry_cooldown');
+  f.advance(5000);
+  Object.assign(f.context,{roundKey:'round-2',roundEnd:new Date(end+900000).toISOString(),elapsedRounds:2,
+    runningCostEstimate:{status:'assumed',value:2,roundStart:new Date(end).toISOString(),asOf:new Date(end).toISOString()}});
+  f.context.privateReply.snapshot.binding.roundKey='round-2';
+  Object.assign(f.proposal,{id:'new-market',roundKey:'round-2',inputAsOf:new Date(f.now()).toISOString(),expiresAt:new Date(f.now()+30000).toISOString()});
+  await f.engine.tick();
+  assert.equal(f.commits().length,2,f.engine.status().reason);
+});
 test('a rejected order waits for the cooldown before its retry',async()=>{
   const f=withClock(managedFixture());
   f.commit(()=>{f.context.privateReply.order={kind:'REJECTED',result:{id:'r',status:'REJECTED',side:'YES',action:'BUY',quantity:2,limitCents:40,filledQuantity:0}};return structuredClone(f.context.privateReply);});
@@ -1083,3 +1164,83 @@ test('countdown zero cancels only a positively unreserved native request and nev
   assert.equal(f.engine.status().progress.spentCents,0);assert.equal(f.engine.status().lastSubmissionStage,'not_clicked');
   assert.equal(dispatched,0);assert.equal(f.issues.length,0);assert.equal(f.completed(),1);
 });
+
+function verifiedLossFixture(exposureCents=0){
+  const f=engineFixture({executionPolicy:'managed',requireLossEvidence:true});
+  f.context.privateReply.executionBook={ledgerId:'ledger-run',revision:3,activeRun:{mode:'auto',runId:'auto-run',closedAt:null}};
+  f.context.lossBudget={runId:'auto-run',ledgerId:'ledger-run',revision:3,exposureCents,checkedAt:BASE};
+  return f;
+}
+test('LOSS verified run exposure completes at the cap, including the default spend amount',async()=>{
+  for(const configured of [undefined,75]){
+    const f=verifiedLossFixture(configured??LIMITS.maxSpendCents);
+    const settings=configured===undefined?LIMITS:{...LIMITS,maxLossCents:configured};
+    const started=await f.engine.arm(settings);
+    assert.equal(started.state,'armed');
+    assert.equal(started.limits.maxLossCents,configured??LIMITS.maxSpendCents);
+    const complete=await f.engine.tick();
+    assert.equal(complete.state,'completed');
+    assert.equal(complete.reason,'loss_limit_reached');
+    await f.engine.tick();
+    assert.equal(f.prepares().length,0);
+    assert.equal(f.commits().length,0);
+    assert.equal(f.completed(),1);
+  }
+});
+test('LOSS projected and actual Review liability both stay within the same run limit',async()=>{
+  for(const [limit,fee,prepares,commits] of [[83,4,0,0],[84,4,1,1],[84,5,1,0],[85,5,1,1]]){
+    const f=verifiedLossFixture();
+    f.fees(fee);
+    assert.equal((await f.engine.arm({...LIMITS,maxLossCents:limit})).state,'armed');
+    const result=await f.engine.tick();
+    assert.equal(f.prepares().length,prepares);
+    assert.equal(f.commits().length,commits);
+    if(!commits)assert.equal(result.reason,'loss_limit_reached');
+  }
+});
+test('LOSS rejects stale or foreign accounting and never retries a blocked COMMIT',async()=>{
+  for(const scenario of ['foreign','stale','commit refusal','Stop']){
+    const f=verifiedLossFixture();
+    assert.equal((await f.engine.arm({...LIMITS,maxLossCents:90})).state,'armed');
+    if(scenario==='foreign')f.context.lossBudget.runId='other-run';
+    if(scenario==='stale'){
+      f.advance(5000);f.context.privateReply.snapshot.observedAt=new Date(BASE+5000).toISOString();
+    }
+    if(scenario==='commit refusal')f.commit(()=>({order:{kind:'PAUSED',reason:'loss_limit_reached',noClickConfirmed:true}}));
+    if(scenario==='Stop')f.prepare(()=>f.engine.disarm('user_stopped'));
+    const result=await f.engine.tick();
+    assert.equal(f.commits().length,scenario==='commit refusal'?1:0);
+    if(scenario==='commit refusal'){
+      assert.equal(result.reason,'loss_limit_reached');
+      assert.equal(result.progress.reservedCents,0);
+      assert.equal(result.progress.spentCents,2);
+      await f.engine.tick();
+      assert.equal(f.commits().length,1);
+    }
+    if(scenario==='Stop')assert.equal(result.state,'disarmed');
+  }
+});
+
+for(const side of ['YES','NO']){
+  test('EV35 Auto checks fractional Review costs exactly for '+side,async()=>{
+    const cases=[
+      {quantity:3,ask:5,fees:17.66,reserve:4.11,proposedNet:116.67,commits:1},
+      {quantity:3,ask:5,fees:17.67,reserve:4.11,proposedNet:116.67,commits:1},
+      {quantity:3,ask:5,fees:17.68,reserve:4.11,proposedNet:116.67,commits:0},
+      {quantity:275,ask:8,fees:693,reserve:4.48,proposedNet:9768,commits:1},
+      {quantity:1,ask:10,fees:3,reserve:2.0000000000000004,proposedNet:36,commits:0}
+    ];
+    for(const spec of cases){
+      const f=managedFixture();
+      Object.assign(f.proposal,{side,quantity:spec.quantity,probability:.5,strength:10,
+        limits:{recommendedCents:spec.ask},entryTradingNetCents:spec.proposedNet});
+      f.context.settlementFeeCents=spec.reserve;
+      f.fees(spec.fees);
+      await f.engine.arm({...LIMITS,minRating:10,maxContracts:300,maxSpendCents:10000});
+      const status=await f.engine.tick();
+      assert.equal(f.prepares().length,1,status.reason);
+      assert.equal(f.commits().length,spec.commits,JSON.stringify(spec));
+      if(!spec.commits)assert.equal(status.reason,'strength_below_entry_threshold');
+    }
+  });
+}

@@ -70,7 +70,7 @@ function bridge(buttons,now=Date.parse('2026-12-20T00:00:00Z')){
       sender,message=>{acknowledged=message.acknowledged;});
     assert.equal(acknowledged,true);
   });
-  return {request,document,location,userActivation,listeners};
+  return {request,document,location,userActivation,listeners,at:value=>{now=value;}};
 }
 test('worker can open one matching untouched hidden disclosure and receive only indexed fill terms',async()=>{
   const other=disclosure({header:title.replace('No ·','Yes ·')}),candidate=disclosure();
@@ -301,8 +301,8 @@ test('Predict history cannot pair an ID with another order’s descendant fields
 for(const size of [2,32])test('replacement documents rotate collapsed settled disclosures behind unresolved reads, queue '+size,async()=>{
   const worker=fs.readFileSync(require.resolve('../extension/background.js'),'utf8');
   const begin=worker.indexOf('async function readPredictHistory()'),end=worker.indexOf('chrome.runtime.onMessage.addListener',begin);
-  const memory={enabled:true,collectorCommandId:1},requests=new Map(),visits=[],calls=[];
-  const tab={id:2,url:URL,active:false,status:'complete'};
+  const memory={enabled:true,eventTabId:1,collectorCommandId:1,offeredHistory:1,dedicatedHistoryId:2},requests=new Map(),visits=[],calls=[];
+  const tab={id:2,windowId:7,incognito:false,url:URL,active:false,status:'complete'};
   const marketWindow={start:'2026-12-09T01:00Z',end:'2026-12-09T01:15Z'};
   const pending={brokerOrderId:'pending',state:'PENDING',lastReceipt:{feeCents:null},marketWindow,
     roundKey:'synthetic|999.00',side:'NO',quantity:1,limitCents:40};
@@ -315,7 +315,7 @@ for(const size of [2,32])test('replacement documents rotate collapsed settled di
     current=bridge(buttons,now);current.document.readyState='complete';
   }
   const storage={get:async()=>structuredClone(memory),set:async value=>Object.assign(memory,structuredClone(value))};
-  const chrome={storage:{local:storage,session:storage},tabs:{query:async()=>[tab],get:async()=>tab,reload:async()=>fresh(),
+  const chrome={storage:{local:storage,session:storage},tabs:{query:async()=>[tab],get:async id=>id===1?{id,windowId:7,incognito:false}:tab,reload:async()=>fresh(),
     sendMessage:async(id,msg)=>{
       calls.push([...msg.orderIds]);
       const result=await current.request({confirmations:undefined,expandMatching:false,...msg});
@@ -328,7 +328,8 @@ for(const size of [2,32])test('replacement documents rotate collapsed settled di
     ownExecution:{readBook:async()=>({ledgerId:'test',readTargets:[...targets,pending],historyMarketEnds:[marketWindow.end]}),
       reconcilePredictHistory:async()=>0}});
   for(let i=0;i<size;i++){
-    now=Date.parse(marketWindow.end)+300000+900000*i;fresh();
+    now=Date.parse(marketWindow.end)+300000+900000*i;
+    if(i===0)fresh();else current.at(now);
     assert.equal((await wake()(true)).status,'history_refresh_pending');
     assert.equal((await wake()(true)).status,'history_checked');
     assert.ok(calls.at(-2).includes('pending'));

@@ -11,6 +11,7 @@
     <p id="workflowStatus" role="status">Run status unverified</p>
     <p id="workflowHelp" class="detail-copy">Manual waits for your card choice, then fills and submits that limit order.</p>
     <div class="actions"><button id="workflowStart" class="primary" disabled>Start Manual</button><button id="workflowStop">Stop</button></div>
+    <p class="mini" id="buyDirection" hidden></p>
     <p id="workflowControlResult" class="detail-copy" role="status">One entry and at most one early close per cycle. A partial first cycle counts. At zero, Jev and order actions stop; observations may continue.</p>
   </section>
   <section class="header-prices"><p id="headerTarget">Round target unavailable</p><div id="headerPriceComparison" data-relation="unknown"><strong id="headerSpotPrice">BTC price unavailable</strong><span id="headerRelation">Comparison unavailable</span></div><p id="headerPriceAge" class="mini">Fresh observation required.</p><p class="mini">Relation to this target, not price trend. Crypto context differs from the contract settlement average.</p></section>
@@ -73,7 +74,7 @@
   </details>
   <details class="research-detail"><summary>Saved reference assumptions</summary><p id="shadowStatus" class="detail-copy" role="status">Shadow status unavailable.</p><p id="shadowPolicy" class="detail-copy"></p><p id="shadowCosts" class="detail-copy"></p><p id="shadowNet" class="detail-copy"></p><p id="shadowResults" class="detail-copy"></p><p id="shadowCoverage" class="detail-copy"></p><p class="research-note">A resting limit is not a fill. Settlement evidence is separate from the BTC context price.</p></details>
 </details>
-        <div id="entryChoices" class="side-targets"><section id="yesEstimateBox" class="side-target" data-recommended="false"><h3>YES</h3><p id="yesCandidate" class="candidate-badge">Estimate only</p><p id="yesActionName" class="mini">Price-aware action strength</p><svg id="yesStrengthGauge" class="strength-gauge" viewBox="0 0 120 76" role="meter" aria-label="YES action strength, heuristic" aria-valuemin="1" aria-valuemax="10" aria-valuenow="1"><path class="gauge-track" d="M10 60 A50 50 0 0 1 110 60"/><path id="yesStrengthArc" class="gauge-value" d="M10 60 A50 50 0 0 1 110 60" stroke-dasharray="0 157"/><text id="yesActionStrength" x="60" y="58" text-anchor="middle">—</text><text class="gauge-end" x="10" y="74">1</text><text class="gauge-end" x="103" y="74">10</text></svg><div class="target low"><span>Minimum / low offer</span><strong id="yesMinimum">—</strong></div><div class="target preferred"><span>Recommended limit</span><strong id="yesRecommended">—</strong></div><div class="target maximum"><span>Maximum limit</span><strong id="yesMaximum">—</strong></div><div class="proposal-actions"><button id="yesSelectBUY" aria-describedby="yesFillState" disabled>Buy YES &amp; submit</button><button id="yesSelectBUY_MORE" hidden>BUY MORE</button><button id="yesSelectHOLD" hidden>HOLD</button><button id="yesSelectCLOSE" hidden>CLOSE</button></div><p id="yesEstimateAge" class="mini">Original quote unknown</p><p id="yesFillState" class="mini">Fill blocked · form not checked.</p><details><summary>Action details</summary><p id="yesSignalMath" class="mini">Current recommendation strength and price edge unavailable.</p><p id="yesActionReason" class="mini">No fresh proposal.</p></details></section><section id="noEstimateBox" class="side-target" data-recommended="false"><h3>NO</h3><p id="noCandidate" class="candidate-badge">Estimate only</p><p id="noActionName" class="mini">Price-aware action strength</p><svg id="noStrengthGauge" class="strength-gauge" viewBox="0 0 120 76" role="meter" aria-label="NO action strength, heuristic" aria-valuemin="1" aria-valuemax="10" aria-valuenow="1"><path class="gauge-track" d="M10 60 A50 50 0 0 1 110 60"/><path id="noStrengthArc" class="gauge-value" d="M10 60 A50 50 0 0 1 110 60" stroke-dasharray="0 157"/><text id="noActionStrength" x="60" y="58" text-anchor="middle">—</text><text class="gauge-end" x="10" y="74">1</text><text class="gauge-end" x="103" y="74">10</text></svg><div class="target low"><span>Minimum / low offer</span><strong id="noMinimum">—</strong></div><div class="target preferred"><span>Recommended limit</span><strong id="noRecommended">—</strong></div><div class="target maximum"><span>Maximum limit</span><strong id="noMaximum">—</strong></div><div class="proposal-actions"><button id="noSelectBUY" aria-describedby="noFillState" disabled>Buy NO &amp; submit</button><button id="noSelectBUY_MORE" hidden>BUY MORE</button><button id="noSelectHOLD" hidden>HOLD</button><button id="noSelectCLOSE" hidden>CLOSE</button></div><p id="noEstimateAge" class="mini">Original quote unknown</p><p id="noFillState" class="mini">Fill blocked · form not checked.</p><details><summary>Action details</summary><p id="noSignalMath" class="mini">Current recommendation strength and price edge unavailable.</p><p id="noActionReason" class="mini">No fresh proposal.</p></details></section></div>
+        <div id="entryChoices" class="side-targets"><section id="yesEstimateBox" class="side-target" data-recommended="false"><h3>YES</h3><p id="yesCandidate" class="candidate-badge">Estimate only</p><p id="yesActionName" class="mini">Price-aware action strength</p><svg id="yesStrengthGauge" class="strength-gauge" viewBox="0 0 120 76" role="meter" aria-label="YES action strength, heuristic" aria-valuemin="1" aria-valuemax="10" aria-valuenow="1"><path class="gauge-track" d="M10 60 A50 50 0 0 1 110 60"/><path id="yesStrengthArc" class="gauge-value" d="M10 60 A50 50 0 0 1 110 60" stroke-dasharray="0 157"/><text id="yesActionStrength" x="60" y="58" text-anchor="middle">—</text><text class="gauge-end" x="10" y="74">1</text><text class="gauge-end" x="103" y="74">10</text></svg><div class="target low"><span>Minimum / low offer</span><strong id="yesMinimum">—</strong></div><div class="target preferred"><span>Recommended limit</span><strong id="yesRecommended">—</strong></div><div class="target maximum"><span>Maximum limit</span><strong id="yesMaximum">—</strong></div><div class="proposal-actions"><button id="yesSelectBUY" aria-describedby="yesFillState" disabled>Buy YES &amp; submit</button><button id="yesSelectBUY_MORE" hidden>BUY MORE</button><button id="yesSelectHOLD" hidden>HOLD</button><button id="yesSelectCLOSE" hidden>CLOSE</button></div><p id="yesEntryValue" class="mini"></p><p id="yesEstimateAge" class="mini">Original quote unknown</p><p id="yesFillState" class="mini">Fill blocked · form not checked.</p><details><summary>Action details</summary><p id="yesSignalMath" class="mini">Current recommendation strength and price edge unavailable.</p><p id="yesActionReason" class="mini">No fresh proposal.</p></details></section><section id="noEstimateBox" class="side-target" data-recommended="false"><h3>NO</h3><p id="noCandidate" class="candidate-badge">Estimate only</p><p id="noActionName" class="mini">Price-aware action strength</p><svg id="noStrengthGauge" class="strength-gauge" viewBox="0 0 120 76" role="meter" aria-label="NO action strength, heuristic" aria-valuemin="1" aria-valuemax="10" aria-valuenow="1"><path class="gauge-track" d="M10 60 A50 50 0 0 1 110 60"/><path id="noStrengthArc" class="gauge-value" d="M10 60 A50 50 0 0 1 110 60" stroke-dasharray="0 157"/><text id="noActionStrength" x="60" y="58" text-anchor="middle">—</text><text class="gauge-end" x="10" y="74">1</text><text class="gauge-end" x="103" y="74">10</text></svg><div class="target low"><span>Minimum / low offer</span><strong id="noMinimum">—</strong></div><div class="target preferred"><span>Recommended limit</span><strong id="noRecommended">—</strong></div><div class="target maximum"><span>Maximum limit</span><strong id="noMaximum">—</strong></div><div class="proposal-actions"><button id="noSelectBUY" aria-describedby="noFillState" disabled>Buy NO &amp; submit</button><button id="noSelectBUY_MORE" hidden>BUY MORE</button><button id="noSelectHOLD" hidden>HOLD</button><button id="noSelectCLOSE" hidden>CLOSE</button></div><p id="noEntryValue" class="mini"></p><p id="noEstimateAge" class="mini">Original quote unknown</p><p id="noFillState" class="mini">Fill blocked · form not checked.</p><details><summary>Action details</summary><p id="noSignalMath" class="mini">Current recommendation strength and price edge unavailable.</p><p id="noActionReason" class="mini">No fresh proposal.</p></details></section></div>
         <details><summary>Previous forecast details</summary><p id="yesHistoricalLimits" class="mini"></p><p id="noHistoricalLimits" class="mini"></p><p id="comparisonStatus" class="mini">Both original scenario values unavailable.</p><p id="estimateState" class="mini">No original estimate available</p><p id="targetPolicy" class="mini">Passive-price policy · 1¢ steps · hypothetical 2¢ fee + 3¢ margin. Offers below the original ask may not fill. Fill probability is unknown.</p><p id="estimateQuote" class="mini">Original quote unavailable</p>
         </details><p id="lastSuccess" class="mini">No successful forecast yet</p><p id="provider" class="mini">Provider not connected</p>
         <details><summary>Reason &amp; validity</summary><p id="reason" class="detail-copy">No forecast available.</p><p id="forecastDetails" class="detail-copy">No experimental forecast issued</p></details>
@@ -84,15 +85,6 @@
     <section class="section"><h2>Predictions</h2><p class="detail-copy">Starting Jev starts observations. Stopping Jev leaves observations collecting history.</p><p id="jevControlStatus" role="status" class="mini"></p></section>
     <section class="section"><h2>Analysis proposal</h2><div class="row"><span class="label">Current candidate limit</span><strong id="proposalLimit" class="preferred-text">—</strong></div><p id="proposalStatus" class="detail-copy">No eligible current proposal.</p><p class="mini">Extension preview only. Only a current eligible side receives the green outline. Estimates and fills remain separate.</p></section>
     <section class="section"><h2>This round</h2><p id="entryGate" class="detail-copy">Research entry unknown</p><p class="mini">Your acknowledgement only; these controls do not verify or place a trade.</p><div class="actions"><button id="allowResearchEntry">No entry yet</button><button id="reportEntry">I entered</button><button id="holdResearchEntry">Pause signals</button></div></section>
-    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
-      <h2 id="tradeHistoryTitle">Win rate · last 100 settled app trades</h2>
-      <dl>
-        <div><dt>Actual results</dt><dd><strong id="actualWinRate">—</strong><span id="tradeOutcomes" class="mini">Checking verified results…</span></dd></div>
-        <div><dt>Used for EV</dt><dd><strong id="evWinRate">—</strong><span class="mini">50% maximum</span></dd></div>
-      </dl>
-      <p id="tradeSample" class="mini"></p>
-      <p class="mini">A lower side forecast can reduce the entry estimate further. Past wins do not guarantee future results.</p>
-    </section>
     <button id="openCompact">Compact view</button><p id="cadenceMode" class="mini">Background collection continues with this panel closed.</p><p class="notice">Experimental, uncalibrated estimates. BTC context is not the contract settlement feed.</p>
   </div>
   <div id="observationsPane" class="body" role="tabpanel" aria-labelledby="observationsTab" hidden>
@@ -150,16 +142,17 @@
       <p id="ownPoolStatus" class="mini" role="status" aria-live="polite">Set a working budget before using Buy &amp; submit.</p>
     </section>
     <section class="section"><h2>Contract quantity</h2><div class="field"><label for="sizingMode">Quantity preset</label><select id="sizingMode"><option value="manual">Fixed contracts</option><option value="auto">Budget-based</option></select></div><div class="field"><label for="manualContracts">Fixed contracts per buy</label><input id="manualContracts" type="number" min="1" step="1" value="1"></div><div class="field"><label for="autoBudget">Budget per order ($), including fees</label><input id="autoBudget" type="number" min="0.01" step="0.01"></div><div class="field"><label for="autoMaxContracts">Budget-based maximum contracts per buy</label><input id="autoMaxContracts" type="number" min="1" step="1"></div><p class="mini">Budget-based sizing calculates quantity from fresh observed prices within your budget and cap. Actual fees and total must fit at review; an over-budget review is refused. It does not submit automatically or use your account balance. Close uses verified available contracts.</p><button id="saveOrderSizing">Save quantity preset</button><p id="orderSizingStatus" role="status" class="mini">Default: fixed, one contract per buy. The run mode (Manual or Auto) is chosen in the header.</p></section>
-<section class="section"><h2>Live Sync</h2><label class="toggle-row" for="liveSyncEnabled"><span>Sync selected proposal to the form<small>Off by default. Select the matching side/action yourself. Edits pause syncing. Choose Auto in the header for automatic action selection.</small></span><input id="liveSyncEnabled" type="checkbox"></label><p class="mini">Live Sync uses the active run's minimum entry EV score.</p><button id="saveLiveSync">Apply Live Sync settings</button><p id="liveSyncSettingsStatus" class="mini">No selection or private position is restored after an update.</p></section><section id="execution" class="section automatic-controls"><div class="section-head"><h2>Run limits</h2></div>
+<section class="section"><h2>Live Sync</h2><label class="toggle-row" for="liveSyncEnabled"><span>Sync selected proposal to the form<small>Off by default. Select the matching side/action yourself. Edits pause syncing. Choose Auto in the header for automatic action selection.</small></span><input id="liveSyncEnabled" type="checkbox"></label><p class="mini">Live Sync uses the active score setting for form updates. It cannot submit an order.</p><button id="saveLiveSync">Apply Live Sync settings</button><p id="liveSyncSettingsStatus" class="mini">No selection or private position is restored after an update.</p></section><section id="execution" class="section automatic-controls"><div class="section-head"><h2>Run limits</h2></div>
 <p class="detail-copy">Start Manual or Auto in the header. These limits apply to one activation. Auto decides which eligible order to place. Manual submits the action you choose.</p>
 <p class="default-filters">Defaults. Not yet validated by history.</p>
 <p id="automaticStatus" role="status" class="detail-copy">Automatic submission status unverified.</p>
 <p id="automaticProgress" class="detail-copy">No verified run progress.</p>
 <div class="fields"><div class="field"><label for="autoSessionBudget">Maximum spend per run ($)</label><input id="autoSessionBudget" type="number" min="0.01" step="0.01" value="3.00" inputmode="decimal"><small>Includes reserved fees and costs. A fresh start resets this limit. Sale proceeds do not refill it.</small></div>
+<div class="field"><label for="autoRunLoss">Auto net loss limit per run ($)</label><input id="autoRunLoss" type="text" inputmode="decimal" placeholder="Use spend limit" aria-describedby="autoRunLossHelp"><small id="autoRunLossHelp">Leave blank to use the spend limit. Auto counts verified net results after fees and the maximum possible loss on open or unverified orders.</small></div>
 <div class="field"><label for="autoSessionContracts">Maximum contracts per round</label><input id="autoSessionContracts" type="number" min="1" max="100000" step="1" value="1"><small>One group of buys followed by one close or settlement. This release permits one round per 15-minute cycle. Closing remains available after the entry cap is reached.</small></div>
 <div class="field"><label for="autoMaxPrice">Maximum entry price (cents)</label><input id="autoMaxPrice" type="number" min="1" max="99" step="1" value="99"><small>Applies to buys. A low price alone does not establish a profitable opportunity.</small></div>
-<div class="field"><label for="manualSessionRating">Manual minimum entry EV score</label><input id="manualSessionRating" type="number" min="1" max="10" step="1" value="7"><small>1 to 10. A score of 7 means at least 3¢ net per contract after assumed trading fees. Jev strength is informational.</small></div>
-<div class="field"><label for="autoSessionRating">Auto minimum entry EV score</label><input id="autoSessionRating" type="number" min="1" max="10" step="1" value="7"><small>1 to 10. Auto uses the Manual score until you save an Auto score.</small></div></div>
+<div class="field"><label for="manualSessionRating">Manual EV warning level</label><input id="manualSessionRating" type="number" min="1" max="10" step="1" value="7"><small>1 to 10. This warning never blocks a Manual Buy. Break-even scores 5. Scores 6, 7, 8, 9 and 10 start at +10%, +20%, +25%, +30% and +35% of possible payouts after fees. Jev strength is informational.</small></div>
+<div class="field"><label for="autoSessionRating">Auto minimum entry EV score</label><input id="autoSessionRating" type="number" min="1" max="10" step="1" value="7"><small>1 to 10. Armed Auto requires this score. Changing the Manual warning leaves this setting unchanged. Auto checks this minimum again at Review using the displayed fees.</small></div></div>
 <details class="details"><summary>Cost allowance</summary><div class="field"><label for="autoRunningCost">Minimum running-cost allowance (cents)</label><input id="autoRunningCost" type="number" min="0" step="0.01" value="2"><small>The larger of this allowance and the current cycle estimate is used. The estimate begins at 2 cents per cycle, then uses the previous three fully recorded cycles.</small></div></details>
 <p id="automaticRoundLimit" class="detail-copy">Choose Unlimited or Countdown in the header.</p>
 <div class="actions"><button id="saveWorkflowLimits" class="primary">Save limits</button><button id="refreshAutomatic">Refresh status</button></div>
@@ -168,7 +161,95 @@
 
   </div>
   <div id="activity" class="body" role="tabpanel" aria-labelledby="activityTab" hidden>
-    <section class="section"><div class="section-head"><h2>Status &amp; diagnostics</h2><button id="refreshSettings">Refresh status</button></div><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
+    <section class="section cycle-chart" aria-labelledby="cycleTitle">
+      <h2 id="cycleTitle">Robinhood BTC · 15-minute cycles</h2>
+      <p class="mini" id="cycleStatus">Waiting for Observer data…</p>
+      <div id="cyclePlot" hidden>
+        <div class="cycle-key">
+          <div class="cross">Crosses again<strong id="crossPercent"></strong><span class="mini" id="crossCount"></span></div>
+          <div class="win">Current side wins<strong id="winPercent"></strong><span class="mini" id="winCount"></span></div>
+        </div>
+        <svg viewBox="0 0 326 140" role="img" aria-label="Rolling estimates for crossings and current side wins by time left. All values are listed below.">
+          <path d="M36 10H316 M36 60H316 M36 110H316" stroke="var(--j-line)"/>
+          <g text-anchor="end"><text x="30" y="14">100%</text><text x="30" y="64">50%</text><text x="30" y="114">0%</text></g>
+          <g><text x="36" y="133">14:30</text><text x="176" y="133" text-anchor="middle">7:30 left</text><text x="316" y="133" text-anchor="end">0:30</text></g>
+          <path id="cycleMarker" stroke="var(--j-dim)" stroke-dasharray="3 3"/>
+          <path id="crossLine" class="cross series"/><path id="winLine" class="win series"/>
+          <circle id="crossDot" class="cross"/><circle id="winDot" class="win"/>
+        </svg>
+        <p class="mini" id="cycleCoverage"></p>
+        <p class="mini">Rolling estimates use the last event price in the final 5 seconds for wins, preferably the final second. At target counts as YES. Official settlements can differ.</p>
+        <details><summary>All checkpoints and sample sizes</summary>
+          <p class="mini">Each qualifying result replaces the oldest one. A missing close leaves the win rate unchanged.</p>
+          <table><thead><tr><th>Time left</th><th>Crosses</th><th>Wins</th></tr></thead><tbody id="cycleRows"></tbody></table>
+        </details>
+      </div>
+    </section>
+    <section id="feedWatch" class="section feed-watch" aria-labelledby="feedTitle">
+      <h2 id="feedTitle">BTC price comparison</h2>
+      <p id="feedStatus" class="mini">Waiting for paired prices…</p>
+      <div id="feedPrices" class="cycle-key" hidden>
+        <div>Event chart<strong id="eventIndex"></strong><span class="mini" id="indexTime"></span></div>
+        <div>BTC spot<strong id="spotIndex"></strong><span class="mini" id="spotTime"></span></div>
+      </div>
+      <p class="mini" id="feedGap"></p>
+      <details>
+        <summary>Which price moved first?</summary>
+        <p class="mini">Correlation of one-minute returns over the last 24 hours of this session. Counts in parentheses show matched returns. A dash means there is too little variation or data.</p>
+        <table><thead><tr><th>Delay</th><th>Event first</th><th>Spot first</th></tr></thead><tbody id="lagRows"></tbody></table>
+        <p class="mini" id="excludedPairs"></p>
+        <p class="mini">Times show when Observer saw each price. Display delays can affect the comparison. Jev excludes this comparison from EV ratings. It cannot trigger orders.</p>
+      </details>
+      <details>
+        <summary>Observer alerts</summary>
+        <p id="alertsStatus" class="mini">Checking local alerts…</p>
+        <p id="alertsRecent" class="mini"></p>
+      </details>
+    </section>
+    <section id="tradeHistory" class="section trade-history" aria-labelledby="tradeHistoryTitle">
+      <h2 id="tradeHistoryTitle">Robinhood BTC 15 min · Rolling 100</h2>
+      <strong id="evSample" aria-live="polite" aria-describedby="rollingRate">—</strong>
+      <p id="rollingRate" class="mini">Loading estimate…</p>
+      <details>
+        <summary>How the estimate works</summary>
+        <p class="mini">Start with 100 alternating wins and losses, win first. Each payout replaces the oldest result. EV caps this rate at 50%.</p>
+      </details>
+    </section>
+    <section id="predictActivity" class="section trade-history" aria-labelledby="predictActivityTitle">
+      <h2 id="predictActivityTitle">Robinhood BTC 15 min · last 14 days</h2>
+      <dl>
+        <div><dt>Payout win rate</dt><dd><strong id="accountRate">—</strong><span class="mini" id="accountOutcomes"></span></dd></div>
+        <div><dt>Net after fees</dt><dd><strong id="accountNet">—</strong><span class="mini" id="accountTrades"></span></dd></div>
+      </dl>
+      <p class="mini" id="accountCoverage">Checking saved history…</p>
+      <p class="mini">Includes direct Robinhood trades. Only matched payouts count toward win rate. Filled sales count toward net. Both samples use the same account history. The 14-day view counts purchases by fill time.</p>
+      <button id="readPredictActivity" type="button">Refresh account history</button>
+      <p class="mini" role="status" id="accountReadStatus"></p>
+    </section>
+    <section class="section trade-history" aria-labelledby="simulationTitle">
+      <h2 id="simulationTitle">Simulated EV fills by time</h2>
+      <p class="mini">Time from open. The reference model uses EV ≥ 7/10 and a later fresh ask within the limit. It assumes one contract at the limit, even without a Buy.</p>
+      <div id="simulatedIntervals" class="research-totals">Simulation unavailable.</div>
+      <p class="research-note">First simulated fill per retained market, held to the last event reading within 5 seconds before close. At or above target counts as YES. Net includes modeled entry and settlement fees when known and excludes Jev costs. These estimates are separate from broker results.</p>
+    </section>
+    <section id="entryIntervals" class="section trade-history" aria-labelledby="intervalTitle">
+      <h2 id="intervalTitle">Entry results by fill time</h2>
+      <p class="mini">Latest 100 entries in each 30-second interval. Time starts at market open.</p>
+      <label for="entryPeriod">Elapsed time</label>
+      <select id="entryPeriod" disabled></select>
+      <p class="mini" id="entryStatus" role="status">Waiting for account history…</p>
+      <div id="entryResults" hidden>
+        <div id="entryActual"></div>
+        <div class="interval-estimate">
+          <h3>Estimated payout probability</h3>
+          <strong id="entryEstimate"></strong>
+          <p class="mini" id="entryWeights"></p>
+          <p class="mini">The estimate uses the latest 100 verified payouts in this interval. It starts with 30 simulated outcomes at 50% and replaces one per payout after 70 verified outcomes. Simulations never affect realized net.</p>
+        </div>
+        <details id="entryGroups"><summary>By side and price paid</summary><div id="entryBreakdown"></div></details>
+      </div>
+    </section>
+    <section class="section"><div class="section-head"><h2>Status &amp; diagnostics</h2><button id="refreshSettings">Refresh status</button></div><p id="appReceiptStatus" class="mini"></p><p id="collector" class="detail-copy">Collector stopped</p><p id="bridgeStatus" class="detail-copy">Owned-tab response status unavailable.</p><p id="collectorDiagnostics" class="detail-copy">Extraction diagnostics unavailable.</p><p id="companionState" class="detail-copy">Companion reachability unknown</p><p id="logDestination" class="path detail-copy">Repository log destination unverified</p></section>
     <section class="section"><h2>Session usage</h2><div class="usage"><div><p id="usageCalls" class="number">—</p><p class="label">Jev calls</p></div><div><p id="usageCost" class="number">Unknown</p><p class="label">Reported cost</p></div><div><p id="contextSize" class="number">Unknown</p><p class="label">Context size</p></div></div></section>
     <section class="section"><h2>Local public records</h2><p class="detail-copy">Recorded log preferred. Recent-snapshot fallback is labeled with its coverage.</p><div class="actions"><button id="exportJsonl">Export JSONL</button><button id="exportCsv">Export CSV</button><button id="exportContext">Context JSON</button></div><p id="exportStatus" role="status" class="detail-copy">Local files only.</p></section>
   </div>

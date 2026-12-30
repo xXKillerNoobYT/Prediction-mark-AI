@@ -30,21 +30,27 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
             inside:document.documentElement.scrollWidth===innerWidth
           });
           const initial=read();
-          set('actualWinRate','60%');
-          set('evWinRate','50%');
-          set('tradeOutcomes','60 wins · 40 losses');
-          set('tradeSample','100 settled · 3 awaiting verification (excluded).');
+          set('evSample','46 wins · 54 losses');
+          set('rollingRate','Estimated win rate 46%');
+          const activity=byId('activity'),overview=byId('overview');
+          if(!activity.hidden||!activity.contains(byId('tradeHistory'))||!activity.contains(byId('predictActivity')))
+            throw Error('Expected both account history views in the inactive Activity panel');
+          overview.hidden=true;
+          activity.hidden=false;
           const box=byId('tradeHistory').getBoundingClientRect();
-          const actual=byId('actualWinRate').getBoundingClientRect(),used=byId('evWinRate').getBoundingClientRect();
-          if(!(box.top>buttons[0].getBoundingClientRect().bottom&&actual.height>0&&used.top>=actual.bottom
-              &&actual.right<=box.right&&used.right<=box.right&&used.bottom<=box.bottom))
-            throw Error('Expected distinct actual and EV rate rows below the entry controls');
+          const count=byId('evSample').getBoundingClientRect(),rate=byId('rollingRate').getBoundingClientRect();
+          if(!(box.bottom<=byId('predictActivity').getBoundingClientRect().top&&count.height>0&&rate.top>=count.bottom
+              &&count.right<=box.right&&rate.right<=box.right&&rate.bottom<=box.bottom))
+            throw Error('Expected one rolling count and a compact estimate in Activity');
+          activity.hidden=true;
+          overview.hidden=false;
           set('headerPriceAge','Captured 2s old · source fresh · 2026-12-03T20:22:50.513Z · BTC 15 min · 3:15–3:30 PM EST');
           set('recommendationTitle','BUY YES');
-          set('signal','BUY YES · recommended target 38¢ · 10/10 entry EV heuristic');
+          set('signal','BUY YES · recommended target 11¢ · 10/10 entry EV heuristic');
           set('yesActionName','BUY · entry EV heuristic');
           set('yesActionStrength','10');
-          set('yesRecommended','38¢');
+          set('yesEntryValue','Expected wins per 100 · 50 · Net edge +35.00% of possible payouts');
+          set('yesRecommended','11¢');
           set('yesEstimateAge','Observed original quote · companion-public-book · 2026-12-03T20:22:50.513Z');
           set('yesFillState','Fill eligible · 10/10 entry EV heuristic; entry minimum 7/10. Jev strength is informational only.');
           buttons[0].disabled=false;
@@ -71,7 +77,7 @@ test('entry buttons stay in place when prices, forecasts, and availability text 
         assert.deepEqual(bounds(waiting),bounds(eligible),`${file} ${width}: new quote or Jev status cannot move a Buy button`);
         assert.deepEqual(waiting.buttons.map(button=>button.description),['yesFillState','noFillState']);
         assert.deepEqual(eligible.scores,['10','—']);assert.deepEqual(waiting.scores,['10','7']);
-        assert.deepEqual(waiting.prices,['38¢','49¢']);
+        assert.deepEqual(waiting.prices,['11¢','49¢']);
         assert.match(waiting.detail[1],/order unverified/);
         assert.ok(frames.every(frame=>frame.inside),`${file} ${width}: no horizontal overflow`);
       }finally{await page.close();}

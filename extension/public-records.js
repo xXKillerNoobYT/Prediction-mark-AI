@@ -72,7 +72,7 @@ function sanitizeQuoteEvidence(value,observation,terms,window,pairTime,pair){
   const uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
   const network=value?.kind==='companion-public-book';
   if(!value||!['public-marketdata','companion-public-book'].includes(value.kind)||!uuid.test(value.eventId||'')||!uuid.test(value.instrumentId||'')
-    ||!/^KXBTC15M-[A-Z0-9-]{1,64}$/.test(value.symbol||'')||!network&&!['YES','NO'].includes(value.domCorroboratedSide)
+    ||!Market.matchesQuoteSymbol(value.symbol,terms)||!network&&!['YES','NO'].includes(value.domCorroboratedSide)
     ||!terms||value.sourceUrl!==observation.sourceUrl||value.roundKey!==Market.roundKey(window,terms.threshold,observation.sourceUrl)
     ||observation.exchangeContractId&&observation.exchangeContractId!==value.instrumentId)return null;
   try{
@@ -258,7 +258,7 @@ const sanitizePromotionRefusal=value=>promotionRefusals.has(value)?value:null;
 const entryDiagnosticReasons=new Set(['waiting_for_market','provider_busy','checking_order_proof',
   'own_submission_unresolved','current_market_unverified','own_ledger_unavailable','private_identity_unverified',
   'native_pause_unconfirmed','prior_order_proof_refused','proof_expired','forecast_unavailable_or_changed',
-  'automatic_not_ready','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
+  'automatic_not_ready','ticket_unverified','coverage_unverified','spending_limit_reached','loss_limit_reached','loss_budget_unverified','declared_pool_required','private_data_stale','order_pending','execution_uncertain']);
 const entryChecks=new Set(['eligible','below_threshold','fresh_quote_required','other_gate']);
 const entrySubmissionStages=new Set(['commit_requested','not_clicked','pending_receipt','partial_receipt','filled_receipt',
   'terminal_receipt','execution_uncertain']);
@@ -284,14 +284,18 @@ function sanitizeRolloverMarkers(value) {
     ?Object.fromEntries(keys.map(key=>[key,value[key]])):null;
 }
 
-const manualUiBlockers=new Set(['ticket_target_pending','ticket_contract_identity','ambiguous_ticket','current_market_not_verified',
+const manualUiBlockers=new Set(['ratings_only','ticket_unverified','coverage_unverified','provider_busy','private_identity_unverified','private_data_stale','ticket_target_pending','ticket_contract_identity','ambiguous_ticket','current_market_not_verified',
+  'review_pending','awaiting_receipt','review_fields_unverified','review_mapping_unavailable','review_not_verified','review_changed','quote_changed',
+  'proposal_changed','proposal_expired','review_expired','reviewed_edge_unverified','review_control_unavailable','native_entry_quote_unverified',
+  'ticket_quantity_unverified','ticket_write_unverified','side_control_unavailable','selected_action_unverified',
+  'private_read_unverified','workflow_stopped','review_or_proposal_changed','edit_review_control_unavailable',
   'fresh_entry_evidence_required','quote_state_unverified','reviewed_edge_not_positive','entry_threshold_invalid',
   'current_market_unverified','entry_edge_not_positive','no_eligible_opportunity','entry_quantity_invalid','opposite_entry_fill_unresolved',
   'own_quarter_identity_changed','current_entry_already_attempted','unrecognized_blocker','order_action_in_progress','jev_control_pending','observations_stopped',
   'run_status_unverified','run_change_in_progress','waiting_for_fresh_data','auto_mode_active','safety_paused','position_needs_verification','proposal_unavailable',
   'manual_run_unknown','manual_run_stopped','manual_run_paused','manual_run_starting','manual_run_completed',
   'not_started','source_recovery_wait','workflow_status_unavailable','stop_unconfirmed','countdown_complete','pending_next_cycle','user_stopped',
-  'clock_changed','session_changed','spending_limit_reached','source_or_safety_paused','automatic_paused','jev_paused','jev_not_connected',
+  'clock_changed','session_changed','spending_limit_reached','loss_limit_reached','loss_budget_unverified','source_or_safety_paused','automatic_paused','jev_paused','jev_not_connected',
   'countdown_unverified','startup_waiting_for_sources','startup_waiting_for_forecast','startup_data_unavailable','startup_forecast_unavailable',
   'workflow_start_failed','automatic_not_ready','execution_uncertain','live_inputs_unavailable','model_action_unverified','forecast_unavailable_or_changed',
   'fresh_observed_quote_required','strength_below_entry_threshold','opposite_position_held','ask_above_maximum','limit_unavailable',
@@ -303,10 +307,25 @@ function manualUiBlocker(value){return value===null?null:manualUiBlockers.has(va
 const manualUiTicketReasons=new Set(['ticket_not_open','current_market_not_verified','contracts_or_limit_price_label','ticket_contract_identity','ticket_target_pending',
   'ambiguous_ticket','selected_side_or_action','limit_price_unit','buy_in_contracts','time_in_force','unknown']);
 function manualUiTicketReason(value){return manualUiTicketReasons.has(value)?value:'unknown';}
+const ticketIdentityReasons=new Set(['market_disabled','market_terms','market_route','market_window','market_heading',
+  'split_heading','split_form','split_direction_only','split_target','split_fields','split_units','split_action',
+  'split_quote','split_book','split_summary','split_about','split_venue']);
+const panelStartupCodes=new Set(['HOST_NOT_INSTALLED','HOST_PERMISSION_REQUIRED','HOST_ORIGIN_REJECTED','HOST_PROTOCOL_REJECTED','HOST_CONFIG_UNVERIFIED',
+  'SOURCE_MISMATCH','NODE_MISMATCH','WINDOWS_USER_MISMATCH','PORT_OWNER_UNVERIFIED','MULTIPLE_COMPANIONS','STARTUP_BUSY','STARTUP_TIMEOUT',
+  'STARTUP_BUDGET_EXHAUSTED','MAINTENANCE_HOLD','COMPANION_READY','HOST_DISCONNECTED','HOST_RESPONSE_UNVERIFIED','HOST_STATE_UNAVAILABLE','HOST_TRANSPORT_UNAVAILABLE',
+  'HOST_REQUEST_EXPIRED','HOST_UNAVAILABLE','COMPANION_IDENTITY_UNVERIFIED','NEW_COMPANION_NOT_STOPPED','STARTUP_FAILED','LAUNCH_RECONCILIATION_REQUIRED']);
 function sanitizeManualUiDiagnostic(value){
   const exact=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===keys.slice().sort().join(',');
   const v2=value?.version===2,contextKeys=['bookPresent','bookTagged','bookReady','activeRun','nativeBindingPresent'];
-  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus',...(v2?['ticket']:[])])||![1,2].includes(value.version)
+  const failed=v2&&Object.hasOwn(value,'lastBuy');
+  const startup=v2&&Object.hasOwn(value,'startup');
+  if(startup&&(!exact(value.startup,['state','code','checkedAt'])
+    ||!['unavailable','starting','blocked','ready_preserved','ready_started'].includes(value.startup.state)
+    ||!panelStartupCodes.has(value.startup.code)||value.startup.checkedAt!==null&&(!Number.isSafeInteger(value.startup.checkedAt)
+      ||value.startup.checkedAt<0||value.startup.checkedAt>value.capturedAt)))throw Error('invalid manual UI diagnostic');
+  if(failed&&(!exact(value.lastBuy,['side','stage','reason'])||!['YES','NO'].includes(value.lastBuy.side)
+    ||!['ticket','prepare','review'].includes(value.lastBuy.stage)||!manualUiBlockers.has(value.lastBuy.reason)))throw Error('invalid manual UI diagnostic');
+  if(!exact(value,['version','view','sequence','capturedAt','surface','buy','context','privateStatus',...(v2?['ticket']:[]),...(failed?['lastBuy']:[]),...(startup?['startup']:[])])||![1,2].includes(value.version)
     ||typeof value.view!=='string'||! /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.view)
     ||!Number.isSafeInteger(value.sequence)||value.sequence<1||!Number.isSafeInteger(value.capturedAt)||value.capturedAt<0
     ||!['panel','legacy-popup'].includes(value.surface)||!['OFF','ARMED','SYNCING','PAUSED','unknown'].includes(value.privateStatus)
@@ -314,8 +333,11 @@ function sanitizeManualUiDiagnostic(value){
     ||contextKeys.some(key=>typeof value.context[key]!=='boolean'))throw Error('invalid manual UI diagnostic');
   if(v2){
     const verification=value.context.verification,ticket=value.ticket;
+    const detail=ticket&&Object.hasOwn(ticket,'identityReason');
+    if(detail&&(ticket.reason!=='current_market_not_verified'||!ticketIdentityReasons.has(ticket.identityReason)))
+      throw Error('invalid manual UI diagnostic');
     if(!exact(verification,['nativeFresh','bookFresh','bookSchema','bookRoundComplete','nativeMatchesPublic','bookMatchesNative'])
-      ||Object.values(verification).some(v=>typeof v!=='boolean')||!exact(ticket,['state','reason'])
+      ||Object.values(verification).some(v=>typeof v!=='boolean')||!exact(ticket,['state','reason',...(detail?['identityReason']:[])])
       ||!(ticket.state==='verified'&&ticket.reason==='none'||ticket.state==='unverified'&&manualUiTicketReasons.has(ticket.reason)
         ||ticket.state==='unknown'&&ticket.reason==='unknown'))throw Error('invalid manual UI diagnostic');
   }
@@ -326,6 +348,8 @@ function sanitizeManualUiDiagnostic(value){
     buy[side]=v===null?null:{hidden:v.hidden,disabled:v.disabled,blocker:v.blocker};
   }
   return {version:value.version,view:value.view,sequence:value.sequence,capturedAt:value.capturedAt,surface:value.surface,buy,
+    ...(failed?{lastBuy:{...value.lastBuy}}:{}),
+    ...(startup?{startup:{...value.startup}}:{}),
     context:{...value.context,...(v2?{verification:{...value.context.verification}}:{})},privateStatus:value.privateStatus,...(v2?{ticket:{...value.ticket}}:{})};
 }
 
@@ -345,7 +369,16 @@ function sanitizeCollectorDiagnostics(value) {
       &&/^\/(?:events\/[A-Za-z0-9-]{1,200}|prediction-markets\/?|crypto\/BTC)$/.test(url.pathname))sourceUrl=url.origin+url.pathname;
   }catch{}
   const time=name=>{try{return value[name]?timestamp(value[name]):null;}catch{return null;}};
+  const titleChecks=['heading','split_heading','tab_title','heading_missing','heading_conflict',
+    'heading_ambiguous','about_unverified','book_unverified'];
+  const headingReasons=['title_missing','title_prefix','heading_count','split_count','label','url_path','url_query',
+    'range_missing','range_multiple','range_mismatch','range_order','source_missing','source_multiple','source_link',
+    'source_mismatch','target_missing','target_mismatch','card_missing','card_multiple','card_condition','card_target',
+    'date_conflict','slug_mismatch'];
   return {at:timestamp(value.at),phase:value.phase,titleRecognized:flag('titleRecognized'),
+    ...(titleChecks.includes(value.titleCheck)?{titleCheck:value.titleCheck}:{}),
+    ...(value.phase==='title_guard'&&['heading_missing','heading_conflict','heading_ambiguous','about_unverified'].includes(value.titleCheck)
+      &&headingReasons.includes(value.headingReason)?{headingReason:value.headingReason}:{}),
     windowVerified:flag('windowVerified'),termsVerified:flag('termsVerified'),observedSideCount:count('observedSideCount',2),
     pairedQuoteCount:count('pairedQuoteCount',2),currentControlCount:count('currentControlCount',1000),
     selectedSide:['YES','NO'].includes(value.selectedSide)?value.selectedSide:null,

@@ -5,18 +5,20 @@ const cliStartupTiming=require.main===module?createStartupTiming():null;
 cliStartupTiming?.mark('dependencies','begin','pending');
 const http = require('node:http');
 const crypto = require('node:crypto');
-const {sanitize, snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic} = require('../extension/public-records.js');
+const {sanitize,sanitizeObservation,snapshot,mergeObservations,sanitizeCollectorDiagnostics,sanitizeManualUiDiagnostic,sanitizePromotionRefusal} = require('../extension/public-records.js');
 const ExportData = require('../extension/export-data.js');
 const {parseDecision} = require('./decision-parser.cjs');
 const {createHistory} = require('./market-context.cjs');
+const {createBtcComparison,createBtcCycles,currentStats} = require('./btc-cycles.cjs');
 const {fitContextBudget}=require('./context-budget.cjs');
 const {createProviderSession} = require('./provider-session.cjs');
+const {sanitizeMatchedPayouts}=require('./forecast.cjs');
 const {MAX_IMAGE_BODY} = require('./screenshot.cjs');
 const {resolveLogFile,appendRecord,readArchive} = require('./log-store.cjs');
 const {attachObserver} = require('./observer-transport.cjs');
 const {createSafetySupervisor}=require('./safety-supervisor.cjs');
 const {createIncidentStore}=require('./incident-store.cjs');
-const {createRepairDispatcher,createRepairControl}=require('./repair-dispatcher.cjs');
+const {createRepairDispatcher,createRepairControl,createLogWatch}=require('./repair-dispatcher.cjs');
 const {createPublicBtcReader}=require('./public-btc.cjs');
 const {createPublicBookReader}=require('./public-book.cjs');
 const {createShadowLedger}=require('./shadow-ledger.cjs');
@@ -41,7 +43,7 @@ const sourceHash=files=>researchHash(files.map(file=>[file,readSource(file).toSt
 // These are repository code/dependency files, never credential backing stores,
 // environment files, runtime state, logs or agent instructions.
 const RUNTIME_FILES=[
-  'server.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
+  'server.cjs','btc-cycles.cjs','shadow-ledger.cjs','research-store.cjs','research-evaluation.cjs','decision-math.cjs','decision-parser.cjs',
   'forecast.cjs','market-context.cjs','context-budget.cjs','provider-session.cjs','provider-state-store.cjs','running-cost.cjs','key-cost-study.cjs',
   'public-settlement.cjs','public-book.cjs','public-btc.cjs','legend-public.cjs','observer-transport.cjs','safety-supervisor.cjs',
   'screenshot.cjs','log-store.cjs','incident-store.cjs','repair-dispatcher.cjs','credential-store.cjs','codex-usage.cjs','jev.cjs',
@@ -119,6 +121,35 @@ function remember(set, value) {
   if (set.size > 1000) set.delete(set.values().next().value);
 }
 
+// Installer-only evidence. Never expose paths, account state or arbitrary file contents.
+function readyExtensionUpdate(folder,root,extensionId,instanceId,at){
+  if(!folder)return null;
+  try{
+    const file=path.join(folder,'verified-extension-update.json');
+    const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!stat?.isFile()||stat.nlink!==1||stat.size>2048)return null;
+    const r=JSON.parse(fs.readFileSync(file,'utf8'));
+    const from=Date.parse(r.verifiedAt),to=Date.parse(r.expiresAt);
+    const validBuild=v=>typeof v==='string'&&/^pmai-\d{8}-[1-9]\d{0,5}$/.test(v);
+    if(r.version!==1||r.sourceHash!==BOOTSTRAP_SOURCE_HASH||r.instanceId!==instanceId||r.extensionId!==extensionId
+      ||!validBuild(r.fromBuild)||!validBuild(r.toBuild)||r.fromBuild===r.toBuild
+      ||typeof r.nonce!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(r.nonce)
+      ||!(from<=at&&at<to&&to-from===3600000)||new Date(from).toISOString()!==r.verifiedAt||new Date(to).toISOString()!==r.expiresAt)return null;
+    const dir=path.join(root,'extension'),files=[];
+    for(const item of fs.readdirSync(dir,{recursive:true,withFileTypes:true})){
+      if(item.isDirectory())continue;
+      if(!item.isFile())return null;
+      files.push(path.relative(root,path.join(item.parentPath,item.name)).replaceAll('\\','/'));
+    }
+    if(files.length!==37)return null;
+    const hash=data=>crypto.createHash('sha256').update(data).digest('hex');
+    const digest=hash(files.sort().map(f=>f+' '+hash(fs.readFileSync(path.join(root,f)))+'\n').join(''));
+    if(digest!==r.inventoryHash||!fs.readFileSync(path.join(dir,'background.js'),'utf8')
+      .includes("const observerWorkerBuild='"+r.toBuild+"';"))return null;
+    return {nonce:r.nonce,fromBuild:r.fromBuild,toBuild:r.toBuild,verifiedAt:r.verifiedAt,expiresAt:r.expiresAt,instanceId};
+  }catch{return null;}
+}
+
 function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,publicFetchImpl,usageFetchImpl=null, now = Date.now, credentialStore = null, stateStore = null,
   incidentStore=null,repairControlStore=null,repairDispatcherFactory=createRepairDispatcher,repoRoot=path.dirname(__dirname),healthIntervalMs=1000,
   shadowLedgerFactory=createShadowLedger,settlementReaderFactory=createPublicSettlementReader,startupTiming=null}) {
@@ -129,6 +160,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const seen = new Set();
   const signals = new Set();
   let latest = null;
+  let latestPayouts=null;
   let latestSpot = null;
   let collectorStopped = false;
   let collectorPhase = 'waiting';
@@ -151,9 +183,25 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   const safety=createSafetySupervisor({now,store:incidentStore,buildVersion:BUILD_VERSION});
   const repair=repairDispatcherFactory({supervisor:safety,repoRoot,release:BUILD_VERSION,
     controlStore:repairControlStore||{load:()=>null,folder:null},now});
+  const logWatch=createLogWatch({folder:repairControlStore?.folder,now});
   const publicBtc=createPublicBtcReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
   const publicBook=createPublicBookReader({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  // Last completed reader calls only. A snapshot must not initiate a refresh
+  // or present an older result as evidence for the current tab or cycle.
+  const publicReaderDiagnostics={event:null,spot:null};
+  const readerReasons=new Set(['response_invalid','identity_invalid','network_identity_unverified','quote_identity_or_state',
+    'quote_stale','book_incomplete','source_regressed','conflicting_quote','body_too_large','body_unavailable','body_invalid',
+    'request_timeout','network_unavailable','http_unavailable','rate_limited','request_failed','source_stale',
+    'reader_busy','source_url_invalid','not_read']);
+  function readerResult(kind,result){
+    publicReaderDiagnostics[kind]={at:new Date(now()).toISOString(),status:result.status==='fresh'?'fresh':'unavailable',
+      reason:readerReasons.has(result.reason)?result.reason:result.reason==null?null:'unknown'};
+    return result;
+  }
   const settlementReader=settlementReaderFactory({...(publicFetchImpl?{fetchImpl:publicFetchImpl}:{}),now});
+  const cycles=createBtcCycles(logFile+'.btc-cycles.sqlite');
+  const comparison=createBtcComparison();
+  let comparisonRun=0,comparisonStartedAt=-Infinity;
   const shadow=timing.measure('shadow_restore',()=>shadowLedgerFactory({filePath:logFile+'.shadow.jsonl',now,settlementReader}));
   const runningCosts=createRunningCostEstimator({now});
   let shadowError=false;
@@ -184,12 +232,32 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
   } catch { logStatus = 'restore_unavailable'; }
   function context(settings = {}) {
     const packet = history.packet(latest, latestSpot, now(), {...settings, stopped:collectorStopped});
+    const stats=currentStats(cycles.snapshot(Date.parse(packet.asOf),collectorStopped,packet.current.observation));
+    if(stats)packet.btcCycleStats=stats;
     packet.evidenceAvailability.archiveStatus = logStatus;
     packet.evidenceAvailability.importedArchive = archiveMetadata ? {
       loadedAt:archiveMetadata.loadedAt,partial:archiveMetadata.archivePartial,
       duplicateRecords:archiveMetadata.duplicateRecordCount,withheldForAmbiguousReference:archiveMetadata.historyWithheldRecordCount,
     } : {status:'unavailable'};
     return fitContextBudget(packet);
+  }
+  const chartObservationFields=new Set(['sourceUrl','title','observedAt','window','terms','threshold','roundKey',
+    'exchangeContractId','pairs','sourceHealth','conflicts']);
+  function acceptChartEvent(frame,read,receivedAt,issuedAt) {
+    const raw=frame.observation, index=frame.eventIndex;
+    if (collectorStopped || issuedAt<comparisonStartedAt || read<=comparisonStartedAt
+      || !raw || typeof raw!=='object' || Array.isArray(raw) || raw.observedAt!==frame.eventReadAt
+      || Object.keys(raw).some(key=>!chartObservationFields.has(key))
+      || !index || Object.keys(index).length!==2 || index.status!=='observed' || typeof index.usd!=='number') return false;
+    // The general observation sanitizer coalesces duplicate rows.
+    const pairs=raw.pairs;
+    if (!Array.isArray(pairs) || pairs.length!==2 || !['YES','NO'].every(side=>pairs.some(pair=>pair?.side===side))
+      || !pairs.every(pair=>[pair.bid,pair.ask].every(price=>price===null||Number.isFinite(price)&&price>=0&&price<=100))
+      || (raw.conflicts!==undefined && (!Array.isArray(raw.conflicts)||raw.conflicts.length))) return false;
+    let event;
+    try {event=sanitizeObservation(raw);} catch {return false;}
+    if (!event.title || Date.parse(event.window?.start)%900000!==0) return false;
+    return cycles.observeEvent(event,index,read,receivedAt,frame.generation,frame.cycleId)===true;
   }
   function append(record) {
     try {
@@ -203,6 +271,11 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     getSafety:safetyStatus,getObserverConnection:()=>observerTransport?.status(),
     resumeSafety:(id,proof)=>safety.resume(id,proof),recoverSafetyData:value=>safety.recoverData(value),scopePriorOrderStart,
     requestReady:packet=>packet.current?.liveUsable===true&&observerTransport.accepts(packet.current?.observation?.acquisition),
+    getMatchedPayouts(capture){
+      const current=latest?.acquisition;
+      return current&&capture?.generation===current.generation&&capture.cycleId===current.cycleId
+        &&capture.capturedAt===current.capturedAt?latestPayouts:null;
+    },
     // Issuing a capture does not invalidate the previous fresh paired capture for display.
     ratingsPublishReady:packet=>packet.current?.liveUsable===true&&observerTransport.acceptsRecord(packet.current?.observation?.acquisition),
     getEligibility:entryForRound, appendForecast(record) {
@@ -300,6 +373,17 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       res.end(JSON.stringify(body));
     };
     if (req.headers.host !== `127.0.0.1:${server.address()?.port}`) return reply(403, {error:'forbidden'});
+    if(req.url==='/extension-update'){
+      if(req.method!=='GET'||req.headers.origin!==origin||req.headers['transfer-encoding']
+        ||req.headers['content-length']&&req.headers['content-length']!=='0')return reply(403,{error:'forbidden'});
+      const update=readyExtensionUpdate(repairControlStore?.folder,repoRoot,extensionId,bootstrapInstanceId,now());
+      if(!update)return reply(200,{update:null});
+      const status=provider.status();
+      const idle=['configured_stopped','not_connected'].includes(status.state)
+        &&['running','requestInFlight','analysisResumePending','forecastRefreshPending'].every(k=>status[k]===false);
+      return reply(200,{update:idle?update:null});
+    }
+
     if(req.url==='/diagnostics/startup-timing'){
       if(req.method!=='GET'||req.headers.origin&&req.headers.origin!==origin||req.headers['transfer-encoding']||req.headers['content-length']&&req.headers['content-length']!=='0')return reply(403,{error:'forbidden'});
       return reply(200,timing.snapshot({pid:process.pid,instanceId:bootstrapInstanceId,sourceHash:BOOTSTRAP_SOURCE_HASH}));
@@ -319,32 +403,40 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
     }
     if(req.method==='GET'&&['/shadow','/shadow/export'].includes(req.url)
       &&(!req.headers.origin||req.headers.origin===origin)){
-      try{const value=req.url==='/shadow'?shadow.status(now()):shadow.export(now());return reply(200,{...value,
+      try{const at=now(),value=req.url==='/shadow'?shadow.status(at):shadow.export(at);
+        if(req.url==='/shadow'&&!shadowError&&value.status!=='blocked'){
+          try{value.simulatedIntervals=cycles.simulatedIntervals(shadow.entryHistory(),at);}
+          catch{/* An unavailable simulation must not suppress shadow status. */}
+        }
+        return reply(200,{...value,
         ...(req.url==='/shadow/export'?{researchArchive:value.research||null}:{}),research:await researchPanel(),
         ...(shadowError?{status:'unavailable',reason:'shadow_processing_failed'}:{})});}
       catch{return reply(503,{version:1,mode:'shadow',status:'unavailable',reason:'shadow_processing_failed'});}
     }
     if(req.method==='GET'&&req.url==='/research'&&(!req.headers.origin||req.headers.origin===origin))return reply(200,await researchPanel());
     if(req.method==='GET'&&req.url==='/public-btc'&&(!req.headers.origin||req.headers.origin===origin)){
-      try{return reply(200,await publicBtc.read());}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
+      try{return reply(200,readerResult('spot',await publicBtc.read()));}catch{return reply(503,{status:'unavailable',reason:'public_btc_unavailable',spot:null});}
     }
     if (req.method === 'GET' && req.url === '/snapshot'
       && (!req.headers.origin || req.headers.origin === origin)) {
       const runtime=provider.runtimeState();
       const snapshotAt=now();
       return reply(200, {...snapshot(latest, latestSpot, collectorStopped, logStatus, snapshotAt),
+        btcCycleStats:cycles.snapshot(snapshotAt,collectorStopped),
+        btcComparison:comparison.snapshot(snapshotAt,collectorStopped?null:observerTransport.status().generation,comparisonRun),
+        publicReaderDiagnostics,
         collectorPhase:collectorStopped ? 'stopped' : collectorPhase, collectorPhaseAt,
         logDestination:activeLogFile,logArchive:archiveMetadata,collectorDiagnostics,
         manualUiDiagnostics:{version:1,views:[...manualUiViews.values()].map(value=>({...value,
           stale:!Number.isFinite(snapshotAt)||[value.capturedAt,value.receivedAt].some(at=>snapshotAt<at||snapshotAt-at>=5000)}))},
         capabilities:{observerStopStopsJev:true,perSideQuotes:true,currentQuoteEstimates:true,backgroundObserver:true,manualOrders:true},
         observerConnection:observerTransport.status(),buildVersion:BUILD_VERSION,providerState:runtime.state,providerRunning:runtime.running,
-        safety:safetyStatus(),repair:repair.status()});
+        safety:safetyStatus(),repair:repair.status(),logWatch:logWatch.status()});
     }
     if (req.method === 'GET' && ['/provider/status','/context','/entry','/safety'].includes(req.url)
       && (!req.headers.origin || req.headers.origin === origin)) {
       if (req.url === '/entry') {provider.runtimeState();return reply(200,entryForRound(latest?.roundKey));}
-      if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status()});
+      if(req.url==='/safety')return reply(200,{...safetyStatus(),repair:repair.status(),logWatch:logWatch.status()});
       if(req.url==='/context'){
         try{return reply(200,context(provider.status().settings));}
         catch(error){return reply(503,{status:'unavailable',reason:error?.message==='context budget exceeded'?'context_budget_exceeded':'context_unavailable'});}
@@ -394,7 +486,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
             :canonical[key]!==incoming.identity[key]))throw Error('noncanonical settlement identity');
           let result;try{result=await settlementReader.read(canonical);}catch{}
           const receipt=await SettlementProof.verifyTerminalProof(canonical,{status:'settled',identity,proof:result},now());
-          if(receipt){const {reason,...proof}=receipt;return reply(200,{status:'settled',identity,proof});}
+          if(receipt){
+            const {reason,...proof}=receipt;
+            return reply(200,{status:'settled',identity,proof});
+          }
           const allowed=new Set(['closed','identity_or_cutoff_unverified','reader_busy','settlement_unverified','response_invalid','response_too_large','request_timeout','request_failed']);
           return reply(200,{status:'unknown',reason:allowed.has(result?.reason)?result.reason:'settlement_unverified',identityFingerprint:fingerprint});
         }
@@ -404,7 +499,7 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if(req.url==='/public-book'){
           if(!incoming||Object.keys(incoming).sort().join(',')!=='sourceUrl'||typeof incoming.sourceUrl!=='string')throw Error('invalid public book request');
-          return reply(200,await publicBook.read(incoming.sourceUrl));
+          return reply(200,readerResult('event',await publicBook.read(incoming.sourceUrl)));
         }
         if(req.url==='/safety/ack'){
           if(Object.keys(incoming).sort().join(',')!=='incidentId'||typeof incoming.incidentId!=='string')throw Error('invalid acknowledgement');
@@ -420,8 +515,10 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         }
         if(req.url==='/safety/prior-order-start'){
           const stopped=provider.status();
-          if(stopped.running!==false||stopped.requestInFlight!==false||stopped.analysisResumePending!==false||stopped.forecastRefreshPending!==false)return reply(409,safetyStatus());
-          if(!scopePriorOrderStart(incoming))return reply(409,safetyStatus());
+          if(stopped.manualRatingsPause||stopped.running!==false||stopped.requestInFlight!==false||stopped.analysisResumePending!==false||stopped.forecastRefreshPending!==false)return reply(409,safetyStatus());
+          let entryRefusal='promotion_scope_refused';
+          if(!scopePriorOrderStart(incoming,reason=>{entryRefusal=sanitizePromotionRefusal(reason)??'promotion_scope_refused';}))
+            return reply(409,{...safetyStatus(),entryRefusal});
           const scoped=safetyStatus();
           return reply(scoped.ready===true&&scoped.state==='healthy'&&scoped.incidentId===null&&scoped.observerGeneration===incoming.observerGeneration?200:409,scoped);
         }
@@ -473,7 +570,8 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
               return reply(409, {error:'command ID required'});
             }
             collectorStopped = !incoming.active;
-            if (collectorStopped) provider.stop();
+            if (collectorStopped) {cycles.stop();provider.stop();}
+            else {comparisonRun++;comparisonStartedAt=now();}
             collectorPhase = collectorStopped ? 'stopped' : 'waiting';
           } else if (['burst', 'observing', 'waiting', 'recovering', 'recovery_failed','boundary_wait','catching_up','verifying','clock_uncertain'].includes(incoming?.status)) {
             if (!collectorStopped) collectorPhase = incoming.status;
@@ -501,13 +599,17 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if (record.type === 'user_reported_outcome' && !signals.has(record.reference)) {
           throw Error('signal required');
         }
-        const acquisition=record.observation?.acquisition;
+        const direct=record.observation;
+        const acquisition=direct?.acquisition;
         const olderCycle=acquisition&&acquisition.generation===latest?.acquisition?.generation
           &&acquisition.cycleId<latest.acquisition.cycleId;
         if (record.type === 'observation'&&!olderCycle
           && (!latest || Date.parse(record.observation.observedAt) >= Date.parse(latest.observedAt))) {
           record.observation=mergeObservations(latest,record.observation);
           latest = record.observation;
+          // Keep the summary out of public observations, archives and exports.
+          latestPayouts=acquisition&&observerTransport.accepts(acquisition)
+            ?sanitizeMatchedPayouts(incoming.matchedPayouts,now()):null;
         }
         if (spot&&!olderCycle && (!latestSpot || Date.parse(spot.observedAt) > Date.parse(latestSpot.observedAt))) {
           latestSpot = spot;
@@ -520,6 +622,16 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
         if (!append(record)) {
           return reply(507, {error:'log unavailable'});
         }
+        if(!collectorStopped&&!olderCycle&&(record.type==='observation'||record.type==='spot')){
+          // Use only this accepted pair. Merged observations may retain an old side.
+          // A queued pair can arrive after a Stop and Start on the same socket.
+          if(acquisition&&record.observation===latest&&req.url==='/records'
+            &&[acquisition.eventReadAt,acquisition.spotReadAt,acquisition.capturedAt].every(at=>Date.parse(at)>comparisonStartedAt)){
+            const event=latest.conflicts.length?latest:direct,at=Date.parse(record.evidenceReceivedAt);
+            const index=comparison.observe(event,incoming.eventIndex,at,comparisonRun);
+            cycles.observe(event,index,at);
+          }
+        }
         rememberResearchMark(record);
         if (record.type === 'signal' && record.reference) remember(signals, record.reference);
         remember(seen, hash);
@@ -531,14 +643,24 @@ function createServer({extensionId, logFile = resolveLogFile(), fetchImpl,public
       }
     });
   });
-  observerTransport=attachObserver(server,{origin,now,providerRunning:()=>provider.isRunning(),
+  observerTransport=attachObserver(server,{origin,now,onChartEvent:acceptChartEvent,providerRunning:()=>provider.isRunning(),
     getSafety:()=>{provider.reconcileContext();return safety.status();}});
   server.on('listening',()=>{timing.mark('listen','end','returned');healthTimer=setInterval(()=>{
+    if(!collectorStopped)cycles.advance(now());
     runningCosts.heartbeat(now());provider.reconcileContext();advanceShadow();
     void shadow.resolvePending().catch(()=>{shadowError=true;});
     void repair.drain().catch(()=>{});
+    void logWatch.tick({stopped:collectorStopped,phase:collectorPhase,logStatus,connection:observerTransport.status(),
+      safety:safety.status(),snapshot:snapshot(latest,latestSpot,collectorStopped,logStatus,now())}).catch(()=>{});
   },healthIntervalMs);healthTimer.unref?.();});
-  server.on('close',()=>{clearInterval(healthTimer);repair.close();shadow.close();settlementReader.close();});
+  // An upgraded Observer socket can delay the close event beyond local storage cleanup.
+  const closeServer=server.close.bind(server);
+  server.close=(...args)=>{
+    logWatch.close();
+    cycles.close();
+    return closeServer(...args);
+  };
+  server.on('close',()=>{clearInterval(healthTimer);cycles.close();repair.close();shadow.close();settlementReader.close();});
   timing.mark('create_server','end','returned');return server;
 }
 

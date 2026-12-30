@@ -21,12 +21,21 @@
     if(typeof A?.marginalValue!=='function'||typeof A?.planningExitFeeCents!=='function'
       ||!Number.isFinite(proposal.probability)||!Number.isFinite(reserve)||A.planningExitFeeCents(reserve)!==reserve)return 'reviewed_edge_unverified';
     const value=A.marginalValue({action:'BUY',quantity:review?.quantity,priceCents:review?.limitCents,probability:proposal.probability,
-      feesCents:review?.feesCents+review?.quantity*reserve});
+      probabilityRatio:proposal.probabilityRatio,feesCents:review?.feesCents,reserveCents:reserve});
     return !Number.isFinite(value)?'reviewed_edge_unverified':value>0?null:'reviewed_edge_not_positive';
   }
   function earlierAppAttempt(book,attempt,now){
-    if(book?.activeRun?.mode==='manual'&&attempt?.historical===true)
-      return unresolvedAppEntry.has(attempt.state)&&attempt.roundKey!==book.currentRound?.roundKey;
+    if(attempt?.historical===true){
+      // Only the worker's historical projection can separate an unresolved
+      // earlier attempt from this cycle. Its reservation remains in the ledger.
+      const run=book?.activeRun,proof=book?.autoEntry,current=book?.currentRound?.roundKey;
+      const armed=run?.mode==='auto'&&proof?.mode==='auto'&&proof.runId===run.runId
+        &&Number.isInteger(proof.minRating)&&proof.minRating>=1&&proof.minRating<=10;
+      return (armed||run?.mode==='manual'&&proof==null)&&run.closedAt===null
+        &&book.historicalAccounting===true&&unresolvedAppEntry.has(attempt.state)
+        &&[run.runId,current,attempt.roundKey].every(key=>typeof key==='string'&&key.trim().length>0)
+        &&attempt.roundKey!==current;
+    }
     return book?.priorMarketSubmissionHeld===true&&unresolvedAppEntry.has(attempt?.state)
       &&attempt.roundKey!==book.currentRound?.roundKey&&typeof attempt.sourceUrl==='string'
       &&typeof attempt.contractFingerprint==='string'&&typeof attempt.reviewFingerprint==='string'
@@ -48,6 +57,7 @@
         ||book.priorOwnedRounds?.some(a=>unresolvedAppEntry.has(a.state)&&!earlierAppAttempt(book,a,now)))return 'own_submission_unresolved';
     }else if(book.state!=='ready'||book.reason||book.currentRound.initialBuyBlockedReason)return book.reason||book.currentRound.initialBuyBlockedReason||'own_ledger_unavailable';
     if(!orders||!['submissionPendingQuantity','pendingEntryQuantity','filledEntryQuantity','pendingCloseQuantity','filledCloseQuantity'].every(key=>Number.isSafeInteger(orders[key])&&orders[key]>=0))return 'own_ledger_unavailable';
+    if(!permitted&&orders.submissionPendingQuantity)return 'own_submission_unresolved';
     if(!permitted&&(orders.state!=='known'||book.currentRound.ownPosition?.state!=='none'))return 'own_cycle_entry_consumed';
     if(orders.pendingEntryQuantity||orders.pendingCloseQuantity||orders.filledEntryQuantity)return 'own_cycle_entry_consumed';
     if(!Number.isSafeInteger(run.maxContractsPerCycle)||p.quantity>run.maxContractsPerCycle||p.limits?.recommendedCents>run.maxPriceCents)return 'entry_limit_reached';
@@ -76,6 +86,7 @@
         ||p.tabId!==s.binding.tabId||p.collectorCommandId!==s.binding.collectorCommandId
         ||p.contractFingerprint!==s.contractFingerprint)return 'contract_changed';
       if(!Number.isFinite(Date.parse(s.observedAt))||now()-Date.parse(s.observedAt)<0||now()-Date.parse(s.observedAt)>=5000)return 'account_observation_stale';
+      if(p.action==='BUY'&&s.ticket?.reviewOnlyUnverified===true)return 'review_control_unavailable';
       const app=p.action==='BUY'&&p.eligibilityScope==='app-owned-entry';
       if(app){
         const problem=appEntryProblem(readExecutionBook(),s,p,now(),permit);if(problem)return problem;
