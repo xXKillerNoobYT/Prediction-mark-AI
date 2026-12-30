@@ -48,18 +48,23 @@ async function harness(t,{allowForecast=false,onForecast=null}={}){
     return {status:response.status,body:await response.json()};
   }
   async function get(route){return (await fetch(base+route,{headers:{Connection:'close'}})).json();}
-  function connect(){
-    const socket=new WebSocket(base.replace('http:','ws:')+'/observer',{origin}),queue=[],waiters=[];
+  function connect(negotiated=false){
+    const url=base.replace('http:','ws:')+'/observer';
+    const socket=negotiated?new WebSocket(url,['pmai-observer-v1','instance-11111111-1111-4111-8111-111111111111'],{origin})
+      :new WebSocket(url,{origin});
+    const queue=[],waiters=[];
     sockets.push(socket);
     socket.on('message',bytes=>{const value=JSON.parse(bytes);if(waiters.length)waiters.shift()(value);else queue.push(value);});
     socket.on('error',()=>{});
+    let revision=0;
     return {socket,next(){
       if(queue.length)return Promise.resolve(queue.shift());
       return new Promise((resolve,reject)=>{
         const timer=setTimeout(()=>reject(Error('observer cycle timeout')),3000);
         waiters.push(value=>{clearTimeout(timer);resolve(value);});
       });
-    },ack(cycle){socket.send(JSON.stringify({type:'cycle',generation:cycle.generation,cycleId:cycle.cycleId,status:'completed'}));}};
+    },ack(cycle,status='completed'){socket.send(JSON.stringify({type:'cycle',generation:cycle.generation,cycleId:cycle.cycleId,status}));},
+      configure(intervalSeconds){socket.send(JSON.stringify({type:'sampling_interval',intervalSeconds,revision:++revision}));}};
   }
   async function until(predicate){
     for(let attempt=0;attempt<100;attempt++){
@@ -71,6 +76,41 @@ async function harness(t,{allowForecast=false,onForecast=null}={}){
   return {post,get,connect,until,requests,calls:()=>calls,now:()=>time,advance:ms=>{time+=ms;},
     records:()=>fs.readFileSync(path.join(dir,'records.jsonl'),'utf8').trim().split(/\r?\n/).map(JSON.parse)};
 }
+
+test('Observer retains an age-eligible coherent pair through missed polls and clears it on expiry, reconnection and Stop',async t=>{
+  const h=await harness(t),client=h.connect(true),cycle=await client.next();
+  client.configure(3);
+  const setting=await client.next();
+  assert.equal(setting.type,'sampling_interval');assert.equal(setting.intervalSeconds,3);
+  const captured=record(cycle,h.now());
+  assert.equal((await h.post('/records',captured)).status,201);
+  client.ack(cycle,'incomplete');
+  client.configure(3);
+  assert.equal((await client.next()).intervalSeconds,3);
+  const assertPair=async (usable,age)=>{
+    const snapshot=await h.get('/snapshot'),context=await h.get('/context');
+    assert.equal(snapshot.liveUsable,usable,'snapshot');assert.equal(context.current.liveUsable,usable,'analysis context');
+    assert.equal(snapshot.acquisition.capturedAt,captured.at);assert.equal(snapshot.ageMs,age);
+    for(const side of ['YES','NO'])assert.equal(context.current.liveQuoteStatus[side].status,usable?'fresh':'stale');
+  };
+  h.advance(5000);await assertPair(true,5000);
+  client.configure(1);assert.equal((await client.next()).intervalSeconds,1);await assertPair(true,5000);
+  h.advance(1);await assertPair(false,5001);
+  client.configure(3);assert.equal((await client.next()).intervalSeconds,3);await assertPair(true,5001);
+  h.advance(9999);await assertPair(true,15000);
+  h.advance(1);await assertPair(false,15001);
+  client.configure(null);assert.equal((await client.next()).intervalSeconds,null);
+  client.configure(3);assert.equal((await client.next()).intervalSeconds,3);await assertPair(false,15001);
+  const replacement=h.connect(true),next=await replacement.next();
+  assert.notEqual(next.generation,cycle.generation);
+  assert.equal((await h.get('/snapshot')).liveUsable,false);
+  assert.equal((await h.post('/records',captured)).status,409);
+  assert.equal((await h.post('/records',record(next,h.now()))).status,201);
+  assert.equal((await h.get('/snapshot')).liveUsable,true);
+  await h.post('/collector',{active:false,commandId:1});
+  assert.equal((await h.get('/snapshot')).liveUsable,false);
+  assert.equal(h.calls(),0);
+});
 
 test('real HTTP records require an issued current WebSocket generation and expose paired live status',async t=>{
   const h=await harness(t),unknown={generation:'not-issued',cycleId:1};
@@ -128,8 +168,8 @@ test('configured production provider blocks missing and stalled source evidence 
   h.advance(1);
   assert.equal((await h.post('/records',record(cycle,h.now()))).status,201);
   assert.equal((await h.get('/snapshot')).liveUsable,true);
-  h.advance(5000);
-  assert.equal((await h.post('/records',record(cycle,h.now(),h.now()-5000))).status,201);
+  h.advance(5001);
+  assert.equal((await h.post('/records',record(cycle,h.now(),h.now()-5001))).status,201);
   const stalled=await h.get('/snapshot');assert.equal(stalled.usable,true);assert.equal(stalled.liveUsable,false);
   const staleStart=(await h.post('/provider/control',{action:'start',commandId:4})).body;
   assert.equal(staleStart.running,false);assert.equal(staleStart.state,'safety_paused');

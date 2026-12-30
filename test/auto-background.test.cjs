@@ -366,7 +366,7 @@ async function pauseReadRig(){
   const location=new URL('https://robinhood.com/events/synthetic');
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'),'utf8'),{chrome,Ticket:{create:()=>adapter},
     LiveSync:{create:options=>require('../extension/live-sync.js').create({...options,now:Clock.now})},
-    OrderController:{create:options=>require('../extension/order-controller.js').create({...options,now:Clock.now})},Market,Date:Clock,URL,
+    OrderController:{create:options=>require('../extension/order-controller.js').create({...options,now:Clock.now})},Market,PublicRecords:Public,Date:Clock,URL,
     document:{addEventListener(){},documentElement:{}},location,
     setTimeout:clock.setTimeout,clearTimeout:clock.clearTimeout,fetch(){throw Error('network forbidden');}});
   r.tabRead(async()=>{const gate=r.privateLookupPending()&&lookupGates.shift();if(gate){blockedLookups++;await gate.promise;}});

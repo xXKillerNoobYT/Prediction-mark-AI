@@ -110,9 +110,10 @@
       <hr>
       <div class="fields">
         <div class="field"><label for="interval">Observation interval · seconds</label>
-          <input id="interval" type="number" min="1" max="60" step="1" value="1">
+          <input id="interval" type="number" min="1" max="15" step="1" value="1" aria-describedby="observationIntervalHint intervalStatus">
           <button id="saveInterval">Apply observations</button><span id="intervalStatus" role="status" class="mini"></span>
-          <small>1–60 seconds. Observations only.</small>
+          <small id="observationIntervalHint" class="mini"></small>
+          <small>1–15 seconds. Observations only.</small>
         </div>
         <div class="field"><label for="providerInterval">Ask Jev every · seconds</label>
           <input id="providerInterval" type="number" min="1" max="60" step="1" value="15" aria-describedby="providerIntervalHint providerIntervalStatus">

@@ -132,17 +132,17 @@ function nativeEntryQuote(observation,at){
   return {...pair,observedAt:new Date(at).toISOString(),provenance:'visible-dom'};
 }
 
-function sanitizeBook(observation,feed,selectedSide,witness=null){
+function sanitizeBook(observation,feed,selectedSide,witness=null,maxAgeMs=4999){
   const evidence={...feed.evidence,validatedAt:feed.sourceHealth.lastReadAt};
   return PublicRecords.sanitizeObservation({...observation,observedAt:feed.sourceHealth.lastReadAt,
     sourceHealth:feed.sourceHealth,exchangeContractId:feed.exchangeContractId,selectedSide,
-    pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:witness&&pair.side===witness.side?{...evidence,nativeTicketQuote:witness}:evidence}))});
+    pairs:feed.pairs.map(pair=>({...pair,quoteEvidence:witness&&pair.side===witness.side?{...evidence,nativeTicketQuote:witness}:evidence}))},maxAgeMs);
 }
 
-function captureVerifiedBook(observation,feed,at,split=false){
+function captureVerifiedBook(observation,feed,at,split=false,maxAgeMs=4999){
   if(feed.evidence.kind!=='companion-public-book'||feed.evidence.quoteState!=='inactive')
-    return sanitizeBook(observation,feed,observation.selectedSide);
-  const publicSplit=split?sanitizeBook(observation,feed,null):null;
+    return sanitizeBook(observation,feed,observation.selectedSide,null,maxAgeMs);
+  const publicSplit=split?sanitizeBook(observation,feed,null,null,maxAgeMs):null;
   try{
     const proof=split?ticketAdapter?.readPublicQuote?.(publicSplit):null;
     const direct=split?(proof&&{...proof,threshold:observation.terms.threshold,condition:'or above',
@@ -172,11 +172,11 @@ function captureVerifiedBook(observation,feed,at,split=false){
       if(agrees){
         const witness={side:direct.side,bid:direct.bid,ask:direct.ask,observedAt:direct.observedAt,
           roundKey:feed.evidence.roundKey,instrumentId:feed.evidence.instrumentId};
-        return sanitizeBook(observation,feed,split?null:direct.side,witness);
+        return sanitizeBook(observation,feed,split?null:direct.side,witness,maxAgeMs);
       }
     }
   }catch{ /* An unavailable native ticket or page cache still leaves both network quotes observable. */ }
-  return publicSplit||sanitizeBook(observation,feed,observation.selectedSide);
+  return publicSplit||sanitizeBook(observation,feed,observation.selectedSide,null,maxAgeMs);
 }
 
 // The range and the market heading are separated by a changing countdown.
@@ -369,6 +369,8 @@ function closingSlug(window){
 }
 
 async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=false) {
+  const observationMaxAge=network?.intervalSeconds===undefined?4999:PublicRecords.observationFreshnessMs(network.intervalSeconds);
+  const sourceScope=network?.generation||'local';
   const diagnostics={sourceUrl:location.origin+location.pathname,windowStart:null,windowEnd:null,
     titleRecognized:false,windowVerified:false,termsVerified:false,observedSideCount:null,
     pairedQuoteCount:null,currentControlCount:null,selectedSide:null,discoveryCandidateCount:null,
@@ -398,17 +400,17 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
     if (text(document.querySelector('h1')) !== 'Bitcoin') return {spot:null};
     const readAt=new Date().toISOString();
     if(network?.publicSpot){
-      const spot=PublicRecords.sanitizeSpot({...network.publicSpot,observedAt:readAt,lastReadAt:readAt});
-      if(spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now()))return {spot};
+      const spot=PublicRecords.sanitizeSpot({...network.publicSpot,observedAt:readAt,lastReadAt:readAt},observationMaxAge);
+      if(spot?.sourceEvidence&&PublicRecords.sourceFresh(spot,Date.now(),observationMaxAge))return {spot};
     }
     const values = [...document.querySelectorAll('[data-testid="PortfolioValue"] [aria-label]')]
       .filter(visible);
     const price = values[0]?.getAttribute('aria-label');
     if (values.length === 1 && /^\$[\d,]+(?:\.\d{2})?$/.test(price)) {
       const now=Date.now();
-      return {spot:{price,observedAt:new Date(now).toISOString(),...trackSource('BTC',price,now)}};
+      return {spot:{price,observedAt:new Date(now).toISOString(),...trackSource(sourceScope+'|BTC',price,now,observationMaxAge)}};
     }
-    return {spot:null,sourceHealth:trackSource('BTC',null,Date.now())};
+    return {spot:null,sourceHealth:trackSource(sourceScope+'|BTC',null,Date.now(),observationMaxAge)};
   }
 
   if (!Market.publicEventUrl(location.href)) return null;
@@ -527,7 +529,8 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
   // current About identity before traversing the ticket's repeated quote text.
   if(identityObservation&&network?.publicBook&&globalThis.PublicQuoteFeed?.readNetwork&&globalThis.PublicRecords){
     try{
-      const readAt=Date.now(),feed=PublicQuoteFeed.readNetwork(identityObservation,network.publicBook,readAt,Market);
+      const readAt=Date.now(),feed=PublicQuoteFeed.readNetwork(identityObservation,network.publicBook,readAt,Market,observationMaxAge);
+      if(split&&!uuid&&feed?.reason==='quote_stale')return waitForBook('quote_stale');
       if(alternate&&feed?.status!=='verified')
         return guard('book_unverified',['quote_stale','quote_identity_or_state'].includes(feed?.reason)?feed.reason:'metadata_not_matched');
       if(feed?.status==='verified'&&feed.evidence?.kind==='companion-public-book'){
@@ -553,8 +556,8 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
           }
           return waiting;
         }
-        const candidate=alternate&&splitTitles[0]?.tagName!=='H2'?sanitizeBook(identityObservation,feed,null)
-          :captureVerifiedBook(identityObservation,feed,readAt,split);
+        const candidate=alternate&&splitTitles[0]?.tagName!=='H2'?sanitizeBook(identityObservation,feed,null,null,observationMaxAge)
+          :captureVerifiedBook(identityObservation,feed,readAt,split,observationMaxAge);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['companion-public-book','page-public-feed'].includes(pair.provenance))){
           let eventIndex=null;
           if(split){
@@ -602,7 +605,7 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
     }
   }
   const healthAt=Date.now(),roundIdentity=Market.roundKey(window,terms?.threshold,location.origin+location.pathname);
-  const quoteHealth=pairs.map(pair=>trackSource(roundIdentity+'|'+pair.side,JSON.stringify([pair.bid,pair.ask]),healthAt));
+  const quoteHealth=pairs.map(pair=>trackSource(sourceScope+'|'+roundIdentity+'|'+pair.side,JSON.stringify([pair.bid,pair.ask]),healthAt,observationMaxAge));
   const sourceUpdate=quoteHealth.map(health=>Date.parse(health.lastSourceUpdateAt)).filter(Number.isFinite).sort((a,b)=>b-a)[0];
   const sourceHealth={lastReadAt:new Date(healthAt).toISOString(),lastSourceUpdateAt:Number.isFinite(sourceUpdate)?new Date(sourceUpdate).toISOString():null,
     sourceStatus:quoteHealth.some(health=>health.sourceStatus==='fresh')?'fresh':Number.isFinite(sourceUpdate)?'stale':pairs.length?'unknown':'missing'};
@@ -638,14 +641,14 @@ async function inspect(recovery=null,emitDiagnostics=true,network=null,probe=fal
       'conflicting_quote','quote_missing','quote_identity_or_state','quote_stale','dom_quote_not_corroborated'];
     try{
       let feed=network?.publicBook&&globalThis.PublicQuoteFeed?.readNetwork
-        ?PublicQuoteFeed.readNetwork(observation,network.publicBook,healthAt,Market):null;
-      if(feed?.status!=='verified'&&globalThis.PublicQuoteBridge)feed=PublicQuoteBridge.read(observation,healthAt);
+        ?PublicQuoteFeed.readNetwork(observation,network.publicBook,healthAt,Market,observationMaxAge):null;
+      if(feed?.status!=='verified'&&globalThis.PublicQuoteBridge)feed=PublicQuoteBridge.read(observation,healthAt,null,observationMaxAge);
       feed||={status:'unavailable',reason:'reader_unavailable'};
       diagnostics.publicFeedReason=feed.status==='unavailable'&&reasons.includes(feed.reason)?feed.reason:'invalid_feed';
       if(feed.status==='verified'&&feed.sourceHealth?.sourceStatus==='fresh'&&feed.sourceHealth.lastReadAt===new Date(healthAt).toISOString()
         &&feed.sourceHealth.lastSourceUpdateAt===feed.evidence?.sourceUpdatedAt){
         diagnostics.publicFeedReason='validation_failed';
-        const candidate=captureVerifiedBook(observation,feed,healthAt);
+        const candidate=captureVerifiedBook(observation,feed,healthAt,false,observationMaxAge);
         if(!candidate.conflicts.length&&candidate.pairs.length===2&&candidate.pairs.every(pair=>['page-public-feed','companion-public-book'].includes(pair.provenance))){
           Object.assign(observation,candidate);diagnostics.publicFeedStatus='verified';diagnostics.publicFeedReason=null;
         }
@@ -693,13 +696,14 @@ function captureSuppliedSpot(request){
   if(!Number.isFinite(request.expiresAt)||started>=deadline)return {status:'expired'};
   if(text(document.querySelector('h1'))!=='Bitcoin')return null;
   const readAt=new Date(started).toISOString();
-  const spot=PublicRecords.sanitizeSpot({...request.publicSpot,observedAt:readAt,lastReadAt:readAt});
-  if(!spot?.sourceEvidence||!PublicRecords.sourceFresh(spot,started))return null;
+  const observationMaxAge=request.intervalSeconds===undefined?4999:PublicRecords.observationFreshnessMs(request.intervalSeconds);
+  const spot=PublicRecords.sanitizeSpot({...request.publicSpot,observedAt:readAt,lastReadAt:readAt},observationMaxAge);
+  if(!spot?.sourceEvidence||!PublicRecords.sourceFresh(spot,started,observationMaxAge))return null;
   const title=text(document.querySelector('h1')),completed=Date.now();
   if(!contextAlive)return {status:'context_invalidated'};
   if(!enabled||location.href!==route||title!=='Bitcoin')return {status:'inactive'};
   if(completed<started||completed>=deadline)return {status:'expired'};
-  if(!PublicRecords.sourceFresh(spot,completed))return null;
+  if(!PublicRecords.sourceFresh(spot,completed,observationMaxAge))return null;
   spot.observedAt=spot.lastReadAt=new Date(completed).toISOString();
   // This authenticated, read-only reply does not publish. The background checks
   // ownership, command/session, navigation and deadline again before saving it.
@@ -728,8 +732,10 @@ async function tick(request=null) {
   busy = true;
   try {
     current();
-    const state = await read(chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId']));
-    if (state.enabled !== true) return {status:'inactive'};
+    const state = await read(chrome.storage.local.get(['enabled','eventTabId','spotTabId','collectorRecovery','collectorCommandId','intervalSeconds']));
+    const savedInterval=state.intervalSeconds===undefined?1:state.intervalSeconds;
+    if (state.enabled !== true||PublicRecords.observationFreshnessMs(savedInterval)===null
+      ||request?.intervalSeconds!==undefined&&request.intervalSeconds!==savedInterval) return {status:'inactive'};
     if(!Number.isSafeInteger(state.collectorCommandId)||state.collectorCommandId<0)return {status:'inactive'};
     recoveryAttemptCount = Math.min(3,Math.max(0,Number.isInteger(state.collectorRecovery?.reloads)?state.collectorRecovery.reloads:0));
     const allowed = await read(chrome.runtime.sendMessage({type:'checkTab'}));
@@ -820,6 +826,7 @@ let lastPolicyStatus = null;
 let lastCycleAt = -Infinity;
 let contextAlive = true;
 let coordinatedUntil=0;
+let pairedSourceGeneration=null;
 function stopInvalidatedContext() {
   contextAlive = false; enabled = false;
   if (timer !== null) clearTimeout(timer);
@@ -839,10 +846,11 @@ function replySafely(sendResponse,value) {
 }
 function schedule() {
   if (timer !== null) clearTimeout(timer);
-  timer = enabled && contextAlive ? setTimeout(cycle,lastCycleAt===-Infinity?0:Math.max(policyDelayMs||interval*1000,coordinatedUntil-Date.now())) : null;
+  timer = enabled && contextAlive && interval!==null ? setTimeout(cycle,Math.max(lastCycleAt===-Infinity?0:policyDelayMs||interval*1000,coordinatedUntil-Date.now())) : null;
 }
 async function cycle(external = false) {
   if (!contextAlive) return {status:'context_invalidated'};
+  if (interval===null) return {status:'inactive'};
   if (running) return;
   if(busy)return {status:'coalesced'};
   const remaining = (policyDelayMs || interval*1000) - (Date.now()-lastCycleAt);
@@ -885,11 +893,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (!running) void cycle(true);
   }
   if (changes.intervalSeconds) {
-    interval = Market.intervalSeconds(changes.intervalSeconds.newValue);
+    const saved=changes.intervalSeconds.newValue===undefined?1:changes.intervalSeconds.newValue;
+    interval=PublicRecords.observationFreshnessMs(saved)===null?null:saved;
+    if(activeCapture)activeCapture.cancelled=true;
     const end = Date.parse(lastVerifiedWindow?.end);
     const burst = Number.isFinite(end) && Date.now() >= end-60000 && Date.now() <= end+60000;
     policyDelayMs = lastPolicyStatus === 'recovery_failed' ? Math.max(60000,interval*1000) : burst ? 1000 : interval*1000;
-    if (!running) {
+    if(interval===null)schedule();
+    else if (!running) {
       if (enabled && Date.now()-lastCycleAt >= policyDelayMs) void cycle();
       else {
         if (timer !== null) clearTimeout(timer);
@@ -941,7 +952,12 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
   }
   if(message.type==='capturePair'){
     if(typeof message.generation!=='string'||!Number.isSafeInteger(message.cycleId)||message.cycleId<0)return false;
-    coordinatedUntil=Date.now()+5000;
+    if(interval===null||message.intervalSeconds!==undefined&&message.intervalSeconds!==interval){reply({status:'inactive'});return false;}
+    if(message.intervalSeconds!==undefined&&pairedSourceGeneration!==message.generation){
+      pairedSourceGeneration=message.generation;
+      globalThis.PublicQuoteBridge?.clear?.();
+    }
+    coordinatedUntil=Date.now()+5000+(message.intervalSeconds??0)*1000;
     if(timer!==null)clearTimeout(timer);timer=null;
     try{
       const immediate=captureSuppliedSpot(message);
@@ -1050,7 +1066,8 @@ chrome.runtime.onMessage?.addListener((message,sender,sendResponse)=>{
   return true;
 });
 Promise.resolve().then(()=>chrome.storage.local.get(['intervalSeconds','enabled'])).then(state => {
-  interval = Market.intervalSeconds(state.intervalSeconds);
+  const saved=state.intervalSeconds===undefined?1:state.intervalSeconds;
+  interval=PublicRecords.observationFreshnessMs(saved)===null?null:saved;
   enabled = state.enabled === true;
   if (enabled) void cycle();
 }).catch(handleCollectionError);

@@ -216,8 +216,8 @@ test('an unchanged expired event advances to the hub after five seconds from the
   }
 });
 
-test('a late current-event click checks the result after five seconds even on a sixty-second polling interval',async()=>{
-  const f=await fixture({now:Date.parse('2026-11-14T23:46:42Z'),currentControl:true,state:{intervalSeconds:60}});
+test('a late current-event click checks the result after five seconds even on a fifteen-second polling interval',async()=>{
+  const f=await fixture({now:Date.parse('2026-11-14T23:46:42Z'),currentControl:true,state:{intervalSeconds:15}});
   assert.equal(f.clicks(),1);
   await f.fireTimer();
   const diagnostic=f.messages.filter(m=>m.type==='collectorDiagnostics').at(-1);
@@ -429,11 +429,13 @@ test('UUID and slug events without a heading require exact title, visible About 
   const previousEnd=Date.parse('2026-11-14T23:30:00Z');
   const prior={collectorCommandId:7,windowEnd:previousEnd,cutoff:previousEnd,controlAttempted:true,hubAttempted:false,
     reloads:0,lastReloadAt:null,lastProgressAt:now-6000,startedAt:previousEnd,lastNow:now-6000};
-  for(const missing of ['YES.bid','YES.ask','NO.bid','NO.ask','reader']){
+  for(const missing of ['YES.bid','YES.ask','NO.bid','NO.ask','reader','stale']){
     const route=missing.startsWith('NO')?options.url:split.url;
     const next=await fixture({...split,url:route,now:now-6000,state:{collectorRecovery:{...prior}}});
     const partial=structuredClone(publicBook);
-    if(missing!=='reader'){
+    if(missing==='stale'){
+      partial.records.find(record=>record.type==='quote').value.updatedAt=new Date(now-5000).toISOString();
+    }else if(missing!=='reader'){
       const [side,field]=missing.split('.');
       partial.records.find(record=>record.type==='quote').value.book[side][field]=null;
     }
@@ -443,7 +445,8 @@ test('UUID and slug events without a heading require exact title, visible About 
     assert.equal(waiting.status,'incomplete');
     assert.equal(waiting.observation,null);
     assert.equal(waiting.eventIndex,undefined);
-    assert.equal(diag.publicFeedReason,missing==='reader'?'reader_unavailable':'quote_missing');
+    const expectedReason={reader:'reader_unavailable',stale:'quote_stale'}[missing]??'quote_missing';
+    assert.equal(diag.publicFeedReason,expectedReason);
     assert.equal(diag.titleCheck,'book_unverified');
     assert.equal(diag.plannedAction,'WAIT',missing);
     assert.deepEqual(next.navigations,[]);
@@ -769,11 +772,11 @@ test('actual collector reads nested selected quotes and derives a missing date f
   assert.equal(observations[1].observation.pairs[0].ask, 66);
 });
 
-test('interval changes use one timer, burst overrides sixty seconds, and stop clears it', async () => {
+test('interval changes use one timer, burst overrides fifteen seconds, and stop clears it', async () => {
   const f = await fixture();
-  await f.chrome.storage.local.set({intervalSeconds:60});
+  await f.chrome.storage.local.set({intervalSeconds:15});
   assert.equal(f.timers.size, 1);
-  assert.equal([...f.timers.values()][0].delay, 60000);
+  assert.equal([...f.timers.values()][0].delay, 15000);
   f.setNow(Date.parse('2026-11-14T23:44:30Z'));
   await f.fireTimer(false);
   assert.equal(f.timers.size, 1);
@@ -796,9 +799,9 @@ test('visible-panel content requests coalesce with the page timer and respect St
   assert.equal(f.timers.size,0);
 });
 
-test('a shorter interval triggers an overdue scan immediately without waiting for the old sixty seconds',async()=>{
+test('a shorter interval triggers an overdue scan immediately without waiting for the old interval',async()=>{
   const f=await fixture();
-  await f.chrome.storage.local.set({intervalSeconds:60});
+  await f.chrome.storage.local.set({intervalSeconds:15});
   f.setNow(Date.parse('2026-11-14T23:34:06Z'));
   await f.chrome.storage.local.set({intervalSeconds:5});
   await f.flush();
@@ -824,13 +827,13 @@ test('an expired BTC check clicks the observed current-event control once and ve
   assert.equal(f.messages.filter(message=>message.type==='observation').at(-1).observation.window.start,'2026-11-14T23:45:00.000Z');
 });
 
-test('resuming observations scans immediately even when the previous interval is sixty seconds',async()=>{
+test('resuming observations scans immediately even when the previous interval is fifteen seconds',async()=>{
   const f=await fixture();
-  await f.chrome.storage.local.set({intervalSeconds:60,enabled:false});
+  await f.chrome.storage.local.set({intervalSeconds:15,enabled:false});
   f.setNow(Date.parse('2026-11-14T23:34:01Z'));
   await f.chrome.storage.local.set({enabled:true});await f.flush();
   assert.equal(f.messages.filter(message=>message.type==='observation').length,2);
-  assert.equal(f.timers.size,1);assert.equal([...f.timers.values()][0].delay,60000);
+  assert.equal(f.timers.size,1);assert.equal([...f.timers.values()][0].delay,15000);
 });
 
 test('resume on an expired page without a current-event control never publishes its old readings',async()=>{
@@ -1214,12 +1217,12 @@ test('ineffective category discovery releases its latch only after the bounded e
   assert.equal(f.navigations.length,2);assert.equal(f.timers.size,0);
 });
 
-test('a command change interrupts a sixty-second failed-recovery timer and preserves Stop',async()=>{
+test('a command change interrupts a failed-recovery timer and preserves Stop',async()=>{
   const now=Date.parse('2026-11-14T23:34:00Z'),event='https://robinhood.com/events/fixture-current';
   const f=await fixture({now,url:'https://robinhood.com/prediction-markets',hubLinks:[hubLink(event,'BTC 15 min · 6:30–6:45 PM EST')],
-    state:{intervalSeconds:60,collectorRecovery:{startedAt:now,lastProgressAt:now,lastNow:now,reloads:3,lastReloadAt:now,collectorCommandId:7}}});
+    state:{intervalSeconds:15,collectorRecovery:{startedAt:now,lastProgressAt:now,lastNow:now,reloads:3,lastReloadAt:now,collectorCommandId:7}}});
   f.setNow(now+5000);await f.fireTimer(false);
-  assert.equal(f.state.collectorStatus,'recovery_failed');assert.equal([...f.timers.values()][0].delay,60000);
+  assert.equal(f.state.collectorStatus,'recovery_failed');assert.equal([...f.timers.values()][0].delay,55000);
   f.setNow(now+6000);await f.chrome.storage.local.set({collectorCommandId:8});await f.flush();
   assert.equal(f.state.collectorRecovery.collectorCommandId,8);assert.equal(f.state.collectorRecovery.reloads,0);
   assert.ok([...f.timers.values()][0].delay<=1000);

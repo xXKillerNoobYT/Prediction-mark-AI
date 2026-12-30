@@ -415,8 +415,22 @@ if (globalThis.chrome?.storage) {
     if(pending||seconds>=30)text+=' Shorter intervals can increase Jev usage.';
     if(hint&&hint.textContent!==text)hint.textContent=text;
   }
+  function savedObservationInterval(){return state.intervalSeconds===undefined?1:state.intervalSeconds;}
+  function editedObservationInterval(){
+    const value=byId('interval')?.value;
+    return /^\d+$/.test(value??'')?Number(value):null;
+  }
+  function renderObservationIntervalHint(){
+    const age=PublicRecords.observationFreshnessMs(editedObservationInterval());
+    const savedValid=PublicRecords.observationFreshnessMs(savedObservationInterval())!==null;
+    const message=age===null?'Enter a whole number from 1 to 15 seconds.'
+      :`At this interval, market data is usable for up to ${age/1000} seconds. When it expires, Observer waits for the next valid observation.`;
+    setText('observationIntervalHint',(savedValid?'':'The saved interval is invalid. Apply a whole number from 1 to 15 seconds to resume. ')+message);
+  }
   function hydrateSettings() {
-    hydrate('interval', Market.intervalSeconds(state.intervalSeconds));
+    const interval=savedObservationInterval();
+    hydrate('interval',PublicRecords.observationFreshnessMs(interval)===null?'':interval);
+    renderObservationIntervalHint();
     hydrate('liveSyncEnabled',state.liveSyncEnabled===true,true);
     const sizing=globalThis.OrderSizing?.normalize(state.orderSizing);
     hydrate('sizingMode',sizing?.mode||'manual');
@@ -446,9 +460,10 @@ if (globalThis.chrome?.storage) {
     const age = Date.now() - Date.parse(value);
     return Number.isFinite(age) ? `${Math.floor(age / 1000)}s old` : 'age unknown';
   }
-  function sourceDisplay(value) {
-    const ages=['lastReadAt','lastSourceUpdateAt'].map(field=>Date.now()-Date.parse(value?.[field]));
-    const status=PublicRecords.sourceFresh(value,Date.now())?'fresh'
+  function sourceDisplay(value,now,maxAgeMs) {
+    const ages=['lastReadAt','lastSourceUpdateAt'].map(field=>now-Date.parse(value?.[field]));
+    const fresh=PublicRecords.sourceFresh(value,now,maxAgeMs??undefined);
+    const status=fresh?'fresh'
       :['stale','missing'].includes(value?.sourceStatus)?value.sourceStatus
         :value?.sourceStatus==='fresh'&&ages.every(age=>Number.isFinite(age)&&age>=0)?'stale':'unknown';
     const updated=value?.lastSourceUpdateAt;
@@ -1266,17 +1281,112 @@ if (globalThis.chrome?.storage) {
     if(byId('ownPoolSaveStatus'))byId('ownPoolSaveStatus').hidden=!feedback;
   }
   const marketDate=new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',month:'short',day:'numeric',year:'numeric'});
-  function backgroundQuoteWait(now) {
-    const connection=companion?.observerConnection,receipt=connection?.lastReceipt;
+  const observerDiagnosticFreshMs=5000;
+  let verifiedObserverPair=null;
+  function observerDisplayAgeLimit(connection) {
+    const requested=state.intervalSeconds===undefined?1:state.intervalSeconds;
+    return connection?.status==='connected'&&connection.generation&&connection.intervalSeconds===requested
+      ? PublicRecords.observationFreshnessMs(connection.intervalSeconds) : null;
+  }
+  function observerReadAfter(value, confirmedAt, now) {
+    const at=Date.parse(value);
+    return at>confirmedAt&&at<=now;
+  }
+  function observerDisplayInputs(observation, spot, connection, maxAgeMs, now) {
+    if(!connection)return {observation,spot};
+    if(maxAgeMs===null)return {observation:null,spot:null};
+    const confirmedAt=Date.parse(connection.at);
+    const acquisition=observation?.acquisition;
+    const currentMarket=acquisition?.generation===connection.generation
+      &&[acquisition.capturedAt,acquisition.eventReadAt,observation.observedAt]
+        .every(at=>observerReadAfter(at,confirmedAt,now));
+    const btc=spot??(currentMarket?observation.spotContext:null);
+    // A separate BTC read can arrive before the market book returns.
+    const currentSpot=btc&&[btc.observedAt,btc.lastReadAt].every(at=>observerReadAfter(at,confirmedAt,now))
+      &&(btc.lastReadAt!==acquisition?.spotReadAt||currentMarket);
+    return {observation:currentMarket?{...observation,spotContext:null}:null,spot:currentSpot?btc:null};
+  }
+  function backgroundQuoteWait(now, sample, receipt) {
     const check=state.collectorDiagnostics||companion?.collectorDiagnostics;
-    const recent=at=>now-Date.parse(at)>=0&&now-Date.parse(at)<5000;
-    if(!connection?.connected||!Number.isSafeInteger(receipt?.cycleId)||receipt.cycleId<1
-      ||!recent(receipt.at)||receipt.diagnostics?.pairStatus!=='incomplete'
-      ||receipt.diagnostics.spotResult!=='captured'||receipt.diagnostics.eventResult!=='incomplete'
-      ||check?.phase!=='title_guard'||check.titleCheck!=='book_unverified'||!recent(check.at))return '';
+    const cycle=sample?.cycleId??receipt?.cycleId,checked=Date.parse(check?.at);
+    const incomplete=sample?sample.status==='incomplete'&&sample.spot?.result==='captured'&&sample.event?.result==='incomplete'
+      :receipt?.diagnostics?.pairStatus==='incomplete'&&receipt.diagnostics.spotResult==='captured'
+        &&receipt.diagnostics.eventResult==='incomplete';
+    if(!incomplete||!Number.isSafeInteger(cycle)||cycle<1||check?.phase!=='title_guard'||check.titleCheck!=='book_unverified'
+      ||!(checked<=now&&now-checked<observerDiagnosticFreshMs))return '';
     const issue=check.publicFeedReason==='quote_missing'?'Market is missing a bid or ask.'
       :check.publicFeedReason==='reader_unavailable'?'Waiting for the market feed.':'';
-    return issue?'Check '+receipt.cycleId+' · BTC received. '+issue:'';
+    return issue?'Check '+cycle+' · BTC received. '+issue:'';
+  }
+  function renderObservationHealth(observation, bound, {status,quotes,eventSource,btcSource,maxAgeMs}, now) {
+    const connection=state.observerConnection,remote=companion?.observerConnection;
+    const opened=connection?.status==='connected'?Date.parse(connection.at):NaN;
+    const sample=state.acquisitionDiagnostics;
+    const checked=Date.parse(sample?.at);
+    const recentDiagnostic=at=>at<=now&&now-at<observerDiagnosticFreshMs;
+    const recent=at=>maxAgeMs!==null&&PublicRecords.observationTimeFresh(at,now,maxAgeMs);
+    const currentCheck=checked>opened&&sample?.generation===connection?.generation;
+    const freshCheck=currentCheck&&(maxAgeMs===null?recentDiagnostic(checked):recent(checked));
+    const receipt=!connection&&remote?.connected===true&&remote.lastReceiptStale!==true
+      &&recentDiagnostic(Date.parse(remote.lastReceipt?.at))?remote.lastReceipt:null;
+    const pair=status.acquisition;
+    const scope=bound&&maxAgeMs!==null&&pair?.generation===connection?.generation&&JSON.stringify([
+      state.collectorCommandId,state.eventTabId,state.spotTabId,opened,connection.generation,connection.intervalSeconds,
+      observation.exchangeContractId,PublicRecords.contractFingerprint(observation)]);
+    if(!scope||verifiedObserverPair?.scope!==scope)verifiedObserverPair=null;
+
+    let transport='No fresh connection',detail='Waiting for Observer connection',healthy=false;
+    if(state.enabled!==true){
+      transport='Stopped';detail='';
+    }else if(connection?.status==='disconnected'||!connection&&remote?.connected===false){
+      transport='Disconnected';detail='No live connection';
+    }else if(recentDiagnostic(opened)||freshCheck||receipt){
+      transport='Connected';
+      if(!bound)detail=backgroundQuoteWait(now,freshCheck?sample:null,receipt)||'Finding current market';
+      else if(maxAgeMs===null)detail='Waiting for verified Observer cadence';
+      else if(!pair)detail='Waiting for a fresh matching pair';
+      else if(eventSource.status!=='fresh')detail=eventSource.status==='stale'?'Market data stale':'Market data unavailable';
+      else if(btcSource.status!=='fresh')detail=btcSource.status==='stale'?'BTC spot stale':'BTC spot unavailable';
+      else if(quotes.YES.status!=='fresh'||quotes.NO.status!=='fresh'){
+        detail=['YES','NO'].filter(side=>quotes[side].status!=='fresh')
+          .map(side=>`${side} quotes ${quotes[side].status==='stale'?'stale':'incomplete'}`).join(' · ');
+      }else{
+        const captured=Date.parse(pair?.capturedAt);
+        const eventRead=Date.parse(pair?.eventReadAt),spotRead=Date.parse(pair?.spotReadAt);
+        const windowStart=Date.parse(observation.window.start);
+        // The worker writes diagnostics after the capture. A retained observation cannot renew this proof.
+        const accepted=scope&&status.liveUsable&&state.collectorReadyCommandId===state.collectorCommandId&&pair?.cycleId>0
+          && freshCheck&&sample.status==='paired'&&sample.generation===pair?.generation&&sample.cycleId===pair?.cycleId
+          && captured>=checked&&recent(captured)&&eventRead>=windowStart&&spotRead>=windowStart
+          && [quotes.YES,quotes.NO].every(quote=>Date.parse(quote.observedAt)>opened)
+          && eventRead>=checked&&spotRead>=checked&&eventRead<=captured&&spotRead<=captured;
+        detail='Waiting for a fresh matching pair';
+        if(accepted){
+          const previous=verifiedObserverPair;
+          if(!previous||pair.cycleId>previous.cycleId&&captured>previous.captured&&eventRead>previous.eventRead&&spotRead>previous.spotRead){
+            // The prior pair proves progress even when a full sampling interval has elapsed.
+            verifiedObserverPair={scope,cycleId:pair.cycleId,captured,eventRead,spotRead,advancing:!!previous,
+              spotPrice:status.spotContext.price,yes:`${quotes.YES.bid}¢ bid / ${quotes.YES.ask}¢ ask`,
+              no:`${quotes.NO.bid}¢ bid / ${quotes.NO.ask}¢ ask`,eventUpdatedAt:status.sourceHealth.lastSourceUpdateAt,
+              spotUpdatedAt:status.spotContext.lastSourceUpdateAt};
+          }
+          const verified=verifiedObserverPair;
+          if(verified.cycleId===pair.cycleId&&verified.captured===captured&&verified.eventRead===eventRead&&verified.spotRead===spotRead){
+            if(verified.advancing){
+              observationError='';
+              healthy=true;
+              detail=`Fresh paired prices · ${ageLabel(pair.capturedAt)}`;
+            }else detail='Waiting for the next matching pair';
+          }
+        }
+      }
+    }
+    const retained=!healthy&&verifiedObserverPair?.advancing?verifiedObserverPair:null;
+    if(retained)detail+=` · Last verified pair · ${ageLabel(new Date(retained.captured).toISOString())}`;
+    setText('observationStatus',transport);
+    setText('observationDataStatus',observationError||detail);
+    return {healthy,retained:retained&&recent(retained.captured)&&recent(Date.parse(retained.eventUpdatedAt))
+      &&recent(Date.parse(retained.spotUpdatedAt))?retained:null};
   }
   function marketCheckLabel(check){
     switch(check){
@@ -1290,40 +1400,54 @@ if (globalThis.chrome?.storage) {
       default:return '';
     }
   }
+  function readPanelObservation(maxAgeMs) {
+    try {
+      return state.observation?PublicRecords.sanitizeObservation(state.observation,maxAgeMs):null;
+    } catch {
+      return null;
+    }
+  }
   function render() {
     renderWorkingBudget();
     renderAutomation();
     renderShadow();
     renderResearch();
     setText('primarySignalLabel','Jev research signal');
-    let observation = null;
-    try {
-      if (state.observation) observation = PublicRecords.sanitizeObservation(state.observation);
-    } catch {}
+    const observation = readPanelObservation();
     const spot = PublicRecords.sanitizeSpot(state.spot);
     let renderAt;
     const status = PublicRecords.snapshot(observation, spot, state.enabled !== true,
       state.logStatus || 'unknown', renderAt=Date.now());
-    const eventSource=sourceDisplay(status.sourceHealth),btcSource=sourceDisplay(status.spotContext);
+    const displayMaxAgeMs=observerDisplayAgeLimit(state.observerConnection);
+    const displayObservation=displayMaxAgeMs===null?observation:readPanelObservation(displayMaxAgeMs);
+    const displaySpot=displayMaxAgeMs===null?spot:PublicRecords.sanitizeSpot(state.spot,displayMaxAgeMs);
+    const displayInputs=observerDisplayInputs(displayObservation,displaySpot,state.observerConnection,displayMaxAgeMs,renderAt);
+    const displayStatus=PublicRecords.snapshot(displayInputs.observation,displayInputs.spot,state.enabled!==true,
+      state.logStatus||'unknown',renderAt,displayMaxAgeMs??undefined);
+    const eventSource=sourceDisplay(displayStatus.sourceHealth,renderAt,displayMaxAgeMs);
+    const btcSource=sourceDisplay(displayStatus.spotContext,renderAt,displayMaxAgeMs);
     const liveQuotes=PublicRecords.quoteStatuses(observation,Date.now(),5000);
+    const observedQuotes=PublicRecords.quoteStatuses(displayInputs.observation,renderAt,displayMaxAgeMs??5000,displayMaxAgeMs!==null);
     const issued = providerStatus?.lastForecast;
     const displayIssued = issued || providerStatus?.lastSuccessfulForecast;
     const displayEstimate = globalThis.Estimates?.buildEstimate(displayIssued) || null;
     const displayForecast = displayEstimate ? displayIssued : null;
     const localMatch = issued && issued.roundKey === observation?.roundKey
       && (issued.contractFingerprint||PublicRecords.contractFingerprint(issued.inputObservation)) === PublicRecords.contractFingerprint(observation);
-    const marketReady=currentMarketReady(),quoteDisplayBound=currentObservationBound(observation);
-    const findingMarket=state.enabled===true&&!quoteDisplayBound;
-    const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end);
-    const clockWindow=start<=renderAt&&renderAt<end?observation.window:null;
-    const displayEvent=quoteDisplayBound&&clockWindow?observation:null;
-    const displayTargetPrice=displayEvent&&status.threshold?'$'+status.threshold:null;
+    const marketReady=currentMarketReady(),analysisMarketBound=currentObservationBound(observation);
+    const findingMarket=state.enabled===true&&!analysisMarketBound;
+    const quoteDisplayBound=currentObservationBound(displayObservation,renderAt);
+    const findingDisplayMarket=state.enabled===true&&!quoteDisplayBound;
+    const start=Date.parse(displayObservation?.window?.start),end=Date.parse(displayObservation?.window?.end);
+    const clockWindow=start<=renderAt&&renderAt<end?displayObservation.window:null;
+    const displayEvent=quoteDisplayBound&&clockWindow?displayObservation:null;
+    const displayTargetPrice=displayEvent&&displayStatus.threshold?'$'+displayStatus.threshold:null;
     const eventLabel=displayEvent?marketDate.format(start)+' · '+displayEvent.title
-      :findingMarket?'Waiting for the current BTC window':'Current BTC event unavailable';
+      :findingDisplayMarket?'Waiting for the current BTC window':'Current BTC event unavailable';
     if(renderAt>=end)eventSource.status='expired';
     const ratings=ratingsRun(observation);
     const ratingsMode=workflowStatus.mode==='auto'?'Auto':'Manual';
-    const valid = !pendingJevAction && !stopRequested && marketReady && quoteDisplayBound && providerStatus?.running && providerStatus?.configured
+    const valid = !pendingJevAction && !stopRequested && marketReady && analysisMarketBound && providerStatus?.running && providerStatus?.configured
       && providerReachable && Date.now()-providerCheckedAt < 3000 && status.liveUsable
       && (ratings||providerStatus?.safety?.state!=='paused') && localMatch && Date.now() < Date.parse(issued.expiresAt);
     const rec = valid&&!ratings ? providerStatus.recommendation : null;
@@ -1363,14 +1487,15 @@ if (globalThis.chrome?.storage) {
     const providerFailure=currentProvider?providerFailureView():null;
     const contextWaiting = currentProvider && providerStatus?.running===true && providerStatus.contextStatus?.status==='unavailable';
     const observationAge=Date.now()-Date.parse(observation?.observedAt);
-    const headerReady=displayEvent&&currentMarketReady()&&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
+    const headerReady=displayEvent&&displayStatus.spotContext&&analysisMarketBound&&currentMarketReady()
+      &&observationAge>=0&&observationAge<5000&&PublicRecords.sourceFresh(status.spotContext,Date.now());
     const price=Number(status.spotContext?.price?.replace(/[$,]/g,'')),threshold=Number(status.threshold?.replace(/,/g,''));
     const relation=headerReady&&Number.isFinite(price)&&Number.isFinite(threshold)?price>threshold?'above':price<threshold?'below':'equal':'unknown';
     setText('headerTarget',displayTargetPrice?'Round target '+displayTargetPrice:'Round target unavailable');
-    setText('headerSpotPrice',status.spotContext?.price||'BTC price unavailable');
+    setText('headerSpotPrice',displayStatus.spotContext?.price||'BTC price unavailable');
     setText('headerRelation',relation==='above'?'↑ Above target':relation==='below'?'↓ Below target':relation==='equal'?'At target':'Comparison unavailable');
     byId('headerPriceComparison')?.setAttribute('data-relation',relation);
-    setText('headerPriceAge',status.spotContext?`Captured ${ageLabel(status.spotContext.observedAt)} · source ${btcSource.status} · ${status.spotContext.observedAt} · ${eventLabel}`:'BTC observation unavailable. '+eventLabel);
+    setText('headerPriceAge',displayStatus.spotContext?`Captured ${ageLabel(displayStatus.spotContext.observedAt)} · source ${btcSource.status} · ${displayStatus.spotContext.observedAt} · ${eventLabel}`:'BTC observation unavailable. '+eventLabel);
     const card = byId('recommendationCard');
     if (card) card.style.order = '0';
     const recovering=sourceRecoveryWaiting()||workflowRecovering();
@@ -1421,12 +1546,8 @@ if (globalThis.chrome?.storage) {
       ? !pendingJevAction && !stopUnconfirmed && currentProvider && providerStatus?.running===false ? 'Observations stopped. Jev is stopped too.'
         : 'Observations stopped locally. Jev stop is unconfirmed.'
       : 'Observations can collect history while Jev is stopped.');
-    setText('observationStatus',state.enabled===true?'Started':'Stopped');
-    if(state.enabled===true&&quoteDisplayBound&&status.liveUsable)observationError='';
-    const quoteWait=state.enabled===true&&(findingMarket||!status.liveUsable)?backgroundQuoteWait(renderAt):'';
-    setText('observationDataStatus',observationError||quoteWait||(state.enabled===true
-      ? findingMarket ? 'Finding current market' : `${status.liveUsable?'Sources fresh':'Waiting for current data'} · ${Market.intervalSeconds(state.intervalSeconds)}s`
-      : ''));
+    const observerHealth=renderObservationHealth(displayObservation,quoteDisplayBound,{status:displayStatus,quotes:observedQuotes,
+      eventSource,btcSource:displaySpot&&displayInputs.spot?btcSource:{status:'missing'},maxAgeMs:displayMaxAgeMs},renderAt);
     setText('jevStatus', !currentProvider ? 'Unavailable' : !providerStatus?.configured ? 'Not connected'
       : `${ratings?'Running · ratings only':recovering&&!contextWaiting?'Paused — recovering':latched?'Auto-paused':providerFailure?providerFailure.title:contextWaiting?'Waiting for usable input':providerStatus.running ? 'Running' : 'Stopped'} · ${Market.intervalSeconds(providerStatus.settings?.intervalSeconds,15)}s`);
     setText('lastSuccess', displayForecast ? `Last forecast ${displayForecast.inputAsOf} · ${ageLabel(displayForecast.inputAsOf)}${!valid?' · historical only':''}` : 'No successful forecast yet');
@@ -1493,7 +1614,11 @@ if (globalThis.chrome?.storage) {
     setText('cadenceMode',companion?.observerConnection?.connected
       ?'Background observer connected. Closing this panel does not pause observations or Jev.'
       :'Background connection unavailable. Live actions wait for paired source evidence.');
-    setText('sourceHealth',`Event source: ${eventSource.status} · BTC source: ${btcSource.status}. ${status.liveUsable?'Fresh paired data.':(status.liveMissing||[]).join(', ')}`);
+    const retained=observerHealth.retained;
+    const pairedDetail=retained?` Last verified pair · BTC ${retained.spotPrice} · YES ${retained.yes} · NO ${retained.no}`
+      +` · Market update ${ageLabel(retained.eventUpdatedAt)} · BTC update ${ageLabel(retained.spotUpdatedAt)}.`:'';
+    setText('sourceHealth',`Event source: ${eventSource.status} · BTC source: ${btcSource.status}. ${observerHealth.healthy?'Fresh paired data.'
+      :displayStatus.liveMissing?.join(', ')||'Current pair unverified.'}${pairedDetail}`);
     const image = providerStatus?.screenshot;
     setText('screenshotStatus', `About / settlement terms image: ${!currentProvider ? 'availability unverified'
       : image?.available ? 'temporarily available in session memory'
@@ -1510,14 +1635,14 @@ if (globalThis.chrome?.storage) {
       setText('countdown', '—');
       setText('window', 'Verified UTC window unavailable');
     }
-    const selected = status.selectedQuote;
-    setText('spotPrice', status.spotContext?.price || 'Unavailable');
+    const selected = displayStatus.selectedQuote;
+    setText('spotPrice', displayStatus.spotContext?.price || 'Unavailable');
     setText('targetPrice', displayTargetPrice || 'Unavailable');
     const displayQuotes={};
     for (const side of ['YES','NO']) {
-      const quote=liveQuotes[side],captured=Date.parse(quote?.observedAt);
-      const pair=quoteDisplayBound&&captured>=Date.parse(observation.window.start)
-        &&captured<Date.parse(observation.window.end)&&captured<=Date.now()?quote:null;
+      const quote=observedQuotes[side],captured=Date.parse(quote?.observedAt);
+      const currentQuote=displayMaxAgeMs===null||observerReadAfter(quote?.observedAt,Date.parse(state.observerConnection.at),renderAt);
+      const pair=quoteDisplayBound&&currentQuote&&captured>=start&&captured<end&&captured<=renderAt?quote:null;
       if(pair)displayQuotes[side]=pair;
       setText(side.toLowerCase()+'Bid', pair?.bid == null ? '—' : `${pair.bid}¢`);
       setText(side.toLowerCase()+'Ask', pair?.ask == null ? '—' : `${pair.ask}¢`);
@@ -1529,11 +1654,11 @@ if (globalThis.chrome?.storage) {
     const diagnostics=state.collectorDiagnostics || companion?.collectorDiagnostics;
     const checkAge=renderAt-Date.parse(diagnostics?.at);
     const titleCheck=marketCheckLabel(diagnostics?.titleCheck);
-    const captureIssue=findingMarket&&checkAge>=0&&checkAge<5000&&['event','title_guard'].includes(diagnostics?.phase)
+    const captureIssue=findingDisplayMarket&&checkAge>=0&&checkAge<5000&&['event','title_guard'].includes(diagnostics?.phase)
       &&['heading_missing','heading_conflict','heading_ambiguous','about_unverified','book_unverified'].includes(diagnostics.titleCheck)
       ?titleCheck:'';
     setText('quote', !quoteDisplayBound?captureIssue||'Refreshing current market.':liveSelected
-      ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${status.threshold}`
+      ? `${selected.side} · Bid ${selected.bid}¢ · Ask ${selected.ask}¢ · Target $${displayStatus.threshold}`
       : displayQuotes.YES?.status==='fresh'&&displayQuotes.NO?.status==='fresh'
         ? 'Both YES and NO quotes observed; no single selected side.'
         : 'No fresh side selected; retained quotes are labeled with their age.');
@@ -1545,16 +1670,16 @@ if (globalThis.chrome?.storage) {
     const bridgeLabel=value=>`${value?.result || 'unknown'} (frozen ${typeof value?.frozen==='boolean'?value.frozen:'unknown'}, discarded ${typeof value?.discarded==='boolean'?value.discarded:'unknown'})`;
     setText('bridgeStatus',panelBridgeWarning || (bridge ? `Last tab check ${bridge.at}: event ${bridgeLabel(bridge.event)}, BTC ${bridgeLabel(bridge.spot)}. Sleeping tabs may require waking.` : 'Owned-tab response status unavailable.'));
     setText('collectorDiagnostics',diagnostics ? `Extraction ${diagnostics.phase} at ${diagnostics.at}. ${titleCheck?titleCheck+' ':''}Title ${diagnostics.titleRecognized}, window ${diagnostics.windowVerified}, terms ${diagnostics.termsVerified}. Sides ${diagnostics.observedSideCount}, quotes ${diagnostics.pairedQuoteCount}, current-event controls ${diagnostics.currentControlCount}. Action ${diagnostics.plannedAction}, attempted ${diagnostics.attemptedAction}. Reloads ${diagnostics.recoveryAttemptCount}/3.` : 'Extraction diagnostics unavailable.');
-    setText('observed', observation
-      ? `Event captured ${observation.observedAt} · ${ageLabel(observation.observedAt)}. Source ${eventSource.status} · last update ${eventSource.update}.`
+    setText('observed', displayInputs.observation
+      ? `Event captured ${displayInputs.observation.observedAt} · ${ageLabel(displayInputs.observation.observedAt)}. Source ${eventSource.status} · last update ${eventSource.update}.`
       : 'Observation unavailable');
-    setText('spot', status.spotContext
-      ? `BTC context ${status.spotContext.price} · captured ${ageLabel(status.spotContext.observedAt)}. Source ${btcSource.status} · last update ${btcSource.update}.`
+    setText('spot', displayStatus.spotContext
+      ? `BTC context ${displayStatus.spotContext.price} · captured ${ageLabel(displayStatus.spotContext.observedAt)}. Source ${btcSource.status} · last update ${btcSource.update}.`
       : 'BTC spot context unavailable');
     setText('legendStatus','Legend price/ranges unavailable: safe public DOM provenance unverified. Today is not rolling 24h.');
-    setText('missing', `Missing public fields: ${status.missing.length ? status.missing.join(', ') : 'none'}`);
+    setText('missing', `Missing public fields: ${displayStatus.missing.length ? displayStatus.missing.join(', ') : 'none'}`);
     setText('collector', state.enabled !== true ? 'Collector stopped'
-      : `Collector ${findingMarket ? 'Finding current market · ' : ''}${state.collectorStatus || 'waiting'}`);
+      : `Collector ${findingDisplayMarket ? 'Finding current market · ' : ''}${state.collectorStatus || 'waiting'}`);
     setText('log', `Last write report: ${state.logStatus || companion?.logStatus || 'unknown'}`);
     const check=companionStartupView(),connection=companion?.observerConnection;
     const checked=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():'unknown';
@@ -2788,7 +2913,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId', 'spot', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority','companionStartup']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId','spotTabId','spot','observerConnection','acquisitionDiagnostics', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority','companionStartup']).then(value => {
     state = value;
     stateLoaded=true;
     syncLiveThreshold();
@@ -2869,7 +2994,7 @@ if (globalThis.chrome?.storage) {
     const markEdited=()=>{
       dirtyInputs.add(id);
       if(id==='providerInterval'){clearIntervalReceipt();renderProviderIntervalHint();}
-      if(id==='interval')setText('intervalStatus','');
+      if(id==='interval'){setText('intervalStatus','');renderObservationIntervalHint();}
     };
     on(id,'input',()=>{
       markEdited();
@@ -3084,9 +3209,9 @@ if (globalThis.chrome?.storage) {
     } catch { setText('exportStatus','Current public context unavailable.'); }
   });
   on('saveInterval','click', async () => {
-    const value = Number(document.getElementById('interval').value);
-    if (!Number.isInteger(value) || value < 1 || value > 60) {
-      setText('intervalStatus', 'Enter an integer from 1 to 60.');
+    const value = editedObservationInterval();
+    if (PublicRecords.observationFreshnessMs(value)===null) {
+      setText('intervalStatus', 'Enter a whole number from 1 to 15 seconds.');
       return;
     }
     try { await chrome.storage.local.set({intervalSeconds:value}); }

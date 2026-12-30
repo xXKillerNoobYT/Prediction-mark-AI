@@ -2,7 +2,7 @@
 const {randomUUID}=require('node:crypto');
 const {emptyState,validState,matchesRoundWindow,DELIVERY}=require('./incident-store.cjs');
 const Market=require('../extension/market.js');
-const {matchesPublicFeedResume}=require('../extension/public-records.js');
+const {matchesPublicFeedResume,observationTimeFresh}=require('../extension/public-records.js');
 const SettlementProof=require('../extension/public-settlement-proof.js');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const age=(value,now)=>{const n=now-Date.parse(value);return Number.isFinite(n)?n:null;};
@@ -53,26 +53,29 @@ function btcSettlementSemantics(s){
   }
   return family;
 }
-function freshPair(s,now){
+function freshPair(s,now,maxAgeMs=4999,maxSkewMs=2000){
   const pair=s.acquisition;
-  const sourceFresh=source=>source?.sourceStatus==='fresh'&&['lastReadAt','lastSourceUpdateAt'].every(key=>fresh(source[key],now));
+  const timely=value=>observationTimeFresh(value,now,maxAgeMs);
+  const sourceFresh=source=>source?.sourceStatus==='fresh'&&['lastReadAt','lastSourceUpdateAt'].every(key=>timely(source[key]));
   return sourceFresh(s.sourceHealth)&&sourceFresh(s.spotContext)
-    &&pair?.status==='paired'&&Number.isFinite(pair.pairSkewMs)&&pair.pairSkewMs>=0&&pair.pairSkewMs<=2000
-    &&['eventReadAt','spotReadAt','capturedAt'].every(key=>fresh(pair[key],now))
+    &&pair?.status==='paired'&&Number.isFinite(pair.pairSkewMs)&&pair.pairSkewMs>=0&&pair.pairSkewMs<=maxSkewMs
+    &&['eventReadAt','spotReadAt','capturedAt'].every(key=>timely(pair[key]))
     &&pair.eventReadAt===s.sourceHealth.lastReadAt&&pair.spotReadAt===s.spotContext.lastReadAt;
 }
 function recoveredPublicMarket(input,at){
   const {snapshot:s,connection}=input;
+  const maxAgeMs=input.observationMaxAgeMs===undefined?4999:input.observationMaxAgeMs;
+  const timely=value=>observationTimeFresh(value,at,maxAgeMs);
   if(!connection?.connected||!connection.instanceId||!connection.generation||input.identityConflict||input.executionUncertain
     ||s?.logStatus!=='recording'||s.liveUsable!==true||s.acquisition?.generation!==connection.generation
-    ||!freshPair(s,at)||!fresh(s.observedAt,at)||!fresh(s.spotContext.observedAt,at)
+    ||!freshPair(s,at,maxAgeMs,input.observationMaxAgeMs===undefined?2000:maxAgeMs)||!timely(s.observedAt)||!timely(s.spotContext.observedAt)
     ||!(Date.parse(s.window?.start)<=at&&at<Date.parse(s.window?.end))||btcSettlementSemantics(s)===null)return null;
   const quotes=['YES','NO'].map(side=>s.quoteStatus?.[side]?.quoteEvidence);
   const first=quotes[0];
   if(!s.exchangeContractId||!first?.eventId||!first.symbol)return null;
   for(const q of quotes){
     if(!q||q.roundKey!==s.roundKey||q.sourceUrl!==s.eventUrl||q.instrumentId!==s.exchangeContractId
-      ||q.eventId!==first.eventId||q.symbol!==first.symbol||![q.receivedAt,q.sourceUpdatedAt,q.validatedAt].every(time=>fresh(time,at)))return null;
+      ||q.eventId!==first.eventId||q.symbol!==first.symbol||![q.receivedAt,q.sourceUpdatedAt,q.validatedAt].every(timely))return null;
     if(q.kind==='companion-public-book'){
       if(!fresh(q.identityVerifiedAt,at)||!fresh(q.metadataReceivedAt,at))return null;
     }else if(q.kind!=='public-marketdata'||!fresh(q.domCorroboratedAt??q.validatedAt,at))return null;
@@ -124,17 +127,18 @@ function verifiedLaterQuarter(origin,s,connection,now){
     &&origin.settlementSemantics!==null&&origin.settlementSemantics===btcSettlementSemantics(s)
     &&completeRecoveryPair(s,now);
 }
-function assess({snapshot={},connection={},collectorStopped=false,executionUncertain=false},now){
+function assess({snapshot={},connection={},collectorStopped=false,executionUncertain=false,observationMaxAgeMs=4999},now){
   const s=snapshot,reasons=[];
-  if(!s.observedAt)reasons.push('event_missing');else if(!fresh(s.observedAt,now))reasons.push('event_stale');
-  if(!s.spotContext?.observedAt)reasons.push('btc_missing');else if(!fresh(s.spotContext.observedAt,now))reasons.push('btc_stale');
+  const observed=value=>observationTimeFresh(value,now,observationMaxAgeMs);
+  if(!s.observedAt)reasons.push('event_missing');else if(!observed(s.observedAt))reasons.push('event_stale');
+  if(!s.spotContext?.observedAt)reasons.push('btc_missing');else if(!observed(s.spotContext.observedAt))reasons.push('btc_stale');
   const start=Date.parse(s.window?.start),end=Date.parse(s.window?.end),validWindow=Number.isFinite(start)&&end-start===900000;
   if(!validWindow)reasons.push('round_unverified');
   if(validWindow&&now>=end)reasons.push('round_expired');else if(validWindow&&now<start)reasons.push('round_future');
   const quotes=['YES','NO'].map(side=>s.quoteStatus?.[side]);
   const observable=quotes.filter(q=>Number.isFinite(q?.bid)||Number.isFinite(q?.ask));
   if(!observable.length)reasons.push('quotes_missing');
-  else if(!observable.some(q=>['fresh','partial'].includes(q.status)&&fresh(q.observedAt,now)))reasons.push('quotes_stale');
+  else if(!observable.some(q=>['fresh','partial'].includes(q.status)&&observed(q.observedAt)))reasons.push('quotes_stale');
   if(connection.connected!==true)reasons.push('transport_disconnected');
   if(s.liveUsable!==true||s.acquisition?.generation!==connection.generation)reasons.push('capture_unpaired');
   if(s.liveMissing?.some(r=>/source freshness/.test(r)))reasons.push('source_unverified');

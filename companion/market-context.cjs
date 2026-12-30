@@ -103,8 +103,11 @@ function createHistory() {
   }
   function packet(current, spot, now, options = {}) {
     const asOf = new Date(now).toISOString();
-    const safe = current ? sanitizeObservation(current) : null;
-    const status = snapshot(safe, sanitizeSpot(spot), !!options.stopped, 'unknown', now);
+    const observationAge=options.observationMaxAgeMs;
+    const evidenceAge=observationAge??4999;
+    const safe = current ? sanitizeObservation(current,evidenceAge) : null;
+    const safeSpot=sanitizeSpot(spot,evidenceAge);
+    const status = snapshot(safe, safeSpot, !!options.stopped, 'unknown', now,observationAge);
     const round = rounds.get(safe?.roundKey || 'unknown|' + safe?.sourceUrl);
     const recentScans = round ? [...round.scans.values()]
       .filter(item=>Date.parse(item.observedAt)<=now && Date.parse(item.evidenceReceivedAt)<=now)
@@ -130,8 +133,9 @@ function createHistory() {
     const lastMinute = samples.filter(item=>Date.parse(item.observedAt)>=now-60000);
     const result = {
       schemaVersion:'btc-context/v1', asOf,
-        current:{observation:safe, spotContext:sanitizeSpot(spot), status:status.status,
-          liveQuoteStatus:quoteStatuses(safe,now,5000),liveQuoteFreshnessMs:5000,
+        current:{observation:safe, spotContext:safeSpot, status:status.status,
+          liveQuoteStatus:observationAge===undefined?quoteStatuses(safe,now,5000):quoteStatuses(safe,now,observationAge,true),
+          liveQuoteFreshnessMs:observationAge===undefined?5000:observationAge,
           derivedQuoteEstimates:Object.entries(quoteScenarios(safe,now,{maxAgeMs:5000,preferImpliedWhenStale:true})).filter(([,q])=>q?.implied).map(([side,q])=>({
             side,bidCents:q.bid,askCents:q.ask,estimated:true,executable:false,liquidity:'unknown',
             sourceSide:q.sourceSide,sourceObservedAt:q.observedAt,sourceProvenance:q.provenance,

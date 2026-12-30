@@ -1,9 +1,11 @@
 'use strict';
 const test=require('node:test');
 const assert=require('node:assert/strict');
+const {once}=require('node:events');
 const fs=require('node:fs');
 const os=require('node:os');
 const path=require('node:path');
+const {WebSocket}=require('ws');
 const {createServer}=require('../companion/server.cjs');
 const {forecastRequest}=require('../companion/forecast.cjs');
 const {sanitizeIdentity}=require('../companion/public-settlement.cjs');
@@ -39,7 +41,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
   let now=Date.parse(first.window.start);
   const directory=fs.mkdtempSync(path.join(os.tmpdir(),'btc-cycle-integration-'));
   const extensionId='c'.repeat(32),settlementReads=[];
-  let outbound=0;
+  let outbound=0,socket=null;
   const denyNetwork=async()=>{outbound++;throw Error('unexpected network request');};
   const server=createServer({extensionId,now:()=>now,logFile:path.join(directory,'public.jsonl'),
     fetchImpl:denyNetwork,publicFetchImpl:denyNetwork,usageFetchImpl:denyNetwork,
@@ -51,6 +53,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     }})});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(async()=>{
+    socket?.terminate();
     await new Promise(resolve=>server.close(resolve));
     fs.rmSync(directory,{recursive:true,force:true});
   });
@@ -62,18 +65,17 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     return response.json();
   }
   async function sample(identity,seconds,price){
+    socket?.terminate();
     now=Date.parse(identity.window.start)+seconds*1000;
-    const {WebSocket}=require('ws');
-    const socket=new WebSocket('ws://127.0.0.1:'+server.address().port+'/observer',{origin:'chrome-extension://'+extensionId});
-    try{
-      const [frame]=await require('node:events').once(socket,'message');
-      const {generation,cycleId}=JSON.parse(frame),at=iso(now);
-      const record=observation(identity,at,'$98.00');
-      record.observation.exchangeContractId=identity.instrumentId;
-      record.observation.acquisition={status:'paired',generation,cycleId,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0};
-      record.eventIndex={status:'observed',usd:Number(price.slice(1))};
-      await request('/records',record);
-    }finally{socket.terminate();}
+    socket=new WebSocket('ws://127.0.0.1:'+server.address().port+'/observer',{origin:'chrome-extension://'+extensionId});
+    const [frame]=await once(socket,'message');
+    const {generation,cycleId}=JSON.parse(frame),at=iso(now);
+    const record=observation(identity,at,'$98.00');
+    record.observation.exchangeContractId=identity.instrumentId;
+    record.observation.acquisition={status:'paired',generation,cycleId,capturedAt:at,eventReadAt:at,spotReadAt:at,pairSkewMs:0};
+    record.eventIndex={status:'observed',usd:Number(price.slice(1))};
+    await request('/records',record);
+    socket.send(JSON.stringify({type:'cycle',generation,cycleId,status:'received'}));
   }
   function storedCheckpoint(){
     const {DatabaseSync}=require('node:sqlite');
@@ -94,6 +96,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     assert.deepEqual(chart.points[14],point);
     const context=await request('/context');
     assert.deepEqual(context.btcCycleStats,{side:'YES',...point});
+    assert.equal(context.current.liveUsable,true,'the forecast context uses an active paired Observer connection');
     const stats=forecastRequest(context).state.btcCycleStats;
     assert.equal(stats.crossCount,672);
     assert.equal(stats.winCount,672);
@@ -111,6 +114,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     assert.deepEqual(next.entryIntervalEstimate,{index:15,payoutProbability:17/33});
     assert.equal(next.matchedPayouts.last14Days.sample,3);
     for(const field of ['crossPercent','winPercent','secondsLeft'])assert.equal(stats[field],point[field]);
+    return context.btcCycleStats;
   }
 
   await sample(first,450,'$101.00');
@@ -128,7 +132,16 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
   assert.deepEqual(settlementReads,[]);
   const settled=await request('/public-settlement',{identity:first});
   assert.equal(settled.proof.winner,'YES');
-  await checkCheckpoint(first.window.end);
+  const activeStats=await checkCheckpoint(first.window.end);
+  assert.deepEqual(storedCheckpoint(),after);
+
+  const closed=once(socket,'close');
+  socket.close();
+  await closed;
+  const disconnected=await request('/context');
+  assert.equal(disconnected.current.liveUsable,false);
+  assert.deepEqual(disconnected.btcCycleStats,activeStats);
+  assert.equal(forecastRequest(disconnected).state.btcCycleStats,undefined);
   assert.deepEqual(storedCheckpoint(),after);
   assert.deepEqual(settlementReads,[first]);
   const provider=await request('/provider/status');

@@ -1,5 +1,6 @@
 'use strict';
 const {createHash}=require('node:crypto');
+const {observationTimeFresh}=require('../extension/public-records.js');
 
 const PAIR_ID='3d961844-d360-45fc-989b-f6fca761d511';
 const QUOTE_URL=`https://api.robinhood.com/marketdata/forex/quotes/?ids=${PAIR_ID}`;
@@ -21,13 +22,14 @@ async function readBody(response,assertLive,retainReader){
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
+function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now,observationMaxAge=()=>4999}={}){
   let cached=null,pending=null,nextAttemptAt=0,failures=0,lastError='not_read';
   // One fixed instrument. This marker is only consulted for expired responses.
   let expiredPoll=null;
   function cacheFresh(at){
     const stamp=Date.parse(cached?.updatedAt),received=Date.parse(cached?.receivedAt);
-    return !cached?.conflicted&&stamp<=at&&at-stamp<5000&&received<=at&&at-received<5000;
+    const limit=observationMaxAge();
+    return !cached?.conflicted&&observationTimeFresh(stamp,at,limit)&&observationTimeFresh(received,at,limit);
   }
   function result(){
     const at=now();
@@ -66,10 +68,10 @@ function createPublicBtcReader({fetchImpl=globalThis.fetch,now=Date.now}={}){
       if(updated===previous&&(cached.conflicted||priceKey!==cached.priceKey)){
         // A fresh contradiction invalidates both versions, including cache
         // fallback and equal-clock replays. Only a later valid quote clears it.
-        if(received-updated<5000)cached.conflicted=true;
+        if(observationTimeFresh(updated,received,observationMaxAge()))cached.conflicted=true;
         throw Error('conflicting_quote');
       }
-      if(received-updated>=5000){
+      if(!observationTimeFresh(updated,received,observationMaxAge())){
         if(expiredPoll&&updated<expiredPoll.stamp)throw Error('source_regressed');
         const digest=createHash('sha256').update(priceKey).digest('hex');
         if(expiredPoll&&updated===expiredPoll.stamp&&digest!==expiredPoll.digest){
