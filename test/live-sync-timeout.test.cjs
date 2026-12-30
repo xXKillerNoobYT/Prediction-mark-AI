@@ -1,5 +1,5 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-const LiveSync=require('../extension/live-sync.js'),Market=require('../extension/market.js');
+const LiveSync=require('../extension/live-sync.js'),Market=require('../extension/market.js'),PublicRecords=require('../extension/public-records.js');
 async function rig(){
   let now=Date.now(),contentListener,backgroundListener,writes=0,hold=false,dropCancel=false;
   const pending=[],messages=[],publicWrites=[];const iso=t=>new Date(t).toISOString();
@@ -15,7 +15,7 @@ async function rig(){
     return hold?new Promise(resolve=>pending.push(resolve)):Promise.resolve(env);}},onChanged:{addListener(){}}},
     runtime:{id:'owned',onMessage:{addListener(fn){contentListener=fn;}}}};
   vm.runInNewContext(fs.readFileSync(require.resolve('../extension/content.js'),'utf8'),{chrome:contentChrome,Ticket:{create:()=>adapter},
-    LiveSync:{create:options=>LiveSync.create({...options,now:()=>now})},Market,document:{addEventListener(){},documentElement:{}},
+    LiveSync:{create:options=>LiveSync.create({...options,now:()=>now})},Market,PublicRecords,document:{addEventListener(){},documentElement:{}},
     location:{origin:'https://robinhood.com',pathname:'/events/synthetic-ticket'},setTimeout,clearTimeout,Date:Clock,URL});
   const bridgeChrome={storage:{local:{async get(){return {enabled:true,eventTabId:1,observation:{roundKey:binding.roundKey}};},async set(value){publicWrites.push(value);}}},tabs:{async get(){return {url:binding.sourceUrl};},
     sendMessage(id,message){messages.push(message);if(dropCancel&&message.event==='CANCEL')return new Promise(()=>{});

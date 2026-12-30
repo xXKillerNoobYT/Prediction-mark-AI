@@ -11,7 +11,7 @@ test('only admitted and appended pairs feed /snapshot, never the market record, 
   const filename=require.resolve('../companion/server.cjs'),load=require('node:module').createRequire(filename);
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'btc-comparison-')),logFile=path.join(folder,'events.jsonl');
   const provider={isRunning:()=>false,reconcileContext(){},stop(){},tick:async()=>{},runtimeState:()=>({running:false}),simulationState:()=>({running:false})};
-  const transport={status:()=>({connected:true,generation:'g'}),accepts:a=>a?.generation==='g',acceptsRecord:a=>a.generation==='g'};
+  const transport={status:()=>({connected:true,generation:'g',intervalSeconds:1}),accepts:a=>a?.generation==='g',acceptsRecord:a=>a.generation==='g'};
   const context={module:{exports:{}},require:name=>name==='./provider-session.cjs'?{createProviderSession:()=>provider}:
     name==='./observer-transport.cjs'?{attachObserver:()=>transport}:load(name),
     __dirname:path.dirname(filename),__filename:filename,Buffer,structuredClone,setInterval,clearInterval,setTimeout,clearTimeout};
