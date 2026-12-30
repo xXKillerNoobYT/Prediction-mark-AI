@@ -39,16 +39,7 @@ function sanitizeMatchedPayouts(value, asOf) {
   }
   const last14Days=windowCounts(value.last14Days,14*96+1);
   const latest100=windowCounts(value.latest100,100);
-  const empty=value.last14Days===undefined&&value.latest100===undefined;
-  if(!empty&&(!last14Days||!latest100))return null;
-  const result=empty?{checkedAt}:{checkedAt,last14Days,latest100};
-  const {index,payoutProbability}=value.interval??{};
-  if(Number.isInteger(index)&&index>=0&&index<30&&Number.isFinite(payoutProbability)
-    &&payoutProbability>=0&&payoutProbability<=1
-    &&(payoutProbability===.5||latest100&&(latest100.wins+latest100.losses)>0)){
-    result.interval={index,payoutProbability};
-  }
-  return empty&&!result.interval?null:result;
+  return last14Days&&latest100?{checkedAt,last14Days,latest100}:null;
 }
 
 function payoutSummary(row){
@@ -72,14 +63,6 @@ function forecastState(packet, matchedPayouts=packet?.matchedPayouts) {
     && packet.btcCycleStats?.secondsLeft===checkpoint ? packet.btcCycleStats : null;
   const payouts=sanitizeMatchedPayouts(matchedPayouts,asOf);
   const matched={last14Days:payoutSummary(payouts?.last14Days),latest100:payoutSummary(payouts?.latest100)};
-  let entryIntervalEstimate;
-  if(payouts?.interval){
-    const start=Date.parse(observation?.window?.start),end=Date.parse(observation?.window?.end);
-    const index=Math.floor((asOf-start)/30000);
-    if(end-start===900000&&asOf>=start&&asOf<end&&index===payouts.interval.index){
-      entryIntervalEstimate=payouts.interval;
-    }
-  }
   const state={
     schemaVersion:packet.schemaVersion,asOf:packet.asOf,
     ...forecastStats(chart),
@@ -102,7 +85,6 @@ function forecastState(packet, matchedPayouts=packet?.matchedPayouts) {
     planningCostBasis:publicFields(packet.planningCostBasis,['declaredSettlementFeeCents','effectiveSettlementFeeCents',
       'minimumExitReserveCents','basis','actualFeeStatus']),
     matchedPayouts:matched,
-    ...(entryIntervalEstimate?{entryIntervalEstimate}:{}),
     screenshot:packet.screenshot?.metadata?publicFields(packet.screenshot,
       ['optedIn','available','reason','metadata','scope','researchOnly']):undefined,
   };
@@ -133,7 +115,7 @@ function forecastRequest(packet, image = null, matchedPayouts) {
     ' Use both btcCycleStats rates as context for the current event-price side at the latest elapsed secondsLeft checkpoint. '+
     'crossPercent estimates a later move across the target, including reversals. winPercent estimates how often that side finishes ahead on the event display. For NO it estimates a NO close. '+
     'These rates need not sum to 100. Counts are rolling window sizes. Neither rate measures official settlement probability or authorizes entry.';
-  request.questions.settlement_yes.instructions+=' Treat matchedPayouts as historical context only. Respect sample size and coverage. entryIntervalEstimate.payoutProbability is a rolling estimate from 0 to 1 of a winning payout across both entry sides in this half-minute since market open, indexed from zero. Neither metric establishes the current YES probability, a fill, realized profit, expected net value or permission to enter.';
+  request.questions.settlement_yes.instructions+=' Treat matchedPayouts as aggregate historical context only. Respect sample size and coverage. These counts cannot establish the current YES probability, a fill, realized profit, expected net value or permission to enter.';
   request.questions.action.instructions+=' YES or NO identifies a supported hypothetical entry or additional-exposure scenario. WAIT means this recommendation does not support either scenario. These labels are analytical outputs, not execution permissions. Closing an existing position is assessed separately. Use decisionMath to distinguish the likely context side, cheapest contract and higher conditional net value. Buy, hold, close and switch figures are hypothetical per-contract comparisons, not positions or realized profit. Ten-window all-in projections charge Jev expense in skipped windows too, separately from trading profit. Unknown expenses remain unknown; lower passive prices and best entry timing require fill-aware evidence. These inputs do not override entry eligibility or freshness checks.';
   request.questions.strength.instructions+=' Keep action confidence separate from settlement probability and coverage. Jev development and operating expense does not lower trading strength; trading-fee and settlement uncertainty still matter. Never raise a score to meet an opportunity quota.';
   for (const question of Object.values(request.questions)) question.instructions="Use the supplied numerical facts and scenario math to return research recommendations, strategic strength and uncertainty. Your outputs are advisory: they do not decide whether a transaction occurs, authorize transactions or place orders. A separate application controls any subsequent action. "+question.instructions;

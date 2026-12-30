@@ -16,27 +16,40 @@
       &&completion.observedAt<=item.updatedAt&&completion.observedAt<context.attempt.expiresAt&&completion.observedAt<Date.parse(context.marketWindow?.end)
       &&Number.isFinite(completion.priceCents)&&completion.priceCents>0&&completion.priceCents<=item.limitCents;
   }
+  function validSubmission(item,context,submission){
+    if(!item||item.state==='NO_CLICK'||item.state==='RESERVED'||!exact(submission,'at source'))return false;
+    const {at,source}=submission;
+    if(source==='conflict')return at===null&&item.brokerOrderId!==null;
+    return ['ticket','history'].includes(source)&&integer(at)&&at>=item.createdAt&&at<Date.parse(context.marketWindow.end)
+      &&(source==='ticket'?at<context.attempt.expiresAt:item.brokerOrderId!==null&&at<=item.sourceUpdatedAt);
+  }
   // Keep optional observations in the enrollment marker. Older readers validate the journal's exact v1 keys.
   function separateObservations(value){
-    const observations=[],contexts=value.contexts.map(({completion,...context})=>{
+    const observations=[],submissions=[],contexts=value.contexts.map(({completion,submission,...context})=>{
       if(completion)observations.push({attemptId:context.attempt.attemptId,...completion});
+      if(submission)submissions.push({attemptId:context.attempt.attemptId,...submission});
       return context;
     });
-    return {journal:{...value,contexts},observations};
+    return {journal:{...value,contexts},observations,submissions};
   }
   function restoreObservations(value,marker){
-    const rows=marker?.observations;
-    if(!Array.isArray(rows)||!rows.length||!Array.isArray(value?.contexts)||!Array.isArray(value.ledger?.attempts)
-      ||rows.length>value.contexts.length||marker.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value.ledger.ledgerId
+    const rows=marker?.observations??[],timing=marker?.submissions??[];
+    if(!Array.isArray(rows)||!Array.isArray(timing)||!rows.length&&!timing.length||!Array.isArray(value?.contexts)||!Array.isArray(value.ledger?.attempts)
+      ||Math.max(rows.length,timing.length)>value.contexts.length||marker.schema!=='app-owned-enrollment/v1'||marker.ledgerId!==value.ledger.ledgerId
       ||marker.profileScope!==value.ledger.accountScope)return value;
-    const observations=new Map(),attempts=new Map(value.ledger.attempts.map(a=>[a?.attemptId,a]));
+    const observations=new Map(),submissions=new Map(),attempts=new Map(value.ledger.attempts.map(a=>[a?.attemptId,a]));
     for(const row of rows){
       if(!exact(row,'attemptId observedAt priceCents')||observations.has(row.attemptId))return value;
       observations.set(row.attemptId,{observedAt:row.observedAt,priceCents:row.priceCents});
     }
+    for(const row of timing){
+      if(!exact(row,'attemptId at source')||submissions.has(row.attemptId))return value;
+      submissions.set(row.attemptId,{at:row.at,source:row.source});
+    }
     return {...value,contexts:value.contexts.map(context=>{
-      const id=context?.attempt?.attemptId,completion=observations.get(id);
-      return completion&&observedCompletion(attempts.get(id),context,completion)?{...context,completion}:context;
+      const id=context?.attempt?.attemptId,item=attempts.get(id),completion=observations.get(id),submission=submissions.get(id);
+      return {...context,...(observedCompletion(item,context,completion)?{completion}:{}),
+        ...(validSubmission(item,context,submission)?{submission}:{})};
     })};
   }
   // A market result can label a proved fill. It cannot prove the fill or change its accounting.
@@ -86,7 +99,8 @@
       const ledger=core.restore(value.ledger);if(value.contexts.length!==ledger.attempts.length)fail('own_ledger_unavailable');
       const seen=new Set(),requests=new Set(),byId=new Map(ledger.attempts.map(a=>[a.attemptId,a]));
       for(const context of value.contexts){
-        if(!exact(context,'attempt receipt marketWindow')&&!exact(context,'attempt receipt marketWindow completion'))fail('own_ledger_unavailable');
+        const {completion,submission,...stored}=context??{};
+        if(!exact(stored,'attempt receipt marketWindow'))fail('own_ledger_unavailable');
         const a=context.attempt,item=byId.get(a?.attemptId);
         const start=Date.parse(context.marketWindow?.start),end=Date.parse(context.marketWindow?.end);
         if(!exact(a,'attemptId accountScope contractFingerprint reviewFingerprint quantity createdAt expiresAt binding adapterId submitRequestId')
@@ -103,7 +117,8 @@
           ||item.state!=='UNKNOWN'&&r.status!==item.state||r.ownership!=='native-submit-correlated'
           ||r.feeCents!==(item.confirmedFeeCents??null)||r.feeUnit!==(r.feeCents===null?null:'cents')))fail('own_ledger_unavailable');
         if(item.brokerOrderId!==null&&r===null)fail('own_ledger_unavailable');
-        if(Object.hasOwn(context,'completion')&&!observedCompletion(item,context,context.completion))fail('own_ledger_unavailable');
+        if(Object.hasOwn(context,'completion')&&!observedCompletion(item,context,completion)
+          ||Object.hasOwn(context,'submission')&&!validSubmission(item,context,submission))fail('own_ledger_unavailable');
       }
       return {schema:SCHEMA,ledger,contexts:copy(value.contexts)};
     }
@@ -126,18 +141,22 @@
     const scope=(value,market,mode=market?.mode)=>market?{market,mode,contexts:value.contexts}:undefined;
     // Cache the immutable About parse only. Receipts and late or conflicting results are checked on every read.
     const verifiedTerms=new Map();
-    function matchesSettlement(a,window,result){
-      if(!result||result.sourceUrl!==a.sourceUrl||result.window.start!==window.start||result.window.end!==window.end)return false;
+    function settlementTerms(a,window){
       let terms=verifiedTerms.get(a.roundKey);
       if(!terms||terms.fingerprint!==a.contractFingerprint||terms.sourceUrl!==a.sourceUrl
         ||terms.start!==window.start||terms.end!==window.end){
-        if(!core.verifiedHistoricalAttempt(a,{start:Date.parse(window.start),end:Date.parse(window.end),window}))return false;
+        if(!core.verifiedHistoricalAttempt(a,{start:Date.parse(window.start),end:Date.parse(window.end),window}))return null;
         const contract=JSON.parse(a.contractFingerprint);
         terms={fingerprint:a.contractFingerprint,sourceUrl:a.sourceUrl,start:window.start,end:window.end,
           threshold:contract.threshold,condition:contract.terms.condition};
         verifiedTerms.set(a.roundKey,terms);
       }
-      return result.threshold===terms.threshold&&result.condition===terms.condition;
+      return terms;
+    }
+    function matchesSettlement(a,window,result){
+      if(!result||result.sourceUrl!==a.sourceUrl||result.window.start!==window.start||result.window.end!==window.end)return false;
+      const terms=settlementTerms(a,window);
+      return !!terms&&result.threshold===terms.threshold&&result.condition===terms.condition;
     }
     // Exact settled amounts are reporting evidence only. They cannot change a reservation.
     function costIndex(ledger){
@@ -152,14 +171,17 @@
       }
       return index;
     }
-    function verifiedCost(a,receipt,cost){
+    function validSettledCost(a,cost){
       return exact(cost,'attemptId brokerOrderId priceCents debitCents netPayoutCents sourceUpdatedAt')
-        &&a.state==='SETTLED'&&receipt?.status==='SETTLED'&&cost.attemptId===a.attemptId
-        &&cost.sourceUpdatedAt>=(Math.floor(a.createdAt/900000)+1)*900000
-        &&cost.brokerOrderId===a.brokerOrderId&&cost.sourceUpdatedAt===receipt.sourceUpdatedAt
-        &&integer(receipt.feeCents)&&integer(cost.priceCents)&&cost.priceCents>0&&cost.priceCents<=a.limitCents
-        &&cost.debitCents===cost.priceCents*a.filledQuantity+receipt.feeCents
+        &&a.state==='SETTLED'&&cost.attemptId===a.attemptId&&cost.brokerOrderId===a.brokerOrderId
+        &&integer(cost.sourceUpdatedAt)&&cost.sourceUpdatedAt>=(Math.floor(a.createdAt/900000)+1)*900000
+        &&integer(cost.priceCents)&&cost.priceCents>0&&cost.priceCents<=a.limitCents
+        &&integer(cost.debitCents)&&cost.debitCents>=cost.priceCents*a.filledQuantity
         &&integer(cost.netPayoutCents)&&cost.netPayoutCents<=100*a.filledQuantity;
+    }
+    function verifiedCost(a,receipt,cost){
+      return validSettledCost(a,cost)&&receipt?.status==='SETTLED'&&cost.sourceUpdatedAt===receipt.sourceUpdatedAt
+        &&integer(receipt.feeCents)&&cost.debitCents===cost.priceCents*a.filledQuantity+receipt.feeCents;
     }
     async function saveSettledCosts(ledger,contexts,rows,isCurrent){
       if(!storage.writeCosts||!rows.some(r=>r?.status==='SETTLED'&&r.netPayoutCents!==undefined))return true;
@@ -179,7 +201,9 @@
         if(!verifiedCost(a,receipt,cost))continue;
         const prior=costs.get(a.attemptId);
         if(prior?.conflict||prior&&stable(prior)===stable(cost))continue;
-        const conflict=prior&&(prior.priceCents!==priceCents||prior.debitCents!==debitCents||prior.netPayoutCents!==netPayoutCents);
+        const feeIncrease=validSettledCost(a,prior)&&prior.sourceUpdatedAt<sourceUpdatedAt&&prior.debitCents<debitCents;
+        const conflict=prior&&(prior.priceCents!==priceCents||prior.netPayoutCents!==netPayoutCents
+          ||prior.debitCents!==debitCents&&!feeIncrease);
         costs.set(a.attemptId,conflict?{attemptId:a.attemptId,conflict:true}:cost);
         changed=true;
       }
@@ -187,26 +211,33 @@
       const next={ledgerId:ledger.ledgerId,profileScope:ledger.accountScope,rows:[...costs.values()]};
       return isCurrent()&&stable(await storage.writeCosts(copy(next)))===stable(next);
     }
-    function tradeHistory(attempts,contexts,costs){
-      let results;
+    function readSettlementResults(){
       try{
         const rows=settlements();
-        if(Array.isArray(rows))results=settlementIndex(rows,now());
-      }catch{results=null;}
+        if(Array.isArray(rows))return settlementIndex(rows,now());
+      }catch{}
+      return null;
+    }
+    function tradeHistory(attempts,contexts,costs){
+      const results=readSettlementResults();
       const outcomes=[],cycles=new Map();
-      let awaiting=0;
+      let awaiting=0,resultUnavailable=false;
       for(const a of attempts){
         if(uncertain.has(a.state)||pending.has(a.state)){cycles.set(a.roundKey,null);awaiting++;continue;}
         if(!a.filledQuantity)continue;
         const context=contexts.get(a.attemptId);
-        if(!results&&a.brokerOrderId&&context.receipt?.status===a.state)return {appHistory:{status:'unavailable'},realizedCycles:[]};
-        const result=results?.get(a.roundKey);
-        if(!a.brokerOrderId||context.receipt?.status!==a.state||!matchesSettlement(a,context.marketWindow,result)){
+        if(!a.brokerOrderId||context.receipt?.status!==a.state){
           cycles.set(a.roundKey,null);awaiting++;continue;
         }
-        const won=a.side===result.winner,cost=costs?.get(a.attemptId);
+        const cost=costs?.get(a.attemptId);
         const hasAmounts=verifiedCost(a,context.receipt,cost);
-        if(cost?.conflict||hasAmounts&&won!==(cost.netPayoutCents>0)){
+        const payoutWon=hasAmounts?cost.netPayoutCents>0:null;
+        const result=results?.get(a.roundKey);
+        let won=null;
+        if(matchesSettlement(a,context.marketWindow,result))won=a.side===result.winner;
+        else if(!results?.has(a.roundKey)&&hasAmounts&&settlementTerms(a,context.marketWindow))won=payoutWon;
+        if(won===null||cost?.conflict||hasAmounts&&won!==payoutWon){
+          resultUnavailable||=!results;
           cycles.set(a.roundKey,null);awaiting++;continue;
         }
         outcomes.push({at:a.createdAt,won});
@@ -217,9 +248,26 @@
         }
       }
       const recent=outcomes.sort((a,b)=>a.at-b.at).slice(-100),settled=recent.length;
+      if(!settled&&resultUnavailable)return {appHistory:{status:'unavailable'},realizedCycles:[]};
       const wins=recent.filter(row=>row.won).length,actualRate=settled?wins/settled:null;
       const realizedCycles=[...cycles.values()].filter(Boolean).sort((a,b)=>Date.parse(b.start)-Date.parse(a.start));
       return {realizedCycles,appHistory:{wins,losses:settled-wins,settled,pending:awaiting,actualRate,evRate:settled?Math.min(actualRate,0.5):null}};
+    }
+    function entrySubmissions(attempts,contexts,costs){
+      const results=readSettlementResults();
+      return attempts.filter(a=>!['RESERVED','NO_CLICK'].includes(a.state)).map(a=>{
+        const {receipt,marketWindow,submission}=contexts.get(a.attemptId);
+        const cost=costs?.get(a.attemptId),result=results?.get(a.roundKey);
+        const terms=settlementTerms(a,marketWindow);
+        const proved=terms&&verifiedCost(a,receipt,cost)
+          &&(!results?.has(a.roundKey)||matchesSettlement(a,marketWindow,result)
+            &&(a.side===result.winner)===(cost.netPayoutCents>0));
+        const state=a.state==='DISPATCHED'?'UNKNOWN':a.state;
+        return {submittedAt:terms?submission?.at??null:null,marketWindow,state,
+          confirmed:!!receipt&&a.brokerOrderId!==null,side:a.side,quantity:a.quantity,filledQuantity:a.filledQuantity,
+          limitCents:a.limitCents,actual:proved?{priceCents:cost.priceCents,feeCents:receipt.feeCents,
+            netCents:cost.netPayoutCents-cost.debitCents,payoutCents:cost.netPayoutCents}:null};
+      });
     }
     function currentAutoLoss(value,runId){
       const {ledger,contexts}=value;
@@ -326,7 +374,7 @@
       return {historyPendingAt,historyComparisons,
         historyMarketEnds:Array.from(new Set(value.contexts.map(c=>new Date(c.marketWindow.end).toISOString()))).sort()};
     }
-    function book(value,binding,market,{includeHistory=false,runId=null,checkRatingsWindow=false}={}){
+    function book(value,binding,market,{includeHistory=false,includeEntrySubmissions=false,runId=null,checkRatingsWindow=false}={}){
       const s=value.ledger,summary=market?core.entrySummary(s,binding,scope(value,market),now()):core.summarize(s),all=s.attempts,current=all.filter(a=>a.roundKey===binding?.roundKey);
       const byId=new Map(all.map(a=>[a.attemptId,a])),contextById=new Map(value.contexts.map(c=>[c.attempt.attemptId,c]));
       const unresolved=all.filter(a=>uncertain.has(a.state));
@@ -393,6 +441,7 @@
           observedAt:a.observedAt,sourceUpdatedAt:a.sourceUpdatedAt}))};
       return freeze({schema:BOOK,scope:SCOPE,authority:'projection-only',state:reason?'blocked':'ready',reason,ledgerId:s.ledgerId,revision:s.revision,
         ...tradeHistory(all,contextById,costs),
+        ...(includeEntrySubmissions?{entrySubmissions:entrySubmissions(all,contextById,costs)}:{}),
         appReceiptsPending:all.filter(a=>uncertain.has(a.state)||pending.has(a.state)).length,
         evHistory:storage.evHistory?.()??{wins:0,losses:0,settled:0,pending:0,actualRate:null,evRate:null,checkedAt:null},
         ...(priorOnly?{earlierAttemptsOnly:true}:{}),
@@ -472,9 +521,9 @@
       const ledger=core.stopRun(previous.ledger,{runId,expectedRevision:previous.ledger.revision,at:now()});
       await persist(previous,{...previous,ledger});
     });}
-    function readBook(binding,entryMarket,{includeHistory=false,runId=null,checkRatingsWindow=false}={}){
+    function readBook(binding,entryMarket,{includeHistory=false,includeEntrySubmissions=false,runId=null,checkRatingsWindow=false}={}){
       const market=entryMarket?freeze(copy(entryMarket)):null,target=binding?copy(binding):null;
-      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,{includeHistory,runId,checkRatingsWindow}):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
+      return enqueue(async()=>{try{const value=await load(true);return value?book(value,target,market,{includeHistory,includeEntrySubmissions,runId,checkRatingsWindow}):blocked('declared_pool_required');}catch(error){return blocked(held||error.message);}});
     }
     function reserveForCommit(review,context){const token=epoch,initialOutcomes=outcomeGeneration,guard=context.isCurrent,observe=context.observationCurrent;
       review=freeze(copy(review));context=freeze({...copy(context),isCurrent:guard,observationCurrent:observe,notBefore:now()});return enqueue(async()=>{
@@ -581,11 +630,21 @@
       const previous=await load(),s=previous.ledger,index=s.attempts.findIndex(a=>a.attemptId===attemptId),context=previous.contexts.find(v=>v.attempt.attemptId===attemptId);
       if(index<0||!context)fail('attempt_unknown');let ledger,nextReceipt=context.receipt;
       const item=s.attempts[index];
-      if(outcome?.kind==='unobserved'||context.completion||outcome?.kind==='completion'&&item.state!=='DISPATCHED')
-        return book(previous,{roundKey:item.roundKey,contractFingerprint:item.contractFingerprint});
+      const binding={roundKey:item.roundKey,contractFingerprint:item.contractFingerprint};
+      const grant=permits.get(outcome?.permit),capture=outcome?.submission,at=now();
+      const live=grant?.used&&grant.token===epoch&&outcome.permit.attemptId===attemptId;
+      const observed={at:capture?.at,source:'ticket'};
+      const newSubmission=!context.submission&&outcome?.kind!=='no-click'&&live&&item.state==='DISPATCHED'
+        &&validSubmission(item,context,observed)&&capture.at>=item.updatedAt
+        &&integer(capture.observedAt)&&integer(capture.receivedAt)&&capture.at<=capture.observedAt
+        &&capture.observedAt<=capture.receivedAt&&capture.receivedAt<=at&&at-capture.observedAt<5000?observed:null;
+      if(outcome?.kind==='unobserved'||context.completion||outcome?.kind==='completion'&&item.state!=='DISPATCHED'){
+        if(!newSubmission)return book(previous,binding);
+        const contexts=previous.contexts.map(value=>value===context?{...value,submission:newSubmission}:value);
+        return book(await persist(previous,{...previous,contexts}),binding);
+      }
       let completion;
       try{
-        const grant=permits.get(outcome.permit),live=grant?.used&&grant.token===epoch&&outcome.permit.attemptId===attemptId;
         const observing=outcome.continuation===true&&live&&grant.mode==='manual'
           &&context.attempt.expiresAt===grant.context.observeUntil&&now()<context.attempt.expiresAt
           &&grant.context.observationCurrent?.()===true&&legacyClear();
@@ -637,8 +696,11 @@
           if(outcome.kind==='receipt')decoders.set(attemptId,result);
         }
       }catch{ledger=core.markUnknown(s,{expectedRevision:s.revision,attemptId,at:now()});}
-      const contexts=previous.contexts.map(value=>value===context?{...value,receipt:nextReceipt,...(completion?{completion}:{})}:value);
-      const saved=await persist(previous,{schema:SCHEMA,ledger,contexts});return book(saved,{roundKey:s.attempts[index].roundKey,contractFingerprint:s.attempts[index].contractFingerprint});
+      const {submission:oldSubmission,...savedContext}=context;
+      const submission=ledger.attempts[index].state==='NO_CLICK'?null:oldSubmission??newSubmission;
+      const contexts=previous.contexts.map(value=>value===context?{...savedContext,receipt:nextReceipt,
+        ...(completion?{completion}:{}),...(submission?{submission}:{})}:value);
+      const saved=await persist(previous,{schema:SCHEMA,ledger,contexts});return book(saved,binding);
     });}
     function reconcilePredictHistory({rows,binding,requestId,requestStartedAt,observedAt,receivedAt,isCurrent}){
       return enqueue(async()=>{
@@ -646,7 +708,15 @@
         const previous=await load(),at=now();
         if(!isCurrent()||!integer(requestStartedAt)||!integer(observedAt)||!integer(receivedAt)
           ||requestStartedAt>observedAt||observedAt>receivedAt||receivedAt>at||at-observedAt>=5000)return null;
-        let ledger=previous.ledger,updated=0;
+        let ledger=previous.ledger,updated=0,timingChanged=false;
+        function withSubmittedTime(context,attempt,row){
+          const prior=context.submission;
+          if(prior?.source==='ticket'||prior?.source==='conflict'||prior?.at===row.submittedAt)return context;
+          const submission={at:row.submittedAt,source:'history'};
+          if(!validSubmission({...attempt,sourceUpdatedAt:row.sourceUpdatedAt},context,submission))return context;
+          timingChanged=true;
+          return {...context,submission:prior?{at:null,source:'conflict'}:submission};
+        }
         const contexts=previous.contexts.map(context=>{
           const last=context.receipt;
           if(!last)return context;
@@ -655,7 +725,8 @@
           if(matching.length!==1)return context;
           const row=matching[0];
           if(!['sourceUrl','side','quantity','limitCents'].every(key=>row[key]===attempt[key]))return context;
-          if(attempt.state===last.status&&['status','filledQuantity','remainingQuantity','feeCents','feeUnit','sourceUpdatedAt'].every(key=>row[key]===last[key]))return context;
+          if(attempt.state===last.status&&['status','filledQuantity','remainingQuantity','feeCents','feeUnit','sourceUpdatedAt'].every(key=>row[key]===last[key]))
+            return withSubmittedTime(context,attempt,row);
           const next={...last,receiptSequence:last.receiptSequence+1,status:row.status,filledQuantity:row.filledQuantity,
             remainingQuantity:row.remainingQuantity,feeCents:row.feeCents,feeUnit:row.feeUnit,sourceUpdatedAt:row.sourceUpdatedAt,observedAt,receivedAt};
           const anchor={ledgerId:ledger.ledgerId,revision:ledger.revision,attempt:context.attempt,receipt:last};
@@ -668,11 +739,11 @@
           try{ledger=core.applyOwnedReceipt(ledger,{...next,expectedRevision:ledger.revision,at});}
           catch{return context;}
           updated++;
-          return {...context,receipt:next};
+          return withSubmittedTime({...context,receipt:next},attempt,row);
         });
         if(!isCurrent())return null;
-        if(updated){
-          outcomeGeneration++;
+        if(updated||timingChanged){
+          if(updated)outcomeGeneration++;
           if(!await persist(previous,{...previous,ledger,contexts},isCurrent))return null;
         }
         if(!await saveSettledCosts(ledger,contexts,rows,isCurrent))return null;
@@ -998,7 +1069,51 @@
   function predictActivitySummary(activity,now){
     return predictActivityReport(activity,now)?.recent??null;
   }
-  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary,predictActivityReport,
+  function submissionIntervalReport(records){
+    if(!Array.isArray(records))return null;
+    const orderStates=['UNKNOWN','PENDING','PARTIALLY_FILLED','FILLED','CANCELED','REJECTED','EXPIRED','SETTLED'];
+    const buckets=Array.from({length:30},()=>({submissions:[],unconfirmed:0}));
+    let unassigned=0,unassignedUnconfirmed=0;
+    for(const row of records){
+      if(!orderStates.includes(row?.state)||typeof row.confirmed!=='boolean'
+        ||!Number.isSafeInteger(row.quantity)||row.quantity<=0||!Number.isSafeInteger(row.filledQuantity)
+        ||row.filledQuantity<0||row.filledQuantity>row.quantity)continue;
+      const start=Date.parse(row.marketWindow?.start),end=Date.parse(row.marketWindow?.end);
+      const {submittedAt}=row;
+      if(end-start!==900000||start%900000!==0||!Number.isSafeInteger(submittedAt)||submittedAt<start||submittedAt>=end){
+        if(row.confirmed)unassigned++;else unassignedUnconfirmed++;
+        continue;
+      }
+      const bucket=buckets[Math.ceil((end-submittedAt)/30000)-1];
+      if(row.confirmed)bucket.submissions.push(row);else bucket.unconfirmed++;
+    }
+    const rows=buckets.map(({submissions,unconfirmed},index)=>{
+      const latest=submissions.sort((a,b)=>b.submittedAt-a.submittedAt).slice(0,100);
+      const states=Object.fromEntries(orderStates.map(state=>[state,0]));
+      let wins=0,losses=0,net=0,fees=0,canceledUnfilled=0,expiredUnfilled=0,closedWithoutFill=0,unresolvedContracts=0;
+      for(const {state,filledQuantity,actual} of latest){
+        states[state]++;
+        if(!filledQuantity&&['CANCELED','REJECTED','EXPIRED'].includes(state))closedWithoutFill++;
+        if(state==='CANCELED'&&!filledQuantity)canceledUnfilled++;
+        if(state==='EXPIRED'&&!filledQuantity)expiredUnfilled++;
+        if(state!=='SETTLED'||!filledQuantity||!Number.isSafeInteger(actual?.payoutCents)||actual.payoutCents<0
+          ||actual.payoutCents>100*filledQuantity||!Number.isSafeInteger(actual.netCents)
+          ||!Number.isSafeInteger(actual.feeCents)||actual.feeCents<0){
+          unresolvedContracts+=filledQuantity;
+          continue;
+        }
+        if(actual.payoutCents>0)wins++;else losses++;
+        net+=actual.netCents;
+        fees+=actual.feeCents;
+      }
+      const settled=wins+losses;
+      return {secondsLeft:(index+1)*30,entries:latest.length,unconfirmed,states,wins,losses,canceledUnfilled,expiredUnfilled,closedWithoutFill,unresolvedContracts,
+        netCents:settled?net:null,feeCents:settled?fees:null};
+    });
+    return {unassigned,unassignedUnconfirmed,rows};
+  }
+
+  const api={create,restoreObservations,separateObservations,mergePredictActivity,predictActivitySummary,predictActivityReport,submissionIntervalReport,
     emptyIntervals:()=>intervalReport([],false)};
   if(typeof module!=='undefined')module.exports=api;root.OwnExecution=api;
 })(globalThis);

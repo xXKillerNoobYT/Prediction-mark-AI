@@ -21,12 +21,28 @@
   const visible=node=>node?.getClientRects().length>0&&node.checkVisibility?.({checkOpacity:true,checkVisibilityCSS:true})!==false;
   const orderScope='article, li, [role="row"]';
   const orderId=value=>typeof value==='string'&&/^[A-Za-z0-9_:-]{1,120}$/.test(value);
+  const preciseDate=/^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/;
   function whole(value){
     return typeof value==='string'&&/^\d{1,7}$/.test(value)?Number(value):null;
   }
   function cents(value){
     const match=/^(?:(\d{1,9})(?:\.0+)?¢|\$(\d{1,7})(?:\.(\d{1,2}))?)$/.exec(value??'');
     return !match?null:match[1]!==undefined?Number(match[1]):Number(match[2])*100+Number((match[3]??'').padEnd(2,'0'));
+  }
+  function readSubmissionTime(cell,scope,fields){
+    if(!cell)return null;
+    const nodes=Array.from(cell.querySelectorAll('time[datetime]'));
+    const [clock,...otherClocks]=nodes.filter(visible);
+    if(nodes.length&&(!clock||otherClocks.length||clock.closest('dl')!==fields||clock.closest(orderScope)!==scope))return null;
+    const value=clock?clock.getAttribute('datetime'):readText(cell);
+    const exact=preciseDate.exec(value??'');
+    if(exact){
+      const wall=new Date(exact[1]+'Z');
+      // Reject calendar rollover even when Date.parse accepts the input.
+      return Number.isFinite(wall.getTime())&&wall.toISOString().slice(0,19)===exact[1]?Date.parse(value):null;
+    }
+    const stamp=fillStamp.exec(value??'');
+    return stamp?.[4]&&stamp[6]?historicalTime(stamp):null;
   }
   function readRow(scope,fields,brokerOrderId,observedAt){
     const field=(...names)=>{
@@ -50,11 +66,13 @@
         ||['FILLED','SETTLED'].includes(status)&&filledQuantity===quantity)))return null;
     const feeField=field('Fees paid','Total fees','Commission and fees'),feeCents=cents(readText(feeField)),stamp=field('Updated at');
     const datetime=stamp?.querySelector('time[datetime]')?.getAttribute('datetime')??readText(stamp);
-    const sourceUpdatedAt=/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?(?:Z|[+-]\d\d:\d\d)$/.test(datetime??'')?Date.parse(datetime):NaN;
+    const sourceUpdatedAt=preciseDate.test(datetime??'')?Date.parse(datetime):NaN;
     if(!['YES','NO'].includes(side)||!status||!quantity||!limitCents||limitCents>=100||filledQuantity===null||remainingQuantity===null
       ||feeField!==undefined&&feeCents===null||!Number.isSafeInteger(sourceUpdatedAt)||sourceUpdatedAt>observedAt)return null;
     const row={brokerOrderId,sourceUrl,side,status,quantity,limitCents,filledQuantity,remainingQuantity,
       feeCents,feeUnit:feeCents===null?null:'cents',sourceUpdatedAt};
+    const submittedAt=readSubmissionTime(field('Submitted at','Submitted'),scope,fields);
+    if(Number.isSafeInteger(submittedAt)&&submittedAt<=sourceUpdatedAt)row.submittedAt=submittedAt;
     if(status==='SETTLED'&&feeCents!==null){
       const priceCents=cents(get('Avg filled price')),debitCents=cents(get('Total cost')),netPayoutCents=cents(get('Net payout'));
       if(priceCents>0&&priceCents<=limitCents&&debitCents===filledQuantity*priceCents+feeCents

@@ -912,7 +912,12 @@
       }
       return null;
     }
-    function click(node,check){if(!node?.isConnected||!enabledControl(node)||!check())return false;writing=true;try{node.click();}finally{writing=false;}return true;}
+    function click(node,check,dispatch){
+      if(!node?.isConnected||!enabledControl(node)||!check())return false;
+      writing=true;
+      try{dispatch?.(now());node.click();}finally{writing=false;}
+      return true;
+    }
     async function choose(scope,name,option,check){
       if(selected(scope,name)===option)return true;
       const control=selectorControl(scope,name);
@@ -1615,10 +1620,10 @@
         ?{form,parent,left:scope.previousElementSibling,right:scope.nextElementSibling,count:parent.childElementCount}:null;
       if(quantityError(scope))return noClick('ticket_quantity_unverified');
       const watch=summary&&button?watchCompletion(slot,scope,button,review,permit,startedAt,existingIds):null;
-      let held=false;
+      let held=false,submittedAt;
       try{
         if(!button||!click(button,()=>check()&&readyForFinalClick(review,tabId,button)
-          &&(!split||splitButton(button,form))))return noClick('submission_not_started');
+          &&(!split||splitButton(button,form)),at=>{submittedAt=at;}))return noClick('submission_not_started');
         if(split)split.dispatched=true;
         let receiptDiagnostic,reference=null,conflict=false;
         const outcome=await waitFor(attempt=>{
@@ -1661,10 +1666,10 @@
         if(watch&&!conflict&&!outcome?.completion&&(!outcome||['PENDING','PARTIALLY_FILLED'].includes(outcome.receipt?.status))
           &&receiptDiagnostic!=='review_quantity_error'&&watch.defer(reference)){
           held=true;
-          return {clicked:true,...outcome,observationPending:true,observedAt:now(),receivedAt:now()};
+          return {clicked:true,submittedAt,...outcome,observationPending:true,observedAt:now(),receivedAt:now()};
         }
         held=watch?.hold(outcome,check)===true;
-        return {clicked:true,...(outcome??(receiptDiagnostic?{receiptDiagnostic}:{})),...(held?{donePending:true}:{}),observedAt:now(),receivedAt:now()};
+        return {clicked:true,submittedAt,...(outcome??(receiptDiagnostic?{receiptDiagnostic}:{})),...(held?{donePending:true}:{}),observedAt:now(),receivedAt:now()};
       }finally{
         if(split?.dispatched)split.revoked=true;
         if(!held)watch?.close();

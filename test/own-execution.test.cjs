@@ -1011,6 +1011,160 @@ test('Predict history cannot invent a first receipt for an unattributed attempt'
   assert.equal((await f.store.readBook()).budget.reservedCents,42);
 });
 
+for(const [mode,side,terminal] of [['manual','YES','SETTLED'],['auto','NO','EXPIRED'],['manual','NO','CANCELED']]){
+  test(`SUBMISSION HISTORY uses actual dispatch across cutoff and late ${terminal} / ${mode}`,async()=>{
+    const start=Date.parse('2026-11-28T06:15:00Z'),end=start+900000,submittedAt=end-241000;
+    const f=fixture({at:submittedAt-1});
+    let costs;
+    f.storage.costs=()=>clone(costs);
+    f.storage.writeCosts=async value=>clone(costs=value);
+    await f.init({mode});
+    const {review,context}=datedTicket(f,'submission',side);
+    const permit=await f.store.reserveForCommit(review,context);
+    assert.ok(f.store.claimPermit(permit));
+    f.advance(1);
+    const proof={at:submittedAt,observedAt:f.now(),receivedAt:f.now()};
+    const options={includeEntrySubmissions:true};
+    let store=f.store;
+    const entries=async()=> (await store.readBook(null,null,options)).entrySubmissions;
+    await store.recordNativeOutcome(permit.attemptId,{kind:'unobserved',permit,submission:proof});
+    assert.deepEqual((await entries()).map(r=>[r.submittedAt,r.confirmed,r.state]),[[submittedAt,false,'UNKNOWN']]);
+    await store.recordNativeOutcome(permit.attemptId,{...f.packet(permit,'PENDING',0,1),submission:proof});
+    const accepted=f.data().ledger.attempts[0];
+    const row={brokerOrderId:accepted.brokerOrderId,sourceUrl:accepted.sourceUrl,side,quantity:1,limitCents:40,
+      status:'PENDING',filledQuantity:0,remainingQuantity:1,feeCents:2,feeUnit:'cents',sourceUpdatedAt:f.now()};
+    const read=rows=>store.reconcilePredictHistory({rows,binding:{documentId:'history-doc',collectorCommandId:0,generation:0},
+      requestId:'history-request',requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true});
+    const check=async(state,actual=null)=>assert.deepEqual(await entries(),[{submittedAt,marketWindow:context.marketWindow,
+      state,confirmed:true,side,quantity:1,filledQuantity:['FILLED','SETTLED'].includes(state)?1:0,limitCents:40,actual}]);
+    await check('PENDING');
+    assert.equal((await store.readBook()).entrySubmissions,undefined);
+    if(terminal==='SETTLED'){
+      const filledAt=end-230000;
+      f.advance(filledAt-f.now());
+      assert.equal(Math.ceil((end-submittedAt)/30000),9);
+      assert.equal(Math.ceil((end-filledAt)/30000),8);
+      assert.equal(await read([{...row,status:'FILLED',filledQuantity:1,remainingQuantity:0,sourceUpdatedAt:filledAt}]),1);
+      await check('FILLED');
+    }
+    for(const at of [end-1,end,end+1]){
+      f.advance(at-f.now());
+      assert.equal(await read([row]),0);
+      await check(terminal==='SETTLED'?'FILLED':'PENDING');
+    }
+    const {journal,observations,submissions}=OwnExecution.separateObservations(f.data());
+    f.setData(OwnExecution.restoreObservations(journal,{schema:'app-owned-enrollment/v1',ledgerId:'ledger1',profileScope:'profile1',observations,submissions}));
+    store=OwnExecution.create(f.options);
+    const successor=terminal==='SETTLED'?8:1;
+    f.advance(start+successor*900000+3000-f.now());
+    const late={...row,status:terminal,remainingQuantity:0,sourceUpdatedAt:f.now()};
+    if(terminal==='SETTLED')Object.assign(late,{filledQuantity:1,feeCents:3,priceCents:37,debitCents:40,netPayoutCents:100});
+    assert.equal(await read([late]),1);
+    const actual=terminal==='SETTLED'?{priceCents:37,feeCents:3,netCents:60,payoutCents:100}:null;
+    await check(terminal,actual);
+    assert.equal(await read([late]),0);
+    await check(terminal,actual);
+  });
+}
+
+test('SUBMISSION HISTORY keeps provable no-send out and uses an exact matched History timestamp only',async()=>{
+  const f=fixture();await f.init();
+  const {review,context}=datedTicket(f,'not-sent'),noSend=await f.store.reserveForCommit(review,context);
+  assert.ok(f.store.claimPermit(noSend));
+  await f.store.recordNativeOutcome(noSend.attemptId,{kind:'no-click',permit:noSend,proof:{kind:'affirmed-no-click',clicked:false,
+    dispatched:true,accountScope:'profile1',contractFingerprint:context.binding.contractFingerprint,reviewFingerprint:review.fingerprint,
+    observedAt:f.now(),receivedAt:f.now()}});
+  const entries=async()=> (await f.store.readBook(null,null,{includeEntrySubmissions:true})).entrySubmissions;
+  assert.deepEqual(await entries(),[]);
+  const next=datedTicket(f,'matched'),permit=await f.store.reserveForCommit(next.review,next.context);
+  assert.ok(f.store.claimPermit(permit));f.advance(1);
+  const submittedAt=f.now();
+  await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'PENDING',0,1));
+  const a=f.data().ledger.attempts[1];
+  const row={brokerOrderId:a.brokerOrderId,sourceUrl:a.sourceUrl,side:a.side,quantity:1,limitCents:40,
+    status:'PENDING',filledQuantity:0,remainingQuantity:1,feeCents:2,feeUnit:'cents',sourceUpdatedAt:f.now(),submittedAt};
+  const read=rows=>f.store.reconcilePredictHistory({rows,binding:{documentId:'history-doc',collectorCommandId:0,generation:0},
+    requestId:'history-request',requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true});
+  assert.equal((await entries())[0].submittedAt,null);
+  for(const invalid of [[{...row,side:'NO'}],[{...row,submittedAt:submittedAt+1}],[row,row]]){
+    assert.equal(await read(invalid),0);
+    assert.equal((await entries())[0].submittedAt,null);
+  }
+  assert.equal(await read([row]),0);
+  assert.equal((await entries())[0].submittedAt,submittedAt);
+  assert.equal(await read([row]),0);
+  assert.equal((await entries()).length,1);
+  assert.equal(await read([{...row,submittedAt:submittedAt-1}]),0);
+  assert.equal((await entries())[0].submittedAt,null);
+  assert.equal(await read([row]),0);
+  assert.equal((await entries())[0].submittedAt,null);
+});
+
+for(const [mode,side,quantity,actualFee] of [['manual','YES',1,1],['manual','NO',8,7],['auto','NO',1,4],['auto','YES',8,1]]){
+  test(`FEE HISTORY retains realized net after a verified late fee increase / ${mode} ${side} ${quantity}`,async()=>{
+    const f=fixture();
+    let costs,costWrites=0,interruptCostWrite=false;
+    f.storage.costs=()=>clone(costs);
+    f.storage.writeCosts=async next=>{
+      if(interruptCostWrite)return null;
+      costWrites++;costs=clone(next);return clone(costs);
+    };
+    await f.init({cap:500,contracts:quantity,mode});
+    const {review,context}=datedTicket(f,'late-fee',side);
+    review.quantity=quantity;
+    const permit=await f.store.reserveForCommit(review,context);
+    assert.ok(f.store.claimPermit(permit));
+    f.advance(1);
+    await f.store.recordNativeOutcome(permit.attemptId,f.packet(permit,'FILLED',quantity,0,1,{fee:actualFee}));
+    const original=f.data().ledger.attempts[0];
+    assert.equal(original.feesCents,2);
+    assert.equal(original.confirmedFeeCents,actualFee);
+    f.advance(Date.parse(context.marketWindow.end)-f.now()+1000);
+    const gross=37*quantity,payout=side==='YES'?100*quantity:0;
+    const settled={brokerOrderId:original.brokerOrderId,sourceUrl:original.sourceUrl,side,quantity,limitCents:40,
+      status:'SETTLED',filledQuantity:quantity,remainingQuantity:0,feeCents:actualFee,feeUnit:'cents',
+      sourceUpdatedAt:f.now(),priceCents:37,debitCents:gross+actualFee,netPayoutCents:payout};
+    let store=OwnExecution.create(f.options);
+    const read=rows=>store.reconcilePredictHistory({rows,binding:{documentId:'history-doc',collectorCommandId:0,generation:0},
+      requestId:'history-request',requestStartedAt:f.now()-1,observedAt:f.now(),receivedAt:f.now(),isCurrent:()=>true});
+    const assertNet=async fee=>{
+      const {appHistory,realizedCycles}=await store.readBook();
+      assert.deepEqual(realizedCycles,[{start:context.marketWindow.start,netCents:payout-gross-fee}]);
+      assert.deepEqual([appHistory.wins,appHistory.losses,appHistory.settled,appHistory.pending],side==='YES'?[1,0,1,0]:[0,1,1,0]);
+    };
+    assert.equal(await read([settled]),1);
+    await assertNet(actualFee);
+    assert.equal(costWrites,1);
+
+    f.advance(2000);
+    const late={...settled,sourceUpdatedAt:f.now(),feeCents:actualFee+3,debitCents:gross+actualFee+3};
+    interruptCostWrite=quantity===8;
+    if(interruptCostWrite){
+      assert.equal(await read([late]),null);
+      assert.equal(f.data().ledger.attempts[0].confirmedFeeCents,late.feeCents);
+      assert.deepEqual((await store.readBook()).realizedCycles,[]);
+      interruptCostWrite=false;
+      store=OwnExecution.create(f.options);
+      assert.equal(await read([late]),0);
+    }else assert.equal(await read([late]),1);
+    store=OwnExecution.create(f.options);
+    await assertNet(late.feeCents);
+    assert.equal(costWrites,2);
+    assert.equal(await read([settled]),0);
+    assert.equal(await read([late]),0);
+    assert.equal(costWrites,2);
+
+    const conflicting=mode==='manual'
+      ?{...late,priceCents:36,debitCents:36*quantity+late.feeCents}
+      :{...late,netPayoutCents:payout===0?100:0};
+    assert.equal(await read([conflicting]),0);
+    const {appHistory,realizedCycles}=await store.readBook();
+    assert.equal(appHistory.pending,1);
+    assert.equal(appHistory.settled,0);
+    assert.deepEqual(realizedCycles,[]);
+  });
+}
+
 test('working budget save rechecks Stop at the write and preserves edit access after a refusal',async()=>{
   const f=fixture();await f.init();
   const previous=f.data();

@@ -97,21 +97,20 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     const context=await request('/context');
     assert.deepEqual(context.btcCycleStats,{side:'YES',...point});
     assert.equal(context.current.liveUsable,true,'the forecast context uses an active paired Observer connection');
-    const stats=forecastRequest(context).state.btcCycleStats;
+    const baseline=forecastRequest(context).state;
+    const stats=baseline.btcCycleStats;
     assert.equal(stats.crossCount,672);
     assert.equal(stats.winCount,672);
     assert.doesNotMatch(JSON.stringify(Object.keys(stats)),/real|mock|seed|verified|simulated/i);
     assert.equal(stats.side,'YES');
     const interval={index:15,payoutProbability:.5};
     const together=forecastRequest(context,null,{checkedAt:now,interval}).state;
-    assert.deepEqual(together.btcCycleStats,stats);
-    assert.deepEqual(together.entryIntervalEstimate,interval);
-    assert.equal(together.matchedPayouts.latest100.sample,null);
+    assert.deepEqual(together,baseline);
     const real={wins:2,losses:1,coverage:'partial'};
     const next=forecastRequest(context,null,{checkedAt:now,interval:{...interval,payoutProbability:17/33},
       latest100:real,last14Days:real}).state;
     assert.deepEqual(next.btcCycleStats,stats);
-    assert.deepEqual(next.entryIntervalEstimate,{index:15,payoutProbability:17/33});
+    assert.equal(next.entryIntervalEstimate,undefined);
     assert.equal(next.matchedPayouts.last14Days.sample,3);
     for(const field of ['crossPercent','winPercent','secondsLeft'])assert.equal(stats[field],point[field]);
     return context.btcCycleStats;
