@@ -57,6 +57,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   let key = '';
   let keyEpoch=0;
   let running = false;
+  let stopObserved = false;
   let analysisIntent=null;
   let manualRatingsPause=null;
   let forecastRefreshPending=false;
@@ -849,11 +850,13 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     cancel();waitUntil=null;
     if (body.action === 'disconnect') {key='';keyEpoch++;keyCosts.invalidate();}
     running = body.action === 'start' && !!key;
+    if(running)stopObserved=false;
+    else if(body.action==='stop'||body.action==='disconnect')stopObserved=true;
     state = !key ? 'not_connected' : running ? 'running' : 'configured_stopped';
     if(body.action==='stop')void captureCostBoundary('end');
     return status();
   }
-  function stop() { manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
+  function stop() { manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; stopObserved=true; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
   function updateSettings(body) {
     // The countdown and cadence have independent controls. Update one field
     // against the latest snapshot without replaying the other form's drafts.
@@ -905,7 +908,16 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
       ...(expired ? ['expired'] : []),...(current && !current.current?.usable ? ['incomplete'] : []),
       ...(lastForecast?.forecast.researchOnly ? ['image_research'] : []),...(ratingsOnly()?['ratings_only']:[]),...(eligibleRecommendation?.reasonCodes || []),
     ];
+    let workflowStep = state;
+    if(state==='running'&&sessionStatus.phase==='waiting')workflowStep='waiting_for_current_data';
+    else if(state==='configured_stopped'||state==='not_connected'){
+      if(sessionStatus.phase==='completed')workflowStep='countdown_completed';
+      else if(stopObserved)workflowStep='stopped';
+      else workflowStep=sessionStatus.phase==='idle'&&!persistenceBlocked?'before_start':'inactive';
+    }
     return {configured:!!key, running, purpose:ratingsOnly()?'ratings_only':null,
+      workflowStep,
+      workflowNote:'Observer collects independently. With neither Manual nor Auto active, Jev is expected to be idle. Start Manual starts Jev after its checks pass. Check safety and current inputs for Start readiness. Check Buy eligibility separately from ratings.',
       ...(analysisIntent?.manualRatingsReconnect?{manualRatingsReconnectPending:true}:{}),
       ...(analysisIntent?.manualRatingsReconnectFromGeneration?{manualRatingsReconnectFromGeneration:analysisIntent.manualRatingsReconnectFromGeneration}:{}),
       ...(ratingsStopReason&&state==='safety_paused'?{ratingsStopReason}:{}),

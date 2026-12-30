@@ -1155,6 +1155,8 @@ if (globalThis.chrome?.storage) {
   }
 
   let cycleTableKey=null;
+  const cycleDateTime=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',year:'numeric',
+    hour:'numeric',minute:'2-digit',timeZoneName:'short'});
   function renderCycleChart(){
     const plot=byId('cyclePlot');
     if(!plot)return;
@@ -1177,6 +1179,14 @@ if (globalThis.chrome?.storage) {
     const readAt=new Date(companionCheckedAt).toLocaleTimeString();
     const label=live?side+' side':(side||'YES')+' preview';
     setText('cycleStatus',label+' · '+checkpoint+' · Read '+readAt);
+    const updated=byId('cycleUpdatedAt');
+    const cutoff=Date.parse(stats.lastResultCycleEndAt);
+    const hasResult=Number.isFinite(cutoff);
+    setText('cycleUpdatedLabel',hasResult?'Last updated · Cycle closed ':'No completed cycle results yet.');
+    setText('cycleUpdatedAt',hasResult?cycleDateTime.format(cutoff):'');
+    updated.hidden=!hasResult;
+    if(hasResult)updated.dateTime=stats.lastResultCycleEndAt;
+    else updated.removeAttribute('datetime');
     setText('cycleCoverage',stats.recordedCycles+' results per checkpoint');
     const x=i=>36+10*i;
     byId('cycleMarker').setAttribute('d',live?'M'+x(index)+' 5V115':'');

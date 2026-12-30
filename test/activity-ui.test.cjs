@@ -8,7 +8,8 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
   test(surface+' shows the Observer chart and both account views only under Activity',async()=>{
     const browser=await chromium.launch({headless:true});
     try{
-      const page=await browser.newPage({viewport:{width,height:760}});
+      const page=await browser.newPage({viewport:{width,height:760},locale:'en-US',timezoneId:'America/Denver'});
+      await page.clock.setFixedTime(new Date('2026-12-30T04:16:00.000Z'));
       const errors=[],requests=[];
       page.setDefaultTimeout(5000);
       page.on('pageerror',e=>errors.push(e.message));
@@ -59,10 +60,13 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       await page.goto(pathToFileURL(path.resolve(__dirname,'../extension/'+surface+'.html')).href);
       const chart=page.locator('#activity .cycle-chart');
       const text=id=>page.locator('#'+id).textContent();
+      const updated=chart.locator('#cycleUpdated');
       assert.equal(await chart.isVisible(),false);
       await page.locator('#activityTab').click();
       assert.deepEqual(errors,[]);
       assert.equal(await chart.isVisible(),true);
+      assert.equal(await updated.count(),1,'Activity has a dedicated cycle update date');
+      assert.equal(await updated.textContent(),'No completed cycle results yet.');
       assert.equal(await text('eventIndex'),'$61,002.75');
       assert.equal(await text('spotIndex'),'$61,001.00');
       assert.equal(await text('feedGap'),'Event chart is $1.75 above spot.');
@@ -96,6 +100,13 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.deepEqual(await page.locator('#cycleRows tr[aria-current] td').allTextContents(),['7:30','50% (672)','75% (672)']);
       assert.equal(await page.locator('#crossDot').getAttribute('cx'),'176');
       assert.equal(await chart.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+      await page.evaluate(()=>{stats.lastResultCycleEndAt='2026-12-30T04:15:00.000Z';});
+      await page.locator('#refreshSettings').click();
+      await page.waitForFunction(()=>document.getElementById('cycleUpdated')?.textContent.includes('9:15 PM'));
+      assert.equal(await updated.textContent(),'Last updated · Cycle closed Dec 29, 2026, 9:15 PM MST');
+      assert.equal(await updated.locator('time').getAttribute('datetime'),'2026-12-30T04:15:00.000Z');
+      assert.match(await text('cycleStatus'),/Read 9:16:00 PM$/);
+      assert.equal(await text('winPercent'),'75%');
       const interval=page.locator('#entryPeriod');
       assert.equal(await interval.locator('option').count(),30);
       assert.match(await interval.locator('option').last().textContent(),/14:30 – 15:00/);
@@ -122,7 +133,15 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.equal(await page.locator('#entryIntervals').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       if(process.env.PMAI_ACTIVITY_SCREENSHOTS){
         await page.locator('#activity').screenshot({path:path.join(process.env.PMAI_ACTIVITY_SCREENSHOTS,surface+'.png')});
+        await chart.screenshot({path:path.join(process.env.PMAI_ACTIVITY_SCREENSHOTS,surface+'-cycle-chart.png')});
       }
+      await page.clock.setFixedTime(new Date('2026-12-30T04:31:00.000Z'));
+      await page.evaluate(()=>{stats.lastResultCycleEndAt='2026-12-30T04:30:00.000Z';});
+      await page.locator('#refreshSettings').click();
+      await page.waitForFunction(()=>document.getElementById('cycleUpdated')?.textContent.includes('9:30 PM'));
+      assert.equal(await updated.textContent(),'Last updated · Cycle closed Dec 29, 2026, 9:30 PM MST');
+      assert.match(await text('cycleStatus'),/Read 9:31:00 PM$/);
+      assert.equal(await text('winPercent'),'75%');
       await page.evaluate(()=>{intervals.rows[3]={...intervals.rows[2],index:3};});
       await page.locator('#readPredictActivity').click();
       assert.equal(await text('entryWeights'),'29 verified · 30 simulated');
@@ -142,6 +161,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       await page.evaluate(()=>{stats.side=null;stats.checkpointSeconds=null;});
       await page.locator('#refreshSettings').click();
       assert.match(await text('cycleStatus'),/^YES preview · 7:30 left · No active checkpoint/);
+      assert.equal(await updated.textContent(),'Last updated · Cycle closed Dec 29, 2026, 9:30 PM MST');
       assert.equal(await text('winPercent'),'46%');
       assert.equal(await text('crossPercent'),'54%');
       assert.equal(await page.locator('#cycleMarker').getAttribute('d'),'');

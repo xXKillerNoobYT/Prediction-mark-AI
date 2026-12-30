@@ -2,11 +2,11 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const {createProviderSession}=require('../companion/provider-session.cjs');
 const {fixture,response}=require('./provider-session.test.cjs');
 function storage(seed=null){let value=seed;return {supported:true,load:()=>value,save:v=>{value=structuredClone(v);},value:()=>value};}
-function setup(db=storage()) {
+function setup(db=storage(),options={}) {
  const f=fixture(),usage=[],records=[];let callback=null,calls=0,resolve;
  const s=createProviderSession({stateStore:db,getContext:f.getContext,now:f.now,appendForecast:record=>records.push(record),onUsage:(kind,event)=>usage.push({kind,...event}),
    schedule:fn=>{callback=fn;return {unref(){}};},cancelSchedule:()=>{callback=null;},
-   fetchImpl:()=>{calls++;return new Promise(done=>{resolve=done;});}});
+   fetchImpl:()=>{calls++;return new Promise(done=>{resolve=done;});},...options});
  return {s,f,db,usage,records,fire:()=>callback?.(),calls:()=>calls,resolve:()=>resolve(new Response(JSON.stringify(response())))};
 }
 function start(s){s.configure({key:'synthetic-key-only',commandId:1});s.control({action:'start',commandId:2});}
@@ -20,21 +20,81 @@ function nextCycle(f){
  f.spot('$63,800.00');f.quoteTime();
 }
 
+test('Jev status describes the step before Start without asserting ratings or Buy readiness',async()=>{
+ const a=setup();
+ a.s.configure({key:'synthetic-key-only',commandId:1});
+ const before=a.s.status();
+ assert.equal(before.workflowStep,'before_start');
+ assert.match(before.workflowNote,/Observer collects independently/);
+ assert.match(before.workflowNote,/Jev is expected to be idle/);
+ assert.match(before.workflowNote,/Start Manual starts Jev/);
+ assert.match(before.workflowNote,/Buy eligibility/);
+ assert.equal(before.state,'configured_stopped');
+ assert.equal(before.running,false);
+ assert.equal(before.lastForecast,null);
+ assert.equal(before.recommendation,null);
+ assert.equal((await a.s.tick()).status,'not_started');
+ assert.equal(a.calls(),0);
+ a.s.control({action:'stop',commandId:2});
+ assert.equal(a.s.status().workflowStep,'stopped');
+ a.s.control({action:'start',commandId:3,newSession:true});
+ assert.equal(a.s.status().workflowStep,'running');
+ a.s.stop();
+ assert.equal(a.s.status().workflowStep,'stopped');
+});
+
+test('Jev status retains independent safety failures and unknown inputs across Start',()=>{
+ const safety={state:'paused',ready:false,resumeAvailable:false,ratingsOnlyReady:true,
+   reasons:['transport_disconnected','capture_unpaired','quotes_stale']};
+ let a=setup(storage(),{getSafety:()=>safety});
+ a.s.configure({key:'synthetic-key-only',commandId:1});
+ const blocked=a.s.status();
+ assert.equal(blocked.workflowStep,'before_start');
+ assert.deepEqual(blocked.safety,safety);
+ assert.equal(blocked.recommendation,null);
+ const refused=a.s.control({action:'start',commandId:2});
+ assert.equal(refused.workflowStep,'safety_paused');
+ assert.deepEqual(refused.safety,safety);
+ assert.equal(refused.running,false);
+
+ a=setup(storage(),{getContext:()=>{throw Error('synthetic unavailable context');}});
+ start(a.s);
+ const waiting=a.s.status();
+ assert.equal(waiting.workflowStep,'waiting_for_current_data');
+ assert.equal(waiting.contextStatus.status,'unavailable');
+ assert.equal(waiting.recommendation,null);
+ assert.equal(a.calls(),0);
+ a.s.stop();
+});
+
 test('completed trade waits without paid calls, discards in-flight output and resumes in the next current cycle',async()=>{
  const a=setup();start(a.s);const pending=a.s.tick();assert.equal(a.calls(),1);
  const end=a.f.current().window.end;
  assert.equal(a.s.control({action:'wait_next_cycle',roundEnd:end,commandId:3}).state,'waiting_for_next_cycle');
+ assert.equal(a.s.status().workflowStep,'waiting_for_next_cycle');
  assert.equal(a.s.status().running,true);a.resolve();assert.equal((await pending).status,'discarded');
  a.f.advance(10000);assert.equal((await a.s.tick()).status,'waiting_for_next_cycle');assert.equal(a.calls(),1);
  nextCycle(a.f);const next=a.s.tick();assert.equal(a.calls(),2);a.resolve();
- assert.equal((await next).status,'forecast_recorded');assert.equal(a.s.status().state,'running');a.s.stop();
+ assert.equal((await next).status,'forecast_recorded');assert.equal(a.s.status().workflowStep,'running');a.s.stop();
 });
 
 test('countdown expiry takes priority over a next-cycle wait',async()=>{
- const a=setup();a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:1});start(a.s);
+ let safety=null;
+ const a=setup(storage(),{getSafety:()=>safety});
+ a.s.updateSettings({intervalSeconds:15,screenshotEnabled:false,missingScanThreshold:2,roundLimit:1});start(a.s);
  a.s.control({action:'wait_next_cycle',roundEnd:a.f.current().window.end,commandId:3});
  nextCycle(a.f);a.fire();assert.equal(a.s.status().running,false);
- assert.equal(a.s.status().analysisSession.phase,'completed');assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),0);
+ assert.equal(a.s.status().analysisSession.phase,'completed');assert.equal(a.s.status().workflowStep,'countdown_completed');
+ assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),0);
+ // A new refusal is current evidence even while the previous countdown is still recorded.
+ safety={state:'paused',ready:false,resumeAvailable:false,reasons:['transport_disconnected']};
+ const refused=a.s.control({action:'start',newSession:true,commandId:4});
+ assert.equal(refused.analysisSession.phase,'completed');
+ assert.equal(refused.state,'safety_paused');
+ assert.equal(refused.workflowStep,'safety_paused');
+ assert.deepEqual(refused.safety.reasons,['transport_disconnected']);
+ assert.equal(refused.running,false);
+ assert.equal(a.calls(),0);
 });
 
 test('ordinary resume retains countdown but explicit new session starts a fresh cycle count',()=>{
@@ -49,6 +109,7 @@ test('ordinary resume retains countdown but explicit new session starts a fresh 
 test('Stop or restart during a cycle wait cannot restore active Jev',async()=>{
  const a=setup();start(a.s);a.s.control({action:'wait_next_cycle',roundEnd:a.f.current().window.end,commandId:3});
  const restored=setup(a.db);assert.equal(restored.s.status().running,false);
+ assert.equal(restored.s.status().workflowStep,'inactive');
  a.s.control({action:'stop',commandId:4});nextCycle(a.f);
  assert.equal((await a.s.tick()).status,'not_started');assert.equal(a.calls(),0);assert.equal(a.s.status().running,false);
 });

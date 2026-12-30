@@ -83,6 +83,10 @@ test('snapshot status path keeps safety current without building an unused provi
   const fault=await get('/snapshot');assert.equal(fault.providerState,'configured_stopped');assert.equal(fault.providerRunning,false);
   assert.equal(fault.safety.state,'paused');assert.equal(fault.safety.ready,false);assert.equal(packets,0);
   const full=await get('/provider/status');assert.equal(full.state,'configured_stopped');assert.equal(full.running,false);
+  assert.equal(full.workflowStep,'before_start');
+  assert.match(full.workflowNote,/Start Manual starts Jev/);
+  assert.equal(full.safety.ready,false);
+  assert.deepEqual(full.safety.reasons,fault.safety.reasons);
   assert.ok(packets>0,'the measured history path is exercised by the full provider endpoint');assert.equal(modelCalls,0);
 });
 
