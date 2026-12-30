@@ -2203,6 +2203,7 @@ let lastHubProbe=null;
 async function findHubSuccessor(state,request,valid){
   const inCapture=!!request.captureOwner;
   if(!stalledHub(state,inCapture)||typeof chrome.tabs.query!=='function'||!valid())return null;
+  const admittedCandidateCount=state.collectorDiagnostics.discoveryCandidateCount;
   const {eventTabId,spotTabId,collectorCommandId}=state,now=Date.now();
   const navigation=tabNavigationVersions.get(eventTabId),binding=collectorBindingVersion;
   const unchanged=()=>valid()&&binding===collectorBindingVersion&&navigation===tabNavigationVersions.get(eventTabId)
@@ -2224,7 +2225,8 @@ async function findHubSuccessor(state,request,valid){
   const [{tab,result,navigationVersion}]=matches;
   const [origin,target]=await Promise.all([collectorTab(eventTabId),collectorTab(tab.id)]);
   const current=await chrome.storage.local.get(['enabled','collectorCommandId','eventTabId','spotTabId','collectorRecovery','collectorDiagnostics','collectorStatus']);
-  if(!unchanged()||!stalledHub(current,inCapture)||current.collectorCommandId!==collectorCommandId
+  if(!unchanged()||!stalledHub(current,inCapture)||current.collectorDiagnostics.discoveryCandidateCount!==admittedCandidateCount
+    ||current.collectorCommandId!==collectorCommandId
     ||current.eventTabId!==eventTabId||current.spotTabId!==spotTabId||!ready(origin)||origin.url!==hub.url
     ||!ready(target)||target.url!==tab.url||replacedTabs.has(tab.id)||navigationVersion!==(tabNavigationVersions.get(tab.id)||0)
     ||!verifiedRole(result,'event',tab,request))return null;

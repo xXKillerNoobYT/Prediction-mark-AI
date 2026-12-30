@@ -213,20 +213,27 @@ test('a Stop, new command, route change or same-URL navigation during identifica
   }
 });
 
-test('hub discovery resuming during the existing-tab probe prevents reassignment',async()=>{
-  const f=worker(),send=f.chrome.tabs.sendMessage;
-  f.state.collectorStatus='recovery_failed';
-  f.state.collectorRecovery.reloads=3;
-  Object.assign(f.state.collectorDiagnostics,{discoveryCandidateCount:1,recoveryAttemptCount:3});
-  f.chrome.tabs.sendMessage=async(id,message)=>{
-    const result=await send(id,message);
-    if(message.type==='identifyObserverRole')f.state.collectorStatus='catching_up';
-    return result;
-  };
+test('hub discovery resuming during the existing-tab probe prevents reassignment',async t=>{
+  for(const [name,candidateCount] of [['link remains visible',1],['hub becomes empty',0]]){
+    await t.test(name,async()=>{
+      const f=worker(),send=f.chrome.tabs.sendMessage;
+      f.state.collectorStatus='recovery_failed';
+      f.state.collectorRecovery.reloads=3;
+      Object.assign(f.state.collectorDiagnostics,{discoveryCandidateCount:1,recoveryAttemptCount:3});
+      f.chrome.tabs.sendMessage=async(id,message)=>{
+        const result=await send(id,message);
+        if(message.type==='identifyObserverRole'){
+          f.state.collectorStatus='catching_up';
+          f.state.collectorDiagnostics.discoveryCandidateCount=candidateCount;
+        }
+        return result;
+      };
 
-  assert.equal((await f.tick()).status,'incomplete');
-  assert.deepEqual(f.requests[0],[3,'identifyObserverRole']);
-  assert.equal(f.state.eventTabId,1);
-  assert.deepEqual(f.records.map(record=>record.type),['spot']);
-  assert.deepEqual(f.reloads,[]);
+      assert.equal((await f.tick()).status,'incomplete');
+      assert.deepEqual(f.requests[0],[3,'identifyObserverRole']);
+      assert.equal(f.state.eventTabId,1);
+      assert.deepEqual(f.records.map(record=>record.type),['spot']);
+      assert.deepEqual(f.reloads,[]);
+    });
+  }
 });

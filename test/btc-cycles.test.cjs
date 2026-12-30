@@ -55,6 +55,12 @@ function record(book,n,offset,price,age=0,change=()=>{}) {
   book.observe(event,book.comparison.observe(event,index,now),now);
 }
 
+function useR5ChartSchema(db) {
+  db.exec('ALTER TABLE event_chart RENAME TO chart_fixture;'+
+    'CREATE TABLE event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL);'+
+    'INSERT INTO event_chart SELECT id,history FROM chart_fixture; DROP TABLE chart_fixture');
+}
+
 test('chart reports the latest contributing cutoff even when the rolling results are identical',t=>{
   const directory=mkdtempSync(path.join(os.tmpdir(),'btc-chart-update-'));
   const file=path.join(directory,'cycles.sqlite');
@@ -286,9 +292,7 @@ test('inactivity beyond 14 days, restart and an unscored cycle never expire char
   book.close();
   // R5 stored the rolling slots and completed rows without a saved cutoff.
   const r5=new (require('node:sqlite').DatabaseSync)(file);
-  r5.exec('ALTER TABLE event_chart RENAME TO chart_fixture;'+
-    'CREATE TABLE event_chart (id INTEGER PRIMARY KEY, history TEXT NOT NULL);'+
-    'INSERT INTO event_chart SELECT id,history FROM chart_fixture; DROP TABLE chart_fixture');
+  useR5ChartSchema(r5);
   r5.close();
   book=createBtcCycles(file);
   assert.deepEqual(book.snapshot(1346*Q-1,false).points[0],
@@ -340,11 +344,25 @@ test('sparse chart history outlives raw FIFO rollover and persists across restar
   const sparse=book.snapshot(1501*Q,false);
   assert.equal(sparse.lastResultCycleEndAt,iso(Q),'a retained chart result outlives its raw row');
   assert.equal(sparse.points[0].crossCount,672);
-  const retained=new DatabaseSync(file,{readOnly:true});
+  book.close();
+  const retained=new DatabaseSync(file);
   try {
     assert.equal(retained.prepare('SELECT min(end) AS first FROM event_cycles').get().first,2*Q);
-    assert.equal(JSON.parse(retained.prepare('SELECT history FROM event_chart').get().history).YES[0].cross.at(-1),'0');
+    const readHistory=()=>retained.prepare('SELECT history FROM event_chart').get().history;
+    const history=readHistory();
+    assert.equal(JSON.parse(history).YES[0].cross.at(-1),'0');
+    useR5ChartSchema(retained);
+    for(let open=0;open<2;open++){
+      const legacy=createBtcCycles(file);
+      try {
+        const snapshot=legacy.snapshot(1501*Q,false);
+        assert.equal(snapshot.lastResultCycleEndAt,null,'retained R5 results cannot establish a cutoff without raw evidence');
+        assert.deepEqual(snapshot.points,sparse.points);
+        assert.equal(readHistory(),history);
+      } finally {legacy.close();}
+    }
   } finally {retained.close();}
+  book=createBtcCycles(file);
   record(book,2000,60000,'$101.00');
   record(book,2000,899500,'$101.00');
   book.advance(2001*Q);

@@ -106,6 +106,42 @@ test('ordinary resume retains countdown but explicit new session starts a fresh 
  assert.equal(fresh.analysisSession.deadline,'2026-11-15T01:00:00.000Z');assert.equal(a.calls(),0);a.s.stop();
 });
 
+for(const phase of ['idle','completed'])test(`Jev reports a missing-key Start refusal with countdown phase ${phase}`,async()=>{
+ const prior=setup();
+ if(phase==='completed'){
+  prior.s.updateSettings({roundLimit:1});start(prior.s);
+  nextCycle(prior.f);prior.fire();
+  assert.equal(prior.db.value().analysisSession.phase,'completed');
+ }
+ const safety={state:'healthy',ready:true,resumeAvailable:true,reasons:[]};
+ const a=setup(prior.db,{now:prior.f.now,getContext:prior.f.getContext,getSafety:()=>safety});
+ const before=a.s.status();
+ assert.equal(before.configured,false);
+ assert.equal(before.analysisSession.phase,phase);
+ assert.equal(before.workflowStep,phase==='completed'?'countdown_completed':'before_start');
+ const refused=a.s.control({action:'start',newSession:true,commandId:1});
+ assert.deepEqual(refused.analysisSession,before.analysisSession);
+ assert.deepEqual(refused.safety,safety);
+ assert.equal(refused.state,'not_connected');
+ assert.equal(refused.running,false);
+ assert.equal(refused.workflowStep,'start_refused_not_connected');
+ assert.equal((await a.s.tick()).status,'not_started');
+ assert.equal(a.s.control({action:'stop',commandId:1}).workflowStep,'start_refused_not_connected');
+ assert.equal(a.s.status().workflowStep,'start_refused_not_connected');
+ const stopped=a.s.control({action:'stop',commandId:2});
+ assert.equal(stopped.workflowStep,phase==='completed'?'countdown_completed':'stopped');
+ assert.equal(stopped.running,false);
+ assert.equal(a.s.control({action:'start',newSession:true,commandId:3}).workflowStep,'start_refused_not_connected');
+ a.s.stop();
+ assert.equal(a.s.status().workflowStep,stopped.workflowStep);
+ a.s.configure({key:'synthetic-key-only',commandId:4});
+ const started=a.s.control({action:'start',newSession:true,commandId:5});
+ assert.equal(started.workflowStep,'running');
+ assert.equal(started.running,true);
+ assert.equal(a.calls(),0);
+ a.s.stop();
+});
+
 test('Stop or restart during a cycle wait cannot restore active Jev',async()=>{
  const a=setup();start(a.s);a.s.control({action:'wait_next_cycle',roundEnd:a.f.current().window.end,commandId:3});
  const restored=setup(a.db);assert.equal(restored.s.status().running,false);

@@ -1182,7 +1182,7 @@ if (globalThis.chrome?.storage) {
     const updated=byId('cycleUpdatedAt');
     const cutoff=Date.parse(stats.lastResultCycleEndAt);
     const hasResult=Number.isFinite(cutoff);
-    setText('cycleUpdatedLabel',hasResult?'Last updated · Cycle closed ':'No completed cycle results yet.');
+    setText('cycleUpdatedLabel',hasResult?'Last updated · Cycle closed ':'Last update time unavailable.');
     setText('cycleUpdatedAt',hasResult?cycleDateTime.format(cutoff):'');
     updated.hidden=!hasResult;
     if(hasResult)updated.dateTime=stats.lastResultCycleEndAt;

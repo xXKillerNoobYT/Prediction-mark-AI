@@ -43,7 +43,7 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
           }
           return {};
         }};
-        window.stats={recordedCycles:672,side:'NO',checkpointSeconds:450,
+        window.stats={recordedCycles:672,side:'NO',checkpointSeconds:450,lastResultCycleEndAt:null,
           points:Array.from({length:29},(_,i)=>({secondsLeft:870-i*30,crossPercent:Math.round(100-i*100/28),
             winPercent:Math.round(50+i*50/28),crossCount:672,winCount:672}))};
         const at=new Date().toISOString();
@@ -66,7 +66,9 @@ for(const [surface,width] of [['popup',410],['sidepanel',320]]){
       assert.deepEqual(errors,[]);
       assert.equal(await chart.isVisible(),true);
       assert.equal(await updated.count(),1,'Activity has a dedicated cycle update date');
-      assert.equal(await updated.textContent(),'No completed cycle results yet.');
+      assert.equal(await updated.textContent(),'Last update time unavailable.');
+      assert.equal(await updated.locator('time').isVisible(),false);
+      assert.equal(await updated.locator('time').getAttribute('datetime'),null);
       assert.equal(await text('eventIndex'),'$61,002.75');
       assert.equal(await text('spotIndex'),'$61,001.00');
       assert.equal(await text('feedGap'),'Event chart is $1.75 above spot.');

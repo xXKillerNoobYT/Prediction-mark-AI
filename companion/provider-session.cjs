@@ -58,6 +58,7 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
   let keyEpoch=0;
   let running = false;
   let stopObserved = false;
+  let startRefusedNotConnected = false;
   let analysisIntent=null;
   let manualRatingsPause=null;
   let forecastRefreshPending=false;
@@ -850,13 +851,17 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     cancel();waitUntil=null;
     if (body.action === 'disconnect') {key='';keyEpoch++;keyCosts.invalidate();}
     running = body.action === 'start' && !!key;
+    startRefusedNotConnected = body.action === 'start' && !running;
     if(running)stopObserved=false;
     else if(body.action==='stop'||body.action==='disconnect')stopObserved=true;
     state = !key ? 'not_connected' : running ? 'running' : 'configured_stopped';
     if(body.action==='stop')void captureCostBoundary('end');
     return status();
   }
-  function stop() { manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; stopObserved=true; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end'); }
+  function stop() {
+    startRefusedNotConnected=false;
+    manualRatingsPause=null;if(ratingsOnly())lastForecast=null;cancel();clearFailure();analysisIntent=null;forecastRefreshPending=false; waitUntil=null; running = false; stopObserved=true; state = key ? 'configured_stopped' : 'not_connected';void captureCostBoundary('end');
+  }
   function updateSettings(body) {
     // The countdown and cadence have independent controls. Update one field
     // against the latest snapshot without replaying the other form's drafts.
@@ -911,7 +916,8 @@ function createProviderSession({getContext, getMatchedPayouts, appendForecast, o
     let workflowStep = state;
     if(state==='running'&&sessionStatus.phase==='waiting')workflowStep='waiting_for_current_data';
     else if(state==='configured_stopped'||state==='not_connected'){
-      if(sessionStatus.phase==='completed')workflowStep='countdown_completed';
+      if(state==='not_connected'&&startRefusedNotConnected)workflowStep='start_refused_not_connected';
+      else if(sessionStatus.phase==='completed')workflowStep='countdown_completed';
       else if(stopObserved)workflowStep='stopped';
       else workflowStep=sessionStatus.phase==='idle'&&!persistenceBlocked?'before_start':'inactive';
     }
