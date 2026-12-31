@@ -2089,6 +2089,17 @@ if (globalThis.chrome?.storage) {
     await withWorkflowStartReceipt(receipt=>receipt?.id===id&&receipt.stopId===stopId
       ?saveWorkflowStartReceipt(null):undefined);
   }
+  function acceptPeerWorkflowStop(change){
+    const receipt=change?.oldValue;
+    // Only a verified Stop clears a receipt that carries a Stop ID.
+    if(!startingMode||change?.newValue!==null||!receipt?.stopId||receipt.id!==ownedWorkflowStartId)return;
+    ++workflowGeneration;
+    ownedWorkflowStartId=null;
+    startingMode=null;
+    workflowBusy=false;
+    workflowCheckedAt=-Infinity;
+    setText('workflowControlResult','Run stopped in another view.');
+  }
   function workflowOutcome(type,extra){
     return workflowRequest(type,extra).then(value=>({value}),()=>({unconfirmed:true}));
   }
@@ -2316,7 +2327,8 @@ if (globalThis.chrome?.storage) {
       if(unconfirmed)throw Error('workflow_response_unconfirmed');
       const refused=['companion_not_ready','observations_not_ready','prior_stop','app_entry_blocked'].includes(value?.status);
       const setup=value?.setupStatus;
-      if(refused&&(!hasUnstartedWorkflowState(value)||setup!==undefined
+      const reasonRequired=['observations_not_ready','app_entry_blocked'].includes(value?.status);
+      if(refused&&(!hasUnstartedWorkflowState(value)||reasonRequired&&(typeof value.reason!=='string'||!value.reason.trim())||setup!==undefined
         &&(!setup||!hasUnstartedWorkflowState(setup)||setup.mode!==mode||setup.cycleLimit!==preferences.cycleLimit)))
         throw Error('workflow_refusal_unverified');
       const refusal=setup?.mode===mode&&setup.cycleLimit===preferences.cycleLimit&&workflowSetupMessage(setup);
@@ -2342,7 +2354,19 @@ if (globalThis.chrome?.storage) {
         showSetupFailure('Auto Start did not complete. The worker reports a stopped run.');
         return;
       }
-      if(value?.reason==='run_already_active'){settled=true;setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
+      if(['run_already_active','working_budget_save_pending','invalid_workflow_limits'].includes(value?.reason)){
+        if(value.status!==undefined||typeof value.stopPending!=='boolean'||typeof value.recoveryPending!=='boolean'
+          ||(value.stopPending||value.recoveryPending)&&value.state!=='paused'
+          ||value.stopPending&&(value.recoveryPending||value.automatic?.state!=='disarmed')
+          ||!value.automatic||!globalThis.AutoPolicy?.validLimits?.(value.limits)||value.limits.roundLimit!==value.cycleLimit
+          ||value.autoStartPending!==undefined&&value.autoStartPending!==false||value.setupPending===true)
+          throw Error('workflow_refusal_unverified');
+        acceptWorkflow(value);settled=true;
+        if(value.reason==='run_already_active')setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');
+        else showSetupFailure(value.reason==='working_budget_save_pending'?'Start blocked. Wait for the working budget to save. [working_budget_save_pending]'
+          :'Start blocked. Check the saved run limits. [invalid_workflow_limits]');
+        return;
+      }
       if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){
         if(value.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false
           ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==undefined&&value.automatic.recoveryPending!==false)throw Error('workflow_stop_unverified');
@@ -2350,10 +2374,6 @@ if (globalThis.chrome?.storage) {
         const detail=workflowDiagnosticText(value.diagnostic,true);
         setText('workflowControlResult',(value.observations==='active'?'Public observation is enabled. ':'')+'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
           +(detail?' '+detail:''));return;
-      }
-      if(value?.reason==='working_budget_save_pending'||value?.reason==='invalid_workflow_limits'){
-        settled=true;showSetupFailure(value.reason==='working_budget_save_pending'?'Start blocked. Wait for the working budget to save. [working_budget_save_pending]'
-          :'Start blocked. Check the saved run limits. [invalid_workflow_limits]');return;
       }
       const autoWaiting=confirmedAutoWait(value);
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit
@@ -3119,6 +3139,7 @@ if (globalThis.chrome?.storage) {
         ||Object.hasOwn(preferences,'oldValue')&&fingerprint(preferences.oldValue)!==autoConfirmation.fingerprint)autoConfirmation=null;
     }
     for (const [key, value] of Object.entries(changes)) state[key] = value.newValue;
+    acceptPeerWorkflowStop(changes[workflowStartReceiptKey]);
     refreshReceiptDisplay();
     if(preferences)syncLiveThreshold();
     if(changes.researchEntryAuthority){
