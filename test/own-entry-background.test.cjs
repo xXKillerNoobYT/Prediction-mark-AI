@@ -5346,6 +5346,8 @@ async function manualPanel(f,page='sidepanel'){
     AutoPolicy:require('../extension/auto-policy.js'),ResearchReview:require('../extension/research-review.js'),
     Proposals:{...Proposals,entryDecision:(p,min,at=Clock.now())=>Proposals.entryDecision(p,min,at)},
     Date:Clock,AbortSignal,setTimeout,clearTimeout,setInterval(fn){tick=fn;},
+    navigator:{locks:{async request(_name,action){return action();}}},
+    crypto:require('node:crypto').webcrypto,
     Option:function(text,value){this.text=String(text);this.value=String(value);},
     document:{visibilityState:'visible',body:{dataset:{surface:html.match(/data-surface="([^"]+)"/)[1]}},getElementById:get,
       createElement(){return {appendChild(){}};}},
