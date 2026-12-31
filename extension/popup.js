@@ -2295,13 +2295,17 @@ if (globalThis.chrome?.storage) {
     const code=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed'].includes(reason)?reason:'observations_unavailable';
     return `Public observer setup unconfirmed [${code}].`;
   }
+  const absentOrFalse=flag=>flag===undefined||flag===false;
+  function hasInactiveSetupFlags(value){
+    return [value.autoStartPending,value.setupPending].every(absentOrFalse)
+      &&(value.setupBlocked===undefined||typeof value.setupBlocked==='boolean');
+  }
   function hasUnstartedWorkflowState(value){
+    const automatic=value.automatic;
     return (value.state===undefined||['stopped','completed','paused'].includes(value.state))
-      &&(value.stopPending===undefined||value.stopPending===false)
-      &&(value.recoveryPending===undefined||value.recoveryPending===false)
-      &&(value.autoStartPending===undefined||value.autoStartPending===false)
-      &&value.setupPending!==true&&value.automatic?.recoveryPending!==true
-      &&!['armed','submitting'].includes(value.automatic?.state);
+      &&[value.stopPending,value.recoveryPending].every(absentOrFalse)&&hasInactiveSetupFlags(value)
+      &&(automatic===undefined||automatic!==null&&typeof automatic==='object'&&!Array.isArray(automatic)
+        &&['disarmed','paused','completed'].includes(automatic.state)&&absentOrFalse(automatic.recoveryPending));
   }
   async function startWorkflow(mode,preferences,persistQuickStart=false){
     if(workflowBusy||workflowStartBlocked()||workflowRecovering()||!stateLoaded)return;
@@ -2359,7 +2363,7 @@ if (globalThis.chrome?.storage) {
           ||(value.stopPending||value.recoveryPending)&&value.state!=='paused'
           ||value.stopPending&&(value.recoveryPending||value.automatic?.state!=='disarmed')
           ||!value.automatic||!globalThis.AutoPolicy?.validLimits?.(value.limits)||value.limits.roundLimit!==value.cycleLimit
-          ||value.autoStartPending!==undefined&&value.autoStartPending!==false||value.setupPending===true)
+          ||!hasInactiveSetupFlags(value))
           throw Error('workflow_refusal_unverified');
         acceptWorkflow(value);settled=true;
         if(value.reason==='run_already_active')setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');

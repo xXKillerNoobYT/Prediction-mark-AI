@@ -6436,3 +6436,52 @@ for(const mode of ['manual','auto']){
     }finally{oldReply.resolve();newReply.resolve();await first;await next;}
   });
 }
+
+for(const mode of ['manual','auto']){
+  const state={enabled:true,workflowPreferences:{mode,cycleLimit:5,countdownCycles:5}};
+  const press=async f=>{
+    await f.click('workflowStart');
+    if(mode==='auto')await f.click('workflowStart');
+  };
+  const refusal={status:'observations_not_ready',reason:'collector_changed'};
+  const starts=f=>f.panelMessages.filter(message=>message.type==='WORKFLOW_START').length;
+
+  for(const [field,extra] of [['setupPending',{setupPending:'true'}],
+    ['automatic.recoveryPending',{automatic:{state:'disarmed',recoveryPending:'true'}}]]){
+    test('START RECEIPT TYPE '+mode+' retains the receipt for malformed '+field,async()=>{
+      const f=await harness({state,workflowStartPreflight:{...refusal,...extra}});
+      await press(f);await press(f);
+      assert.equal(starts(f),1,'a malformed refusal must not permit a second dispatch');
+      assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+    });
+  }
+
+  test('START RECEIPT SHAPE '+mode+' requires typed refusal fields and a valid optional automatic state',async()=>{
+    const malformed=[...[null,[],{},{state:'not-a-worker-state'}].map(automatic=>({automatic})),
+      {setupPending:null},{stopPending:'false'},{recoveryPending:0},{autoStartPending:'false'},{setupBlocked:'true'}];
+    for(const extra of malformed){
+      const f=await harness({state,workflowStartPreflight:{...refusal,...extra}});
+      await press(f);await press(f);
+      assert.equal(starts(f),1);
+    }
+    const automatic={state:'disarmed',recoveryPending:false},f=await harness({state,
+      workflowStartPreflight:{...refusal,stopPending:false,recoveryPending:false,autoStartPending:false,setupPending:false,automatic}});
+    await press(f);await press(f);
+    assert.equal(starts(f),2,'typed false flags and a genuine disarmed state allow a new explicit click');
+  });
+
+  test('START RECEIPT SHAPE '+mode+' requires a typed setup flag on a reason-only refusal',async()=>{
+    const {defaults}=require('../extension/workflow-session.js');
+    const workflowStartPreflight={state:'stopped',mode,cycleLimit:5,remainingCycles:5,stopPending:false,recoveryPending:false,
+      limits:defaults,automatic:{state:'disarmed',recoveryPending:false},reason:'working_budget_save_pending',setupPending:'false'};
+    const verifiedPreflight={...workflowStartPreflight,setupPending:false};
+    for(const preflight of [workflowStartPreflight,{...verifiedPreflight,setupBlocked:'true'}]){
+      const f=await harness({state,workflowStartPreflight:preflight});
+      await press(f);await press(f);
+      assert.equal(starts(f),1);
+    }
+    const verified=await harness({state,workflowStartPreflight:verifiedPreflight});
+    await press(verified);await press(verified);
+    assert.equal(starts(verified),2);
+  });
+}
