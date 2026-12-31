@@ -103,6 +103,13 @@ async function harness(options = {}) {
     blocked:entryPending||epoch!==entryEpoch||entry?.origin==='user'&&entry.hold===true,confirmed,entry});
   const changes = [];
   const listeners = [];
+  const receiptStore=options.sharedStart;
+  const locks=receiptStore?(receiptStore.locks??=new Map()):new Map();
+  const testLocks={request(name,action){
+    const task=(locks.get(name)||Promise.resolve()).catch(()=>{}).then(action);
+    locks.set(name,task);
+    return task;
+  }};
   const delayedPreferenceChanges=[];
   const tabs = new Map();
   const created = [];
@@ -222,7 +229,8 @@ async function harness(options = {}) {
     windows:{async create(value){windowCreates.push(value);return {id:windowCreates.length};}},
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k =>
-        [k,k==='workflowPreferences'&&options.sharedLimits?options.sharedLimits.preferences:state[k]])); },
+        [k,k==='workflowPreferences'&&options.sharedLimits?options.sharedLimits.preferences:
+          k==='panelWorkflowStartReceipt'&&receiptStore?receiptStore.value:state[k]])); },
       async set(values) {
         if(values.workflowPreferences&&options.sharedLimits)await options.sharedLimits.save(values.workflowPreferences);
         if(Object.hasOwn(values,'strengthThreshold')&&workflowStatus.state==='running'){
@@ -240,11 +248,17 @@ async function harness(options = {}) {
           delayedPreferenceChanges.push({workflowPreferences:change.workflowPreferences});
           delete change.workflowPreferences;
         }
+        if(change.panelWorkflowStartReceipt&&receiptStore){
+          receiptStore.value=values.panelWorkflowStartReceipt;
+          if(!receiptStore.suppressNotifications)
+            for(const listener of receiptStore.listeners)listener({panelWorkflowStartReceipt:change.panelWorkflowStartReceipt},'local');
+          delete change.panelWorkflowStartReceipt;
+        }
         if(Object.keys(change).length)for(const listener of listeners)listener(change,'local');
       },
       async remove(keys) { for (const key of keys) delete state[key]; },
     },session:{get:async()=>({predictHistoryStatus:options.historyStatus})},
-    onChanged:{addListener(listener) { listeners.push(listener); }}},
+    onChanged:{addListener(listener) { listeners.push(listener);receiptStore?.listeners.push(listener); }}},
     tabs:{
       async get(id) { if (!tabs.has(id)) throw Error('missing'); return tabs.get(id); },
       async create(value) {
@@ -348,8 +362,8 @@ async function harness(options = {}) {
   // Modules imported by the harness run in Node, while the panel runs in a VM with its own clock.
   const proposals = require('../extension/proposals.js');
   const context = {
-    navigator:{locks:options.locks},
-    crypto:options.diagnostics?require('node:crypto').webcrypto:undefined,
+    navigator:{locks:options.noWorkflowLocks?undefined:options.locks||testLocks},
+    crypto:require('node:crypto').webcrypto,
     Market, PublicRecords, ExportData, Estimates, AutoPolicy:require('../extension/auto-policy.js'), OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?{
       ...proposals, entryDecision:(proposal, threshold, at=ClockDate.now()) => proposals.entryDecision(proposal, threshold, at),
     }:undefined,
@@ -6271,3 +6285,92 @@ for(const panel of [false,true])for(const mode of ['manual','auto']){
     }finally{gate.resolve();await pending;}
   });
 }
+
+for(const mode of ['manual','auto']){
+  const state={enabled:true,workflowPreferences:{mode,cycleLimit:5,countdownCycles:5}};
+  const press=async f=>{
+    await f.click('workflowStart');
+    if(mode==='auto')await f.click('workflowStart');
+  };
+  const countStarts=f=>f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length;
+  test('START RECEIPT '+mode+' blocks a fresh view after the first reply is lost',async()=>{
+    const sharedStart={value:null,listeners:[]};
+    const original=await harness({state,sharedStart,failedWorkflowStart:true});
+    await press(original);
+    assert.equal(countStarts(original),1);
+    assert.match(original.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/i);
+    const reopened=await harness({state,sharedStart,panel:true,failedWorkflowStop:true,
+      workflowStatus:{state:'stopped',reason:'not_started'}});
+    await press(reopened);
+    assert.equal(countStarts(reopened),0,'another panel must not dispatch without a verified Stop');
+    const reload=await harness({state,sharedStart,workflowStatus:{state:'stopped',reason:'not_started'}});
+    await press(reload);
+    assert.equal(countStarts(reload),0,'a reopened popup must not dispatch either');
+    await reopened.click('workflowStop');await reopened.flush();
+    assert.equal(reopened.elements.get('workflowStart').disabled,true);
+    await reload.click('workflowStop');await reload.flush();await reopened.flush();
+    assert.equal(reopened.elements.get('workflowStart').disabled,false);
+    assert.equal(countStarts(reopened),0,'confirmed Stop alone does not dispatch');
+    await press(reopened);
+    assert.equal(countStarts(reopened),1,'only a new explicit Start dispatches after Stop');
+  });
+  test('START RECEIPT '+mode+' serializes simultaneous views and ignores a late pre-Stop reply',async()=>{
+    const sharedStart={value:null,listeners:[]},oldReply=deferred(),newReply=deferred();
+    const original=await harness({state,sharedStart,workflowStartGate:oldReply});
+    const panelOptions={state,sharedStart,panel:true};
+    const panel=await harness(panelOptions);
+    let followup=null;
+    const first=press(original);
+    try{
+      await original.flush();
+      await press(panel);
+      assert.equal(countStarts(original),1);
+      assert.equal(countStarts(panel),0,'a pending request also excludes another view');
+      await panel.click('workflowStop');await panel.flush();
+      panelOptions.workflowStartGate=newReply;
+      followup=press(panel);await panel.flush();
+      assert.equal(countStarts(panel),1);
+      oldReply.resolve();await first;
+      assert.doesNotMatch(original.elements.get('workflowStatus').textContent,/running/i,
+        'a late reply cannot apply a Start that another view stopped');
+      const fresh=await harness({state,sharedStart,workflowStatus:{state:'stopped',reason:'not_started'}});
+      await press(fresh);
+      assert.equal(countStarts(fresh),0,'the old reply cannot clear a newer reservation');
+    }finally{
+      oldReply.resolve();newReply.resolve();await first;await followup;
+    }
+  });
+  test('START RECEIPT '+mode+' permits only one dispatch before cross-view notifications arrive',async()=>{
+    const sharedStart={value:null,listeners:[],suppressNotifications:true},gate=deferred();
+    const popup=await harness({state,sharedStart,workflowStartGate:gate});
+    const panel=await harness({state,sharedStart,panel:true,workflowStartGate:gate});
+    const attempts=Promise.all([press(popup),press(panel)]);
+    try{
+      await popup.flush();await panel.flush();
+      assert.equal(countStarts(popup)+countStarts(panel),1);
+    }finally{gate.resolve();await attempts;}
+  });
+  test('START RECEIPT '+mode+' treats a contradictory refusal as unknown',async()=>{
+    const refusal={status:'observations_not_ready',reason:'collector_changed'};
+    for(const extra of [{state:'running',stopPending:true}, {automatic:{state:'armed'}},
+      {setupStatus:{state:'stopped',mode:mode==='auto'?'manual':'auto',cycleLimit:5}}]){
+      const f=await harness({state,workflowStartPreflight:{...refusal,...extra}});
+      await press(f);
+      assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/i);
+      await press(f);
+      assert.equal(countStarts(f),1,'a contradictory refusal cannot release the outstanding Start');
+    }
+    const verified=await harness({state,workflowStartPreflight:refusal});
+    await press(verified);await press(verified);
+    assert.equal(countStarts(verified),2,'a truthful refusal permits a fresh explicit Start without a Stop');
+  });
+}
+
+test('START RECEIPT Stop still dispatches when the browser Start lock is unavailable',async()=>{
+  const f=await harness({noWorkflowLocks:true});
+  await f.click('workflowStart');
+  assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'),false);
+  await f.click('workflowStop');
+  assert.equal(f.panelMessages.filter(message=>message.type==='WORKFLOW_STOP').length,1);
+  assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);
+});

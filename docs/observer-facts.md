@@ -40,7 +40,7 @@ Use this sequence as the acceptance test for startup and recovery.
 
 An explicit Start can recheck a first native request timeout within the original 30-second startup budget. The recheck uses a new request ID. Tab discovery waits for a verified reply to a current request. Stop cancels the pending Start, and a new click waits for the canceled setup to finish before claiming the tabs. Test silent timeout, expired replies, Stop and restart in `test/companion-startup.test.cjs`.
 
-On both panels, if a Manual or Auto Start reply never arrives, the panel resumes status checks after three minutes. Start stays blocked until the user requests Stop and the worker confirms it. The panel never resubmits the original request. An acknowledged Start with the same saved EV threshold continues to show the countdown without waiting for a duplicate save. Verify both modes and views with the START LOCK cases in [popup.test.cjs](../test/popup.test.cjs).
+On both panels, if a Manual or Auto Start reply never arrives, the panel resumes status checks after three minutes. Reopening either panel preserves this Start attempt. Only a verified reply for the same attempt or a confirmed explicit Stop clears it. The panel never resubmits the original request. An acknowledged Start with the same saved EV threshold continues to show the countdown without waiting for a duplicate save. Verify both modes and views with the START LOCK and START RECEIPT cases in [popup.test.cjs](../test/popup.test.cjs).
 
 ### Check entry analysis after a Buy
 
