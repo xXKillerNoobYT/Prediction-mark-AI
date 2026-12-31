@@ -70,26 +70,34 @@
     const input = forecast.inputObservation;
     if (!stats || forecast.researchOnly || !['YES','NO'].includes(stats.side)
       || stats.crossCount!==672 || stats.winCount!==672
-      || ![stats.winPercent,stats.crossPercent].every(rate=>Number.isInteger(rate)&&rate>=0&&rate<=100)
       || input?.roundKey!==observation.roundKey
       || input.acquisition?.generation!==observation.acquisition?.generation
       || P.contractFingerprint(input)!==P.contractFingerprint(observation)) return null;
 
+    const exact = Object.hasOwn(stats,'crossHits') || Object.hasOwn(stats,'winHits');
+    const valid = (rate,hits,count) => exact
+      ? Number.isInteger(hits) && hits>=0 && hits<=count && rate===100*hits/count
+      : Number.isInteger(rate) && rate>=0 && rate<=100;
+    if (!valid(stats.winPercent,stats.winHits,stats.winCount)
+      || !valid(stats.crossPercent,stats.crossHits,stats.crossCount)) return null;
+
     const asOf = Date.parse(forecast.inputAsOf);
     const end = Date.parse(input.window?.end), remaining = end-asOf;
     if (!Number.isSafeInteger(remaining) || remaining<30000 || remaining>870000
-      || stats.secondsLeft!==Math.ceil(remaining/30000)*30
+      || stats.secondsLeft!==Math.ceil(remaining/5000)*5
       || !P.snapshot(input,input.spotContext,false,'unknown',asOf).liveUsable) return null;
     // The final point is active at exactly 30 seconds left. Every other point
     // expires when the next checkpoint is reached.
-    const checkpointUntil = stats.secondsLeft===30 ? end-29999 : end-(stats.secondsLeft-30)*1000;
+    const checkpointUntil = stats.secondsLeft===30 ? end-29999 : end-(stats.secondsLeft-5)*1000;
     if (now<asOf || now>=checkpointUntil) return null;
 
     const {numerator,denominator} = E.probabilityRatio(forecast.probabilityYes);
-    const chartYes = BigInt(stats.side==='YES' ? stats.winPercent : 100-stats.winPercent);
+    const chartDenominator = BigInt(exact?stats.winCount:100);
+    const chartWins = BigInt(exact?stats.winHits:stats.winPercent);
+    const chartYes = stats.side==='YES'?chartWins:chartDenominator-chartWins;
     const chartWeight = BigInt(remaining), totalWeight = 1740000n;
-    const blendedNumerator = numerator*100n*(totalWeight-chartWeight) + chartYes*denominator*chartWeight;
-    const blendedDenominator = denominator*100n*totalWeight;
+    const blendedNumerator = numerator*chartDenominator*(totalWeight-chartWeight) + chartYes*denominator*chartWeight;
+    const blendedDenominator = denominator*chartDenominator*totalWeight;
     return {ratio:{numerator:blendedNumerator,denominator:blendedDenominator},checkpointUntil};
   }
   // Signed percent of a full payout, equal to cents per $1 contract.

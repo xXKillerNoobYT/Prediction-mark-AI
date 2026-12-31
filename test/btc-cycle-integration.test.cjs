@@ -80,7 +80,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
   function storedCheckpoint(){
     const {DatabaseSync}=require('node:sqlite');
     const db=new DatabaseSync(path.join(directory,'public.jsonl.btc-cycles.sqlite'),{readOnly:true});
-    try{return JSON.parse(db.prepare('SELECT history FROM event_chart WHERE id=1').get().history).YES[14];}
+    try{return JSON.parse(db.prepare('SELECT history FROM event_chart WHERE id=1').get().history).YES[84];}
     finally{db.close();}
   }
   async function checkCheckpoint(lastResultCycleEndAt){
@@ -89,13 +89,17 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     assert.equal(chart.recordedCycles,672);
     assert.equal(chart.lastResultCycleEndAt,lastResultCycleEndAt);
     assert.equal('seedCycles' in chart,false);
-    assert.equal(chart.points.length,29);
+    assert.equal(chart.points.length,169);
     assert.equal(chart.side,'YES');
     assert.equal(chart.checkpointSeconds,450);
     const point={secondsLeft:450,crossPercent:50,winPercent:75,crossCount:672,winCount:672};
-    assert.deepEqual(chart.points[14],point);
+    assert.deepEqual(chart.points[84],point);
+    const fromDisk=storedCheckpoint();
+    const crossHits=fromDisk.cross.split('1').length-1,winHits=fromDisk.win.split('1').length-1;
+    assert.deepEqual(chart.plotPoints[84],{crossHits,winHits});
+    const exact={...point,crossHits,winHits,crossPercent:100*crossHits/672,winPercent:100*winHits/672};
     const context=await request('/context');
-    assert.deepEqual(context.btcCycleStats,{side:'YES',...point});
+    assert.deepEqual(context.btcCycleStats,{side:'YES',...exact});
     assert.equal(context.current.liveUsable,true,'the forecast context uses an active paired Observer connection');
     const baseline=forecastRequest(context).state;
     const stats=baseline.btcCycleStats;
@@ -112,7 +116,7 @@ test('Observer rolls over with Jev off and shares the same checkpoint and observ
     assert.deepEqual(next.btcCycleStats,stats);
     assert.equal(next.entryIntervalEstimate,undefined);
     assert.equal(next.matchedPayouts.last14Days.sample,3);
-    for(const field of ['crossPercent','winPercent','secondsLeft'])assert.equal(stats[field],point[field]);
+    for(const field of Object.keys(exact))assert.equal(stats[field],exact[field]);
     return context.btcCycleStats;
   }
 

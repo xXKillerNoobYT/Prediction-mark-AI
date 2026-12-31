@@ -180,7 +180,7 @@
           <circle id="crossDot" class="cross"/><circle id="winDot" class="win"/>
         </svg>
         <p class="mini" id="cycleCoverage"></p>
-        <p class="mini">Rolling estimates use the last event price in the final 5 seconds for wins, preferably the final second. At target counts as YES. Official settlements can differ.</p>
+        <p class="mini">Win estimates use the last verified event price received before cutoff, even when the feed stopped earlier. At target counts as YES. Official settlements can differ.</p>
         <details><summary>All checkpoints and sample sizes</summary>
           <p class="mini">Each qualifying result replaces the oldest one. A missing close leaves the win rate unchanged.</p>
           <table><thead><tr><th>Time left</th><th>Crosses</th><th>Wins</th></tr></thead><tbody id="cycleRows"></tbody></table>

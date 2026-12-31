@@ -1212,17 +1212,18 @@ if (globalThis.chrome?.storage) {
   let cycleTableKey=null;
   const cycleDateTime=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',year:'numeric',
     hour:'numeric',minute:'2-digit',timeZoneName:'short'});
-  function renderCycleChart(){
+  function renderCycleChart(stats=companion?.btcCycleStats,checkedAt=companionCheckedAt){
     const plot=byId('cyclePlot');
     if(!plot)return;
-    const stats=companion?.btcCycleStats,points=stats?.points;
+    const points=stats?.points;
     const validSample=(percent,count)=>count===672&&Number.isInteger(percent)&&percent>=0&&percent<=100;
-    const valid=Array.isArray(points)&&points.length===29
-      &&points.every((p,i)=>p?.secondsLeft===870-i*30&&validSample(p.crossPercent,p.crossCount)&&validSample(p.winPercent,p.winCount))
+    const step=points?.length===169?5:points?.length===29?30:null;
+    const valid=step!==null&&Array.isArray(points)
+      &&points.every((p,i)=>p?.secondsLeft===870-i*step&&validSample(p.crossPercent,p.crossCount)&&validSample(p.winPercent,p.winCount))
       &&stats.recordedCycles===672;
     plot.hidden=!valid;
     if(!valid){
-      setText('cycleStatus',companionCheckedAt?'Observer chart unavailable.':'Waiting for Observer data…');
+      setText('cycleStatus',checkedAt?'Observer chart unavailable.':'Waiting for Observer data…');
       return;
     }
     const clock=s=>Math.floor(s/60)+':'+String(s%60).padStart(2,'0');
@@ -1231,7 +1232,7 @@ if (globalThis.chrome?.storage) {
     const live=side!==null&&index>=0;
     const current=points[index<0?Math.floor(points.length/2):index];
     const checkpoint=clock(current.secondsLeft)+' left'+(index<0?' · No active checkpoint':'');
-    const readAt=new Date(companionCheckedAt).toLocaleTimeString();
+    const readAt=new Date(checkedAt).toLocaleTimeString();
     const label=live?side+' side':(side||'YES')+' preview';
     setText('cycleStatus',label+' · '+checkpoint+' · Read '+readAt);
     const updated=byId('cycleUpdatedAt');
@@ -1243,33 +1244,40 @@ if (globalThis.chrome?.storage) {
     if(hasResult)updated.dateTime=stats.lastResultCycleEndAt;
     else updated.removeAttribute('datetime');
     setText('cycleCoverage',stats.recordedCycles+' results per checkpoint');
-    const x=i=>36+10*i;
+    const exact=stats.plotPoints;
+    const validHits=(hits,percent,count)=>Number.isInteger(hits)&&hits>=0&&hits<=count&&Math.round(100*hits/count)===percent;
+    const exactPlot=Array.isArray(exact)&&exact.length===points.length&&exact.every((p,i)=>
+      validHits(p?.crossHits,points[i].crossPercent,points[i].crossCount)&&validHits(p?.winHits,points[i].winPercent,points[i].winCount));
+    const rate=(i,key)=>exactPlot?100*exact[i][key+'Hits']/points[i][key+'Count']:points[i][key+'Percent'];
+    const labelRate=(i,key)=>(exactPlot?rate(i,key).toFixed(3):rate(i,key))+'%';
+    const y=(i,key)=>Number((110-rate(i,key)).toFixed(6));
+    const x=i=>Number((36+280*i/(points.length-1)).toFixed(6));
     byId('cycleMarker').setAttribute('d',live?'M'+x(index)+' 5V115':'');
     for(const key of ['cross','win']){
       const percent=key+'Percent',count=key+'Count';
-      setText(percent,current[percent]+'%');
+      setText(percent,labelRate(index<0?Math.floor(points.length/2):index,key));
       setText(count,current[count]+' results');
-      const path=points.map((p,i)=>(i?'L':'M')+x(i)+' '+(110-p[percent])).join('');
+      const path=points.map((_,i)=>(i?'L':'M')+x(i)+' '+y(i,key)).join('');
       byId(key+'Line').setAttribute('d',path);
       const dot=byId(key+'Dot');
       dot.setAttribute('r',live?4:0);
       if(live){
         dot.setAttribute('cx',x(index));
-        dot.setAttribute('cy',110-current[percent]);
+        dot.setAttribute('cy',y(index,key));
       }
     }
     const rows=byId('cycleRows');
-    const tableKey=JSON.stringify([points,live?current.secondsLeft:null]);
+    const tableKey=JSON.stringify([points,exactPlot?exact:null,live?current.secondsLeft:null]);
     if(!rows?.insertRow||cycleTableKey===tableKey)return;
     cycleTableKey=tableKey;
     rows.replaceChildren();
-    const sample=(percent,count)=>percent+'% ('+count+')';
-    for(const p of points){
+    const sample=(i,key)=>labelRate(i,key)+' ('+points[i][key+'Count']+')';
+    for(const [i,p] of points.entries()){
       const row=rows.insertRow();
       if(live&&p===current)row.setAttribute('aria-current','true');
       row.insertCell().textContent=clock(p.secondsLeft);
-      row.insertCell().textContent=sample(p.crossPercent,p.crossCount);
-      row.insertCell().textContent=sample(p.winPercent,p.winCount);
+      row.insertCell().textContent=sample(i,'cross');
+      row.insertCell().textContent=sample(i,'win');
     }
   }
 
@@ -1818,7 +1826,7 @@ if (globalThis.chrome?.storage) {
       return null;
     }
   }
-  async function refreshCompanion() {
+  async function refreshCompanion(chartOnly=false) {
     if (refreshing) return;
     refreshing = true;
     const generation = providerGeneration;
@@ -1828,21 +1836,26 @@ if (globalThis.chrome?.storage) {
         cache:'no-store', signal:AbortSignal.timeout(3000),
       });
       if (!response.ok) throw Error('unavailable');
-      companion = await response.json();
+      const snapshot=await response.json();
+      if(chartOnly){renderCycleChart(snapshot?.btcCycleStats??null,new Date().toISOString());return;}
+      companion = snapshot;
       companionReachability = 'reachable';
       await readProviderStatus(generation);
       if(generation===providerGeneration)entryTask=refreshResearchEntry();
     } catch {
+      if(chartOnly){renderCycleChart(null,new Date().toISOString());return;}
       companion = null;
       providerReachable = false;
       companionReachability = 'unavailable';
     } finally {
-      companionCheckedAt = new Date().toISOString();
       refreshing = false;
-      render();
-      void reconcileDependency();
-      renderCycleChart();
-      renderFeedWatch();
+      if(!chartOnly){
+        companionCheckedAt = new Date().toISOString();
+        render();
+        void reconcileDependency();
+        renderCycleChart();
+        renderFeedWatch();
+      }
     }
     // The ticket refresh waits for entry status. Public polling can already read the next forecast.
     await entryTask;
@@ -3062,7 +3075,9 @@ if (globalThis.chrome?.storage) {
     if(document.visibilityState==='visible'&&(Date.now()>=budgetRetryAt||historyDue))void refreshOwnPool(true);
     if(document.visibilityState==='visible'&&Date.now()>=accountRefreshAt&&byId('readPredictActivity'))void readAccountHistory();
     void refreshWorkflow();void refreshShadow();
-    if(isSettings)void refreshCompanion();else void visiblePanelTick();
+    if(isSettings)void refreshCompanion();
+    else if(isPanel)void visiblePanelTick();
+    else if(document.visibilityState==='visible'&&byId('activity')?.hidden===false)void refreshCompanion(true);
     void publishManualUi();
   },1000);
   if (isPanel) document.addEventListener?.('visibilitychange',()=>{render();void visiblePanelTick();});

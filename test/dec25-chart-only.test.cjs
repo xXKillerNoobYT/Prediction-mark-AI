@@ -117,7 +117,8 @@ test('event-only chart data leaves the paired observation and Jev untouched unti
   await f.pair(sample);
   const paired=await f.request('/context');
   assert.equal(paired.current.liveUsable,true);
-  assert.deepEqual(paired.btcCycleStats,{side:'YES',secondsLeft:450,crossPercent:50,winPercent:75,crossCount:672,winCount:672});
+  assert.deepEqual(paired.btcCycleStats,{side:'YES',secondsLeft:450,crossPercent:50,winPercent:75,crossCount:672,winCount:672,
+    crossHits:336,winHits:504});
   assert.equal(forecastRequest(paired).state.btcCycleStats.side,'YES');
   assert.equal(f.rows()[0].prices.length,1);
 

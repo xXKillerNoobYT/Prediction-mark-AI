@@ -5,7 +5,8 @@ const {sourceFresh} = require('../extension/public-records.js');
 const {roundKey} = require('../extension/market.js');
 
 const SLOTS = 1344, WINDOW = 900000, FRESH = 5000;
-const checkpoints = Array.from({length:29}, (_, i) => 870 - 30*i);
+const STEP = 5, LEGACY_STEP = 30, LEGACY_COUNT = 29;
+const checkpoints = Array.from({length:169}, (_, i) => 870 - STEP*i);
 const cents = value => Math.round(Number(value.replace(/[$,]/g,''))*100);
 const sideOf = gap => gap > 0 ? 'YES' : gap < 0 ? 'NO' : null;
 
@@ -56,22 +57,23 @@ function pairBinding(event) {
 function summarize({end, target, prices}) {
   // A suffix can prove a crossing despite a gap. Only uninterrupted coverage proves no crossing.
   let index = prices.length - 1, next = end, covered = true;
-  const later = new Set();
-  const points = [];
+  const later = {YES:-Infinity,NO:-Infinity};
+  const points = Array(checkpoints.length);
   for (let i = checkpoints.length - 1; i >= 0; i--) {
     const at = end - checkpoints[i]*1000;
     while (index >= 0 && prices[index][0] > at) {
       const [read, source, price] = prices[index--];
       if (source + FRESH < next) covered = false;
-      later.add(sideOf(price - target));
+      const side = sideOf(price - target);
+      if (side) later[side] = Math.max(later[side],source);
       next = read;
     }
     if (index < 0) break;
     const [,source,price] = prices[index];
     const side = sideOf(price - target);
     if (!side || source + FRESH <= at) continue;
-    const crossed = later.has(side === 'YES' ? 'NO' : 'YES');
-    points[i] = {side, crossed:crossed ? true : covered && source + FRESH >= next ? false : null};
+    const oppositeAt = later[side === 'YES' ? 'NO' : 'YES'];
+    points[i] = {side, crossed:oppositeAt > at ? true : oppositeAt === -Infinity && covered && source + FRESH >= next ? false : null};
   }
   return points;
 }
@@ -86,22 +88,39 @@ function chartHistory(rows, saved) {
     for (let i=bits.length;i<CHART_LIMIT;i++) prefix += Math.round((i+1)*rate)-Math.round(i*rate);
     return prefix + bits;
   }
-  const series = side => checkpoints.map((secondsLeft,i) => {
-    const rate = (secondsLeft-30)/840;
-    const line = saved ? saved[side][i] : {cross:'',win:''};
-    return {cross:slots(rate,line.cross),win:slots(1-rate/2,line.win)};
-  });
+  const size = saved?.YES?.length ?? checkpoints.length;
+  if (saved && (saved.NO?.length !== size || ![LEGACY_COUNT,checkpoints.length].includes(size))) throw Error('invalid chart grid');
+  const legacy = size === LEGACY_COUNT;
+  const series = side => {
+    const anchors = Array.from({length:size},(_,i)=>{
+      const rate = (840-i*(legacy?LEGACY_STEP:STEP))/840;
+      const line = saved ? saved[side][i] : {cross:'',win:''};
+      return {cross:slots(rate,line.cross),win:slots(1-rate/2,line.win)};
+    });
+    if (!legacy) return anchors;
+    const span = LEGACY_STEP/STEP;
+    return checkpoints.map((_,i)=>{
+      const left = Math.floor(i/span), fraction = (i%span)/span;
+      if (!fraction) return anchors[left];
+      const interpolate = key => slots(((1-fraction)*hits(anchors[left][key])+fraction*hits(anchors[left+1][key]))/CHART_LIMIT,'');
+      return {cross:interpolate('cross'),win:interpolate('win')};
+    });
+  };
   const history = {YES:series('YES'),NO:series('NO')};
   for (const row of rows) appendChart(history,row);
   return history;
 }
 
-function* chartResults({points,winner}) {
-  for (let i=0;i<checkpoints.length;i++) {
-    const point = points[i];
+function* chartResults({points,winner,chartWinner = null}) {
+  const closeSide = chartWinner ?? winner;
+  const stride = points.length<=LEGACY_COUNT ? LEGACY_STEP/STEP : 1;
+  if (stride===1 && points.length!==checkpoints.length) throw Error('invalid cycle checkpoint grid');
+  for (let index=0;index<points.length;index++) {
+    const i = index*stride;
+    const point = points[index];
     if (point?.side !== 'YES' && point?.side !== 'NO') continue;
     const cross = typeof point.crossed === 'boolean' ? Number(point.crossed) : null;
-    const win = winner === 'YES' || winner === 'NO' ? Number(winner === point.side) : null;
+    const win = closeSide === 'YES' || closeSide === 'NO' ? Number(closeSide === point.side) : null;
     if (cross !== null || win !== null) yield {i,side:point.side,cross,win};
   }
 }
@@ -118,37 +137,65 @@ function appendChart(history,row) {
 }
 
 function curve(rows, side) {
-  return chartCurve(chartHistory(rows)[side]);
+  return chartCurve(chartHistory(rows)[side]).points;
 }
 
+const hits = bits => bits.replaceAll('0','').length;
 function chartCurve(series) {
-  const percent = bits => Math.round(100*bits.replaceAll('0','').length/CHART_LIMIT);
-  return checkpoints.map((secondsLeft,i) => {
+  const plotPoints = [];
+  const points = checkpoints.map((secondsLeft,i) => {
     const {cross,win} = series[i];
-    return {secondsLeft, crossPercent:percent(cross),
-      winPercent:percent(win), crossCount:cross.length, winCount:win.length};
+    const crossHits = hits(cross), winHits = hits(win);
+    plotPoints.push({crossHits,winHits});
+    return {secondsLeft, crossPercent:Math.round(100*crossHits/cross.length),
+      winPercent:Math.round(100*winHits/win.length), crossCount:cross.length, winCount:win.length};
   });
+  return {points,plotPoints};
 }
 
 // Use the most recently reached checkpoint, never one later in the round.
 function activeCheckpoint(remaining) {
-  return remaining >= 30000 && remaining <= 870000 ? Math.ceil(remaining/30000)*30 : null;
+  return remaining >= 30000 && remaining <= 870000 ? Math.ceil(remaining/(STEP*1000))*STEP : null;
 }
 
 function currentStats(snapshot) {
   if (!snapshot?.side || !snapshot.checkpointSeconds) return null;
-  const point = snapshot.points.find(p => p.secondsLeft === snapshot.checkpointSeconds);
-  return point ? {side:snapshot.side,...point} : null;
+  const index = snapshot.points.findIndex(p => p.secondsLeft === snapshot.checkpointSeconds);
+  if (index < 0) return null;
+  const point = snapshot.points[index];
+  const active = {side:snapshot.side,...point};
+  if (!Object.hasOwn(snapshot,'plotPoints')) return active;
+  if (!Array.isArray(snapshot.plotPoints) || snapshot.plotPoints.length !== snapshot.points.length) return null;
+  const exact = snapshot.plotPoints[index];
+  if (!validHits(exact?.crossHits,point.crossCount) || !validHits(exact?.winHits,point.winCount)) return null;
+  const {crossHits,winHits} = exact;
+  const crossPercent = 100*crossHits/point.crossCount, winPercent = 100*winHits/point.winCount;
+  if (Math.round(crossPercent) !== point.crossPercent || Math.round(winPercent) !== point.winPercent) return null;
+  return {...active,crossHits,winHits,crossPercent,winPercent};
 }
+
+const validHits = (hits,count) => count === CHART_LIMIT && Number.isInteger(hits) && hits >= 0 && hits <= count;
 
 function forecastStats(stats) {
   if (!stats || !['YES','NO'].includes(stats.side) || !checkpoints.includes(stats.secondsLeft)) return {};
-  const {side,secondsLeft,crossPercent,winPercent,crossCount,winCount} = stats;
-  const valid = (n,p) => n === CHART_LIMIT &&
-    Number.isInteger(p) && p >= 0 && p <= 100;
-  if (!valid(crossCount,crossPercent) || !valid(winCount,winPercent)) return {};
-  return {btcCycleStats:{side,secondsLeft,crossPercent,winPercent,crossCount,winCount,
+  const {side,secondsLeft,crossPercent,winPercent,crossCount,winCount,crossHits,winHits} = stats;
+  const exact = Object.hasOwn(stats,'crossHits') || Object.hasOwn(stats,'winHits');
+  const valid = (count,rate,hits) => exact
+    ? validHits(hits,count) && rate === 100*hits/count
+    : count === CHART_LIMIT && Number.isInteger(rate) && rate >= 0 && rate <= 100;
+  if (!valid(crossCount,crossPercent,crossHits) || !valid(winCount,winPercent,winHits)) return {};
+  return {btcCycleStats:{side,secondsLeft,crossPercent,winPercent,crossCount,winCount,...(exact?{crossHits,winHits}:{}),
     use:'Rolling estimates only. Neither verified trade results nor execution authorization.'}};
+}
+
+function closingSide({end,target,prices},maxAge=FRESH) {
+  const last = prices.findLast(p => Array.isArray(p) && p.length === 3 && p.every(Number.isSafeInteger)
+    && p[1] >= end-maxAge && p[1] <= p[0] && p[0] < end && p[0]-p[1] < FRESH && p[2] > 0);
+  return last ? (last[2] >= target ? 'YES' : 'NO') : null;
+}
+
+function chartCloseSide(cycle) {
+  return closingSide(cycle,WINDOW);
 }
 
 function createBtcCycles(file) {
@@ -156,13 +203,6 @@ function createBtcCycles(file) {
   const rows = new Map();
   let history = chartHistory([]);
   let lastResultCycleEnd = null;
-  function closingSide({end,target,prices}) {
-    // Reads are strictly chronological, so a final-second read always wins
-    // over the fallback. Receipt must also precede the cutoff.
-    const last = prices.findLast(p => Array.isArray(p) && p.length === 3 &&
-      p.every(Number.isSafeInteger) && p[1] >= end-5000 && p[1] <= p[0] && p[0] < end && p[2] > 0);
-    return last ? (last[2] >= target ? 'YES' : 'NO') : null;
-  }
 
   function open() {
     if (db) return;
@@ -178,13 +218,20 @@ function createBtcCycles(file) {
     db = new DatabaseSync(file);
     // Never reinterpret the legacy spot series or its official settlement labels.
     db.exec('PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS event_cycles ('+
-      'id TEXT PRIMARY KEY, end INTEGER UNIQUE, target INTEGER, condition TEXT, prices TEXT, points TEXT, winner TEXT)');
+      'id TEXT PRIMARY KEY, end INTEGER UNIQUE, target INTEGER, condition TEXT, prices TEXT, points TEXT, winner TEXT, chart_winner TEXT)');
+    if (!db.prepare("SELECT name FROM pragma_table_info('event_cycles') WHERE name='chart_winner'").get()) {
+      db.exec('ALTER TABLE event_cycles ADD COLUMN chart_winner TEXT');
+    }
     // Backfill only unresolved, completed event rows from the one-second rule.
     // Stream prices once to bound memory.
     if (db.prepare('PRAGMA user_version').get().user_version === 0) {
       db.exec('BEGIN');
       const recovered = [];
-      for (const row of db.prepare('SELECT id,end,target,prices FROM event_cycles WHERE points IS NOT NULL AND winner IS NULL').iterate()) {
+      const nextCycle = db.prepare('SELECT id,end,target,prices FROM event_cycles '+
+        'WHERE points IS NOT NULL AND winner IS NULL AND end>? ORDER BY end LIMIT 1');
+      let end = Number.MIN_SAFE_INTEGER, row;
+      while ((row = nextCycle.get(end))) {
+        end = row.end;
         const side = closingSide({...row,prices:JSON.parse(row.prices)});
         if (side) recovered.push([side,row.id]);
       }
@@ -192,7 +239,7 @@ function createBtcCycles(file) {
       for (const pair of recovered) update.run(...pair);
       db.exec('PRAGMA user_version=1; COMMIT');
     }
-    for (const row of db.prepare('SELECT id,end,target,condition,points,winner FROM event_cycles ORDER BY end').all()) {
+    for (const row of db.prepare('SELECT id,end,target,condition,points,winner,chart_winner AS chartWinner FROM event_cycles ORDER BY end').all()) {
       if (row.points === null) {
         current = {...row,prices:JSON.parse(db.prepare('SELECT prices FROM event_cycles WHERE id=?').get(row.id).prices)};
       } else rows.set(row.id,{...row,points:JSON.parse(row.points)});
@@ -220,9 +267,9 @@ function createBtcCycles(file) {
     const {id,end,condition,target} = current;
     const points = summarize(current);
     db.exec('BEGIN');
-    const winner = closingSide(current);
-    db.prepare('UPDATE event_cycles SET points=?,winner=? WHERE id=?').run(JSON.stringify(points),winner,id);
-    const row = {id,end,condition,target,points,winner};
+    const winner = closingSide(current), chartWinner = chartCloseSide(current);
+    db.prepare('UPDATE event_cycles SET points=?,winner=?,chart_winner=? WHERE id=?').run(JSON.stringify(points),winner,chartWinner,id);
+    const row = {id,end,condition,target,points,winner,chartWinner};
     rows.set(id,row);
     if (appendChart(history,row)) lastResultCycleEnd = end;
     saveChart.run(JSON.stringify(history),lastResultCycleEnd);
@@ -328,7 +375,7 @@ function createBtcCycles(file) {
     const recordedCycles = CHART_LIMIT;
     curves ??= {YES:chartCurve(history.YES),NO:chartCurve(history.NO)};
     const lastResultCycleEndAt = lastResultCycleEnd === null ? null : new Date(lastResultCycleEnd).toISOString();
-    return {recordedCycles,side,checkpointSeconds,points:curves[side || 'YES'],lastResultCycleEndAt};
+    return {recordedCycles,side,checkpointSeconds,...curves[side || 'YES'],lastResultCycleEndAt};
   }
 
   function close() {
@@ -461,4 +508,4 @@ function createBtcComparison(){
   return {observe,snapshot};
 }
 
-module.exports = {createBtcComparison, createBtcCycles, currentStats, forecastStats, activeCheckpoint, summarize, curve};
+module.exports = {createBtcComparison, createBtcCycles, currentStats, forecastStats, activeCheckpoint, summarize, chartCloseSide, curve, expandChartHistory:saved=>chartHistory([],saved)};

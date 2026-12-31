@@ -32,7 +32,7 @@ function market(offset,side='YES',quoteState='active') {
     acquisition:{generation:'chart',cycleId:1,status:'paired',capturedAt:at,eventReadAt:at,spotReadAt:at},
     pairs:['YES','NO'].map(value=>({side:value,threshold:'100.00',condition:'or above',observedAt:at,
       provenance:'companion-public-book',quoteEvidence,bid:value===side?35:63,ask:value===side?36:64}))});
-  const btcCycleStats = {side,secondsLeft:Math.ceil((900000-offset)/30000)*30,
+  const btcCycleStats = {side,secondsLeft:Math.ceil((900000-offset)/5000)*5,
     winCount:672,crossCount:672,winPercent:68,crossPercent:90};
   const forecast = {kind:'uncalibrated',method:'jev-noul-v1',model:'typesafe/jev-fixture',modelAction:'WAIT',strength:4,
     probabilityYes:side==='YES'?.32:.68,roundKey:observation.roundKey,contractFingerprint:Records.contractFingerprint(observation),
@@ -61,6 +61,44 @@ test('chart weights taper by input milliseconds, use the side complement, and ca
   assert.equal(buy(model,'YES').probability,.4);
   assert.equal(buy(model,'NO').probability,.5);
   assert.equal(f.forecast.probabilityYes,.8);
+});
+
+function exactStats(f,winHits,crossHits=337){
+  Object.assign(f.btcCycleStats,{winHits,crossHits,winPercent:100*winHits/672,crossPercent:100*crossHits/672});
+  return f;
+}
+
+test('exact hit ratios weight YES and NO symmetrically without rounding across EV 6',()=>{
+  for(const side of ['YES','NO'])for(const [winHits,expectedScore] of [[456,5],[457,6],[535,6]]){
+    const f=exactStats(market(30000,side),winHits);
+    const proposal=buy(Policy.buildScenarios({...f,entryMode:'manual'},f.now),side);
+    const probability=Number((.16+winHits/1344).toFixed(12));
+    assert.equal(proposal.probability,probability,side+' '+winHits);
+    const {numerator,denominator}=proposal.probabilityRatio;
+    assert.equal(BigInt(numerator)*33600n,BigInt(denominator)*(5376n+25n*BigInt(winHits)));
+    assert.equal(proposal.strength,expectedScore);
+    const auto=buy(Policy.buildScenarios({...f,entryMode:'auto',threshold:6},f.now),side);
+    assert.equal(auto.reasons.includes('strength_below_entry_threshold'),expectedScore<6);
+    if(winHits===535){
+      const capped=buy(Policy.buildScenarios({...f,executionBook:{scope:'app-owned-entry'}},f.now),side);
+      assert.equal(capped.probability,.5);
+    }
+  }
+});
+
+test('incomplete, inconsistent, and expired exact chart evidence falls back to the unblended forecast',()=>{
+  for(const side of ['YES','NO']){
+    for(const mutate of [
+      stats=>{delete stats.crossHits;},stats=>{stats.winHits=673;},
+      stats=>{stats.crossCount=671;},stats=>{stats.winPercent=80;},stats=>{stats.crossHits=337.5;}
+    ]){
+      const f=exactStats(market(34000,side),535);
+      mutate(f.btcCycleStats);
+      assert.equal(buy(Policy.buildScenarios(f,f.now),side).probability,.32);
+    }
+    const f=exactStats(market(34000,side),535);
+    assert.equal(buy(Policy.buildScenarios(f,f.now+1000),side).probability,.32,'the 5-second point expired before the quote');
+  }
 });
 
 test('missing, preview, expired input evidence and malformed points use the original Jev probability',()=>{
