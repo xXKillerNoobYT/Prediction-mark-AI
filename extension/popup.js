@@ -147,6 +147,13 @@ if (globalThis.chrome?.storage) {
   const isOwnSubmissionUnknown=order=>order?.kind==='UNKNOWN'&&order.reason==='own_submission_unresolved';
   let automaticStatus={state:'unknown',reason:'status_not_checked',canArm:false},automaticCheckedAt=-Infinity;
   let workflowStatus={state:'unknown',mode:null,cycleLimit:null,remainingCycles:null,reason:'status_not_checked'},workflowCheckedAt=-Infinity,workflowBusy=false,startingMode=null,workflowReadBusy=false,workflowGeneration=0,autoConfirmation=null,countdownSaving=false;
+  const workflowStartReceiptKey='panelWorkflowStartReceipt';
+  let ownedWorkflowStartId=null;
+  function workflowStartBlocked(){
+    const receipt=state[workflowStartReceiptKey];
+    return !!receipt&&(receipt.id!==ownedWorkflowStartId||receipt.stopId!==undefined);
+  }
+  const workflowStartUnconfirmedText='Start outcome unconfirmed. Use Stop to verify the run before trying again.';
   const isPanel = document.body.dataset?.surface === 'panel';
   const isSettings = document.body.dataset?.surface === 'settings';
   const dirtyInputs = new Set();
@@ -614,7 +621,7 @@ if (globalThis.chrome?.storage) {
     if(pendingJevAction)return 'jev_control_pending';
     if(state.enabled!==true)return 'observations_stopped';
     if(!workflowFresh())return 'run_status_unverified';
-    if(workflowBusy||workflowStatus.state==='starting')return 'run_change_in_progress';
+    if(workflowBusy||workflowStartBlocked()||workflowStatus.state==='starting')return 'run_change_in_progress';
     if(workflowRecovering())return 'waiting_for_fresh_data';
     if(workflowStatus.state!=='running')return workflowStatus.reason||'manual_run_'+workflowStatus.state;
     if(manualStatus.kind==='AWAITING_RECEIPT')return 'awaiting_receipt';
@@ -916,7 +923,7 @@ if (globalThis.chrome?.storage) {
     }
     if(workflowStatus.purpose==='ratings_only')return null;
     const entry=evaluation?.sides?.[side];
-    const valid=workflowStatus.state==='running'&&['armed','submitting'].includes(automatic?.state)&&!workflowBusy
+    const valid=workflowStatus.state==='running'&&['armed','submitting'].includes(automatic?.state)&&!workflowBusy&&!workflowStartBlocked()
       &&observation&&currentObservationBound(observation)&&evaluation?.state==='evaluated'
       &&evaluation.roundKey===observation.roundKey&&evaluation.contractFingerprint===fingerprint
       &&evaluation.instrumentId===observation.exchangeContractId&&validEntryRating(trigger)
@@ -1867,6 +1874,7 @@ if (globalThis.chrome?.storage) {
   }
   async function providerControl(action, stopOrigin) {
     const dependency=stopOrigin==='collector_dependency';
+    if(action==='start'&&workflowStartBlocked()){jevControlError=workflowStartUnconfirmedText;render();return;}
     if(action==='start'&&companionStartupMessage()){await retryCompanionStartup();return;}
     if(action==='start'&&!workflowFresh()){
       const runGeneration=workflowGeneration,providerToken=providerGeneration;await refreshWorkflow();
@@ -1913,10 +1921,10 @@ if (globalThis.chrome?.storage) {
         if(generation===providerGeneration)await refreshCompanion();
         return;
       }
-      if(action==='disconnect'&&(startingMode||workflowStatus.state==='starting')){
+      if(action==='disconnect'&&(startingMode||workflowStartBlocked()||workflowStatus.state==='starting')){
         await stopWorkflow();if(generation!==providerGeneration)return;
       }
-      if(action==='stop'&&(dependency||workflowOwnsRun()||workflowBusy||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
+      if(action==='stop'&&(dependency||workflowOwnsRun()||workflowBusy||workflowStartBlocked()||workflowStopUnconfirmed||workflowStatus.stopPending===true)){
         const result=await stopWorkflow(stopOrigin);if(generation!==providerGeneration)return;
         if(result==='dependency_stop_superseded'){
           stopRequested=previousStopRequested;stopUnconfirmed=previousStopUnconfirmed;jevControlError=previousControlError;
@@ -1988,7 +1996,7 @@ if (globalThis.chrome?.storage) {
       ...(Object.hasOwn(preferences,'autoMaxLossCents')?{maxLossCents:preferences.autoMaxLossCents}:{})};
   }
   function syncLiveThreshold(){
-    if(!stateLoaded||state.liveSyncEnabled!==true||workflowBusy||!workflowFresh())return;
+    if(!stateLoaded||state.liveSyncEnabled!==true||workflowBusy||workflowStartBlocked()||!workflowFresh())return;
     const threshold=actionThreshold();
     if(state.strengthThreshold!==threshold)void Promise.resolve(chrome.storage.local.set({strengthThreshold:threshold})).catch(()=>{});
   }
@@ -2004,7 +2012,7 @@ if (globalThis.chrome?.storage) {
   function autoConfirmPending(){return !!autoConfirmation&&!countdownEditsPending()&&Date.now()<autoConfirmation.until
     &&!workflowOwnsRun()&&workflowMode()==='auto'&&autoConfirmation.fingerprint===startFingerprint();}
   function limitEditsPending(){return LIMIT_INPUTS.some(id=>dirtyInputs.has(id)&&(id!=='autoRunLoss'||workflowMode()==='auto'));}
-  function manualWorkflowReady(){return workflowFresh()&&workflowStatus.state==='running'&&workflowStatus.mode==='manual'&&!workflowBusy
+  function manualWorkflowReady(){return workflowFresh()&&workflowStatus.state==='running'&&workflowStatus.mode==='manual'&&!workflowBusy&&!workflowStartBlocked()
     &&workflowStatus.purpose!=='ratings_only'&&providerStatus?.purpose!=='ratings_only';}
   let setupFailure=null;
   function showSetupFailure(message){
@@ -2059,11 +2067,41 @@ if (globalThis.chrome?.storage) {
     if(value.automatic)acceptAutomation(value.automatic);
   }
   async function workflowRequest(type,extra={}){
-    // The worker owns the complete Start attempt, including the bounded cold launch.
-    if(type==='WORKFLOW_START'||type==='OBSERVER_START')return chrome.runtime.sendMessage({type,...extra});
+    if(type==='OBSERVER_START')return chrome.runtime.sendMessage({type,...extra});
+    // A panel timeout ends the wait for a reply, not the worker's Start attempt.
+    const timeout=type==='WORKFLOW_START'?180000:15000;
     let timer;
-    try{return await Promise.race([chrome.runtime.sendMessage({type,...extra}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('workflow_response_unconfirmed')),15000);})]);}
+    try{return await Promise.race([chrome.runtime.sendMessage({type,...extra}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('workflow_response_unconfirmed')),timeout);})]);}
     finally{clearTimeout(timer);}
+  }
+  async function withWorkflowStartReceipt(action){
+    return navigator.locks.request('pmai-panel-workflow-start',async()=>{
+      const saved=await chrome.storage.local.get(workflowStartReceiptKey);
+      const receipt=state[workflowStartReceiptKey]=saved[workflowStartReceiptKey]??null;
+      return action(receipt);
+    });
+  }
+  async function saveWorkflowStartReceipt(receipt){
+    await chrome.storage.local.set({[workflowStartReceiptKey]:receipt});
+    state[workflowStartReceiptKey]=receipt;
+  }
+  async function clearWorkflowStartReceipt(id,stopId){
+    await withWorkflowStartReceipt(receipt=>receipt?.id===id&&receipt.stopId===stopId
+      ?saveWorkflowStartReceipt(null):undefined);
+  }
+  function acceptPeerWorkflowStop(change){
+    const receipt=change?.oldValue;
+    // Only a verified Stop clears a receipt that carries a Stop ID.
+    if(!startingMode||change?.newValue!==null||!receipt?.stopId||receipt.id!==ownedWorkflowStartId)return;
+    ++workflowGeneration;
+    ownedWorkflowStartId=null;
+    startingMode=null;
+    workflowBusy=false;
+    workflowCheckedAt=-Infinity;
+    setText('workflowControlResult','Run stopped in another view.');
+  }
+  function workflowOutcome(type,extra){
+    return workflowRequest(type,extra).then(value=>({value}),()=>({unconfirmed:true}));
   }
   async function refreshWorkflow(){
     if(workflowReadBusy||workflowBusy||document.visibilityState!=='visible')return;
@@ -2175,11 +2213,12 @@ if (globalThis.chrome?.storage) {
     if(refusal)setText('workflowHelp',refusal);
     if(autoWaiting)setText('workflowHelp',AUTO_WAIT_DETAILS);
     else if(pending)setText('workflowHelp','Setup continues automatically. Stop cancels this start.');
-    setText('workflowStart',autoWaiting?'Armed · waiting':pending?'Starting…':recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
-    if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||companionRetrying||active||!stateLoaded||countdownEditsPending();
+    setText('workflowStart',workflowStartBlocked()?'Start unconfirmed':autoWaiting?'Armed · waiting':pending?'Starting…':recovering?'Recovering…':active?'Running':autoConfirmPending()?'Confirm Start Auto':`Start ${mode==='auto'?'Auto':'Manual'}`);
+    if(byId('workflowStart'))byId('workflowStart').disabled=workflowBusy||workflowStartBlocked()||companionRetrying||active||!stateLoaded||countdownEditsPending();
     if(byId('workflowStop'))byId('workflowStop').disabled=false;
     if(manualCheckAvailable()&&!diagnostic&&!refusal)
       setText('workflowHelp',ratingsBuyHold().text+'. Manual rechecks automatically. Buying requires a new click.');
+    if(workflowStartBlocked()&&!diagnostic)setText('workflowHelp',workflowStartUnconfirmedText);
     for(const id of LIMIT_INPUTS)if(byId(id))byId(id).disabled=!EV_INPUTS.includes(id)&&(workflowBusy||active);
     if(byId('saveWorkflowLimits'))byId('saveWorkflowLimits').disabled=limitsSaving;
   }
@@ -2217,7 +2256,7 @@ if (globalThis.chrome?.storage) {
       +`entry price at most ${limits.maxPriceCents}¢, minimum entry EV score ${limits.minRating}/10, ${cycleLimit===0?'Unlimited cycles':`${cycleLimit} cycles`}`;
   }
   async function requestStart(){
-    if(workflowBusy||companionRetrying||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
+    if(workflowBusy||workflowStartBlocked()||companionRetrying||workflowRecovering()||workflowOwnsRun()||!stateLoaded)return;
     if(workflowMode()==='auto'&&companionRetryAvailable())return retryCompanionStartup();
     if(countdownEditsPending()){setText('workflowControlResult','Save a valid countdown before starting.');return;}
     if(limitEditsPending()){setText('workflowControlResult','You have unsaved limit edits. Save limits (or reload to discard them) before starting, so the run uses what you see.');return;}
@@ -2241,7 +2280,7 @@ if (globalThis.chrome?.storage) {
       }
       return;
     }
-    if(confirmation!==autoConfirmation||generation!==workflowGeneration||workflowBusy||companionRetrying||workflowRecovering()||workflowOwnsRun())return;
+    if(confirmation!==autoConfirmation||generation!==workflowGeneration||workflowBusy||workflowStartBlocked()||companionRetrying||workflowRecovering()||workflowOwnsRun())return;
     const persisted=workflowPreferences(saved.workflowPreferences??null);
     if(!autoConfirmPending()||limitEditsPending()||startFingerprint(persisted)!==confirmation.fingerprint){
       autoConfirmation=null;setText('workflowControlResult','Auto limits changed or confirmation expired. Review Start Auto again.');renderWorkflow();return;
@@ -2256,17 +2295,49 @@ if (globalThis.chrome?.storage) {
     const code=['http_error','timeout','malformed_reply','collector_not_confirmed','collector_changed'].includes(reason)?reason:'observations_unavailable';
     return `Public observer setup unconfirmed [${code}].`;
   }
+  const absentOrFalse=flag=>flag===undefined||flag===false;
+  function hasInactiveSetupFlags(value){
+    return [value.autoStartPending,value.setupPending].every(absentOrFalse)
+      &&(value.setupBlocked===undefined||typeof value.setupBlocked==='boolean');
+  }
+  function hasUnstartedWorkflowState(value){
+    const automatic=value.automatic;
+    return (value.state===undefined||['stopped','completed','paused'].includes(value.state))
+      &&[value.stopPending,value.recoveryPending].every(absentOrFalse)&&hasInactiveSetupFlags(value)
+      &&(automatic===undefined||automatic!==null&&typeof automatic==='object'&&!Array.isArray(automatic)
+        &&['disarmed','paused','completed'].includes(automatic.state)&&absentOrFalse(automatic.recoveryPending));
+  }
   async function startWorkflow(mode,preferences,persistQuickStart=false){
-    if(workflowBusy||workflowRecovering()||!stateLoaded)return;
+    if(workflowBusy||workflowStartBlocked()||workflowRecovering()||!stateLoaded)return;
     const generation=++workflowGeneration,providerToken=providerGeneration;
     setupFailure=null;startingMode=mode;workflowBusy=true;privateUiGeneration++;renderWorkflow();
     observationError='';
     setText('workflowControlResult','Waiting for the BTC event and price to update together. Jev will start after the checks pass.');
+    let startId=null,dispatched=false,settled=false;
+    const current=()=>generation===workflowGeneration&&providerToken===providerGeneration;
     try{
       const limits={...workflowLimits(preferences,mode),roundLimit:preferences.cycleLimit};
-      const value=await workflowRequest('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true});if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
-      const refusal=value?.setupStatus?.mode===mode&&value.setupStatus.cycleLimit===preferences.cycleLimit&&workflowSetupMessage(value.setupStatus);
-      if(refusal)acceptWorkflow(value.setupStatus);
+      const pending=await withWorkflowStartReceipt(async receipt=>{
+        if(receipt||!current())return null;
+        startId=ownedWorkflowStartId=crypto.randomUUID();
+        await saveWorkflowStartReceipt({id:startId});
+        if(!current())return null;
+        dispatched=true;
+        return {reply:workflowOutcome('WORKFLOW_START',{mode,cycleLimit:preferences.cycleLimit,limits,requireStopped:true})};
+      });
+      if(!pending)return;
+      const {value,unconfirmed}=await pending.reply;
+      if(!current()||!await withWorkflowStartReceipt(receipt=>receipt?.id===startId&&receipt.stopId===undefined)||!current())return;
+      if(unconfirmed)throw Error('workflow_response_unconfirmed');
+      const refused=['companion_not_ready','observations_not_ready','prior_stop','app_entry_blocked'].includes(value?.status);
+      const setup=value?.setupStatus;
+      const reasonRequired=['observations_not_ready','app_entry_blocked'].includes(value?.status);
+      if(refused&&(!hasUnstartedWorkflowState(value)||reasonRequired&&(typeof value.reason!=='string'||!value.reason.trim())||setup!==undefined
+        &&(!setup||!hasUnstartedWorkflowState(setup)||setup.mode!==mode||setup.cycleLimit!==preferences.cycleLimit)))
+        throw Error('workflow_refusal_unverified');
+      const refusal=setup?.mode===mode&&setup.cycleLimit===preferences.cycleLimit&&workflowSetupMessage(setup);
+      if(refusal)acceptWorkflow(setup);
+      if(refused)settled=true;
       if(value?.status==='companion_not_ready'){
         if(value.dependency)state.companionStartup=value.dependency;
         autoConfirmation=null;showSetupFailure(value.dependency&&companionStartupMessage()||'Companion is not ready. Start again after startup is verified.');return;
@@ -2282,30 +2353,38 @@ if (globalThis.chrome?.storage) {
         const observer=value.observations==='active'?'Public observation is enabled. ':'';
         showSetupFailure(`${observer}${mode==='auto'?'Auto':'Manual'} Start blocked · ${code}. ${refusal||startupMessages[code]}`);return;
       }
-      if(mode==='auto'&&value?.state==='stopped'&&value.reason==='user_stopped'&&!value.stopPending){
-        acceptWorkflow(value);
+      if(mode==='auto'&&value?.state==='stopped'&&value.reason==='user_stopped'&&value.stopPending===false&&value.recoveryPending===false){
+        acceptWorkflow(value);settled=true;
         showSetupFailure('Auto Start did not complete. The worker reports a stopped run.');
         return;
       }
-      if(value?.reason==='run_already_active'){setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');return;}
+      if(['run_already_active','working_budget_save_pending','invalid_workflow_limits'].includes(value?.reason)){
+        if(value.status!==undefined||typeof value.stopPending!=='boolean'||typeof value.recoveryPending!=='boolean'
+          ||(value.stopPending||value.recoveryPending)&&value.state!=='paused'
+          ||value.stopPending&&(value.recoveryPending||value.automatic?.state!=='disarmed')
+          ||!value.automatic||!globalThis.AutoPolicy?.validLimits?.(value.limits)||value.limits.roundLimit!==value.cycleLimit
+          ||!hasInactiveSetupFlags(value))
+          throw Error('workflow_refusal_unverified');
+        acceptWorkflow(value);settled=true;
+        if(value.reason==='run_already_active')setText('workflowControlResult','A run is already active. Stop it before starting again or changing mode.');
+        else showSetupFailure(value.reason==='working_budget_save_pending'?'Start blocked. Wait for the working budget to save. [working_budget_save_pending]'
+          :'Start blocked. Check the saved run limits. [invalid_workflow_limits]');
+        return;
+      }
       if(value?.stopPending===true||value?.reason==='stop_unconfirmed'){
         if(value.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false
           ||value.automatic?.state!=='disarmed'||value.automatic.recoveryPending!==undefined&&value.automatic.recoveryPending!==false)throw Error('workflow_stop_unverified');
-        acceptWorkflow(value);
+        acceptWorkflow(value);settled=true;
         const detail=workflowDiagnosticText(value.diagnostic,true);
         setText('workflowControlResult',(value.observations==='active'?'Public observation is enabled. ':'')+'Stop acknowledgement pending. Use Stop to retry. [stop_unconfirmed]'
           +(detail?' '+detail:''));return;
-      }
-      if(value?.reason==='working_budget_save_pending'||value?.reason==='invalid_workflow_limits'){
-        showSetupFailure(value.reason==='working_budget_save_pending'?'Start blocked. Wait for the working budget to save. [working_budget_save_pending]'
-          :'Start blocked. Check the saved run limits. [invalid_workflow_limits]');return;
       }
       const autoWaiting=confirmedAutoWait(value);
       if(value?.mode!==mode||value.cycleLimit!==preferences.cycleLimit
         ||(value.state==='running'||autoWaiting)&&!Object.entries(limits).every(([key,limit])=>value.limits?.[key]===limit)
         ||value.autoStartPending===true&&!autoWaiting)throw Error('workflow_request_mismatch');
       if(value.state==='running'&&(value.reason!==null||value.startBlocker!==null||value.stopPending!==false||value.recoveryPending!==false))throw Error('workflow_start_unverified');
-      acceptWorkflow(value);
+      acceptWorkflow(value);settled=true;
       if(autoWaiting){
         if(!stopUnconfirmed&&!workflowStopUnconfirmed&&!['stop','disconnect'].includes(pendingJevAction))stopRequested=false;
         setText('workflowControlResult',AUTO_WAIT_DETAILS);
@@ -2317,8 +2396,8 @@ if (globalThis.chrome?.storage) {
         if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
         update.workflowPreferences={...saved.workflowPreferences,mode,cycleLimit:preferences.cycleLimit,countdownCycles:preferences.countdownCycles};
       }
-      await chrome.storage.local.set(update);
-      if(generation!==workflowGeneration||providerToken!==providerGeneration)return;
+      if(persistQuickStart||state.strengthThreshold!==limits.minRating)await chrome.storage.local.set(update);
+      if(!current()||workflowStartBlocked())return;
       if(value.state==='running'&&value.stopPending===false&&value.recoveryPending===false
         &&!stopUnconfirmed&&!workflowStopUnconfirmed&&!['stop','disconnect'].includes(pendingJevAction))stopRequested=false;
       for(const id of LIMIT_INPUTS)if(id!=='autoRunLoss'||mode==='auto')dirtyInputs.delete(id);
@@ -2331,8 +2410,17 @@ if (globalThis.chrome?.storage) {
           ?'Manual started for ratings only. Buy checks run automatically during the countdown.'
           :'Manual started for ratings only. '+ratingsBuyHold(value).text+'.')
         :value.reason==='automatic_not_ready'?`Auto startup blocked · ${startup}. ${startupMessages[startup]} ${value.recoveryPending?'Recovering automatically.':value.stopPending?'Stop confirmation pending.':'Automatic recovery is off. Resolve the blocker, then Start Auto again.'}`:value.state==='running'?`${mode==='auto'?'Auto':'Manual'} started: ${describeLimits(value.limits||limits,preferences.cycleLimit,mode)}.`:`Start ${value.state}. ${String(value.reason||'Current inputs required').replaceAll('_',' ')}.`);
-    }catch{if(generation===workflowGeneration){workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;setText('workflowControlResult','Start outcome unconfirmed. Use Stop and refresh before trying again.');}}
-    finally{if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}}
+    }catch{if(current()){
+      if(dispatched){
+        workflowStatus={state:'unknown',mode:null,reason:'start_unconfirmed'};workflowCheckedAt=-Infinity;
+        setText('workflowControlResult',workflowStartUnconfirmedText);
+      }else setText('workflowControlResult','Start is unavailable. The shared Start check did not finish.');
+    }}
+    finally{
+      if(settled&&current())await clearWorkflowStartReceipt(startId).catch(()=>{});
+      if(ownedWorkflowStartId===startId)ownedWorkflowStartId=null;
+      if(generation===workflowGeneration){startingMode=null;workflowBusy=false;render();}
+    }
   }
   async function stopWorkflow(origin){
     setupFailure=null;startingMode=null;
@@ -2345,8 +2433,22 @@ if (globalThis.chrome?.storage) {
     renderWorkflow();
     setText('workflowControlResult','Stopping Jev and new order actions. Observations may continue.');
     const dependency=origin==='collector_dependency';
-    try{const value=await workflowRequest('WORKFLOW_STOP',dependency?{origin,collectorCommandId:state.collectorCommandId??null}:{});
+    try{
+      let stoppedReceipt=null;
+      const stop=()=>workflowOutcome('WORKFLOW_STOP',dependency?{origin,collectorCommandId:state.collectorCommandId??null}:{});
+      const pending=dependency?{reply:stop()}:await withWorkflowStartReceipt(async receipt=>{
+        if(generation!==workflowGeneration)return null;
+        if(receipt){
+          stoppedReceipt={id:receipt.id,stopId:crypto.randomUUID()};
+          await saveWorkflowStartReceipt(stoppedReceipt);
+          if(generation!==workflowGeneration)return null;
+        }
+        return {reply:stop()};
+      }).catch(()=>generation===workflowGeneration?{reply:stop()}:null);
+      if(!pending)return;
+      const {value,unconfirmed}=await pending.reply;
       if(generation!==workflowGeneration)return;
+      if(unconfirmed)throw Error('workflow_stop_unverified');
       if(dependency&&value?.status==='dependency_stop_superseded'){
         if(providerToken!==providerGeneration)return;
         workflowStopUnconfirmed=previousUnconfirmed;setText('workflowControlResult','Collector state changed before automatic Stop.');
@@ -2358,6 +2460,8 @@ if (globalThis.chrome?.storage) {
         &&value.stopPending===false&&value.recoveryPending===false;
       if(!confirmed&&(value?.state!=='paused'||value.reason!=='stop_unconfirmed'||value.stopPending!==true||value.recoveryPending!==false))throw Error('workflow_stop_unverified');
       acceptWorkflow(value);
+      if(confirmed&&stoppedReceipt)await clearWorkflowStartReceipt(stoppedReceipt.id,stoppedReceipt.stopId).catch(()=>{});
+      if(generation!==workflowGeneration)return;
       setText('workflowControlResult',confirmed
         ?'Run stopped. Already submitted orders still need reconciliation.'
         :'Stop is unconfirmed. Refresh status; do not assume an in-flight order was canceled.');}
@@ -2999,7 +3103,7 @@ if (globalThis.chrome?.storage) {
     }
   }
 
-  chrome.storage.local.get(['observation','observationBinding','eventTabId','spotTabId','spot','observerConnection','acquisitionDiagnostics', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority','companionStartup']).then(value => {
+  chrome.storage.local.get(['observation','observationBinding','eventTabId','spotTabId','spot','observerConnection','acquisitionDiagnostics', 'logStatus', 'intervalSeconds', 'collectorStatus', 'enabled', 'collectorCommandId','collectorReadyCommandId','collectorDiagnostics','panelBridgeDiagnostics','liveSyncEnabled','strengthThreshold','orderSizing','workflowPreferences','researchPreferences','researchEntryAuthority','companionStartup',workflowStartReceiptKey]).then(value => {
     state = value;
     stateLoaded=true;
     syncLiveThreshold();
@@ -3039,6 +3143,7 @@ if (globalThis.chrome?.storage) {
         ||Object.hasOwn(preferences,'oldValue')&&fingerprint(preferences.oldValue)!==autoConfirmation.fingerprint)autoConfirmation=null;
     }
     for (const [key, value] of Object.entries(changes)) state[key] = value.newValue;
+    acceptPeerWorkflowStop(changes[workflowStartReceiptKey]);
     refreshReceiptDisplay();
     if(preferences)syncLiveThreshold();
     if(changes.researchEntryAuthority){

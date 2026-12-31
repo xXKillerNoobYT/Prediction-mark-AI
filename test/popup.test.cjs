@@ -103,6 +103,13 @@ async function harness(options = {}) {
     blocked:entryPending||epoch!==entryEpoch||entry?.origin==='user'&&entry.hold===true,confirmed,entry});
   const changes = [];
   const listeners = [];
+  const receiptStore=options.sharedStart;
+  const locks=receiptStore?(receiptStore.locks??=new Map()):new Map();
+  const testLocks={request(name,action){
+    const task=(locks.get(name)||Promise.resolve()).catch(()=>{}).then(action);
+    locks.set(name,task);
+    return task;
+  }};
   const delayedPreferenceChanges=[];
   const tabs = new Map();
   const created = [];
@@ -222,7 +229,8 @@ async function harness(options = {}) {
     windows:{async create(value){windowCreates.push(value);return {id:windowCreates.length};}},
     storage:{local:{
       async get(keys) { return Object.fromEntries((Array.isArray(keys) ? keys : [keys]).map(k =>
-        [k,k==='workflowPreferences'&&options.sharedLimits?options.sharedLimits.preferences:state[k]])); },
+        [k,k==='workflowPreferences'&&options.sharedLimits?options.sharedLimits.preferences:
+          k==='panelWorkflowStartReceipt'&&receiptStore?receiptStore.value:state[k]])); },
       async set(values) {
         if(values.workflowPreferences&&options.sharedLimits)await options.sharedLimits.save(values.workflowPreferences);
         if(Object.hasOwn(values,'strengthThreshold')&&workflowStatus.state==='running'){
@@ -240,11 +248,17 @@ async function harness(options = {}) {
           delayedPreferenceChanges.push({workflowPreferences:change.workflowPreferences});
           delete change.workflowPreferences;
         }
+        if(change.panelWorkflowStartReceipt&&receiptStore){
+          receiptStore.value=values.panelWorkflowStartReceipt;
+          if(!receiptStore.suppressNotifications)
+            for(const listener of receiptStore.listeners)listener({panelWorkflowStartReceipt:change.panelWorkflowStartReceipt},'local');
+          delete change.panelWorkflowStartReceipt;
+        }
         if(Object.keys(change).length)for(const listener of listeners)listener(change,'local');
       },
       async remove(keys) { for (const key of keys) delete state[key]; },
     },session:{get:async()=>({predictHistoryStatus:options.historyStatus})},
-    onChanged:{addListener(listener) { listeners.push(listener); }}},
+    onChanged:{addListener(listener) { listeners.push(listener);receiptStore?.listeners.push(listener); }}},
     tabs:{
       async get(id) { if (!tabs.has(id)) throw Error('missing'); return tabs.get(id); },
       async create(value) {
@@ -348,8 +362,8 @@ async function harness(options = {}) {
   // Modules imported by the harness run in Node, while the panel runs in a VM with its own clock.
   const proposals = require('../extension/proposals.js');
   const context = {
-    navigator:{locks:options.locks},
-    crypto:options.diagnostics?require('node:crypto').webcrypto:undefined,
+    navigator:{locks:options.noWorkflowLocks?undefined:options.locks||testLocks},
+    crypto:require('node:crypto').webcrypto,
     Market, PublicRecords, ExportData, Estimates, AutoPolicy:require('../extension/auto-policy.js'), OrderSizing:require('../extension/order-sizing.js'), Proposals:options.proposals?{
       ...proposals, entryDecision:(proposal, threshold, at=ClockDate.now()) => proposals.entryDecision(proposal, threshold, at),
     }:undefined,
@@ -4741,7 +4755,9 @@ test('Manual first click shows the current setup failure until another view star
 
 test('Manual first click reports a worker refusal even when the old run had a different countdown',async()=>{
   const f=await harness({panel:true,state:{workflowPreferences:{mode:'manual',cycleLimit:3,countdownCycles:3}},
-    workflowStartPreflight:{state:'stopped',mode:'manual',cycleLimit:5,remainingCycles:5,reason:'working_budget_save_pending'}});
+    workflowStartPreflight:{state:'stopped',mode:'manual',cycleLimit:5,remainingCycles:5,reason:'working_budget_save_pending',
+      stopPending:false,recoveryPending:false,limits:require('../extension/workflow-session.js').defaults,
+      automatic:{state:'disarmed',recoveryPending:false}}});
   await f.click('workflowStart');
   assert.match(f.elements.get('workflowControlResult').textContent,/working_budget_save_pending/);
   assert.equal(f.elements.get('workflowStart').disabled,false);
@@ -5695,14 +5711,16 @@ test('S3 malformed or contradictory pending Stop receipts stay unconfirmed and c
       state:{...fixture.state,workflowPreferences:{mode:'manual',cycleLimit:5,countdownCycles:5}},
       workflowStartResult:{state:'paused',mode:'manual',cycleLimit:5,remainingCycles:5,reason:'stop_unconfirmed',stopPending:true,recoveryPending:false,...acknowledgement}});
     const before=f.changes.length;await f.click('workflowStart');
-    assert.equal(f.elements.get('workflowControlResult').textContent,'Start outcome unconfirmed. Use Stop and refresh before trying again.',JSON.stringify(acknowledgement));
+    assert.equal(f.elements.get('workflowControlResult').textContent,'Start outcome unconfirmed. Use Stop to verify the run before trying again.',JSON.stringify(acknowledgement));
+    assert.equal(f.elements.get('workflowStart').disabled,true);
     assert.equal(f.elements.get('workflowStatus').textContent,'Run status unverified');assert.equal(f.changes.slice(before).some(v=>v.workflowPreferences),false);
     assert.equal(f.elements.get('yesSelectBUY').disabled,true);await f.click('yesSelectBUY');await f.click('submitManualOrder');
     assert.equal(f.panelMessages.some(v=>['PREPARE','COMMIT'].includes(v.event)||v.type==='AUTO_ARM'),false);
   }
   for(const automaticStatus of [{state:'armed'},{state:'submitting'},{state:undefined},{state:'disarmed',recoveryPending:true},{state:'disarmed',recoveryPending:'false'}]){
     const f=await harness({panel:true,automaticStatus,workflowStartResult:{state:'paused',reason:'stop_unconfirmed',stopPending:true,recoveryPending:false}});
-    await f.click('workflowStart');assert.equal(f.elements.get('workflowControlResult').textContent,'Start outcome unconfirmed. Use Stop and refresh before trying again.');
+    await f.click('workflowStart');assert.equal(f.elements.get('workflowControlResult').textContent,'Start outcome unconfirmed. Use Stop to verify the run before trying again.');
+    assert.equal(f.elements.get('workflowStart').disabled,true);
     assert.equal(f.elements.get('workflowStatus').textContent,'Run status unverified');assert.equal(f.changes.some(v=>v.workflowPreferences),false);
   }
 });
@@ -6211,5 +6229,259 @@ for(const mode of ['manual','auto']){
     gate.resolve();await start;await f.flush();
     assert.match(f.elements.get('workflowStatus').textContent,/running/);
     assert.equal(f.panelMessages.some(m=>['OBSERVER_START','AUTO_ARM','COMMIT'].includes(m.type)),false);
+  });
+}
+
+for(const panel of [false,true])for(const mode of ['manual','auto']){
+  const surface=panel?'side panel':'popup';
+  const prefs={mode,cycleLimit:5,countdownCycles:5,limits:{minRating:7},autoMinRating:10};
+  const press=async f=>{
+    await f.click('workflowStart');
+    if(mode==='auto')await f.click('workflowStart');
+  };
+  test('START LOCK '+surface+' '+mode+' missing Start reply preserves a confirmed Stop recovery path',async()=>{
+    const gate=deferred(),options={panel,state:{enabled:true,workflowPreferences:prefs},workflowStartGate:gate};
+    const f=await harness(options);
+    const start=()=>f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+    const pending=press(f);await f.flush();await f.flush();
+    try{
+      assert.equal(start().length,1);
+      assert.equal(f.elements.get('workflowStart').disabled,true);
+      assert.equal(f.fireTimeout(180000),true,'the UI must stop waiting indefinitely for a missing workflow reply');
+      await pending;await f.flush();
+      assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/i);
+      assert.equal(f.elements.get('workflowStart').disabled,true,'an unknown Start cannot authorize another');
+      const before=f.panelMessages.filter(m=>m.type==='WORKFLOW_STATUS').length;
+      f.render();await f.flush();
+      assert.ok(f.panelMessages.filter(m=>m.type==='WORKFLOW_STATUS').length>before,'passive status readback resumes');
+      await press(f);
+      assert.equal(start().length,1);
+      options.failedWorkflowStop=true;
+      await f.click('workflowStop');await f.flush();assert.equal(f.elements.get('workflowStart').disabled,true);
+      options.failedWorkflowStop=false;
+      await f.click('workflowStop');
+      assert.equal(f.elements.get('workflowStart').disabled,false,'confirmed Stop clears the local hold');
+      options.workflowStartGate=null;
+      await press(f);
+      assert.equal(start().length,2,'only a fresh explicit action after Stop starts again');
+      gate.resolve();await f.flush();
+      assert.equal(start().length,2);
+      assert.match(f.elements.get('workflowStatus').textContent,/running/);
+    }finally{gate.resolve();await pending;}
+  });
+  test('START LOCK '+surface+' '+mode+' verified unchanged threshold does not suppress countdown refresh',async()=>{
+    const gate=deferred(),options={panel,state:{enabled:true,workflowPreferences:prefs,strengthThreshold:mode==='auto'?10:7},
+      workflowBindingSaveGate:gate};
+    const f=await harness(options),start=()=>f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+    const pending=press(f);await f.flush();await f.flush();
+    try{
+      assert.equal(start().length,1);
+      f.updateWorkflow({state:'completed',mode,reason:'countdown_complete',cycleLimit:5,remainingCycles:0,
+        stopPending:false,recoveryPending:false});
+      f.updateProvider({running:false,state:'configured_stopped'});
+      f.render();await f.flush();await f.flush();
+      assert.match(f.elements.get('workflowStatus').textContent,/Countdown complete/);
+      assert.equal(f.elements.get('workflowStart').disabled,false);
+      await press(f);
+      assert.deepEqual(structuredClone(start()[0]),structuredClone(start()[1]));
+    }finally{gate.resolve();await pending;}
+  });
+}
+
+for(const mode of ['manual','auto']){
+  const state={enabled:true,workflowPreferences:{mode,cycleLimit:5,countdownCycles:5}};
+  const press=async f=>{
+    await f.click('workflowStart');
+    if(mode==='auto')await f.click('workflowStart');
+  };
+  const countStarts=f=>f.panelMessages.filter(m=>m.type==='WORKFLOW_START').length;
+  test('START RECEIPT '+mode+' blocks a fresh view after the first reply is lost',async()=>{
+    const sharedStart={value:null,listeners:[]};
+    const original=await harness({state,sharedStart,failedWorkflowStart:true});
+    await press(original);
+    assert.equal(countStarts(original),1);
+    assert.match(original.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/i);
+    const reopened=await harness({state,sharedStart,panel:true,failedWorkflowStop:true,
+      workflowStatus:{state:'stopped',reason:'not_started'}});
+    await press(reopened);
+    assert.equal(countStarts(reopened),0,'another panel must not dispatch without a verified Stop');
+    const reload=await harness({state,sharedStart,workflowStatus:{state:'stopped',reason:'not_started'}});
+    await press(reload);
+    assert.equal(countStarts(reload),0,'a reopened popup must not dispatch either');
+    await reopened.click('workflowStop');await reopened.flush();
+    assert.equal(reopened.elements.get('workflowStart').disabled,true);
+    await reload.click('workflowStop');await reload.flush();await reopened.flush();
+    assert.equal(reopened.elements.get('workflowStart').disabled,false);
+    assert.equal(countStarts(reopened),0,'confirmed Stop alone does not dispatch');
+    await press(reopened);
+    assert.equal(countStarts(reopened),1,'only a new explicit Start dispatches after Stop');
+  });
+  test('START RECEIPT '+mode+' serializes simultaneous views and ignores a late pre-Stop reply',async()=>{
+    const sharedStart={value:null,listeners:[]},oldReply=deferred(),newReply=deferred();
+    const original=await harness({state,sharedStart,workflowStartGate:oldReply});
+    const panelOptions={state,sharedStart,panel:true};
+    const panel=await harness(panelOptions);
+    let followup=null;
+    const first=press(original);
+    try{
+      await original.flush();
+      await press(panel);
+      assert.equal(countStarts(original),1);
+      assert.equal(countStarts(panel),0,'a pending request also excludes another view');
+      await panel.click('workflowStop');await panel.flush();
+      panelOptions.workflowStartGate=newReply;
+      followup=press(panel);await panel.flush();
+      assert.equal(countStarts(panel),1);
+      oldReply.resolve();await first;
+      assert.doesNotMatch(original.elements.get('workflowStatus').textContent,/running/i,
+        'a late reply cannot apply a Start that another view stopped');
+      const fresh=await harness({state,sharedStart,workflowStatus:{state:'stopped',reason:'not_started'}});
+      await press(fresh);
+      assert.equal(countStarts(fresh),0,'the old reply cannot clear a newer reservation');
+    }finally{
+      oldReply.resolve();newReply.resolve();await first;await followup;
+    }
+  });
+  test('START RECEIPT '+mode+' permits only one dispatch before cross-view notifications arrive',async()=>{
+    const sharedStart={value:null,listeners:[],suppressNotifications:true},gate=deferred();
+    const popup=await harness({state,sharedStart,workflowStartGate:gate});
+    const panel=await harness({state,sharedStart,panel:true,workflowStartGate:gate});
+    const attempts=Promise.all([press(popup),press(panel)]);
+    try{
+      await popup.flush();await panel.flush();
+      assert.equal(countStarts(popup)+countStarts(panel),1);
+    }finally{gate.resolve();await attempts;}
+  });
+  test('START RECEIPT '+mode+' treats a contradictory refusal as unknown',async()=>{
+    const refusal={status:'observations_not_ready',reason:'collector_changed'};
+    for(const extra of [{state:'running',stopPending:true}, {automatic:{state:'armed'}},
+      {setupStatus:{state:'stopped',mode:mode==='auto'?'manual':'auto',cycleLimit:5}}]){
+      const f=await harness({state,workflowStartPreflight:{...refusal,...extra}});
+      await press(f);
+      assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/i);
+      await press(f);
+      assert.equal(countStarts(f),1,'a contradictory refusal cannot release the outstanding Start');
+    }
+    const verified=await harness({state,workflowStartPreflight:refusal});
+    await press(verified);await press(verified);
+    assert.equal(countStarts(verified),2,'a truthful refusal permits a fresh explicit Start without a Stop');
+  });
+}
+
+test('START RECEIPT Stop still dispatches when the browser Start lock is unavailable',async()=>{
+  const f=await harness({noWorkflowLocks:true});
+  await f.click('workflowStart');
+  assert.equal(f.panelMessages.some(message=>message.type==='WORKFLOW_START'),false);
+  await f.click('workflowStop');
+  assert.equal(f.panelMessages.filter(message=>message.type==='WORKFLOW_STOP').length,1);
+  assert.match(f.elements.get('workflowControlResult').textContent,/Run stopped/);
+});
+
+for(const mode of ['manual','auto']){
+  const state={enabled:true,workflowPreferences:{mode,cycleLimit:5,countdownCycles:5}};
+  const press=async f=>{
+    await f.click('workflowStart');
+    if(mode==='auto')await f.click('workflowStart');
+  };
+  const starts=f=>f.panelMessages.filter(m=>m.type==='WORKFLOW_START');
+  for(const reason of ['run_already_active','working_budget_save_pending','invalid_workflow_limits','observations_not_ready']){
+    test('START RECEIPT CHECK '+mode+' rejects an incomplete '+reason+' refusal',async()=>{
+      const {defaults}=require('../extension/workflow-session.js');
+      const result=reason==='observations_not_ready'?{status:reason}:{reason};
+      const contradiction={...result,state:'running',mode,cycleLimit:5,remainingCycles:5,stopPending:true,
+        recoveryPending:false,limits:defaults,automatic:{state:'disarmed',recoveryPending:false}};
+      for(const preflight of [result,contradiction]){
+        const f=await harness({state,workflowStartPreflight:preflight});
+        await press(f);await press(f);
+        assert.equal(starts(f).length,1,'an unverified refusal must leave the first Start reserved');
+        assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+      }
+    });
+  }
+  test('START RECEIPT CHECK '+mode+' accepts verified refusals without holding the next click',async()=>{
+    const {defaults}=require('../extension/workflow-session.js');
+    for(const reason of ['run_already_active','working_budget_save_pending','invalid_workflow_limits']){
+      const preflight={state:'stopped',mode,cycleLimit:3,remainingCycles:3,stopPending:false,recoveryPending:false,
+        limits:{...defaults,roundLimit:3},automatic:{state:'disarmed',recoveryPending:false},reason};
+      const f=await harness({state,workflowStartPreflight:preflight});
+      await press(f);await press(f);
+      assert.equal(starts(f).length,2,'a complete refusal permits another explicit Start');
+      assert.equal(f.panelMessages.some(m=>m.type==='WORKFLOW_STOP'),false);
+    }
+  });
+  test('START RECEIPT CHECK '+mode+' verified peer Stop unlocks the originating view before its reply',async()=>{
+    const sharedStart={value:null,listeners:[]},oldReply=deferred(),newReply=deferred();
+    const originOptions={state,sharedStart,workflowStartGate:oldReply};
+    const peerOptions={state,sharedStart,panel:true,failedWorkflowStop:true};
+    const origin=await harness(originOptions),peer=await harness(peerOptions);
+    const first=press(origin);let next;
+    try{
+      await origin.flush();assert.equal(starts(origin).length,1);
+      origin.updateWorkflow({state:'stopped',reason:'not_started'});origin.render();await origin.flush();
+      assert.equal(origin.elements.get('workflowStart').disabled,true,'generic stopped status cannot release the first click');
+      await peer.click('workflowStop');await origin.flush();
+      assert.equal(origin.elements.get('workflowStart').disabled,true,'an unconfirmed peer Stop cannot release the first click');
+      peerOptions.failedWorkflowStop=false;
+      await peer.click('workflowStop');await origin.flush();
+      assert.equal(origin.elements.get('workflowStart').disabled,false,'verified peer Stop releases the first click before its reply or watchdog');
+      assert.equal(starts(origin).length,1,'peer Stop never resubmits Start');
+      originOptions.workflowStartGate=newReply;
+      next=press(origin);await origin.flush();
+      assert.equal(starts(origin).length,2);
+      oldReply.resolve();await first;
+      assert.equal(origin.elements.get('workflowStart').disabled,true,'a late earlier reply cannot clear the new attempt');
+      assert.match(origin.elements.get('workflowStatus').textContent,/starting/i);
+      newReply.resolve();await next;
+      assert.match(origin.elements.get('workflowStatus').textContent,/running/i);
+    }finally{oldReply.resolve();newReply.resolve();await first;await next;}
+  });
+}
+
+for(const mode of ['manual','auto']){
+  const state={enabled:true,workflowPreferences:{mode,cycleLimit:5,countdownCycles:5}};
+  const press=async f=>{
+    await f.click('workflowStart');
+    if(mode==='auto')await f.click('workflowStart');
+  };
+  const refusal={status:'observations_not_ready',reason:'collector_changed'};
+  const starts=f=>f.panelMessages.filter(message=>message.type==='WORKFLOW_START').length;
+
+  for(const [field,extra] of [['setupPending',{setupPending:'true'}],
+    ['automatic.recoveryPending',{automatic:{state:'disarmed',recoveryPending:'true'}}]]){
+    test('START RECEIPT TYPE '+mode+' retains the receipt for malformed '+field,async()=>{
+      const f=await harness({state,workflowStartPreflight:{...refusal,...extra}});
+      await press(f);await press(f);
+      assert.equal(starts(f),1,'a malformed refusal must not permit a second dispatch');
+      assert.match(f.elements.get('workflowControlResult').textContent,/Start outcome unconfirmed/);
+    });
+  }
+
+  test('START RECEIPT SHAPE '+mode+' requires typed refusal fields and a valid optional automatic state',async()=>{
+    const malformed=[...[null,[],{},{state:'not-a-worker-state'}].map(automatic=>({automatic})),
+      {setupPending:null},{stopPending:'false'},{recoveryPending:0},{autoStartPending:'false'},{setupBlocked:'true'}];
+    for(const extra of malformed){
+      const f=await harness({state,workflowStartPreflight:{...refusal,...extra}});
+      await press(f);await press(f);
+      assert.equal(starts(f),1);
+    }
+    const automatic={state:'disarmed',recoveryPending:false},f=await harness({state,
+      workflowStartPreflight:{...refusal,stopPending:false,recoveryPending:false,autoStartPending:false,setupPending:false,automatic}});
+    await press(f);await press(f);
+    assert.equal(starts(f),2,'typed false flags and a genuine disarmed state allow a new explicit click');
+  });
+
+  test('START RECEIPT SHAPE '+mode+' requires a typed setup flag on a reason-only refusal',async()=>{
+    const {defaults}=require('../extension/workflow-session.js');
+    const workflowStartPreflight={state:'stopped',mode,cycleLimit:5,remainingCycles:5,stopPending:false,recoveryPending:false,
+      limits:defaults,automatic:{state:'disarmed',recoveryPending:false},reason:'working_budget_save_pending',setupPending:'false'};
+    const verifiedPreflight={...workflowStartPreflight,setupPending:false};
+    for(const preflight of [workflowStartPreflight,{...verifiedPreflight,setupBlocked:'true'}]){
+      const f=await harness({state,workflowStartPreflight:preflight});
+      await press(f);await press(f);
+      assert.equal(starts(f),1);
+    }
+    const verified=await harness({state,workflowStartPreflight:verifiedPreflight});
+    await press(verified);await press(verified);
+    assert.equal(starts(verified),2);
   });
 }
